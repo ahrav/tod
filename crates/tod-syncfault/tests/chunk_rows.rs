@@ -344,3 +344,127 @@ fn the_rows_of_the_cuts_named_by_the_environment() {
     }
     assert_eq!(losses, 0, "rows with a loss");
 }
+
+const ADVISED: [&str; 4] = ["sss", "lll", "sws", "sms"];
+
+fn store_log_syncs(case: &Path) -> Vec<usize> {
+    let log = fs::read_to_string(case.join("shadow").join("sync.log")).expect("the sync log");
+    let lines: Vec<Vec<&str>> = log.lines().map(fields).collect();
+    let number = |line: &Vec<&str>| line[0].parse::<usize>().expect("a call's number");
+    let last = lines.iter().rposition(|line| number(line) == 1);
+    let own = &lines[last.expect("a process's first call")..];
+    let named = own
+        .iter()
+        .filter(|line| line.get(3) == Some(&"store.db-wal"));
+    named.map(number).collect()
+}
+
+fn serve_once(case: &Path, record: &Path, first: &str) -> Command {
+    let mut command = tracked(
+        chunk("serve", &[&case.join("world"), record], &["30"]),
+        case,
+    );
+    command.env("CHUNK_FIRST", first);
+    command
+}
+
+fn behind_a_refused_first_commit(
+    dir: &Path,
+    advice: &str,
+    cut: usize,
+) -> (Vec<String>, Vec<String>) {
+    let (case, record) = (dir.join("case"), dir.join("record"));
+    let made = chunk("case", &[&case], &[]).status();
+    assert!(made.is_ok_and(|status| status.success()), "make the case");
+    fs::write(&record, "").expect("empty the record");
+    for first in ["0", "500"] {
+        let served = serve_once(&case, &record, first).output();
+        assert!(
+            served.is_ok_and(|served| served.status.success()),
+            "run {first}"
+        );
+    }
+    let call = store_log_syncs(&case)[2];
+    let made = chunk("case", &[&case], &[]).status();
+    assert!(
+        made.is_ok_and(|status| status.success()),
+        "make the case again"
+    );
+    fs::write(&record, "").expect("empty the record");
+    let served = serve_once(&case, &record, "0").output();
+    assert!(
+        served.is_ok_and(|served| served.status.success()),
+        "the first process"
+    );
+    let refused = serve_once(&case, &record, "500")
+        .env("SYNCFAULT_FAIL", call.to_string())
+        .env("SYNCFAULT_FAIL_FILE", "store.db-wal")
+        .env("SYNCFAULT_DATA", "drop")
+        .env("SYNCFAULT_EXIT", "crash")
+        .output()
+        .expect("run the second process");
+    assert!(refused.status.success(), "call {call}: {refused:?}");
+    let synced = fs::read_to_string(case.join("shadow").join("sync.log")).expect("the sync log");
+    let failed = |line: &str| fields(line)[3..] == ["store.db-wal", "-", "FAIL"];
+    assert!(synced.lines().any(failed), "call {call}: no refused sync");
+    let advised = case.join("shadow").join("advice.log");
+    let before = fs::read_to_string(&advised)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let started = serve_once(&case, &record, "1000")
+        .env("SYNCFAULT_ADVICE", advice)
+        .env("SYNCFAULT_CUT_EVENT", cut.to_string())
+        .output()
+        .expect("run the third process");
+    assert!(started.status.success(), "cut {cut}: {started:?}");
+    let log = fs::read_to_string(&advised).expect("the advice log");
+    let lines = log.lines().skip(before).map(str::to_owned).collect();
+    let judge = |mask: &&str| {
+        let image = dir.join("image");
+        let built = chunk("image", &[&case, &image], &[mask]).status();
+        assert!(built.is_ok_and(|status| status.success()), "build {mask}");
+        let answer = chunk("judge", &[&image, &record], &[])
+            .env("LD_PRELOAD", library())
+            .env("SYNCFAULT_UNTRACKED", "skip")
+            .output()
+            .expect("run the judge");
+        String::from_utf8_lossy(&answer.stdout).trim().to_owned()
+    };
+    (lines, ADVISED.iter().map(judge).collect())
+}
+
+#[test]
+fn a_start_behind_a_refused_first_commit_reads_the_record_stores_log_as_the_device_holds_it() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-advised");
+    fs::create_dir_all(&dir).expect("make the test's directory");
+    for cut in (10..=24).step_by(2) {
+        let (advice, judged) = behind_a_refused_first_commit(&dir, "evict", cut);
+        let evicted = advice.iter().any(|line| {
+            let line = fields(line);
+            let pages = line.get(3).and_then(|pages| pages.parse::<usize>().ok());
+            line[1..3] == ["store.db-wal", "evicted"] && pages.is_some_and(|pages| pages > 0)
+        });
+        assert!(evicted, "cut {cut}: {advice:?}");
+        for (mask, line) in ADVISED.iter().zip(judged) {
+            assert!(line.starts_with("OK\t"), "cut {cut}, image {mask}: {line}");
+        }
+    }
+}
+
+#[test]
+fn a_start_behind_a_refused_first_commit_keeps_the_record_store_where_the_advice_evicts_no_page() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-kept-pages");
+    fs::create_dir_all(&dir).expect("make the test's directory");
+    for cut in (10..=24).step_by(2) {
+        let (advice, judged) = behind_a_refused_first_commit(&dir, "keep", cut);
+        let kept = advice
+            .iter()
+            .any(|line| fields(line)[1..] == ["store.db-wal", "kept"]);
+        let evicted = advice.iter().any(|line| fields(line).contains(&"evicted"));
+        assert!(kept && !evicted, "cut {cut}: {advice:?}");
+        for (mask, line) in ADVISED.iter().zip(judged) {
+            assert!(line.starts_with("OK\t"), "cut {cut}, image {mask}: {line}");
+        }
+    }
+}

@@ -127,6 +127,21 @@
 //! underlying result. `w:other` writes the bytes at the offset one count below the call's offset, or one
 //! count above it for a call whose offset is smaller than the count, and returns the underlying result.
 //! `w:flip:K` writes the bytes with bit 1 of byte `K` inverted and returns the underlying result.
+//!
+//! A passed `posix_fadvise` with `POSIX_FADV_DONTNEED` on a tracked file writes the mark `evict.<id>` into the
+//! shadow directory. The next writable open, or read-only open of a file whose name ends in `-wal`, applies
+//! the mark: each system page without a dirty mark takes the durable copy's bytes, zeros past the copy's end,
+//! and the live length stays. `advice.log` holds one line for each mark and one for each application with
+//! the count of changed pages. With `SYNCFAULT_ADVICE` set to `keep`, the handler logs `kept` in `advice.log`
+//! and returns. A log opened read-only is rewritten through a second descriptor; closing it releases the
+//! process's record locks on the log.
+//!
+//! Each completed `flush` appends one tab-separated line to the shadow directory's `flush.log`.
+//!
+//! With `SYNCFAULT_FAIL_LENGTH` set to L, a sync call selected by `SYNCFAULT_FAIL_FILE` takes the fault only
+//! when its file holds at least L bytes. `REFUSED_AT` records the event count when a sync call takes the
+//! fault. With `SYNCFAULT_CUT_BEHIND` set to K > 0, the process exits after logging event `REFUSED_AT + K` as
+//! `CUT` and before executing its underlying call.
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
@@ -222,6 +237,12 @@ static AIMED: AtomicUsize = AtomicUsize::new(0);
 /// The descriptors this process opened with `O_DIRECT` on tracked files, each with its file's identity.
 static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
+static REFUSED_AT: AtomicUsize = AtomicUsize::new(0);
+
+fn number_of(name: &str) -> usize {
+    let text = std::env::var(name).unwrap_or_default();
+    text.parse().unwrap_or(0)
+}
 static TRUNCATIONS: AtomicUsize = AtomicUsize::new(0);
 static HEADERS: AtomicUsize = AtomicUsize::new(0);
 /// 0 until the process writes a log header; from then on, 1 plus its count of `pwrite` calls to tracked logs
@@ -420,12 +441,16 @@ impl Config {
             .unwrap_or_else(fatal("read the live length"))
             .len();
         let copy = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.shadow.join(format!("data/{fid}")))
             .unwrap_or_else(fatal("open the durable copy"));
         let mut buffer = vec![0_u8; 1 << 16];
+        let mut old = vec![0_u8; 1 << 16];
+        let (mut written, mut changed) = (0_u64, 0_u64);
+        let block = usize::try_from(BLOCK).unwrap_or(4096);
         for range in ranges.lines() {
             let mut bounds = range.split(' ').filter_map(|text| text.parse::<u64>().ok());
             let (Some(mut at), Some(end)) = (bounds.next(), bounds.next()) else {
@@ -440,6 +465,23 @@ impl Config {
                 if got == 0 {
                     break;
                 }
+                let mut have = 0;
+                while have < got {
+                    let more = copy
+                        .read_at(&mut old[have..got], at + have as u64)
+                        .unwrap_or_else(fatal("read the durable copy"));
+                    if more == 0 {
+                        break;
+                    }
+                    have += more;
+                }
+                for (index, piece) in buffer[..got].chunks(block).enumerate() {
+                    let from = index * block;
+                    let same =
+                        have >= from + piece.len() && old[from..from + piece.len()] == *piece;
+                    written += 1;
+                    changed += u64::from(!same);
+                }
                 copy.write_all_at(&buffer[..got], at)
                     .unwrap_or_else(fatal("write the durable copy"));
                 at += got as u64;
@@ -451,6 +493,12 @@ impl Config {
                 .unwrap_or_else(fatal("set the durable length"));
         }
         let _ = fs::remove_file(marks);
+        let (own, name) = (std::process::id(), descriptor_name(fd));
+        let (stood, number) = (stood.unwrap_or(0), EVENTS.load(Ordering::SeqCst));
+        self.append(
+            "flush.log",
+            &format!("{own}\t{number}\t{name}\t{written}\t{changed}\t{stood}\t{length}\n"),
+        );
     }
 }
 
@@ -527,7 +575,10 @@ fn event(fd: c_int, kind: &str, at: i64, count: u64) -> bool {
             return false;
         }
         let number = EVENTS.fetch_add(1, Ordering::SeqCst) + 1;
-        let cut = number == config.cut_event;
+        let refused = REFUSED_AT.load(Ordering::SeqCst);
+        let behind = number_of("SYNCFAULT_CUT_BEHIND");
+        let cut =
+            number == config.cut_event || (refused > 0 && behind > 0 && number == refused + behind);
         let failed = number == config.fail_event && matches!(kind, "ftruncate" | "pwrite");
         let (name, step) = (descriptor_name(fd), config.step());
         config.clock(kind, &name);
@@ -583,14 +634,23 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         let fault = match &config.fail_file {
             None => hit(config.fail),
             Some(suffix) => {
+                let long = || {
+                    let at_least = u64::try_from(number_of("SYNCFAULT_FAIL_LENGTH")).unwrap_or(0);
+                    let found = fs::metadata(format!("/proc/self/fd/{fd}"));
+                    at_least == 0 || found.is_ok_and(|found| found.len() >= at_least)
+                };
                 config.fail > 0
                     && number >= config.fail
                     && descriptor_name(fd).ends_with(suffix.as_str())
+                    && long()
                     && AIMED
                         .compare_exchange(0, number, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
             }
         };
+        if fault {
+            REFUSED_AT.store(EVENTS.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
         let from = match &config.fail_file {
             None => config.fail,
             Some(_) => AIMED.load(Ordering::SeqCst),
@@ -1705,8 +1765,138 @@ fn opened(
         if let (true, Some((dev, ino, false))) = (tracked, identity(fd)) {
             listed().push((fd, dev, ino));
         }
+        evict(fd, flags);
     }
     fd
+}
+
+type Advise = unsafe extern "C" fn(c_int, off_t, off_t, c_int) -> c_int;
+
+fn advised(fd: c_int, advice: c_int) {
+    if advice != libc::POSIX_FADV_DONTNEED {
+        return;
+    }
+    track(|config| {
+        let Some((fid, false)) = config.fid_of_fd(fd) else {
+            return;
+        };
+        let (own, name) = (std::process::id(), descriptor_name(fd));
+        if std::env::var("SYNCFAULT_ADVICE").as_deref() == Ok("keep") {
+            config.append("advice.log", &format!("{own}\t{name}\tkept\n"));
+            return;
+        }
+        fs::write(config.shadow.join(format!("evict.{fid}")), "")
+            .unwrap_or_else(fatal("write the eviction mark"));
+        config.append("advice.log", &format!("{own}\t{name}\tmarked\n"));
+    });
+}
+
+fn evict(fd: c_int, flags: c_int) {
+    track(|config| {
+        let Some((fid, false)) = config.fid_of_fd(fd) else {
+            return;
+        };
+        let mark = config.shadow.join(format!("evict.{fid}"));
+        if !mark.exists() {
+            return;
+        }
+        let name = descriptor_name(fd);
+        let second = if flags & libc::O_ACCMODE != libc::O_RDONLY {
+            None
+        } else if name.ends_with("-wal") {
+            let opened = OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/self/fd/{fd}"));
+            Some(opened.unwrap_or_else(fatal("open the log for the eviction")))
+        } else {
+            return;
+        };
+        let through = second.as_ref().map_or(fd, std::os::fd::AsRawFd::as_raw_fd);
+        let marks = fs::read_to_string(config.shadow.join(format!("dirty/{fid}")));
+        let dirty: Vec<(u64, u64)> = marks
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut bounds = line.split(' ').filter_map(|text| text.parse::<u64>().ok());
+                Some((bounds.next()?, bounds.next()?))
+            })
+            .collect();
+        let length = fs::metadata(format!("/proc/self/fd/{fd}"))
+            .unwrap_or_else(fatal("read the live length"))
+            .len();
+        let copy = fs::File::open(config.shadow.join(format!("data/{fid}"))).ok();
+        let span = usize::try_from(config.page).unwrap_or(4096);
+        let (mut held, mut live) = (vec![0_u8; span], vec![0_u8; span]);
+        let (mut at, mut changed) = (0_u64, 0_usize);
+        let write = real!("pwrite64", WriteAt);
+        while at < length {
+            let end = at.saturating_add(config.page).min(length);
+            let want = usize::try_from(end - at).unwrap_or(span);
+            let clean = !dirty.iter().any(|&(first, last)| first < end && at < last);
+            if clean {
+                held[..want].fill(0);
+                let mut have = 0;
+                while let Some(copy) = copy.as_ref().filter(|_| have < want) {
+                    let got = copy
+                        .read_at(&mut held[have..want], at + have as u64)
+                        .unwrap_or_else(fatal("read the durable copy"));
+                    if got == 0 {
+                        break;
+                    }
+                    have += got;
+                }
+                let got = read_through(fd, &mut live[..want], at)
+                    .unwrap_or_else(fatal("read a clean page"));
+                if got != want || live[..want] != held[..want] {
+                    let to = off_t::try_from(at).unwrap_or_else(fatal("a page's offset"));
+                    // SAFETY: `held` holds `want` readable bytes, and `through` stays open across the call.
+                    let done = unsafe { write(through, held.as_ptr().cast(), want, to) };
+                    assert!(
+                        usize::try_from(done) == Ok(want),
+                        "syncfault: the eviction wrote {done} of {want} bytes"
+                    );
+                    changed += 1;
+                }
+            }
+            at = end;
+        }
+        let _ = fs::remove_file(mark);
+        let own = std::process::id();
+        config.append(
+            "advice.log",
+            &format!("{own}\t{name}\tevicted\t{changed}\t{length}\n"),
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_fadvise(
+    fd: c_int,
+    at: off_t,
+    length: off_t,
+    advice: c_int,
+) -> c_int {
+    let call = real!("posix_fadvise", Advise);
+    let answer = unsafe { call(fd, at, length, advice) };
+    if answer == 0 {
+        advised(fd, advice);
+    }
+    answer
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_fadvise64(
+    fd: c_int,
+    at: off_t,
+    length: off_t,
+    advice: c_int,
+) -> c_int {
+    let call = real!("posix_fadvise64", Advise);
+    let answer = unsafe { call(fd, at, length, advice) };
+    if answer == 0 {
+        advised(fd, advice);
+    }
+    answer
 }
 
 type Open = unsafe extern "C" fn(*const c_char, c_int, c_uint) -> c_int;

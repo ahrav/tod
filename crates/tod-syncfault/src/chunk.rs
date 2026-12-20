@@ -93,6 +93,25 @@ fn append(spool: &IntakeSpool, kind: &EventKind, n: usize) -> Result<String, Str
     Ok(format!("A\t{}\t{key}\t{}\t{length}", at.get(), hex(&hash)))
 }
 
+/// `CHUNK_WAIT_FROM` selects the first zero-based step eligible to pause before a producer append or a batch's
+/// `N` line; the default is 0.
+fn stand(at: usize, mark: &str) {
+    let Some(path) = std::env::var_os("CHUNK_WAIT").map(PathBuf::from) else {
+        return;
+    };
+    if at < count("CHUNK_WAIT_FROM").unwrap_or(0) {
+        return;
+    }
+    let mut told = false;
+    while path.exists() {
+        if !told {
+            let _ = fs::write(path.with_extension(mark), "");
+            told = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// `produce` acts as a standalone producer with its own `IntakeSpool` handle.
 fn produce(root: &Path, record: &Path, count: usize) -> Result<(), String> {
     let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
@@ -101,6 +120,7 @@ fn produce(root: &Path, record: &Path, count: usize) -> Result<(), String> {
     let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
     let mut record = OpenOptions::new().create(true).append(true).open(record);
     for n in first()..first() + count {
+        stand(n - first(), "produced");
         let line = append(&spool, &kind, n)?;
         let file = record
             .as_mut()
@@ -302,6 +322,7 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
     service.stood = started.and_then(|started| positions(&started.opened));
     let mut next = first();
     for (index, &batch) in batches.iter().enumerate() {
+        stand(index, "served");
         line(format!("N\t{index}\t{}", numbered()));
         if reopen == Some(index) {
             service.restart(1)?;
