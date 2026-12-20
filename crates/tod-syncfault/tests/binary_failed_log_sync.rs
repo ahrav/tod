@@ -122,7 +122,7 @@ fn harness(command: &mut Command) -> String {
 /// The lines of a status print without the fields that hold the time of the call or an age at that time.
 fn state(out: &str) -> Vec<String> {
     let timed = |field: &&str| {
-        ["at_ms=", "_age_ms="]
+        ["at_ms=", "_age_ms=", "host_ms=", "store_ahead_ms="]
             .iter()
             .any(|name| field.starts_with(name) || field.contains(name))
             && !field.starts_with("paused_at_ms=")
