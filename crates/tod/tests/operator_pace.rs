@@ -6478,6 +6478,81 @@ fn a_word_that_a_signal_ends_while_its_client_runs_can_still_send_its_command() 
 }
 
 #[test]
+fn a_word_said_while_the_service_starts_ends_at_a_documented_line_until_the_listener_stands() {
+    let (case, held, celled) = (
+        Case::new("rise-root"),
+        Case::new("rise-side"),
+        Case::new("rise-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("rise: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    build(root, &side);
+    let late = knob("TOD_FWD_LATE_S", 2);
+    for name in [KEY, CHAIN, ANCHOR] {
+        let plan = format!("/bin/sleep {late}\nexec /bin/cat \"$dir/answer-$name\"\n");
+        side.put(&format!("plan-{name}"), &plan);
+    }
+    let names = front_names(CELL_DATA);
+    let halt = AtomicBool::new(false);
+    let (lines, began) = (side.lines(), Instant::now());
+    let process = Lives(Some(plain(root, &side)));
+    std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
+        std::thread::sleep(Duration::from_millis(knob("TOD_FWD_FIRST_MS", 400)));
+        let (mut last, mut up_at) = (String::new(), None);
+        loop {
+            let at = began.elapsed().as_millis();
+            let said = cell.word(
+                (root, &side),
+                &cell.client,
+                "/",
+                &names,
+                &["status", CELL_DATA],
+            );
+            let first = said.err.first().or(said.out.last()).cloned();
+            let told = format!("code={:?} {:?}", said.code, first.unwrap_or_default());
+            let shape: String = told.chars().filter(|each| !each.is_ascii_digit()).collect();
+            if shape != last {
+                println!("rise: {at} ms behind the spawn: tod status: {told}");
+                last = shape;
+            }
+            if side.lines() > lines && up_at.is_none() {
+                up_at = Some(began.elapsed());
+                println!("rise: the start line stood {at} ms behind the spawn or earlier");
+            }
+            let settled = up_at.is_some_and(|up| began.elapsed() > up + Duration::from_secs(1));
+            if settled || began.elapsed() > Duration::from_secs(60) {
+                assert_eq!(
+                    said.code,
+                    Some(0),
+                    "a status behind the start: {}",
+                    said.line()
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        halt.store(true, Ordering::SeqCst);
+        front.join().expect("the front ends");
+    });
+    process.end();
+    let rows = rows(root, &[]);
+    println!(
+        "rise: rows {}; left under the cell's scratch: {}",
+        rows.line(),
+        cell.left()
+    );
+    assert_eq!(cell.left(), 0, "a call leaves nothing under its scratch");
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+#[test]
 fn a_task_at_the_restart_bound_is_cancelled_by_the_binarys_word_through_the_front() {
     if !long_walk() {
         return;
