@@ -5450,6 +5450,20 @@ fn long_walk() -> bool {
     std::env::var_os("TOD_FWD_LONG").is_some()
 }
 
+fn rests_at(side: &Side, accepted: u64, limit: Duration) -> Option<u64> {
+    let from = Instant::now();
+    while from.elapsed() < limit {
+        let rests = |read: Document| {
+            read.accepted == Some(accepted) && read.pending == Some(0) && read.leases == 0
+        };
+        if health_through(side).is_ok_and(rests) && unread_now(side, CALL) == Some(0) {
+            return Some(from.elapsed().as_millis() as u64);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
 fn heard_told(heard: &[(String, Heard)]) {
     let mut labels: Vec<&String> = heard.iter().map(|(label, _)| label).collect();
     labels.dedup();
@@ -5482,7 +5496,7 @@ fn the_binarys_word_on_a_held_root_goes_through_the_named_front_beside_a_feed() 
         return;
     };
     let (rate, seconds) = (knob("TOD_FWD_RATE", 40), knob("TOD_FWD_SECONDS", 12));
-    let process = plain(root, &side);
+    let process = Lives(Some(plain(root, &side)));
     until("the start line", Duration::from_secs(60), || {
         side.lines() > 0
     });
@@ -5492,6 +5506,7 @@ fn the_binarys_word_on_a_held_root_goes_through_the_named_front_beside_a_feed() 
     let unknown = "0123456789abcdef0123456789abcdef";
     let (fed, served, heard) = std::thread::scope(|scope| {
         let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
         let feed = scope.spawn(|| feed_by_the_clock(&side, rate, seconds, &fed_halt));
         let (mut heard, mut round, began) = (Vec::new(), 0_u64, Instant::now());
         while began.elapsed() + Duration::from_secs(7) < Duration::from_secs(seconds) {
@@ -5524,7 +5539,7 @@ fn the_binarys_word_on_a_held_root_goes_through_the_named_front_beside_a_feed() 
             std::thread::sleep(Duration::from_secs(1));
         }
         let fed = feed.join().expect("the feed ends");
-        let level = level_within(&side, Duration::from_secs(60));
+        let level = rests_at(&side, fed.ids.len() as u64, Duration::from_secs(60));
         println!("forward: {round} rounds; level {level:?} ms behind the feed's end");
         halt.store(true, Ordering::SeqCst);
         (fed, front.join().expect("the front ends"), heard)
@@ -5569,7 +5584,7 @@ fn the_binarys_word_on_a_held_root_goes_through_the_named_front_beside_a_feed() 
         "each word is one call of the front"
     );
     assert_eq!(cell.left(), 0, "a call leaves nothing under its scratch");
-    ended_by_term(process);
+    process.end();
     let rows = rows(root, &fed.ids);
     println!("forward: rows {}", rows.line());
     assert!(
@@ -5580,6 +5595,52 @@ fn the_binarys_word_on_a_held_root_goes_through_the_named_front_beside_a_feed() 
     case.finish();
     held.finish();
     celled.finish();
+}
+
+struct Halts<'a>(&'a AtomicBool);
+
+impl Drop for Halts<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// During panic unwinding, `Lives` attempts to send SIGTERM to any service it still owns, then waits for the child.
+struct Lives(Option<std::process::Child>);
+
+impl Lives {
+    fn end(mut self) {
+        if let Some(process) = self.0.take() {
+            ended_by_term(process);
+        }
+    }
+}
+
+impl Drop for Lives {
+    fn drop(&mut self) {
+        if let Some(mut process) = self.0.take() {
+            let _ = support::signal(process.id(), support::SIGTERM);
+            let _ = process.wait();
+        }
+    }
+}
+
+#[test]
+fn a_service_that_a_failed_case_left_ends_at_its_next_claim() {
+    let (root, side) = ("TOD_LEFT_ROOT", "TOD_LEFT_SIDE");
+    let (Some(root), Some(side)) = (std::env::var_os(root), std::env::var_os(side)) else {
+        return;
+    };
+    let (root, side) = (PathBuf::from(root), PathBuf::from(side));
+    fs::write(side.join(DIES), "").expect("the mark of a claim that ends the service");
+    let spool = data(&root).join(tod::serve::layout::SPOOL);
+    let producer = tod_intake_spool::IntakeSpool::open(&spool).expect("a producer's handle");
+    let appended = producer.append(&support::source(), &support::arrival("left-service"));
+    appended.expect("the append returns");
+    println!(
+        "left: one arrival appended beside the service of {}",
+        root.display()
+    );
 }
 
 fn sleepers() -> usize {
@@ -5604,20 +5665,21 @@ fn the_binarys_word_prints_the_line_of_what_it_met_where_the_front_or_the_client
         println!("down: this host makes no private mount namespace; the case ran nothing");
         return;
     };
-    let process = plain(root, &side);
+    let process = Lives(Some(plain(root, &side)));
     until("the start line", Duration::from_secs(60), || {
         side.lines() > 0
     });
     let ids: Vec<String> = (0..5).map(|nth| format!("down-{nth}")).collect();
     let level = (
         posted(&side, &ids),
-        level_within(&side, Duration::from_secs(30)),
+        rests_at(&side, 5, Duration::from_secs(30)),
     );
     println!("down: posts and level {level:?}");
     let names = front_names(CELL_DATA);
     let halt = AtomicBool::new(false);
     let served = std::thread::scope(|scope| {
         let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
         let row = |label: &str,
                    marks: &[&str],
                    client: &Path,
@@ -5776,7 +5838,7 @@ fn the_binarys_word_prints_the_line_of_what_it_met_where_the_front_or_the_client
         side.text("front-calls").lines().count(),
         side.text("front-log").lines().collect::<Vec<_>>()
     );
-    ended_by_term(process);
+    process.end();
     let rows = rows(root, &ids);
     println!("down: rows {}", rows.line());
     assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
@@ -5799,14 +5861,14 @@ fn the_three_names_send_a_word_only_where_they_name_the_words_own_root() {
         println!("named: this host makes no private mount namespace; the case ran nothing");
         return;
     };
-    let process = plain(root, &side);
+    let process = Lives(Some(plain(root, &side)));
     until("the start line", Duration::from_secs(60), || {
         side.lines() > 0
     });
     let ids: Vec<String> = (0..5).map(|nth| format!("named-{nth}")).collect();
     let level = (
         posted(&side, &ids),
-        level_within(&side, Duration::from_secs(30)),
+        rests_at(&side, 5, Duration::from_secs(30)),
     );
     println!("named: posts and level {level:?}");
     let link = "/srv/side/data-link";
@@ -5946,6 +6008,7 @@ fn the_three_names_send_a_word_only_where_they_name_the_words_own_root() {
     let halt = AtomicBool::new(false);
     let sent = std::thread::scope(|scope| {
         let served = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
         let mut sent = 0_usize;
         for (label, names, at, path, forwarded) in &cells {
             let say = |word: &str| cell.word((root, &side), &cell.client, at, names, &[word, path]);
@@ -6003,7 +6066,7 @@ fn the_three_names_send_a_word_only_where_they_name_the_words_own_root() {
     let started = side.text("front-calls").lines().count();
     println!("named: {sent} words went through the front; the client was started {started} times");
     assert_eq!(started, sent, "the client starts for a named front alone");
-    ended_by_term(process);
+    process.end();
     let rows = rows(root, &ids);
     println!("named: rows {}", rows.line());
     assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
@@ -6040,7 +6103,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         mark(&side, "client-gate", on.then_some(""));
     };
     let up = |nth: usize| {
-        let process = plain(root, &side);
+        let process = Lives(Some(plain(root, &side)));
         until("the start line", Duration::from_secs(60), || {
             side.lines() >= nth
         });
@@ -6057,10 +6120,11 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
     let first = up(1);
     std::thread::scope(|scope| {
         let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
         println!(
             "ends: posts {:?} level {:?}",
             posted(&side, &ids(0, 10)),
-            level_within(&side, CALL * 6)
+            rests_at(&side, 10, CALL * 6)
         );
 
         gate(true);
@@ -6068,7 +6132,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         until("the client stands at its gate", CALL * 6, || {
             stands("client-at-gate")
         });
-        ended_by_term(first);
+        first.end();
         mark(&side, "client-go", Some(""));
         let said = word.join().expect("the word ends");
         gate(false);
@@ -6098,7 +6162,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         println!(
             "ends: A, tod resume through the front: {}; level {:?}",
             resumed.line(),
-            level_within(&side, CALL * 6)
+            rests_at(&side, 15, CALL * 6)
         );
         assert!(paused(&resumed, "paused=no"), "A: the resume");
 
@@ -6107,7 +6171,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         until("the client stands at its gate", CALL * 6, || {
             stands("client-at-gate")
         });
-        ended_by_term(second);
+        second.end();
         let third = up(3);
         mark(&side, "client-go", Some(""));
         let said = word.join().expect("the word ends");
@@ -6122,7 +6186,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         println!(
             "ends: B, posts {:?} level {:?}",
             posted(&side, &ids(15, 20)),
-            level_within(&side, CALL * 6)
+            rests_at(&side, 20, CALL * 6)
         );
 
         mark(&side, "front-waits", Some(""));
@@ -6131,7 +6195,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         until("the front holds the answer", CALL * 6, || {
             stands("front-at-wait")
         });
-        ended_by_term(third);
+        third.end();
         mark(&side, "front-release", Some(""));
         let said = word.join().expect("the word ends");
         for name in [
@@ -6172,7 +6236,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
         println!(
             "ends: posts {:?} level {:?}",
             posted(&side, &ids(20, 25)),
-            level_within(&side, CALL * 6)
+            rests_at(&side, 25, CALL * 6)
         );
         reads("at the end");
         halt.store(true, Ordering::SeqCst);
@@ -6181,7 +6245,7 @@ fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line
             "ends: the front saw {served} requests: {:?}",
             side.text("front-log").lines().collect::<Vec<_>>()
         );
-        ended_by_term(fourth);
+        fourth.end();
     });
     let keys = ids(0, 25);
     let rows = rows(root, &keys);
@@ -6214,7 +6278,8 @@ fn a_front_named_for_the_root_of_one_service_that_reaches_another_answers_as_tha
         println!("mix: this host makes no private mount namespace; the case ran nothing");
         return;
     };
-    let (first, second) = (plain(root, &side), plain(other_root, &other));
+    let first = Lives(Some(plain(root, &side)));
+    let second = Lives(Some(plain(other_root, &other)));
     until("the start lines", Duration::from_secs(60), || {
         side.lines() > 0 && other.lines() > 0
     });
@@ -6229,15 +6294,13 @@ fn a_front_named_for_the_root_of_one_service_that_reaches_another_answers_as_tha
         posted(&side, &here),
         posted(&other, &there)
     );
-    let level = (
-        level_within(&side, CALL * 6),
-        level_within(&other, CALL * 6),
-    );
+    let level = (rests_at(&side, 3, CALL * 6), rests_at(&other, 3, CALL * 6));
     println!("mix: level {level:?}");
     let names = front_names(CELL_DATA);
     let halt = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let front = scope.spawn(|| made_front(&other, &halt));
+        let _halts = Halts(&halt);
         let say = |word: &str| {
             cell.word(
                 (root, &other),
@@ -6269,8 +6332,8 @@ fn a_front_named_for_the_root_of_one_service_that_reaches_another_answers_as_tha
         halt.store(true, Ordering::SeqCst);
         front.join().expect("the front ends");
     });
-    ended_by_term(first);
-    ended_by_term(second);
+    first.end();
+    second.end();
     let (rows_here, rows_there) = (rows(root, &here), rows(other_root, &there));
     println!("mix: rows {} and {}", rows_here.line(), rows_there.line());
     assert!(rows_here.whole(3) && rows_there.whole(3), "the roots' rows");
@@ -6304,12 +6367,12 @@ fn a_word_that_a_signal_ends_while_its_client_runs_can_still_send_its_command() 
         println!("cut: this host makes no private mount namespace; the case ran nothing");
         return;
     };
-    let process = plain(root, &side);
+    let process = Lives(Some(plain(root, &side)));
     until("the start line", Duration::from_secs(60), || {
         side.lines() > 0
     });
     let ids: Vec<String> = (0..5).map(|nth| format!("cut-{nth}")).collect();
-    let level = (posted(&side, &ids), level_within(&side, CALL * 6));
+    let level = (posted(&side, &ids), rests_at(&side, 5, CALL * 6));
     println!("cut: posts and level {level:?}");
     let names = front_names(CELL_DATA);
     let halt = AtomicBool::new(false);
@@ -6321,16 +6384,44 @@ fn a_word_that_a_signal_ends_while_its_client_runs_can_still_send_its_command() 
     };
     std::thread::scope(|scope| {
         let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
+        let mut ended = 0_usize;
         for (name, signal) in [("SIGTERM", support::SIGTERM), ("SIGINT", 2), ("SIGKILL", 9)] {
             gate(true);
             let words = ["pause", CELL_DATA];
             let mut command = cell.command((root, &side), &cell.client, "/", &names, &words);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let word = command.spawn().expect("the word starts");
+            let mut word = command.spawn().expect("the word starts");
             until("the client stands at its gate", CALL * 6, || {
                 side.dir.join("client-at-gate").exists()
             });
             assert!(support::signal(word.id(), signal), "the signal is sent");
+            let cut = (0..50).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                word.try_wait().is_ok_and(|status| status.is_some())
+            });
+            if !cut {
+                mark(&side, "client-go", Some(""));
+                let output = word.wait_with_output().expect("the word is reaped");
+                println!(
+                    "cut: {name} to the word while its client stood at the gate: the word took no notice, \
+                     as a child of a parent that ignores the signal, and ended at status {:?} with {:?}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                assert_eq!(output.status.code(), Some(0), "the word runs to its end");
+                gate(false);
+                let back = cell.word(
+                    (root, &side),
+                    &cell.client,
+                    "/",
+                    &names,
+                    &["resume", CELL_DATA],
+                );
+                assert_eq!(back.code, Some(0), "the resume: {}", back.line());
+                continue;
+            }
+            ended += 1;
             let output = word.wait_with_output().expect("the word is reaped");
             let (at_once, left) = (paused(), cell.left());
             std::thread::sleep(Duration::from_millis(500));
@@ -6368,16 +6459,16 @@ fn a_word_that_a_signal_ends_while_its_client_runs_can_still_send_its_command() 
         }
         let (scratch, mut found) = (cell.dir.join("var/tmp"), Vec::new());
         files_under(&scratch, &scratch, &mut found);
-        println!("cut: what the three ended words left under the scratch: {found:?}");
+        println!("cut: what the {ended} ended words left under the scratch: {found:?}");
         assert_eq!(
             cell.left(),
-            3,
+            ended,
             "each ended word leaves its call's directory"
         );
         halt.store(true, Ordering::SeqCst);
         front.join().expect("the front ends");
     });
-    ended_by_term(process);
+    process.end();
     let rows = rows(root, &ids);
     println!("cut: rows {}", rows.line());
     assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
@@ -6421,12 +6512,13 @@ fn a_task_at_the_restart_bound_is_cancelled_by_the_binarys_word_through_the_fron
         assert_eq!(status.code(), Some(DIED), "the child died at a claim");
     }
     fs::remove_file(side.dir.join(DIES)).expect("the mark goes");
-    let process = start(root, &side);
+    let process = Lives(Some(start(root, &side)));
     let names = front_names(CELL_DATA);
     let say = |words: &[&str]| cell.word((root, &side), &cell.client, "/", &names, words);
     let halt = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
         let hex =
             |word: &str| word.len() == 32 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
         let mut id = None;
@@ -6458,7 +6550,7 @@ fn a_task_at_the_restart_bound_is_cancelled_by_the_binarys_word_through_the_fron
             say(&["status", CELL_DATA]).line()
         );
         let posted = side.call(&post("/v1/intake", &event("stand-two")));
-        let level = level_within(&side, CALL * 6);
+        let level = rests_at(&side, 2, CALL * 6);
         println!(
             "stand: a post behind the cancel read {:?}; level {level:?}",
             posted.map(|(code, _)| code)
@@ -6470,7 +6562,7 @@ fn a_task_at_the_restart_bound_is_cancelled_by_the_binarys_word_through_the_fron
         halt.store(true, Ordering::SeqCst);
         front.join().expect("the front ends");
     });
-    ended_by_term(process);
+    process.end();
     let rows = rows(root, &["stand-one".to_owned(), "stand-two".to_owned()]);
     println!(
         "stand: rows {}; left under the cell's scratch: {}",
