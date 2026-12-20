@@ -23,7 +23,6 @@ const AT: u64 = 1_700_000_000_000;
 const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
 const SCHEMA: &str =
     "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
-const OLD: [&str; 3] = ["BEGIN IMMEDIATE", META, SCHEMA];
 const DATA_VERSION: &str = "PRAGMA main.data_version";
 const SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
 const COMPARED: [&str; 5] = [
@@ -460,7 +459,7 @@ fn an_engine_error_of_each_update_is_a_fault_at_the_put() {
             .authorizer(Some(deny))
             .expect("install the authorizer");
         let handle = adopted(connection);
-        let found = put(&handle, Record::Event(record), 1, &OLD);
+        let found = put(&handle, Record::Event(record), 1, &COMPARED);
         let refused = (Err(CommitError::Unavailable), steps);
         assert_eq!(found, refused, "an update of {denied} denied");
         let fault = Some((Phase::Put, ErrorClass::Other, SQLITE_AUTH));
