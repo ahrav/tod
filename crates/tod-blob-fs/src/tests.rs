@@ -3883,12 +3883,12 @@ mod first_use {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use rusqlite::config::DbConfig;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use rusqlite::limits::Limit;
     use rusqlite::{Connection, OpenFlags};
     use tod_core::port_error::PortErrorKind;
@@ -4159,6 +4159,131 @@ mod first_use {
         connection
             .pragma_update(None, "wal_autocheckpoint", 77)
             .expect("set the automatic checkpoint's threshold");
+    }
+
+    const REFUSED: &str = "compare the log with the engine's index failed: other error, code 0";
+    const QUARANTINED: &str = "the handle is quarantined by its first fault: compare the log with the engine's index failed: other error, code 0";
+
+    type Stop = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    struct Watched {
+        dir: Scratch,
+        root: PathBuf,
+        at: CompartmentId,
+        path: PathBuf,
+        cut: usize,
+        store: FsBlobStore,
+        record: Arc<Mutex<Vec<String>>>,
+        stop: Stop,
+    }
+
+    fn watched(name: &str, draw: u128, configure: impl FnOnce(&mut Connection)) -> Watched {
+        let Peer {
+            dir,
+            root,
+            at,
+            path,
+            connection,
+            cut,
+        } = peer(name, draw, Durability::Full);
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the peer's close checkpoint");
+        drop(connection);
+        assert!(log_len(&path) > 0, "the peer's frames stay in the log");
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let stop: Stop = Arc::new(Mutex::new(None));
+        let (seen, armed) = (Arc::clone(&record), Arc::clone(&stop));
+        let store = open(&root);
+        let mut connection = open_file(&path).expect("open the handle's connection");
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                let entry = match context.action {
+                    AuthAction::Pragma {
+                        pragma_name,
+                        pragma_value,
+                    } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
+                        Some(pragma_value.unwrap_or_default().to_owned())
+                    }
+                    AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
+                    _ => None,
+                };
+                let begin = TransactionOperation::Begin;
+                if matches!(context.action, AuthAction::Transaction { operation } if operation == begin)
+                    && let Some(stop) = armed.lock().expect("lock the stop").take()
+                {
+                    stop();
+                }
+                seen.lock().expect("lock the record").extend(entry);
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        configure(&mut connection);
+        store.adopt(at, connection).expect("adopt the connection");
+        Watched {
+            dir,
+            root,
+            at,
+            path,
+            cut,
+            store,
+            record,
+            stop,
+        }
+    }
+
+    impl Watched {
+        fn arm(&self, stop: impl FnOnce() + Send + 'static) {
+            *self.stop.lock().expect("lock the stop") = Some(Box::new(stop));
+        }
+
+        fn taken(&self) -> Vec<String> {
+            std::mem::take(&mut *self.record.lock().expect("lock the record"))
+        }
+
+        fn device_copy(&self) -> Vec<u8> {
+            let mut log = fs::read(sidecar(&self.path, "-wal")).expect("read the log");
+            log[self.cut..].fill(0);
+            log
+        }
+    }
+
+    fn overwrite(path: &Path, bytes: &[u8]) {
+        File::options()
+            .write(true)
+            .open(sidecar(path, "-wal"))
+            .and_then(|log| log.write_all_at(bytes, 0))
+            .expect("write over the log");
+    }
+
+    fn refused(
+        watched: Watched,
+        error: &tod_core::port_error::PortError,
+        file: &[u8],
+        log: &[u8],
+    ) -> (Scratch, PathBuf, CompartmentId) {
+        let fault = crate::Fault {
+            step: "compare the log with the engine's index",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        assert_eq!((error.kind(), error.detail()), (PortErrorKind::Unavailable, REFUSED));
+        assert_eq!(watched.store.fault(), Some(fault));
+        assert_eq!(settings(&watched.store, watched.at).1, true, "the close checkpoint is held");
+        assert_eq!(watched.taken(), ["Begin", "Rollback"], "no checkpoint statement behind the stop");
+        let kept = [Some(file.to_vec()), Some(log.to_vec())];
+        assert!(snapshot(&watched.path) == kept, "the refused call copies nothing");
+        let Watched {
+            dir,
+            root,
+            at,
+            path,
+            store,
+            ..
+        } = watched;
+        drop(store);
+        assert!(snapshot(&path) == kept, "the handle's drop copies nothing");
+        (dir, root, at)
     }
 
     #[test]
@@ -5727,6 +5852,59 @@ mod first_use {
         unread("beside a file at the compartment's name");
         drop(store);
         dir.finish();
+    }
+
+    mod compares {
+        use super::*;
+
+        const C: &[u8] = b"the handle's payload C";
+
+        fn read(root: &Path, at: CompartmentId) -> [Option<Vec<u8>>; 4] {
+            let later = open(root);
+            let read = [STORED, A, B, C].map(|bytes| {
+                later
+                    .get(at, &ContentHash::of(bytes))
+                    .expect("the later handle reads")
+            });
+            drop(later);
+            read
+        }
+
+        #[test]
+        fn a_drop_ahead_of_the_steps_read_refuses_a_first_put() {
+            let watched = watched("a_drop_ahead_of_the_steps_read_at_a_put", 401, |_| {});
+            let copy = watched.device_copy();
+            let file = snapshot(&watched.path)[0].clone().expect("the file stands");
+            let (path, written) = (watched.path.clone(), copy.clone());
+            watched.arm(move || overwrite(&path, &written));
+            watched.taken();
+            let error = watched.store.put(watched.at, C).expect_err("the comparison refuses");
+            let get = watched.store.get(watched.at, &ContentHash::of(A));
+            assert_eq!(get.map_err(|error| error.detail().to_owned()), Err(QUARANTINED.to_owned()));
+            let (dir, root, at) = refused(watched, &error, &file, &copy);
+            assert_eq!(
+                read(&root, at),
+                [Some(STORED.to_vec()), Some(A.to_vec()), None, None],
+                "a later handle reads payloads 1 and 2"
+            );
+            dir.finish();
+        }
+
+        #[test]
+        fn with_no_drop_the_same_stop_answers_ok() {
+            let watched = watched("with_no_drop_the_same_stop_answers_ok", 402, |_| {});
+            watched.arm(|| {});
+            assert_eq!(watched.store.put(watched.at, B), Ok(ContentHash::of(B)));
+            assert_eq!(log_len(&watched.path), 0, "the first use empties the log");
+            let Watched { dir, root, at, store, .. } = watched;
+            drop(store);
+            assert_eq!(
+                read(&root, at),
+                [Some(STORED.to_vec()), Some(A.to_vec()), Some(B.to_vec()), None],
+                "a later handle reads every payload"
+            );
+            dir.finish();
+        }
     }
 
     mod passes {
