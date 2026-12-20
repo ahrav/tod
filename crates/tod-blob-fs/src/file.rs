@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,9 @@ use rusqlite::{
 };
 use tod_core::records::CompartmentId;
 
+use crate::build::private;
 use crate::root::OWNER_FILE;
+use crate::write::SMALLEST_FRAME;
 use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
@@ -41,6 +44,15 @@ const WRITES: &str = "check that the files write";
 const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
 const AUTOMATIC: &str = "turn the automatic checkpoint off";
+const OWNER: &str = "refuse a file of another owner";
+const USER: &str = "read this process's user";
+const LINKED: &str = "refuse a linked engine file";
+const LINKED_FILE: &str = "refuse a linked compartment's file";
+const SWEEP: &str = "remove a builder's private name";
+const LOG_LENGTH: &str = "check the log's length";
+/// `MAX_FRAMES` ends at the last frame of region 65,527, as `MAX_FRAMES` in `crates/tod-store-sqlite/src/lib.rs`
+/// and in `crates/tod-intake-spool/src/lib.rs` does.
+const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
@@ -179,34 +191,48 @@ impl FsBlobStore {
                 None => regular(&path)?.ok_or(OpenError::unsupported(ORPHANS))?,
             };
             let mut mode = file.permissions().mode();
-            let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, false);
-            let mut masked = Vec::new();
+            let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, Ok(()));
+            let (mut log, mut masked) = (None, Vec::new());
             for suffix in ENGINE_FILES {
                 if let Some(found) = regular(&sidecar(&path, suffix))? {
                     let bits = found.permissions().mode();
                     mode |= bits;
-                    linked |= found.nlink() > 1;
+                    linked = linked.and(single(&found));
                     journal |= suffix == "-journal";
+                    let unreadable = suffix == "-wal" && bits & 0o400 == 0;
+                    if suffix == "-wal" {
+                        log = Some((found.uid(), found.len()));
+                    }
                     if found.len() == 0 && bits & 0o777 != OWNER_FILE {
                         masked.push((sidecar(&path, suffix), found));
                     } else {
-                        protected |= bits & 0o200 == 0;
+                        protected |= bits & 0o200 == 0 || unreadable;
                     }
                 }
+            }
+            let user = run_user().map_err(OpenError::io(USER))?;
+            if file.uid() != user || log.is_some_and(|(owner, _)| owner != user) {
+                return Err(OpenError::unsupported(OWNER));
             }
             if mode & 0o077 != 0 {
                 return Err(OpenError::ModeBits);
             }
             self.bound.length(file.len())?;
+            if log.is_some_and(|(_, len)| len.saturating_sub(32) / SMALLEST_FRAME > MAX_FRAMES) {
+                return Err(OpenError::Failed {
+                    step: LOG_LENGTH,
+                    class: crate::ErrorClass::Other,
+                    code: 0,
+                });
+            }
             if journal {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
             }
             if protected {
                 return Err(OpenError::unsupported(WRITES));
             }
-            if linked {
-                return Err(OpenError::unsupported("refuse a linked engine file"));
-            }
+            linked?;
+            self.sweep(&path, &file)?;
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
@@ -281,11 +307,13 @@ impl FsBlobStore {
             return Err(OpenError::OtherFile);
         }
         if adopted {
-            self.bound.length(
-                fs::symlink_metadata(self.path(compartment))
-                    .map_err(OpenError::io(METADATA))?
-                    .len(),
-            )?;
+            let path = self.path(compartment);
+            let file = fs::symlink_metadata(&path).map_err(OpenError::io(METADATA))?;
+            if file.uid() != run_user().map_err(OpenError::io(USER))? {
+                return Err(OpenError::unsupported(OWNER));
+            }
+            self.bound.length(file.len())?;
+            self.sweep(&path, &file)?;
         }
         connection
             .set_db_config(STABLE_PLANS, true)
@@ -548,6 +576,97 @@ fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
         Ok(_) => Err(OpenError::NotRegularFile),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(OpenError::io(METADATA)(error)),
+    }
+}
+
+fn single(found: &Metadata) -> Result<(), OpenError> {
+    if found.nlink() > 1 {
+        Err(OpenError::unsupported(LINKED))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn log_entry(
+    path: &Path,
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<std::io::Result<File>, OpenError> {
+    let found = regular(path)?;
+    if let Some(found) = &found {
+        single(found)?;
+    }
+    let log = match open(path) {
+        Ok(log) => log,
+        Err(error) => {
+            let identity = |file: &Metadata| (file.dev(), file.ino());
+            if found.as_ref().map(identity) != regular(path)?.as_ref().map(identity) {
+                return Err(OpenError::NotRegularFile);
+            }
+            return Ok(Err(error));
+        }
+    };
+    let opened = match log.metadata() {
+        Ok(opened) => opened,
+        Err(error) => return Ok(Err(error)),
+    };
+    match found {
+        Some(found) if (found.dev(), found.ino()) == (opened.dev(), opened.ino()) => Ok(Ok(log)),
+        _ => Err(OpenError::NotRegularFile),
+    }
+}
+
+fn run_user() -> std::io::Result<u32> {
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+impl FsBlobStore {
+    pub(crate) fn leftovers(
+        &self,
+        path: &Path,
+        file: &Metadata,
+    ) -> Result<Vec<PathBuf>, OpenError> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(OpenError::io("read the root"))? {
+            let name = entry.map_err(OpenError::io("read the root"))?.file_name();
+            if !private(&name) {
+                continue;
+            }
+            let at = self.root.join(name);
+            match fs::symlink_metadata(&at) {
+                Ok(held) if (held.dev(), held.ino()) == (file.dev(), file.ino()) => found.push(at),
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(OpenError::io(METADATA)(error));
+                }
+                _ => {}
+            }
+        }
+        let count = u64::try_from(found.len()).unwrap_or(u64::MAX);
+        if file.nlink().saturating_sub(1) != count {
+            let again = fs::symlink_metadata(path).map_err(OpenError::io(METADATA))?;
+            let moved = (again.dev(), again.ino()) != (file.dev(), file.ino());
+            if moved || again.nlink().saturating_sub(1) != count {
+                return Err(OpenError::unsupported(LINKED_FILE));
+            }
+        }
+        Ok(found)
+    }
+
+    fn sweep(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
+        if file.nlink() <= 1 {
+            return Ok(());
+        }
+        for at in self.leftovers(path, file)? {
+            self.unlink(&at).map_err(OpenError::io(SWEEP))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unlink(&self, at: &Path) -> std::io::Result<()> {
+        match (self.remove)(at) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
     }
 }
 

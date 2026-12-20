@@ -20,7 +20,7 @@ use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 use crate::scratch::Scratch;
 
 const AT: u64 = 1_700_000_000_000;
-const INDEX_COLUMNS: [&str; 13] = [
+const INDEX_COLUMNS: [&str; 14] = [
     "delivery",
     "pending_source",
     "pending_since",
@@ -34,6 +34,7 @@ const INDEX_COLUMNS: [&str; 13] = [
     "wait_task",
     "claimable_from",
     "open_wait_deadline",
+    "pending_compartment",
 ];
 const COLUMNS_OF_OTHER_KINDS: [&str; 8] = [
     "open_wait_task",
@@ -271,10 +272,17 @@ fn a_put_under_a_version_runs_the_statements_of_the_row_it_meets() {
             vec![Step::Kept, Step::Version, Step::Full],
         ),
     ];
+    let mut kept_cells = None;
     for (name, record, held, answer, steps) in rows {
         assert_eq!(put(&handle, record, held), (answer, steps), "{name}");
         assert_eq!(fault_of(&handle.0), None, "{name}");
+        if name == "an event at the held version" {
+            kept_cells = Some(cells(&dir, &taken_key));
+        }
     }
+    let kept_delivery = ("delivery", blob(taken.delivery_id.to_bytes()));
+    let kept_put = Some((Value::Integer(2), vec![kept_delivery]));
+    assert_eq!(kept_cells, kept_put, "the cells behind the kept put");
     drop(handle);
     let retype = |from: &str, to: &str| {
         let connection = Connection::open(dir.join(FILE_NAME)).expect("open an editor");
@@ -347,6 +355,7 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
     let correlation = CorrelationId::mint(at(AT), 5).expect("a correlation id");
     let taken = event(6, deliveries[0].clone());
     let key = Key::Event(taken.id);
+    let compartment = blob(taken.compartment.scope().to_bytes());
     let twin = Record::Task(task(6));
     assert_eq!(twin.key().to_bytes(), key.to_bytes(), "one key's bytes");
     let mut bound = taken.clone();
@@ -367,6 +376,7 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
         ("delivery", blob(deliveries[0].to_bytes())),
         ("pending_source", blob(*b"source-a")),
         ("pending_since", since(AT)),
+        ("pending_compartment", compartment.clone()),
     ];
     assert_eq!(cells(&dir, &key), (Value::Integer(1), model), "the insert");
     let handle = traced(&dir);
@@ -379,6 +389,7 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
                 ("pending_since", since(AT + 7)),
                 ("pending_correlation", blob(correlation.to_bytes())),
                 ("pending_event_task", blob(owner.to_bytes())),
+                ("pending_compartment", compartment),
             ],
         ),
         (handled, vec![("delivery", blob(deliveries[2].to_bytes()))]),
