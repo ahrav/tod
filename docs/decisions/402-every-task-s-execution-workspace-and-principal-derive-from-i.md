@@ -19,7 +19,8 @@ through this one constructor.
   "Workspace" of this directory and the sandbox port's resource kind `ResourceKind::Workspace` are three other
   things that share the word.
 - **Principal.** The agent of a task's own scope, named by that scope's id. It is never the event's deliverer and
-  never the parent task.
+  never the parent task. The HTTPS listener's `Admission::principal` names a delivery's caller, a separate value
+  that no identity reads.
 - **Organization.** A set of workspaces. It is a contract with no stored form: no record holds an organization.
 - **Membership.** A relation of a principal to a workspace. It is a contract with no stored form: no record holds
   a membership.

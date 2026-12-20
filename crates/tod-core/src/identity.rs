@@ -13,18 +13,20 @@ use crate::records::{Scope, ScopeId};
 /// The execution workspace of a task, named by the id of the root scope that the task's scope chain ends at.
 /// [`Identity::of_chain`] constructs a `WorkspaceId` from the root of a resolved scope chain.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use tod_core::identity::WorkspaceId;
+/// use tod_core::records::ScopeId;
 ///
-/// let id: WorkspaceId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+/// let id: Option<WorkspaceId> = "0123456789abcdef0123456789abcdef".parse().ok();
 /// ```
 ///
 /// [`ScopeId`] parses the same text:
 ///
 /// ```
+/// use tod_core::identity::WorkspaceId;
 /// use tod_core::records::ScopeId;
 ///
-/// let id: ScopeId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+/// let id: Option<ScopeId> = "0123456789abcdef0123456789abcdef".parse().ok();
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(ScopeId);
@@ -32,18 +34,20 @@ pub struct WorkspaceId(ScopeId);
 /// The principal of a task, the agent of the task's own scope, named by that scope's id.
 /// [`Identity::of_chain`] constructs a `PrincipalId` from the first scope of a resolved scope chain.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use tod_core::identity::PrincipalId;
+/// use tod_core::records::ScopeId;
 ///
-/// let id: PrincipalId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+/// let id: Option<PrincipalId> = "0123456789abcdef0123456789abcdef".parse().ok();
 /// ```
 ///
 /// [`ScopeId`] parses the same text:
 ///
 /// ```
+/// use tod_core::identity::PrincipalId;
 /// use tod_core::records::ScopeId;
 ///
-/// let id: ScopeId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+/// let id: Option<ScopeId> = "0123456789abcdef0123456789abcdef".parse().ok();
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrincipalId(ScopeId);
@@ -79,18 +83,18 @@ impl Identity {
     /// id and the principal the first scope's id.
     #[must_use]
     pub fn of_chain<'a>(chain: impl IntoIterator<Item = &'a Scope>) -> Option<Self> {
-        let holds = |scope: &Scope| scope.is_well_formed() && scope.id != ScopeId::STORE;
+        let admissible = |scope: &Scope| scope.is_well_formed() && scope.id != ScopeId::STORE;
         let mut chain = chain.into_iter();
-        let first = chain.next().filter(|scope| holds(scope))?;
-        let mut root = first;
+        let first = chain.next().filter(|scope| admissible(scope))?;
+        let mut last = first;
         for next in chain {
-            if root.parent != Some(next.id) || !holds(next) {
+            if last.parent != Some(next.id) || !admissible(next) {
                 return None;
             }
-            root = next;
+            last = next;
         }
-        root.parent.is_none().then_some(Self {
-            workspace: WorkspaceId(root.id),
+        last.parent.is_none().then_some(Self {
+            workspace: WorkspaceId(last.id),
             principal: PrincipalId(first.id),
         })
     }
@@ -122,10 +126,8 @@ mod tests {
     const AT: Timestamp = Timestamp::from_millis(1);
 
     fn scope(draw: u128, parent: Option<&Scope>) -> Scope {
-        let (id, budget) = (
-            ScopeId::mint(AT, draw).unwrap(),
-            Budget::capped_at(Cost::from_billionths(1)),
-        );
+        let id = ScopeId::mint(AT, draw).unwrap();
+        let budget = Budget::capped_at(Cost::from_billionths(1));
         let mut scope = Scope::new(id, Authority::empty(), budget, CompartmentId::of(id), AT);
         scope.parent = parent.map(|parent| parent.id);
         scope
@@ -148,14 +150,12 @@ mod tests {
     #[test]
     fn a_chain_names_its_root_and_its_first_scope() {
         let [r, c, g] = tree();
-        assert_eq!(pair([&r]), Some((r.id, r.id)));
+        assert_eq!(pair([&r]), Some((r.id, r.id)), "ID-1 row 1");
         let alone = Identity::of_chain([&r]).unwrap();
-        assert_eq!(
-            alone.workspace().scope().to_bytes(),
-            alone.principal().scope().to_bytes()
-        );
-        assert_eq!(pair([&c, &r]), Some((r.id, c.id)));
-        assert_eq!(pair([&g, &c, &r]), Some((r.id, g.id)));
+        let bytes = |identity: Identity| identity.workspace().scope().to_bytes();
+        assert_eq!(bytes(alone), alone.principal().scope().to_bytes());
+        assert_eq!(pair([&c, &r]), Some((r.id, c.id)), "ID-1 row 2");
+        assert_eq!(pair([&g, &c, &r]), Some((r.id, g.id)), "ID-1 row 3");
         let mut changed = [g.clone(), c.clone(), r.clone()];
         for scope in &mut changed {
             scope.name = ScopeName::new("renamed").unwrap();
@@ -170,18 +170,14 @@ mod tests {
             scope.created_at = Timestamp::from_millis(9);
         }
         let handed = changed.clone();
-        assert_eq!(pair(&changed), Some((r.id, g.id)));
+        assert_eq!(pair(&changed), Some((r.id, g.id)), "ID-1 row 4");
         assert_eq!(changed, handed);
         derives::<WorkspaceId>();
         derives::<PrincipalId>();
         derives::<Identity>();
         let identity = Identity::of_chain([&c, &r]).unwrap();
-        let (workspace, principal) = (identity.workspace().scope(), identity.principal().scope());
-        assert_eq!((workspace, principal), (r.id, c.id));
-        assert_eq!(
-            (workspace.to_bytes(), principal.to_bytes()),
-            (r.id.to_bytes(), c.id.to_bytes())
-        );
+        assert_eq!(bytes(identity), r.id.to_bytes());
+        assert_eq!(identity.principal().scope().to_bytes(), c.id.to_bytes());
         assert_eq!(Identity::of_chain([&c, &r]), Some(identity));
         assert_ne!(Identity::of_chain([&g, &c, &r]), Some(identity));
     }
@@ -190,14 +186,17 @@ mod tests {
     fn a_chain_that_breaks_one_rule_names_nothing() {
         let [r, c, g] = tree();
         let store = Scope::store(AT);
-        let mut first = c.clone();
-        first.scope = r.id;
-        let chains: [(&str, Vec<&Scope>); 5] = [
+        let (mut first, mut root) = (c.clone(), r.clone());
+        (first.scope, root.scope) = (r.id, c.id);
+        let under_store = scope(4, Some(&store));
+        let chains: [(&str, Vec<&Scope>); 7] = [
             ("an empty chain", vec![]),
             ("a last scope with a parent", vec![&c]),
             ("a broken link", vec![&g, &r]),
             ("an ill-formed first scope", vec![&first, &r]),
+            ("an ill-formed root", vec![&c, &root]),
             ("the store's scope", vec![&store]),
+            ("the store's scope as a parent", vec![&under_store, &store]),
         ];
         for (rule, chain) in chains {
             assert_eq!(Identity::of_chain(chain), None, "{rule}");

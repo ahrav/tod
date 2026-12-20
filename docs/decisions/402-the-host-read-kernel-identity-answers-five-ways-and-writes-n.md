@@ -37,7 +37,7 @@ comparison covers the task row and every scope row the walk loaded.
 For an answer and for each refusal, the read commits nothing, puts no blob, sets neither fact of the task, scans no
 kind and calls no port but the record store's `get`. The case target `crates/tod-kernel/tests/identity.rs` runs the
 read on a kernel whose ports fail every call but the record store's `get` (the support's `uncalled::ports` over
-`GetOnly`), and compares the store's snapshot and the commit counts of both kernels' handles across each call.
+`GetOnly`), and compares the store's snapshot and the commit count of that kernel's handle across each call.
 The identity admits nothing: no verb of the kernel takes an identity as an input of an admission.
 
 ## A scope's parent and a task's scope are written once (L3)

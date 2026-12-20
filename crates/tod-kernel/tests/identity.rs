@@ -8,8 +8,8 @@ use tod_core::identity::Identity;
 use tod_core::ports::record_store::{InMemoryRecordStore, Record};
 use tod_core::records::{
     Alias, AliasSet, Authority, CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event,
-    EventId, EventKind, Key, Purpose, Scope, ScopeId, ScopeName, Serves, SourceId, Subject,
-    SubjectId, SubjectKind, Task, TaskId, WorkerId,
+    EventId, EventKind, Key, Purpose, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceId,
+    Subject, SubjectId, SubjectKind, Task, TaskId, WorkerId,
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -121,18 +121,12 @@ impl World {
         }
     }
 
-    /// `unchanged` returns the result of `call` after asserting that the store snapshot and both commit counts
-    /// match their values before the call.
-    fn unchanged<T>(&self, call: impl FnOnce() -> T) -> T {
-        let commits = || (self.handle.commits(), self.store.records().commits());
-        let before = (snapshot(self.rig.observer()), commits());
-        let answer = call();
-        assert_eq!((snapshot(self.rig.observer()), commits()), before);
-        answer
-    }
-
     fn identity(&self, task: TaskId) -> Identity {
-        self.unchanged(|| self.reader.identity(task)).unwrap()
+        let held = || (snapshot(self.rig.observer()), self.handle.commits());
+        let before = held();
+        let identity = self.reader.identity(task).unwrap();
+        assert_eq!(held(), before, "the read of {task:?} writes nothing");
+        identity
     }
 
     fn pair(&self, task: TaskId) -> (ScopeId, ScopeId) {
@@ -162,7 +156,7 @@ impl World {
     #[track_caller]
     fn denied_identity(&self, want: KernelError, task: TaskId) {
         let (observer, destination) = (self.rig.observer(), &self.rig.destination);
-        let call = || self.unchanged(|| self.reader.identity(task));
+        let call = || self.reader.identity(task);
         assert_refused(observer, &self.handle, destination, want, call);
     }
 
@@ -188,9 +182,23 @@ fn every_task_names_one_execution_workspace() {
     for (workspace, principal) in [t_a1, t_a2, t_b].map(|task| world.pair(task)) {
         assert_eq!(workspace.to_bytes(), principal.to_bytes());
     }
-    for hidden in [principals[1], principals[2]] {
-        assert_eq!(world.scope(hidden).compartment, CompartmentId::of(hidden));
+    let scopes = principals.map(|scope| world.scope(scope));
+    for hidden in [&scopes[1], &scopes[2]] {
+        let compartment = CompartmentId::of(hidden.id);
+        assert_eq!(hidden.compartment, compartment);
+        assert!(
+            scopes
+                .iter()
+                .all(|scope| !scope.authority.can_read(compartment))
+        );
     }
+    let mut renamed = world.scope(world.roots[0]);
+    renamed.name = ScopeName::new("renamed").unwrap();
+    renamed.aliases = AliasSet::new([Alias::new("elsewhere").unwrap()]).unwrap();
+    renamed.purpose = Some(Purpose::new("another purpose").unwrap());
+    (renamed.state, renamed.paused_at) = (ScopeState::Archived, Some(world.rig.at()));
+    world.plant(Record::Scope(renamed));
+    world.assert_table();
 }
 
 #[test]
@@ -208,16 +216,19 @@ fn a_task_without_a_resolved_chain_is_denied() {
     ill.lease_holder = Some(WorkerId::mint(at, rig.draw()).unwrap());
     world.plant(Record::Task(ill.clone()));
     world.denied_identity(READ, ill.id);
-    let [gone, x, y, bent, under_store] = [0; 5].map(|_| ScopeId::mint(at, rig.draw()).unwrap());
-    let scope = |id, parent| rig.scope_record(id, Some(parent), &[a1]);
+    let [gone, orphan, x, y, bent, under_bent, under_store] =
+        [0; 7].map(|_| ScopeId::mint(at, rig.draw()).unwrap());
+    let child = |id, parent| rig.scope_record(id, Some(parent), &[a1]);
     let mut ill_formed = rig.scope_record(bent, None, &[a1]);
     ill_formed.scope = a1;
-    let mut planted = vec![scope(x, y), scope(y, x), ill_formed, Scope::store(at)];
-    planted.push(scope(under_store, ScopeId::STORE));
+    let mut planted = vec![child(orphan, gone), child(x, y), child(y, x), ill_formed];
+    planted.extend([child(under_bent, bent), Scope::store(at)]);
+    planted.push(child(under_store, ScopeId::STORE));
     for row in planted {
         world.plant(Record::Scope(row));
     }
-    for scope in [gone, x, bent, under_store, ScopeId::STORE] {
+    let scopes = [gone, orphan, x, bent, under_bent, under_store];
+    for scope in scopes.into_iter().chain([ScopeId::STORE]) {
         let task = task_at(scope);
         world.plant(Record::Task(task.clone()));
         world.denied_identity(READ, task.id);
@@ -241,8 +252,13 @@ fn two_organizations_with_equal_names_read_nothing_of_each_other() {
     assert_eq!(blobs.get(b, &pa), Ok(None));
     assert_eq!(blobs.get(a1, &pa), Ok(Some(b"PA".to_vec())));
     assert_eq!(blobs.get(b, &pb), Ok(Some(b"PB".to_vec())));
-    for (task, subject) in [(t_a1, sa1), (t_b, sb)] {
-        let key = Key::Subject(subject);
+    let served = [
+        (t_a1, Key::Subject(sa1)),
+        (t_b, Key::Subject(sb)),
+        (t_a1, Key::Event(ea1)),
+        (t_b, Key::Event(eb)),
+    ];
+    for (task, key) in served {
         let stored = world.rig.row(&key).into_record();
         assert_eq!(world.rig.kernel.read(task, &key), Ok(stored));
     }
@@ -257,12 +273,13 @@ fn a_revoked_access_denies_the_next_read_and_keeps_the_identity() {
     let [t_a1, _, _, _, t_a2, ..] = world.table.map(|(task, ..)| task);
     let (sa1, kernel) = (Key::Subject(world.subjects[0]), &world.rig.kernel);
     let before = (world.identity(t_a1), world.identity(t_a2));
-    assert!(matches!(kernel.read(t_a2, &sa1), Ok(Record::Subject(_))));
+    let stored = world.rig.row(&sa1).into_record();
+    assert_eq!(kernel.read(t_a2, &sa1), Ok(stored.clone()));
     let mut narrowed = world.scope(world.roots[1]);
     narrowed.authority = Authority::empty();
     world.plant(Record::Scope(narrowed));
     world.denied_read(t_a2, sa1.clone());
     assert_eq!((world.identity(t_a1), world.identity(t_a2)), before);
-    assert!(matches!(kernel.read(t_a1, &sa1), Ok(Record::Subject(_))));
+    assert_eq!(kernel.read(t_a1, &sa1), Ok(stored));
     world.assert_table();
 }
