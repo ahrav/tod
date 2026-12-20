@@ -33,6 +33,62 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 /// The engine files that can stand beside a database file: the log, its index and a rollback journal.
 const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// `LISTED` caps the file size in bytes eligible for content capture by `listing`.
+const LISTED: u64 = 1 << 20;
+
+pub type Entry = (
+    std::ffi::OsString,
+    char,
+    u32,
+    u64,
+    u64,
+    u64,
+    u64,
+    Option<Vec<u8>>,
+);
+
+/// `listing` returns the entries of `dir` in name order and records each symbolic link's own metadata. It
+/// captures the bytes of a regular file of at most `LISTED` bytes whose mode holds the owner's read bit.
+pub fn listing(dir: &Path) -> Vec<Entry> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut entries: Vec<Entry> = fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("list {dir:?}: {error}"))
+        .map(|entry| {
+            let path = entry.expect("read an entry").path();
+            let found = fs::symlink_metadata(&path).expect("read an entry's metadata");
+            let kind = found.file_type();
+            let kind = [
+                (kind.is_file(), 'f'),
+                (kind.is_dir(), 'd'),
+                (kind.is_symlink(), 'l'),
+                (kind.is_fifo(), 'p'),
+                (kind.is_char_device(), 'c'),
+                (kind.is_block_device(), 'b'),
+                (kind.is_socket(), 's'),
+            ]
+            .into_iter()
+            .find_map(|(is, kind)| is.then_some(kind))
+            .unwrap_or('?');
+            let readable = kind == 'f' && found.len() <= LISTED && found.mode() & 0o400 != 0;
+            let bytes = readable.then(|| fs::read(&path).expect("read a listed file"));
+            let name = path.file_name().expect("an entry's name").to_owned();
+            let (mode, links, inode) = (found.mode(), found.nlink(), found.ino());
+            (
+                name,
+                kind,
+                mode,
+                links,
+                inode,
+                found.len(),
+                found.blocks(),
+                bytes,
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
 pub struct Scratch {
     dir: PathBuf,
     identity: (u64, u64),

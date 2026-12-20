@@ -4855,6 +4855,8 @@ fn completion(rig: &Rig, key: &str, shared: CorrelationId, bound: Option<TaskId>
     let delivery = DeliveryId::new(rig.source.clone(), DeliveryKey::new(key).unwrap());
     let (kind, hash) = (EventKind::new("build").unwrap(), ContentHash::of(b"x"));
     let compartment = CompartmentId::of(rig.scope);
+    let stored = rig.ports.ports().blob_store.put(compartment, b"x").unwrap();
+    assert_eq!(stored, hash);
     let mut event = Event::new(id, delivery, kind, hash, rig.scope, compartment, rig.at());
     (event.correlation_id, event.task) = (Some(shared), bound);
     rig.put(Record::Event(event));
@@ -4975,6 +4977,205 @@ fn health_reads_again_when_its_verdict_changes_after_the_summary_read() {
         (HealthState::Stale, 0, None),
         "the stale verdict stands beside the summary of its own instant"
     );
+}
+
+/// The event's `payload_hash` points to a missing blob.
+fn lost_completion(rig: &Rig, key: &str, shared: CorrelationId, bound: Option<TaskId>) -> EventId {
+    let id = completion(rig, key, shared, bound);
+    let mut event = rig.event(id);
+    event.payload_hash = ContentHash::of(b"bytes of a missing blob");
+    rig.put(Record::Event(event));
+    id
+}
+
+#[test]
+fn a_wait_born_completed_beside_a_lost_payload_answers_payload_missing_and_commits_nothing() {
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("goal");
+        let shared = rig.correlation();
+        let event = lost_completion(&rig, "lost", shared, None);
+        let row = rig.row(&Key::Event(event));
+        let before = snapshot(rig.observer());
+        let request = wait_on(shared, START + 50);
+        if by_step {
+            let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+            let answer = rig.kernel.commit_step(&lease, step);
+            assert_eq!(answer, Err(KernelError::PayloadMissing));
+        } else {
+            let answer = rig.kernel.register_wait(&lease, request);
+            assert_eq!(answer, Err(KernelError::PayloadMissing));
+        }
+        assert_eq!(snapshot(rig.observer()), before, "by step: {by_step}");
+        let stored = rig.observer().get(&Key::Wait(shared)).unwrap();
+        assert_eq!(
+            stored.map(|wait| wait.version()),
+            None,
+            "by step: {by_step}"
+        );
+        assert_eq!(rig.row(&Key::Event(event)), row, "by step: {by_step}");
+        assert_eq!(rig.event_status(event), EventStatus::Pending);
+    }
+}
+
+#[test]
+fn an_event_that_stands_handled_moves_with_no_read_of_its_payload() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let mut ports: Ports = rig.ports.worker().ports();
+    let blobs = Counted::under(&mut ports);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let handled = |key: &str, shared: CorrelationId, bound: Option<TaskId>| {
+        let id = lost_completion(&rig, key, shared, bound);
+        let mut event = rig.event(id);
+        event.status = EventStatus::Handled;
+        rig.put(Record::Event(event));
+        id
+    };
+    let gets = || blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+
+    let listed = handled("listed", rig.correlation(), Some(lease.task));
+    let own = wait_on(rig.correlation(), START + 50);
+    let step = Step::new(vec![listed], vec![own], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(gets(), 0, "the listed event stands handled");
+
+    let shared = rig.correlation();
+    let request = wait_on(shared, START + 50);
+    assert_eq!(kernel.register_wait(&lease, request), Ok(WaitState::Open));
+    let unbound = handled("unbound", shared, None);
+    let settled = kernel.settle_wait(shared, Settlement::Completion(unbound));
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    assert_eq!(gets(), 0, "the completion stands handled");
+    assert_eq!(rig.wait(shared).state, WaitState::Completed);
+    let bound = rig.event(unbound);
+    assert_eq!(
+        (bound.status, bound.task),
+        (EventStatus::Handled, Some(lease.task))
+    );
+
+    let late = lost_completion(&rig, "late", shared, None);
+    let row = rig.row(&Key::Event(late));
+    let offered = kernel.settle_wait(shared, Settlement::Completion(late));
+    assert_eq!(offered, Err(KernelError::PayloadMissing));
+    assert_eq!(
+        gets(),
+        1,
+        "a pending completion of the settled wait is read"
+    );
+    assert_eq!(rig.row(&Key::Event(late)), row);
+
+    let other = rig.leased_task("other").task;
+    let foreign = lost_completion(&rig, "foreign", rig.correlation(), Some(other));
+    let before = snapshot(rig.observer());
+    let step = Step::new(vec![foreign], vec![], vec![], StepEnd::Continue);
+    assert_eq!(
+        kernel.commit_step(&lease, step),
+        Err(KernelError::WrongTask)
+    );
+    assert_eq!(gets(), 1, "an event of another task is refused unread");
+    assert_eq!(snapshot(rig.observer()), before);
+
+    let open = rig.correlation();
+    let request = wait_on(open, START + 50);
+    assert_eq!(kernel.register_wait(&lease, request), Ok(WaitState::Open));
+    let beside = lost_completion(&rig, "beside", open, Some(lease.task));
+    let before = snapshot(rig.observer());
+    let step = Step::new(vec![beside], vec![], vec![], StepEnd::Continue);
+    let answer = kernel.commit_step(&lease, step);
+    assert_eq!(answer, Err(KernelError::IllegalTransition));
+    assert_eq!(
+        gets(),
+        1,
+        "a completion beside its open wait is refused unread"
+    );
+    assert_eq!(snapshot(rig.observer()), before);
+}
+
+#[test]
+fn each_whole_move_of_a_pending_event_reads_its_payload_once() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let mut ports: Ports = rig.ports.worker().ports();
+    let blobs = Counted::under(&mut ports);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let gets = || blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let wait = |shared: CorrelationId| wait_on(shared, START + 50);
+
+    let listed = rig.take_in(arrival("listed").with_task(lease.task));
+    let own = wait(rig.correlation());
+    let step = Step::new(vec![listed], vec![own], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(gets(), 1, "a step's handled list");
+
+    let early = rig.correlation();
+    let registered = completion(&rig, "registered", early, None);
+    let answer = kernel.register_wait(&lease, wait(early));
+    assert_eq!(answer, Ok(WaitState::Completed));
+    assert_eq!(gets(), 2, "a registration born completed");
+
+    let born = rig.correlation();
+    let both = completion(&rig, "both", born, None);
+    let step = Step::new(vec![both], vec![wait(born)], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(gets(), 3, "a step that lists its new wait's completion");
+
+    let open = rig.correlation();
+    let answer = kernel.register_wait(&lease, wait(open));
+    assert_eq!(answer, Ok(WaitState::Open));
+    let late = completion(&rig, "late", open, None);
+    let settled = kernel.settle_wait(open, Settlement::Completion(late));
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    assert_eq!(gets(), 4, "a settlement");
+
+    for (event, shared) in [(registered, early), (both, born), (late, open)] {
+        assert_eq!(rig.event_status(event), EventStatus::Handled);
+        assert_eq!(rig.wait(shared).state, WaitState::Completed);
+    }
+    assert_eq!(rig.event_status(listed), EventStatus::Handled);
+}
+
+#[test]
+fn a_step_that_lists_a_lost_payload_answers_payload_missing_from_its_first_plan() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let mut ports: Ports = rig.ports.worker().ports();
+    let blobs = Counted::under(&mut ports);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let gets = || blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let missing = Err(KernelError::PayloadMissing);
+
+    let alone = rig.take_in(arrival("alone").with_task(lease.task));
+    let mut event = rig.event(alone);
+    event.payload_hash = ContentHash::of(b"bytes of a missing blob");
+    rig.put(Record::Event(event));
+    let before = snapshot(rig.observer());
+    let step = Step::new(vec![alone], vec![], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), missing);
+    assert_eq!(gets(), 1, "a step that names no continuation reads first");
+    assert_eq!(snapshot(rig.observer()), before);
+
+    let (same, _) = rig.task(lease.task);
+    blobs.on_get(peer_put(&rig, Record::Task(same)));
+    let step = Step::new(vec![alone], vec![], vec![], StepEnd::Finish);
+    assert_eq!(kernel.commit_step(&lease, step), missing);
+    let ran = blobs.hooks_ran.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((gets(), ran), (2, 1), "one plan behind a moved task row");
+    assert_eq!(rig.event_status(alone), EventStatus::Pending);
+
+    let shared = rig.correlation();
+    let request = wait_on(shared, START + 50);
+    assert_eq!(kernel.register_wait(&lease, request), Ok(WaitState::Open));
+    let whole = completion(&rig, "whole", shared, None);
+    let settled = kernel.settle_wait(shared, Settlement::Completion(whole));
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    let second = lost_completion(&rig, "second", shared, Some(lease.task));
+    let before = snapshot(rig.observer());
+    let own = wait_on(rig.correlation(), START + 50);
+    let step = Step::new(vec![second], vec![own], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), missing);
+    assert_eq!(gets(), 4, "a completion beside its settled wait is read");
+    assert_eq!(snapshot(rig.observer()), before);
 }
 
 #[test]
@@ -6886,6 +7087,71 @@ fn an_unchanged_request_answers_under_the_task_version_it_read() {
     let reads = store.reads(&Key::Task(lease.task));
     assert_eq!(reads, 4, "each of two plans reads the task and checks it");
     assert_eq!(store.commit_attempts(), vec![], "no commit attempt");
+}
+
+#[test]
+fn a_refused_request_checks_its_lease_again_after_a_peer_claims_the_task() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let waits = vec![wait_on(correlation, START + 50)];
+    let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()));
+    let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+    rig.ports.record_store().set(past);
+    let timeout = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+    assert_eq!(timeout, Ok(SettleOutcome::Settled));
+    let (pending, _) = rig.task(lease.task);
+    assert_eq!(pending.state, TaskState::Pending);
+    assert_eq!(pending.fencing_token, lease.token);
+    let request = comment(b"x");
+    let (kind, destination) = (&request.kind, &request.destination);
+    let id = OperationId::derive(
+        pending.compartment,
+        pending.id,
+        pending.serves,
+        kind,
+        destination,
+    );
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let (peer, task, successor) = (rig.other_worker(), lease.task, lease.token.successor());
+    store.before_get(Key::Operation(id), move || {
+        assert_eq!(
+            peer.claim(task).map(|taken| Some(taken.token)),
+            Ok(successor)
+        );
+    });
+    let answer = kernel.request_effect(&lease, request);
+    assert_eq!(answer, Err(KernelError::LeaseLost));
+    assert_eq!(
+        store.ran().before_get,
+        1,
+        "the peer claimed inside the call"
+    );
+    assert_eq!(
+        store.reads(&Key::Task(task)),
+        3,
+        "two lease reads and a check"
+    );
+    assert_eq!(
+        store.gets(),
+        vec![
+            Key::Task(task),
+            Key::Operation(id),
+            Key::Task(task),
+            Key::Task(task)
+        ],
+        "the second plan ends at its lease read"
+    );
+    assert_eq!(
+        store.commit_attempts(),
+        vec![Err(CommitError::Fenced(task))]
+    );
+    let (taken, _) = rig.task(task);
+    assert_eq!(taken.state, TaskState::Running);
+    assert_eq!(Some(taken.fencing_token), successor);
+    assert_eq!(rig.observer().get(&Key::Operation(id)), Ok(None));
 }
 
 struct Capped {
