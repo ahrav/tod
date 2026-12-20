@@ -9876,9 +9876,11 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
         for state in states.split(',') {
             let id = format!("reader-{name}-{state}");
             let good = one_arrival(root, &side, &id, &mut ids);
-            let word = (state == "status").then(|| word_on(root, "status", None));
-            if let Some(word) = word {
-                println!("{label}: reader={name} state={state} ahead of the reader: {word}");
+            let word = (state == "status").then(|| timed_status(root));
+            if let Some((took, word)) = word {
+                println!(
+                    "{label}: reader={name} state={state} ahead of the reader: took_ms={took} {word}"
+                );
             }
             let logs = log_bytes(root);
             if state == "cold" {
