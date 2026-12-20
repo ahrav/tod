@@ -4390,7 +4390,7 @@ mod sv_27_the_start_line_follows_the_settled_start {
             marks,
             [
                 "starting 0 health.json",
-                "stepped 1 client,data,health.json"
+                "stepped 1 client,data,health.json,health.json.next"
             ],
             "the descriptors on the random device and the names of var/tod: {out}"
         );
