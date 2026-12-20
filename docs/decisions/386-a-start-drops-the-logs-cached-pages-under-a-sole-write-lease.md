@@ -11,12 +11,15 @@ intake (#53).
 
 The step and its callers. A start is one run of `setup::set_up` or of one of the four words, from the root's lock
 to the opened stores. The step runs once for a start, in the process that holds the root's lock, behind the
-start's checks by name and ahead of the open of every store. `setup::open` runs it between the check of the
-compartments' owners and `stores::open_on`, over `stores::main_files(data)` and then the spool's main file, and
-maps an error that carries the spool's main file to `Reason::Spool` and every other to `Reason::Stores`. `leased`
-of `crates/tod/src/main.rs` runs it between `stores::lock` and `stores::open`, over `stores::main_files(root)`, and
-maps its error to `Exit::Failed`, as it maps the open's. The service's entry, `tod load concurrent` and
-`tod drill <name>` reach the first, and the four words the second; a word opens no spool. The step is no part of
+start's checks by name and ahead of the open of every store. `setup::judge` runs it behind `listed` and ahead of
+`stores::open_on`, over `stores::main_files(data)` and then the spool's main file, and `setup::open` and
+`wire::judged` both call `setup::judge`. Each of its two refusals names an entry, the main file that the step's error
+names or the data directory for a failed `main_files`, with the error's text; the reason is `spool` for the spool's
+main file and `stores` for every other. `leased` of `crates/tod/src/main.rs` runs it between `stores::lock` and
+`stores::open`, over `stores::main_files(root)`, on the road that opens the stores through `stores::open`, and maps
+both errors to `Unopened::Failed`, as it maps the open's. The service's entry, `tod load concurrent`,
+`tod drill <name>` and a `status` on a service's data directory, which takes `wire::judged`, reach the first, and the
+four words on every other root the second; a word on the second road opens no spool. The step is no part of
 a store's `open` and no part of `stores::open_on`, since a host may hold many handles of one store in one
 process. `wire::open` reaches the step through `setup::set_up`; the producer's `IntakeSpool::open` inside it, the
 drill's `holder` and the recovery driver's `drive` do not run it: each is a second handle beside a live one.
@@ -105,8 +108,11 @@ count of files that hold `unsafe` of `83-the-child-process-runner-reads-a-child-
 
 The refusal. A start that meets a main file or a log open elsewhere, where that store's log holds bytes, ends as a
 start ends where a store does not open: under the service's entry the health file reads `unhealthy` with `stores`
-(the record store, a compartment) or `spool` and the status is 1; under a word, `tod <word>: the stores did not
-open` and status 1. The health document keeps its members and its six reason words. Four refusals are new, each
+(the record store, a compartment) or `spool` and the status is 1; under a word on the road through `stores::open`,
+`tod <word>: the stores did not open` and status 1; a `status` on a service's data directory prints
+`tod status: the stores did not open: <refusal>` and status 1, for example
+`stores: <records main>: no sole lease stood on <records main> or its log`. The health document keeps its members
+and its six reason words. Four refusals are new, each
 only where the store's log holds bytes; the first three hold for as long as the other descriptor stays:
 
 1. Beside another process's engine connection that has only read. The record store's open and a compartment's open
