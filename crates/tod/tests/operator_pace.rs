@@ -10742,6 +10742,8 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
     let states = std::env::var("TOD_READERS_STATES").unwrap_or_else(|_| "cold,warm".to_owned());
     let head = Duration::from_millis(knob("TOD_READERS_HEAD_MS", 30));
     let runs = knob("TOD_READERS_RUNS", 1);
+    let gap = Duration::from_millis(knob("TOD_READERS_GAP_MS", 10));
+    let head_step = knob("TOD_READERS_HEAD_STEP_MS", 0);
     let mut ids: Vec<String> = Vec::new();
     let mut inside = 0_u64;
     for (name, line) in &readers {
@@ -10788,7 +10790,8 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
                     ended_ms.store(took, Ordering::SeqCst);
                     status
                 });
-                std::thread::sleep(head);
+                let ahead = head + Duration::from_millis(head_step * run);
+                std::thread::sleep(ahead);
                 let came = loop {
                     let spawned = from.elapsed().as_millis();
                     assert!(spawned < 600_000, "{label}: a start came up beside {name}");
@@ -10803,7 +10806,7 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
                     last = Some(spawned);
                     *said.entry(start.err.clone()).or_default() += 1;
                     start.stop();
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(gap);
                 };
                 (came, waiter.join().expect("the waiter ends"))
             });
@@ -10811,10 +10814,12 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
             let stood_inside = u64::try_from(came.1).unwrap_or(u64::MAX) < reader_ms;
             inside += u64::from(stood_inside);
             println!(
-                "{label}: reader={name} state={state} run={run} arrival_good={good} logs={logs:?} \
+                "{label}: reader={name} state={state} run={run} head_ms={} arrival_good={good} \
+                 logs={logs:?} \
                  reader_exit={:?} reader_ms={reader_ms} refused_starts={refused} \
                  first_refused_ms={first:?} last_refused_ms={last:?} the_good_start: \
                  spawned_ms={} up_ms={} stood_inside_the_readers_run={stood_inside} lines={said:?}",
+                (head + Duration::from_millis(head_step * run)).as_millis(),
                 status.code(),
                 came.0,
                 came.1
