@@ -1440,8 +1440,7 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
     assert_eq!(
         route,
         [
-            "select", "ran", "begin", "rival", "ran", "insert", "ran", "select", "ran", "commit",
-            "ran"
+            "select", "ran", "begin", "rival", "ran", "insert", "ran", "commit", "ran"
         ],
         "the put's first probe ran ahead of the rival's write, and one upsert ran behind its BEGIN"
     );
