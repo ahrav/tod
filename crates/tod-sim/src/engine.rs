@@ -202,7 +202,8 @@ struct Core {
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
-    /// Each slot's latest bind, dispatch or finishing step replaces the slot's held grounds and their windows.
+    /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a bind, a dispatch or a
+    /// finishing step then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.

@@ -25,6 +25,8 @@ pub const LADDERS: [usize; 2] = [56, 6];
 
 pub const I4_SPAN: &str = "sim::i4::a_size_refusal_rests_on_one_state_of_the_chain";
 
+const _: () = assert!(I4_SHAPE.operator && !I4_SHAPE.probe);
+
 fn laddered(
     case: &'static str,
     ladders: &[usize],

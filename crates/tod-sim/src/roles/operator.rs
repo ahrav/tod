@@ -888,7 +888,12 @@ mod tests {
         open_bind(&world, &mut slot);
         let before = granted(&world);
         let (mut deepest, mut steps) = (0, 0);
-        while operator.step(&mut slot) == Ok(Did::Acted) {
+        loop {
+            let did = operator.step(&mut slot);
+            if did == Ok(Did::Idle) {
+                break;
+            }
+            assert_eq!(did, Ok(Did::Acted), "step {steps}");
             deepest = deepest.max(depth(&world));
             steps += 1;
             assert!(steps <= 8 * MOVES, "the operator keeps moving");
