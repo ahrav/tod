@@ -54,7 +54,12 @@ the transaction ends. The handle's own checkpoints read the log's index header i
 truncating checkpoint of `room` ahead of `apply`, and behind a commit the NOOP read and the full checkpoint of
 `copy` at the threshold. Where one of them loads a peer's header, the engine zeroes the connection's cached
 header (71366 to 71374), in every mode, so the handle's next transaction still finds the peer's change and its
-data version moves. The engine's page on its pragmas says the same of `data_version`
+data version moves. A connection handed to `from_connection` keeps its caller's `wal_autocheckpoint` setting
+and log hook, so behind its commit the engine's automatic checkpoint may run, a PASSIVE one that
+`sqlite3WalDefaultHook` starts where the log holds as many frames as the setting (190856 to 190868), or the
+caller's log hook runs in its place and may start one; each reads the header in `sqlite3WalCheckpoint`, and
+the zeroing above holds for it where it loads a peer's header. `create` and `open` set `wal_autocheckpoint` to
+0. The engine's page on its pragmas says the same of `data_version`
 (https://www.sqlite.org/pragma.html, read on 20 December 2026): "The integer values returned by two
 invocations of "PRAGMA data_version" from the same connection will be different if changes were committed to
 the database by any other connection in the interim. The "PRAGMA data_version" value is unchanged for commits
@@ -132,13 +137,20 @@ changes.
 
 ## The builder's rows
 
-- A commit of one put on a memory file system: twelve rounds of 2,000 commits, interleaved with the order
-  alternating between the head and a scratch copy of the head without the form, by a program outside the
-  repository, on the aarch64 host. Medians 16.37 microseconds at the head and 22.61 without the form, 6.24
-  less; the paired differences have a mean of 6.20 microseconds with a standard error of 0.041. A commit of 30
-  puts, twelve rounds of 500 commits in the same form: medians 119.90 and 126.46 microseconds, 6.56 less, mean
-  paired difference 6.64 with a standard error of 0.151.
-- A peer killed inside its commit, run once in a scratch copy of the head by the unit module's landed child
+- A commit of one put on a memory file system, read at 8ac38ade, the lane's tree ahead of the take of the
+  default branch, against 3dd7a708, the lane's base then, which is that tree without the form: twelve rounds,
+  the order of the two alternating by round, by a program outside the repository built in the release profile,
+  on the aarch64 host, in one session. A round is one run of the program on a new store: 200 commits of
+  warm-up, then 2,000 timed commits, and the round's figure is their elapsed time over their count, a mean.
+  Medians of the twelve rounds 16.37 microseconds with the form and 22.61 without, 6.24 less; the twelve paired
+  differences have a mean of 6.20 microseconds with a standard error of 0.041, which covers the spread between
+  the rounds of that one session, and no run of one build against itself stands beside it. A commit of 30
+  puts, twelve rounds of 500 timed commits in the same form: medians 119.90 and 126.46 microseconds, 6.56 less,
+  mean paired difference 6.64 with a standard error of 0.151. The rows are not read again on the merged tree,
+  whose record store adds the fourth layout step and its column (#419). A memory file system holds no time of
+  the commit's sync: on a volume the ticket's independent measurement read a commit of one put at 1,228.3
+  microseconds at its base and 1,224.1 with its form, 0.34 percent apart and inside its noise.
+- A peer killed inside its commit, run once in a scratch copy of 8ac38ade by the unit module's landed child
   pattern, with no file of it in the repository: a child of the test binary opens the store file, edits the
   stored text of `record_delivery` under `writable_schema` at the same schema version, and exits from its
   commit hook, ahead of its commit, or from its log hook, behind it. Behind the first the handle's data version
@@ -155,10 +167,11 @@ changes.
   head. Each commit behind the other handle's reads a moved data version, compares and passes.
 - A wrap of the data version cannot be run; it is the window of the section above.
 - The independent measurement's table of 25 rows: its author runs it on the pull request's head, and its counts
-  stand in the pull request's description. The rows with no case of the crate rest on it and on the engine's
-  rules above.
-- The measure gate's six readings, base against head, are read on the bench host at the lane's stand step and
-  stand in the pull request's description.
+  enter the pull request's description by the lead's hand ahead of the decision panel's third asking; at this
+  entry's head the description holds none of them. The rows with no case of the crate rest on it and on the
+  engine's rules above.
+- The measure gate's six readings, base against head, are read on the bench host at the lane's stand step,
+  behind this entry's head; at this head neither this entry nor the description holds them.
 
 ## What waits
 

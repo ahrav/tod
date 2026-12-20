@@ -3022,21 +3022,18 @@ mod adapter {
             "UPDATE meta SET clock_mark = clock_mark + 1 WHERE id = 1",
         );
         let conflict = || Err(CommitError::Conflict(subject(1).key()));
-        assert_eq!(
-            store.commit(put(subject(1))),
-            conflict(),
-            "the third commit"
-        );
+        let guarded = |draw| put(subject(draw)).check(subject(1).key(), Expect::Absent);
+        assert_eq!(store.commit(guarded(3)), conflict(), "the third commit");
         let before = header(&store);
         let edit = "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
                     WHERE name = 'record_delivery'; PRAGMA writable_schema = OFF;";
         live(&store.raw()).execute_batch(edit).expect(edit);
         assert_eq!(header(&store), before, "the edit moves neither value");
         for count in 1..1_024 {
-            let (transaction, answer) = if count == 512 {
-                (put(subject(1)), conflict())
-            } else {
-                (put(subject(2 + count)), Ok(()))
+            let (transaction, answer) = match count {
+                256 => (guarded(2 + count), conflict()),
+                512 => (put(subject(1)), conflict()),
+                _ => (put(subject(2 + count)), Ok(())),
             };
             assert_eq!(
                 store.commit(transaction),

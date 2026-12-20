@@ -8,7 +8,8 @@
 //! reads use the index columns, which hold each stored record's `index_entries` after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
 //! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! was, a `meta` row that changed since the handle's checks, a schema change since those checks if the commit
+//! compares the catalog, or damaged stored data; when a read meets
 //! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
 //! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
