@@ -5624,6 +5624,40 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             "the acknowledged position reaches the cursor"
         );
         case.finish();
+
+        let names = cycled(COMMIT_BOUND + 2);
+        let case = Case::new("serve-held-tenths-refused");
+        assert_eq!(start(&case), 0);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        support::append(&case.layout(), &names);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &KEYS);
+        put_back(&copies);
+        support::append(&case.layout(), &names[..=COMMIT_BOUND]);
+        support::append(&case.layout(), &["new"]);
+        let gap = stored(&case, &clock).get() - acked(&case).get();
+        assert_eq!(gap, 32, "a second read whose last delivery has no event");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (layout, log) = (case.layout(), Arc::clone(&seen));
+        let stops = support::stops(move |stop| {
+            if let Stop::Cleared = stop {
+                let status = support::status(&layout);
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(status);
+            }
+        });
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        let judged =
+            ["spool-check-0-of-10", "spool-check-9-of-10"].map(|text| starting(text.into()));
+        let mut expected = vec![support::healthy(), starting(serde_json::Value::Null)];
+        expected.extend(judged);
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen, expected, "no progress behind the refused read");
+        let unhealthy = ("unhealthy".to_owned(), serde_json::Value::from("spool"));
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        case.finish();
     }
 
     #[test]

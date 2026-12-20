@@ -3338,6 +3338,40 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         file.walked(5, 5);
         assert_eq!(inode(&case), before, "behind healthy");
         assert_eq!(both(&file), (healthy.clone(), healthy));
+        drop(file);
+        let rows = [
+            (30, 31, 9),
+            (6, 5, 10),
+            (u64::MAX, 1, 10),
+            (u64::MAX, u64::MAX - 1, 10),
+        ];
+        for (done, of, tenth) in rows {
+            let (mut file, _) = health(&case, no_stops());
+            file.write(Status::Starting).expect("a write of starting");
+            file.walked(done, of);
+            let reason = format!("spool-check-{tenth}-of-10");
+            assert_eq!(pair(&read(&case)), starting(&reason), "{done} of {of}");
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let stops: Stops = Arc::new(move |stop| locked(&log).push(format!("{stop:?}")));
+        let (mut file, _) = health(&case, stops);
+        file.write(Status::Starting).expect("a write of starting");
+        file.stage();
+        let next = case.tod().join("health.json.next");
+        let pin = fs::File::open(&next).expect("the staged file");
+        let staged = identity(&next);
+        locked(&calls).clear();
+        file.walked(0, 5);
+        assert_eq!(*locked(&calls), ["Cleared"], "one stop point");
+        assert_eq!(identity(&next), staged, "the staged file keeps its name");
+        assert_ne!(identity(&path(&case)), staged, "the progress line");
+        assert_eq!(pair(&read(&case)), starting("spool-check-0-of-10"));
+        file.walked(0, 5);
+        assert_eq!(*locked(&calls), ["Cleared"], "a tenth already tried");
+        file.write(Status::Healthy).expect("a write of healthy");
+        assert_eq!(identity(&path(&case)), staged, "the staged file");
+        drop((pin, file));
         case.finish(&[], &[]);
     }
 

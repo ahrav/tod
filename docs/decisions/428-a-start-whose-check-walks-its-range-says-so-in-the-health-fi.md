@@ -87,7 +87,8 @@ Decision 216's rule, that a write of the health file that fails ends the process
 of a status. A failed progress write is dropped: the file's progress is a report on the check and no part of it,
 and the settled write meets the same fault a moment later under its own landed rule. The tenth is recorded ahead
 of the write, so a write that keeps failing costs at most eleven attempts; recorded behind a write that passed,
-it would be tried at every read, 16,668 times for a range of 500,000, each with a remove and a create.
+it would be tried at every call of the progress write, 16,668 times for a range of 500,000 (the call ahead of the
+first read and one behind each of 16,667 reads), each with a remove and a create.
 
 ## When the range is not empty
 
@@ -103,16 +104,20 @@ deliveries of 64 kB with the spool out of the cache; by count the check cost 9.1
 
 - Behind the check's last read the file and the document keep `spool-check-10-of-10` while the start reads its
   references and binds, until the settled write.
-- A range of fewer than ten deliveries skips tenths: a range of 2 writes 0 and 10. A tenth whose write failed is
-  skipped as well.
+- A read takes at most 30 deliveries and the call behind it judges them all at once, so a range of 270 or fewer
+  skips tenths: a range of 30 or fewer tries 0 and 10 alone, a range of 100 tries 0, 3, 6, 9 and 10, a range of
+  270 skips 9, and a range of 271 or more tries all eleven. A tenth whose write failed is skipped as well.
 - No progress is written for any other step of a start: the set-up, the open of the stores, the reads of the
   references.
-- The check's own time stands as decision 369 gives it. This entry adds no bound on that time, no change of the
-  check's reads, no stop point, and no member of the file or of the document.
+- The check's reads and lookups stand as decision 369 gives them. Over a range that is not empty the check also
+  tries at most eleven writes of the health file, and the time those writes add was not measured. This entry adds
+  no bound on the check's time, no change of the check's reads, no stop point, and no member of the file or of
+  the document.
 - No case observes a call behind `unhealthy`; a kill inside a progress write, which by the one road leaves what a
   kill inside the write of `starting` leaves; a range above 300; the line of `tod status` over a file with a
-  progress reason; the document read through the listener over a root whose check walked; or a start through the
-  wiring whose progress write fails.
+  progress reason; the document read through the listener over a root whose check walked; a start through the
+  wiring whose progress write fails; a read of the spool that fails behind a progress write; or that
+  `wire::registered` and `wire::judged` hand `None` down, which a read of their two calls holds.
 
 ## The cases
 
@@ -121,10 +126,17 @@ of `crates/tod/tests/serve.rs` starts over a range of 300 deliveries, each with 
 file at each `Stop::Cleared`: the earlier start's `healthy`, then `starting` with a null reason, then `starting`
 with each text from `spool-check-0-of-10` to `spool-check-10-of-10`, thirteen values; the start settles `healthy`
 and the acknowledged position reaches the cursor. With that test file laid over its base, the list holds the first
-two values alone. `sv_25_replaced_by_rename_on_a_change_alone::a_progress_line_is_written_for_a_higher_tenth_alone_and_only_under_starting`
+two values alone. The same case then starts a second root over a range of 32 whose second read holds a delivery
+with no event: the list holds the earlier `healthy`, `starting` with a null reason, `spool-check-0-of-10` and
+`spool-check-9-of-10`, the floor of 30 of 32, and no value behind the refused lookup; the start answers 1 and the
+file reads `unhealthy` with `spool`.
+`sv_25_replaced_by_rename_on_a_change_alone::a_progress_line_is_written_for_a_higher_tenth_alone_and_only_under_starting`
 of `crates/tod/tests/serve_parts.rs` calls `walked` over a health file by hand: ahead of the first write, over an
-empty range, for the same, a higher and a lower tenth, at a write that fails at the temporary name, behind a
-repeated `starting` and behind `healthy`, and reads the document's `status` and `reason` beside the file's.
+empty range, for the same, a higher and a lower tenth, at a write that fails at the temporary name, and behind
+`healthy`, which follows a repeated `write` of `starting` that leaves the file; it reads the document's `status`
+and `reason` beside the file's. On a new value under `starting` for each, it reads 30 of 31 as tenth 9 and 6 of
+5, `u64::MAX` of 1 and `u64::MAX` of `u64::MAX - 1` as tenth 10. Over a staged file a progress write passes
+`Stop::Cleared` alone and leaves the staged file at its name, and the next write of a status takes that file.
 
 ## Sentences of earlier entries that this entry amends
 
@@ -148,9 +160,26 @@ Every landed entry keeps its bytes.
   and `reason` are those of the file's last successful write at the post that built it" stands to the letter, by
   the one function `reason` and the field `written`.
 - `216-the-limits-of-the-service-and-its-loop.md`, lines 33 to 34: "A write of the health file that fails ends the
-  process with status 1 and leaves the last file" holds for a write of a status. It reads now: "A write of a
-  status to the health file that fails ends the process with status 1 and leaves the last file; a progress write
-  of decision 428 that fails is dropped and leaves the last file".
+  process with status 1 and leaves the last file, whose `pid` names a dead writer" holds for a write of a status.
+  It reads now: "A write of a status to the health file that fails ends the process with status 1 and leaves the
+  last file, whose `pid` names a dead writer; a progress write of decision 428 that fails is dropped and leaves
+  the last file, and the start goes on".
+- `216-the-service-s-entry-is-library-code-of-the-package-tod.md`, lines 11 to 12, and its quotes in
+  `217-the-service-s-entry-takes-the-listener-s-key-and-settles-on.md`, line 15,
+  `305-a-root-has-one-owning-process.md`, line 222, and
+  `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`, lines 131 to 132: "1 for a start that
+  ends `unhealthy` or a write of the health file that fails" holds for a write of a status; a progress write of
+  decision 428 that fails is dropped, and the process's status follows the start's settled write.
+- `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, lines 114 to 115: "The health document
+  keeps its members and its six reason words." holds with the six words read as those of `unhealthy`; under
+  `starting` the document's reason is null or the progress of decision 428's last successful write.
+- `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`, lines 19 to 20, "it changes with the
+  state alone", and `305-a-root-has-one-owning-process.md`, line 174, "rewrites its file on a change of state
+  alone", stand as D14's rule stands above: a progress write is a change of the reason under `starting`.
+- `410-the-staged-health-file-and-a-write-that-needs-no-free-slot.md`, lines 112 to 113: "A write with nothing
+  staged goes by decision 368's road with its bytes unchanged: the kept descriptor dropped, the create, the mode,
+  the line, the kept descriptor taken again, `Stop::Written`, the rename." holds for a write of a status; a
+  progress write of decision 428 takes that road and leaves `Stop::Written` out.
 - `410-the-staged-health-file-and-a-write-that-needs-no-free-slot.md`, lines 125 to 126: "The writes ahead of the
   call go by the road with nothing staged: `starting` and the `unhealthy` of a refusal inside the wiring." reads
   now: "The writes ahead of the call go by the road with nothing staged: `starting`, each progress write of
