@@ -92,16 +92,23 @@ under its own `#[allow(unsafe_code)]`, and holds one unsafe block, the call of `
 comment. The source of the crate `tod` holds no unsafe code. The crate's manifest `description` names the send
 beside the clock, the entropy and the lease calls.
 
-The cases. Four cases of `sv_27_the_listeners_rows` in `crates/tod/tests/serve.rs` stand beside the two landed
+The cases. Six cases of `sv_27_the_listeners_rows` in `crates/tod/tests/serve.rs` stand beside the two landed
 cases of the pipe's road, under their `cfg` (Linux, 64-bit), and run the role `stacks` through `stack_command`
 with the child's standard output a pipe.
 
-- `a_held_root_is_reported_on_a_socket_without_a_spare_thread` holds the root's lock and gives the child, at a
-  limit of 2 stacks of 1 GiB where no further thread starts, one end of a stream socket pair as its standard
-  error. The case hands the other end to the guard of the child through `Child::attach` with the capture's bound,
-  so `ended()` reads it to its end of stream inside the guard's deadline, with no sleep and no bound of the case's
-  own. Expected: status 1, the first mark `fit 0` and the bytes `tod serve: another process holds the root` and
-  a line end.
+- `a_held_root_is_reported_on_a_socket_without_a_spare_thread` and
+  `a_held_root_is_reported_on_a_socket_with_a_spare_thread` run the helper `held_on_a_socket`, which holds the
+  root's lock and gives the child one end of a stream socket pair as its standard error: the first at a limit of
+  2 stacks of 1 GiB, with the first mark `fit 0`, where no further thread starts; the second at 10 stacks, with
+  the first mark `fit 8`, where a thread starts. The helper hands the other end to the guard of the child
+  through `Child::attach` with the capture's bound, so `ended()` reads it to its end of stream inside the guard's
+  deadline, with no sleep and no bound of the case's own. Expected in each: status 1, the first mark and the
+  bytes `tod serve: another process holds the root` and a line end. A socket's road that goes on to the writer
+  thread shows in the second as a second line.
+- `a_held_root_ends_at_status_1_on_a_socket_whose_peer_closed` holds the root's lock and gives the child, at a
+  limit of 2 stacks, one end of a stream socket pair whose other end the case closed ahead of the start.
+  Expected: status 1 and the first mark `fit 0`. It passes on the base, where the line is lost with no wait. A
+  build that tries a failed send again with no end runs the child past the guard's deadline.
 - `a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` and
   `a_held_root_is_reported_in_a_regular_file_with_a_spare_thread` run the helper `held_in_a_file`, which holds
   the root's lock and gives the child a new file under the case's root as standard error, into which the case
@@ -129,30 +136,35 @@ The adapter's case. `nowait::tests::a_send_answers_its_count_and_would_block_on_
 `crates/tod-host-os/src/nowait.rs`, on Linux: `send` answers 5 for the 5 bytes of `line\n` on an empty stream
 socket pair, whose peer reads the same bytes; then, on the end filled until a nonblocking write of 4096 bytes
 would block and set back to blocking, with the peer open and unread, `send` of 4096 bytes answers an error of the
-kind `WouldBlock`. A send whose flag is 0 blocks there and never returns: the case holds no deadline of its own
-and `.config/nextest.toml` sets no timeout, so such a build hangs the case and fails no assertion. The case
+kind `WouldBlock`. That send runs on a scoped thread and replies on a channel; the case waits up to 10 s for the
+reply and then closes the peer. A send whose flag is 0 blocks there, returns an error once the peer closes, and
+fails the equality: the probe step's run of that build read `Err(ConnectionReset)` on the left after 10 s. A
+send that returns at once is read with no wait. The case
 observes the adapter's function alone; a socket written by a plain `write_all` in `said` is the full socket's
 case's to catch.
 
 The seed. With the head's test file laid over the base at `6b60672a` in a scratch copy that changed no other
-file, each run a process of its own under nextest, the socket's case and
+file, each run a process of its own under nextest, `a_held_root_is_reported_on_a_socket_without_a_spare_thread` and
 `a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` each failed in 20 of 20 runs at the line's
 equality with `""` on the left; the status and the mark held, and in the file's case the equality of the earlier
-line held. There `a_held_root_is_reported_in_a_regular_file_with_a_spare_thread` and the full socket's case
-passed in 20 of 20 runs each, since on the base the writer thread writes a regular file's line once and loses a
-full socket's line with no wait. At the head the four cases passed in 20 of 20 runs each. In a scratch copy of
+line held. There the other four cases passed in 20 of 20 runs each, since on the base the writer thread writes
+the line of a socket and of a regular file once where it starts, and the base loses the line of a full socket
+and of a socket whose peer closed with no wait. At the head the six cases passed in 20 of 20 runs each. In a
+scratch copy of
 the implement step's tree whose send's flag was 0, the full socket's case of that tree failed at the guard's
 deadline of 60 s: `the child of the role stacks ran past its deadline`.
 
-Limits. What no case of this entry observes: a datagram socket, or a socket whose peer has closed, as standard
-error; a send that takes part of the line; that a send which would block is tried again inside the bound (the
+Limits. What no case of this entry observes: a datagram socket as standard error; what a socket whose peer has
+closed takes of the line (its case reads the status and the first mark alone); a send that takes part of the
+line; that a send which would block is tried again inside the bound (the
 full socket's case ends at status 1 either way); a regular file on a full disk; the journal's own socket under a
 service unit; a count of the handles of standard error's object behind the new roads, and a caller that holds
 the standard library's lock while standard error is a socket or a regular file (the landed cases of both run
 over pipes), or a thread other than the caller that holds that lock while the one write of a regular file, where
 no thread starts, goes through the duplicate; that this write goes through the open file description whose kind
 `said` read where descriptor 2 is replaced between that read and the write; that the calling thread writes
-nothing for a kind other than a regular file where the spawn of the writer fails; a read of the duplicate's
+nothing for a kind other than a regular file where the spawn of the writer fails; that the slot is free again
+behind a spawn that failed (each case's child calls `said` once); a read of the duplicate's
 metadata that stalls, which holds the calling thread with no bound ahead of every road; and any target other
 than Linux, where a socket and a regular file take the writer thread alone. No case observes the bound on a
 regular file, since no case can stall a write to a regular file without a seam that the service does not have,
