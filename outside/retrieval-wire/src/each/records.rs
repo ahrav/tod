@@ -47,6 +47,7 @@ pub struct Records {
     pub(super) skips_last_check: bool,
     pub(super) checks_lease: bool,
     pub(super) checks_lease_last: bool,
+    pub(super) checks_lease_at_bind: bool,
     /// `met[i]` counts the times the event `MET[i]` occurred.
     pub met: [u64; 17],
     pub fell_back: Vec<Key>,
@@ -131,6 +132,11 @@ impl Each {
 
     pub fn checking_the_lease(mut self) -> Self {
         self.by.records.checks_lease = true;
+        self
+    }
+
+    pub fn checking_the_lease_ahead_of_the_bind(mut self) -> Self {
+        self.by.records.checks_lease_at_bind = true;
         self
     }
 
@@ -320,6 +326,9 @@ impl Each {
             names.push(OWN);
         }
         if names.is_empty() {
+            return;
+        }
+        if self.by.records.checks_lease_at_bind && !gate.leased(call.principal) {
             return;
         }
         let asked = self.asks(call.principal, &names, reads);

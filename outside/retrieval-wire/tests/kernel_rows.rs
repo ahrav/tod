@@ -1188,3 +1188,25 @@ fn lease_a_lease_taken_inside_the_walk_of_a_call_with_a_provider_part_is_met_beh
         "the walk's gate reads ran behind the loss"
     );
 }
+
+#[test]
+fn lease_with_a_check_ahead_of_the_bind_no_request_leaves_under_a_lease_taken_inside_the_walk() {
+    let mut rig = rig_of(at_home, |each| {
+        each.checking_the_lease()
+            .checking_the_lease_ahead_of_the_bind()
+    });
+    rig.gate.lay(Kind::Walk, Change::Take);
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    ended(&seen, KernelError::LeaseLost);
+    assert_eq!(requests(&rig.world), (0, 0, 0), "no Bind leaves");
+    let lease = seen.spent[Phase::Lease as usize];
+    assert_eq!((lease.gets, lease.refused), (2, 1));
+    let mut held = rig_of(at_home, |each| {
+        each.checking_the_lease()
+            .checking_the_lease_ahead_of_the_bind()
+    });
+    let seen = held.step(ANA, &need(&ALL, 9));
+    assert_eq!(seen.error, None);
+    assert_eq!(seen.items, RANKED);
+    assert_eq!(seen.spent[Phase::Lease as usize].gets, 14);
+}

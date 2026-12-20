@@ -320,6 +320,7 @@ const RULES: [(&str, &str, &[&str], &str); 45] = [
             "with_no_last_check",
             "checking_the_lease",
             "checking_the_lease_last",
+            "checking_the_lease_ahead_of_the_bind",
             "is_on",
         ],
         "switch",
