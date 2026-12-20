@@ -3555,8 +3555,10 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let tod = layout.tod().to_path_buf();
         support::private_dirs(&tod);
         let long = "x".repeat(512);
-        std::fs::write(tod.join("health.json.next"), format!("{long}\n{long}\n"))
-            .expect("a stale staged file");
+        let stale = format!("{long}\n{long}\n");
+        std::fs::write(tod.join("health.json.next"), &stale).expect("a stale staged file");
+        let mut planted =
+            std::fs::File::open(tod.join("health.json.next")).expect("the stale file");
         assert_eq!(layout.leftovers().expect("a count"), 0, "the staged name");
         let written = Arc::new(Mutex::new(Vec::new()));
         let handles = Arc::new(Mutex::new(Vec::new()));
@@ -3609,7 +3611,19 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             .map(|handle| handle.metadata().expect("the handle's metadata").ino())
             .collect();
         let distinct: BTreeSet<u64> = inodes.iter().copied().collect();
-        assert_eq!(distinct.len(), 3, "{inodes:?}");
+        assert_eq!((inodes.len(), distinct.len()), (3, 3), "{inodes:?}");
+        let planted_inode = planted.metadata().expect("the stale file's metadata").ino();
+        let taken = written.iter().filter(|(_, inode)| *inode == planted_inode);
+        assert_eq!(
+            taken.count(),
+            0,
+            "no write fills the stale file: {written:?}"
+        );
+        let mut text = String::new();
+        planted
+            .read_to_string(&mut text)
+            .expect("the stale file reads");
+        assert_eq!(text, stale, "the stale file keeps its bytes");
         for (at, (word, inode)) in written.iter().enumerate() {
             assert_eq!(*inode, inodes[at], "{word}: {written:?} {inodes:?}");
             let ahead = inodes[..at].iter().filter(|ahead| *ahead == inode).count();

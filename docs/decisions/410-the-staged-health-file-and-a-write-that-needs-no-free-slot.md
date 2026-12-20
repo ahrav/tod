@@ -3,7 +3,9 @@ Area: Service
 
 A write of the health file that holds a staged file needs no free slot of the descriptor table and gives none
 back from its first act to its rename, and no file that stood under the name `health.json` is written again:
-each write fills a new file. The service stages that file ahead of each write behind its first one. This entry
+each write fills a new file. A staged write's first act is its link behind the clear; the head that every write
+shares takes the kept descriptor of `var/tod` where none is held, which happens at a write behind a take that
+failed, as decision 368 states. The service stages that file ahead of each write behind its first one. This entry
 amends `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` and
 `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` at the places that its last section lists.
 
@@ -124,6 +126,9 @@ leaves.
   by the road with nothing staged and open a descriptor as decision 368's write does.
 - A write with nothing staged keeps the limit of decision 368: between the drop and the create another thread can
   take the slot.
+- A `stage` whose create passes and whose change of mode fails keeps that error and leaves the empty file at
+  `health.json.next` with no handle held, so a service that then ends on its own leaves that name, as a write
+  whose change of mode fails leaves `health.json.new`; the next start's `stage` removes it.
 - A staged name that another process replaced, and did not remove, is a row of the service's list, as are a
   health file written through a kept descriptor of the directory with `openat` and a start that reserves
   descriptors for its stores.
