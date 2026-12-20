@@ -5112,6 +5112,18 @@ fn calls_told(calls: &[(u64, u64); 10]) -> String {
     parts.join("; ")
 }
 
+fn times_told(before: &[(u64, u64, u64); 10], after: &[(u64, u64, u64); 10]) -> String {
+    let named = counted::CALLS.iter().zip(before.iter().zip(after));
+    let made = named.filter(|(_, (before, after))| after.0 > before.0);
+    let parts: Vec<String> = made
+        .map(|(name, (before, after))| {
+            let (calls, micros) = (after.0 - before.0, (after.1 - before.1) / 1_000);
+            format!("{name}: calls={calls} micros={micros}")
+        })
+        .collect();
+    parts.join("; ")
+}
+
 fn parts_told(before: &counted::Parts, after: &counted::Parts) -> String {
     let kinds = RecordKind::ALL.iter().zip(after.0.iter().zip(before.0));
     let mut parts: Vec<String> = kinds
@@ -5176,8 +5188,11 @@ fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page(
         while seen < seeks && passes < 8 * seeks {
             let before = tally.read();
             let parts_before = tally.parts();
+            let from = Instant::now();
             let kind = kind_of(&stepper.step());
-            let made = calls_between(&before, &tally.read());
+            let whole = from.elapsed().as_micros();
+            let after = tally.read();
+            let made = calls_between(&before, &after);
             let parts = parts_told(&parts_before, &tally.parts());
             passes += 1;
             if kind > 1 {
@@ -5193,6 +5208,10 @@ fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page(
                 calls_told(&made)
             );
             println!("{label}: seeking pass {seen} by kind and index: {parts}");
+            println!(
+                "{label}: seeking pass {seen} took {whole} micros, of them in the record store: {}",
+                times_told(&before, &after)
+            );
             let (gets, listed) = (made[1].0, made[7].1);
             if seen == 1 {
                 let listed = usize::try_from(listed).expect("a count of rows");
@@ -8159,6 +8178,13 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
     }
     drop(unit);
     rules_told(label, fault, &played.looks, (began, fault_at));
+    let said = side.text("err");
+    let mut said: Vec<&str> = said.lines().collect();
+    said.dedup();
+    for line in said.iter().rev().take(4).rev() {
+        let line = line.replace(&root.display().to_string(), "<root>");
+        println!("{label}: fault={fault} standard error: {line}");
+    }
     let rows = finish(root, &side, &ids, label);
     println!(
         "{label}: fault={fault} answered_202={} events_beyond_them={}",
