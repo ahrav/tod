@@ -1347,6 +1347,10 @@ mod tests {
         let holds = |path: &str| lease.holds(Path::new(path)).map_err(|error| error.kind());
         assert_eq!(holds(named), Ok(false), "{named} against {held}");
         assert_eq!(holds(held), Ok(true), "{held} against itself");
+        assert!(
+            !lease.stands(Path::new(named)),
+            "stands: {named} against {held}"
+        );
     }
 
     #[test]
