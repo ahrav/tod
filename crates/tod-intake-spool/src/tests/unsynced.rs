@@ -364,6 +364,17 @@ fn a_call_that_commits_nothing_leaves_its_handle_unsynced() {
     created.append(&name, &arrival("a")).expect("append");
     drop(created);
     let (mut handle, levels) = levels(&dir, false);
+    assert_eq!(
+        (handle.acked(&name), levels.take()),
+        (Ok(at(BASE)), texts([])),
+        "a reading of the acknowledged position runs no statement on the level"
+    );
+    let read = handle.read(&name, at(BASE), 4);
+    assert_eq!(
+        (read.map(|batch| batch.arrivals().len()), levels.take()),
+        (Ok(1), texts([BEGIN, COMMIT])),
+        "a read of one delivery runs no statement on the level"
+    );
     let key = DeliveryKey::new("big").expect("a key");
     let kind = EventKind::new("failure-bundle").expect("a kind");
     let big = Arrival::new(key, kind, Vec::new(), vec![0; MAX_BODY_LEN + 1]);
@@ -394,7 +405,7 @@ fn a_call_that_commits_nothing_leaves_its_handle_unsynced() {
     assert_eq!(
         (handle.ack(&name, at(BASE + 1)), levels.take()),
         (Ok(()), texts([BEGIN, COMMIT])),
-        "behind three calls that committed nothing the first advancing acknowledgement commits at FULL"
+        "behind five calls that committed nothing the first advancing acknowledgement commits at FULL"
     );
     drop(handle);
     case.remove();
