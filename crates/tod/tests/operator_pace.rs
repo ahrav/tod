@@ -9802,3 +9802,148 @@ fn a_status_over_a_deep_backlog_works_by_itself_and_a_start_beside_it_waits_or_e
     case.finish();
     held.finish();
 }
+
+fn log_bytes(root: &Path) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    support::files_under(&data(root), &mut found);
+    found.sort();
+    let logs = found.iter().filter(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.ends_with("-wal"))
+    });
+    let sized = logs.map(|path| {
+        let name = path.strip_prefix(data(root)).unwrap_or(path);
+        let size = fs::metadata(path).map_or(0, |meta| meta.len());
+        (name.display().to_string(), size)
+    });
+    sized.collect()
+}
+
+#[test]
+fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_stores_files() {
+    let label = "readers";
+    let Some(kept) = std::env::var_os("TOD_READERS_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let root = kept.as_path();
+    let held = Case::new("readers-side");
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let scratch = held.root().join("scratch");
+    fs::create_dir(&scratch).expect("the scratch directory");
+    let shown = |path: &Path| path.display().to_string();
+    let (d, s) = (shown(&data(root)), shown(&scratch));
+    let readers = [
+        (
+            "sha256sum-records",
+            format!("sha256sum {d}/records/store.db"),
+        ),
+        (
+            "sha256sum-tree",
+            format!("find {d} -type f -exec sha256sum {{}} +"),
+        ),
+        (
+            "cp-bytes",
+            format!("cp -a --reflink=never {d} {s}/copy-bytes-$N"),
+        ),
+        (
+            "cp-reflink",
+            format!("cp -a --reflink=always {d} {s}/copy-reflink-$N"),
+        ),
+        (
+            "tar",
+            format!("tar -C {d}/.. -cf - data | cat > {s}/data-$N.tar"),
+        ),
+        (
+            "tar-gzip",
+            format!("tar -C {d}/.. -czf {s}/data-$N.tar.gz data"),
+        ),
+        ("rsync", format!("rsync -a {d}/ {s}/sync-$N/")),
+        (
+            "gzip-records",
+            format!("gzip -1 -c {d}/records/store.db > {s}/store-$N.db.gz"),
+        ),
+    ];
+    let only = std::env::var("TOD_READERS_ONLY").unwrap_or_default();
+    let states = std::env::var("TOD_READERS_STATES").unwrap_or_else(|_| "cold,warm".to_owned());
+    let head = Duration::from_millis(knob("TOD_READERS_HEAD_MS", 30));
+    let mut ids: Vec<String> = Vec::new();
+    for (name, line) in &readers {
+        if !only.is_empty() && !only.split(',').any(|one| one == *name) {
+            continue;
+        }
+        for state in states.split(',') {
+            let id = format!("reader-{name}-{state}");
+            let good = one_arrival(root, &side, &id, &mut ids);
+            let logs = log_bytes(root);
+            if state == "cold" {
+                let dropped = format!(
+                    "sync; find {d} -type f -exec dd if={{}} iflag=nocache count=0 status=none \\;"
+                );
+                assert!(shell(&dropped), "{label}: the files leave the page cache");
+            }
+            let mut reader = Command::new("/bin/sh");
+            reader
+                .arg("-c")
+                .arg(line)
+                .env("N", format!("{name}-{state}"));
+            reader
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let from = Instant::now();
+            let mut reader = reader.spawn().expect("the reader runs");
+            std::thread::sleep(head);
+            let (mut refused, mut first, mut last) = (0_u64, None, None);
+            let mut said: BTreeMap<String, u64> = BTreeMap::new();
+            let mut reader_ms = None;
+            let came = loop {
+                let ended = reader.try_wait().expect("the reader's state").is_some();
+                if reader_ms.is_none() && ended {
+                    reader_ms = Some(from.elapsed().as_millis());
+                }
+                let spawned = from.elapsed().as_millis();
+                assert!(spawned < 600_000, "{label}: a start came up beside {name}");
+                let start = tried(root, &side);
+                if start.up.is_some() && start.end.is_none() {
+                    let up = spawned + start.up.unwrap_or(0);
+                    start.stop();
+                    break (spawned, up);
+                }
+                refused += 1;
+                first.get_or_insert(spawned);
+                last = Some(spawned);
+                *said.entry(start.err.clone()).or_default() += 1;
+                start.stop();
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let status = reader.wait().expect("the reader is reaped");
+            let reader_ms = reader_ms.unwrap_or_else(|| from.elapsed().as_millis());
+            println!(
+                "{label}: reader={name} state={state} arrival_good={good} logs={logs:?} \
+                 reader_exit={:?} reader_ms<={reader_ms} refused_starts={refused} \
+                 first_refused_ms={first:?} last_refused_ms={last:?} the_good_start: \
+                 spawned_ms={} up_ms={} lines={said:?}",
+                status.code(),
+                came.0,
+                came.1
+            );
+        }
+    }
+    let before = knob("TOD_READERS_HELD", 0);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: rows {}; arrivals of this case={} held before={before}",
+        rows.line(),
+        ids.len()
+    );
+    let sound = rows.faults.iter().all(|count| *count == 0);
+    let whole = before == 0 || rows.events as u64 == before + ids.len() as u64;
+    assert!(
+        sound && whole && rows.events == rows.done,
+        "{label}: the rows: {}",
+        rows.line()
+    );
+    held.finish();
+}
