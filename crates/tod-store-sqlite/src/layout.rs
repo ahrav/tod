@@ -80,9 +80,7 @@ pub(crate) fn probe(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 pub(crate) fn schema_rows(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
-    )?;
+    let mut statement = connection.prepare(SCHEMA)?;
     let rows = statement.query_map([limit], |row| {
         Ok([
             cell(row.get_ref(0)?),
@@ -110,14 +108,15 @@ pub(crate) fn holds(connection: &Connection, expected: &[SchemaRow]) -> rusqlite
     compare(&mut connection.prepare(SCHEMA)?, expected)
 }
 
-pub(crate) const SCHEMA: &str =
+pub(crate) fn holds_kept(connection: &Connection, schema: &[SchemaRow]) -> rusqlite::Result<bool> {
+    compare(&mut *connection.prepare_cached(SCHEMA)?, schema)
+}
+
+const SCHEMA: &str =
     "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
 
 /// The caller must prepare `statement` from `SCHEMA`.
-pub(crate) fn compare(
-    statement: &mut Statement<'_>,
-    expected: &[SchemaRow],
-) -> rusqlite::Result<bool> {
+fn compare(statement: &mut Statement<'_>, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
     // One row past the expected count shows an added object.
     let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows = statement.query([limit])?;

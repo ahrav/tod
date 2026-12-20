@@ -15,9 +15,11 @@ and at the head of this ticket's pull request:
 - `cargo deny check` under the local gate's policy reports advisories ok, bans ok, licenses ok and sources ok
   at the head, and `cargo machete` finds no unused dependency.
 - The builder's own times, read in twelve interleaved rounds of the base, the head, a copy of the head and the
-  base again, each round one run of each bench of the package `tod` and one run of a program outside the
+  base again, each round one run of the benches `burst_intake` and `oldest_pending_age` of the package `tod` in
+  each of the four, and one run at the base and one at the head of a program outside the
   repository that times 200 commits of 30 puts on a new store; medians, with the base read against itself
-  0.07 percent apart on `burst_intake`: `burst_intake` 2,916.0 events a second at the base and 3,219.5 at the
+  0.07 percent apart on `burst_intake` (paired ratios from 0.988 to 1.037 over the rounds): `burst_intake`
+  2,916.0 events a second at the base and 3,219.5 at the
   head, 10.4 percent more (342.9 and 310.6 microseconds a stored event); `oldest_pending_age` 0.6425 s and
   0.5795 s; a commit of 30 puts 2,339.7 and 2,101.1 microseconds, 10.2 percent less.
 
@@ -82,7 +84,7 @@ Transaction statements, pragmas and the statements of an open stay compiled at e
 compiles none of the kept texts: the record store's open checks prepare the schema read through
 `layout::holds`, which compiles it at the use, since `settle` hands the close checkpoint setting back behind
 those checks and that call expires the connection's statements. A commit prepares the same text through the
-cache and hands the statement to `layout::compare`, which `holds` also runs. `layout::holds` keeps its
+cache by `layout::holds_kept`, which runs the comparison of `holds`. `layout::holds` keeps its
 signature, which a landed unit case calls. An engine error of a kept statement's compile takes the step, the
 phase and the class of that statement's error before this change.
 
@@ -145,8 +147,9 @@ changes.
   that forbid unsafe code. The measured form is the feature.
 - Keeping the record store's `BEGIN IMMEDIATE` and `COMMIT` as the outside measurement did: they stay compiled
   at each use. In the same twelve rounds the head and the copy of the head whose record store also keeps them
-  read 3,219.5 and 3,211.1 events a second on `burst_intake` at the medians, 0.26 percent apart, the copy the
-  lower.
+  read 3,219.5 and 3,211.1 events a second on `burst_intake` at the medians, a median paired ratio copy / head
+  of 0.997, where the base read against itself in the same rounds gave paired ratios from 0.988 to 1.037. The
+  medians lie 0.26 percent apart, under the 0.5 percent at which #408 has the description name a difference.
 - Binding the bound of a read within a bound, or keeping each of its texts: the read stays compiled at each use,
   with its text as `313-the-blob-store-port-reads-within-a-bound-and-the-trace-path.md` has it.
 - Emptying the record store's cache once at a quarantine and keeping again: a size of 0 makes every read of a

@@ -5,12 +5,14 @@ mod scratch;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, StatementStatus};
 use tod_core::ports::record_store::{
-    DueIndex, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Transaction,
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
+    Transaction,
 };
 use tod_core::records::{
     ClaimId, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
@@ -117,7 +119,7 @@ fn entries(draw: u128) -> [IndexEntry; 13] {
     ]
 }
 
-fn adopted(dir: &Path) -> (SqliteStore, Ran) {
+fn adopted(dir: &Path) -> (SqliteStore, Ran, Arc<AtomicBool>) {
     let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
     let ran = Ran::default();
     let sink = Arc::clone(&ran);
@@ -132,9 +134,14 @@ fn adopted(dir: &Path) -> (SqliteStore, Ran) {
     connection
         .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(record))
         .expect("install the trace");
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refused = Arc::clone(&refuse);
+    connection
+        .commit_hook(Some(move || refused.load(Ordering::SeqCst)))
+        .expect("install the commit hook");
     let store = SqliteStore::from_connection(connection, fixed()).expect("adopt the connection");
     ran.lock().expect("the trace's record").clear();
-    (store, ran)
+    (store, ran, refuse)
 }
 
 fn commit(store: &SqliteStore, transaction: Transaction) {
@@ -199,7 +206,7 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "kept-statements");
     let dir = case.store("store");
     drop(SqliteStore::create(&dir, fixed()).expect("create the store"));
-    let (store, ran) = adopted(&dir);
+    let (store, ran, _) = adopted(&dir);
     drive(&store, 1);
     drive(&store, 2);
     let ran = std::mem::take(&mut *ran.lock().expect("the trace's record"));
@@ -232,5 +239,64 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
     assert_eq!(first, Some(1), "the trace shows the data statements");
     println!("the trace showed {} data texts", runs.len());
     drop(store);
+    case.remove();
+}
+
+fn data_counters(ran: &Ran) -> Vec<(i32, i32)> {
+    let ran = std::mem::take(&mut *ran.lock().expect("the trace's record"));
+    ran.into_iter()
+        .filter(|(sql, _, _)| is_data(sql))
+        .map(|(_, run, recompiled)| (run, recompiled))
+        .collect()
+}
+
+#[test]
+fn a_quarantined_handle_compiles_each_read_at_its_use() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "kept-quarantine");
+    let dir = case.store("store");
+    let seeded = SqliteStore::create(&dir, fixed()).expect("create the store");
+    commit(
+        &seeded,
+        Transaction::new().put(Record::Task(task(1)), Expect::Absent),
+    );
+    drop(seeded);
+    let held = Key::Task(task(1).id);
+    let absent = Key::Task(task(9).id);
+    for refused_commit in [true, false] {
+        let (store, ran, refuse) = adopted(&dir);
+        for _ in 0..2 {
+            assert!(store.get(&held).is_ok_and(|row| row.is_some()), "a read");
+        }
+        assert_eq!(
+            data_counters(&ran),
+            [(1, 0), (2, 0)],
+            "a healthy handle keeps its read"
+        );
+        if refused_commit {
+            refuse.store(true, Ordering::SeqCst);
+            let later = Transaction::new().put(Record::Task(task(2)), Expect::Absent);
+            assert_eq!(store.commit(later), Err(CommitError::Unavailable));
+        } else {
+            Connection::open(dir.join(FILE_NAME))
+                .and_then(|peer| peer.execute_batch("UPDATE record SET body = x'00ff'"))
+                .expect("damage the body");
+            assert!(store.get(&held).is_err(), "the damaged body");
+        }
+        assert!(store.fault().is_some(), "the handle is quarantined");
+        data_counters(&ran);
+        for _ in 0..2 {
+            assert_eq!(
+                store.get(&absent),
+                Ok(None),
+                "a read of the quarantined handle"
+            );
+        }
+        assert_eq!(
+            data_counters(&ran),
+            [(1, 0), (1, 0)],
+            "each read of the quarantined handle compiles its statement (refused commit: {refused_commit})"
+        );
+        drop(store);
+    }
     case.remove();
 }

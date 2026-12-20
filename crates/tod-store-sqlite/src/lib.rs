@@ -94,6 +94,7 @@ const PIECE: usize = 1 << 20;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
+/// The connection caches up to `KEPT` prepared statements.
 const KEPT: usize = 64;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.

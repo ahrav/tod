@@ -10492,3 +10492,52 @@ fn an_authorizer_installed_behind_a_kept_read_hides_the_payload_from_the_next_ge
     drop(store);
     dir.finish();
 }
+
+#[test]
+fn the_kept_statements_of_a_lazily_opened_compartment_run_with_no_compile_past_their_first_use() {
+    let at = compartment(77);
+    let (dir, root) = stored(
+        "the_kept_statements_of_a_lazily_opened_compartment",
+        at,
+        b"stored",
+    );
+    let store = open(&root);
+    let held = ContentHash::of(b"stored");
+    let within = store.get_within(at, &held, 64);
+    assert_eq!(within, Ok(BoundedBlob::Within(b"stored".to_vec())));
+    let ran = {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at).expect("the compartment is open");
+        recorded(&mut entry.connection)
+    };
+    for payload in [&b"stored"[..], b"first", b"second"] {
+        let hash = ContentHash::of(payload);
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())));
+    }
+    let ran = taken(&ran);
+    let recompiled: Vec<_> = ran.iter().filter(|(_, _, again)| *again != 0).collect();
+    assert_eq!(
+        recompiled,
+        Vec::<&(String, i32, i32)>::new(),
+        "recompiled statements"
+    );
+    let mut runs = std::collections::BTreeMap::<&str, Vec<i32>>::new();
+    for (sql, run, _) in &ran {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        if ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word) {
+            runs.entry(sql).or_default().push(*run);
+        }
+    }
+    for (sql, counted) in &runs {
+        let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
+        let expected: Vec<i32> = (1..=uses).collect();
+        assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    let first = runs.values().next().map(|counted| counted[0]);
+    assert_eq!(first, Some(1), "the trace shows the data statements");
+    println!("the trace showed {} data texts", runs.len());
+    drop(store);
+    dir.finish();
+}

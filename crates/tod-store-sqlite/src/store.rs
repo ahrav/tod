@@ -636,10 +636,7 @@ fn judge(
     };
     let read = connection.query_row_kept(META, [], meta).optional();
     let read = read.map_err(engine_stop(Phase::Meta))?;
-    let same = connection
-        .prepare_cached(layout::SCHEMA)
-        .and_then(|mut statement| layout::compare(&mut statement, schema))
-        .map_err(engine_stop(Phase::Meta))?;
+    let same = layout::holds_kept(connection, schema).map_err(engine_stop(Phase::Meta))?;
     let Some((_, mark)) = read.filter(|(meta, _)| *meta == handle && same) else {
         return Err(Stop::Fault(Fault::other(Phase::Meta)));
     };
