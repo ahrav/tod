@@ -7672,6 +7672,7 @@ mod tests {
         PagesReturnAStrayRow,
         WithReadsResultOfAClaimedClaim,
         WithReadsThroughATime,
+        WithTakesATaskOneGrantBelowTheBound,
         WithComparesKeyBytes,
         WithReadsPastALaterKindCursor,
         WithDropsLandedEntries,
@@ -9357,6 +9358,7 @@ mod tests {
                 self.fault,
                 Fault::WithReadsResultOfAClaimedClaim
                     | Fault::WithReadsThroughATime
+                    | Fault::WithTakesATaskOneGrantBelowTheBound
                     | Fault::WithKeepsAStaleEntry
                     | Fault::WithKeepsARefusedEntry
                     | Fault::WithDropsAMovedOperation
@@ -9390,6 +9392,15 @@ mod tests {
                         DueIndex::AtRestartBound
                             .time_of(record)
                             .is_some_and(|time| time <= *at)
+                    }
+                    (
+                        Fault::WithTakesATaskOneGrantBelowTheBound,
+                        IndexEntry::AtRestartBound(at),
+                        Record::Task(task),
+                    ) => {
+                        let claimable = DueIndex::ClaimableFrom.time_of(record) == Some(*at);
+                        let below = crate::verbs::RESTART_BOUND.checked_sub(1);
+                        holds || (claimable && below == Some(task.grants_since_step))
                     }
                     (Fault::WithKeepsAStaleEntry, _, _) => stale
                         .get(&record.key())
@@ -11020,6 +11031,14 @@ mod tests {
     )]
     fn the_second_suite_catches_a_time_entry_read_through_its_time() {
         run_faulty(Fault::WithReadsThroughATime);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "tasks at the restart bound: records_with over a time entry returns the records at exactly that time, in key order"
+    )]
+    fn the_second_suite_catches_a_read_at_the_restart_bound_that_takes_a_task_one_grant_below_it() {
+        run_faulty(Fault::WithTakesATaskOneGrantBelowTheBound);
     }
 
     #[test]
