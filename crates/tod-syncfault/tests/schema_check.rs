@@ -1309,6 +1309,131 @@ fn a_stored_text_edited_by_a_peer_ahead_of_a_start_that_met_a_busy_lock_quaranti
     row.expect(&[1, 1, 0, 1, 0], &[1, 0, 0, 1, 0]);
 }
 
+const HARNESS: &str = env!("CARGO_BIN_EXE_tod-syncfault");
+
+/// The harness writes `judged/compared@at+at` for each connection on the record store's file, where each `at`
+/// is the count of judged commits of that connection at one of its first eight comparisons.
+fn connections(line: &str) -> Vec<(usize, usize, Vec<usize>)> {
+    let number = |text: &str| text.parse::<usize>().expect("a count");
+    let connection = |text: &str| {
+        let (judged, rest) = text.split_once('/').expect("a connection's counts");
+        let (compared, at) = rest.split_once('@').expect("a connection's comparisons");
+        let at = at.split('+').filter(|at| !at.is_empty()).map(number);
+        (number(judged), number(compared), at.collect())
+    };
+    line.trim().split('\t').map(connection).collect()
+}
+
+#[test]
+fn the_services_loop_compares_the_catalog_as_the_form_of_each_handle_states() {
+    let name = "served";
+    let mut row = Row::new(name);
+    let records = scratch(name);
+    let dir = records.parent().expect("the case's directory");
+    let (case, record, counts) = (dir.join("case"), dir.join("record"), dir.join("counts"));
+    let made = Command::new(HARNESS)
+        .args(["chunk", "case"])
+        .arg(&case)
+        .output();
+    assert!(
+        made.is_ok_and(|made| made.status.success()),
+        "{name}: make the case"
+    );
+    fs::write(&record, "").expect("empty the record");
+    let served = Command::new(HARNESS)
+        .args(["chunk", "serve"])
+        .arg(case.join("world"))
+        .arg(&record)
+        .args(["30"; 12])
+        .env("TOD_SYNCFAULT_STATEMENTS", &counts)
+        .output()
+        .expect("run the service's loop");
+    assert!(
+        served.status.success(),
+        "{name}: the service's loop: {served:?}"
+    );
+    let line = fs::read_to_string(&counts).expect("the statement counts");
+    row.note = line.trim().replace('\t', " ");
+    let found = connections(&line);
+    let judged: usize = found.iter().map(|(judged, ..)| judged).sum();
+    assert!(judged > 1_024, "{name}: the judged commits: {line}");
+    for (judged, compared, at) in found {
+        let expected: Vec<usize> = match form() {
+            Form::Every => (1..=judged).collect(),
+            Form::Versions => (1..=judged).step_by(1_024).collect(),
+        };
+        assert_eq!(compared, expected.len(), "{name}: the comparisons: {line}");
+        let shown = expected.len().min(8);
+        assert_eq!(
+            at,
+            expected[..shown],
+            "{name}: the comparing commits: {line}"
+        );
+    }
+}
+
+/// Once `try_wait` reports a successful exit, the second process has committed its trigger, so the following
+/// `store.commit` must return `Err(CommitError::Unavailable)`.
+#[test]
+fn no_commit_behind_the_end_of_a_second_process_that_added_a_trigger_answers_ok_in_20_races() {
+    let name = "process-race";
+    let mut tally = Row::new(name);
+    let (mut commits, mut comparisons) = (0_u32, 0_u32);
+    let exe = std::env::current_exe().expect("the test binary's path");
+    for round in 0..20 {
+        let records = scratch(name);
+        let store = SqliteStore::create(&records, clock()).expect("create the record store");
+        let mut child = Command::new(&exe)
+            .args(["--exact", PEER, "--nocapture"])
+            .env(PEER_FILE, records.join(FILE_NAME))
+            .env(PEER_SQL, TRIGGER)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the second process");
+        for draw in 1_u128..20_000 {
+            let ended = child.try_wait().expect("read the second process");
+            let added = ended.is_some_and(|status| status.success());
+            let before = COMPARED.get();
+            let answer = store.commit(put(draw));
+            commits += 1;
+            comparisons += COMPARED.get() - before;
+            if answer == Ok(()) {
+                assert!(
+                    !added,
+                    "{name} {round}: draw {draw} committed behind the second process's trigger"
+                );
+                std::thread::sleep(Duration::from_micros(200));
+                continue;
+            }
+            assert_eq!(
+                answer,
+                Err(CommitError::Unavailable),
+                "{name} {round}: draw {draw}"
+            );
+            if store.fault().is_some() {
+                assert_eq!(
+                    COMPARED.get() - before,
+                    1,
+                    "{name} {round}: the refused commit compared the catalog"
+                );
+                break;
+            }
+        }
+        let ended = child.wait().expect("the second process's end");
+        assert!(ended.success(), "{name} {round}: the second process");
+        let fault = store
+            .fault()
+            .map(|fault| (fault.phase(), fault.class(), fault.code()));
+        assert_eq!(
+            fault,
+            Some((Phase::Meta, ErrorClass::Other, 0)),
+            "{name} {round}: the fault"
+        );
+    }
+    tally.note = format!("rounds=20 commits={commits} comparisons={comparisons}");
+}
+
 fn opened(name: &str) -> (PathBuf, SqliteStore, Row) {
     let row = Row::new(name);
     let records = scratch(name);

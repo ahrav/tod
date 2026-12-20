@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod chunk;
 mod frames;
@@ -9,6 +9,8 @@ mod race;
 mod root;
 mod serve;
 mod setup;
+#[allow(unsafe_code)]
+mod statements;
 mod sweep;
 mod work;
 mod writes;
@@ -17,6 +19,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    statements::start();
+    let code = run();
+    statements::report();
+    code
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let texts: Vec<&str> = args.iter().map(String::as_str).collect();
     match texts.as_slice() {
