@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Stepper};
@@ -15,10 +16,11 @@ use tod::serve::wire::{self, Fixed};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::{ContentHash, DeliveryKey, EventKind, EventStatus, TaskState};
+use tod_core::records::{ContentHash, DeliveryKey, EventKind, EventStatus, TaskState, Timestamp};
 use tod_host_os::{OsClock, OsEntropy};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, PassKind};
+use tod_store_sqlite::HostClock;
 
 const IDLE: usize = 4;
 const STEPS: usize = 20_000;
@@ -29,8 +31,12 @@ struct Started {
 }
 
 fn start(root: &Path) -> Result<Started, String> {
-    let opened = tod::load::set_up(root, &tod::load::host_clock())
-        .map_err(|word| format!("set-up: {word:?}"))?;
+    start_on(root, &tod::load::host_clock())
+}
+
+fn start_on(root: &Path, store_clock: &HostClock) -> Result<Started, String> {
+    let opened =
+        tod::load::set_up(root, store_clock).map_err(|word| format!("set-up: {word:?}"))?;
     let fixed = Fixed::default();
     let clock = Arc::new(OsClock::system());
     let entropy = OsEntropy::system().map_err(|error| format!("entropy: {error}"))?;
@@ -73,6 +79,53 @@ fn numbered() -> usize {
     };
     let log = fs::read_to_string(PathBuf::from(shadow).join("events.log"));
     log.map_or(0, |text| text.lines().count())
+}
+
+fn log_syncs() -> usize {
+    let Some(shadow) = std::env::var_os("SYNCFAULT_SHADOW") else {
+        return 0;
+    };
+    let own = std::process::id().to_string();
+    let log = fs::read_to_string(PathBuf::from(shadow).join("events.log")).unwrap_or_default();
+    let synced = |line: &&str| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        matches!(fields.as_slice(), [pid, _, "fsync" | "fdatasync", "store.db-wal", ..] if *pid == own)
+    };
+    log.lines().filter(synced).count()
+}
+
+fn checked_at(opened: &Opened) -> Result<u64, String> {
+    let cursor = tod::load::cursor(&*opened.records).map_err(|word| format!("cursor: {word:?}"))?;
+    Ok(cursor.checked_at.map_or(0, Timestamp::as_millis))
+}
+
+fn quiet(root: &Path, times: &[u64]) -> Result<(), String> {
+    let host = Arc::new(AtomicU64::new(times.first().copied().unwrap_or(0)));
+    let read = Arc::clone(&host);
+    let clock: HostClock = Arc::new(move || Timestamp::from_millis(read.load(Ordering::SeqCst)));
+    let Started {
+        opened,
+        mut stepper,
+    } = start_on(root, &clock)?;
+    for &time in times {
+        if time == 0 {
+            std::io::stdout()
+                .flush()
+                .map_err(|error| format!("flush: {error}"))?;
+            std::process::exit(0);
+        }
+        host.store(time, Ordering::SeqCst);
+        let idle = stepper.step().idle();
+        let checked = checked_at(&opened)?;
+        println!("P\t{time}\t{checked}\t{}\t{idle}", log_syncs());
+    }
+    Ok(())
+}
+
+fn checked(root: &Path) -> Result<(), String> {
+    let Started { opened, .. } = start(root)?;
+    println!("C\t{}", checked_at(&opened)?);
+    Ok(())
 }
 
 fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
@@ -326,7 +379,12 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         ["case", dir] => case(&PathBuf::from(dir)).map(|()| true),
         ["judge", root, record] => judge(&PathBuf::from(root), &PathBuf::from(record)),
-        _ => Err("usage: chunk case DIR | serve ROOT RECORD BATCH.. | image CASE INTO MASK | judge ROOT RECORD".to_owned()),
+        ["quiet", root, times @ ..] => {
+            let times: Vec<u64> = times.iter().filter_map(|text| text.parse().ok()).collect();
+            quiet(&PathBuf::from(root), &times).map(|()| true)
+        }
+        ["checked", root] => checked(&PathBuf::from(root)).map(|()| true),
+        _ => Err("usage: chunk case DIR | serve ROOT RECORD BATCH.. | image CASE INTO MASK | judge ROOT RECORD | quiet ROOT TIME.. | checked ROOT".to_owned()),
     };
     match answer {
         Ok(true) => ExitCode::SUCCESS,
