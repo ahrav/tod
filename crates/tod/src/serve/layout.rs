@@ -18,7 +18,7 @@ pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
 pub(crate) const RESTORING: &str = "restoring";
 pub(crate) const STAGING: &str = "setup-";
-const KEPT: [&str; 4] = [DATA, HEALTH, HEALTH_NEW, CLIENT];
+const KEPT: [&str; 5] = [DATA, HEALTH, HEALTH_NEW, HEALTH_NEXT, CLIENT];
 
 /// `serves` strips trailing separators and interior `.` components from `dir`, then answers whether the result
 /// is a directory that holds an entry `SPOOL` or `SINK`, by `fs::symlink_metadata` alone.
@@ -122,7 +122,7 @@ impl Layout {
     }
 
     /// `foreign` lists `self.tod` and returns the first name in byte order outside `DATA`, `HEALTH`, `HEALTH_NEW`,
-    /// `CLIENT` and the staging names. The listing's descriptor closes before `foreign` returns.
+    /// `HEALTH_NEXT`, `CLIENT` and the staging names. The listing's descriptor closes before `foreign` returns.
     pub(crate) fn foreign(&self) -> io::Result<Option<OsString>> {
         let mut first: Option<OsString> = None;
         for entry in fs::read_dir(&self.tod)? {
@@ -135,9 +135,10 @@ impl Layout {
         Ok(first)
     }
 
-    /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
-    /// `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count at or
-    /// above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
+    /// `crowded` counts entries in `self.tod` whose names fall outside `KEPT` (`DATA`, `HEALTH`, `HEALTH_NEW`,
+    /// `HEALTH_NEXT`, `CLIENT`) toward `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of
+    /// <LEFTOVERS>")` for a count at or above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors
+    /// from `self.leftovers()`.
     pub fn crowded(&self) -> io::Result<Option<String>> {
         let count = self.leftovers()?;
         let text = || format!("{count} entries beside data, at the bound of {LEFTOVERS}");
