@@ -1080,6 +1080,73 @@ fn a_read_within_a_bound_checks_the_bytes_it_returns_against_the_key() {
 }
 
 #[test]
+fn a_read_within_a_bound_judges_the_cell_it_is_handed_under_a_replaced_byte_count() {
+    let at = compartment(76);
+    let payload = vec![0x4f_u8; 32];
+    let hash = ContentHash::of(&payload);
+    let (dir, root) = stored("a_read_within_under_a_replaced_byte_count", at, &payload);
+    let store = open(&root);
+    assert_eq!(store.get(at, &hash), Ok(Some(payload.clone())));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&calls);
+    store.lock().open[&at]
+        .connection
+        .create_scalar_function(
+            "octet_length",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(0_i64)
+            },
+        )
+        .expect("replace the byte count behind the admission");
+    let replaced =
+        store.lock().open[&at]
+            .connection
+            .query_row("SELECT octet_length(x'00')", [], |row| row.get::<_, i64>(0));
+    assert_eq!(
+        replaced,
+        Ok(0),
+        "the handle's connection answers the replaced byte count"
+    );
+    let projected = store.lock().open[&at].connection.query_row(
+        &crate::read::read_within(31),
+        [&hash.as_bytes()[..]],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+    );
+    assert_eq!(
+        projected,
+        Ok((0, payload.clone())),
+        "the statement reports zero for the full cell"
+    );
+    for bound in [31, 0] {
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            store.get_within(at, &hash, bound),
+            Ok(BoundedBlob::Longer(32)),
+            "a read within {bound} answers the length of the cell it is handed"
+        );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "a read within {bound} calls the replaced byte count on the handle's connection"
+        );
+    }
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        store.get_within(at, &hash, 32),
+        Ok(BoundedBlob::Within(payload.clone()))
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) > before,
+        "a read within 32 calls the replaced byte count on the handle's connection"
+    );
+    assert_eq!(store.fault(), None, "no read quarantines the handle");
+    drop(store);
+    dir.finish();
+}
+
+#[test]
 fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
     for (page, len) in [(1024, 500), (512, 400)] {
         let at = compartment(75);
@@ -2116,13 +2183,11 @@ fn a_released_close_copies_no_frame_and_removes_only_an_idle_log() {
     dir.finish();
 }
 
-/// A child run of this test binary takes its role and a compartment's file as one positional argument,
-/// `PEER` and then the path, and tries the writer's lock on that file. Under `--exact` the argument matches
-/// no test name, so the child runs the lock case alone.
 const PEER: &str = "tod-blob-fs-lock-peer=";
 
-/// `peer_path` returns the file a peer run names in its arguments, or none in a run of its own. The path
-/// must resolve beneath the unit tests' scratch base before the engine opens it.
+/// `peer_path` returns the path named by the first `PEER`-prefixed argument, or `None` if no argument has
+/// that prefix. A child opens the path as a peer file with `Connection::open_with_flags` or as a store root
+/// with `open`. The path must resolve beneath the unit tests' scratch base before the engine opens it.
 fn peer_path() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let argument =
@@ -3617,61 +3682,44 @@ mod directory_sync {
         dir.finish();
     }
 
-    /// `posix_rows` returns `TYPE START END` for each row of `table`, a text in the `/proc/locks` format, that is
-    /// a POSIX lock of the process `owner` on the inode `inode` of the device `major:minor`.
-    #[cfg(target_os = "linux")]
-    fn posix_rows(table: &str, owner: u32, (major, minor, inode): (u64, u64, u64)) -> Vec<String> {
-        let (owner, file) = (
-            owner.to_string(),
-            format!("{major:02x}:{minor:02x}:{inode}"),
-        );
-        table
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|row| row.len() == 8 && row[1] == "POSIX" && row[4] == owner && row[5] == file)
-            .map(|row| [row[3], row[6], row[7]].join(" "))
-            .collect()
-    }
-
-    /// `posix_locks` returns `TYPE START END` for each POSIX lock of this process on `path`'s device and inode,
-    /// from two reads of `/proc/locks` in a row that list the same locks, each once. `posix_locks` panics when
-    /// `READS` reads hold no such pair.
+    /// `posix_locks` returns `MODE START END`, sorted, for each POSIX lock that `/proc/self/fdinfo` lists
+    /// under a descriptor of this process whose device and inode are those of `path`.
     #[cfg(target_os = "linux")]
     fn posix_locks(path: &Path) -> Vec<String> {
-        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
-        const READS: usize = 32;
-        let found = fs::metadata(path).expect("read the file's metadata");
-        // `st_dev` holds the major's low 12 bits above the minor's low 8, and the higher bits of both above.
-        let device = found.dev();
-        let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
-        let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
-        let read = || {
-            let mut file = File::open("/proc/locks").expect("open the system's lock listing");
-            let (mut table, mut buffer) = (Vec::new(), vec![0; 65536]);
-            loop {
-                let count = file.read(&mut buffer).expect("read the lock listing");
-                if count == 0 {
-                    break;
+        let file = fs::metadata(path).expect("read the file's metadata");
+        let mut found = Vec::new();
+        let mut matched = 0;
+        for entry in fs::read_dir("/proc/self/fd").expect("list the process's descriptors") {
+            let entry = entry.expect("a descriptor's entry");
+            let open = match fs::metadata(entry.path()) {
+                Ok(open) => open,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!(
+                    "read the file of descriptor {:?}: {error}",
+                    entry.file_name()
+                ),
+            };
+            if (open.dev(), open.ino()) != (file.dev(), file.ino()) {
+                continue;
+            }
+            matched += 1;
+            let info = fs::read_to_string(Path::new("/proc/self/fdinfo").join(entry.file_name()))
+                .expect("read the descriptor's lock lines");
+            for line in info.lines() {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if let ["lock:", _, "POSIX", _, mode, _, _, start, end] = fields[..] {
+                    found.push([mode, start, end].join(" "));
                 }
-                table.extend_from_slice(&buffer[..count]);
             }
-            let table = String::from_utf8(table).expect("the lock listing is text");
-            posix_rows(&table, std::process::id(), (major, minor, found.ino()))
-        };
-        let mut last = read();
-        for _ in 1..READS {
-            let next = read();
-            let once = (1..next.len()).all(|at| !next[..at].contains(&next[at]));
-            if once && next == last {
-                return next;
-            }
-            last = next;
         }
-        panic!(
-            "no two of {READS} reads of /proc/locks in a row list the same locks on {path:?}, each once; the \
-             last read lists {last:?}"
+        assert!(
+            matched > 0,
+            "no descriptor of this process holds {}",
+            path.display()
         );
+        found.sort();
+        found
     }
 
     #[cfg(target_os = "linux")]
@@ -3688,8 +3736,13 @@ mod directory_sync {
         let held = posix_locks(&log);
         assert!(
             !held.is_empty(),
-            "/proc/locks lists the engine's POSIX locks on the database planted at the log's name, under the \
-             device and inode numbers of the file's metadata"
+            "the lock lines of this process's descriptors of the database planted at the log's name list the \
+             engine's POSIX locks on it"
+        );
+        assert_eq!(
+            held,
+            ["READ 1073741826 1073742335", "WRITE 1073741825 1073741825"],
+            "a write transaction that has begun holds the engine's shared range and its reserved byte"
         );
         let detail = "sync the root failed: other error, code 0";
         refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
@@ -7947,6 +8000,21 @@ mod first_use {
         #[cfg(target_os = "linux")]
         #[test]
         fn beside_a_log_past_one_piece_the_first_use_writes_every_byte_back() {
+            use super::super::{PEER, peer_path};
+            if let Some(root) = peer_path() {
+                let store = open(&root);
+                let result = store.put(compartment(133), B);
+                assert_eq!(
+                    store.fault().map(|f| (f.step, f.class, f.code)),
+                    Some(("sync the compartment's log", ErrorClass::Io, 27)),
+                    "the limited put fails with EFBIG, errno 27 on Linux, at the log's sync"
+                );
+                assert_eq!(
+                    result.expect_err("the limited put fails").kind(),
+                    PortErrorKind::Unavailable
+                );
+                return;
+            }
             let peer = peer("beside_a_log_past_one_piece", 133, Durability::Full);
             peer.connection
                 .pragma_update(None, "wal_autocheckpoint", 0)
@@ -8051,6 +8119,37 @@ mod first_use {
                 );
             }
             drop(reader);
+            let writer = open_file(&lazy.path).expect("open the peer for the limited put");
+            writer
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the writer's automatic checkpoint off");
+            insert(&writer, &numbered(3, 2400 << 10));
+            let limited = log_len(&lazy.path);
+            assert!(
+                limited > 2 << 20,
+                "the log holds {limited} bytes and must pass 2 MiB, the limit of `ulimit -f 2048` where sh \
+                 counts 1,024-byte blocks (1 MiB where it counts 512-byte blocks)"
+            );
+            let mut tagged = std::ffi::OsString::from(PEER);
+            tagged.push(&lazy.root);
+            // Ignoring SIGXFSZ lets the child observe EFBIG when it writes at the file size limit.
+            let child = std::process::Command::new("sh")
+                .args(["-c", "trap '' XFSZ && ulimit -f 2048 && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .args([
+                    "--exact",
+                    "tests::first_use::passes::beside_a_log_past_one_piece_the_first_use_writes_every_byte_back",
+                ])
+                .arg(tagged)
+                .output()
+                .expect("run the lazy put under a file-size limit");
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && out.contains("1 passed"),
+                "{out}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            drop(writer);
             lazy.dir.finish();
         }
 
