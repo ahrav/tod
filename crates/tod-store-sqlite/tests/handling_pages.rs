@@ -149,18 +149,37 @@ fn handling_frames(stored: u64) -> u64 {
 }
 
 /// A chunk whose entries start a new leaf of `record_pending_source` adds four frames to its handling commit.
-fn least_handling_frames(stored: u64) -> u64 {
+fn sorted_handling_frames(stored: u64) -> [u64; 3] {
+    const EDGE: u64 = 4 * ROUNDS;
     let chunk = u64::try_from(COMMIT_BOUND).expect("a chunk size");
-    let sums = [0, 1, 2].map(|chunks| handling_frames(stored + chunks * chunk));
+    let mut sums = [0, 1, 2].map(|chunks| handling_frames(stored + chunks * chunk));
     println!("handling frames behind {stored} stored events and one and two chunks more: {sums:?}");
-    sums.into_iter().min().expect("three sums")
+    sums.sort_unstable();
+    let [low, middle, high] = sums;
+    assert_eq!(
+        low, middle,
+        "the two smaller sums behind {stored} stored events"
+    );
+    assert!(
+        high == middle || high == middle + EDGE,
+        "the largest sum behind {stored} stored events equals the others or stands {EDGE} frames above: {sums:?}"
+    );
+    sums
 }
 
 #[test]
 fn the_commit_that_handles_a_chunk_s_events_writes_as_many_pages_behind_ten_times_the_events() {
-    let (few, more) = (least_handling_frames(1_920), least_handling_frames(19_200));
-    println!("least handling frames from 1,920 and from 19,200 stored events: {few} and {more}");
-    assert_eq!(few, more, "as many frames behind ten times the events");
+    let (few, more) = (
+        sorted_handling_frames(1_920),
+        sorted_handling_frames(19_200),
+    );
+    println!(
+        "sorted handling frames from 1,920 and from 19,200 stored events: {few:?} and {more:?}"
+    );
+    assert_eq!(
+        few[0], more[0],
+        "as many frames behind ten times the events"
+    );
 }
 
 #[test]
