@@ -156,6 +156,10 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
+        let share = fs::symlink_metadata(self.path(compartment)).ok();
+        let share = share.map(|file| Share::take(&file));
+        // Locals drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
+        let connection = connection;
         let saved = connection
             .db_config(NO_CHECKPOINT_ON_CLOSE)
             .map_err(OpenError::engine(GUARD))?;
@@ -166,8 +170,6 @@ impl FsBlobStore {
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        let share = fs::symlink_metadata(self.path(compartment)).ok();
-        let share = share.map(|file| Share::take(&file));
         self.install(&mut state, compartment, share, connection, Some(saved))
     }
 
@@ -805,20 +807,24 @@ impl Share {
         Self(key)
     }
 
-    /// `header` reuses the cached descriptor when its device and inode match the `symlink_metadata` for `index`;
-    /// otherwise it opens `index`.
+    /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached
+    /// descriptor when its device and inode match the `symlink_metadata` for `index`; otherwise it opens `index`.
+    /// If `opened.metadata()` fails or its device and inode differ from `named`'s, `header` retains `opened` in
+    /// `entry.retired` and returns `None`.
     pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
         let mut list = indexes();
         let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
-        let named = fs::symlink_metadata(index).ok().filter(Metadata::is_file)?;
+        let named = fs::symlink_metadata(index).ok();
+        let named = named.filter(|named| named.is_file() && single(named).is_ok())?;
         let held = entry
             .descriptor
             .as_ref()
             .and_then(|held| held.metadata().ok());
         if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
             let opened = File::open(index).ok()?;
-            let found = opened.metadata().ok()?;
-            if (found.dev(), found.ino()) != (named.dev(), named.ino()) {
+            let found = opened.metadata().ok();
+            if found.is_none_or(|found| (found.dev(), found.ino()) != (named.dev(), named.ino())) {
+                entry.retired.push(opened);
                 return None;
             }
             entry.retired.extend(entry.descriptor.replace(opened));

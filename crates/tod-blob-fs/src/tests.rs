@@ -5473,6 +5473,123 @@ mod first_use {
     }
 
     #[test]
+    fn a_first_gets_statement_runs_behind_the_block_and_a_refusal_runs_none() {
+        for (leg, draw) in [("passed", 84), ("refused", 85)] {
+            let peer = peer(
+                &format!("a_first_gets_statement_{leg}"),
+                draw,
+                Durability::Full,
+            );
+            let record = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&record);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        let entry = match context.action {
+                            AuthAction::Pragma {
+                                pragma_name,
+                                pragma_value,
+                            } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
+                                Some(pragma_value.unwrap_or_default().to_owned())
+                            }
+                            AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
+                            AuthAction::Select => Some("Select".to_owned()),
+                            _ => None,
+                        };
+                        seen.lock().expect("lock the record").extend(entry);
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            if leg == "refused" {
+                let log = sidecar(&peer.path, "-wal");
+                let cut = fs::metadata(&log).expect("read the log").len() - 512;
+                File::options()
+                    .write(true)
+                    .open(&log)
+                    .and_then(|file| file.set_len(cut))
+                    .expect("cut the log inside its last admitted frame");
+            }
+            record.lock().expect("lock the record").clear();
+            let answer = store.get(peer.at, &ContentHash::of(B));
+            let record = std::mem::take(&mut *record.lock().expect("lock the record"));
+            let select = record.iter().position(|entry| entry == "Select");
+            if leg == "passed" {
+                assert_eq!(
+                    answer,
+                    Ok(Some(B.to_vec())),
+                    "the first get answers the payload"
+                );
+                let truncate = record.iter().position(|entry| entry == "TRUNCATE");
+                assert!(
+                    truncate.is_some() && select > truncate,
+                    "the payload's statement runs behind the block's pass: {record:?}"
+                );
+            } else {
+                let error = answer.expect_err("the comparison refuses the short log");
+                assert_eq!(
+                    (error.kind(), error.detail()),
+                    (PortErrorKind::Unavailable, REFUSED)
+                );
+                assert_eq!(
+                    select, None,
+                    "the refused get prepares no payload statement: {record:?}"
+                );
+            }
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_first_get_syncs_the_log_through_the_handles_sync_ahead_of_the_pass() {
+        let peer = peer("a_first_get_syncs_the_log", 86, Durability::Full);
+        let mut store = adopted(&peer, |connection| {
+            no_wait(connection);
+            threshold(connection);
+        });
+        store.sync = super::failed_sync;
+        let log = sidecar(&peer.path, "-wal");
+        let held = log_len(&peer.path);
+        assert!(
+            held > peer.cut as u64,
+            "the log at its own name holds the peer's frames"
+        );
+        let before = snapshot(&peer.path);
+        let entry = super::entry_at(&log);
+        super::SYNCED.take();
+        let error = store
+            .get(peer.at, &ContentHash::of(B))
+            .expect_err("a device refuses the sync");
+        assert_eq!(
+            super::SYNCED.take(),
+            entry.into_iter().collect::<Vec<_>>(),
+            "the first get's failing sync is of the entry at the log's name"
+        );
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store
+            .fault()
+            .expect("a failed log sync quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            ("sync the compartment's log", ErrorClass::Io, 22),
+            "{fault}"
+        );
+        assert_eq!(log_len(&peer.path), held, "the log keeps its bytes");
+        assert!(
+            snapshot(&peer.path) == before,
+            "no checkpoint copies a frame ahead of the sync"
+        );
+        assert_eq!(
+            settings(&store, peer.at),
+            (77, true),
+            "a quarantining sync holds the checkpoint on close"
+        );
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
         let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
         let mut store = adopted(&peer, |connection| {
@@ -6034,6 +6151,91 @@ mod first_use {
                 .expect("read the index header");
             std::mem::forget(index);
             header
+        }
+
+        #[test]
+        fn a_zeroed_index_header_or_one_that_fails_its_own_checksum_is_refused() {
+            let watched = watched(
+                "a_zeroed_index_header_or_one_that_fails_its_checksum",
+                468,
+                |_| {},
+            );
+            let live: [u8; 100] = index_header(&watched.path)
+                .try_into()
+                .expect("an index header of 100 bytes");
+            let word = |at: usize| {
+                u32::from_ne_bytes([live[at], live[at + 1], live[at + 2], live[at + 3]])
+            };
+            assert!(
+                live[12] == 1 && word(16) > 0,
+                "the live header is initialized and admits frames"
+            );
+            let before = fs::read(sidecar(&watched.path, "-wal")).expect("read the log");
+            let page = u32::from_be_bytes([before[8], before[9], before[10], before[11]]);
+            let log = File::options()
+                .read(true)
+                .write(true)
+                .open(sidecar(&watched.path, "-wal"))
+                .expect("open the log");
+            let mut summed = live;
+            summed[40] ^= 1;
+            summed[88] ^= 1;
+            let calls = std::cell::Cell::new(0);
+            let sync = |_: &File| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let failed = |error: std::io::Error| -> crate::error::Failure {
+                panic!("the log's I/O fails: {error}")
+            };
+            for (leg, header) in [("zeroed", [0; 100]), ("summed", summed)] {
+                let Err(failure) = crate::write::compare(&log, Some(header), page, &sync, failed)
+                else {
+                    panic!("{leg}: the header is refused");
+                };
+                assert_eq!(
+                    failure
+                        .fault
+                        .map(|fault| (fault.step, fault.class, fault.code)),
+                    Some((
+                        "compare the log with the engine's index",
+                        crate::ErrorClass::Other,
+                        0
+                    )),
+                    "{leg}: the refusal quarantines at the comparison"
+                );
+                assert_eq!(calls.get(), 0, "{leg}: the refusal tries no sync");
+            }
+            assert!(
+                fs::read(sidecar(&watched.path, "-wal")).expect("read the log") == before,
+                "the refusals leave the log's bytes"
+            );
+            assert!(
+                crate::write::compare(&log, Some(live), page, &sync, failed).is_ok(),
+                "the control: the live header passes"
+            );
+            assert_eq!(calls.get(), 1, "the control syncs the log once");
+            drop(log);
+            let Watched { dir, store, .. } = watched;
+            drop(store);
+            dir.finish();
+        }
+
+        #[test]
+        fn an_index_with_a_second_name_is_refused() {
+            let watched = watched("an_index_with_a_second_name_is_refused", 469, |_| {});
+            let [file, log] =
+                snapshot(&watched.path).map(|bytes| bytes.expect("the file and its log stand"));
+            let alias = watched.dir.made_file(watched.dir.join("alias"));
+            fs::hard_link(sidecar(&watched.path, "-shm"), &alias)
+                .expect("give the index a second name");
+            watched.taken();
+            let error = watched
+                .store
+                .put(watched.at, C)
+                .expect_err("the comparison refuses");
+            let (dir, ..) = refused(watched, &error, &file, &log);
+            dir.finish();
         }
 
         fn read(root: &Path, at: CompartmentId) -> [Option<Vec<u8>>; 4] {
@@ -6929,11 +7131,18 @@ mod first_use {
             }
 
             #[cfg(target_os = "linux")]
-            fn links(index: (u64, u64)) -> usize {
+            fn links(index: (u64, u64), named: &Path) -> usize {
+                let deleted = format!("{} (deleted)", named.display());
                 let mut count = 0;
                 for entry in fs::read_dir("/proc/self/fd").expect("list the process's descriptors")
                 {
                     let entry = entry.expect("a descriptor's entry");
+                    match fs::read_link(entry.path()) {
+                        Ok(text) if text == named || text.as_os_str() == deleted.as_str() => {}
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                        Err(error) => panic!("read the link of {:?}: {error}", entry.path()),
+                    }
                     match fs::metadata(entry.path()) {
                         Ok(open) if (open.dev(), open.ino()) == index => count += 1,
                         Ok(_) => {}
@@ -6969,6 +7178,9 @@ mod first_use {
                 assert_eq!(log_len(&watched.path), 0, "the first put ran the step");
                 let file = key(&watched.path);
                 let index = key(&sidecar(&watched.path, "-shm"));
+                #[cfg(target_os = "linux")]
+                let named = fs::canonicalize(sidecar(&watched.path, "-shm"))
+                    .expect("resolve the index's path");
                 assert_eq!(
                     listed(file),
                     [(1, Some(index))],
@@ -6976,7 +7188,7 @@ mod first_use {
                 );
                 #[cfg(target_os = "linux")]
                 assert_eq!(
-                    links(index),
+                    links(index, &named),
                     2,
                     "the engine's descriptor and the list's name the index"
                 );
@@ -6989,7 +7201,7 @@ mod first_use {
                 );
                 #[cfg(target_os = "linux")]
                 assert_eq!(
-                    links(index),
+                    links(index, &named),
                     0,
                     "no descriptor names the index behind the drop"
                 );
@@ -7053,6 +7265,7 @@ mod first_use {
                 let path = first.path(at);
                 let index = sidecar(&path, "-shm");
                 let keys = (key(&path), key(&index));
+                let named = fs::canonicalize(&index).expect("resolve the index's path");
                 assert!(
                     listed(keys.0).iter().all(|(_, held)| held.is_none()),
                     "the first use beside an empty log opened no descriptor on the index"
@@ -7095,7 +7308,7 @@ mod first_use {
                     "the last drop removes the entry"
                 );
                 assert_eq!(
-                    links(keys.1),
+                    links(keys.1, &named),
                     0,
                     "no descriptor names the index behind the last drop"
                 );
@@ -7111,6 +7324,9 @@ mod first_use {
                     .expect_err("the comparison refuses");
                 let path = watched.path.clone();
                 let keys = (key(&path), key(&sidecar(&path, "-shm")));
+                #[cfg(target_os = "linux")]
+                let named =
+                    fs::canonicalize(sidecar(&path, "-shm")).expect("resolve the index's path");
                 assert_eq!(
                     listed(keys.0),
                     [(1, Some(keys.1))],
@@ -7124,7 +7340,7 @@ mod first_use {
                 );
                 #[cfg(target_os = "linux")]
                 assert_eq!(
-                    links(keys.1),
+                    links(keys.1, &named),
                     0,
                     "no descriptor names the index behind the drop"
                 );
@@ -7141,7 +7357,7 @@ mod first_use {
                 );
                 #[cfg(target_os = "linux")]
                 assert_eq!(
-                    links(keys.1),
+                    links(keys.1, &named),
                     0,
                     "no descriptor names the index behind the refused adopt"
                 );
@@ -10363,6 +10579,95 @@ mod first_use {
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
             drop((store, peer.connection));
             peer.dir.finish();
+        }
+
+        #[test]
+        fn a_first_gets_step_whose_rollback_is_ignored_or_denied_ends_its_transaction() {
+            use rusqlite::hooks::TransactionOperation;
+            for (leg, draw, answer) in [
+                ("ignored", 148, Authorization::Ignore),
+                ("denied", 149, Authorization::Deny),
+            ] {
+                let peer = peer(
+                    &format!("a_first_gets_step_whose_rollback_is_{leg}"),
+                    draw,
+                    Durability::Full,
+                );
+                let armed = Arc::new(AtomicBool::new(false));
+                let due = Arc::clone(&armed);
+                let store = adopted(&peer, |connection| {
+                    connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if matches!(
+                                context.action,
+                                AuthAction::Transaction {
+                                    operation: TransactionOperation::Rollback
+                                }
+                            ) && due.swap(false, Ordering::SeqCst)
+                            {
+                                return answer;
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                });
+                armed.store(true, Ordering::SeqCst);
+                let error = store
+                    .get(peer.at, &ContentHash::of(B))
+                    .expect_err("the first get's step fails");
+                assert!(
+                    !armed.load(Ordering::SeqCst),
+                    "{leg}: the authorizer answered the step's ROLLBACK"
+                );
+                {
+                    let state = store.lock();
+                    let entry = &state.open[&peer.at];
+                    assert!(!entry.used, "{leg}: the first use stays owed");
+                    assert!(
+                        entry.connection.is_autocommit(),
+                        "{leg}: the cleanup behind the failed get ends the transaction"
+                    );
+                }
+                assert!(log_len(&peer.path) > 0, "{leg}: the pass copies nothing");
+                if leg == "ignored" {
+                    assert_eq!(
+                        (error.kind(), error.detail()),
+                        (
+                            PortErrorKind::Unavailable,
+                            "empty the compartment's log failed: busy error, code 6"
+                        ),
+                        "the pass inside the transaction answers the engine's lock as busy"
+                    );
+                    assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
+                    assert_eq!(
+                        store.get(peer.at, &ContentHash::of(B)),
+                        Ok(Some(B.to_vec())),
+                        "the next get runs the first use again and answers the payload"
+                    );
+                    assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+                } else {
+                    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+                    let fault = store.fault().expect("the handle is quarantined");
+                    assert_eq!(
+                        (fault.step, fault.class, fault.code),
+                        ("empty the compartment's log", ErrorClass::Other, 23),
+                        "{fault}"
+                    );
+                    let next = store
+                        .get(peer.at, &ContentHash::of(B))
+                        .expect_err("the next get answers the quarantine");
+                    assert_eq!(
+                        (next.kind(), next.detail()),
+                        (
+                            PortErrorKind::Unavailable,
+                            "the handle is quarantined by its first fault: empty the compartment's log failed: other error, code 23"
+                        )
+                    );
+                    assert_eq!(store.fault(), Some(fault), "the fault stays the first one");
+                }
+                drop((store, peer.connection));
+                peer.dir.finish();
+            }
         }
 
         #[test]

@@ -31,7 +31,9 @@ Inside the block, `rewrite` does these things in this order:
 - it runs `BEGIN IMMEDIATE` on the compartment's connection, under that connection's busy handler, and reads that
   the connection has left autocommit;
 - it reads the first 100 bytes of the compartment's index through the shared descriptor: both copies of the index
-  header and the copied count behind them; where the two copies differ, it refuses;
+  header and the copied count behind them; where the two copies differ, where the header's `isInit` byte is 0, or
+  where the header's checksum over its first 40 bytes in the host's byte order differs from its stored `aCksum`, it
+  refuses;
 - at an admitted count of 0 it requires nothing of the log and reads and writes none of it;
 - else it refuses where the copied count stands above the admitted count, or where the log's file is shorter than
   its header and that many frames;
@@ -103,6 +105,11 @@ Each fact is read in the engine's source, SQLite 3.54.1 as the workspace's bindi
 - Where the two copies differ. The engine writes both under the write lock (`67846` to `67858`), and a reader that
   finds them unequal runs recovery under that lock (`69573`, `69668` to `69684`). Two copies that differ under the
   step's lock are no state the engine leaves: the step refuses, at a count of 0 too.
+- Where the header is uninitialized or fails its own checksum. The engine's reader (`walIndexTryHdr`) requires
+  `isInit` and the checksum of the header's first 40 bytes in the host's byte order ahead of `mxFrame`, and
+  runs recovery under the write lock where either fails. The step requires both too, at a count of 0 as well, so a
+  header of zeros refuses. The checks find malformed bytes; an initialized header whose checksum holds passes them
+  whether or not it is the bytes the engine maps.
 - Where the connection holds no index file. A connection whose locking mode was exclusive at its first read of the
   log keeps the index in its own memory (`68626`, `67684`) and cannot leave that mode (`66370`). The admission
   refuses a connection whose main locking mode is not normal, at `check the locking mode`, and the lazy open sets
@@ -230,7 +237,11 @@ every state of the table that can arise is closed once the handle's first call o
 2. Bytes 8 to 23 of a frame header, and a change that the checksum cannot tell. The engine's checksum covers a frame
    header's first 8 bytes and its page, and no frame's salts or stored checksum. A frame of an earlier generation
    with the admitted frame's page number, commit mark and page passes the comparison, and so does a change of a
-   page that leaves the engine's sum equal, as the moved cases of the cached pages make one.
+   page that leaves the engine's sum equal, as the moved cases of the cached pages make one. The log header's stored
+   checksum, its bytes 24 to 31, stands outside the comparison too: the step seeds the running checksum from the
+   header's first 24 bytes, as the engine's frames do, and the engine's recovery alone reads the stored one. A pass
+   that completes truncates the log and removes that header; a stop inside the pass beside a stored checksum that
+   differs leaves a log whose header the next recovery rejects, so that recovery admits none of its frames.
 3. A read ahead of the step. The admission's checks read the file through the index ahead of the first use; where
    the pages left ahead of those reads, a check can answer its own error first.
 4. What is read and not measured: the section below.
@@ -240,9 +251,17 @@ every state of the table that can arise is closed once the handle's first call o
 7. A connection of the same process on a compartment's file that no handle of this crate owns, a caller's
    connection ahead of `adopt` among them. The close of the shared descriptor, with the crate's last connection on
    the file, releases that connection's locks on the index. So does a later handle's close beside a compartment
-   admitted with no share.
-8. An index kept in the process's memory. Under a file system layer of the engine that keeps the index there the
-   step finds no index file, and a step beside a log that holds bytes refuses. No store opens under such a layer.
+   admitted with no share. `adopt` takes its share as its first act, ahead of its configuration calls and its wait
+   for the handle's lock, and the close of a descriptor that `header` opened waits for the file's last share; from
+   the connection's first read to `adopt`'s entry the duty stays the caller's, and a last share that drops in that
+   span releases the connection's locks all the same.
+8. An index kept in the process's memory. Under a file system layer of the engine that keeps the index there, the
+   step reads the regular file at the index's name, which is no index of that connection. Where no file stands
+   there, a step beside a log that holds bytes refuses. Beside a file that an earlier connection left, the step
+   compares the log with that file's header, and it passes where that header is initialized, its checksum holds and
+   the log matches it; at that header's count of 0 the step reads none of the log, and the pass copies what the
+   connection's own index admitted. `adopt`'s duty to open the connection on the engine's default file system, and
+   the lazy open's own connection on that file system, keep the store out of this state.
 9. Frames that a batch spilled stay in the log behind a refused or an ended batch, and under a later commit they are
    what the device holds: the first-use step refuses over them and copies nothing.
 10. A writer's update of the index header that outlasts the engine's retries. The step's `BEGIN IMMEDIATE` answers
@@ -251,6 +270,12 @@ every state of the table that can arise is closed once the handle's first call o
     a `get`. Where that block refuses, the fault stays the earlier one and each further `get` of that compartment
     runs the block again. The put that fails at the root's sync is the put whose block is then owed, so one handle of
     one process reaches this state, and each further `get` costs one step under the write lock. No case holds this.
+12. A first use whose comparison and sync pass and whose truncating pass an older reader holds back answers busy
+    with the block still owed, so each retried `get` or put that takes the write lock reads, writes back and syncs
+    the admitted log again and waits for its connection's busy timeout again, as the second write's limit 3 states
+    for a retried first put. A first `get` beside N admitted frames reads and writes back 32 + N x (page size + 24)
+    bytes under the write lock, syncs the log, runs the truncating pass and syncs it again; the service's start
+    pays it at its first read of a compartment. These costs are untimed beyond the one log of the description.
 
 ## Read in the engine's source and not measured
 
@@ -258,11 +283,15 @@ The engine's lines of the sections on the index header, on the log's own chain a
 in its source. The cases write the device's copy over the log through the test's own descriptor at the step's
 `BEGIN IMMEDIATE`; no case drops a page from a page cache, cuts power or fails a device. The cases of a failed sync
 of the written log and of a refusal by the checksum, and the moved case of a failed final sync, reach the block's
-sync through its function argument, and no put or `get` does. The cases' reads of the kernel's lock table and of
+sync through its function argument; the case `a_first_get_syncs_the_log_through_the_handles_sync_ahead_of_the_pass`
+reaches it through a first `get` and the handle's sync. The cases' reads of the kernel's lock table and of
 `/proc/self/fd` ran on one kernel and one file system, Linux on aarch64 over XFS. A rebuild of the index behind the
 `ROLLBACK` needs a writer that changed the header in between, whose frames stand behind its own sync; that is read
 in the engine's source and not run. A log at its bound, all admitted and none copied behind a peer that reads for
-long, is unmeasured for this store.
+long, is unmeasured for this store. No bench target of the six measures runs the step beside a log that holds bytes:
+`recovery_throughput` runs over the in-memory ports, the footprint pair's file store syncs nothing, and the burst
+pair's first use meets an empty log; so the measure gate's readings observe neither the comparison's cost nor a
+first `get`'s step.
 
 ## The sentences this entry narrows
 

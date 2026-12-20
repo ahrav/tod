@@ -412,12 +412,13 @@ fn rewrite(
     written.and(rolled)
 }
 
-/// `compare` refuses at `COMPARE` where `index` is `None` or the index header's two copies differ, and, at an admitted frame count
+/// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
+/// is 0, or its checksum over its first 40 bytes in the host's byte order differs from its stored checksum, and, at an admitted frame count
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
 /// the log and index headers have different salts, or the running checksum over the admitted frames differs from
 /// `aFrameCksum`. `compare` writes each piece from the buffer it checksummed and calls `sync` after verifying
 /// `aFrameCksum`.
-fn compare(
+pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
     page: u32,
@@ -428,7 +429,10 @@ fn compare(
     let index = index.ok_or_else(refused)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
-    if index[..48] != index[48..96] {
+    if index[..48] != index[48..96]
+        || index[12] == 0
+        || checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]) != (word(40), word(44))
+    {
         return Err(refused());
     }
     if word(16) == 0 {
