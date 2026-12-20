@@ -518,25 +518,30 @@ fn the_status_word_over_a_whole_root_prints_its_one_source() {
     assert!(out.contains(setup::SOURCE), "{out}");
 }
 
-/// The word exits 0 over a root whose one source's cursor is gone, and prints a count of 0 sources.
+/// The store path between `head` and `reason` varies with the test root.
+fn refused(err: &str, name: &str, reason: &str) -> bool {
+    let head = format!("tod {name}: the stores did not open: stores: ");
+    err.starts_with(&head) && err.ends_with(&format!(": {reason}\n")) && err.lines().count() == 1
+}
+
+const ONE_CURSOR: &str = "the store holds another count of source cursors than one";
+
 #[test]
-#[ignore = "stale on main at 6b60672a: tod status judges the stores and prints their reason (pull request 383)"]
-fn the_status_word_over_a_root_whose_cursor_is_absent_exits_0_and_prints_no_source() {
+fn the_status_word_over_a_root_whose_cursor_is_absent_exits_1_with_the_stores_reason() {
     let root = Root::made("made-word-cursor-absent");
     remove_the_cursor(&root);
     let (status, out, err) = word(&root, "status");
-    assert_eq!((status, err.as_str()), (Some(0), ""));
-    assert!(!out.contains(setup::SOURCE), "{out}");
+    assert_eq!((status, out.as_str()), (Some(1), ""));
+    assert!(refused(&err, "status", ONE_CURSOR), "{err}");
 }
 
 #[test]
-#[ignore = "stale on main at 6b60672a: tod status judges the stores and prints their reason (pull request 383)"]
-fn the_status_word_over_a_cursor_whose_body_is_damaged_exits_1_with_one_line() {
+fn the_status_word_over_a_cursor_whose_body_is_damaged_exits_1_with_the_stores_reason() {
     let root = Root::made("made-word-cursor-damaged");
     damage_the_cursors_body(&root);
-    let said = word(&root, "status");
-    let line = "tod status: the status read failed\n";
-    assert_eq!(said, (Some(1), String::new(), line.to_owned()));
+    let (status, out, err) = word(&root, "status");
+    assert_eq!((status, out.as_str()), (Some(1), ""));
+    assert!(refused(&err, "status", ONE_CURSOR), "{err}");
 }
 
 /// When an event's payload reads absent, the loop leaves the event pending and the health document counts it.
@@ -548,11 +553,15 @@ fn the_health_document_reads_healthy_and_busy_behind_an_event_whose_payload_is_a
 }
 
 #[test]
-#[ignore = "stale on main at 6b60672a: tod status judges the stores and prints their reason (pull request 383)"]
 fn each_word_over_a_record_store_whose_first_page_holds_zeros_exits_1_with_one_line() {
     let root = Root::made("made-word-records-zeros");
     zero_page(&root.records_file(), 0);
-    for name in ["status", "pause", "resume"] {
+    let reason = "the record store's adapter refused the store: \
+                  the store file is damaged or is no database (extended code 26)";
+    let (status, out, err) = word(&root, "status");
+    assert_eq!((status, out.as_str()), (Some(1), ""));
+    assert!(refused(&err, "status", reason), "{err}");
+    for name in ["pause", "resume"] {
         let said = word(&root, name);
         let line = format!("tod {name}: the stores did not open\n");
         assert_eq!(said, (Some(1), String::new(), line));
@@ -641,42 +650,41 @@ fn holder(file: &Path) -> Connection {
 /// Told to a start and to the operator, each behind the engine's busy timeout of five seconds: a start beside
 /// a holder of the record store ends with status 1 and `stores`, and the status word exits 1 with one line.
 #[test]
-#[ignore = "stale on main at 6b60672a: tod status judges the stores and prints their reason (pull request 383)"]
 fn a_start_and_a_word_beside_a_holder_of_the_record_store_each_answer_status_1() {
     let root = Root::made("made-held-records");
     let held = holder(&root.records_file());
     let (status, health) = root.start();
     assert_eq!(status, 1);
     assert!(health.contains(STORES), "{health}");
-    let said = word(&root, "status");
-    let line = "tod status: the stores did not open\n";
-    assert_eq!(said, (Some(1), String::new(), line.to_owned()));
+    let (status, out, err) = word(&root, "status");
+    let reason = "the record store's adapter refused the store: \
+                  set synchronous to FULL failed: busy error, code 5";
+    assert_eq!((status, out.as_str()), (Some(1), ""));
+    assert!(refused(&err, "status", reason), "{err}");
     drop(held);
 }
 
-/// Told to a start, behind the busy timeout: a start beside a holder of the compartment's file ends at its
-/// read of the empty payload with status 1 and `stores`. The status word reads no payload and exits 0.
 #[test]
-#[ignore = "stale on main at 6b60672a: tod status judges the stores and prints their reason (pull request 383)"]
-fn a_start_beside_a_holder_of_the_compartment_ends_with_stores_and_the_status_word_exits_0() {
+fn a_start_and_a_word_beside_a_holder_of_the_compartment_each_answer_status_1() {
     let root = Root::made("made-held-compartment");
     let held = holder(&root.compartment_file());
     let (status, health) = root.start();
     assert_eq!(status, 1);
     assert!(health.contains(STORES), "{health}");
     let (status, out, err) = word(&root, "status");
-    assert_eq!((status, err.as_str()), (Some(0), ""));
-    assert!(out.contains("state=quiet"), "{out}");
+    let reason = "the blob of no bytes does not read back: unavailable: the compartment's file: \
+                  set the synchronous level failed: busy error, code 5";
+    assert_eq!((status, out.as_str()), (Some(1), ""));
+    assert!(refused(&err, "status", reason), "{err}");
     drop(held);
 }
 
 // The place: the take-in's read of the event of a delivery's key, over the file adapters.
 
-/// What a repeat does today over the file adapters: the spool takes the delivery again, the take-in counts it
-/// a duplicate of the stored event, and the payload that the compartment's file lost stays absent.
+/// With file-backed stores, intake counts a repeated delivery as a duplicate and restores the stored event's
+/// missing payload.
 #[test]
-#[ignore = "stale on main at 6b60672a: a repeat puts a lost payload again (pull request 414)"]
-fn a_repeat_of_a_delivery_over_a_made_root_leaves_its_lost_payload_absent() {
+fn a_repeat_of_a_delivery_over_a_made_root_brings_its_lost_payload_back() {
     let root = a_root_with_a_pending_event("made-repeat");
     remove_the_payload(&root);
     let opened = root.open();
@@ -698,7 +706,8 @@ fn a_repeat_of_a_delivery_over_a_made_root_leaves_its_lost_payload_absent() {
     };
     let hash = ContentHash::of(&[b'b'; LETTERS]);
     let read = opened.blobs.get(cursor.compartment, &hash);
-    assert_eq!((took.stored.len(), took.duplicates, read), (0, 1, Ok(None)));
+    let whole = Ok(Some(vec![b'b'; LETTERS]));
+    assert_eq!((took.stored.len(), took.duplicates, read), (0, 1, whole));
 }
 
 // The place: the take-in and the worker's first reads, over the record store's file and the service's loop.

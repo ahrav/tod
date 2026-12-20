@@ -1178,20 +1178,10 @@ fn a_repeat_behind_a_lost_payload() -> (usize, usize, Option<Vec<u8>>) {
     )
 }
 
-/// What the repeat does today: it is counted a duplicate and acknowledged, with no put and no read of the
-/// stored payload, which stays absent.
 #[test]
-#[ignore = "stale on main at 6b60672a: a repeat puts a lost payload again (pull request 414)"]
-fn a_repeat_of_a_delivery_is_a_duplicate_and_leaves_its_lost_payload_absent() {
-    let (stored, duplicates, read) = a_repeat_behind_a_lost_payload();
-    assert_eq!((stored, duplicates, read), (0, 1, None));
-}
-
-#[test]
-#[ignore = "fails on main at da761b47: the take-in drops a repeat of a delivery as a duplicate with no look at the stored payload, so the repeat's bytes do not bring a lost payload back"]
 fn a_repeat_of_a_delivery_brings_its_lost_payload_back() {
-    let (_, _, read) = a_repeat_behind_a_lost_payload();
-    assert_eq!(read, Some(b"a".to_vec()));
+    let (stored, duplicates, read) = a_repeat_behind_a_lost_payload();
+    assert_eq!((stored, duplicates, read), (0, 1, Some(b"a".to_vec())));
 }
 
 // The place: the take-in's page of pending events, and a wake over a scope that reads absent.
