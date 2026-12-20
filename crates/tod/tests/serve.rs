@@ -8685,7 +8685,7 @@ mod cq_17_a_root_has_one_owning_process {
         let main = std::fs::read_to_string(src.join("main.rs")).expect("src/main.rs");
         let setup = src.join("serve").join("setup.rs");
         let setup = std::fs::read_to_string(setup).expect("src/serve/setup.rs");
-        let guard = "if !lease.stands(root) {\n        return Err(Exit::Failed);\n    }";
+        let guard = "if !lease.stands(root) {\n        return Err(Unopened::Failed(None));\n    }";
         let word = [
             "tod::serve::setup::restoring(root)",
             guard,
