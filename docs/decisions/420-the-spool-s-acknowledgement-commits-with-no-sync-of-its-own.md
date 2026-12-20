@@ -95,6 +95,9 @@ I is a case of that file that the round step added:
 `a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored`. Its rows hold that `is_dead`
 reads a marked handle as closed with no call before it, and that an `append` or an acknowledgement as the first
 call on a marked handle answers the closed handle's text and leaves `last` and `acked` as they stood.
+Each row of B reads the handle's `connection` slot behind the answer of `ack` and ahead of `is_dead`; the
+mutation step added that reading. `is_dead` calls `lock`, and `lock` drops the connection of a handle whose
+`lowered` stands, so the slot's reading is the one that holds that `settle` closed the connection inside the call.
 
 | Condition | Where the form meets it | Held by |
 |---|---|---|
