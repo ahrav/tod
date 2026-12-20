@@ -59,7 +59,7 @@ stores: <data>: <clause>`, and a start prints it behind `tod serve: `.
 `tod version`, with no further word, prints one line and ends at status 0:
 
 ```text
-version build=0.1.0 form_level=2 records_layout=4 spool_layout=1
+version build=0.1.0 form_level=2 records_layout=2 spool_layout=1
 ```
 
 `build` is the package's version and moves with the manifest's version; `form_level` is the core's form level,

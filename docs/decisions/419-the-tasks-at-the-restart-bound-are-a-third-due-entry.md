@@ -60,6 +60,9 @@ and makes the partial index `record_at_restart_bound` on `(at_restart_bound, key
 set, the form in which #364 restated the two time indexes. No read takes the column from a row without the row's
 body: the due read and the exact-time read answer the record, and the fill reads the body.
 
+`tod version` and `tod status` report `records_layout=4`. This replaces the `records_layout=2` value in the
+example in `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, which records the earlier layout.
+
 A row of a store of layout 2 or 3 holds no value in the new column, and the step's SQL cannot take the count from
 a body, so behind the step's text, inside the write transaction of `migrate`, the adapter walks
 `record_claimable_from` in pages of 64 and decodes each task's body. It writes the cell where the body decodes,
