@@ -13,10 +13,7 @@ pub const LOW: u64 = POSITIONS / 2;
 #[must_use]
 pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u64>) -> Spooled {
     let source = source();
-    let (left, last) = extent(
-        || spool.left(&source).ok(),
-        || spool.last(&source).ok().map(Position::get),
-    );
+    let (left, last) = extent(|| spool.left(&source).ok(), || spool.last(&source).ok());
     let acked = spool.acked(&source).ok().map(Position::get);
     Spooled {
         source: SOURCE.to_owned(),
@@ -35,10 +32,10 @@ pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u6
 /// `extent` reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.
 fn extent(
     left: impl FnOnce() -> Option<u64>,
-    last: impl FnOnce() -> Option<u64>,
+    last: impl FnOnce() -> Option<Position>,
 ) -> (Option<u64>, Option<u64>) {
     let left = left();
-    (left, last())
+    (left, last().map(Position::get))
 }
 
 /// `ranged` returns the range label for `left` when `last`, `acked`, and `left` are all `Some`; otherwise it
@@ -88,13 +85,13 @@ mod tests {
 
     #[test]
     fn an_append_between_the_two_extent_reads_leaves_one_position_left_over_its_unread_delivery() {
-        use super::{POSITIONS, extent};
+        use super::{POSITIONS, Position, extent};
         use std::cell::Cell;
         let read = 5 * POSITIONS + POSITIONS - 1;
         let appended = Cell::new(0);
         let (left, last) = extent(
             || Some(1 - appended.replace(1)),
-            || Some(read + appended.replace(1)),
+            || Position::new(read + appended.replace(1)),
         );
         let unread = crate::render::unread(last, Some(read), Some(read));
         let range = ranged(last, Some(read), left);

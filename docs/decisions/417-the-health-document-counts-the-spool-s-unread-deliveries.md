@@ -14,10 +14,12 @@ every later one does. The file `health` keeps its members.
 ## The read and its cost
 
 `Stepper::figures` reads the acknowledged position by `IntakeSpool::acked` on the loop's handle, behind the
-reads of `accepted`, which hands out the last position it read, so a pass reads the last position no second
-time. The cursor's position is `IntakeHealth::position` of the answer of `intake_health` that the pass already
-reads. Each pass makes one more statement on the spool than before: a source with 1 to 1,048,575 appends two in
-the place of one, a source with no append three in the place of two, a full source four in the place of three.
+reads of `accepted`, which hands out the last position it read, so `unread` adds no read of the last position.
+The cursor's position is `IntakeHealth::position` of the answer of `intake_health` that `figures` already reads.
+Each call of `figures`, which `Board::post` makes once a pass beside the statements of the pass's step, makes one
+more statement on the spool than before: two in the place of one for a source with 1 to 1,048,575 appends, three
+in the place of two for a source with no append, and four in the place of three for a source with 1,048,576
+appends, where `accepted` reads the last position a second time behind what is left of the range.
 Each runs under the handle's own lock on the loop's thread and takes no write lock of the engine; the listener
 appends on its own handle.
 
@@ -43,10 +45,14 @@ pending while 3,068 deliveries stood unread.
 
 ## A failed read and the limit of one pass
 
-A failed read of the acknowledged position, of the last position or of `intake_health` reads `unread` null.
+A failed read of the acknowledged position, of the last position, of what is left of the range or of
+`intake_health` reads `unread` null. `accepted` reads what is left for a source with no append and for a source
+with 1,048,576 appends, and a failed read of it there also reads `accepted` null and `state` `unreadable`.
 `state` keeps its rule: it reads `unreadable` for the reads that the entry of #219 names, and a failed read of the
-acknowledged position alone leaves it as the other reads give it, so a watch of `state` sees no new verdict for
-a figure that is no health verdict.
+acknowledged position alone leaves it as the other reads give it in the document of that pass, so a watch of
+`state` sees no new verdict for a figure that is no health verdict. A busy answer keeps the loop's handle; any
+other failure of the read closes it, as it does for every read of the spool, and the loop's check of its faults
+behind that pass finds the dead handle and ends the loop with status 1.
 
 The three values come from three reads. The loop's thread alone takes in and acknowledges, so between the reads
 of one pass only the last position can rise: `unread` can fall short by the appends that arrive inside the
@@ -78,13 +84,20 @@ campaign's lead for this ticket.
 
 ## The sentences this entry ends or narrows
 
-- `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: the clause "no member of the document
-  gives the spool's backlog or shows a drain" is ended: `unread` gives the spool's backlog, and a falling
-  `unread` shows a drain. The list of the members of `sources` gains `unread`, behind the two members that the
-  entry of #370 added. The sentence "A figure whose read fails at a pass reads null in that document, and `state`
-  then reads `unreadable`" holds for the reads that it names; a failed read of the acknowledged position reads
-  `unread` null and leaves `state`.
+- `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: the text "a delivery that the spool
+  holds and the loop has yet to take in counts in `accepted` alone, and no member of the document gives the
+  spool's backlog or shows a drain" is ended: such a delivery counts in `accepted` and in `unread`, and `unread`
+  gives the spool's backlog. A falling `unread` shows the take-in working through that backlog. `unread` reads 0
+  once the greater of the cursor's and the acknowledged position reaches the last position, which can come ahead
+  of the spool's drained state, `acked` equal to `last`, while an acknowledgement fails. The list of the members
+  of `sources` gains `unread`, behind the two members that the entry of #370 added. The sentence "A figure whose
+  read fails at a pass reads null in that document, and `state` then reads `unreadable`" holds for the reads
+  that it names; a failed read of the acknowledged position reads `unread` null and leaves `state`.
 - `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: the sentence "The health document gains
   no `left` and no `unread`: each would add a statement on the spool to every pass, and its `accepted` already
   counts the range's use." is ended for `unread`, which the document now holds at the cost of one statement a
   pass. `left` stays out of the document.
+- `392-the-loop-ends-unhealthy-at-the-eighth-failed-read-of-the-sto.md`: the clause "the alerts' raising and the
+  health document's figures are reads that the document already shows as `unreadable`" is narrowed: it holds
+  for the reads of the figures that the entry of #219 names, and a failed read of the acknowledged position
+  reads `unread` null and leaves `state`.

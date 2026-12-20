@@ -70,8 +70,7 @@ pub fn kind(kind: PortErrorKind) -> &'static str {
 /// taken; a delivery between `acked` and the cursor's `position` is stored and counts as read.
 #[must_use]
 pub fn unread(last: Option<u64>, acked: Option<u64>, position: Option<u64>) -> Option<u64> {
-    let read = acked.zip(position).map(|(acked, at)| acked.max(at));
-    last.zip(read).map(|(last, read)| last.saturating_sub(read))
+    Some(last?.saturating_sub(acked?.max(position?)))
 }
 
 /// `spool` returns a string with `unread` equal to `max(0, last - max(acked, position))` when all three inputs

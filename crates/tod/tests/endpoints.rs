@@ -2958,6 +2958,97 @@ mod figures_of_a_pass {
     }
 
     #[test]
+    fn a_failed_read_of_the_cursor_or_of_the_spool_reads_null_unread() {
+        let case = Case::new("figures-unread-null");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let appended = wired
+            .producer
+            .append(&support::source(), &support::arrival("a"));
+        appended.expect("one append");
+        calls.fail_get(Key::SourceCursor(support::source()));
+        let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
+        let figures_read = (read.unread, read.accepted);
+        assert_eq!(figures_read, (None, Some(1)), "the cursor did not read");
+        assert!(
+            null(intake(&published(&wired, &read)), "unread"),
+            "the cursor"
+        );
+        let connection = orphan(&wired.layout);
+        let read = figures(&wired);
+        let figures_read = (read.unread, read.accepted, read.pending);
+        assert_eq!(
+            figures_read,
+            (None, None, Some(0)),
+            "the spool did not read"
+        );
+        assert!(
+            null(intake(&published(&wired, &read)), "unread"),
+            "the spool"
+        );
+        drop(connection);
+        drop(stepper);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_cursor_ahead_of_the_acknowledged_position_counts_its_deliveries_as_read() {
+        let case = Case::new("figures-unread-cursor");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let mut stepper = stepper(&wired, &calls);
+        for id in ["a", "b", "c"] {
+            let appended = wired
+                .producer
+                .append(&support::source(), &support::arrival(id));
+            appended.expect("one append");
+        }
+        support::pause(&wired.layout, &clock);
+        assert!(matches!(stepper.step(), Stepped::Paused(took) if took.stored == 3));
+        let at = last(&wired.layout).get();
+        let stored = i64::try_from(at).expect("a stored position");
+        let connection = support::spool_file(&wired.layout);
+        let name = support::source();
+        let name = name.as_str().as_bytes();
+        let lowered = "UPDATE source SET acked = ?2 WHERE name = ?1";
+        let lowered = connection.execute(lowered, rusqlite::params![name, stored - 2]);
+        assert_eq!(
+            lowered.expect("the update"),
+            1,
+            "the acknowledged position under the cursor"
+        );
+        for position in [stored - 1, stored] {
+            let kept = connection.execute(
+                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                 VALUES (?1, ?2, x'6b', x'6b', x'', x'')",
+                rusqlite::params![name, position],
+            );
+            assert_eq!(
+                kept.expect("the insert"),
+                1,
+                "a delivery the acknowledgement left"
+            );
+        }
+        let acked = wired.opened.spool.acked(&support::source()).expect("acked");
+        assert_eq!(acked.get(), at - 2, "the spool reads the planted position");
+        let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
+        let figures_read = (read.unread, read.pending, read.accepted);
+        assert_eq!(
+            figures_read,
+            (Some(0), Some(3), Some(3)),
+            "the cursor's position"
+        );
+        drop(connection);
+        drop(stepper);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
     fn health_distinguishes_an_append_failure_on_a_live_spool_from_quiet() {
         let case = Case::new("figures-append-failed");
         let served = Served::new(&case, &StoreClock::at(START), quiet());

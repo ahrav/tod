@@ -116,11 +116,10 @@ impl Stepper {
         let chain = paused.zip(self.source_paused());
         let chain = chain.map(|(store, source)| store || source);
         let health = self.reader.intake_health(&source()).ok();
-        let extent = accepted(spool);
-        let accepted = extent.map(|(accepted, _)| accepted);
+        let (accepted, last) = accepted(spool).unzip();
         let acked = spool.acked(&source()).ok().map(Position::get);
         let position = health.as_ref().map(|health| health.position.get());
-        let unread = crate::render::unread(extent.map(|(_, last)| last), acked, position);
+        let unread = crate::render::unread(last, acked, position);
         let state = match (&health, chain, at, accepted) {
             (Some(health), Some(paused), Some(_), Some(_)) => SourceState::of(health.state, paused),
             _ => None,
