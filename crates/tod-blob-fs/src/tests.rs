@@ -6488,7 +6488,7 @@ mod first_use {
                 (mut first, mut second): (u32, u32),
                 bytes: &[u8],
             ) -> (u32, u32) {
-                for pair in bytes.chunks_exact(8) {
+                for pair in bytes.as_chunks::<8>().0 {
                     let low = word([pair[0], pair[1], pair[2], pair[3]]);
                     let high = word([pair[4], pair[5], pair[6], pair[7]]);
                     first = first.wrapping_add(low).wrapping_add(second);
@@ -10986,6 +10986,75 @@ mod first_use {
                     .map(|(end, start)| (end.0 - start.0, end.1 - start.1)),
                 Some((log, 4)),
                 "between BEGIN and ROLLBACK the thread writes {log} bytes in four calls, the header and then whole frames in three pieces: {marks:?}"
+            );
+            assert_eq!(store.fault(), None);
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn beside_a_log_just_past_two_pieces_the_second_write_reads_each_piece_once() {
+            const PIECE: u64 = 1 << 20;
+            const FRAME: u64 = 1_024 + 24;
+            fn read_calls() -> u64 {
+                let mut text = [0; 1_024];
+                let read = File::open("/proc/thread-self/io")
+                    .and_then(|mut io| io.read(&mut text))
+                    .expect("read the thread's counts of I/O in one call");
+                std::str::from_utf8(&text[..read])
+                    .ok()
+                    .and_then(|io| io.lines().find_map(|line| line.strip_prefix("syscr: ")))
+                    .and_then(|count| count.parse().ok())
+                    .expect("the thread's count of read calls")
+            }
+            let peer = peer(
+                "beside_a_log_just_past_two_pieces_read_once",
+                1550,
+                Durability::Full,
+            );
+            peer.connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the peer's automatic checkpoint off");
+            let mut large = 0;
+            while log_len(&peer.path) + 128 * FRAME <= 2 * PIECE {
+                insert(&peer.connection, &numbered(large, 100 << 10));
+                large += 1;
+            }
+            while log_len(&peer.path) <= 2 * PIECE {
+                peer.connection
+                    .pragma_update(None, "user_version", 1)
+                    .expect("commit the layout number again, which adds one frame of page 1");
+            }
+            let log = log_len(&peer.path);
+            assert!(
+                log > 2 * PIECE && log - 2 * PIECE <= FRAME,
+                "the log runs past two pieces of 1 MiB by at most one frame of {FRAME} bytes: {log} bytes"
+            );
+            let marks = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&marks);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if matches!(context.action, AuthAction::Transaction { .. }) {
+                            seen.lock().expect("lock the marks").push(read_calls());
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            marks.lock().expect("lock the marks").clear();
+            assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let marks = marks.lock().expect("lock the marks").clone();
+            assert_eq!(
+                marks
+                    .get(1)
+                    .zip(marks.first())
+                    .map(|(end, start)| end - start),
+                Some(6),
+                "between BEGIN and ROLLBACK the thread makes six read calls: the first mark's own, the index \
+                 header, the log's header and three pieces, each read once: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
