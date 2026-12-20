@@ -8,6 +8,8 @@ use crate::scenarios::authority::LINKS;
 use crate::scenarios::tasks::{captured, scenario};
 use crate::scenarios::waits::{I6_CRASH_SHAPE, I11_SHAPE};
 
+pub const I1_STRAY: &str = "sim::i1::a_call_on_an_absent_or_another_task_s_record_is_refused";
+
 pub const I4_KNOT: &str = "sim::i4::a_chain_tied_under_itself_blocks_a_send_and_a_finish";
 
 fn knotted(seed: u64, oracle: Oracle) -> Report {
@@ -44,9 +46,16 @@ pub(crate) fn strayed(
 
 #[must_use]
 pub fn cases() -> Vec<Case> {
-    vec![Case {
-        name: I4_KNOT,
-        invariant: 4,
-        run: knotted,
-    }]
+    vec![
+        Case {
+            name: I1_STRAY,
+            invariant: 1,
+            run: |seed, oracle| strayed(I1_STRAY, |_| (), seed, oracle),
+        },
+        Case {
+            name: I4_KNOT,
+            invariant: 4,
+            run: knotted,
+        },
+    ]
 }

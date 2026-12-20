@@ -38,6 +38,7 @@ pub const ROW_13_DISPATCH: &str = "row13.dispatch";
 pub const ROW_14: &str = "row14";
 pub const MARK_REFUSED: &str = "authority.mark_refused";
 pub const BIND_REFUSED: &str = "authority.bind_refused";
+pub const FOUND_MOVED: &str = "intake.found_moved";
 pub const STEP_REFUSED: &str = "authority.step_refused";
 pub const FINISH_REFUSED: &str = "finish.result_refused";
 pub const FINISH_COUNTED: &str = "finish.counted";
