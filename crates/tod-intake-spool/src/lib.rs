@@ -38,6 +38,8 @@ use error::{busy, code, port};
 
 /// The name of the spool's file inside its directory.
 pub const FILE_NAME: &str = "spool.db";
+/// A spool file's `user_version` counts applied layout steps.
+pub const LAYOUT: i64 = layout::LAYOUT;
 /// Paths using `LOCK_FILE` resolve relative to the spool directory.
 pub const LOCK_FILE: &str = "spool.lock";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096

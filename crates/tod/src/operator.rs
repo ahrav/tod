@@ -3,6 +3,7 @@ use std::fmt;
 use std::io::Write;
 use std::sync::Arc;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -66,6 +67,22 @@ pub struct Beside {
     /// `render::fleet`, which adds `host_ms` and `store_ahead_ms` to the status header.
     pub host: Option<Box<dyn Fn() -> Timestamp>>,
     pub service: Option<LastWord>,
+    pub spooled: Option<Spooled>,
+}
+
+/// `status` passes `Spooled` to `render::spool` and its `form_level` and `records_layout` to `render::store`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spooled {
+    pub source: String,
+    pub layout: i64,
+    pub left: Option<u64>,
+    pub range: Option<&'static str>,
+    pub last: Option<u64>,
+    pub acked: Option<u64>,
+    pub failed: Option<PortErrorKind>,
+    pub failing_since_ms: Option<u64>,
+    pub form_level: u64,
+    pub records_layout: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -116,6 +133,8 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     run_with(command, ports, &Beside::default(), out, err)
 }
 
+/// For `status`, `run_with` prints the fleet lines first, followed by the `spool` line and the `store` line where
+/// `beside.spooled` is set, then the `service` line where `beside.service` is set.
 pub fn run_with(
     command: &Command,
     ports: &Ports,
@@ -186,6 +205,15 @@ fn status(kernel: &Kernel, beside: &Beside, out: &mut dyn Write) -> Result<(), F
     let fleet = read()?;
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);
+    if let Some(spooled) = &beside.spooled {
+        let cursor = fleet
+            .sources
+            .iter()
+            .find(|one| one.source.as_str() == spooled.source);
+        let position = cursor.map(|one| one.health.position.get());
+        lines.push(render::spool(spooled, position, fleet.at));
+        lines.push(render::store(spooled.form_level, spooled.records_layout));
+    }
     if let Some(word) = &beside.service {
         lines.push(render::service(word, host));
     }
