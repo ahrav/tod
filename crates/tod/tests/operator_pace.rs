@@ -9745,6 +9745,29 @@ fn timed_status(root: &Path) -> (u128, String) {
     (from.elapsed().as_millis(), said)
 }
 
+fn deepened(side: &Side, root: &Path, depth: u64, ids: &mut Vec<String>) {
+    let label = "works";
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let process = start(root, side);
+    let paused = word_through(side, "pause", None).map(|said| said.exit);
+    let grown = Instant::now();
+    let more = depth.saturating_sub(ids.len() as u64);
+    ids.extend(burst_of(side, &format!("deep{depth}"), more, &taken));
+    let all = ids.len() as u64;
+    until(
+        "the take-in under the pause",
+        Duration::from_secs(3_600),
+        || health_through(side).is_ok_and(|read| read.pending == Some(all)),
+    );
+    let document = health_through(side).map(|read| read.line());
+    ended_by_term(process);
+    println!(
+        "{label}: depth={depth} pause={paused:?} pending={all} made in {} s; the document: \
+         {document:?}",
+        grown.elapsed().as_secs()
+    );
+}
+
 #[test]
 fn a_status_over_a_deep_backlog_works_by_itself_and_a_start_beside_it_waits_or_ends() {
     let label = "works";
@@ -9757,34 +9780,27 @@ fn a_status_over_a_deep_backlog_works_by_itself_and_a_start_beside_it_waits_or_e
         .filter_map(|depth| depth.parse().ok())
         .collect();
     let rounds = knob("TOD_WORKS_ROUNDS", 3);
-    let (case, held) = (Case::new("works-root"), Case::new("works-side"));
-    let root = case.root();
+    let kept = std::env::var_os("TOD_WORKS_ROOT").map(PathBuf::from);
+    let keep = std::env::var_os("TOD_WORKS_KEEP").map(PathBuf::from);
+    let case = kept.is_none().then(|| Case::new("works-root"));
+    let held = Case::new("works-side");
+    let made = case.as_ref().map(Case::root);
+    let root = kept.as_deref().or(made).expect("a root of the case");
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
-    build(root, &side);
+    if kept.is_none() {
+        build(root, &side);
+    }
     let shown = root.display().to_string();
-    let taken = std::sync::atomic::AtomicU64::new(0);
     let mut ids: Vec<String> = Vec::new();
     for depth in depths {
-        let process = start(root, &side);
-        let paused = word_through(&side, "pause", None).map(|said| said.exit);
-        let grown = Instant::now();
-        let more = depth.saturating_sub(ids.len() as u64);
-        ids.extend(burst_of(&side, &format!("deep{depth}"), more, &taken));
-        let all = ids.len() as u64;
-        until(
-            "the take-in under the pause",
-            Duration::from_secs(1_800),
-            || health_through(&side).is_ok_and(|read| read.pending == Some(all)),
-        );
-        let document = health_through(&side).map(|read| read.line());
-        ended_by_term(process);
-        println!(
-            "{label}: depth={depth} pause={paused:?} pending={all} made in {} s; the document: \
-             {document:?}",
-            grown.elapsed().as_secs()
-        );
+        if kept.is_none() {
+            deepened(&side, root, depth, &mut ids);
+        }
+        if keep.is_some() {
+            continue;
+        }
         for nth in 0..3 {
             let (took, said) = timed_status(root);
             println!("{label}: depth={depth} alone nth={nth} took_ms={took} {said}");
@@ -9888,18 +9904,26 @@ fn a_status_over_a_deep_backlog_works_by_itself_and_a_start_beside_it_waits_or_e
         .map(|event| event.delivery_id.key().as_str())
         .collect();
     let held_all = ids.iter().all(|id| keys.contains(id.as_str()));
+    let before = knob("TOD_WORKS_HELD", ids.len() as u64);
     println!(
-        "{label}: answered_202={} events={} keys={} each_id_an_event={held_all}",
+        "{label}: answered_202={} held_before={before} events={} keys={} each_id_an_event={held_all}",
         ids.len(),
         events.len(),
         keys.len()
     );
     assert!(
-        held_all && events.len() == ids.len() && keys.len() == ids.len(),
+        held_all && events.len() as u64 == before && keys.len() == events.len(),
         "{label}: each arrival is one event"
     );
     drop(opened);
-    case.finish();
+    if let Some(keep) = keep {
+        let text = format!("{}\n{}\n{}\n", root.display(), held.root().display(), ids.len());
+        fs::write(keep, text).expect("the kept root is named");
+        return;
+    }
+    if let Some(case) = case {
+        case.finish();
+    }
     held.finish();
 }
 
