@@ -1033,6 +1033,69 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_fixture_stores_one_verified_result_for_each_owner_link_of_a_finding() {
+        use tod_core::records::{ClaimState, EvidenceRef, Origin};
+        let mut linked = fixture();
+        linked.links = 3;
+        let world = World::new(5, START, linked);
+        let judged = world.judged().expect("a world with links").clone();
+        let snapshot = world.snapshot();
+        let rows = || snapshot.records().values().map(Versioned::record);
+        let links = rows().filter_map(|row| match row {
+            Record::Link(link) => Some(link),
+            _ => None,
+        });
+        let links: Vec<_> = links.collect();
+        let results = rows().filter_map(|row| match row {
+            Record::Claim(claim) => Some(claim),
+            _ => None,
+        });
+        let results: Vec<_> = results.collect();
+        assert_eq!((links.len(), results.len()), (6, 6));
+        let mut last = Vec::new();
+        for at in 0..2 {
+            let finding = world.subject(at);
+            let held = links.iter().filter(|link| link.to == finding);
+            let held: Vec<_> = held.collect();
+            assert_eq!(held.len(), 3, "finding {at}");
+            let result_of = |link: &tod_core::records::Link| {
+                let cites = results.iter().filter(|result| {
+                    result.subject == finding && result.evidence.first() == link.evidence.first()
+                });
+                let cites: Vec<_> = cites.map(|result| (result.id, result.state)).collect();
+                assert_eq!(cites.len(), 1, "finding {at}");
+                cites[0]
+            };
+            for link in &held {
+                let form = (link.kind.as_str(), link.origin, link.compartment);
+                let expected = (super::JUDGES, Origin::Owner, judged.compartment);
+                assert_eq!(form, expected, "finding {at}");
+                assert!(matches!(link.evidence[..], [EvidenceRef::Blob(_)]));
+                assert_eq!(result_of(link).1, ClaimState::Verified, "finding {at}");
+            }
+            let greatest = held.iter().max_by_key(|link| link.id);
+            last.push(result_of(greatest.expect("a link")).0);
+        }
+        assert_eq!(judged.last, last);
+        assert!(!judged.narrowed.can_read(judged.compartment));
+        let widened = judged.narrowed.clone().with_read(judged.compartment);
+        assert_eq!(widened, judged.grant);
+        let scopes = rows().filter_map(|row| match row {
+            Record::Scope(scope) if scope.id != ScopeId::STORE => Some(scope),
+            _ => None,
+        });
+        for scope in scopes {
+            assert_eq!(scope.authority, judged.grant);
+            assert_ne!(scope.compartment, judged.compartment);
+        }
+        let bare = World::new(5, START, fixture());
+        assert!(bare.judged().is_none());
+        let stored = bare.snapshot();
+        let kinds = [RecordKind::Link, RecordKind::Claim];
+        assert_eq!(kinds.map(|kind| count(&stored, kind)), [0, 0]);
+    }
+
+    #[test]
     fn a_fixture_past_the_transaction_bound_is_written_whole() {
         let mut large = fixture();
         large.subjects = TRANSACTION_BOUND;

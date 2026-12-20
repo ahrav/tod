@@ -1186,6 +1186,59 @@ fn the_finish_counters_count_an_applied_finishing_commit_alone() {
     }
 }
 
+fn finishing_over(checks: usize, puts_task: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, TRANSACTION_BOUND, Transaction};
+    use tod_core::records::Key;
+    let mut done = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let snapshot = ctx.world().snapshot();
+        let rows = snapshot.records();
+        let links = rows.iter().filter(|(key, _)| matches!(key, Key::Link(_)));
+        let results = rows.iter().filter(|(key, _)| matches!(key, Key::Claim(_)));
+        let checked = links.chain(results).take(checks);
+        let mut commit = checked.fold(Transaction::new(), |commit, (key, held)| {
+            commit.check(key.clone(), Expect::Version(held.version()))
+        });
+        if puts_task {
+            let host = ctx.world().host().record_store();
+            let key = Key::Task(lease.task);
+            let row = host.get(&key).expect("a read").expect("a stored row");
+            commit = commit.put(row.record().clone(), Expect::Version(row.version()));
+        }
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            let committed = store.commit(commit).map(|_| ());
+            committed.map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
+    linked.profile.drawn_crashes = false;
+    linked.fixture.links = TRANSACTION_BOUND / 2;
+    linked
+}
+
+#[test]
+fn the_finish_counters_count_a_put_of_the_lease_s_task_and_a_full_commit_from_the_bound() {
+    use tod_core::ports::record_store::TRANSACTION_BOUND;
+    let full = TRANSACTION_BOUND - 1;
+    let rows = [
+        (1, false, (0, 0)),
+        (full - 1, true, (1, 0)),
+        (full, true, (1, 1)),
+    ];
+    for (checks, puts_task, expected) in rows {
+        let report = run(finishing_over(checks, puts_task), CASE, 0, Oracle::On);
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let counted = (count(witness::FINISH_COUNTED), count(witness::FINISH_FULL));
+        let label = format!("{checks} checks, a put of the task {puts_task}");
+        assert_eq!(counted, expected, "{label}");
+    }
+}
+
 fn bound_alone() -> Scenario {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{Key, Scope, ScopeId};
@@ -1279,21 +1332,33 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
     use crate::ports::Window;
     let linked = |oracle| {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
+        let (sink, made) = (Arc::clone(&seen), Arc::clone(&seen));
+        let beside = Arc::new(Mutex::new(Vec::new()));
+        let other = Arc::clone(&beside);
         let mut calls = 0;
         let role = holder(move |ctx, _, lease| {
             calls += 1;
             let state = match calls {
-                1 | 4 => None,
+                1 | 4 | 6 => None,
                 2 => Some(ClaimState::Verified),
                 3 => Some(ClaimState::Disputed),
                 5 => Some(ClaimState::Verified),
                 _ => return None,
             };
+            let verb = if calls == 6 {
+                Verb::CommitStep {
+                    then: StepEnd::Continue,
+                    handled: Vec::new(),
+                    waits: Vec::new(),
+                    destinations: Vec::new(),
+                }
+            } else {
+                finishing()
+            };
             let judged = ctx.world().judged().expect("a fixture with links");
             let key = Key::Claim(judged.last[0]);
             let store = Arc::clone(ctx.store());
-            let answer = ctx.call(finishing(), Some(&lease), |_| {
+            let answer = ctx.call(verb, Some(&lease), |_| {
                 if let Some(state) = state {
                     let read = store.get(&key).expect("a read").expect("the result");
                     let Record::Claim(mut held) = read.record().clone() else {
@@ -1309,15 +1374,21 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
             hold(&sink, "the windows").push(ctx.window());
             Some(taken(answer))
         });
-        let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
+        let watcher = script(move |ctx| {
+            let made = hold(&made, "the windows").len();
+            hold(&other, "the other slot's windows").push((made, ctx.window()));
+            Ok(Did::Idle)
+        });
+        let mut linked = scenario(vec![vec![pump(), role], vec![watcher]], finding_arrival());
         linked.profile.drawn_crashes = false;
         linked.fixture.links = 1;
         let report = run(linked, CASE, 0, oracle);
         let windows = hold(&seen, "the windows").clone();
-        (windows, report.failure_text().unwrap_or_default())
+        let beside = hold(&beside, "the other slot's windows").clone();
+        (windows, beside, report.failure_text().unwrap_or_default())
     };
     let window = |passed, refused| Some(Window { passed, refused });
-    let (windows, text) = linked(Oracle::On);
+    let (windows, beside, text) = linked(Oracle::On);
     assert_eq!(
         windows,
         [
@@ -1325,12 +1396,17 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
             window(true, false),
             window(true, true),
             window(false, true),
-            window(true, true)
+            window(true, true),
+            None
         ],
         "{text}"
     );
-    let (windows, text) = linked(Oracle::Off);
-    assert_eq!(windows, [None, None, None, None, None], "{text}");
+    let open = |(made, _): &&(usize, Option<Window>)| (1..=5).contains(made);
+    assert!(beside.iter().filter(open).count() > 0, "{beside:?}");
+    let read: Vec<_> = beside.iter().filter_map(|(_, window)| *window).collect();
+    assert_eq!(read, [], "{text}");
+    let (windows, _, text) = linked(Oracle::Off);
+    assert_eq!(windows, [None; 6], "{text}");
     let unlinked = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&unlinked);
     let mut asked = false;

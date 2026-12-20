@@ -409,10 +409,10 @@ pub(crate) mod fixture;
 
 #[cfg(test)]
 mod tests {
-    use tod_core::predicates::{ExpectedWork, PlannedTask, RowKind};
+    use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
     use tod_core::records::{
-        CancelRule, CorrelationId, DeliveryId, EffectKind, Key, OperationState, TaskId, TaskState,
-        Timestamp, Trigger,
+        CancelRule, ClaimState, CorrelationId, DeliveryId, DeliveryKey, EffectKind, EventKind, Key,
+        OperationState, TaskId, TaskState, Timestamp, Trigger,
     };
     use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease, Step, StepEnd, WaitRequest};
     use tod_kernel::{CheckStage, DenialKind, KernelError};
@@ -427,16 +427,18 @@ mod tests {
         past, planned, send_request, starts, step_and_dispatch, step_to,
     };
     use super::{
-        Class, Did, RowState, attempt, claim, classify, fenced, finish, finish_class, rows,
-        step_verb,
+        Class, Did, FINISH_UNPROVEN, RowState, attempt, claim, classify, fenced, finish,
+        finish_class, rows, step_verb,
     };
-    use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, Method, Outcome, SlotId, Verb, Window};
+    use crate::ports::scripted::{Scripted, Seen};
+    use crate::ports::{Call, Engine, Grant, Method, Outcome, Probe, SlotId, Verb, Window};
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
-    use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
+    use crate::world::testing::{
+        A, B, Rig, START, arrival, fixture, put_again, rig, rig_with, source, to,
+    };
 
     /// The claim's classification reads the stored task after an `IllegalTransition` alone: a `Done` or
     /// `Cancelled` task is `Moved`, every other reading an unclassified error, and every other error leaves the
@@ -2004,6 +2006,112 @@ mod tests {
         }
         let lost = finish_class(&KernelError::LeaseLost, window(true, false), true);
         assert_eq!(lost, Ok(Class::Refused));
+    }
+
+    struct Windowed {
+        inner: std::sync::Arc<Scripted>,
+        slot: SlotId,
+        window: Option<Window>,
+    }
+
+    impl Engine for Windowed {
+        fn before(&self, slot: SlotId, call: &Call) -> Grant {
+            self.inner.before(slot, call)
+        }
+
+        fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
+            self.inner.after(slot, call, outcome);
+        }
+
+        fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>) {
+            self.inner.start(slot, verb, lease);
+        }
+
+        fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
+            self.inner.end(slot, verb, probe);
+        }
+
+        fn local(&self, slot: SlotId) -> bool {
+            self.inner.local(slot)
+        }
+
+        fn window(&self, slot: SlotId) -> Option<Window> {
+            self.window.filter(|_| slot == self.slot)
+        }
+    }
+
+    fn finding_work(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId) {
+        let world = &rig.shared.world;
+        let kind = EventKind::new("request").expect("a valid label");
+        let key = DeliveryKey::new("k1").expect("a valid key");
+        let about = vec![world.subject(0)];
+        let pushed = tod_core::ports::intake::Arrival::new(key.clone(), kind, about, Vec::new());
+        world.push(0, pushed);
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let task = bound.expect("a bind").expect("a new task");
+        let row = Row::new(DeliveryId::new(source(0), key), RowKind::Effect(to(0)));
+        let planned = PlannedTask::new(vec![row], false);
+        (ExpectedWork::new(vec![planned]), task)
+    }
+
+    #[test]
+    fn a_finish_classes_a_refused_protected_check_by_the_window_of_its_slot() {
+        use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+        let window = |passed, refused| Some(Window { passed, refused });
+        let unclassified = (FailureId::UnclassifiedError, "Unproven(ProtectedCheck)");
+        let rows = [
+            ("verified", A, window(true, false), Ok(Did::Acted), 0),
+            ("disputed", A, window(true, false), Err(unclassified), 0),
+            ("disputed", A, window(true, true), Ok(Did::Acted), 1),
+            ("disputed", A, window(false, true), Ok(Did::Acted), 1),
+            ("disputed", B, window(true, false), Ok(Did::Acted), 1),
+            ("lost", A, window(true, false), Ok(Did::Acted), 0),
+        ];
+        for (state, windowed, held, answer, unproven) in rows {
+            let mut linked = fixture();
+            linked.links = 1;
+            let mut rig = rig_with(linked);
+            rig.shared.engine = std::sync::Arc::new(Windowed {
+                inner: std::sync::Arc::clone(&rig.engine),
+                slot: windowed,
+                window: held,
+            });
+            let (mut slot, mut other) = (rig.slot(A, 0), rig.slot(B, 0));
+            let (work, task) = finding_work(&rig, &mut slot);
+            claim(&mut slot, &work).expect("a claim");
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]);
+            let world = &rig.shared.world;
+            if state == "disputed" {
+                let judged = world.judged().expect("a world with links");
+                let store = world.host().record_store();
+                let key = Key::Claim(judged.last[0]);
+                let read = store.get(&key).expect("a read").expect("the result");
+                let Record::Claim(mut result) = read.record().clone() else {
+                    panic!("a claim row");
+                };
+                result.state = ClaimState::Disputed;
+                let expect = Expect::Version(read.version());
+                let put = Transaction::new().put(Record::Claim(result), expect);
+                store.commit(put).expect("the result's put");
+            }
+            if state == "lost" {
+                let expiry = slot.lease().expect("a lease").expires_at;
+                world.move_store(past(expiry));
+                assert_eq!(claim(&mut other, &work), Ok(Did::Acted));
+            }
+            let finished = finish(&mut slot, &work);
+            let finished = finished.map_err(|failure| (failure.id, failure.detail));
+            let answer = answer.map_err(|(id, detail)| (id, detail.to_owned()));
+            let counted = slot.counters().get(FINISH_UNPROVEN).copied().unwrap_or(0);
+            let label = format!("{state}, the window {held:?} of {windowed:?}");
+            assert_eq!((finished, counted), (answer, unproven), "{label}");
+            let done = world.task(task).map(|held| held.state) == Some(TaskState::Done);
+            assert_eq!(done, state == "verified", "{label}");
+        }
     }
 
     #[test]

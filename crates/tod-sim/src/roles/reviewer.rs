@@ -294,6 +294,26 @@ mod tests {
     }
 
     #[test]
+    fn the_reviewer_starts_a_trip_once_a_task_runs_or_work_is_open() {
+        let mut linked = fixture();
+        linked.links = 1;
+        linked.subjects = 1;
+        let rig = rig_with(linked);
+        let mut slot = rig.slot(A, 0);
+        slot.set_phase(Phase::Fault);
+        let mut reviewer = Reviewer::default();
+        assert_eq!(reviewer.step(&mut slot), Ok(Did::Idle));
+        assert_eq!((moved(&slot), reviewer.left), (0, TRIPS));
+        rig.shared.world.push(0, arrival("k0"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+        assert_eq!(reviewer.step(&mut slot), Ok(Did::Acted));
+        assert_eq!((moved(&slot), reviewer.left), (1, TRIPS - 1));
+    }
+
+    #[test]
     fn the_reviewer_starts_trips_in_the_fault_phase_up_to_its_bound_and_leads_each_back() {
         let (rig, mut slot) = opened(1);
         let world = Arc::clone(&rig.shared.world);
