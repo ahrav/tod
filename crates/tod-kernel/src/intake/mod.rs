@@ -171,8 +171,8 @@ impl Kernel {
             }
             match self.witness(source, arrival.key())? {
                 Some((event, version)) => {
-                    if self.brings_lost_payload(&cursor, &event, arrival)? {
-                        lost.push(arrival.payload());
+                    if self.payload_lost_here(&cursor, &event)? {
+                        lost.push((arrival.key(), event.payload_hash));
                     }
                     witnesses.push((Key::Event(event.id), version));
                 }
@@ -188,8 +188,16 @@ impl Kernel {
             .iter()
             .map(|(_, arrival)| arrival.payload())
             .collect();
-        // Appending `lost` keeps the first `pending.len()` hashes aligned with pending arrivals.
-        payloads.extend(lost);
+        // Appending the lost payloads keeps the first `pending.len()` hashes aligned with pending arrivals; see
+        // `docs/decisions/407-a-repeat-of-a-delivery-puts-its-event-s-lost-payload-again.md`.
+        for (key, hash) in lost {
+            let mut arrivals = batch
+                .arrivals()
+                .iter()
+                .filter(|arrival| arrival.key() == key);
+            let same = arrivals.find(|arrival| ContentHash::of(arrival.payload()) == hash);
+            payloads.extend(same.map(Arrival::payload));
+        }
         if !payloads.is_empty() {
             let hashes = self
                 .ports
@@ -264,19 +272,11 @@ impl Kernel {
         stored.map_err(unavailable)?.map(unpack).transpose()
     }
 
-    /// Hashing cost grows with payload size, so `brings_lost_payload` hashes `arrival.payload()` only when the
-    /// read returns `BoundedBlob::Absent` and `cursor.compartment == event.compartment`.
-    fn brings_lost_payload(
-        &self,
-        cursor: &SourceCursor,
-        event: &Event,
-        arrival: &Arrival,
-    ) -> Result<bool, KernelError> {
+    fn payload_lost_here(&self, cursor: &SourceCursor, event: &Event) -> Result<bool, KernelError> {
         let blobs = &self.ports.blob_store;
         let read = blobs.get_within(event.compartment, &event.payload_hash, 0);
         Ok(matches!(read.map_err(unavailable)?, BoundedBlob::Absent)
-            && cursor.compartment == event.compartment
-            && ContentHash::of(arrival.payload()) == event.payload_hash)
+            && cursor.compartment == event.compartment)
     }
 
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
@@ -399,7 +399,7 @@ fn is_refusal(failure: &IntakeFailure) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tod_core::records::{CompartmentId, ContentHash, CorrelationId, ScopeId, SubjectId};
+    use tod_core::records::{CompartmentId, CorrelationId, ScopeId, SubjectId};
 
     fn widest_event(subjects: usize) -> Record {
         let at = Timestamp::from_millis(0);
