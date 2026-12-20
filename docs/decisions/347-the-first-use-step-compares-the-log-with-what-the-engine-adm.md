@@ -313,8 +313,22 @@ the same stop with no drop.
    connection on the file has closed, whose first read rebuilds the index as a new process's would. The copies hold
    zeros past a durable prefix or a turned-back transaction's frames; no case puts an earlier generation's frames, a
    block's stale bytes or a partial drop there, and the comparison's refusal of those is read from its checksum over
-   the admitted range. The cases ran on Linux 6.18 on XFS, on aarch64, and their reads of the lock table ran on that
-   kernel and that file system alone. The outside harness ran an earlier build of this form over the record store
+   the admitted range. The cases ran on Linux 6.18 on XFS, on aarch64, and their reads of the lock lines of the
+   process's own descriptors on the index, from `/proc/self/fdinfo`, ran on that kernel and that file system alone.
+   A first form of those reads counted the same rows in the kernel's whole lock table, `/proc/locks`, which is no
+   steady reading under parallel test jobs: three of 64 seeded runs were red at `5c642934`, and the same reading
+   lost one line in 2 of 90 runs on another lane.
+   An `index_header` that closes the entry's descriptor behind its read turns
+   `a_drop_beside_a_peer_that_keeps_the_index_is_refused_until_the_peer_ends` red at
+   `the peer keeps its lock behind the refusal` (left 0, right 1) and the other two cases of the lock lines red
+   ahead of those lines, at the equality on the entry's descriptor; one that puts a new descriptor in its place
+   keeps the first case red at that line and turns
+   `a_handle_that_ran_no_step_keeps_its_locks_behind_a_second_handle_s_drop` red at
+   `behind the second drop; created: false` (left 0, right 1) and the child of
+   `a_handle_whose_close_fails_behind_an_ignored_rollback_keeps_its_share` at
+   `the engine's descriptor and its lock on the index stand: the close failed` (left `(2, 0)`, right `(2, 1)`),
+   each in one run on that kernel and file system.
+   The outside harness ran an earlier build of this form over the record store
    and the blob store: 0 acknowledged records absent in 56 recordings, each start answering the step's failure.
 5. **A healthy log pays the checksum,** as the section on the cost measures.
 6. **The second write's other limits stand,** as its entry states them: storage that tears a sector under the second
@@ -328,8 +342,9 @@ the same stop with no drop.
    ahead of its hand-over among them. Where the crate's last handle on the file closes beside it, the close of the
    shared descriptor releases that connection's locks on the index. The unit cases make this state with raw connections
    of their own process beside a handle's drop; the cases of a peer and of a holder that keeps the index take a share of their own for the
-   peer's life, so its lock on the index stands through the refusal, which the case of a peer reads in the kernel's
-   lock table. No run puts a second process on the index in this state. A second thread's take inside the span
+   peer's life, so its lock on the index stands through the refusal, which the case of a peer reads in the lock
+   lines of the process's own descriptors on the index, from `/proc/self/fdinfo`. No run puts a second process on
+   the index in this state. A second thread's take inside the span
    between a last handle's close, which can unlink the index, and that handle's share drop keeps the descriptor of the
    unlinked index, so every later step of the process on that store file refuses until its last handle drops; the
    refusal copies nothing, and no case makes that span. A handle whose `ROLLBACK` left its transaction open closes
@@ -443,8 +458,9 @@ later `open` that a case names passes the engine's integrity check before it rea
   stands, among them the bytes written between the step's `BEGIN` and the log's first sync.
 - `a_drop_beside_a_peer_that_keeps_the_index_is_refused_until_the_peer_ends`: beside a second connection that has read
   the file, holds its close checkpoint and stands under a share of its own, the same stop with no drop answers `Ok`
-  with the control's syncs and one checkpoint statement; with the drop the call is refused, the kernel's lock table
-  still lists the peer's shared byte on the index, a further `open` while the peer stands answers the same refusal and
+  with the control's syncs and one checkpoint statement; with the drop the call is refused, the lock lines of the
+  process's own descriptors on the index, from `/proc/self/fdinfo`, still list the peer's shared byte, a further
+  `open` while the peer stands answers the same refusal and
   copies nothing, and once the peer has ended an `open` reads records 1 and 2 whole and no record 3.
 - `a_refused_commit_s_frames_in_the_place_of_a_later_commit_s_are_refused`: through the store's own calls a batch of
   four large records whose last put conflicts answers `Conflict` and leaves frames that the engine's cache spilled;
@@ -476,7 +492,8 @@ later `open` that a case names passes the engine's integrity check before it rea
   refusal; so does a `from_connection` that `preflight` refuses for a store file of two names.
 - `a_handle_that_ran_no_step_keeps_its_locks_behind_a_second_handle_s_drop`, on Linux, in two legs: a first handle
   opens a store beside no log, or creates the store, and commits; a second `open` runs the step and is dropped. The
-  kernel's lock table lists the process's shared byte 128 on the index ahead of the second open and behind the second
+  lock lines of the process's own descriptors on the index, from `/proc/self/fdinfo`, list its shared byte 128 ahead
+  of the second open and behind the second
   handle's drop; the first handle then commits and reads, and behind its drop the list holds no entry and no link
   names the index.
 - `the_comparison_takes_an_index_header_only_where_the_engine_would` calls `compare` over files of the case's own,
@@ -520,7 +537,8 @@ later `open` that a case names passes the engine's integrity check before it rea
 - `a_handle_whose_close_fails_behind_an_ignored_rollback_keeps_its_share`, in a child process: a prepared statement
   of the handle's connection stays unfinalized, so the close behind the ignored `ROLLBACK` fails. The commit answers
   `Unavailable`, the entry holds one share and one descriptor while the handle stands, and on Linux two links name
-  the index and the kernel's lock table lists the process's shared byte 128; behind the handle's drop there is no
+  the index and the lock lines of the process's own descriptors on it, from `/proc/self/fdinfo`, list its shared
+  byte 128; behind the handle's drop there is no
   entry. The parent then opens the store and reads records 1 and 2 whole and no record 3.
 - `a_share_across_a_close_that_unlinks_the_index_refuses_each_later_step_until_it_drops`: a share of the case's own
   stands across the drop of a handle whose close unlinks the index, so the entry keeps the descriptor of the
