@@ -36,6 +36,7 @@ mod tests {
     use std::io::{ErrorKind, Read, Write};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     #[test]
     fn a_send_answers_its_count_and_would_block_on_a_full_socket() {
@@ -52,11 +53,18 @@ mod tests {
         };
         assert_eq!(full, ErrorKind::WouldBlock);
         end.set_nonblocking(false).unwrap();
-        let sent = super::send(end.as_fd(), &[0; 4096]);
+        let (reply, replied) = std::sync::mpsc::channel();
+        let sent = std::thread::scope(|scope| {
+            scope.spawn(|| reply.send(super::send(end.as_fd(), &[0; 4096])));
+            let sent = replied.recv_timeout(Duration::from_secs(10));
+            sent.or_else(|_| {
+                drop(peer);
+                replied.recv()
+            })
+        });
         assert_eq!(
-            sent.map_err(|error| error.kind()),
+            sent.unwrap().map_err(|error| error.kind()),
             Err(ErrorKind::WouldBlock)
         );
-        drop(peer);
     }
 }
