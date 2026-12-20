@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
@@ -25,6 +26,7 @@ pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
 pub const PAGE: PageLimit = PageLimit::new(64).expect("64 lies inside the page bound");
 pub const LIMITS: RunLimits = RunLimits::new(200, 600_000, PAGE);
+const UNREAD: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stepped {
@@ -225,6 +227,7 @@ pub struct Faults {
     blobs: Arc<FsBlobStore>,
     spool: Arc<IntakeSpool>,
     producer: Arc<IntakeSpool>,
+    unread: AtomicUsize,
 }
 
 impl Faults {
@@ -235,20 +238,15 @@ impl Faults {
             blobs: opened.blobs.clone(),
             spool: opened.spool.clone(),
             producer: Arc::clone(producer),
+            unread: AtomicUsize::new(0),
         }
     }
 
-    /// `any` reads `IntakeSpool::is_dead` on the producer handle last; where a listener's worker holds that
-    /// handle in an append, the read waits for the append to return.
     #[must_use]
     pub fn any(&self) -> bool {
         self.first().is_some()
     }
 
-    /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
-    /// `named` reads the handles again and returns `None` when no handle holds a fault at that read; otherwise
-    /// it returns a `FAULTED` refusal whose entry names `data.join(RECORDS)` for records, `data.join(BLOBS)` for
-    /// blobs, and `data.join(SPOOL)` for either spool or producer.
     #[must_use]
     pub fn named(&self, data: &Path) -> Option<Refusal> {
         let (part, found) = match self.first()? {
@@ -256,6 +254,10 @@ impl Faults {
             Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
             Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
             Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+            Faulted::Unread => {
+                let found = format!("the store's scope did not read at {UNREAD} steps in a row");
+                (RECORDS, found)
+            }
         };
         Some(Refusal::new(FAULTED, data.join(part).display(), found))
     }
@@ -270,7 +272,18 @@ impl Faults {
         if self.spool.is_dead() {
             return Some(Faulted::Spool);
         }
-        self.producer.is_dead().then_some(Faulted::Producer)
+        if self.producer.is_dead() {
+            return Some(Faulted::Producer);
+        }
+        (self.unread.load(Ordering::Relaxed) >= UNREAD).then_some(Faulted::Unread)
+    }
+
+    fn counted(&self, stepped: &Stepped) {
+        if *stepped == Stepped::Unread {
+            self.unread.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.unread.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -279,6 +292,7 @@ enum Faulted {
     Blobs(tod_blob_fs::Fault),
     Spool,
     Producer,
+    Unread,
 }
 
 /// The health status and the refusal returned by `named` share the same fault reason.
@@ -298,6 +312,7 @@ pub fn run(
     loop {
         let before = position(&*store);
         let stepped = stepper.step();
+        faults.counted(&stepped);
         if let Ok(now) = store.now()
             && due(called, now)
         {

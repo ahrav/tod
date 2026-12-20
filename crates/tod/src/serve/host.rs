@@ -3,6 +3,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::stores;
+
 pub const XFS: &str = "xfs";
 
 /// `limit` returns `Some(UNLIMITED)` for the soft `Max file size` value `unlimited`.
@@ -14,9 +16,17 @@ pub struct HostFns {
     pub umask: fn() -> Option<u32>,
     pub file_limit: fn() -> Option<u64>,
     pub sync: fn(&File) -> io::Result<()>,
+    /// When `try_lock` returns `WouldBlock` on the data directory, `set_up` calls `pause` with `setup::LEASE_PAUSE`
+    /// before retrying.
+    pub pause: fn(std::time::Duration),
+    pub sole: fn(&Path) -> io::Result<Option<File>>,
+    pub advise: fn(&File) -> io::Result<bool>,
+    pub leased: fn(&File) -> io::Result<bool>,
 }
 
 impl HostFns {
+    /// `system` gives `std::thread::sleep` as `pause`, which blocks the calling thread for at least the given
+    /// duration.
     #[must_use]
     pub fn system() -> Self {
         Self {
@@ -24,7 +34,24 @@ impl HostFns {
             umask,
             file_limit,
             sync: File::sync_all,
+            pause: std::thread::sleep,
+            #[cfg(feature = "host-os")]
+            sole: tod_host_os::cache::sole,
+            #[cfg(feature = "host-os")]
+            advise: tod_host_os::cache::drop_cached,
+            #[cfg(feature = "host-os")]
+            leased: tod_host_os::cache::leased,
+            #[cfg(not(feature = "host-os"))]
+            sole: |_| Ok(None),
+            #[cfg(not(feature = "host-os"))]
+            advise: |_| Ok(false),
+            #[cfg(not(feature = "host-os"))]
+            leased: |_| Ok(false),
         }
+    }
+
+    pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
+        stores::drop_logs(mains, self.sole, self.advise, self.leased)
     }
 }
 
