@@ -4323,6 +4323,12 @@ mod acceptance {
                 );
                 unmount(&log);
                 reads(&store, logged);
+                let empty = fs::symlink_metadata(EMPTY)
+                    .is_ok_and(|found| foreign(&found, own) && found.len() == 0);
+                if !empty {
+                    eprintln!("passed over: {EMPTY} is no empty file of another owner");
+                    return;
+                }
                 drop(store);
                 let store = FsBlobStore::open(root).expect("open a second handle in the namespace");
                 bind(EMPTY, &main);
@@ -4408,11 +4414,7 @@ mod acceptance {
                 let own = fs::symlink_metadata(&*dir)
                     .expect("read the case's directory")
                     .uid();
-                let other = [OTHER, EMPTY].into_iter().all(|path| {
-                    fs::symlink_metadata(path).is_ok_and(|found| {
-                        foreign(&found, own) && (path == OTHER || found.len() == 0)
-                    })
-                });
+                let other = fs::symlink_metadata(OTHER).is_ok_and(|found| foreign(&found, own));
                 let probe = [
                     NAMESPACE.map(std::ffi::OsStr::new).as_slice(),
                     &["true".as_ref()],
@@ -4434,6 +4436,11 @@ mod acceptance {
                         "the case in the namespace: {out}\n{}",
                         String::from_utf8_lossy(&run.stderr)
                     );
+                    for line in String::from_utf8_lossy(&run.stderr).lines() {
+                        if line.starts_with("passed over: ") {
+                            eprintln!("{line}");
+                        }
+                    }
                     assert!(
                         listing(&root) == before,
                         "the root as found around the child"
