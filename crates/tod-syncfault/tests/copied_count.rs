@@ -620,3 +620,30 @@ fn first_use_admits_a_whole_store_after_a_recovery_and_a_copy_that_both_follow_t
     let whole = Ok([base.acknowledged, 1]);
     assert_eq!(base.reads(step), [whole.clone(), whole]);
 }
+
+/// The copy models recovery after power loss with the root's store file and `log` as the WAL bytes on the
+/// device.
+fn recovered_from(base: &Base, name: &str, log: &[u8]) -> Result<[u64; 2], String> {
+    let copy = image(&base.root(), &base.dir.join(name), false);
+    fs::write(log_of(&copy), log).expect("write the image's WAL");
+    let store = opened(&copy).map_err(|error| format!("{error:?}"))?;
+    Ok([version(&store, LOW)?, version(&store, HIGH)?])
+}
+
+/// The page cache still holds the last commit when first use runs. First use writes the cached WAL back and
+/// syncs it before it truncates the WAL.
+#[test]
+fn a_power_loss_behind_the_second_write_recovers_the_last_commit_whole_while_the_page_cache_holds_it()
+ {
+    let base = Base::make("second-write", true, &[LOW, HIGH]);
+    let second = engine(&base.root());
+    assert_eq!(row(&second, FULL), (0, 6, 6));
+    let whole = Ok([base.acknowledged + 1, 2]);
+    let ahead = recovered_from(&base, "ahead", &base.device);
+    assert_eq!(ahead, Ok([base.acknowledged, 2]), "the device's WAL");
+    let behind = recovered_from(&base, "behind", &base.cached);
+    assert_eq!(behind, whole, "the WAL that the second write syncs");
+    let step = opened(&base.root());
+    assert_eq!(admitted(&step), Ok(false));
+    assert_eq!(base.reads(step), [whole.clone(), whole]);
+}
