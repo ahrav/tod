@@ -471,7 +471,7 @@ fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u3
             u32::from_le_bytes(at)
         }
     };
-    for pair in bytes.chunks_exact(8) {
+    for pair in bytes.as_chunks::<8>().0 {
         first = first.wrapping_add(word(&pair[..4])).wrapping_add(second);
         second = second.wrapping_add(word(&pair[4..])).wrapping_add(first);
     }
