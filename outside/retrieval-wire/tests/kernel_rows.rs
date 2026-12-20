@@ -4,7 +4,7 @@ use retrieval_wire::cases::{ALL, ANA, BEN, MAIL, NOTES};
 use retrieval_wire::consumer::{Entry, Lacking};
 use retrieval_wire::each::Each;
 use retrieval_wire::gate::counted::{Phase, Tally};
-use retrieval_wire::gate::kernel::{at, claim_id, tracker};
+use retrieval_wire::gate::kernel::{World as KernelWorld, at, claim_id, tracker};
 use retrieval_wire::gate::{Change, Class, Gate, Held, Kind};
 use retrieval_wire::host::Ports;
 use retrieval_wire::provider::Edit;
@@ -16,9 +16,11 @@ use retrieval_wire::world::World;
 use tod_core::ports::record_store::{
     CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordStore, Transaction,
 };
-use tod_core::records::{Key as RowKey, Scope, Statement, Task, WorkerId};
-use tod_core::verbs::{Denial, LEASE_TERM_MS};
-use tod_kernel::{Kernel, KernelError};
+use tod_core::records::{
+    EffectKind, Key as RowKey, OperationState, Scope, Statement, Task, WorkerId,
+};
+use tod_core::verbs::{Denial, EffectRequest, LEASE_TERM_MS};
+use tod_kernel::{DenialKind, Kernel, KernelError};
 
 struct Rig {
     world: World,
@@ -371,6 +373,14 @@ fn cn14_a_flagged_claim_of_another_scope_that_becomes_disputed_is_denied_by_the_
     );
 }
 
+fn send(world: &KernelWorld, who: &str) -> Result<OperationState, KernelError> {
+    let kind = EffectKind::new("comment").expect("an effect kind inside its bound");
+    let effect = EffectRequest::new(kind, tracker(), b"a report".to_vec());
+    let lease = &world.leases[who];
+    let id = world.kernel.request_effect(lease, effect)?;
+    world.kernel.dispatch(lease, id)
+}
+
 fn facts(task: &Task) -> (bool, bool) {
     (task.exposed, task.read_private)
 }
@@ -396,6 +406,12 @@ fn cn18_rows_1_and_6_a_served_read_commits_exposed_alone_and_the_task_stays_admi
     let backed = rig.gate.backed().expect("a gate over the kernel");
     let denial = backed.world().kernel.publish_denial(after.id, &tracker());
     assert_eq!(denial, Ok(None), "a task with exposed alone is admitted");
+    let sent = send(&backed.world(), ANA);
+    assert_eq!(
+        sent,
+        Ok(OperationState::Confirmed),
+        "the dispatch is admitted"
+    );
 }
 
 #[test]
@@ -531,6 +547,8 @@ fn cn18_row_7_a_claim_of_another_compartment_and_a_served_read_leave_both_facts_
     let backed = rig.gate.backed().expect("a gate over the kernel");
     let denial = backed.world().kernel.publish_denial(after.id, &tracker());
     assert_eq!(denial, Ok(Some(Denial::Hold)));
+    let sent = send(&backed.world(), ANA);
+    assert_eq!(sent, Err(KernelError::Denied(DenialKind::Publish)));
 
     let mut rig = self::rig(|held| held.read_private = true);
     assert_eq!(facts(&rig.task(ANA).0), (false, true));
