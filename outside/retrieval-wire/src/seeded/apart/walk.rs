@@ -290,6 +290,7 @@ pub fn walk<S: Stage>(
             Some(KernelError::LeaseLost | KernelError::TaskCancelled)
         );
         extra.answered = u64::from(ended);
+        extra.requests = (provider.log.len() - sent) as u64;
         let under_earlier = under_earlier(provider, sent, made);
         at_step(stage, step);
         stage.clear();

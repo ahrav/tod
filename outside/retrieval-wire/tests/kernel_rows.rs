@@ -1138,3 +1138,53 @@ fn lease_without_the_check_a_lost_lease_is_met_at_the_put_alone_or_not_at_all() 
     assert_eq!(requests(&own.world), (1, 1, 0));
     assert_eq!(seen.spent[Phase::Lease as usize], Tally::default());
 }
+
+#[test]
+fn lease_a_lease_taken_behind_the_find_of_a_call_whose_reads_give_no_content_is_met_by_no_check() {
+    for change in [Change::Take, Change::Cancel] {
+        let mut rig = leased(at_home);
+        rig.gate.lay(Kind::Close, change);
+        let seen = rig.step(ANA, &need(&[OWN], 9));
+        assert_eq!(seen.error, None, "{change:?}: no error of the kernel");
+        assert_eq!(seen.items, RANKED[5..], "{change:?}: both records");
+        assert_eq!(
+            requests(&rig.world),
+            (1, 1, 0),
+            "a Bind and a Find, no Read"
+        );
+        assert_eq!(
+            facts(&rig.task(ANA).0),
+            (false, false),
+            "no content was read"
+        );
+        let mut last = rig_of(at_home, |each| {
+            each.checking_the_lease().checking_the_lease_last()
+        });
+        last.gate.lay(Kind::Close, change);
+        let error = match change {
+            Change::Take => KernelError::LeaseLost,
+            _ => KernelError::TaskCancelled,
+        };
+        let seen = last.step(ANA, &need(&[OWN], 9));
+        ended(&seen, error);
+        assert_eq!(requests(&last.world), (1, 1, 0));
+    }
+}
+
+#[test]
+fn lease_a_lease_taken_inside_the_walk_of_a_call_with_a_provider_part_is_met_behind_the_bind() {
+    let mut rig = leased(at_home);
+    rig.gate.lay(Kind::Walk, Change::Take);
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    ended(&seen, KernelError::LeaseLost);
+    assert_eq!(
+        requests(&rig.world),
+        (1, 0, 0),
+        "one Bind left under the lost lease"
+    );
+    let walk = seen.spent[Phase::Walk as usize];
+    assert_eq!(
+        walk.gate_reads, 3,
+        "the walk's gate reads ran behind the loss"
+    );
+}

@@ -28,6 +28,8 @@ pub struct Extra {
     pub lost_at: Option<Kind>,
     pub renewed: u64,
     pub answered: u64,
+    pub requests: u64,
+    pub content: u64,
 }
 
 pub fn lay_gate(gate: &Gate, seed: u64, who: &'static str, other: &'static str) {
@@ -137,6 +139,7 @@ pub fn weigh(
     extra.lost = u64::from(held.taken || held.cancelled);
     extra.lost_at = held.lost_at;
     extra.renewed = u64::from(held.renewed > 0);
+    extra.content = u64::from(held.exposed);
     extra.behind_check = u64::from(handed && extra.met[10] > 0);
     extra.behind_move = u64::from(handed && moved && extra.met[10] == 0);
     let controls = &provider.controls;

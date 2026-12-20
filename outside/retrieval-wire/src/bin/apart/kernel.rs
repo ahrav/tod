@@ -33,6 +33,8 @@ struct Lease {
     other_error: u64,
     unanswered: [u64; 3],
     handed: u64,
+    /// The calls of `unanswered[2]`, split: a Read gave content; no request was sent; requests were sent and no Read gave content.
+    behind: [u64; 3],
     renewed: u64,
     renewed_differ: u64,
     behind_loss: bool,
@@ -67,10 +69,16 @@ impl Lease {
             _ => 1,
         };
         self.unanswered[place] += 1;
+        let case = match (extra.content > 0, extra.requests == 0) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        self.behind[case] += u64::from(place == 2);
         self.handed += u64::from(matches!(out.verdict, Verdict::Go(_)));
     }
 
-    fn rows(&self) -> [(&'static str, u64); 9] {
+    fn rows(&self) -> [(&'static str, u64); 12] {
         [
             (
                 "steps in which a second worker took the lease or a host cancelled the task inside the call",
@@ -95,6 +103,18 @@ impl Lease {
             (
                 "of those, calls that ended with no error, the loss laid behind the last return",
                 self.unanswered[2],
+            ),
+            (
+                "of the calls behind the last return, those in which a Read gave content",
+                self.behind[0],
+            ),
+            (
+                "of the calls behind the last return, those that sent no request",
+                self.behind[1],
+            ),
+            (
+                "of the calls behind the last return, those that sent requests and in which no Read gave content",
+                self.behind[2],
             ),
             (
                 "of the calls with no error, those that handed evidence on",
