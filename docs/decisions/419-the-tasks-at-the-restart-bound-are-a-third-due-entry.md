@@ -101,6 +101,15 @@ existing database already exceeds the page limit, the open returns `LogBudget` e
 If the index needs another page beyond the limit, SQLite returns `Full` and the transaction rolls back. A
 successful migration restores the connection's original page limit before the handle serves requests.
 
+A store of layout 2 runs the third and the fourth step in one transaction under that page limit. At the smallest
+frame bound that the third step's budget admits, the limit is `2 * pages - 1` at 4,096-byte pages, and the two
+steps reach 1.95 to 2.20 times the starting page count on stores of subjects. Measured on one host at that page
+size: the open ends well through 2,400 subjects and returns `Full` from 2,600. The transaction rolls back and the
+store stays at layout 2 with its page count. Computed and not measured: under a release build's `MAX_FRAMES`
+the band is a store of layout 2 between about 64.9 and 71.5 GB. The case
+`the_third_step_runs_where_its_log_budget_fits_the_frame_guard_and_the_log_it_leaves_opens` opens 2,000 subjects
+at that bound and passes with three pages to spare, 142 of 145, so a larger fixture turns it.
+
 Once the step commits, a binary whose steps end at layout 3 refuses a fresh open of the store with
 `OpenError::NewerLayout { found: 4, known: 3 }`: putting the earlier binary back does not undo the step. Each open
 of the record store by this binary commits the step, an operator command's open of a stopped service's root among
