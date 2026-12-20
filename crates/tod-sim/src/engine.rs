@@ -16,30 +16,38 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{
+    CommitError, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Versioned,
+};
 use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_kernel::KernelError;
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
-    Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
+    Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, MAX_DEPTH,
+    Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Verb, hold,
+    Call, Cut, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
+    Reading, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
-use crate::roles::{Did, Role, classify};
+use crate::roles::{Did, Role, classify, fenced, settled};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
-use crate::slot::{Attempt, Evidence, Mark, Phase, Shared, SlotContext, commit_step, registration};
+use crate::slot::{
+    Attempt, Called, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted,
+    answered, changed, commit_step, counted, finished_by, grounds, ranged, registration, stepped,
+    woke,
+};
 use crate::world::World;
 
 pub const KIND_PICK: u16 = 0x0300;
@@ -75,6 +83,15 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
+    /// When `reads` is `Some`, it records every `Reading` reported by `Engine::reading` for the slot in call
+    /// order, including repeats.
+    reads: Option<Vec<Reading>>,
+    finish: bool,
+    /// The run's count of applied commits at the start mark.
+    applied: u64,
+    /// `payload` becomes `true` when a `BlobPut` call for the slot receives `Grant::Proceed` or
+    /// `Grant::ApplyAndFail`.
+    payload: bool,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -197,13 +214,23 @@ struct Core {
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
+    /// The first rung of the fixture's last ladder, where the fixture holds two ladders or more.
+    far_rung: Option<ScopeId>,
+    windows: BTreeMap<SlotId, Vec<Held>>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
     /// Episode 4 uses this slot to match the targeted `deliver` to its outcome.
     lost_answer: Option<SlotId>,
+    /// `refused` tracks the most recently refused operation per slot until an applied commit for that slot
+    /// includes the operation or the slot's verb ends.
+    refused: BTreeMap<SlotId, OperationId>,
+    /// `overtaking` maps each overtaken slot to the claimant, task, and operation from its refused `deliver`.
+    overtaking: BTreeMap<SlotId, (SlotId, TaskId, OperationId)>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
+    /// `last_commits` holds the world's count of applied commits read when `last` was built.
+    last_commits: u64,
     snapshots: u64,
     /// Applied commits, applied acknowledgements and deliveries that reached their adapter.
     effects: u64,
@@ -449,6 +476,10 @@ fn launch(
         world.snapshot_builds = hooks.built.clone();
     }
     let world = Arc::new(world);
+    let far_rung = match world.ladders() {
+        [_, .., last] => last.first().copied(),
+        _ => None,
+    };
     let plan = FaultPlan::new(seed, count, &profile, streams.fault, streams.clock);
     let sources: BTreeSet<usize> = arrivals.iter().map(|push| push.source).collect();
     let planned_bound = crate::liveness::bound(&expected, arrivals.len(), sources.len());
@@ -477,10 +508,15 @@ fn launch(
         parked: BTreeMap::new(),
         paths: Paths::default(),
         lost_send: None,
+        far_rung,
+        windows: BTreeMap::new(),
         granted: None,
         lost_answer: None,
+        refused: BTreeMap::new(),
+        overtaking: BTreeMap::new(),
         stale: None,
         last: None,
+        last_commits: 0,
         snapshots: 0,
         effects: 0,
         changes: 0,
@@ -1041,6 +1077,98 @@ impl Run {
         self.world.pushed_on(source).saturating_sub(acked)
     }
 
+    /// Before another slot attempts the claim, `overtake` ensures the store clock is at least one millisecond
+    /// past the stored expiry.
+    fn overtake(&self, slot: SlotId, lease: Option<&Lease>, operation: OperationId) {
+        let Some(lease) = lease else {
+            return;
+        };
+        let stored = self
+            .world
+            .task(lease.task)
+            .filter(|task| task.state == TaskState::Running && task.fencing_token == lease.token);
+        let expiry = stored
+            .and_then(|task| task.lease_expires_at)
+            .filter(|at| reachable_past(*at, i128::from(MAX_CLOCK_OFFSET_MS)));
+        let Some(expiry) = expiry else {
+            return;
+        };
+        let other = {
+            let core = self.core();
+            let free = |other: &SlotId| {
+                *other != slot
+                    && core.calls[slot_index(*other)] > 0
+                    && !core.stack.contains(other)
+                    && !core.plan.is_dead(*other)
+            };
+            let found = (0..core.calls.len()).map(slot_id).find(free);
+            found.filter(|_| core.stack.len() < MAX_DEPTH)
+        };
+        let Some(other) = other else {
+            return;
+        };
+        let past = Timestamp::from_millis(expiry.as_millis().saturating_add(1));
+        if self.world.store_time() < past {
+            self.move_store(past);
+        }
+        self.claim_for(slot, None, other, lease.task);
+        let mut core = self.core();
+        core.count(witness::REFUSAL_OVERTAKEN);
+        core.overtaking.insert(slot, (other, lease.task, operation));
+    }
+
+    fn send_ordered(&self, slot: SlotId, call: &Call) {
+        let ordered = {
+            let mut core = self.core();
+            let due = core.overtaking.get(&slot).is_some_and(|(_, _, id)| {
+                call.method == Method::Get && call.read.as_ref() == Some(&Key::Operation(*id))
+            });
+            due.then(|| core.overtaking.remove(&slot)).flatten()
+        };
+        let Some((other, task, operation)) = ordered else {
+            return;
+        };
+        let free = {
+            let core = self.core();
+            core.stack.len() < MAX_DEPTH
+                && !core.stack.contains(&other)
+                && !core.plan.is_dead(other)
+        };
+        if !free || self.failed() || self.in_liveness() {
+            return;
+        }
+        let mut seat = self.take(other);
+        let leased = seat.ctx.lease().is_some_and(|lease| lease.task == task);
+        if !leased || seat.ctx.is_dead() {
+            self.put(other, seat);
+            return;
+        }
+        self.core().stack.push(other);
+        let sent = fenced(&mut seat.ctx, Verb::Dispatch(operation), |kernel, lease| {
+            kernel.dispatch(lease, operation)
+        });
+        let verdict = settled(&mut seat.ctx, sent.as_ref());
+        let words = seat.ctx.take_changed();
+        {
+            let mut core = self.core();
+            core.stack.pop();
+            for word in words {
+                core.plan.land(word);
+            }
+            core.changed();
+            core.count(witness::REFUSAL_SENT_AGAIN);
+        }
+        let refused = sent
+            .and_then(Result::err)
+            .map(|error| classify(&error, false));
+        if let Some(failure) = verdict.err().or_else(|| refused.and_then(Result::err))
+            && !self.fail_at_bound()
+        {
+            self.fail(failure);
+        }
+        self.put(other, seat);
+    }
+
     /// In episode 2, the engine runs the claim in `other`'s stack frame. The watch of row 13 starts where a
     /// commit of that claim was a grant of `task` to `other`, as `witness::grants` reads one.
     fn claim_for(&self, holder: SlotId, mark: Option<&Mark>, other: SlotId, task: TaskId) {
@@ -1142,6 +1270,12 @@ impl Run {
         {
             flight.commit_attempts = flight.commit_attempts.saturating_add(1);
         }
+        if call.method == Method::BlobPut
+            && matches!(grant, Grant::Proceed | Grant::ApplyAndFail)
+            && let Some(flight) = core.flights.get_mut(&slot)
+        {
+            flight.payload = true;
+        }
         let acked = positions.first().map_or(0, |(_, acked)| *acked);
         match (grant, call.method) {
             (Grant::Crash, method) => {
@@ -1155,6 +1289,12 @@ impl Run {
                 }
             }
             (Grant::FailBefore, Method::Read) => core.count(witness::FAILED_SOURCE_READ),
+            (Grant::Refuse, _) => {
+                core.count(witness::REFUSED_SEND);
+                if let Keys::Operation(id, _) = &call.keys {
+                    core.refused.insert(slot, *id);
+                }
+            }
             (Grant::FailBefore, Method::Ack) => {
                 core.count(witness::FAILED_ACK);
                 let _ = core.acks.cut(slot, acked);
@@ -1179,11 +1319,23 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
-        let (before, ordinal, paths) = {
+        let commits = self.world.commits();
+        let (before, ordinal, paths, passing) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            (before, core.snapshots, core.paths.clone())
+            core.last_commits = commits;
+            for held in core.windows.values_mut().flatten() {
+                held.take(&after);
+            }
+            let passing = rules.finished.as_ref().and_then(|(mark, ..)| {
+                let held = core.windows.get(&mark.slot)?;
+                let held = held
+                    .iter()
+                    .find(|held| held.ground.stage() == Stage::Protected)?;
+                Some((held.passing.clone(), held.states.clone()))
+            });
+            (before, core.snapshots, core.paths.clone(), passing)
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
@@ -1208,6 +1360,35 @@ impl Run {
         };
         let mut scratch = Report::new("", 0);
         evaluate(&mut scratch, ordinal, &point);
+        if let Some(mark) = &rules.admitted {
+            fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
+        }
+        if let Some((mark, same)) = &rules.changed {
+            fold(&mut scratch, ordinal, &after, changed(mark, same), None);
+        }
+        if let Some(settled) = &rules.woke {
+            let (ahead, behind) = (settled.ahead.as_ref(), settled.behind.as_ref());
+            let tally = woke(settled.task, ahead, behind, &settled.puts);
+            fold(&mut scratch, ordinal, &after, tally, None);
+        }
+        if let Some(shown) = &rules.stepped {
+            let rows = (shown.ahead.as_ref(), shown.behind.as_ref());
+            let (unput, unstated) = (&shown.unput, &shown.unstated);
+            let tally = stepped(
+                shown.task,
+                shown.then,
+                rows,
+                shown.unlisted,
+                unput,
+                unstated,
+            );
+            fold(&mut scratch, ordinal, &after, tally, None);
+        }
+        if let Some((mark, room, reads)) = &rules.finished {
+            let (passing, states) = passing.unwrap_or_default();
+            let tally = finished_by(mark, &after, &passing, &states, *room, reads.as_deref());
+            fold(&mut scratch, ordinal, &after, tally, None);
+        }
         #[cfg(test)]
         if let Some(observe) = &self.hooks.judgment {
             observe(self, &point, &scratch);
@@ -1359,14 +1540,78 @@ impl Run {
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
+    admitted: Option<Mark>,
+    changed: Option<(Mark, Vec<Key>)>,
+    woke: Option<witness::Settled>,
+    stepped: Option<witness::Stepped>,
+    finished: Option<(Mark, usize, Option<Vec<Reading>>)>,
+}
+
+/// One ground of the slot's last verb, judged at the verb's start mark and after each applied commit since.
+struct Held {
+    ground: Ground,
+    window: Window,
+    last: bool,
+    /// `passing` retains distinct `Counted` values from snapshots that passed the protected check.
+    passing: Vec<Counted>,
+    /// `states` retains each snapshot that a `Ground::Unproven` window took.
+    states: Vec<Arc<Snapshot>>,
+}
+
+impl Held {
+    fn open(ground: Ground, state: &Arc<Snapshot>) -> Self {
+        let mut held = Self {
+            ground,
+            window: Window::default(),
+            last: false,
+            passing: Vec::new(),
+            states: Vec::new(),
+        };
+        held.take(state);
+        let cut = Cut {
+            held: held.last,
+            repeated: true,
+        };
+        (held.window.fresh, held.window.ahead) = (cut, cut);
+        held
+    }
+
+    fn take(&mut self, state: &Arc<Snapshot>) {
+        let refused = match &self.ground {
+            Ground::Unproven(task) => {
+                self.states.push(Arc::clone(state));
+                match counted(state, *task) {
+                    Some(rows) => {
+                        if !self.passing.contains(&rows) {
+                            self.passing.push(rows);
+                        }
+                        false
+                    }
+                    None => true,
+                }
+            }
+            ground => ground.holds(state),
+        };
+        self.last = refused;
+        self.window.refused |= refused;
+        self.window.passed |= !refused;
+    }
 }
 
 impl Engine for Run {
+    fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+        let core = self.core();
+        let held = core.windows.get(&slot)?;
+        let held = held.iter().find(|held| held.ground.stage() == stage)?;
+        Some(held.window)
+    }
+
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
         if self.fail_at_bound() {
             return Grant::Crash;
         }
         self.push_ready();
+        self.send_ordered(slot, call);
         let flight = self.core().flights.get(&slot).map(|f| f.completion_pending);
         let completion_pending = flight.unwrap_or(false);
         let mark = self
@@ -1503,6 +1748,26 @@ impl Engine for Run {
         if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
+        let refusal = match (&call.keys, answer.grant) {
+            (Keys::Operation(id, _), Grant::Proceed) if call.method == Method::Deliver => self
+                .world
+                .take_refusal(*id)
+                .map(|overtaken| (*id, overtaken)),
+            _ => None,
+        };
+        if let Some((operation, true)) = refusal
+            && faulting
+        {
+            self.overtake(slot, lease, operation);
+            if self.fail_at_bound() || self.failed() {
+                return Grant::Crash;
+            }
+        }
+        let grant = if refusal.is_some() {
+            Grant::Refuse
+        } else {
+            answer.grant
+        };
         let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         let backlog = match (verb, &call.keys) {
             (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
@@ -1514,15 +1779,15 @@ impl Engine for Run {
         };
         #[cfg(test)]
         if let Some(seen) = &self.hooks.grant {
-            seen(slot, call, answer.grant);
+            seen(slot, call, grant);
         }
         let mut core = self.core();
-        Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        Self::granted(&mut core, slot, call, grant, ahead.positions());
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
         }
         core.ahead[slot_index(slot)] = ahead;
-        answer.grant
+        grant
     }
 
     fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
@@ -1629,7 +1894,35 @@ impl Engine for Run {
             if applied && core.grants[at] == Grant::ApplyAndFail {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
+            if applied
+                && let Some(id) = core.refused.get(&slot).copied()
+                && let Some(put) = call.operations.iter().find(|put| put.id == id)
+            {
+                core.refused.remove(&slot);
+                core.count(match put.state {
+                    OperationState::Failed => witness::REFUSAL_FAILED,
+                    _ => witness::REFUSAL_NOT_FINAL,
+                });
+            }
             core.committed[at] = applied;
+            for key in &shown.same {
+                core.count(witness::same(verb, key.kind()));
+            }
+            if let Some(settled) = &shown.settled {
+                core.count(witness::slept(verb, settled.ahead.as_ref()));
+            }
+            if let Some(shown) = &shown.stepped {
+                for _ in 0..shown.replaced {
+                    core.count(witness::STEP_REPLACED);
+                }
+                if shown.unlisted {
+                    core.count(witness::STEP_UNLISTED);
+                }
+                let woken = shown.ahead.as_ref().is_some_and(|task| task.woken);
+                if woken && shown.then == StepEnd::Park {
+                    core.count(witness::STEP_WOKEN);
+                }
+            }
             for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
@@ -1699,9 +1992,21 @@ impl Engine for Run {
                 core.lost_send = None;
             }
             Self::watch_stale(&mut core, slot, call, outcome);
+            let reached = matches!(call.method, Method::Deliver | Method::Lookup);
+            if (applied || reached)
+                && core.flights.contains_key(&slot)
+                && let Some(held) = core.windows.get_mut(&slot)
+            {
+                held.retain(|held| !matches!(held.ground, Ground::Found { .. }));
+            }
             let Some(flight) = core.flights.get_mut(&slot) else {
                 drop(core);
-                self.judged(changed, None, Rules::default());
+                let woke = shown.settled;
+                let rules = Rules {
+                    woke,
+                    ..Rules::default()
+                };
+                self.judged(changed, None, rules);
                 return;
             };
             flight.has_applied |= applied;
@@ -1719,6 +2024,11 @@ impl Engine for Run {
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
+            rules.woke.clone_from(&shown.settled);
+            rules.stepped.clone_from(&shown.stepped);
+            if applied && matches!(mark.verb, Verb::SettleWait(..) | Verb::RegisterWait(_)) {
+                rules.changed = Some((mark.clone(), shown.same.clone()));
+            }
             match &mark.verb {
                 Verb::Bind(event) if applied => {
                     for key in puts {
@@ -1764,6 +2074,72 @@ impl Engine for Run {
             if fenced_out && stale {
                 core.count(witness::ROW_10);
             }
+            let on_scope = matches!(
+                outcome,
+                Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
+            );
+            if let Some(Key::Scope(read)) = &call.read
+                && core.far_rung == Some(*read)
+                && *outcome == Outcome::Done
+            {
+                match &mark.verb {
+                    Verb::Bind(_) => core.count(witness::WALK_BIND),
+                    Verb::Dispatch(_) => core.count(witness::WALK_MARK),
+                    Verb::CommitStep { .. } => core.count(witness::WALK_STEP),
+                    _ => {}
+                }
+            }
+            match &mark.verb {
+                Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
+                Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
+                Verb::CommitStep { .. } if on_scope => core.count(witness::STEP_REFUSED),
+                Verb::Dispatch(id) if applied => {
+                    let sends = |put: &OperationPut| {
+                        put.id == *id && put.state == OperationState::Dispatched
+                    };
+                    rules.admitted = call.operations.iter().any(sends).then(|| mark.clone());
+                }
+                Verb::Bind(_) if applied && !call.tasks.is_empty() => {
+                    rules.admitted = Some(mark.clone());
+                }
+                Verb::CommitStep {
+                    then: StepEnd::Finish,
+                    ..
+                } => {
+                    let on_result = matches!(
+                        outcome,
+                        Outcome::Refused(CommitError::Conflict(Key::Link(_) | Key::Claim(_)))
+                    );
+                    let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
+                    let done = applied && task.is_some_and(|task| puts.contains(&task));
+                    if on_result {
+                        core.count(witness::FINISH_REFUSED);
+                    }
+                    if done && self.world.judged().is_some() {
+                        let entries = call.fences.len() + call.checks.len() + puts.len();
+                        let full = entries >= TRANSACTION_BOUND;
+                        let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));
+                        if call.checks.iter().any(counted) {
+                            core.count(witness::FINISH_COUNTED);
+                        }
+                        if full {
+                            core.count(witness::FINISH_FULL);
+                        }
+                        let counted =
+                            |(key, _): &&(Key, _)| matches!(key, Key::Link(_) | Key::Claim(_));
+                        let fixed = entries - call.checks.iter().filter(counted).count();
+                        let room = TRANSACTION_BOUND.saturating_sub(fixed);
+                        let flight = core.flights.get_mut(&slot);
+                        let flight = flight.filter(|flight| flight.finish);
+                        let mut reads = flight.and_then(|flight| flight.reads.take());
+                        if let Some(reads) = reads.as_mut() {
+                            reads.retain(Reading::of_a_finish);
+                        }
+                        rules.finished = Some((mark.clone(), room, reads));
+                    }
+                }
+                _ => {}
+            }
             (mark.lease, rules)
         };
         self.judged(changed, fence, rules);
@@ -1790,7 +2166,34 @@ impl Engine for Run {
             }
             _ => false,
         };
+        let finish = matches!(
+            verb,
+            Verb::CommitStep {
+                then: StepEnd::Finish,
+                ..
+            }
+        );
+        let plans = matches!(
+            verb,
+            Verb::CommitStep { .. } | Verb::RegisterWait(_) | Verb::RequestEffect(_)
+        );
+        let windowed = plans || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
+        let judged = self.world.judged().is_some();
+        let finish = finish && judged && self.oracle == Oracle::On;
+        let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
+            let state = self.standing();
+            let grounds = grounds(verb, lease, &state, judged);
+            let open = |ground| Held::open(ground, &state);
+            grounds.into_iter().map(open).collect()
+        } else {
+            Vec::new()
+        };
+        let reads = (finish || !held.is_empty()).then(Vec::new);
         let mut core = self.core();
+        core.windows.remove(&slot);
+        if !held.is_empty() {
+            core.windows.insert(slot, held);
+        }
         let flight = Flight {
             mark: Mark {
                 slot,
@@ -1808,8 +2211,80 @@ impl Engine for Run {
             backlog: 0,
             marked: None,
             completion_pending,
+            reads,
+            finish,
+            applied: self.applied.load(Ordering::Relaxed),
+            payload: false,
         };
         core.flights.insert(slot, flight);
+    }
+
+    fn answered(&self, slot: SlotId, error: &KernelError) {
+        use KernelError::{Contended, OutOfRange, TooLarge};
+        let name = match error {
+            Contended => witness::FENCED_CONTENDED,
+            OutOfRange => witness::FENCED_OUT_OF_RANGE,
+            TooLarge => witness::FENCED_TOO_LARGE,
+            _ => return,
+        };
+        if self.failed() {
+            return;
+        }
+        let (flight, ordinal, last) = {
+            let mut core = self.core();
+            let flight = core.flights.get(&slot);
+            let flight = flight.map(|f| (f.mark.clone(), f.applied, f.payload, f.commit_attempts));
+            if flight
+                .as_ref()
+                .is_some_and(|(mark, ..)| mark.lease.is_some())
+            {
+                core.count(name);
+            }
+            (flight, core.snapshots, core.last.clone())
+        };
+        let Some((mark, applied, stored, commits)) = flight else {
+            return;
+        };
+        if self.oracle == Oracle::Off {
+            return;
+        }
+        let view = match (error, last) {
+            (Contended | TooLarge, Some(last)) => last,
+            _ => self.standing(),
+        };
+        let max = self.world.host().record_store().max_version();
+        let called = Called {
+            moved: applied != self.applied.load(Ordering::Relaxed),
+            stored,
+            committed: commits > 0,
+            ranged: *error == OutOfRange && ranged(&view, max),
+        };
+        let mut scratch = Report::new("", 0);
+        let tally = answered(&mark, error, called);
+        fold(&mut scratch, ordinal, &view, tally, None);
+        self.merge(scratch);
+    }
+
+    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+        let mut core = self.core();
+        let core = &mut *core;
+        let Some(reads) = core.flights.get_mut(&slot).and_then(|f| f.reads.as_mut()) else {
+            return;
+        };
+        let reading = read();
+        let new = !reads.contains(&reading);
+        reads.push(reading);
+        for held in core.windows.get_mut(&slot).into_iter().flatten() {
+            held.window.ahead = held.window.fresh;
+            held.window.fresh = Cut {
+                held: if new {
+                    held.last
+                } else {
+                    held.window.fresh.held
+                },
+                repeated: !new,
+            };
+        }
     }
 
     fn local(&self, _slot: SlotId) -> bool {
@@ -1842,6 +2317,10 @@ impl Engine for Run {
             }
             let flight = core.flights.remove(&slot);
             core.acks.ended(slot);
+            if core.refused.remove(&slot).is_some() {
+                core.count(witness::REFUSAL_STOOD);
+            }
+            core.overtaking.remove(&slot);
             if core
                 .stale
                 .as_ref()
@@ -1880,6 +2359,17 @@ impl Engine for Run {
 }
 
 impl Run {
+    /// `standing` returns the last judged snapshot when the world's count of applied commits equals the count
+    /// read when that snapshot was built. Otherwise it builds a snapshot of the world.
+    fn standing(&self) -> Arc<Snapshot> {
+        let (last, commits) = {
+            let core = self.core();
+            (core.last.clone(), core.last_commits)
+        };
+        last.filter(|_| commits == self.world.commits())
+            .unwrap_or_else(|| Arc::new(self.world.snapshot()))
+    }
+
     fn judged(&self, changed: bool, fence: Option<Lease>, rules: Rules) {
         if changed && self.oracle == Oracle::On {
             self.judge(fence, rules);

@@ -903,6 +903,679 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
     );
 }
 
+/// When `paused` is true, the role models a kernel that commits the dispatch mark against the operation's
+/// version alone while the task's scope is paused.
+fn marked(paused: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, OperationState};
+    let (mut sent, mut done) = (None, false);
+    let role = holder(move |ctx, _, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        if !paused {
+            let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+                kernel.dispatch(&lease, id)
+            });
+            return Some(taken(answer.map(|_| ())));
+        }
+        let host = ctx.world().host().record_store();
+        let row = |key: &Key| host.get(key).expect("a read").expect("a stored row");
+        let task = ctx.world().task(lease.task).expect("the leased task");
+        let scope = row(&Key::Scope(task.scope));
+        let Record::Scope(mut held) = scope.record().clone() else {
+            panic!("a scope row");
+        };
+        held.paused_at = Some(ctx.world().store_time());
+        let pause = Transaction::new().put(Record::Scope(held), Expect::Version(scope.version()));
+        host.commit(pause).expect("the pause");
+        let intent = row(&Key::Operation(id));
+        let Record::Operation(mut operation) = intent.record().clone() else {
+            panic!("an operation row");
+        };
+        operation.state = OperationState::Dispatched;
+        let expect = Expect::Version(intent.version());
+        let mark = Transaction::new().put(Record::Operation(operation), expect);
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |_| {
+            store.commit(mark).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
+    let report = run(marked(true), CASE, 0, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the call rule fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("admitted.mark".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(report.premises["admitted"], 2, "the bind and the mark");
+    let granted = run(marked(false), CASE, 0, Oracle::On);
+    assert_eq!(granted.premises["admitted"], 2, "the bind and the mark");
+    let failed = granted.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("admitted.mark".to_owned())));
+}
+
+/// When `settles` is true, the role models a kernel whose settlement puts the task's row as the store holds
+/// it.
+fn rewritten(settles: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Transaction};
+    use tod_core::records::Key;
+    use tod_core::verbs::Settlement;
+    let (mut sent, mut done) = (false, false);
+    let role = holder(move |ctx, _, lease| {
+        if !std::mem::replace(&mut sent, true) {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(asked.map(|_| ())));
+        }
+        if !settles || std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let host = ctx.world().host().record_store();
+        let row = host.get(&Key::Task(lease.task)).expect("a read");
+        let row = row.expect("the leased task");
+        let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+        let store = Arc::clone(ctx.store());
+        let verb = Verb::SettleWait(correlation(), Settlement::Timeout);
+        let answer = ctx.call(verb, None, |_| {
+            store.commit(put).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_task_put_as_the_store_holds_it_under_a_settlement_s_mark_is_counted_in_both_modes() {
+    let (settled, asked) = ("put.same.settle_wait.task", "put.same.request_effect.task");
+    let clause = Some(FailureId::Clause("changed.put".to_owned()));
+    for oracle in [Oracle::On, Oracle::Off] {
+        let report = run(rewritten(true), CASE, 0, oracle);
+        assert_eq!((counted(&report, settled), counted(&report, asked)), (1, 1));
+        assert_ne!(report.failure.map(|failure| failure.id), clause);
+    }
+    let report = run(rewritten(true), CASE, 0, Oracle::On);
+    assert_eq!(report.premises["changed"], 1);
+    let plain = run(rewritten(false), CASE, 0, Oracle::On);
+    assert_eq!((counted(&plain, settled), counted(&plain, asked)), (0, 1));
+    assert_eq!(plain.premises.get("changed"), None);
+    assert_ne!(plain.failure.map(|failure| failure.id), clause);
+}
+
+fn settling(wakes: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, WaitState};
+    use tod_core::verbs::Settlement;
+    let key = Attempt("register", 0, 0);
+    let mut done = false;
+    let role = holder(move |ctx, _, lease| {
+        let host = ctx.world().host().record_store();
+        let Some(row) = host.get(&Key::Wait(correlation())).expect("a read") else {
+            if ctx.tried(key) {
+                return None;
+            }
+            let stamp = ctx.stamp();
+            ctx.remember(key, stamp);
+            let (id, due) = (correlation(), ctx.world().store_time());
+            let request = WaitRequest::new(id, Trigger::CompletionEvent, due, CancelRule::WithTask);
+            let registered = ctx.call(Verb::RegisterWait(id), Some(&lease), |kernel| {
+                kernel.register_wait(&lease, request)
+            });
+            return Some(taken(registered.map(|_| ())));
+        };
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let verb = Verb::SettleWait(correlation(), Settlement::Timeout);
+        if wakes {
+            let settled = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), Settlement::Timeout)
+            });
+            return Some(taken(settled.map(|_| ())));
+        }
+        let Record::Wait(mut wait) = row.record().clone() else {
+            panic!("a wait row");
+        };
+        wait.state = WaitState::TimedOut;
+        let put = Transaction::new().put(Record::Wait(wait), Expect::Version(row.version()));
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(verb, None, |_| {
+            store.commit(put).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_settlement_that_leaves_a_running_task_unwoken_fails_the_call_rule() {
+    let ran = "settle.settle_wait.running";
+    let report = run(settling(false), CASE, 0, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the call rule fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("woke.task".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert_eq!((report.premises["woke"], counted(&report, ran)), (1, 1));
+    let unjudged = run(settling(false), CASE, 0, Oracle::Off);
+    assert_eq!(counted(&unjudged, ran), 1);
+    let failed = unjudged.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("woke.task".to_owned())));
+    let woken = run(settling(true), CASE, 0, Oracle::On);
+    assert_eq!((woken.premises["woke"], counted(&woken, ran)), (1, 1));
+    let failed = woken.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("woke.task".to_owned())));
+}
+
+fn stepping(form: u8) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    let (mut asked, mut done) = (false, false);
+    let role = holder(move |ctx, event, lease| {
+        if matches!(form, 0 | 2) && !std::mem::replace(&mut asked, true) {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(asked.map(|_| ())));
+        }
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let effects = (!matches!(form, 1 | 5)).then(send_request);
+        let effects = effects.into_iter().collect();
+        let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
+        let verb = crate::roles::step_verb(&step);
+        let answer = match form {
+            0 => ctx.call(verb, Some(&lease), |kernel| {
+                kernel.commit_step(&lease, step)
+            }),
+            3 => ctx.call(verb, Some(&lease), |_| Err(KernelError::Contended)),
+            4 => ctx.call(verb, Some(&lease), |_| Err(KernelError::OutOfRange)),
+            _ => {
+                let host = ctx.world().host().record_store();
+                let row = host.get(&Key::Task(lease.task)).expect("a read");
+                let row = row.expect("the leased task");
+                let Record::Task(mut task) = row.record().clone() else {
+                    panic!("a task row");
+                };
+                (task.grants_since_step, task.woken) = (0, matches!(form, 1 | 5));
+                let expect = Expect::Version(row.version());
+                let mut put = Transaction::new().put(Record::Task(task), expect);
+                if form == 5 {
+                    let row = host.get(&Key::Event(event)).expect("a read");
+                    let row = row.expect("the task's event");
+                    put = put.put(row.record().clone(), Expect::Version(row.version()));
+                }
+                let store = Arc::clone(ctx.store());
+                ctx.call(verb, Some(&lease), |_| {
+                    store.commit(put).map_err(|_| KernelError::Unavailable)
+                })
+            }
+        };
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_step_whose_commit_or_error_departs_from_the_rig_s_statement_fails_its_call_rule() {
+    let clause = |name: &str| Some(FailureId::Clause(name.to_owned()));
+    let failed = |form, oracle| {
+        let report = run(stepping(form), CASE, 0, oracle);
+        report.failure.map(|failure| failure.id)
+    };
+    let rows = [
+        (1, "stepped.task"),
+        (2, "stepped.intent"),
+        (3, "answer.contended"),
+        (4, "answer.range"),
+        (5, "stepped.put"),
+    ];
+    let reference = run(stepping(0), CASE, 0, Oracle::On);
+    assert_eq!(reference.premises["stepped"], 1);
+    assert_eq!(counted(&reference, witness::STEP_REPLACED), 1);
+    let kept = reference.failure.map(|failure| failure.id);
+    for (form, name) in rows {
+        assert_ne!(kept, clause(name));
+        assert_eq!(failed(form, Oracle::On), clause(name));
+        assert_ne!(failed(form, Oracle::Off), clause(name));
+    }
+}
+
+fn finishing() -> Verb {
+    Verb::CommitStep {
+        then: StepEnd::Finish,
+        handled: Vec::new(),
+        waits: Vec::new(),
+        destinations: Vec::new(),
+    }
+}
+
+fn finding_arrival() -> Vec<Push> {
+    use tod_core::ports::intake::Arrival;
+    use tod_core::records::{DeliveryKey, EventKind};
+    vec![Push {
+        source: 0,
+        ready: Box::new(|_| true),
+        content: Box::new(|view| {
+            let kind = EventKind::new("request").expect("a valid label");
+            let key = DeliveryKey::new("k0").expect("a valid key");
+            Arrival::new(key, kind, vec![view.world.subject(0)], b"payload".to_vec())
+        }),
+    }]
+}
+
+#[test]
+fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{ClaimState, Key};
+
+    use crate::ports::{Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        calls += 1;
+        if calls > 3 {
+            return None;
+        }
+        let judged = ctx.world().judged().expect("a fixture with links");
+        let key = Key::Claim(judged.last[0]);
+        let store = Arc::clone(ctx.store());
+        let disputes = calls == 2;
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            if disputes {
+                let read = store.get(&key).expect("a read").expect("the result");
+                let Record::Claim(mut held) = read.record().clone() else {
+                    panic!("a claim row");
+                };
+                held.state = ClaimState::Disputed;
+                let expect = Expect::Version(read.version());
+                let put = Transaction::new().put(Record::Claim(held), expect);
+                store.commit(put).expect("the dispute");
+            }
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        hold(&sink, "the windows").push(ctx.window(Stage::Protected));
+        Some(taken(answer))
+    });
+    let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
+    linked.profile.drawn_crashes = false;
+    linked.fixture.links = 1;
+    let report = run(linked, CASE, 0, Oracle::On);
+    let window = |passed, refused| Some((passed, refused));
+    let pair = |held: &Option<Window>| held.map(|held| (held.passed, held.refused));
+    let windows: Vec<_> = hold(&seen, "the windows").iter().map(pair).collect();
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(
+        windows,
+        [window(true, false), window(true, true), window(false, true)],
+        "{text}"
+    );
+    let unlinked = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&unlinked);
+    let mut asked = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut asked, true) {
+            return None;
+        }
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        let held =
+            [Stage::Protected, Stage::Size, Stage::Denied].map(|stage| pair(&ctx.window(stage)));
+        *hold(&sink, "the window") = Some(held);
+        Some(taken(answer))
+    });
+    let mut bare = scenario(vec![vec![pump(), role]], finding_arrival());
+    bare.profile.drawn_crashes = false;
+    let _ = run(bare, CASE, 0, Oracle::On);
+    let short = window(true, false);
+    assert_eq!(*hold(&unlinked, "the window"), Some([None, short, None]));
+}
+
+/// The first post-commit read sets the `fresh` cut; the repeated read leaves the cut there.
+#[test]
+fn the_window_of_a_refusal_is_cut_at_the_last_new_read_of_its_call() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{ClaimState, Key};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        calls += 1;
+        if calls > 2 {
+            return None;
+        }
+        let judged = ctx.world().judged().expect("a fixture with links");
+        let key = Key::Claim(judged.last[0]);
+        let store = Arc::clone(ctx.store());
+        let again = calls == 1;
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            let read = store.get(&key).expect("a read").expect("the result");
+            let Record::Claim(mut held) = read.record().clone() else {
+                panic!("a claim row");
+            };
+            held.state = match held.state {
+                ClaimState::Disputed => ClaimState::Verified,
+                _ => ClaimState::Disputed,
+            };
+            let expect = Expect::Version(read.version());
+            let put = Transaction::new().put(Record::Claim(held), expect);
+            store.commit(put).expect("the move");
+            store.get(&key).expect("a read");
+            if again {
+                store.get(&key).expect("a read");
+            }
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        hold(&sink, "the windows").push(ctx.window(Stage::Protected));
+        Some(taken(answer))
+    });
+    let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
+    linked.profile.drawn_crashes = false;
+    linked.fixture.links = 1;
+    let report = run(linked, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let disputed = Window {
+        passed: true,
+        refused: true,
+        fresh: at(true, true),
+        ahead: at(true, false),
+    };
+    let verified = Window {
+        passed: true,
+        refused: true,
+        fresh: at(false, false),
+        ahead: at(true, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(windows, [Some(disputed), Some(verified)], "{text}");
+}
+
+/// A `Park` with an empty `waits` list retains its `Illegal` refusal ground until the call commits an open wait
+/// for the task. The read after that commit moves the `fresh` cut past the ground.
+#[test]
+fn the_window_of_a_plan_refusal_is_cut_at_the_last_new_read_of_its_call() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{CancelRule, Key, Wait};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut made = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut made, true) {
+            return None;
+        }
+        let store = Arc::clone(ctx.store());
+        let now = ctx.world().store_time();
+        let park = Verb::CommitStep {
+            then: StepEnd::Park,
+            handled: Vec::new(),
+            waits: Vec::new(),
+            destinations: Vec::new(),
+        };
+        let answer = ctx.call(park, Some(&lease), |_| {
+            let read = store.get(&Key::Task(lease.task)).expect("a read");
+            let Some(Record::Task(task)) = read.map(|held| held.record().clone()) else {
+                panic!("a task row");
+            };
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let (scope, home) = (task.scope, task.compartment);
+            let wait = Wait::new(correlation(), task.id, trigger, now, rule, scope, home, now);
+            let put = Transaction::new().put(Record::Wait(wait), Expect::Absent);
+            store.commit(put).expect("the wait");
+            store.get(&Key::Wait(correlation())).expect("a read");
+            store.get(&Key::Wait(correlation())).expect("a read");
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        let stages = [Stage::Illegal, Stage::Foreign, Stage::Absent];
+        hold(&sink, "the windows").push(stages.map(|stage| ctx.window(stage)));
+        Some(taken(answer))
+    });
+    let mut parked = scenario(vec![vec![pump(), role]], one_arrival());
+    parked.profile.drawn_crashes = false;
+    let report = run(parked, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let window = |refused| Window {
+        passed: true,
+        refused,
+        fresh: at(false, true),
+        ahead: at(false, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    let expected = [true, false, false].map(|refused| Some(window(refused)));
+    assert_eq!(windows, [expected], "{text}");
+}
+
+/// The first registration commits the wait and ends that call's `Stored` windows. The second registration
+/// finds the wait `Open` at each of its reads.
+#[test]
+fn the_window_of_a_found_wait_ends_where_its_call_applies_a_commit() {
+    use tod_core::records::WaitState::{Completed, Open};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        if calls == 2 {
+            return None;
+        }
+        calls += 1;
+        let request = wait_request(ctx);
+        let verb = Verb::RegisterWait(correlation());
+        let answer = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request)
+        });
+        let stages = [
+            Stage::Stored(Open),
+            Stage::Stored(Completed),
+            Stage::Illegal,
+        ];
+        let state = answer.as_ref().ok().copied();
+        hold(&sink, "the windows").push((state, stages.map(|stage| ctx.window(stage))));
+        Some(taken(answer.map(|_| ())))
+    });
+    let mut registered = scenario(vec![vec![pump(), role]], one_arrival());
+    registered.profile.drawn_crashes = false;
+    let report = run(registered, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let window = |held: bool| Window {
+        passed: !held,
+        refused: held,
+        fresh: at(held, true),
+        ahead: at(held, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    let [(first, stored), (second, found)] = &windows[..] else {
+        panic!("two registrations: {windows:?} {text}");
+    };
+    let standing = stored.map(|window| window.is_some());
+    assert_eq!(
+        (*first, standing),
+        (Some(Open), [false, false, true]),
+        "{text}"
+    );
+    let expected = [true, false, false].map(|held| Some(window(held)));
+    assert_eq!((*second, *found), (Some(Open), expected), "{text}");
+}
+
+/// The host commits `Dispatched` before `reconcile(id)`, so reconciliation starts with an already-dispatched
+/// operation.
+#[test]
+fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_destination() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    use tod_core::records::OperationState::{Confirmed, Dispatched, Failed, Unknown};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (mut sent, mut calls) = (None, 0);
+    let role = holder(move |ctx, _, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if calls == 3 {
+            return None;
+        }
+        calls += 1;
+        let looked = calls == 1;
+        if looked {
+            let host = ctx.world().host().record_store();
+            let key = Key::Operation(id);
+            let intent = host.get(&key).expect("a read").expect("the intent");
+            let Record::Operation(mut operation) = intent.record().clone() else {
+                panic!("an operation row");
+            };
+            operation.state = Dispatched;
+            let expect = Expect::Version(intent.version());
+            let mark = Transaction::new().put(Record::Operation(operation), expect);
+            host.commit(mark).expect("the mark");
+        }
+        let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+            if looked {
+                kernel.reconcile(id)
+            } else {
+                kernel.dispatch(&lease, id)
+            }
+        });
+        let stages = [Confirmed, Failed, Unknown].map(Stage::Settled);
+        let state = answer.as_ref().ok().copied();
+        hold(&sink, "the windows").push((state, stages.map(|stage| ctx.window(stage))));
+        Some(taken(answer.map(|_| ())))
+    });
+    let mut dispatched = scenario(vec![vec![pump(), role]], one_arrival());
+    dispatched.profile.drawn_crashes = false;
+    let report = run(dispatched, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let window = |held: bool| Window {
+        passed: !held,
+        refused: held,
+        fresh: at(held, true),
+        ahead: at(held, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    let [(looked, reached), (first, marked), (second, found)] = &windows[..] else {
+        panic!("three dispatches: {windows:?} {text}");
+    };
+    let standing = |windows: &[Option<Window>; 3]| windows.map(|window| window.is_some());
+    assert_eq!(
+        (*looked, standing(reached)),
+        (Some(Dispatched), [false; 3]),
+        "{text}"
+    );
+    assert_eq!(
+        (*first, standing(marked)),
+        (Some(Confirmed), [false; 3]),
+        "{text}"
+    );
+    let expected = [true, false, false].map(|held| Some(window(held)));
+    assert_eq!((*second, *found), (Some(Confirmed), expected), "{text}");
+}
+
+#[test]
+fn a_window_opens_on_the_last_judged_snapshot_until_a_commit_passes_the_slots_stores() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    use tod_core::records::OperationState::{Confirmed, Failed};
+
+    use crate::roles::settled;
+    let built = Arc::new(AtomicU64::new(0));
+    let builds = Arc::clone(&built);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (mut sent, mut judged) = (None, false);
+    let role = holder(move |ctx, _, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if std::mem::replace(&mut judged, true) {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut answer = |ctx: &mut SlotContext, said| {
+            let before = builds.load(Ordering::Relaxed);
+            let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |_| Ok(said));
+            let opened = builds.load(Ordering::Relaxed) - before;
+            rows.push((opened, settled(ctx, Some(&answer)).is_ok()));
+        };
+        answer(ctx, Confirmed);
+        answer(ctx, Failed);
+        let host = ctx.world().host().record_store();
+        let row = host.get(&Key::Operation(id)).expect("a read");
+        let row = row.expect("the requested operation");
+        let Record::Operation(mut held) = row.record().clone() else {
+            panic!("an operation row");
+        };
+        held.state = Confirmed;
+        let put = Record::Operation(held);
+        let put = Transaction::new().put(put, Expect::Version(row.version()));
+        host.commit(put).expect("the host's commit");
+        answer(ctx, Confirmed);
+        answer(ctx, Failed);
+        hold(&sink, "the rows").extend(rows);
+        Some(Ok(None))
+    });
+    let mut answered = scenario(vec![vec![pump(), role]], one_arrival());
+    answered.profile.drawn_crashes = false;
+    let hooks = Hooks {
+        built: Some(built),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(answered, CASE, 0, Oracle::On, hooks);
+    let text = report.failure_text().unwrap_or_default();
+    let expected = [(0, false), (0, false), (1, true), (1, false)];
+    assert_eq!(*hold(&seen, "the rows"), expected, "{text}");
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.
