@@ -7,8 +7,9 @@ each write fills a new file. A staged write's first act is its link behind the c
 shares takes the kept descriptor of `var/tod` where none is held, which happens at a write behind a take that
 failed, as decision 368 states. The entry stages the first file directly behind the wiring's return, and each
 staged write stages the next one behind its rename, so the writes behind the wiring are staged writes but for the
-writes that the limits name: each write behind a staging that failed, and a write whose staged name is gone with
-each write behind it. This entry amends `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` and
+writes that the limits name: each write behind a staging that failed, and a write whose staged name is gone or
+replaced with each write behind it. This entry amends
+`368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` and
 `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` at the places that its last section lists.
 
 ## The seed
@@ -49,8 +50,9 @@ fails where the name exists, at mode 0600, sets mode 0600 through the new file's
 file, and keeps the handle: the staged file. It is best effort and answers nothing: where the removal fails for
 another cause than a name not found, or the create or the change of mode fails, the health file keeps that error
 in the place of a file. It opens one descriptor, makes no directory and writes nothing into the file. One value
-stages for a root, since the value's drop removes the staged file by its name; and the caller stages behind the
-first write, since a staged write calls no `Stop::Starting`.
+stages for a root, since a second value's `stage` replaces the first value's staged name, and the first value's
+next staged write then fails; and the caller stages behind the first write, since a staged write calls no
+`Stop::Starting`.
 
 ## A staged write
 
@@ -65,13 +67,18 @@ acts in this order:
 3. Where the link answered `NotFound`, the staged name was removed from outside: the handle is closed, the health
    file holds neither a staged file nor an error, and the write goes on as a write with nothing staged, with no
    clause. It stages nothing behind its rename.
-4. The line is written through the held handle.
-5. Where the link fails for another cause, or the write, or the rename behind it, the write returns that error
+4. Where the link passed, the device and the inode of the held handle are compared with those of the entry at
+   `health.json.new`, read with no link followed. Where they differ, or either cannot be read, the write removes
+   `health.json.new` and returns an error with the handle closed and nothing staged; `health.json` and the last
+   status stand as they stood, so the same status written again is no repeat.
+5. The line is written through the held handle.
+6. Where the link fails for another cause, or the write, or the rename behind it, the write returns that error
    with the handle closed and nothing staged.
-6. `Stop::Written(status)`, the rename of `health.json.new` onto `health.json`, and the last status is set.
-7. The handle is closed, and then `stage` runs, so the next staged file takes the slot that the close gave back.
+7. `Stop::Written(status)`, the rename of `health.json.new` onto `health.json`, and the last status is set.
+8. The handle is closed, and then `stage` runs, so the next staged file takes the slot that the close gave back.
 
-From the link to the rename a staged write opens no descriptor, closes none and keeps the kept descriptor. Each
+From the link to the rename a staged write opens no descriptor, closes none and keeps the kept descriptor; the
+comparison reads both identities without a descriptor. Each
 staged file is a new file, so a reader that holds an earlier file keeps reading that file's one whole line.
 
 The order of the close and the next staging is close, then stage. A write that staged ahead of its close would,
@@ -100,7 +107,8 @@ and of the board. The writes ahead of the call go by the road with nothing stage
 of a refusal inside the wiring. The call stands in the entry because a landed case of `crates/tod/tests/shadow.rs`
 holds a wired value's health file alive and expects `var/tod` to hold `client`, `data` and `health.json` alone;
 and it stands ahead of the board because the board's first read of the store's clock is where the failed run's
-role fills the table. The drop of a `HealthFile` that holds a staged file removes the name `health.json.next`, so
+role fills the table. The drop of a `HealthFile` that holds a staged file removes the name `health.json.next`
+where that name still names the held file, by its device and inode, so
 a service that ends on its own leaves `var/tod` as decision 368 leaves it. A reader of `var/tod` beside a running
 service sees one name more than before: `health.json.next`, an empty file of mode 0600.
 
@@ -132,11 +140,13 @@ leaves.
 - A `stage` whose create passes and whose change of mode fails keeps that error and leaves the empty file at
   `health.json.next` with no handle held, so a service that then ends on its own leaves that name, as a write
   whose change of mode fails leaves `health.json.new`; the next start's `stage` removes it.
-- A staged name that another process replaced, and did not remove, is a row of the service's list, as are a
-  health file written through a kept descriptor of the directory with `openat` and a start that reserves
-  descriptors for its stores. Behind such a replacement a staged write links the file that stands at the staged
-  name, writes its line into the staged file, which the replacement left with no name, renames the linked file
-  onto `health.json` and answers `Ok`.
+- A staged write and the drop tell a replaced staged name by its device and inode: behind a link that passes, a
+  write whose temporary name names another file than its staged file fails and stages nothing, so each write
+  behind it goes by the road with nothing staged, and the drop leaves a staged name that names another file. The
+  comparison narrows the window and does not close it: another process can still replace `health.json.new`
+  between the comparison and the rename, as before. One value stages for a root. A health file written through a
+  kept descriptor of the directory with `openat`, and a start that reserves descriptors for its stores, are rows
+  of the service's list.
 - No case observes a kill between the link and the removal of the staged name, or behind a staging in the loop,
   with a listing behind it; a staging that fails because another thread took the slot that the close gave back;
   or the `accept` of a listener's worker as the taker.

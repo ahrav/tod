@@ -3141,6 +3141,59 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         case.finish(&[], &[]);
     }
 
+    fn replace_the_staged_name(case: &Case) -> PathBuf {
+        let (other, next) = (
+            case.tod().join("other"),
+            case.tod().join("health.json.next"),
+        );
+        fs::write(&other, "other\n").expect("another file");
+        fs::set_permissions(&other, Permissions::from_mode(0o644)).expect("another mode");
+        fs::rename(&other, &next).expect("the staged name is replaced");
+        next
+    }
+
+    #[test]
+    fn a_staged_write_over_a_replaced_staged_name_fails_and_leaves_the_health_file() {
+        let case = Case::new("health-replaced");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let stood = (
+            inode(&case),
+            fs::read(path(&case)).expect("the health file"),
+        );
+        replace_the_staged_name(&case);
+        let refused = file.write(Status::Healthy).expect_err("the write fails");
+        assert_eq!(refused.to_string(), "the staged name names another file");
+        let stands = (
+            inode(&case),
+            fs::read(path(&case)).expect("the health file"),
+        );
+        assert_eq!(
+            stands, stood,
+            "the health file keeps its inode and its bytes"
+        );
+        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        file.write(Status::Healthy).expect("the same change again");
+        assert_eq!(read(&case)["status"], "healthy");
+        drop(file);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_drop_leaves_a_file_that_replaced_the_staged_name() {
+        let case = Case::new("health-replaced-drop");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let next = replace_the_staged_name(&case);
+        drop(file);
+        let kept = fs::read_to_string(&next).expect("the replacement survives");
+        assert_eq!(kept, "other\n");
+        fs::remove_file(&next).expect("the replacement is removed");
+        case.finish(&[], &[]);
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(

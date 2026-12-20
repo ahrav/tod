@@ -210,6 +210,10 @@ impl HealthFile {
         {
             return None;
         }
+        if linked.is_ok() && !names(&file, self.layout.health_new()) {
+            let _ = fs::remove_file(self.layout.health_new());
+            return Some(Err(io::Error::other("the staged name names another file")));
+        }
         let written = linked.and_then(|()| file.write_all(line.as_bytes()));
         Some(written.and_then(|()| {
             (self.stops)(Stop::Written(status));
@@ -238,10 +242,19 @@ impl HealthFile {
 
 impl Drop for HealthFile {
     fn drop(&mut self) {
-        if let Some(Ok(_)) = self.staged {
+        if let Some(Ok(file)) = &self.staged
+            && names(file, self.layout.health_next())
+        {
             let _ = fs::remove_file(self.layout.health_next());
         }
     }
+}
+
+fn names(file: &File, name: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |found: fs::Metadata| (found.dev(), found.ino());
+    let held = file.metadata().map(id).ok();
+    held.is_some() && held == fs::symlink_metadata(name).map(id).ok()
 }
 
 const fn follows(last: Option<Status>, next: Status) -> bool {
