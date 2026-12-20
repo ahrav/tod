@@ -12709,6 +12709,20 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
         ),
         (
             made(0),
+            recounted(made(0), 1),
+            0,
+            Err(REFUSAL),
+            "copies that differ in the count's word alone at a count of 0",
+        ),
+        (
+            made(1),
+            recounted(made(1), 0),
+            0,
+            Err(REFUSAL),
+            "copies that differ in the count's word alone at a count of 1",
+        ),
+        (
+            made(0),
             made(0),
             1,
             Ok(()),
@@ -12798,6 +12812,11 @@ fn made(count: u32) -> Vec<u8> {
     let (first, second) = summed(cfg!(target_endian = "big"), (0, 0), &copy[..40]);
     copy[40..44].copy_from_slice(&first.to_ne_bytes());
     copy[44..48].copy_from_slice(&second.to_ne_bytes());
+    copy
+}
+
+fn recounted(mut copy: Vec<u8>, count: u32) -> Vec<u8> {
+    copy[16..20].copy_from_slice(&count.to_ne_bytes());
     copy
 }
 
