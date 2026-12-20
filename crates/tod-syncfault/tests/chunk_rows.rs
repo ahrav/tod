@@ -159,6 +159,103 @@ fn the_service_keeps_each_accepted_arrival_behind_a_producer_that_a_kill_ended_a
     }
 }
 
+const TO_THE_THRESHOLD: [&str; 10] = ["30", "30", "30", "30", "30", "30", "30", "26", "30", "30"];
+
+fn at_the_threshold(case: &Path, record: &Path) -> Command {
+    let world = case.join("world");
+    let mut command = tracked(chunk("serve", &[&world, record], &TO_THE_THRESHOLD), case);
+    command
+        .env("CHUNK_PRODUCER", "1")
+        .env("CHUNK_KEYS", "6")
+        .env("CHUNK_FRESH_FROM", "236")
+        .env("CHUNK_READER", "8");
+    command
+}
+
+fn fields(line: &str) -> Vec<&str> {
+    line.split('\t').collect()
+}
+
+/// Returns the sync call number and the event number of the spool log's sync that starts the handle's first
+/// threshold checkpoint in an uncut run.
+fn threshold_checkpoint_sync(case: &Path, record: &Path) -> (usize, usize) {
+    let made = chunk("case", &[case], &[]).status();
+    assert!(made.is_ok_and(|status| status.success()), "make the case");
+    fs::write(record, "").expect("empty the record");
+    let served = at_the_threshold(case, record).output();
+    let served = served.expect("run the service's loop");
+    assert!(served.status.success(), "the uncut run: {served:?}");
+    let text = |name: &str| fs::read_to_string(case.join("shadow").join(name)).expect("a log");
+    let start: usize = fs::read_to_string(record)
+        .expect("the record")
+        .lines()
+        .find_map(|line| line.strip_prefix("B\t")?.parse().ok())
+        .expect("the start's line");
+    let events = text("events.log");
+    let events: Vec<Vec<&str>> = events.lines().map(fields).collect();
+    let synced = |event: &&Vec<&str>| {
+        matches!(
+            event.as_slice(),
+            [_, _, "fsync" | "fdatasync", "spool.db-wal", ..]
+        )
+    };
+    let copy = events.iter().position(|event| {
+        let number = event[1].parse::<usize>().unwrap_or(0);
+        number > start && event[2] == "pwrite" && event[3] == "spool.db"
+    });
+    let copy = copy.expect("the checkpoint's first copy");
+    let sync = events[..copy].iter().rposition(|event| synced(&event));
+    let sync = sync.expect("the checkpoint's sync of the log");
+    let nth = events[..=sync].iter().filter(synced).count();
+    let syncs = text("sync.log");
+    let call = syncs
+        .lines()
+        .map(fields)
+        .filter(|line| line.get(3) == Some(&"spool.db-wal"))
+        .nth(nth - 1)
+        .and_then(|line| line[0].parse().ok());
+    let event = events[sync][1].parse().expect("an event's number");
+    (call.expect("the sync call's number"), event)
+}
+
+#[test]
+fn the_service_keeps_each_accepted_arrival_behind_a_refused_sync_of_the_spools_threshold_checkpoint()
+ {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-threshold");
+    fs::create_dir_all(&dir).expect("make the test's directory");
+    let (case, record) = (dir.join("case"), dir.join("record"));
+    let (call, event) = threshold_checkpoint_sync(&case, &record);
+    for cut in (event + 40..=event + 240).step_by(40) {
+        let made = chunk("case", &[&case], &[]).status();
+        assert!(made.is_ok_and(|status| status.success()), "make the case");
+        fs::write(&record, "").expect("empty the record");
+        let served = at_the_threshold(&case, &record)
+            .env("SYNCFAULT_FAIL", call.to_string())
+            .env("SYNCFAULT_FAIL_FILE", "spool.db-wal")
+            .env("SYNCFAULT_DATA", "drop")
+            .env("SYNCFAULT_CUT_EVENT", cut.to_string())
+            .output()
+            .expect("run the service's loop");
+        // A host that ends at an append's error exits with status 2.
+        assert!(served.status.code().is_some(), "cut {cut}: {served:?}");
+        for mask in MASKS {
+            let image = dir.join("image");
+            let built = chunk("image", &[&case, &image], &[mask]).status();
+            assert!(built.is_ok_and(|status| status.success()), "build {mask}");
+            let answer = chunk("judge", &[&image, &record], &[])
+                .env("LD_PRELOAD", library())
+                .env("SYNCFAULT_UNTRACKED", "skip")
+                .output()
+                .expect("run the judge");
+            let line = String::from_utf8_lossy(&answer.stdout).trim().to_owned();
+            assert!(
+                line.starts_with("OK\t"),
+                "sync call {call}, cut {cut}, image {mask}: {line}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_service_keeps_each_accepted_arrival_and_finished_run_in_the_images_of_a_crash() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-kept");

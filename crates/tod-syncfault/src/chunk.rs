@@ -55,7 +55,10 @@ fn hex(hash: &ContentHash) -> String {
 /// In the fallback schedule, arrivals `5j + 1` and `5j + 4` share the same `first` index for every `j >= 0`.
 fn arrival(n: usize) -> (String, Vec<u8>) {
     let keys = std::env::var("CHUNK_KEYS").ok();
+    let fresh = std::env::var("CHUNK_FRESH_FROM").ok();
+    let fresh = fresh.and_then(|text| text.parse::<usize>().ok());
     let first = match keys.and_then(|text| text.parse::<usize>().ok()) {
+        _ if fresh.is_some_and(|fresh| n >= fresh) => n,
         Some(keys) if keys > 0 => n % keys,
         _ if n >= 4 && n % 5 == 4 => n - 3,
         _ => n,
@@ -170,36 +173,61 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         file.write_all(format!("{text}\n").as_bytes())
             .expect("write the record");
     };
-    let Started {
-        opened,
-        mut stepper,
-    } = start(root)?;
-    let producer = match std::env::var_os("CHUNK_PRODUCER") {
-        Some(_) => {
-            let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
-            let own = IntakeSpool::open(&layout.data().join(SPOOL));
-            Arc::new(own.map_err(|error| format!("producer: {error:?}"))?)
-        }
-        None => opened.spool.clone(),
+    let own = || {
+        let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
+        let own = IntakeSpool::open(&layout.data().join(SPOOL));
+        own.map(Arc::new)
+            .map_err(|error| format!("producer: {error:?}"))
     };
+    let mut started = start(root)?;
+    let mut producer = match std::env::var_os("CHUNK_PRODUCER") {
+        Some(_) => own()?,
+        None => started.opened.spool.clone(),
+    };
+    let reopen = std::env::var("CHUNK_REOPEN").ok();
+    let reopen = reopen.and_then(|text| text.parse::<usize>().ok());
+    let held = std::env::var("CHUNK_READER").ok();
+    let held = held.and_then(|text| text.parse::<usize>().ok());
+    let mut reader = None;
     line(format!("B\t{}", numbered()));
     let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
-    let (mut next, mut finished, mut stood) = (first(), 0, positions(&opened));
-    for &batch in batches {
+    let (mut next, mut finished, mut stood) = (first(), 0, positions(&started.opened));
+    for (index, &batch) in batches.iter().enumerate() {
+        if reopen == Some(index) {
+            drop(started);
+            started = start(root)?;
+            drop(producer);
+            producer = own()?;
+            line(format!("R\t{index}"));
+        }
+        if held == Some(index) {
+            let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
+            let file = layout.data().join(SPOOL).join("spool.db");
+            let engine = rusqlite::Connection::open(file);
+            let engine = engine.map_err(|error| format!("reader: {error}"))?;
+            let began = engine.execute_batch("BEGIN");
+            began.map_err(|error| format!("reader: {error}"))?;
+            let read = engine.query_row("SELECT count(*) FROM delivery", [], |_| Ok(()));
+            read.map_err(|error| format!("reader: {error}"))?;
+            reader = Some(engine);
+            line(format!("H\t{index}"));
+        } else if held.is_some_and(|held| index > held) {
+            reader = None;
+        }
         for _ in 0..batch {
             line(append(&producer, &kind, next)?);
             next += 1;
         }
         let mut idle = 0;
         while idle < IDLE {
-            let stepped = stepper.step();
+            let stepped = started.stepper.step();
             idle = if stepped.idle() { idle + 1 } else { 0 };
             if matches!(&stepped, Stepped::Passed(pass) if pass.did == PassKind::Ended(EndCause::Finished))
             {
                 finished += 1;
                 line(format!("F\t{finished}"));
             }
-            let now = positions(&opened);
+            let now = positions(&started.opened);
             if now != stood {
                 stood = now;
                 let (acked, cursor) = now.unwrap_or((0, 0));
@@ -208,6 +236,7 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         }
     }
     line("END".to_owned());
+    drop(reader);
     Ok(())
 }
 
