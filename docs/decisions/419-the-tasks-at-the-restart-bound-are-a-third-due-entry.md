@@ -48,6 +48,12 @@ the kept update of #388 each set the column from `index_entries`, as the take st
 set the compartment. `records_due` builds its statement from the column's name, so the index is named
 `record_at_restart_bound`.
 
+A handle of the record store that has used each of its kept texts keeps 55, under the statement cache's `KEPT` of
+64, where `408-the-three-stores-keep-their-statements-compiled.md` reads 50: the case
+`each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use` of `tests/kept_statements.rs` counts the
+two pages of `records_with` for the new column and the three pages of `records_due` for the new index beside the
+50.
+
 `STEPS` gains a fourth step behind #364's third. The first three keep their text byte for byte and
 `LEAST_POPULATED` stays 2. The step adds the column to `record` with `ALTER TABLE .. ADD COLUMN`, behind `body`,
 and makes the partial index `record_at_restart_bound` on `(at_restart_bound, key, kind)` where the column is
