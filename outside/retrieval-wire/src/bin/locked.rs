@@ -19,6 +19,9 @@ use tod_core::verbs::Lease;
 use tod_kernel::{PassKind, RunLimits, Worker};
 use tod_store_sqlite::FILE_NAME;
 
+#[path = "locked/crowd.rs"]
+mod crowd;
+
 const EDGES: [u64; 11] = [
     2_500, 3_000, 4_000, 6_000, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
 ];
@@ -64,6 +67,17 @@ struct Waits {
 }
 
 impl Waits {
+    fn merge(&mut self, other: Self) {
+        self.all.extend(other.all);
+        for (kind, count) in other.kinds {
+            *self.kinds.entry(kind).or_default() += count;
+        }
+        for (kind, worst) in other.worst {
+            let held = self.worst.entry(kind).or_default();
+            *held = (*held).max(worst);
+        }
+    }
+
     fn take(&mut self, (wait, kind): (u64, &'static str)) {
         self.all.push(wait);
         *self.kinds.entry(kind).or_default() += 1;
@@ -173,7 +187,7 @@ fn held(root: PathBuf, ports: &Ports) {
     }
 }
 
-fn renewal(answer: Result<Lease, tod_kernel::KernelError>) -> &'static str {
+fn renewal(answer: &Result<Lease, tod_kernel::KernelError>) -> &'static str {
     match answer {
         Ok(_) => "Ok",
         Err(tod_kernel::KernelError::Contended) => "Contended",
@@ -237,11 +251,13 @@ fn worked(root: PathBuf, seconds: u64, ports: &Ports) {
 }
 
 fn worker_of(made: &Set) -> Worker {
+    worker_on(made, "feed")
+}
+
+fn cursor_on(made: &Set, name: &str) -> SourceId {
     let backed = made.gate.backed().expect("a gate over the kernel");
     let world = backed.world();
-    let ports = world.shelf.ports();
-    let runner: Arc<dyn Runner> = Arc::new(InMemoryRunner::default());
-    let feed = SourceId::new("feed").expect("a valid source");
+    let feed = SourceId::new(name).expect("a valid source");
     let cursor = SourceCursor::new(
         feed.clone(),
         10_000,
@@ -250,6 +266,14 @@ fn worker_of(made: &Set) -> Worker {
         at(),
     );
     world.put(Record::SourceCursor(cursor));
+    feed
+}
+
+fn worker_on(made: &Set, name: &str) -> Worker {
+    let feed = cursor_on(made, name);
+    let backed = made.gate.backed().expect("a gate over the kernel");
+    let ports = backed.world().shelf.ports();
+    let runner: Arc<dyn Runner> = Arc::new(InMemoryRunner::default());
     let page = PageLimit::new(8).expect("a page of 8 rows");
     let limits = RunLimits::new(8, 60_000, page);
     Worker::new(ports, runner, vec![feed], limits).expect("a worker")
@@ -293,7 +317,7 @@ fn cell(
             let mut waits = Waits::default();
             while !stop.load(Ordering::SeqCst) {
                 let began = Instant::now();
-                let answer = renewal(holder.renew(&lease));
+                let answer = renewal(&holder.renew(&lease));
                 waits.take((micros(began), answer));
                 let due = Instant::now() + Duration::from_micros(period);
                 while Instant::now() < due && !stop.load(Ordering::SeqCst) {
@@ -339,6 +363,22 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let number =
         |text: Option<String>, or: u64| text.and_then(|text| text.parse().ok()).unwrap_or(or);
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, root, writers, writes, pace, period, seconds] = all.as_slice()
+        && mode == "crowd"
+    {
+        let lay = crowd::Lay {
+            writers: writers.parse().unwrap_or(1),
+            by_worker: writes == "passes",
+            seeker: writes == "puts+seeker",
+            pace: pace.parse().unwrap_or(0),
+            period: period.parse().unwrap_or(10_000_000),
+            seconds: seconds.parse().unwrap_or(20),
+        };
+        println!("{}", crowd::HEAD);
+        println!("{}", crowd::crowd(Path::new(root), &lay, &ports));
+        return;
+    }
     match (args.next().as_deref(), args.next(), args.next()) {
         (Some("held"), Some(root), _) => held(PathBuf::from(root), &ports),
         (Some("beside"), Some(root), scale) => {
@@ -354,7 +394,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds>"
         ),
     }
 }
