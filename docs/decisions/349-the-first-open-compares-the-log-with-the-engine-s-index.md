@@ -131,8 +131,9 @@ again, with no open and no close. The open itself follows a symbolic link and wa
 checked entry's place between the metadata read and the open; the crate's contract that its handles alone make
 or replace entries in the spool's directory excludes that change, as it does for the log. The last
 share's drop removes the entry and closes its descriptor under the list's lock, since a close outside that lock
-can fall behind a new call's open of a second descriptor. A call that can take no share goes on, and a step
-behind it refuses. The index's name is the file's path with `-shm` appended to its bytes, by the crate's function
+can fall behind a new call's open of a second descriptor. If an attempt cannot take its share, it returns the
+comparison refusal before opening a connection. Admission also refuses to return a handle without its own share.
+The index's name is the file's path with `-shm` appended to its bytes, by the crate's function
 that names the log. A descriptor that the entry holds of a file no longer at the index's name is closed when the
 step opens the index anew; under the crate's contract that its handles alone make or replace entries in the
 spool's directory, such a file is an index that the engine unlinked at its last connection's close. The cost is
@@ -206,9 +207,8 @@ ahead of it off the device. An append whose sync failed can be absent; that appe
 
 - An open whose step meets a log whose bytes are not the admitted ones answers `Failed` at "compare the log with
   the engine's index" and returns no handle, where it answered `Ok` and copied those bytes into the spool's file.
-- While another connection of the engine holds the file, a further open stops at its check ahead of the step,
-  with the code 5, as the landed rule has it; the next open that reaches the step runs behind the last
-  connection's end.
+- A first opener holding the directory's exclusive lock gets code 5 if a separate SQLite client keeps a nonempty
+  log busy. An opener holding the shared directory lock can join a live spool handle and skip the comparison.
 - Each open that runs the step beside a log that holds admitted frames runs the engine's checksum over the bytes
   it reads to write back. The pull request's description states the step's time on the head and on its base, as
   elapsed times of the whole open, which do not separate the checksum's cost from the open's other work.
@@ -346,8 +346,7 @@ entry.
    engine's two stores.
 8. **A connection of the same process on the spool's file that no handle of this crate owns.** Where the crate's
    last kept connection closes beside it, or an open beside no handle is refused, the close of the shared
-   descriptor releases that connection's locks on the index. So does a later handle's close beside a handle whose
-   admission could take no entry. No case reads such a connection's locks.
+   descriptor releases that connection's locks on the index. No case reads such an external connection's locks.
 9. **An index kept in the process's memory.** A file system layer of the engine that keeps the index there gives
    the step no index of the kept connection: the step reads the file at the index's name, and refuses where none
    stands. A stale index file at that name whose header is initialized, holds its own checksum and admits no frame

@@ -12367,10 +12367,10 @@ fn log_of(dir: &Path) -> PathBuf {
     super::sidecar(&dir.join(FILE_NAME), "-wal")
 }
 
-fn mebibyte() -> Arrival {
+fn mebibyte(marker: u8) -> Arrival {
     let key = DeliveryKey::new("large").expect("a valid key");
     let kind = EventKind::new("failure-bundle").expect("a valid kind");
-    Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN])
+    Arrival::new(key, kind, Vec::new(), vec![marker; MAX_BODY_LEN])
 }
 
 fn long_log(case: &mut Scratch) -> (PathBuf, u64) {
@@ -12378,9 +12378,9 @@ fn long_log(case: &mut Scratch) -> (PathBuf, u64) {
     let mut peer = short(&dir);
     peer.threshold = u64::MAX;
     let mut ahead = 0;
-    for _ in 0..3 {
+    for marker in 7..10 {
         ahead = log_length(&dir);
-        peer.append(&source("producer"), &mebibyte())
+        peer.append(&source("producer"), &mebibyte(marker))
             .expect("append a delivery of 1 MiB");
     }
     let held = peer
@@ -12393,9 +12393,9 @@ fn long_log(case: &mut Scratch) -> (PathBuf, u64) {
     (dir, ahead)
 }
 
-fn long_reads(count: usize) -> Vec<Arrival> {
+fn long_reads(count: u8) -> Vec<Arrival> {
     let mut read = vec![arrival("first"), arrival("a"), arrival("b")];
-    read.extend(std::iter::repeat_n(mebibyte(), count));
+    read.extend((7..7 + count).map(mebibyte));
     read
 }
 
@@ -13420,6 +13420,33 @@ fn an_open_holds_its_attempts_share_ahead_of_its_checks_connection() {
     );
     drop(handle);
     assert_eq!(shares(&file), None, "behind the drop no entry");
+    case.remove();
+}
+
+#[test]
+fn a_join_cannot_continue_without_its_attempts_share() {
+    let mut case = case("missing-attempt-share");
+    let (dir, _) = two_commits(&mut case, false);
+    let first = IntakeSpool::open(&dir).expect("open the first handle");
+    let file = std::fs::canonicalize(&dir).unwrap().join(FILE_NAME);
+    let aside = file.with_extension("aside");
+    let hold = |dir: &Path| {
+        let live = File::open(dir)?;
+        std::fs::rename(&file, &aside)?;
+        let (from, to) = (aside.clone(), file.clone());
+        BEFORE_READ.set(Some((
+            file.clone(),
+            0,
+            Box::new(move || {
+                std::fs::rename(from, to).unwrap();
+            }),
+        )));
+        Ok(live)
+    };
+    let joined = IntakeSpool::enter(&dir, connect, hold, &File::sync_all);
+    before_read(&file);
+    assert_eq!(joined.map(drop), Err(REFUSAL));
+    drop(first);
     case.remove();
 }
 

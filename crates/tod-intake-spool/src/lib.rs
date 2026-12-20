@@ -331,7 +331,7 @@ impl IntakeSpool {
             ],
         )?;
         // `_made` keeps the entry's index descriptor open through `connect` and `Self::lay`.
-        let _made = Share::take(&path);
+        let _made = Share::take(&path).ok_or(MISMATCH)?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
         Self::lay(
             connect(&path)?,
@@ -529,7 +529,7 @@ impl IntakeSpool {
                 }
                 // `_attempt` keeps the entry's descriptor open across the attempt's connections: an entry's last
                 // `Share` closes it, and that close ends every record lock the process holds on the index.
-                let _attempt = Share::take(&path);
+                let _attempt = Share::take(&path).ok_or(MISMATCH)?;
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
                         index_owner_only(&sidecar(&path, "-shm"), user)?;
@@ -619,7 +619,7 @@ impl IntakeSpool {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
             db: connection,
-            indexed: Share::take(path),
+            indexed: Some(Share::take(path).ok_or(MISMATCH)?),
             live: None,
         };
         connection
