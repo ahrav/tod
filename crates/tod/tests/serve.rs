@@ -1611,7 +1611,15 @@ mod sv_10_one_scope_one_cursor_one_commit {
         };
         let watched = [blobs.clone()];
         let (_, one_read) = support::watch::during(&end, &watched, support::watch::OPEN, read);
-        let (_, reopen) = support::watch::during(&end, &watched, support::watch::OPEN, wire);
+        let start = || support::wired(&case, &clock);
+        let (started, reopen) = support::watch::during(&end, &watched, support::watch::OPEN, start);
+        let handle = &*started.opened.blobs;
+        assert_eq!(handle.puts(), 0, "the second start puts no blob");
+        let put =
+            tod_core::ports::blob_store::BlobStore::put(handle, CompartmentId::of(scope), &[]);
+        assert_eq!(put, Ok(tod_core::records::ContentHash::of(&[])));
+        assert_eq!(handle.puts(), 1, "the control: the count counts a put");
+        drop(started);
         if cfg!(target_os = "linux") {
             assert!(
                 opens(&one_read) > 0,
