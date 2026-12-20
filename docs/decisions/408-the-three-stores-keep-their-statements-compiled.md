@@ -35,8 +35,10 @@ dependency trees registers a constructor, the condition of
 It costs memory: each handle keeps its statements compiled until it closes. By the engine's own count of a
 statement's memory (`SQLITE_STMTSTATUS_MEMUSED`, the largest reading of each kept text in a run of the three
 counter cases of #408 that the builder extended, outside the repository, to print it), a handle of the record
-store that has used each of its 48 texts keeps 228,880 bytes, each open compartment of the blob store 7,296
-bytes for its 3 texts and a spool 28,752 bytes for its 6.
+store that has used each of its 50 texts keeps 229,480 bytes, each open compartment of the blob store 7,296
+bytes for its 3 texts and a spool 28,752 bytes for its 6. The record store's figure is read on the tree with
+the third layout step, where `pending_of` of that step's ticket (#364) adds two texts; at the 48 texts ahead
+of that step the reading was 228,880 bytes.
 
 It buys the time a stored event spends compiling statements: on the default branch the record store compiled
 each statement for its one run. The builder's medians above read 10.4 percent more events a second in the burst
@@ -66,11 +68,12 @@ through a private trait `Kept` whose two methods have the shapes of `Connection:
 `Connection::query_row`. A handle compiles each text at its first use and runs the kept statement from then on.
 Each text keeps its bytes.
 
-- The record store keeps 48 texts: the three puts, the version read, the row read of `get` and of a fence, the
+- The record store keeps 50 texts: the three puts, the version read, the row read of `get` and of a fence, the
   scan, the read by delivery, the two pages by correlation, the two pages of open waits, the two pages of the
-  source cursors, the pending summary, the clock mark's raise and read, the `meta` read, the schema read of a
-  commit, the 24 texts that `records_with` builds and the 6 that `records_due` builds. `hold` sets the
-  connection's statement cache to 64 texts, above the 48 and above `rusqlite`'s 16.
+  source cursors, the two pages of `pending_of`, which the third layout step's ticket (#364) added, the pending
+  summary, the clock mark's raise and read, the `meta` read, the schema read of a commit, the 24 texts that
+  `records_with` builds and the 6 that `records_due` builds. `hold` sets the connection's statement cache to
+  64 texts, above the 50 and above `rusqlite`'s 16.
 - The blob store keeps 3 texts: the probe, the upsert and the read of `get`. The read within a bound keeps the
   bound in its text, as `313-the-blob-store-port-reads-within-a-bound-and-the-trace-path.md` has it, and stays
   compiled at each use, so the cache of 16 holds the three kept texts whatever bounds the reads name. That
