@@ -107,6 +107,11 @@ ALTER TABLE record ADD COLUMN at_restart_bound BLOB;
 CREATE INDEX record_at_restart_bound ON record (at_restart_bound, key, kind) WHERE at_restart_bound IS NOT NULL;
 ";
 
+const _: () = assert!(
+    tod_core::verbs::RESTART_BOUND == 8,
+    "layout 4 filled at_restart_bound under a restart bound of 8: a new bound needs a layout step that fills the column again"
+);
+
 pub(crate) fn third_pending(steps: &[&str], current: usize) -> bool {
     steps[current..].contains(&STEP_3)
 }
@@ -254,13 +259,12 @@ const FILL_COMPARTMENT: &str =
 const FILL_AT_BOUND: &str =
     "UPDATE main.record SET at_restart_bound = ?1 WHERE kind = ?2 AND key = ?3";
 
-fn compartment(source: &[u8], key: &[u8], record: &Record) -> Option<Vec<u8>> {
+fn compartment(source: &[u8], record: &Record) -> Option<Vec<u8>> {
     match record {
         Record::Event(event)
-            if event.id.to_bytes()[..] == key[..]
-                && index_entries(record).into_iter().any(|entry| {
-                    matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
-                }) =>
+            if index_entries(record).into_iter().any(|entry| {
+                matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
+            }) =>
         {
             Some(event.compartment.scope().to_bytes().to_vec())
         }
@@ -268,10 +272,9 @@ fn compartment(source: &[u8], key: &[u8], record: &Record) -> Option<Vec<u8>> {
     }
 }
 
-fn at_bound(claimable: &[u8], key: &[u8], record: &Record) -> Option<Vec<u8>> {
+fn at_bound(claimable: &[u8], record: &Record) -> Option<Vec<u8>> {
     let at = DueIndex::AtRestartBound.time_of(record)?;
-    let task = matches!(record, Record::Task(task) if task.id.to_bytes()[..] == key[..]);
-    (task && at.as_millis().to_be_bytes()[..] == claimable[..]).then(|| claimable.to_vec())
+    (at.as_millis().to_be_bytes()[..] == claimable[..]).then(|| claimable.to_vec())
 }
 
 /// Both `reads` queries must return the index cell, key, and body in that order.
@@ -280,7 +283,7 @@ fn fill(
     kind: RecordKind,
     reads: [&str; 2],
     write: &str,
-    value: impl Fn(&[u8], &[u8], &Record) -> Option<Vec<u8>>,
+    value: impl Fn(&[u8], &Record) -> Option<Vec<u8>>,
 ) -> rusqlite::Result<()> {
     const FILL_PAGE: i64 = 64;
     let (mut first, mut next) = (connection.prepare(reads[0])?, connection.prepare(reads[1])?);
@@ -298,7 +301,8 @@ fn fill(
             let (cell, key): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
             if let ValueRef::Blob(body) = row.get_ref(2)?
                 && let Ok(record) = decode(kind, body)
-                && let Some(value) = value(&cell, &key, &record)
+                && record.key().to_bytes() == key
+                && let Some(value) = value(&cell, &record)
             {
                 filled.push((key.clone(), value));
             }

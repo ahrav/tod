@@ -4752,7 +4752,9 @@ fn nobody() -> TaskId {
 
 /// `record` after a commit that takes it out of `entry`'s read: an operation or a wait moves to [`nobody`], an
 /// owner link becomes an agent's, a result goes back to `Claimed`, a child loses its parent and a pending event
-/// is handled. A time entry's record takes a state that holds no time entry.
+/// is handled. A task leaves `ClaimableFrom` when it enters `Waiting`. Resetting `grants_since_step` to 0 removes
+/// the task from `AtRestartBound` and keeps its `ClaimableFrom` time. An open wait leaves `OpenWaitDeadline` when
+/// it settles.
 fn left(entry: &IndexEntry, record: &Record) -> Record {
     match (entry, record.clone()) {
         (IndexEntry::OperationTask(_), Record::Operation(operation)) => {
@@ -5152,7 +5154,7 @@ fn waits_of_a_task(mint: &mut Mint) -> EqualRead {
 }
 
 /// Runs the paged reads' rules over each equality entry's fixture, then the landed reads' agreement with
-/// `records_with` and the two time-ordered entries. `conformance_indexed` calls it once, after the landed rules.
+/// `records_with` and the three time-ordered entries. `conformance_indexed` calls it once, after the landed rules.
 fn entries_hold_their_records(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
@@ -5177,7 +5179,8 @@ fn entries_hold_their_records(
 
 /// Exact-time `records_with` reads share the equality-read contract.
 fn exact_time_reads(store: &dyn RecordStore, mint: &mut Mint) -> Vec<EqualRead> {
-    // Distinct residues modulo eight keep the selectors apart when either index skips occupied times.
+    // The three selectors start at residues 0, 2 and 4 modulo eight and step by eight, so they stay apart when an
+    // index skips occupied times.
     let unused = |index: DueIndex, start: u64| {
         let occupied: BTreeSet<_> = scan(store, index.kind())
             .iter()
@@ -5213,7 +5216,7 @@ fn tasks_claimable_from_a_time(mint: &mut Mint, index: DueIndex, t: u64) -> Equa
     };
     let task =
         |mint: &mut Mint, state, created, expiry| counted_task(mint, state, created, expiry, count);
-    let cycle: [Miss<'_>; 8] = [
+    let shared: [Miss<'_>; 7] = [
         ("a pending task created one millisecond earlier", &|mint| {
             task(mint, pending, t - 1, None)
         }),
@@ -5236,12 +5239,13 @@ fn tasks_claimable_from_a_time(mint: &mut Mint, index: DueIndex, t: u64) -> Equa
         ("an open wait whose deadline is the time", &|mint| {
             due_wait(mint, WaitState::Open, t)
         }),
-        (
-            "a task claimable at the time one grant below the bound",
-            &|mint| counted_task(mint, pending, t, None, count.saturating_sub(1)),
-        ),
     ];
-    let cycle = &cycle[..cycle.len() - usize::from(!bound)];
+    let below: Miss<'_> = (
+        "a task claimable at the time one grant below the bound",
+        &|mint| counted_task(mint, pending, t, None, crate::verbs::RESTART_BOUND - 1),
+    );
+    let cycle: Vec<Miss<'_>> = shared.into_iter().chain(bound.then_some(below)).collect();
+    let cycle = &cycle[..];
     let candidate = |mint: &mut Mint, place: usize| match place % 3 {
         0 => task(mint, pending, t, None),
         1 => task(mint, running, 0, Some(t - 1)),
@@ -7367,6 +7371,67 @@ mod tests {
         }
         assert!(tasks > 0, "the fixture holds a claimable task");
         assert!(waits > 0, "the fixture holds an open wait");
+    }
+
+    #[test]
+    fn a_task_holds_the_restart_bound_s_entry_only_at_or_above_the_bound_with_a_claimable_time() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        let at = |millis: u64| Timestamp::from_millis(millis);
+        let Record::Task(plain) = mint.record(RecordKind::Task, false) else {
+            unreachable!("the builder builds a task")
+        };
+        let created = plain.created_at.as_millis();
+        let bound = crate::verbs::RESTART_BOUND;
+        let task = |state, expires: Option<u64>, grants| {
+            Record::Task(super::Task {
+                state,
+                lease_expires_at: expires.map(at),
+                grants_since_step: grants,
+                ..plain.clone()
+            })
+        };
+        let both = |time| {
+            vec![
+                IndexEntry::ClaimableFrom(time),
+                IndexEntry::AtRestartBound(time),
+            ]
+        };
+        let rows = [
+            (task(TaskState::Pending, None, bound), both(at(created))),
+            (task(TaskState::Running, Some(41), u32::MAX), both(at(42))),
+            (
+                task(TaskState::Pending, None, bound - 1),
+                vec![IndexEntry::ClaimableFrom(at(created))],
+            ),
+            (task(TaskState::Waiting, None, bound), Vec::new()),
+            (task(TaskState::Done, None, bound), Vec::new()),
+            (task(TaskState::Cancelled, None, bound), Vec::new()),
+            (task(TaskState::Running, Some(u64::MAX), bound), Vec::new()),
+        ];
+        let mut held = 0;
+        for (record, entries) in rows {
+            let rule = format!("the index entries and due times of {record:?}");
+            assert_eq!(index_entries(&record), entries, "{rule}");
+            let time = |pick: fn(&IndexEntry) -> Option<Timestamp>| entries.iter().find_map(pick);
+            let claimable = time(|entry| match entry {
+                IndexEntry::ClaimableFrom(time) => Some(*time),
+                _ => None,
+            });
+            let restart = time(|entry| match entry {
+                IndexEntry::AtRestartBound(time) => Some(*time),
+                _ => None,
+            });
+            assert_eq!(
+                (
+                    DueIndex::ClaimableFrom.time_of(&record),
+                    DueIndex::AtRestartBound.time_of(&record)
+                ),
+                (claimable, restart),
+                "{rule}"
+            );
+            held += usize::from(restart.is_some());
+        }
+        assert_eq!(held, 2, "two rows hold the entry at the restart bound");
     }
 
     #[test]

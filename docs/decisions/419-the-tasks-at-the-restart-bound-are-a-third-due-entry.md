@@ -86,6 +86,14 @@ The third step's log budget keeps its statement. A raise from layout 2 now runs 
 transaction, and its log holds one frame more, the new index's root: `32 + 444 * 4_120` bytes where #364's case
 read `32 + 443 * 4_120`.
 
+Once the step commits, a binary whose steps end at layout 3 refuses a fresh open of the store with
+`OpenError::NewerLayout { found: 4, known: 3 }`: putting the earlier binary back does not undo the step. Each open
+of the record store by this binary commits the step, an operator command's open of a stopped service's root among
+them. A service that goes back to an earlier binary restores the spool, the record store and the blob store as one
+unit (`67-one-host-one-user-the-three-stores-restore-as-one-unit.md`), from copies taken with every connection
+closed before this binary's first open. A handle of the earlier binary that stays open across the step meets the
+moved `meta` row and schema at its next commit, which faults the handle at `Phase::Meta`.
+
 ## The limit: the bound is a stored byte
 
 The column makes the bound a stored byte. `checked` compares a row's time cell with `time_of` of the decoded
@@ -157,7 +165,10 @@ stands: a worker's seek and `next_work` read the claimable index as before, and 
   in the write transaction of `migrate`.
 - `364-the-record-store-s-third-layout-step-puts-pending-events-in.md`: "`STEPS` holds three steps" reads four;
   its twelve indexes remade under the third step stand, and the fourth step adds a thirteenth entry index; a
-  created store's schema holds 16 rows where it held 15, and `user_version` and the `meta` row read 4.
+  created store's schema holds 16 rows where it held 15, and `user_version` and the `meta` row read 4. Its
+  sentence that the case of `tests/handling_pages.rs` "compares the least sum of eight such commits over three
+  stored counts a chunk apart" ends: the case reads the three sums of each side as "The moved cases" below states,
+  since the least of three sums passed a rise at one or two of the three counts.
 
 ## The moved cases
 

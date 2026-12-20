@@ -130,8 +130,8 @@ impl Kernel {
     /// The first error of any source or of the walk ends the read. `Unavailable` for a failed port read, a stored
     /// record that does not decode or is of another kind than its key names, a store scope row out of the shape
     /// that [`Kernel::store_scope_row`] names, a page exceeding its limit or containing a pair of index time and
-    /// key less than or equal to the preceding pair, a claimable task whose index time is missing or later than
-    /// `at`, or a health state outside the set `SourceState::of` recognizes;
+    /// key less than or equal to the preceding pair, a row of the walk whose `DueIndex::AtRestartBound` time is
+    /// missing or later than `at`, or a health state outside the set `SourceState::of` recognizes;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {

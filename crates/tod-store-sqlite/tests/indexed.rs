@@ -1089,6 +1089,89 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
     case.remove();
 }
 
+#[test]
+fn a_page_of_the_tasks_at_the_bound_costs_alike_after_ten_times_the_tasks_below_it() {
+    let mut case = Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "indexed-bound-crowd",
+    );
+    let mut mint = Mint::new();
+    let (index, short) = (
+        DueIndex::AtRestartBound,
+        PageLimit::new(TAIL).expect("a limit in range"),
+    );
+    let at_bound: Vec<Record> = (0..2 * TAIL)
+        .map(|_| Record::Task(counted(&mut mint, TaskState::Pending, AT, RESTART_BOUND)))
+        .collect();
+    let mut measured = Vec::new();
+    for (name, below) in [("a", MATCHES), ("b", 10 * MATCHES)] {
+        let dir = case.store(name);
+        let mut records = at_bound.clone();
+        records.extend((0..below).map(|_| {
+            Record::Task(counted(
+                &mut mint,
+                TaskState::Pending,
+                AT - 1,
+                RESTART_BOUND - 1,
+            ))
+        }));
+        let memory = InMemoryRecordStore::new();
+        let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
+        for chunk in records.chunks(PageLimit::MAX.get()) {
+            for target in [&memory as &dyn RecordStore, &store] {
+                let transaction = chunk
+                    .iter()
+                    .fold(Transaction::new(), |transaction, record| {
+                        transaction.put(record.clone(), Expect::Absent)
+                    });
+                target.commit(transaction).expect("the records land");
+            }
+        }
+        drop(store);
+        let first = memory.records_due(index, at(THROUGH), None, short);
+        let first = first.expect("a first page answers");
+        let last = first.last().expect("the first page holds a task").record();
+        let after = (
+            index.time_of(last).expect("a task at the bound"),
+            last.key(),
+        );
+        let rest = memory.records_due(index, at(THROUGH), Some(&after), PageLimit::MAX);
+        let expected = vec![first, rest.expect("a later page answers")];
+        let lengths: Vec<usize> = expected.iter().map(Vec::len).collect();
+        assert_eq!(
+            lengths,
+            [TAIL, TAIL],
+            "store {name}'s two pages each hold {TAIL} tasks"
+        );
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+        let operations = count_operations(&mut connection);
+        let store = SqliteStore::from_connection(connection, fixed(AT)).expect("open the store");
+        let (mut answers, mut costs) = (Vec::new(), Vec::new());
+        for (cursor, limit) in [(None, short), (Some(&after), PageLimit::MAX)] {
+            operations.store(0, Ordering::Relaxed);
+            let page = store.records_due(index, at(THROUGH), cursor, limit);
+            answers.push(page.expect("records_due answers"));
+            costs.push(operations.swap(0, Ordering::Relaxed));
+        }
+        assert_eq!(
+            answers, expected,
+            "store {name} answers as the in-memory store"
+        );
+        measured.push(costs);
+    }
+    for (read, (a, b)) in measured[0].iter().zip(&measured[1]).enumerate() {
+        assert!(
+            *a > 0 && *b > 0,
+            "read {read} costs engine operations: {a}, {b}"
+        );
+        assert!(
+            a.abs_diff(*b) <= SLACK,
+            "read {read} costs alike after ten times the tasks below the bound: {a}, {b}"
+        );
+    }
+    case.remove();
+}
+
 /// `STEP_1` and `STEP_2` reproduce the SQL from `src/layout.rs` verbatim so `open` sees the expected layout 2
 /// schema rows.
 const STEP_1: &str = "\
