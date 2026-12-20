@@ -1,22 +1,26 @@
-# The status-1 line is written on the calling thread to a pipe, a socket or a regular file
+# The status-1 line is written on the calling thread to a pipe or a socket, and to a regular file where no thread starts
 Area: Service
 
 The rule. `serve::said` prints the one line of an end of the service at status 1, `tod serve: <text>` and a line
 end, whose texts `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` gives. On Linux, where
-standard error is a pipe that the process opens again, a socket or a regular file, the calling thread writes the
-line, so the line takes no thread. A terminal, any other kind of standard error, a pipe whose empty write or
-second open fails, a duplicate whose metadata does not read, a missing duplicate, and every kind on a target
-other than Linux take the one writer thread and its slot. On the roads of a pipe, of a socket and of the writer
-thread the bound is `run::IDLE` (5 s) from the call's start; a regular file's write holds no bound. On every road
-the line's bytes are those of today and `said` returns 1, and on every road the line can be lost: a full pipe or
-socket at the bound, an error of the write or the send, or a writer thread that does not start.
+standard error is a pipe that the process opens again or a socket, the calling thread writes the line, so the
+line takes no thread. A regular file takes the one writer thread and its slot, as at the base, and where the
+spawn of the writer fails, the calling thread writes the line once. A terminal, any other kind of standard
+error, a pipe whose empty write or second open fails, a duplicate whose metadata does not read, a missing
+duplicate, and every kind on a target other than Linux take the one writer thread and its slot. On the roads of
+a pipe, of a socket and of the writer thread the bound is `run::IDLE` (5 s) from the call's start; the one write
+of a regular file on the calling thread, where the spawn fails, holds no bound. On every road the line's bytes
+are those of today and `said` returns 1, and on every road the line can be lost: a full pipe or socket at the
+bound, an error of the write or the send, a slot held to the bound, a writer's write that has not ended at the
+bound, or, for every kind but a regular file, a writer thread that does not start.
 
-The four roads. `said` duplicates descriptor 2 at its start (the duplicate). On the first three roads it drops
-the duplicate, and the pipe's second handle, at its return. On the writer thread's road the duplicate moves into
-the writer's closure: where the slot's wait ends at the bound, `said` drops it at its return; where the spawn
-fails, the closure and the duplicate drop ahead of the return; where the thread starts, the writer drops the
-duplicate when its write ends, which can be after the return. On Linux `said` reads the duplicate's kind once, by
-the duplicate's metadata, and takes one of four roads.
+The four roads. `said` duplicates descriptor 2 at its start (the duplicate). On the roads of a pipe and of a
+socket it drops the duplicate, and the pipe's second handle, at its return. On the writer thread's road the
+duplicate moves into the writer's closure: where the slot's wait ends at the bound, `said` drops it at its
+return; where the spawn fails, the closure and the duplicate drop ahead of the return, and ahead of the one
+write of a regular file; where the thread starts, the writer drops the duplicate when its write ends, which can
+be after the return. On Linux `said` reads the duplicate's kind once, by the duplicate's metadata, and takes one
+of four roads.
 
 1. A pipe keeps its road: an empty write through the duplicate, a second open of the pipe through
    `/proc/self/fd/<n>` with the flag of a nonblocking open that `tod_host_os::nowait::open_flag` answers, and the
@@ -28,22 +32,32 @@ the duplicate's metadata, and takes one of four roads.
    socket's send share one loop: a count of 0 ends the try, a count below the rest sends the rest, an interrupt
    inside the bound is tried again, a write or send that would block is tried again through `retry`, which waits
    at most 10 ms a turn, until the bound, and every other error ends the try.
-3. A regular file. The calling thread writes the line whole through the duplicate with `write_all`, and an error,
-   such as a full disk or a quota, ends the try.
+3. A regular file takes the writer thread's road, with its slot and its bound, as at the base: the writer writes
+   the line whole through the duplicate with `write_all`. Ahead of the slot `said` keeps a copy of the line.
+   Where the spawn of the writer fails, the calling thread writes that copy once with `write_all` through
+   `std::io::stderr()`, behind the release of the slot, and an error, such as a full disk or a quota, ends the
+   try. That write holds no bound: no thread can start, so nothing can wait in its place. Its handle is
+   descriptor 2 itself, which needs no further descriptor: the duplicate was taken from descriptor 2 and shares
+   its open file description and offset, the standard library's handle of standard error writes with no
+   buffer, and its lock is reentrant, so a caller that holds it on the calling thread writes through it.
 4. A terminal, a character device, any other kind, a duplicate whose metadata does not read, and a missing
    duplicate keep the writer thread and its slot, byte for byte: where the duplicate cannot be had, the writer
    writes through the standard library's handle of standard error, and where the spawn of the thread fails, the
    slot is freed and nothing is written.
 
-The first three roads start no thread and take no slot. Their bytes go through the duplicate, or the pipe's
-second handle, so they take no lock of the standard library's handle of standard error, and no descriptor of
-standard error's object stays open behind the call. The health file and status 1 stand on every road.
+The roads of a pipe and of a socket start no thread and take no slot. Their bytes go through the duplicate, or
+the pipe's second handle, so they take no lock of the standard library's handle of standard error, and no
+descriptor of standard error's object stays open behind the call. The health file and status 1 stand on every
+road.
 
 Why. Under a service unit standard error is the journal's stream socket. A refused start that names threads
 which did not start, and a host at its limit of threads or of memory, leave no thread for the writer, so the
 line was lost there and an operator read status 1 and the health file's `unhealthy` alone. A write to a regular
-file waits on no reader. A write to a terminal can block on flow control, and the bound of the writer thread is
-its guard. The send carries `MSG_DONTWAIT` alone: the processes that call the entry run under the Rust
+file waits on no reader, and it can still stall, as on a hard network mount, a user-space file system whose
+server hangs or a frozen file system, so a regular file keeps the writer thread's bound where a thread can
+start; where none can, the one write on the calling thread is the one way the line reaches the file. A write to
+a terminal can block on flow control, and the bound of the writer thread is its guard. The send carries
+`MSG_DONTWAIT` alone: the processes that call the entry run under the Rust
 runtime's ignored `SIGPIPE`, where a peer that closed answers an error, as it does for the pipe's road and the
 writer thread. The call stands in the host adapter and the choice of road stands in `said`, so the service's
 modules take a binding of system calls from no crate.
@@ -69,7 +83,7 @@ under its own `#[allow(unsafe_code)]`, and holds one unsafe block, the call of `
 comment. The source of the crate `tod` holds no unsafe code. The crate's manifest `description` names the send
 beside the clock, the entropy and the lease calls.
 
-The cases. Three cases of `sv_27_the_listeners_rows` in `crates/tod/tests/serve.rs` stand beside the two landed
+The cases. Four cases of `sv_27_the_listeners_rows` in `crates/tod/tests/serve.rs` stand beside the two landed
 cases of the pipe's road, under their `cfg` (Linux, 64-bit), and run the role `stacks` through `stack_command`
 with the child's standard output a pipe.
 
@@ -79,12 +93,16 @@ with the child's standard output a pipe.
   so `ended()` reads it to its end of stream inside the guard's deadline, with no sleep and no bound of the case's
   own. Expected: status 1, the first mark `fit 0` and the bytes `tod serve: another process holds the root` and
   a line end.
-- `a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` does the same with a new file under the
-  case's root as standard error, in two rows: at 2 stacks with the first mark `fit 0`, and at 10 stacks with the
-  first mark `fit 8`, where the writer thread can start, so a second write of the line shows. In each row the
-  file's bytes behind the child's end, read through a handle opened ahead of the child with a bound of the
-  line's length and one byte, are that line, and the case's clone of the child's handle stands at the line's
-  length, so the line went through the duplicate's shared offset.
+- `a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` and
+  `a_held_root_is_reported_in_a_regular_file_with_a_spare_thread` run the helper `held_in_a_file`, which holds
+  the root's lock and gives the child a new file under the case's root as standard error, into which the case
+  wrote `an earlier line` and a line end ahead of the child: the first at 2 stacks, with the first mark `fit 0`,
+  where the spawn of the writer fails and the calling thread writes the line; the second at 10 stacks, with the
+  first mark `fit 8`, where the writer thread starts and writes it. In each the file's bytes behind the child's
+  end, read through a handle opened ahead of the child with a bound of their length and one byte, are the
+  earlier line and the refusal's line once behind it, and the case's clone of the child's handle stands at the
+  end of both, so the line went through the shared offset. A write on the calling thread ahead of the spawn
+  shows in each as a second line.
 - `a_failed_listener_spawn_returns_with_a_full_stderr_socket` gives the child, at a limit of 10 stacks where the
   listener's eight workers start and the thread of the start line does not, one end of a stream socket pair that
   the case filled until a write would block, with the end set nonblocking and then set back, and holds the other
@@ -103,39 +121,46 @@ would block and set back to blocking, with the peer open and unread, `send` of 4
 kind `WouldBlock`.
 
 The seed. With the head's test file laid over the base at `6b60672a` in a scratch copy that changed no other
-file, each of the first two cases failed in 20 of 20 runs, each run a process of its own under nextest, at the
-line's equality with `""` on the left, the file's case in its row of 2 stacks; the status and the mark held. At
-the head each passed in 20 of 20 runs. The third case passed on the base and at the head, in 20 of 20 runs each.
-The runs were made again with the test file of the first review round. In a scratch copy of the head whose
-send's flag was 0, the third case failed at the guard's deadline of 60 s: `the child of the role stacks ran past
-its deadline`.
+file, the socket's case and `a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` each failed in
+20 of 20 runs, each run a process of its own under nextest, at the line's equality; the status and the mark
+held. The socket's case read `""` on the left. The file's case read `""` in its row of 2 stacks with the test
+file of the first review round, and `"an earlier line\n"` with the test file of the fix step, which starts it
+from a file that holds that line. At the head each passed in 20 of 20 runs. The full socket's case passed on the
+base and at the head, in 20 of 20 runs each, and `a_held_root_is_reported_in_a_regular_file_with_a_spare_thread`
+passed on the base and at the head in 20 of 20 runs each, since on both the writer thread writes the line once.
+In a scratch copy of the head whose send's flag was 0, the full socket's case failed at the guard's deadline of
+60 s: `the child of the role stacks ran past its deadline`.
 
 Limits. What no case of this entry observes: a datagram socket, or a socket whose peer has closed, as standard
 error; a send that takes part of the line; that a send which would block is tried again inside the bound (the
 full socket's case ends at status 1 either way); a regular file on a full disk; the journal's own socket under a
 service unit; a count of the handles of standard error's object behind the new roads, and a caller that holds
 the standard library's lock while standard error is a socket or a regular file (the landed cases of both run
-over pipes); and any target other than Linux, where both new roads fall to the writer thread. What stays as it
-is: a terminal's road, so a terminal as standard error with no thread to spare still loses the line; the writer
+over pipes), or a thread other than the caller that holds that lock, which makes the one write of a regular file
+where no thread starts wait for it; and any target other than Linux, where a socket and a regular file take the
+writer thread alone. No case observes the bound on a regular file, since no case can stall a write to a regular
+file without a seam that the service does not have, nor the one write with no bound, where no thread can start
+and that write stalls and holds the calling thread past `run::IDLE`. What stays as it is: a terminal's road, so
+a terminal as standard error with no thread to spare still loses the line; the writer
 thread and its slot; a line for any end other than status 1; the start line's thread (`announce`); every other
 writer of the service; the copy of the flag's table in the test support; and standard error closed at the
-process's start, which has no road of its own. A regular file's `write_all` holds no bound: a write that blocks,
-as on a hung network or user-space file system, holds the calling thread past `run::IDLE`, where the base left
-that write to the writer thread and returned at the bound.
+process's start, which has no road of its own.
 
 The places of landed entries that this entry amends, each quoted as the base holds it:
 
 1. `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`, the passage on the roads of `said`
    (lines 28 to 37). "Other destinations share one fallback writer slot per process." now reads: "On Linux, a
-   terminal, any other kind of standard error, a pipe whose empty write or second open fails, a duplicate whose
-   metadata does not read and a missing duplicate share one fallback writer slot per process, and on every other
-   target every destination does; on Linux a socket takes the line by sends with `MSG_DONTWAIT` on the calling
-   thread inside the same bound, and a regular file by one `write_all` on the calling thread with no bound." "If
-   the slot, the writer thread, or the output is unavailable, delivery is not guaranteed." now reads: "For a
-   terminal, any other kind of standard error, a pipe whose empty write or second open fails, a duplicate whose
-   metadata does not read and a missing duplicate, if the slot, the writer thread, or the output is unavailable,
-   delivery is not guaranteed; on Linux a socket that stays full to the bound, a send that fails and a regular
-   file's write that fails lose the line as well."
+   regular file, a terminal, any other kind of standard error, a pipe whose empty write or second open fails, a
+   duplicate whose metadata does not read and a missing duplicate share one fallback writer slot per process,
+   and on every other target every destination does; on Linux a socket takes the line by sends with
+   `MSG_DONTWAIT` on the calling thread inside the same bound, and a regular file, where the spawn of the writer
+   fails, by one `write_all` on the calling thread with no bound." "If the slot, the writer thread, or the
+   output is unavailable, delivery is not guaranteed." now reads: "For a terminal, any other kind of standard
+   error, a pipe whose empty write or second open fails, a duplicate whose metadata does not read and a missing
+   duplicate, if the slot, the writer thread, or the output is unavailable, delivery is not guaranteed; on Linux
+   a socket that stays full to the bound and a send that fails lose the line as well, and a regular file loses it
+   where the slot stays held to the bound, where the writer's write has not ended at the bound, or where the
+   write fails."
 2. `216-the-host-s-clock-and-entropy-stand-in-one-adapter-crate.md`, the clause "with `tod-core` as its one
    dependency and `#![forbid(unsafe_code)]`" (lines 4 to 5), which #386 replaced with "`tod-host-os` has
    `tod-core` and `libc` as its dependencies, and holds `#![deny(unsafe_code)]` with the one module that allows
