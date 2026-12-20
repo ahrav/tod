@@ -7974,7 +7974,13 @@ mod cq_17_a_root_has_one_owning_process {
         let beside = command("status", &data);
         assert_eq!(beside.status.code(), Some(1), "{beside:?}");
         let err = String::from_utf8_lossy(&beside.stderr);
-        assert_eq!(err, "tod status: the stores did not open\n");
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let held = format!("no sole lease stood on {} or its log", main.display());
+        let refusal = format!("stores: {}: {held}", main.display());
+        assert_eq!(
+            err,
+            format!("tod status: the stores did not open: {refusal}\n")
+        );
         let ended = file.kill();
         assert_eq!(ended.status.signal(), Some(9), "{ended:?}");
         let behind = command("status", &data);
