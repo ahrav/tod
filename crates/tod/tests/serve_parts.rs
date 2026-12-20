@@ -3269,6 +3269,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             oldest_pending_age_ms: None,
             append_failure_kind: None,
             append_failure_age_ms: None,
+            unread: Some(0),
             refused_direct: 0,
             refused_verified: 0,
             passes: 0,
