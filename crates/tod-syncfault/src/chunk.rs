@@ -278,6 +278,7 @@ fn judge(root: &Path, record: &Path) -> Result<bool, String> {
         steps += 1;
     }
     let (after, handled_after, done) = stored(&opened)?;
+    let drained = positions(&opened).is_some_and(|(acked, cursor)| acked == cursor);
     let mut keys: Vec<(&String, &String)> = Vec::new();
     for (_, key, hash) in &recorded.appends {
         if !keys.iter().any(|(seen, _)| *seen == key) {
@@ -299,7 +300,7 @@ fn judge(root: &Path, record: &Path) -> Result<bool, String> {
     }
     let verdict = if faults.is_empty() { "OK" } else { "LOSS" };
     println!(
-        "{verdict}\tstarts={starts}\tappends={}\tkeys={}\tfinished={}\thandled={handled}\tacked={acked}\trecorded_acked={}\tcursor={cursor}\tevents={}\thandled_after={handled_after}\tdone={done}\tsteps={steps}\t{}",
+        "{verdict}\tstarts={starts}\tappends={}\tkeys={}\tfinished={}\thandled={handled}\tacked={acked}\trecorded_acked={}\tcursor={cursor}\tevents={}\thandled_after={handled_after}\tdone={done}\tsteps={steps}\tdrained={drained}\t{}",
         recorded.appends.len(),
         keys.len(),
         recorded.finished,
