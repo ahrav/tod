@@ -1479,6 +1479,41 @@ mod ep_8_operator_answer_is_the_command {
         served.close();
         case.finish();
     }
+
+    #[test]
+    fn a_pause_or_a_resume_that_a_store_refuses_answers_the_stores_cause() {
+        let case = Case::new("ep-8-refused");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        support::pause(&served.layout, &clock);
+        support::resume(&served.layout, &clock);
+        let compartment = served.layout.data().join("blobs");
+        let compartment = compartment.join("ffffffffffffffffffffffffffffffff.db");
+        let second = case.root().join("second-name.db");
+        std::fs::hard_link(&compartment, &second).expect("a second name of the compartment's file");
+        let records = support::open_records(&served.layout, &clock);
+        let rows = support::versioned(&records);
+        let paused = ran(&served.exchange(&operator("pause", None)));
+        let line = r#"tod pause: a store is unavailable: refused: the compartment's file: Unsupported { check: "refuse a linked compartment's file" }"#;
+        assert_eq!(paused, (1, Vec::new(), vec![line.to_owned()]));
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "the pause stored nothing"
+        );
+        served.calls.fail_now();
+        let resumed = ran(&served.exchange(&operator("resume", None)));
+        let line = "tod resume: a store is unavailable: unavailable: a planted fault";
+        assert_eq!(resumed, (1, Vec::new(), vec![line.to_owned()]));
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "the resume stored nothing"
+        );
+        drop(records);
+        served.close();
+        case.finish();
+    }
 }
 
 mod ep_13_reports_complete_lines {
