@@ -62,6 +62,8 @@ type SyncDir<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
 
 /// The store file's name inside the store directory.
 pub const FILE_NAME: &str = "store.db";
+/// The layout number that `layout::STEPS` reach.
+pub const LAYOUT: i64 = layout::STEPS.len() as i64;
 
 /// The suffixes of the engine's files beside the store file: the write-ahead log, its shared-memory index
 /// and the rollback journal.
@@ -105,6 +107,10 @@ const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const PIECE: usize = 1 << 20;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
+/// The connection caches up to `KEPT` prepared statements.
+const KEPT: usize = 64;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
 #[must_use]
@@ -444,7 +450,7 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size. After each
+    /// `from_connection` preserves the caller's busy timeout, hooks, limits and `cache_size`. After each
     /// `checkpoint`, `busy_timeout` restores the caller's timeout and clears any handler the caller installed with
     /// `busy_handler`.
     /// The adopted connection keeps the `wal_autocheckpoint` setting and the log hook its caller gave it; a caller turns the automatic checkpoint off by setting `wal_autocheckpoint` to 0 before the call.
@@ -973,7 +979,12 @@ fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError>
 fn hold(connection: &Connection) -> Result<bool, OpenError> {
     let keep = connection.db_config(NO_CHECKPOINT);
     let held = connection.set_db_config(NO_CHECKPOINT, true);
-    held.and(keep).map_err(OpenError::engine(HOLD_LOG))
+    let keep = held.and(keep).map_err(OpenError::engine(HOLD_LOG))?;
+    connection
+        .set_db_config(STABLE_PLANS, true)
+        .map_err(OpenError::engine(PLANS))?;
+    connection.set_prepared_statement_cache_capacity(KEPT);
+    Ok(keep)
 }
 
 /// The log's length, 0 where its metadata reads `NotFound`.

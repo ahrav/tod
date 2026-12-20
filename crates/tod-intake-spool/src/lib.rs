@@ -26,7 +26,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Batch, Intake};
@@ -38,6 +38,8 @@ use error::{busy, code, port};
 
 /// The name of the spool's file inside its directory.
 pub const FILE_NAME: &str = "spool.db";
+/// A spool file's `user_version` counts applied layout steps.
+pub const LAYOUT: i64 = layout::LAYOUT;
 /// Paths using `LOCK_FILE` resolve relative to the spool directory.
 pub const LOCK_FILE: &str = "spool.lock";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096
@@ -104,6 +106,25 @@ const _: () = assert!(BUDGET + 3 * GROWTH <= MAX_FRAMES);
 const LAYOUT_PAGES: u64 = 5;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
+
+trait Kept: std::borrow::Borrow<Connection> {
+    fn execute_kept(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+        self.borrow().prepare_cached(sql)?.execute(params)
+    }
+
+    fn query_row_kept<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.borrow().prepare_cached(sql)?.query_row(params, row)
+    }
+}
+
+impl Kept for Connection {}
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
 /// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
@@ -625,6 +646,9 @@ impl IntakeSpool {
         connection
             .set_db_config(HOLD, true)
             .map_err(OpenError::engine(HOLD_STEP))?;
+        connection
+            .set_db_config(STABLE_PLANS, true)
+            .map_err(OpenError::engine(PLANS))?;
         let base = check(&connection)?;
         if expected.is_some_and(|expected| expected != base) {
             return Err(OpenError::Failed {
@@ -737,14 +761,14 @@ impl IntakeSpool {
             let (name, last) = (source.as_str().as_bytes(), last + 1);
             let long = self.room(&write, WriteKind::Append)?;
             write
-                .execute(
+                .execute_kept(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
                      ON CONFLICT (name) DO UPDATE SET last = ?2",
                     params![name, last, acked],
                 )
                 .map_err(Fault::engine(RAISE))?;
             write
-                .execute(
+                .execute_kept(
                     "INSERT INTO delivery (source, position, key, kind, subjects, payload, correlation, task)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
@@ -1021,7 +1045,7 @@ impl IntakeSpool {
     fn range(&self, connection: &Connection, source: &SourceId) -> Result<(i64, i64), Fault> {
         // One SQL statement checks the source row and its deliveries against the same snapshot.
         let stored = connection
-            .query_row(
+            .query_row_kept(
                 "SELECT s.last, s.acked,
                    EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position <= s.acked)
                    OR EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position > s.last)
@@ -1078,7 +1102,7 @@ impl Intake for IntakeSpool {
             // The window's bound and a limit of one row past `count` let a repeated position anywhere in the
             // window shift the rows, which the checks below answer as damage.
             let mut statement = read
-                .prepare(
+                .prepare_cached(
                     "SELECT position, key, kind, subjects, payload, correlation, task FROM delivery
                      WHERE source = ?1 AND position > ?2 AND position <= ?5
                        AND spool_check_size(?4, octet_length(key), octet_length(kind), octet_length(subjects),
@@ -1144,12 +1168,12 @@ impl Intake for IntakeSpool {
                 },
             )?;
             write
-                .execute(
+                .execute_kept(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
                     params![name, through],
                 )
                 .and_then(|_| {
-                    write.execute(
+                    write.execute_kept(
                         "DELETE FROM delivery WHERE source = ?1 AND position <= ?2",
                         params![name, through],
                     )

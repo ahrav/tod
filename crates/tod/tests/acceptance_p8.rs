@@ -660,6 +660,17 @@ impl Case {
         tod(args)
     }
 
+    fn closed(
+        root: &Path,
+        stores: stores::Stores,
+        word: &str,
+        id: Option<&str>,
+    ) -> (stores::Stores, (i32, String, String)) {
+        drop(stores);
+        let ran = Self::run(root, word, id);
+        (stores::open(root).expect("the two stores open again"), ran)
+    }
+
     fn remove(self, scopes: &[ScopeId]) {
         let mut compartments: Vec<CompartmentId> = scopes
             .iter()
@@ -1090,6 +1101,7 @@ mod acceptance {
                 let beside = operator::Beside {
                     host: Some(host),
                     service: None,
+                    spooled: None,
                 };
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
@@ -1133,6 +1145,7 @@ mod acceptance {
                     Timestamp::from_millis(behind + 7_000 * (counted.get() - 1))
                 })),
                 service: Some(word),
+                spooled: None,
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
@@ -1178,6 +1191,7 @@ mod acceptance {
             let alone = operator::Beside {
                 host: None,
                 service: beside.service.clone(),
+                spooled: None,
             };
             let ports = memory.ports(memory.records.worker());
             let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1839,7 +1853,7 @@ mod acceptance {
                 drop(db);
 
                 let key = Key::Scope(ScopeId::STORE);
-                let (exit, out, err) = Case::run(&root, "pause", None);
+                let (stores, (exit, out, err)) = Case::closed(&root, stores, "pause", None);
                 if remaining < 2 {
                     assert_eq!(exit, 1, "pause with {remaining} versions left: {out}{err}");
                     assert!(out.is_empty());
@@ -1861,7 +1875,7 @@ mod acceptance {
                     assert!(paused.paused_at.is_some());
                     assert_eq!(version, i64::MAX as u64 - 1);
                     assert_eq!(notes(&stores.records).len(), 1);
-                    let (exit, _, err) = Case::run(&root, "resume", None);
+                    let (stores, (exit, _, err)) = Case::closed(&root, stores, "resume", None);
                     assert_eq!(exit, 0, "{err}");
                     assert_eq!(
                         record(&stores.records, key, as_scope),
@@ -2094,7 +2108,8 @@ mod acceptance {
             put(records, held);
             let before = every_record(records);
             let id = task.id.to_string();
-            let (code, out, err) = Case::run(&root, "cancel", Some(&id));
+            let (mut stores, (code, out, err)) = Case::closed(&root, stores, "cancel", Some(&id));
+            let records = &stores.records;
             assert_eq!(code, 0, "{err}");
             assert_eq!(out, format!("task id={id} state=cancelled\n"));
             let (stored, _) = record(records, Key::Task(task.id), as_task);
@@ -2141,15 +2156,22 @@ mod acceptance {
                 (done.id.to_string(), "the task is done"),
             ];
             for (refused, reason) in reasons {
-                let (code, out, err) = Case::run(&root, "cancel", Some(&refused));
+                let ran;
+                (stores, ran) = Case::closed(&root, stores, "cancel", Some(&refused));
+                let (code, out, err) = ran;
                 assert_eq!((code, out.as_str()), (1, ""), "{refused}");
                 let line = format!("tod cancel: {refused}: {reason}\n");
                 assert_eq!(err, line, "the error names the id and the reason");
-                assert_eq!(every_record(records), after, "the store is unchanged");
+                assert_eq!(
+                    every_record(&stores.records),
+                    after,
+                    "the store is unchanged"
+                );
             }
             assert_ne!(after, before);
             let again = cancelled.id.to_string();
-            let (code, out, err) = Case::run(&root, "cancel", Some(&again));
+            let (stores, (code, out, err)) = Case::closed(&root, stores, "cancel", Some(&again));
+            let records = &stores.records;
             assert_eq!(code, 0, "a cancelled task cancels again: {err}");
             assert_eq!(out, format!("task id={again} state=cancelled\n"));
             let (closed, _) = record(records, Key::Wait(left_open.correlation_id), as_wait);
@@ -2162,6 +2184,168 @@ mod acceptance {
             assert_eq!((code, out.as_str()), (2, ""), "a prefix of the id is no id");
             drop(stores);
             case.remove(&[scope]);
+        }
+
+        #[test]
+        fn a_word_over_a_store_at_a_newer_form_level_prints_both_numbers() {
+            let mut case = Case::new("newer-level");
+            let (root, stores) = case.stores("newer");
+            drop(stores);
+            let file = root.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
+            let set = |statement: &str| {
+                let connection = rusqlite::Connection::open(&file).expect("the store file");
+                connection
+                    .execute_batch(statement)
+                    .expect("the planted number");
+            };
+            let task = "0123456789abcdef0123456789abcdef";
+            let rows = [
+                (
+                    "UPDATE meta SET form_level = 3",
+                    "form level",
+                    (3, 2),
+                    "UPDATE meta SET form_level = 2",
+                ),
+                (
+                    "PRAGMA user_version = 4",
+                    "layout",
+                    (4, 3),
+                    "PRAGMA user_version = 3",
+                ),
+            ];
+            for (plant, number, (new, own), undo) in rows {
+                set(plant);
+                let clause = format!(
+                    "the record store's {number} {new} is newer than this binary's {number} {own}"
+                );
+                for (word, id) in [
+                    ("status", None),
+                    ("pause", None),
+                    ("resume", None),
+                    ("cancel", Some(task)),
+                ] {
+                    let line = format!("tod {word}: the stores did not open: {clause}\n");
+                    assert_eq!(
+                        Case::run(&root, word, id),
+                        (1, String::new(), line),
+                        "{word}"
+                    );
+                }
+                set(undo);
+            }
+            assert_eq!(Case::run(&root, "status", None).0, 0, "the undone store");
+            case.remove(&[]);
+        }
+
+        #[test]
+        fn tod_version_prints_the_build_and_the_levels() {
+            let line = "version build=0.1.0 form_level=2 records_layout=3 spool_layout=1\n";
+            assert_eq!(
+                tod(words(&["version"])),
+                (0, line.to_owned(), String::new())
+            );
+            let usage = "usage: tod version\n".to_owned();
+            assert_eq!(tod(words(&["version", "x"])), (2, String::new(), usage));
+        }
+
+        #[test]
+        fn tod_version_over_a_standard_output_with_no_reader_prints_one_line_at_status_1() {
+            let (read, write) = std::io::pipe().expect("a pipe");
+            drop(read);
+            let output = Process::new(env!("CARGO_BIN_EXE_tod"))
+                .arg("version")
+                .stdin(std::process::Stdio::null())
+                .stdout(write)
+                .output()
+                .expect("the binary runs");
+            let err = String::from_utf8(output.stderr).unwrap();
+            let failed = "tod version: standard output failed\n";
+            assert_eq!((output.status.code(), err.as_str()), (Some(1), failed));
+        }
+
+        #[test]
+        fn status_counts_unread_from_the_greater_of_the_cursor_and_the_acknowledged_position() {
+            let at = Timestamp::from_millis(10 * HOUR);
+            let memory = Memory::new(at);
+            let scope = ScopeId::mint(at, 1).unwrap();
+            let mut intake = cursor("intake", scope, at);
+            intake.position = Position::new(7).unwrap();
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(intake),
+            ];
+            put(&memory.records, records);
+            let command = Command::Status {
+                root: unused_root(),
+            };
+            let spooled = operator::Spooled {
+                source: "intake".to_owned(),
+                layout: 1,
+                left: Some(100),
+                range: Some("low"),
+                last: Some(10),
+                acked: Some(5),
+                failed: None,
+                failing_since_ms: None,
+                form_level: 2,
+                records_layout: 2,
+            };
+            let spool = |spooled: &operator::Spooled| {
+                let ports = memory.ports(memory.records.worker());
+                let beside = operator::Beside {
+                    host: None,
+                    service: None,
+                    spooled: Some(spooled.clone()),
+                };
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let out = String::from_utf8(out).unwrap();
+                assert_eq!((exit, err.as_slice()), (Exit::Ran, &b""[..]), "{out}");
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|line| line.starts_with("spool "))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{out}");
+                lines[0].to_owned()
+            };
+            let line = |source: &str, unread: &str| {
+                format!(
+                    "spool source={source} layout=1 left=100 unread={unread} range=low \
+                     append_failure_kind=- append_failure_age_ms=-"
+                )
+            };
+            assert_eq!(
+                spool(&spooled),
+                line("intake", "3"),
+                "the cursor stands above acked"
+            );
+            let behind = operator::Spooled {
+                acked: Some(8),
+                ..spooled.clone()
+            };
+            assert_eq!(
+                spool(&behind),
+                line("intake", "2"),
+                "acked stands above the cursor"
+            );
+            let unacked = operator::Spooled {
+                acked: None,
+                ..spooled.clone()
+            };
+            assert_eq!(
+                spool(&unacked),
+                line("intake", "-"),
+                "no acknowledged position"
+            );
+            let elsewhere = operator::Spooled {
+                source: "elsewhere".to_owned(),
+                ..spooled
+            };
+            assert_eq!(
+                spool(&elsewhere),
+                line("elsewhere", "-"),
+                "no cursor of the source"
+            );
         }
 
         #[test]

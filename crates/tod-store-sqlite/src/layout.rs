@@ -6,7 +6,7 @@
 //! the step.
 
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Statement, Transaction, params};
 use tod_core::ports::record_store::{DueIndex, IndexEntry, Record, RecordKind, index_entries};
 use tod_core::records::FORM_LEVEL as CORE_FORM_LEVEL;
 use tod_core::records::decode;
@@ -139,9 +139,7 @@ pub(crate) fn probe(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 pub(crate) fn schema_rows(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
-    )?;
+    let mut statement = connection.prepare(SCHEMA)?;
     let rows = statement.query_map([limit], |row| {
         Ok([
             cell(row.get_ref(0)?),
@@ -166,9 +164,18 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
 /// expected count. Each cell keeps its storage class. The statement's `LIMIT` of one row past the expected
 /// count bounds the rows the engine's sort keeps; the engine still scans every catalog row into that sort.
 pub(crate) fn holds(connection: &Connection, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
-    )?;
+    compare(&mut connection.prepare(SCHEMA)?, expected)
+}
+
+pub(crate) fn holds_kept(connection: &Connection, schema: &[SchemaRow]) -> rusqlite::Result<bool> {
+    compare(&mut *connection.prepare_cached(SCHEMA)?, schema)
+}
+
+const SCHEMA: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+
+/// The caller must prepare `statement` from `SCHEMA`.
+fn compare(statement: &mut Statement<'_>, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
     // One row past the expected count shows an added object.
     let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows = statement.query([limit])?;

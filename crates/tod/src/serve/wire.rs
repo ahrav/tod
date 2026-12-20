@@ -257,6 +257,17 @@ fn open(
 
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
+pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
+    use super::health::{Reason, refused};
+    let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;
+    let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
+    let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+    let fns = super::host::HostFns::system();
+    let opened = super::setup::judge(&data, uid, &clock, lease, fns)?;
+    registered_in(&data, &opened, &Publish::new())?;
+    Ok(opened)
+}
+
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
 type Registered = Result<CompartmentId, super::health::Reason>;
 
