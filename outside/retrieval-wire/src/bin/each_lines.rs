@@ -232,7 +232,7 @@ const RULES: [(&str, &str, &[&str], &str); 44] = [
     (
         "the records",
         "one call: the candidate walk, one deadline set behind it, the provider's part, the fallback and one result",
-        &["recorded"],
+        &["recorded", "fails"],
         "records",
     ),
     (

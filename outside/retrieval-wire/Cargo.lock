@@ -125,6 +125,7 @@ dependencies = [
  "retrieval-wire",
  "tod-core",
  "tod-host-os",
+ "tod-kernel",
  "wall-clock-urandom",
 ]
 
@@ -212,6 +213,13 @@ dependencies = [
 
 [[package]]
 name = "tod-host-os"
+version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
+
+[[package]]
+name = "tod-kernel"
 version = "0.1.0"
 dependencies = [
  "tod-core",

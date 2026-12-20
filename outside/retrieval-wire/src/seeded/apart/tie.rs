@@ -8,7 +8,6 @@ use crate::apart::served::Served;
 use crate::cases::{ALL, ANA, MAIL};
 use crate::consumer::{Entry, Lacking};
 use crate::each::Each;
-use crate::gate::Gate;
 use crate::host::Ports;
 use crate::provider::Edit;
 use crate::sides::Sides;
@@ -62,7 +61,7 @@ pub fn round(
     link.control(&Control::DenyAt(DENIED_AT, MAIL.0));
     let deny = (DENIED_AT, Edit::Deny(MAIL));
     link.mirror.provider.controls.at_read.push(deny);
-    let gate = Gate::of(&config, &ALL);
+    let gate = form.gate(&config, &[ANA, crate::cases::BEN]);
     let mut consumer = form.of(Each::with_ids_on_bind(config, ports.clone()), &gate);
     consumer.by.records.slack = 3 * served.tick / 4;
     let need = Need {

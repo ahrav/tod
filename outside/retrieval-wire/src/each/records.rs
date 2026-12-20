@@ -4,6 +4,7 @@ use super::Each;
 use super::companion::Lacks;
 use super::lacks::of_sources;
 use crate::consumer::{BindEnd, Entry, FindEnd, Lacking, ReadEnd, Why};
+use crate::gate::counted::Phase;
 use crate::gate::{Class, Gate, KEPT, State};
 use crate::step::{Evidence, Item, Need, Verdict};
 use crate::wire::{
@@ -49,6 +50,7 @@ pub struct Records {
     pub fell_back: Vec<Key>,
     pub refreshed: Vec<(Source, Key)>,
     pub slack: Tick,
+    pub error: Option<tod_kernel::KernelError>,
 }
 
 impl Records {
@@ -86,6 +88,7 @@ enum Used {
     Off,
     Moved,
     Late,
+    Failed,
 }
 
 impl Each {
@@ -136,7 +139,9 @@ impl Each {
         let Some(gate) = self.by.records.gate.clone() else {
             return Verdict::Cancelled;
         };
-        gate.begin();
+        gate.begin(principal);
+        gate.enter(Phase::Walk);
+        self.by.records.error = None;
         self.by.records.fell_back.clear();
         self.by.records.refreshed.clear();
         let mut call = Call {
@@ -156,11 +161,18 @@ impl Each {
         if need.sources.contains(&OWN) {
             self.walked(&mut call);
         }
+        if self.fails(&gate) {
+            return Verdict::Cancelled;
+        }
+        gate.enter(Phase::Reread);
         call.deadline = link.now() + CALL * need.wait + self.by.records.slack;
         self.provided(link, session, &mut call);
         self.held = None;
         self.last_check(&mut call);
         self.fallback(&mut call);
+        if self.fails(&gate) {
+            return Verdict::Cancelled;
+        }
         let met = &mut self.by.records.met;
         met[5] += u64::from(call.items.len() > need.limit);
         let evidence = Evidence {
@@ -171,11 +183,15 @@ impl Each {
         self.conclude(need, evidence, call.lacks.0)
     }
 
+    fn fails(&mut self, gate: &Gate) -> bool {
+        self.by.records.error = gate.failed();
+        self.by.records.error.is_some()
+    }
+
     fn last_check(&mut self, call: &mut Call) {
         let records = &mut self.by.records;
-        let same = call.gate.identity(call.principal) == call.principal;
         let skips = records.skips_last_check || records.keeps_at_moved;
-        if !call.read || call.failed || skips || (same && call.gate.reads_home()) {
+        if !call.read || call.failed || skips || call.gate.stands(call.principal) {
             return;
         }
         records.met[16] += 1;
@@ -190,6 +206,9 @@ impl Each {
         met[0] += 1;
         for key in call.gate.walk() {
             let Some(served) = call.gate.read(call.principal, key) else {
+                if call.gate.failed().is_some() {
+                    return;
+                }
                 met[1] += 1;
                 continue;
             };
@@ -246,9 +265,10 @@ impl Each {
             return;
         }
         let mut names = Vec::new();
+        let home = gate.reads_home(call.principal);
         for source in need.sources.iter().copied().filter(|at| *at != OWN) {
-            match gate.class(source).filter(|_| gate.reads_home()) {
-                _ if !gate.reads_home() => call.lacks.put(source, Lacking::Denied),
+            match gate.class(source).filter(|_| home) {
+                _ if !home => call.lacks.put(source, Lacking::Denied),
                 None => call.lacks.put(source, Lacking::Rejected),
                 Some(Class::Transient) => call.lacks.put(source, Lacking::WithheldTransient),
                 Some(_) => names.push(source),
@@ -493,6 +513,7 @@ impl Each {
                         stopped = Some(Lacking::NoReply);
                     }
                 }
+                Used::Failed => break,
             }
         }
         self.by.records.met[11] += u64::from(left_late);
@@ -508,8 +529,7 @@ impl Each {
             if Self::off(link, call.gate) {
                 return Used::Off;
             }
-            let same = call.gate.identity(call.principal) == call.principal;
-            if !same || !call.gate.reads_home() {
+            if !call.gate.stands(call.principal) {
                 return Used::Moved;
             }
             let (end, stands) = self.read_under(link, call, hit, expected);
@@ -526,7 +546,10 @@ impl Each {
                     },
                     _,
                 ) => {
-                    call.gate.expose();
+                    call.gate.expose(call.principal);
+                    if call.gate.failed().is_some() {
+                        return Used::Failed;
+                    }
                     if refresh {
                         self.by.records.refreshed.push((hit.source, hit.key));
                     }
@@ -579,6 +602,7 @@ impl Each {
             return true;
         }
         let why = match call.gate.read(call.principal, key) {
+            None if call.gate.failed().is_some() => return false,
             None => Lacking::Denied,
             Some(served) if served.version != kept.version => Lacking::Stale,
             Some(served) if served.state != State::Verified => Lacking::Stale,

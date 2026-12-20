@@ -1,6 +1,7 @@
 use super::super::Rng;
 use crate::cases::{MAIL, NOTES};
 use crate::each::records::Records;
+use crate::gate::counted::{Phase, Tally};
 use crate::gate::{Change, Class, Gate, Kind, State};
 use crate::handed::Asker;
 use crate::provider::{Edit, Provider};
@@ -19,6 +20,9 @@ pub struct Extra {
     pub behind_check: u64,
     pub behind_move: u64,
     pub tie: u8,
+    pub spent: [Tally; 5],
+    pub failed: u64,
+    pub unlike: u64,
 }
 
 pub fn lay_gate(gate: &Gate, seed: u64, who: &'static str, other: &'static str) {
@@ -82,6 +86,8 @@ pub fn weigh(
     let Some(gate) = gate else {
         return extra;
     };
+    gate.enter(Phase::Judge);
+    extra.unlike = gate.unlike();
     for item in items.iter().filter(|item| item.source == OWN) {
         match gate.read(asker.principal, item.key) {
             None => extra.gate_denies += 1,

@@ -3,8 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tod_kernel::KernelError;
+
 use crate::consumer::Config;
 use crate::wire::{Key, Request, Source};
+
+pub mod counted;
+pub mod kernel;
+mod served;
+
+use counted::{Cost, Phase};
+use kernel::Backed;
 
 pub const KEPT: usize = 64;
 
@@ -64,12 +73,27 @@ pub struct Held {
     pub narrowed: bool,
     pub disabled: bool,
     pub exposed: bool,
+    pub read_private: bool,
     pub reads: u64,
+    pub acting: Option<&'static str>,
+    pub homes: BTreeMap<Key, &'static str>,
+    pub flagged: BTreeSet<Key>,
+    pub loose_version: bool,
     sent: u32,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Gate(Arc<Mutex<Held>>);
+#[derive(Clone, Default)]
+pub struct Gate {
+    held: Arc<Mutex<Held>>,
+    backed: Option<Arc<Backed>>,
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let over = self.backed.is_some();
+        f.debug_struct("Gate").field("over_kernel", &over).finish()
+    }
+}
 
 impl Gate {
     pub fn of(config: &Config, sources: &[Source]) -> Self {
@@ -88,11 +112,25 @@ impl Gate {
             list: sources.iter().map(|at| (*at, Class::Durable)).collect(),
             ..Held::default()
         };
-        Gate(Arc::new(Mutex::new(held)))
+        Gate {
+            held: Arc::new(Mutex::new(held)),
+            backed: None,
+        }
+    }
+
+    pub fn over_kernel(config: &Config, sources: &[Source], principals: &[&'static str]) -> Self {
+        let mut gate = Gate::of(config, sources);
+        let backed = Backed::of(&gate.held(), principals);
+        gate.backed = Some(Arc::new(backed));
+        gate
     }
 
     pub fn held(&self) -> MutexGuard<'_, Held> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn backed(&self) -> Option<&Backed> {
+        self.backed.as_deref()
     }
 
     /// `restore` keeps the read count.
@@ -103,17 +141,35 @@ impl Gate {
             reads,
             ..base.clone()
         };
+        if let Some(backed) = &self.backed {
+            backed.rebuild(&held);
+        }
+    }
+
+    pub fn follow(&self) {
+        if let Some(backed) = &self.backed {
+            let held = self.held().clone();
+            backed.world().follow(&held);
+        }
     }
 }
 
 impl Gate {
     pub fn walk(&self) -> Vec<Key> {
-        self.held().claims.keys().copied().collect()
+        let held = self.held().clone();
+        match &self.backed {
+            Some(backed) => backed.walk(&held),
+            None => held.claims.keys().copied().collect(),
+        }
     }
 
     pub fn read(&self, principal: &'static str, key: Key) -> Option<Served> {
-        let mut held = self.held();
-        held.reads += 1;
+        self.held().reads += 1;
+        if let Some(backed) = &self.backed {
+            let loose = self.held().loose_version;
+            return backed.read(principal, key, loose);
+        }
+        let held = self.held();
         let claim = held.claims.get(&key)?;
         claim.readers.contains(principal).then(|| Served {
             statement: claim.statement.clone(),
@@ -127,19 +183,56 @@ impl Gate {
     }
 
     pub fn identity(&self, principal: &'static str) -> &'static str {
-        self.held().moved.unwrap_or(principal)
+        match &self.backed {
+            Some(backed) => backed.standing(principal).0,
+            None => self.held().moved.unwrap_or(principal),
+        }
     }
 
-    pub fn reads_home(&self) -> bool {
-        !self.held().narrowed
+    pub fn reads_home(&self, principal: &'static str) -> bool {
+        match &self.backed {
+            Some(backed) => backed.standing(principal).1,
+            None => !self.held().narrowed,
+        }
+    }
+
+    pub fn stands(&self, principal: &'static str) -> bool {
+        match &self.backed {
+            Some(backed) => backed.standing(principal) == (principal, true),
+            None => self.identity(principal) == principal && self.reads_home(principal),
+        }
     }
 
     pub fn is_off(&self) -> bool {
         self.held().disabled
     }
 
-    pub fn expose(&self) {
+    pub fn expose(&self, principal: &'static str) {
         self.held().exposed = true;
+        if let Some(backed) = &self.backed {
+            backed.expose(principal);
+        }
+    }
+
+    pub fn failed(&self) -> Option<KernelError> {
+        self.backed.as_ref().and_then(|backed| backed.failed())
+    }
+
+    pub fn enter(&self, phase: Phase) {
+        if let Some(backed) = &self.backed {
+            backed.enter(phase);
+        }
+    }
+
+    pub fn cost(&self) -> Cost {
+        let cost = self.backed.as_ref().map(|backed| backed.cost());
+        cost.unwrap_or_default()
+    }
+
+    pub fn unlike(&self) -> u64 {
+        let held = self.held().clone();
+        let unlike = |backed: &Arc<Backed>| backed.unlike(&held);
+        self.backed.as_ref().map_or(0, unlike)
     }
 
     pub fn lay(&self, at: Kind, change: Change) {
@@ -154,8 +247,16 @@ impl Gate {
         };
     }
 
-    pub fn begin(&self) {
-        self.held().sent = 0;
+    pub fn begin(&self, principal: &'static str) {
+        {
+            let mut held = self.held();
+            held.sent = 0;
+            held.acting = Some(principal);
+        }
+        if let Some(backed) = &self.backed {
+            backed.clear();
+        }
+        self.follow();
     }
 
     /// Each scheduled change fires once, on the next matching request departure. `Kind::Read(n)` matches the nth read departure after `begin`, counting from 1.
@@ -172,8 +273,12 @@ impl Gate {
         let due = |laid: &(Kind, Change)| (laid.0 == at).then_some(laid.1);
         let changes: Vec<Change> = held.laid.iter().filter_map(due).collect();
         held.laid.retain(|laid| laid.0 != at);
-        for change in changes {
-            held.apply(change);
+        for change in &changes {
+            held.apply(*change);
+        }
+        drop(held);
+        if !changes.is_empty() {
+            self.follow();
         }
     }
 }

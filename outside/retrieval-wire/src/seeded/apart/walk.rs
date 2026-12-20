@@ -37,10 +37,11 @@ pub enum Form {
     RecordsReadWhenLate,
     RecordsKeepAtOff,
     RecordsNoLastCheck,
+    RecordsOverKernel,
 }
 
 impl Form {
-    pub const ALL: [Form; 11] = [
+    pub const ALL: [Form; 12] = [
         Form::TwoReads,
         Form::OneRead,
         Form::Companion,
@@ -52,6 +53,7 @@ impl Form {
         Form::RecordsReadWhenLate,
         Form::RecordsKeepAtOff,
         Form::RecordsNoLastCheck,
+        Form::RecordsOverKernel,
     ];
 
     pub fn name(self) -> &'static str {
@@ -69,6 +71,7 @@ impl Form {
             Form::RecordsReadWhenLate => "by the records, Reads sent behind a late reply",
             Form::RecordsKeepAtOff => "by the records, memories kept behind the switch",
             Form::RecordsNoLastCheck => "by the records, with no check ahead of the result",
+            Form::RecordsOverKernel => "by the records, over the gate of the kernel",
         }
     }
 
@@ -77,6 +80,13 @@ impl Form {
             self,
             Form::TwoReads | Form::OneRead | Form::Companion | Form::CompanionKeeps
         )
+    }
+
+    pub fn gate(self, config: &Config, principals: &[&'static str]) -> Gate {
+        match self {
+            Form::RecordsOverKernel => Gate::over_kernel(config, &ALL, principals),
+            _ => Gate::of(config, &ALL),
+        }
     }
 
     pub fn of(self, each: Each, gate: &Gate) -> Each {
@@ -93,6 +103,7 @@ impl Form {
             Form::RecordsReadWhenLate => records(each).reading_when_late(),
             Form::RecordsKeepAtOff => records(each).keeping_memories_at_off(),
             Form::RecordsNoLastCheck => records(each).with_no_last_check(),
+            Form::RecordsOverKernel => records(each),
         }
     }
 }
@@ -134,7 +145,7 @@ pub fn walk<S: Stage>(
     };
     let mut config = config.clone();
     config.bind_wait = stage.ticks(WAIT);
-    let gate = Gate::of(&config, &ALL);
+    let gate = played.form.gate(&config, principals);
     let base = gate.held().clone();
     let records = played.form.records();
     let slack = stage.ticks(3) / 4;
@@ -194,7 +205,9 @@ pub fn walk<S: Stage>(
         let before = consumer.by.fired;
         let met = consumer.by.records.met;
         let (sent, made) = (stage.provider().log.len(), stage.provider().bindings());
+        let cost = gate.cost();
         let verdict = consumer.step(stage, who, &ALL, Some("s1"), &need);
+        let spent = gate.cost().since(&cost);
         let fired = std::array::from_fn(|at| consumer.by.fired[at] - before[at]);
         let asker = Asker {
             principal: who,
@@ -212,7 +225,7 @@ pub fn walk<S: Stage>(
             &[],
         );
         let weighed = (&consumer.by.records, met);
-        let extra = weigh(
+        let mut extra = weigh(
             records.then_some(&gate),
             &asker,
             provider,
@@ -220,6 +233,8 @@ pub fn walk<S: Stage>(
             &verdict,
             weighed,
         );
+        extra.spent = spent;
+        extra.failed = u64::from(consumer.by.records.error.is_some());
         let under_earlier = under_earlier(provider, sent, made);
         at_step(stage, step);
         stage.clear();
