@@ -17,7 +17,8 @@ use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::{DenialKind, KernelError};
 
 use crate::plan_tasks::{
-    BULK, Closing, MAX_ROWS, RowPlan, TaskPlan, bulk_request, delivery, destination, request,
+    BULK, Closing, MAX_ROWS, RowPlan, SPARE, TaskPlan, bulk_request, delivery, destination,
+    request, spare_request,
 };
 use crate::ports::{Stage, Verb, hold};
 use crate::report::{Failure, FailureId, Word};
@@ -51,6 +52,7 @@ pub const KIND_AHEAD: u16 = 0x0508;
 pub const KIND_DISPATCH: u16 = 0x0509;
 /// The repeated request's pick; its ordinal is the row within the lease's task.
 pub const KIND_AGAIN: u16 = 0x050a;
+pub const KIND_EDGE: u16 = 0x050b;
 
 /// The role side's witness counters, counted at the outcome through the slot context.
 pub mod witness {
@@ -73,6 +75,9 @@ pub mod witness {
     pub const DENIED_STALE: &str = "authority.denied_stale";
     pub const DENIED_UNREPEATED: &str = "authority.denied_unrepeated";
     pub const FAILED_AGAIN: &str = "refusal.dispatched_again";
+    pub const EDGE_TOO_LARGE: &str = "edge.too_large";
+    pub const EDGE_COMMITTED: &str = "edge.committed";
+    pub const EDGE_OTHER: &str = "edge.other";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -537,6 +542,7 @@ pub struct Run {
     bulk: bool,
     bulk_park: bool,
     bulk_named: bool,
+    edge: u8,
     /// Each slot selects a given operation for at most one `dispatch` retry after reading it as `Failed`.
     settled: BTreeSet<OperationId>,
     /// `looked` caches, for one task and lease token, the first `Some` that `waits::first_look` returns.
@@ -566,6 +572,7 @@ impl Run {
             bulk: true,
             bulk_park: true,
             bulk_named: true,
+            edge: 2,
             settled: BTreeSet::new(),
             looked: None,
         }
@@ -592,6 +599,9 @@ impl Run {
         let Some(held) = self.held(ctx) else {
             return Ok(Did::Idle);
         };
+        if let Some(did) = self.at_the_edge(ctx, &held) {
+            return did;
+        }
         let rows = &self.plan.tasks[held.at].rows;
         let lease = (held.lease.task, held.lease.token);
         if !matches!(self.looked, Some((at, _)) if at == lease) {
@@ -657,6 +667,53 @@ impl Run {
         self.request(ctx, &held, row, to, step)
     }
 
+    fn at_the_edge(&mut self, ctx: &mut SlotContext, held: &Held) -> Option<Result<Did, Failure>> {
+        let planned = &self.plan.tasks[held.at];
+        let (task, token) = (held.lease.task, held.lease.token);
+        let live = |held: &Task| held.state == Running && held.fencing_token == token;
+        let tries = self.plan.edge && self.edge > 0 && planned.cancelled;
+        if !(tries && ctx.phase() == Phase::Fault && held.view.task(task).is_some_and(live)) {
+            return None;
+        }
+        let kept = planned.rows.iter().find_map(|kind| {
+            let RowPlan::Effect(to) = *kind else {
+                return None;
+            };
+            let sent = operation_at(&held.view, task, to)?;
+            matches!(sent.state, Dispatched | Confirmed | OperationState::Unknown).then_some(to)
+        })?;
+        self.edge -= 1;
+        let count = BULK - 1 + usize::try_from(ctx.draw(2)).expect("0 or 1");
+        ctx.decide(KIND_EDGE, u64::try_from(count).expect("a small count"));
+        Some(attempt(ctx, Attempt("edge", held.at, MAX_ROWS), |ctx| {
+            let spare = (0..count).map(spare_request);
+            let effects = spare.chain([request(kept, b"kept".to_vec())]).collect();
+            let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
+            let verb = step_verb(&step);
+            match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
+                Some(Err(KernelError::TooLarge)) => {
+                    ctx.count(witness::EDGE_TOO_LARGE);
+                    let Some(window) = ctx.window(Stage::Step) else {
+                        return Ok(None);
+                    };
+                    if cut(window.refused, window.ahead) {
+                        return Ok(None);
+                    }
+                    Err(unclassified(&KernelError::TooLarge))
+                }
+                Some(Err(error)) => {
+                    ctx.count(witness::EDGE_OTHER);
+                    class_of(ctx, &error, true, not_running(task))
+                }
+                Some(Ok(())) => {
+                    ctx.count(witness::EDGE_COMMITTED);
+                    Ok(None)
+                }
+                None => Ok(None),
+            }
+        }))
+    }
+
     /// A step over the bound: `BULK` intents at the first destination beside the handled events, the wait
     /// and the end of `step`. A slot tries one that handles a row's event and goes on, with the wait of a wait
     /// row, and one that parks beside an open wait. The kernel refuses each with `TooLarge` and stores
@@ -714,6 +771,15 @@ impl Run {
                 None => Ok(None),
             }
         })
+    }
+
+    fn holds_spare(&self, ctx: &SlotContext) -> bool {
+        let Some(task) = ctx.lease().map(|lease| lease.task) else {
+            return false;
+        };
+        let view = ctx.world().snapshot();
+        view.operations()
+            .any(|held| held.task == task && held.destination.as_str() == SPARE)
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
@@ -890,6 +956,9 @@ impl Run {
     }
 
     fn finish(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        if self.plan.edge && self.holds_spare(ctx) {
+            return Ok(Did::Idle);
+        }
         let did = finish(ctx, &self.plan.expected)?;
         if did == Did::Idle {
             return Ok(did);
@@ -963,6 +1032,7 @@ mod tests {
             ahead: false,
             bulk: false,
             bulk_named: false,
+            edge: false,
         })
     }
 
@@ -1798,6 +1868,7 @@ mod tests {
                 ahead: false,
                 bulk: false,
                 bulk_named: false,
+                edge: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1852,6 +1923,7 @@ mod tests {
                 ahead: true,
                 bulk: false,
                 bulk_named: false,
+                edge: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));

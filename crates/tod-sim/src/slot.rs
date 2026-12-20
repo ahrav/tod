@@ -11,9 +11,10 @@ use tod_core::ports::record_store::{
 };
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, Event, EventStatus, EvidenceRef, FencingToken, Key,
-    Link, Operation, OperationId, OperationState, OperationState::Intended, Origin, Scope, ScopeId,
-    Serves, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, DestinationId, Event, EventStatus, EvidenceRef,
+    FencingToken, Key, Link, Operation, OperationId, OperationState, OperationState::Intended,
+    Origin, Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WaitState,
+    WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -564,6 +565,7 @@ pub enum Ground {
         task: TaskId,
         park: bool,
         wait: Option<CorrelationId>,
+        kept: Option<(Vec<DestinationId>, usize)>,
     },
     Plan {
         task: TaskId,
@@ -796,11 +798,28 @@ impl Ground {
             Self::TooLarge { scope, least } => {
                 chain(snapshot, *scope).is_some_and(|chain| chain.len() >= *least)
             }
-            Self::Step { task, park, wait } => {
+            Self::Step {
+                task,
+                park,
+                wait,
+                kept,
+            } => {
                 let running = |held: &&tod_core::records::Task| held.state == TaskState::Running;
                 let Some(held) = snapshot.task(*task).filter(running) else {
                     return false;
                 };
+                if let Some((once, slack)) = kept {
+                    let sent = |to: &&DestinationId| {
+                        let ours = snapshot.operations();
+                        let mut ours =
+                            ours.filter(|held| held.task == *task && held.destination == **to);
+                        let first = ours.next().filter(|held| held.state != Intended);
+                        first.is_some() && ours.next().is_none()
+                    };
+                    if once.iter().filter(sent).count() > *slack {
+                        return false;
+                    }
+                }
                 let open = |wait: &tod_core::records::Wait| {
                     wait.task == *task && wait.state == WaitState::Open
                 };
@@ -887,15 +906,27 @@ pub fn grounds(
         (
             Verb::CommitStep {
                 then,
+                handled,
                 waits,
                 destinations,
-                ..
             },
             Some(lease),
         ) if *then != StepEnd::Finish && destinations.len() + 2 > TRANSACTION_BOUND => {
             let park = *then == StepEnd::Park && waits.len() <= 1;
             let (task, wait) = (lease.task, waits.first().copied());
-            grounds.push(Ground::Step { task, park, wait });
+            let exact = *then == StepEnd::Continue && waits.is_empty();
+            let kept = exact.then(|| {
+                let named = |to: &DestinationId| destinations.iter().filter(|at| *at == to).count();
+                let once = destinations.iter().filter(|to| named(to) == 1);
+                let entries = destinations.len() + handled.len() + 2;
+                (once.cloned().collect(), entries - TRANSACTION_BOUND - 1)
+            });
+            grounds.push(Ground::Step {
+                task,
+                park,
+                wait,
+                kept,
+            });
         }
         (
             Verb::CommitStep {
@@ -2674,6 +2705,7 @@ mod tests {
                 task: task(),
                 park,
                 wait,
+                kept: None,
             };
             let mut completion = event(5, "k2");
             completion.correlation_id = Some(correlation());
@@ -2703,6 +2735,41 @@ mod tests {
             assert_eq!(of[..1], [step(true, named)]);
             let stages: Vec<_> = of[1..].iter().map(Ground::stage).collect();
             assert_eq!(stages, Refusal::ALL.map(Refusal::stage));
+        }
+
+        #[test]
+        fn a_continuing_step_over_the_bound_counts_no_destination_whose_one_operation_is_sent() {
+            use tod_core::records::OperationState::{Confirmed, Dispatched, Intended};
+            let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+            held.state = tod_core::records::TaskState::Running;
+            let running = Record::Task(held);
+            let view = |state| {
+                let mut stored = operation();
+                stored.state = state;
+                snapshot(vec![running.clone(), Record::Operation(stored)])
+            };
+            let step = |spare: usize| {
+                let verb = Verb::CommitStep {
+                    then: super::StepEnd::Continue,
+                    handled: Vec::new(),
+                    waits: Vec::new(),
+                    destinations: [vec![to(1); spare], vec![to(0)]].concat(),
+                };
+                let mark = Mark {
+                    verb,
+                    ..step_mark(&[])
+                };
+                let of = grounds(&mark.verb, mark.lease.as_ref(), &view(Intended), false);
+                of.into_iter().next().expect("the step's ground")
+            };
+            let bound = tod_core::ports::record_store::TRANSACTION_BOUND;
+            let (edge, over) = (step(bound - 2), step(bound - 1));
+            assert!(matches!(edge, Ground::Step { .. }), "{edge:?}");
+            assert!(edge.holds(&view(Intended)), "65 entries with the intent");
+            assert!(!edge.holds(&view(Dispatched)), "64 entries beside it");
+            assert!(!edge.holds(&view(Confirmed)));
+            assert!(over.holds(&view(Dispatched)), "65 entries beside it");
+            assert!(!edge.holds(&snapshot(Vec::new())), "no running task");
         }
 
         #[test]

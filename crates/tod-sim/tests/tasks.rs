@@ -150,6 +150,10 @@ mod sim {
             tod_sim::cases::all()
         );
         graded!(
+            a_step_at_the_bound_s_edge_commits_or_is_refused_by_its_count,
+            tod_sim::cases::all()
+        );
+        graded!(
             a_park_over_the_bound_that_names_a_wait_is_refused,
             tod_sim::cases::all()
         );

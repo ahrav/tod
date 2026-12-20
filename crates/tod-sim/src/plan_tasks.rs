@@ -75,6 +75,7 @@ pub struct TaskPlan {
     /// bound, which name `BULK` intents.
     pub bulk: bool,
     pub bulk_named: bool,
+    pub edge: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -196,6 +197,7 @@ impl TaskPlan {
             ahead: shape.waits.ahead,
             bulk: false,
             bulk_named: false,
+            edge: false,
         }
     }
 
@@ -271,6 +273,15 @@ pub const BULK: usize = 63;
 pub fn bulk_request(to: usize, n: usize) -> EffectRequest {
     let kind = EffectKind::new(&format!("bulk{n}")).expect("a valid label");
     EffectRequest::new(kind, destination(to), b"bulk".to_vec())
+}
+
+pub const SPARE: &str = "spare";
+
+#[must_use]
+pub fn spare_request(n: usize) -> EffectRequest {
+    let kind = EffectKind::new(&format!("spare{n}")).expect("a valid label");
+    let to = DestinationId::new(SPARE).expect("a valid destination");
+    EffectRequest::new(kind, to, b"spare".to_vec())
 }
 
 /// An intent of `kind` `send` at the destination of fixture ordinal `to`, with `payload`.

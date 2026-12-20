@@ -440,6 +440,7 @@ mod tests {
             ahead: false,
             bulk: false,
             bulk_named: false,
+            edge: false,
         });
         (rig, slot, plan, task)
     }
