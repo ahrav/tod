@@ -12,6 +12,13 @@ pub mod descriptors;
 pub mod drill;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "destination-file",
+    feature = "host-os",
+    feature = "listener-https"
+))]
+pub mod forward;
 pub mod load;
 pub mod mix;
 pub mod operator;
