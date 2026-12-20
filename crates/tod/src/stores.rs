@@ -729,9 +729,11 @@ mod tests {
             let answer = super::resolved(&path).map_err(|error| error.kind());
             assert_eq!(answer, Err(kind), "{}", path.display());
         }
-        let absent = super::resolved(&case.path().join("name"));
+        let link = case.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).expect("a link to the case's directory");
+        let absent = super::resolved(&link.join("name"));
         assert_eq!(absent.map_err(|error| error.kind()), Ok(root.join("name")));
-        case.remove(&[file], &[case.path().to_path_buf()])
+        case.remove(&[file, link], &[case.path().to_path_buf()])
             .expect("the case's files are removed");
     }
 

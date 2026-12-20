@@ -1236,6 +1236,14 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert!(ran.stdout.is_empty(), "{row}: {ran:?}");
             assert_eq!(stderr(&ran), line, "{row}");
         }
+        let unresolved = case.root().join("absent").join("..").join("var");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("status").arg(unresolved.join("tod").join(DATA));
+        let ran = support::ran(command, "status");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let cause = "tod status: the stores did not open: the root: entity not found\n";
+        assert_eq!(stderr(&ran), cause, "a parent that does not resolve");
         case.finish();
     }
 
@@ -8862,6 +8870,18 @@ mod cq_17_a_root_has_one_owning_process {
         std::fs::remove_file(&mark).expect("the mark is removed");
         refused(&command("status", &alias), "status");
         drop(lease);
+        std::fs::write(&mark, "").expect("the mark laid again beside the free root");
+        let (ran, events) = watched(&case, &[layout.tod()], || {
+            words.map(|word| command(word, &alias))
+        });
+        for (word, ran) in words.iter().zip(&ran) {
+            assert_eq!(ran.status.code(), Some(1), "free, {word}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "free, {word}: {ran:?}");
+            let err = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(err, format!("tod {word}: the stores did not open\n"));
+        }
+        assert_eq!(events, Vec::new(), "no free word opens an entry");
+        std::fs::remove_file(&mark).expect("the mark is removed again");
         case.finish();
     }
 

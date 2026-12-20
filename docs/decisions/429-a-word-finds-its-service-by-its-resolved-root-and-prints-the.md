@@ -34,15 +34,18 @@ leftovers is at the bound. The clause names the resolved `var/tod`, so `tod stat
 in each spelling of the same absent data directory: its plain path, through a link above its name, through `..`, or
 relative.
 
-The limit: on a root that no process holds, a word given through a link at the root's own name is refused as
-before, with the cause `the root: not a directory`, and a word given through a link above that name opens the
-stores of the directory it reaches. This rule changes which front is named and which path has leftovers, and no
-rule of which directory a word opens.
+The limit: on a root that no process holds, a word given through a link at the root's own name, with no
+`restoring` beside the link or its target, is refused as before, with the cause `the root: not a directory`, and a
+word given through a link above that name opens the stores of the directory it reaches. This rule changes which
+front is named and which path has leftovers, and no rule of which directory a word opens.
 
 The mark of a root under restore is read beside the root as given, and, ahead of the lease, beside
-`fs::canonicalize` of the root as well. A word given through a link at the root's own name, on a held root whose
-`var/tod/restoring` stands, ends at status 1 with the fixed line and starts no client, as the plain spelling does.
-The read answers for a mark that stands at the moment of the read.
+`fs::canonicalize` of the root as well, on a held root and on a free one; where `fs::canonicalize` of the root
+fails, that second read is skipped and the lease's open judges the root. A word given through a link at the
+root's own name whose target's `var/tod/restoring` stands ends at status 1 with the fixed line, takes no lease and
+starts no client, as the plain spelling does. The second read stands in `leased` ahead of the lease because a word
+on a held root goes from the lease's answer to `forward::held` and opens no store, so no read behind the lease
+reaches it. The read answers for a mark that stands at the moment of the read.
 
 ## A word whose stores do not open prints the cause
 
@@ -72,14 +75,19 @@ The causes of the landed states:
 | State | Cause |
 |---|---|
 | an absent root, or a dangling link | `the root: entity not found` |
-| a root that is a link to a directory, the lease free | `the root: not a directory` |
+| a root that is a link to a directory, the lease free, no `restoring` beside the link or its target | `the root: not a directory` |
 | a root directory that refuses its own open, beneath directories that the user may search | `the root: permission denied` |
 | an empty directory of mode 0700 | `the blob store's adapter refused the store: NotDirectory` |
 | a store's main file that another process holds, its log holding bytes | `no sole lease stood on <the main file> or its log` |
 
-`the root: <kind>` also names a failed check or listing of `records` and `blobs` under the root: a `records` or
-`blobs` that is a link or no directory prints `the root: not a directory`, and a `blobs` that the user may not list
-prints `the root: permission denied`. The kind names the failure and no path.
+On the road through `stores::main_files`, which `pause`, `resume` and `cancel` take behind their lease and `status`
+takes behind its lease on a root that holds neither `spool` nor `sink.jsonl`, `the root: <kind>` also names a failed
+check of the root's own mode and a failed check or listing of `records` and `blobs` under the root: a `records` or
+`blobs` that is a link or no directory prints `the root: not a directory`, and a root directory that a group or
+other user can write and a `blobs` that the user may not list print `the root: permission denied`. The kind names
+the failure and no path, so `permission denied` stands for a root or a `blobs` that the user may not open as well
+as for a root that others can write. `status` on a service's data directory takes the judgment of #370 instead,
+whose refusal names the entry's path.
 
 A cause can hold the path of a main file under the root that the operator gave, the words of an error kind, and an
 adapter's own words: a variant's name with its numbers, a sentence, or a step with its class and code. It holds no
@@ -185,14 +193,15 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   gives the same `data()`)" and "Under the bound, and for every other state and every other word, the binary
   prints the fixed line as before." Now: the path is the `data` of a layout by its resolved form, `Layout::new`
   over the third ancestor of `stores::resolved` of the path giving that same resolved path as `data()`; and the
-  fixed line alone holds for a return with no error at hand, while a return with an error prints the fixed line
-  and its cause. `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, lines 174 to 177, which
-  narrows the second sentence, reads with this entry: behind the fixed line a word prints the clause of a newer
-  record store, `status` on a service's data directory prints the judgment's refusal, and every other failed open
-  with an error at hand prints the cause.
+  fixed line alone holds where no clause of this entry's order applies, while a return with an error and no earlier
+  clause prints the fixed line and its cause. `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`,
+  lines 174 to 177, which narrows the second sentence, reads with this entry: behind the fixed line a word prints
+  the first clause of this entry's order that applies (the clause of a newer record store, under `status` the
+  leftovers' clause, then the cause where an error is at hand), and `status` on a service's data directory prints
+  the judgment's refusal.
 - `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, lines 54 to 55: "every other failed open
-  prints the line it printed before." Now: every other failed open prints the fixed line and its cause, where an
-  error is at hand.
+  prints the line it printed before." Now: every other failed open prints the fixed line and the first clause of
+  this entry's order that applies, the cause where an error is at hand and no earlier clause applies.
 - The same entry, lines 179 to 183: "`Refusal::new` writes each carriage return of a refusal's text as the two
   bytes `\r` and each line feed as the two bytes `\n`, so the line of `tod status` and the line of a start stay
   one line for a root whose name holds a line end." Narrowed: a refusal's text stays one line by `Refusal::new`,
@@ -206,10 +215,10 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   quotes both, reads with this entry.
 - The same entry, lines 145 to 146: "A root that is a link to a directory gives a lease on the target: where another
   process holds the target, a command ends at status 3, and otherwise the stores' open refuses the link as before."
-  Now: where another process holds the target, a word is forwarded where a front is named for the target's
-  directory, ends at status 1 with the fixed line where the target's `var/tod/restoring` stands, and otherwise
-  ends at status 3 as entry 381 gives it; where the lease is free, the line holds the cause `the root: not a
-  directory`.
+  Now: where the target's `var/tod/restoring` stands, a word ends at status 1 with the fixed line ahead of the
+  lease, held or free, and forwards nothing; otherwise, where another process holds the target, a word is forwarded
+  where a front is named for the target's directory and ends at status 3 as entry 381 gives it where none is; where
+  the lease is free, the line holds the cause `the root: not a directory`.
 - `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, lines 111 to 112: "under a word on the
   road through `stores::open`, `tod <word>: the stores did not open` and status 1". Now: the line holds the cause,
   as `tod <word>: the stores did not open: no sole lease stood on <the main file> or its log`.
@@ -217,3 +226,9 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   name it prints the clause for leftovers at their bound, and below 8 the fixed line." Now: below 8 it prints the
   fixed line and its cause, `the root: entity not found`. The error line of a root under restore, line 38 of that
   entry, keeps the fixed line, since that return carries no error.
+- The same entry, lines 14 to 15: "A root that is a link is read beside the link, and the stores' open refuses such a
+  root." and lines 140 to 141: "(ahead of the lease a word reads one name of the directory above its root)". Now:
+  ahead of the lease a word reads the name `restoring` beside the root as given, as that entry gives it, and, where
+  `fs::canonicalize` of the root succeeds, beside that resolved root as well, on a held root and on a free one, so a
+  root that is a link is read beside the link and beside its target; where either read refuses, the word ends at
+  status 1 with the fixed line ahead of the lease. The read behind the lease stays beside the root as given.

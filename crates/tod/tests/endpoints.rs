@@ -3592,6 +3592,16 @@ mod held_words_go_through_the_front {
         });
         let line = format!("tod status: {UNNAMED}\n");
         assert_eq!(unnamed, (Exit::Held, String::new(), line));
+        let absent = root.join("absent").join("name");
+        for (served, given) in [(&absent, &root), (&root, &absent), (&absent, &absent)] {
+            let command = word(&["status", &given.display().to_string()]);
+            let ran = front.ran(&command, (named(served), front.client()), |_| {
+                panic!("a client started for a path that does not resolve")
+            });
+            let row = format!("{} for {}", given.display(), served.display());
+            let line = format!("tod status: {UNNAMED}\n");
+            assert_eq!(ran, (Exit::Held, String::new(), line), "{row}");
+        }
         assert_eq!(
             front.starts(),
             rows.len() + 1,
