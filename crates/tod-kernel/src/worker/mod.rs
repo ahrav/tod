@@ -13,6 +13,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
+use crate::intake::Taking;
 use crate::{Kernel, KernelError, Plan, unpack};
 
 mod inbox;
@@ -29,7 +30,8 @@ const UNKNOWN_SUBMITS: u8 = 3;
 const WALK_PERIOD_MS: u64 = LEASE_TERM_MS;
 
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
-/// the run. `page` sets the row limit of each source's pending page, and the `max` of `intake_into`.
+/// the run. `page` sets the row limit of each source's pending page, the `max` of `intake_into`, and the `max` of
+/// each source's `Taking` in a seeking pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunLimits {
     pub turns: u32,
@@ -299,25 +301,45 @@ impl Worker {
         self.kept.push_back(task);
     }
 
+    /// `seek` calls `take` and `claim` even when the first call to `take_chunks` returns zero. A zero on a later
+    /// round ends the pass before `take`.
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
-        self.take_in();
+        let page = self.limits.page.get();
+        let mut open = Vec::new();
+        open.resize_with(self.sources.len(), || Some(Taking::new(page)));
+        let mut done = TakeIn::default();
+        for round in 0_usize.. {
+            if self.take_chunks(&mut open, &mut done) == 0 && round > 0 {
+                break;
+            }
+            self.take(false, &mut done);
+            if let Some(ended) = self.claim(now) {
+                return ended;
+            }
+        }
+        (Phase::Seeking, PassKind::Idle)
+    }
+
+    fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
-            return ended;
+            return Some(ended);
         }
         for _ in 0..SEEK_PAGES {
             let Ok(listed) = self.claimable_page(after.as_ref()) else {
-                return (Phase::Seeking, PassKind::Idle);
+                return Some((Phase::Seeking, PassKind::Idle));
             };
             let mut all_bound = true;
             for &(task, _) in &listed {
                 match self.kernel.claim(task) {
-                    Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
+                    Ok(lease) => {
+                        return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
-                        return (Phase::Seeking, PassKind::Idle);
+                        return Some((Phase::Seeking, PassKind::Idle));
                     }
                     Err(KernelError::RestartBound) => {}
                     Err(_) => all_bound = false,
@@ -330,7 +352,7 @@ impl Worker {
             }
         }
         self.claim_after = after;
-        (Phase::Seeking, PassKind::Idle)
+        None
     }
 
     fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
@@ -363,7 +385,7 @@ impl Worker {
         None
     }
 
-    /// When `seek` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
+    /// When `claim` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,

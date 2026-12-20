@@ -6754,5 +6754,242 @@ mod acceptance {
                 finish(&mut fx, step);
             }
         }
+
+        mod claim_behind_each_chunk {
+            use super::super::super::*;
+            use tod_core::ports::intake::{Batch, Intake};
+            use tod_core::records::{DeliveryKey, Position};
+
+            struct CountedReads {
+                inner: Arc<dyn Intake>,
+                reads: AtomicUsize,
+            }
+
+            impl Intake for CountedReads {
+                fn read(
+                    &self,
+                    source: &SourceId,
+                    after: Position,
+                    max: usize,
+                ) -> Result<Batch, PortError> {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    self.inner.read(source, after, max)
+                }
+
+                fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                    self.inner.ack(source, through)
+                }
+            }
+
+            fn counted() -> (Fixture, Arc<CountedReads>) {
+                let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
+                let mut ports = fx.own.ports();
+                ports.record_store = fx.clocked.clone();
+                ports.destination = fx.destination.clone();
+                ports.blob_store = fx.blobs.clone();
+                let intake = Arc::new(CountedReads {
+                    inner: ports.intake.clone(),
+                    reads: AtomicUsize::new(0),
+                });
+                ports.intake = intake.clone();
+                let sources = vec![fx.rig.source.clone()];
+                let limits = limits(200, LONG, 64);
+                fx.worker = Worker::new(ports, fx.logged.clone(), sources, limits).unwrap();
+                fx.play(tod_seed(), |_| finisher());
+                (fx, intake)
+            }
+
+            fn position(fx: &Fixture) -> u64 {
+                match fx
+                    .rig
+                    .row(&Key::SourceCursor(fx.rig.source.clone()))
+                    .into_record()
+                {
+                    Record::SourceCursor(cursor) => cursor.position.get(),
+                    other => panic!("{other:?} under a cursor key"),
+                }
+            }
+
+            fn rests(fx: &Fixture) -> usize {
+                let entry = IndexEntry::PendingSource(fx.rig.source.clone());
+                let pages = fx.store.page_reads();
+                pages.iter().filter(|(read, _)| *read == entry).count()
+            }
+
+            fn handled(fx: &mut Fixture, key: &str) {
+                let event = fx.rig.take_in(arrival(key));
+                let task = fx.rig.kernel.bind(event).unwrap().expect("a new task");
+                assert_eq!(fx.did(), PassKind::Claimed, "the claim of {key}");
+                assert_eq!(fx.did(), PassKind::Started, "the start of {key}");
+                let read = turn(fx.did(), RequestKind::WakeContext);
+                assert_eq!(read.refused, None, "the wake context of {key}");
+                let finished = PassKind::Ended(EndCause::Finished);
+                assert_eq!(fx.did(), finished, "the finish of {key}");
+                assert_eq!(fx.rig.task(task).0.state, TaskState::Done, "{key}");
+                let status = fx.rig.event_status(event);
+                assert_eq!(status, EventStatus::Handled, "the event of {key}");
+            }
+
+            fn push(fx: &Fixture, key: &str, count: usize) -> u64 {
+                let mut last = 0;
+                for _ in 0..count {
+                    last = fx
+                        .rig
+                        .ports
+                        .intake()
+                        .push(&fx.rig.source, arrival(key))
+                        .get();
+                }
+                last
+            }
+
+            fn seeking_pass(
+                fx: &mut Fixture,
+                intake: &CountedReads,
+            ) -> (usize, u64, PassKind, usize) {
+                let reads = intake.reads.load(Ordering::SeqCst);
+                let (at, pages) = (position(fx), rests(fx));
+                let did = fx.did();
+                let reads = intake.reads.load(Ordering::SeqCst) - reads;
+                (reads, position(fx) - at, did, rests(fx) - pages)
+            }
+
+            #[test]
+            fn a_seeking_pass_claims_behind_each_chunk_and_stops_at_64_deliveries() {
+                use PassKind::{Claimed, Idle};
+                let (mut fx, intake) = counted();
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (1, 0, Idle, 1), "an empty spool, no task claimable");
+
+                let (mut fx, intake) = counted();
+                let ready = fx.task("ready");
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (1, 0, Claimed, 1), "an empty spool, a task claimable");
+                assert_eq!(fx.rig.task(ready).0.state, TaskState::Running);
+
+                let (mut fx, intake) = counted();
+                push(&fx, "new", 1);
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (1, 1, Claimed, 1), "one new key");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 10);
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (2, 10, Idle, 1), "10 repeats, no task claimable");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 100);
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (3, 64, Idle, 3), "100 repeats, no task claimable");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 40);
+                push(&fx, "new", 1);
+                push(&fx, "seen", 60);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "40 repeats, one new key, 60 repeats";
+                assert_eq!(read, (2, 60, Claimed, 2), "{what}");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let ready = fx.task("ready");
+                push(&fx, "seen", 100);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "100 repeats while a task is claimable";
+                assert_eq!(read, (1, 30, Claimed, 1), "{what}");
+                assert_eq!(fx.rig.task(ready).0.state, TaskState::Running, "{what}");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 10);
+                fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a read of the intake that fails, no task claimable";
+                assert_eq!(read, (1, 0, Idle, 1), "{what}");
+            }
+
+            fn feed(fx: &Fixture, keys: &mut Vec<String>, count: usize) -> u64 {
+                let mut last = 0;
+                for n in 0..count {
+                    if n % 30 == 0 {
+                        let key = format!("fed-{}", keys.len());
+                        last = push(fx, &key, 1);
+                        keys.push(key);
+                    } else {
+                        last = push(fx, "repeat", 1);
+                    }
+                }
+                last
+            }
+
+            #[test]
+            fn a_fed_backlog_is_bound_once_while_each_claim_waits_for_one_chunk() {
+                let (mut fx, _) = counted();
+                handled(&mut fx, "repeat");
+                let mut keys = Vec::new();
+                let mut pushes = [90, 90, 90, 90, 90, 90, 60].into_iter();
+                let mut last = feed(&fx, &mut keys, pushes.next().unwrap());
+                let mut seeks = Vec::new();
+                for _ in 0..200 {
+                    let at = position(&fx);
+                    let did = fx.did();
+                    match &did {
+                        PassKind::Claimed | PassKind::Idle => {
+                            let (unread, took) = (last - at, position(&fx) - at);
+                            if unread >= 30 {
+                                let what =
+                                    format!("seeking pass {} with {unread} unread", seeks.len());
+                                assert_eq!((took, &did), (30, &PassKind::Claimed), "{what}");
+                            }
+                            seeks.push((unread, took, did.clone()));
+                        }
+                        PassKind::Ended(EndCause::Finished) => {
+                            if let Some(count) = pushes.next() {
+                                last = feed(&fx, &mut keys, count);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if did == PassKind::Idle {
+                        break;
+                    }
+                }
+                assert_eq!(keys.len(), 20, "the feed holds 20 new keys");
+                let full = seeks.iter().filter(|(unread, ..)| *unread >= 30).count();
+                assert_eq!(full, 20, "20 passes began with 30 unread: {seeks:?}");
+                let rest = seeks.last();
+                assert_eq!(rest, Some(&(0, 0, PassKind::Idle)), "the pass at rest");
+                assert_eq!(
+                    position(&fx),
+                    last,
+                    "the cursor at the spool's last position"
+                );
+                let events = fx.rig.observer().scan(RecordKind::Event).unwrap();
+                let mut tasks = Vec::new();
+                for key in &keys {
+                    let delivery = DeliveryKey::new(key).unwrap();
+                    let delivery = DeliveryId::new(fx.rig.source.clone(), delivery);
+                    let of_key: Vec<_> = events
+                        .iter()
+                        .filter_map(|row| match row.record() {
+                            Record::Event(event) if event.delivery_id == delivery => Some(event),
+                            _ => None,
+                        })
+                        .collect();
+                    let [event] = of_key[..] else {
+                        panic!("one event of {key}: {of_key:?}");
+                    };
+                    let task = event.task.expect("an event bound to a task");
+                    assert_eq!(fx.rig.task(task).0.state, TaskState::Done, "{key}");
+                    tasks.push(task);
+                }
+                tasks.sort();
+                tasks.dedup();
+                assert_eq!(tasks.len(), 20, "each new key binds a task of its own");
+            }
+        }
     }
 }

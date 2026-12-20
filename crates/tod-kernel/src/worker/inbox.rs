@@ -7,6 +7,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
 use super::{TakeIn, WALK_PERIOD_MS, Worker};
+use crate::intake::Taking;
 use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{Contended, NotCorrelated, NotFound, PayloadMissing, Unavailable, WrongTask};
@@ -17,12 +18,33 @@ impl Worker {
     /// `WALK_PERIOD_MS` of store time has passed since the short page that ended the last one.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
+        self.take(true, &mut done);
+        done
+    }
+
+    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
+        let mut consumed = 0;
+        for ((source, _), slot) in self.sources.iter().zip(open) {
+            let Some(taking) = slot else { continue };
+            let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
+            if taking.take(&self.kernel, source, &mut intake) != Ok(true) {
+                *slot = None;
+            }
+            consumed += intake.stored.len() + intake.duplicates;
+            done.stored += intake.stored.len();
+        }
+        consumed
+    }
+
+    pub(super) fn take(&mut self, whole: bool, done: &mut TakeIn) {
         let page = self.limits.page;
         let mut deferred = Vec::new();
         for (source, scan) in &mut self.sources {
-            let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
-            let _ = self.kernel.intake_into(source, page.get(), &mut intake);
-            done.stored += intake.stored.len();
+            if whole {
+                let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
+                let _ = self.kernel.intake_into(source, page.get(), &mut intake);
+                done.stored += intake.stored.len();
+            }
             let store = &self.kernel.ports.record_store;
             let after = scan.as_ref().map(|(key, _)| key);
             let left = match scan.as_ref() {
@@ -46,7 +68,7 @@ impl Worker {
             };
             for row in rows {
                 if let Record::Event(event) = row.into_record()
-                    && take_event(&self.kernel, &event, &mut done).is_some()
+                    && take_event(&self.kernel, &event, done).is_some()
                 {
                     deferred.push(event);
                 }
@@ -56,10 +78,9 @@ impl Worker {
             deferrals_for(&deferred, wait).any(|event| event.id <= *searched)
         });
         let stale = stale.map(|(wait, _)| wait.correlation_id);
-        let _ = self.settle_due_page(&deferred, stale, &mut done);
-        let _ = self.walk_open_calls(&deferred, &mut done);
+        let _ = self.settle_due_page(&deferred, stale, done);
+        let _ = self.walk_open_calls(&deferred, done);
         self.lost.clone_from(&done.lost);
-        done
     }
 
     /// Returns the `lost` list of the last take-in and leaves the worker's list empty.
