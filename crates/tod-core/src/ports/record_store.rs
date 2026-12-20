@@ -6737,10 +6737,11 @@ mod tests {
         PENDING_HANDLES, PENDING_LEFT, PENDING_LIMIT, PENDING_ORDER, PENDING_TASK, PageLimit,
         PagedRead, PendingEvent, PendingSummary, Put, Record, RecordKind, RecordStore,
         TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        conformance_max_version, correlation_id, delivery, equal_read_holds_its_rules, equal_reads,
-        exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
-        leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
-        source_pages_are_slices, touched, wait_of, waits_of_a_task, with_schema,
+        conformance_max_version, correlation_id, counted_task, delivery,
+        equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan, holds,
+        index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, moved_to, put_new,
+        read_in_pages, scan, source_holds_its_rules, source_pages_are_slices, touched, wait_of,
+        waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -7366,6 +7367,37 @@ mod tests {
         }
         assert!(tasks > 0, "the fixture holds a claimable task");
         assert!(waits > 0, "the fixture holds an open wait");
+    }
+
+    #[test]
+    fn a_task_moved_past_a_time_holds_a_lease_s_holder_beside_its_expiry() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        let (at, bound) = (1 << 40, crate::verbs::RESTART_BOUND);
+        let later = Some(Timestamp::from_millis(at + 1));
+        for index in [DueIndex::ClaimableFrom, DueIndex::AtRestartBound] {
+            let free = counted_task(&mut mint, TaskState::Pending, at, None, bound);
+            let held = counted_task(&mut mint, TaskState::Running, 0, Some(at - 1), bound);
+            for record in [free, held] {
+                let Record::Task(was) = &record else {
+                    unreachable!("counted_task builds a task")
+                };
+                let moved = moved_to(index, &record, Timestamp::from_millis(at));
+                let Record::Task(task) = &moved else {
+                    unreachable!("a moved task is a task")
+                };
+                let rule = format!("{index:?}: a moved task holds a whole lease at its new time");
+                let whole = (task.is_well_formed(), task.lease_holder.is_some());
+                assert_eq!(
+                    (whole, index.time_of(&moved)),
+                    ((true, true), later),
+                    "{rule}"
+                );
+                let rule =
+                    format!("{index:?}: a leased task keeps its holder where its time moves");
+                let kept = was.lease_holder.or(task.lease_holder);
+                assert_eq!(task.lease_holder, kept, "{rule}");
+            }
+        }
     }
 
     fn run_indexed(store: &InMemoryRecordStore, run: u64) {
@@ -10785,6 +10817,10 @@ mod tests {
             (
                 Fault::DueTakesARefusedPut(DueIndex::OpenWaitDeadline),
                 "open waits due at a time: a refused commit changes no indexed read",
+            ),
+            (
+                Fault::DueTakesARefusedPut(DueIndex::AtRestartBound),
+                "tasks at the restart bound from a time: a refused commit changes no indexed read",
             ),
             (
                 Fault::WithDropsAMovedOperation,
