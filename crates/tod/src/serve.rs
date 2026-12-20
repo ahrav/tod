@@ -143,6 +143,8 @@ fn said(line: impl Display) -> u8 {
         }
         std::time::Instant::now() < until
     };
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut copy: Option<String> = None;
     #[cfg(target_os = "linux")]
     {
         use std::os::{
@@ -154,8 +156,7 @@ fn said(line: impl Display) -> u8 {
         {
             let kind = meta.file_type();
             if kind.is_file() {
-                let _ = file.write_all(line.as_bytes());
-                return 1;
+                copy = Some(line.clone());
             }
             let mut pipe = None;
             if kind.is_fifo()
@@ -215,6 +216,9 @@ fn said(line: impl Display) -> u8 {
             acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
     } else {
         WRITING.store(false, Ordering::Release);
+        if let Some(line) = copy {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
     }
     1
 }
