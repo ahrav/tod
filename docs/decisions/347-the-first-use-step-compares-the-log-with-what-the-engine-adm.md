@@ -379,7 +379,9 @@ in place of the comparison.
 The engine's lines of the sections on the index header, on the log's own chain and on what a later start reads are
 read in its source and not measured: the layout and byte order of the index header and the copied count, the order of
 the header's restart ahead of the log's, the stability of the header under the write lock, the recovery's count at
-commit frames, and the spill and rollback that leave a turned-back transaction's frames in the log. No case ran a
+commit frames, and the spill and rollback that leave a turned-back transaction's frames in the log. One case reads
+two of these fields against the engine: bytes 16 and 96 of an index that the engine wrote hold the admitted and the
+copied count of its NOOP reading, 2 and 1, in the host's byte order. No case ran a
 writer killed inside the engine's restart of the log, an index header under an update that does not end, or an index
 kept in memory; the cases' fixtures make each other state through the test's own descriptors.
 
@@ -445,9 +447,11 @@ later `open` that a case names passes the engine's integrity check before it rea
   record 3's commit takes the place of the first of them, and the device's copy holds the spilled frame there, as the
   fixture's guard reads. The call is refused, and a later `open` reads records 1 and 2 whole, no record 3 and a count
   of 2.
-- `a_log_header_of_other_salts_whose_checksum_holds_is_refused_with_no_byte_written`: the case adds 1 to the header's
-  checkpoint sequence and takes 1 from each salt, in the checksum's word order, which leaves the sum over the header's
-  first 24 bytes as it was. The call is refused, and the log's modification time has not moved.
+- `a_log_header_of_other_salts_whose_checksum_holds_is_refused_with_no_byte_written`, in three legs, each a header
+  whose sum over its first 24 bytes stands, in the checksum's word order: the checkpoint sequence plus 1 with 1 taken
+  from each salt; the first salt alone plus 1, with 1 taken from the page size and the sequence plus 1; and the
+  second salt alone plus 1, with the page size plus 1 and 2 taken from the sequence. Each call is refused, and the
+  log's modification time has not moved.
 - `an_index_whose_name_is_gone_at_the_step_is_refused`: the case removes the index's name at the stop; the call is
   refused and a later `open` reads records 1 and 2.
 - `a_commit_that_lands_at_the_stop_is_synced_and_read_under_the_lock`: a peer commits at the stop; the call answers
@@ -492,6 +496,40 @@ later `open` that a case names passes the engine's integrity check before it rea
   on a store whose adoption ran the step and opened the descriptor, so a second share masks no early drop. At the
   engine's close event the list holds one share and one descriptor; behind the handle's drop it holds no entry, and
   on Linux no link names the index. It reads the close event alone, and no concurrent take.
+- `the_engine_keeps_its_copied_count_at_byte_96_of_the_index_and_the_step_passes_it`: a writer commits record 2, a
+  reader stands behind the log's end, the writer's passive checkpoint copies the one frame, and the writer commits
+  record 3, so the engine's NOOP reading gives 2 admitted frames and 1 copied. Bytes 16 and 96 of the index, read in
+  a child process, hold 2 and 1. With the reader's transaction ended, the stop with no act answers `Ok` with the
+  log's sync at 8,272 bytes, the emptied log's and the directory's, one checkpoint statement and records 1 to 3
+  whole.
+- `a_drop_beside_a_log_whose_every_frame_a_pass_copied_is_refused_and_no_drop_passes`: a writer commits record 2 and
+  its passive checkpoint copies the one frame, so the NOOP reading gives 1 admitted and 1 copied. The same stop with
+  no drop answers `Ok` with the log's sync at 4,152 bytes, the emptied log's and the directory's and one checkpoint
+  statement; with the device's copy of the log's header alone the call is refused, and behind the writer a later
+  `open` reads records 1 and 2 whole.
+- `a_committed_batch_that_outgrew_the_cache_passes_beside_its_writer_and_behind_recovery`: under a cache of 16 pages
+  a writer commits one batch of four large records and four events. A commit hook keeps the log as it stood ahead
+  of the commit, and the fixture's guard reads a place of that log that holds the same page number and other page
+  bytes behind the commit. The stop with no act answers `Ok` with the log's sync at its full length, the emptied
+  log's and the directory's, one checkpoint statement and every record whole, in one leg beside the open writer,
+  whose commit wrote the index header, and in one leg behind the writer's close, where recovery wrote it.
+- `a_handle_whose_close_fails_behind_an_ignored_rollback_keeps_its_share`, in a child process: a prepared statement
+  of the handle's connection stays unfinalized, so the close behind the ignored `ROLLBACK` fails. The commit answers
+  `Unavailable`, the entry holds one share and one descriptor while the handle stands, and on Linux two links name
+  the index and the kernel's lock table lists the process's shared byte 128; behind the handle's drop there is no
+  entry. The parent then opens the store and reads records 1 and 2 whole and no record 3.
+- `a_share_across_a_close_that_unlinks_the_index_refuses_each_later_step_until_it_drops`: a share of the case's own
+  stands across the drop of a handle whose close unlinks the index, so the entry keeps the descriptor of the
+  unlinked file. A second handle that ran no step commits record 3 beside an index of another inode, and two later
+  `open` calls each answer the comparison's refusal with both files' bytes unchanged. Behind the drop of the second
+  handle and of the share there is no entry, and an `open` reads records 1 to 3 whole.
+- `a_failed_read_or_write_of_the_log_ends_the_rewrite_with_the_system_s_error` calls `rewrite_prefix` over a file of
+  the case's own that fails one read or one write with the code 5: the header's read, the header's write, the
+  second piece's read and the second piece's write each answer that error, the first two with 0 bytes written and
+  the last two with 1,046,512; with no failure the call answers the sum and writes the whole range.
+- `beside_a_log_that_a_peer_emptied_behind_the_gate_the_step_takes_no_write_lock`: a peer's truncating checkpoint
+  empties the log at the checks' `read_uncommitted` pragma, behind the gate. The call answers `Ok`, and the
+  authorizer sees no `BEGIN` behind the checks' `journal_mode` pragma.
 
 The case over a file of holes, `the_second_write_puts_each_piece_back_at_its_own_offset` on the `293` branch, is
 renamed `a_refusal_by_the_salts_writes_nothing_into_a_file_of_holes` for what it holds: a refusal by the salts writes

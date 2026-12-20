@@ -7391,6 +7391,63 @@ mod directory_sync {
         }
 
         #[test]
+        fn a_failed_read_or_write_of_the_log_ends_the_rewrite_with_the_system_s_error() {
+            use std::cell::Cell;
+
+            struct Failing {
+                fails: (&'static str, u64),
+                written: Cell<u64>,
+            }
+            impl FileExt for Failing {
+                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    if self.fails == ("read", at) {
+                        return Err(std::io::Error::from_raw_os_error(5));
+                    }
+                    bytes.fill(0);
+                    Ok(bytes.len())
+                }
+
+                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+                    if self.fails == ("write", at) {
+                        return Err(std::io::Error::from_raw_os_error(5));
+                    }
+                    self.written.set(self.written.get() + bytes.len() as u64);
+                    Ok(bytes.len())
+                }
+            }
+            let frame = 4_096 + 24;
+            let end = 32 + 600 * frame;
+            let second = 32 + (1 << 20) / frame * frame;
+            for (fails, written) in [
+                (("read", 0), 0),
+                (("write", 0), 0),
+                (("read", second), second),
+                (("write", second), second),
+            ] {
+                let file = Failing {
+                    fails,
+                    written: Cell::new(0),
+                };
+                let answer = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+                let answer = answer.map_err(|error| error.raw_os_error());
+                assert_eq!(answer, Err(Some(5)), "the answer; {fails:?}");
+                assert_eq!(
+                    file.written.get(),
+                    written,
+                    "the bytes written ahead of the failure; {fails:?}"
+                );
+            }
+            let file = Failing {
+                fails: ("none", 0),
+                written: Cell::new(0),
+            };
+            let answer = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+            let answer = answer.map_err(|error| error.raw_os_error());
+            assert_eq!(answer, Ok(Some([0, 0])), "the control with no failure");
+            assert_eq!(file.written.get(), end, "the control writes the range");
+        }
+
+        #[test]
         fn a_busy_begin_with_an_extended_code_is_the_steps_busy_answer() {
             let dir = logged_store("second-write-stale-snapshot");
             let side = dir.join("side");
@@ -8245,41 +8302,103 @@ mod directory_sync {
 
         #[test]
         fn a_log_header_of_other_salts_whose_checksum_holds_is_refused_with_no_byte_written() {
-            let dir = logged_store("other-salts");
-            let main = read_live(&dir.join(FILE_NAME));
-            let old = read_log(&dir, 32);
-            let big = old[3] & 1 == 1;
-            let word = |at: usize| {
-                let word = old.as_chunks::<4>().0[at / 4];
-                if big {
-                    u32::from_be_bytes(word)
-                } else {
-                    u32::from_le_bytes(word)
+            const LESS: u32 = u32::MAX;
+            for (leg, moves, kept) in [
+                ("both salts", [0, 1, LESS, LESS], (false, false)),
+                ("the first salt alone", [LESS, 1, 1, 0], (false, true)),
+                ("the second salt alone", [1, LESS - 1, 0, 1], (true, false)),
+            ] {
+                let dir = logged_store("other-salts");
+                let main = read_live(&dir.join(FILE_NAME));
+                let old = read_log(&dir, 32);
+                let big = old[3] & 1 == 1;
+                let word = |at: usize| {
+                    let word = old.as_chunks::<4>().0[at / 4];
+                    if big {
+                        u32::from_be_bytes(word)
+                    } else {
+                        u32::from_le_bytes(word)
+                    }
+                };
+                let bytes = |value: u32| {
+                    if big {
+                        value.to_be_bytes()
+                    } else {
+                        value.to_le_bytes()
+                    }
+                };
+                let mut header = old.clone();
+                for (at, by) in [8, 12, 16, 20].into_iter().zip(moves) {
+                    header[at..at + 4].copy_from_slice(&bytes(word(at).wrapping_add(by)));
                 }
-            };
-            let bytes = |value: u32| {
-                if big {
-                    value.to_be_bytes()
-                } else {
-                    value.to_le_bytes()
+                let sum = |bytes: &[u8]| crate::checksum([0, 0], &bytes[..24], big);
+                assert_eq!(
+                    sum(&header),
+                    sum(&old),
+                    "the sum over the first 24 bytes stands; {leg}"
+                );
+                let same = (header[16..20] == old[16..20], header[20..24] == old[20..24]);
+                assert_eq!(same, kept, "the salts that differ; {leg}");
+                let at = dir.clone();
+                let call = stopped(&dir, move || write_over(&at, &header));
+                let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
+                refused(&dir, call, &main);
+                assert_eq!(
+                    time.ok(),
+                    Some(fixed()),
+                    "the log's time has not moved; {leg}"
+                );
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn beside_a_log_that_a_peer_emptied_behind_the_gate_the_step_takes_no_write_lock() {
+            let dir = logged_store("emptied-ahead-of-the-step");
+            let (seen, begun) = (Arc::new(Mutex::new(None)), Arc::new(AtomicUsize::new(0)));
+            let (slot, counted, path) = (Arc::clone(&seen), Arc::clone(&begun), dir.clone());
+            let (mut emptied, mut marked) = (false, false);
+            let hook = move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Pragma {
+                        pragma_name: "read_uncommitted",
+                        ..
+                    } if !emptied => {
+                        emptied = true;
+                        let peer = connect(&path);
+                        let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+                        let row = peer.query_row(sql, [], |row| row.get::<_, i64>(0));
+                        *slot.lock().expect("the slot") = Some((row.ok(), len(&path)));
+                    }
+                    AuthAction::Pragma {
+                        pragma_name: "journal_mode",
+                        ..
+                    } => marked = true,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } if marked => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
                 }
+                Authorization::Allow
             };
-            let mut header = old.clone();
-            header[12..16].copy_from_slice(&bytes(word(12).wrapping_add(1)));
-            header[16..20].copy_from_slice(&bytes(word(16).wrapping_sub(1)));
-            header[20..24].copy_from_slice(&bytes(word(20).wrapping_sub(1)));
-            let sum = |bytes: &[u8]| crate::checksum([0, 0], &bytes[..24], big);
+            let mut connection = connect(&dir);
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let store = SqliteStore::from_connection(connection, clock()).expect("the call");
+            let emptied = seen.lock().expect("the slot").take();
             assert_eq!(
-                sum(&header),
-                sum(&old),
-                "the sum over the first 24 bytes stands"
+                emptied,
+                Some((Some(0), Some(0))),
+                "the peer emptied the log behind the gate"
             );
-            assert_ne!(header[16..24], old[16..24], "the salts differ");
-            let at = dir.clone();
-            let call = stopped(&dir, move || write_over(&at, &header));
-            let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
-            refused(&dir, call, &main);
-            assert_eq!(time.ok(), Some(fixed()), "the log's time has not moved");
+            let begun = begun.load(Ordering::SeqCst);
+            assert_eq!(begun, 0, "no BEGIN stands behind the call's checks");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
             remove(&dir);
         }
 
@@ -8817,6 +8936,59 @@ mod directory_sync {
             }
             drop((store, reader, kept, writer));
             remove(&dir);
+        }
+
+        #[test]
+        fn a_drop_beside_a_log_whose_every_frame_a_pass_copied_is_refused_and_no_drop_passes() {
+            for dropped in [false, true] {
+                let dir = closed_store("copied-whole");
+                let writer = writer(&dir);
+                writer.commit(put(2)).expect("commit record 2");
+                let sql = "PRAGMA main.wal_checkpoint(PASSIVE)";
+                let pass = live(&writer.raw()).query_row(sql, [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                });
+                assert_eq!(pass, Ok((0, 1)), "a whole pass; dropped: {dropped}");
+                let counts = reading(live(&writer.raw()));
+                assert_eq!(
+                    counts,
+                    (0, 1, 1),
+                    "one frame copied of one admitted; dropped: {dropped}"
+                );
+                let logged = read_log(&dir, u64::MAX);
+                let main = read_live(&dir.join(FILE_NAME));
+                let (at, copy) = (dir.clone(), device_copy(&logged[..32], &logged));
+                let call = stopped(&dir, move || {
+                    if dropped {
+                        write_over(&at, &copy);
+                    }
+                });
+                if dropped {
+                    refused(&dir, call, &main);
+                    drop(writer);
+                    let store = SqliteStore::open(&dir, clock()).expect("the later open");
+                    sound(&store);
+                    whole(&store, subject(1));
+                    whole(&store, subject(2));
+                    drop(store);
+                } else {
+                    let syncs = [
+                        "the log at 4152, moved: true",
+                        "the log at 0, moved: true",
+                        "the directory",
+                    ];
+                    assert_eq!(call.syncs, syncs, "the control's syncs");
+                    assert_eq!(
+                        call.checkpoints, 1,
+                        "the control's one checkpoint statement"
+                    );
+                    let store = call.answer.expect("the control's call");
+                    whole(&store, subject(1));
+                    whole(&store, subject(2));
+                    drop((store, writer));
+                }
+                remove(&dir);
+            }
         }
 
         fn report(draw: u128) -> Record {
