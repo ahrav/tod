@@ -771,12 +771,15 @@ impl Run {
     }
 
     fn holds_spare(&self, ctx: &SlotContext) -> bool {
-        let Some(task) = ctx.lease().map(|lease| lease.task) else {
+        let Some(lease) = ctx.lease() else {
             return false;
         };
         let view = ctx.world().snapshot();
-        view.operations()
-            .any(|held| held.task == task && held.destination.as_str() == SPARE)
+        let live = |held: &Task| held.state == Running && held.fencing_token == lease.token;
+        view.task(lease.task).is_some_and(live)
+            && view
+                .operations()
+                .any(|held| held.task == lease.task && held.destination.as_str() == SPARE)
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
@@ -1338,6 +1341,62 @@ mod tests {
             |_: &Snapshot| -> bool { panic!("the reading runs for IllegalTransition alone") };
         let class = class_after(&slot, &KernelError::Unavailable, read);
         assert_eq!(class, Ok(Some(Class::Unavailable)));
+    }
+
+    #[test]
+    fn a_finish_held_back_by_a_spare_intent_sets_the_lease_aside_behind_a_cancel() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let mut plan = plan(expected.clone(), Some(Closing::Reconcile));
+        Arc::get_mut(&mut plan).expect("one holder").edge = true;
+        let mut run = Run::new(plan, Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let spare = spare_request(0);
+        let verb = Verb::RequestEffect(spare.destination.clone());
+        let stored = fenced(&mut slot, verb, |kernel, lease| {
+            kernel.request_effect(lease, spare)
+        });
+        assert!(matches!(stored, Some(Ok(_))), "{stored:?}");
+        assert_eq!(run.finish(&mut slot), Ok(Did::Idle), "held back");
+        assert!(slot.lease().is_some());
+        store_state(&world, task, TaskState::Cancelled);
+        assert_eq!(run.finish(&mut slot), Ok(Did::Acted));
+        assert!(slot.lease().is_none(), "the lease value is set aside");
+        rig.engine.release();
+    }
+
+    /// A peer claims the `Pending` task during `ask`, invalidating the slot's lease. The slot drops the lease,
+    /// and the task's operation count stays at zero.
+    #[test]
+    fn a_request_beside_a_takeover_inside_its_call_is_refused_by_the_lost_lease() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let (token, expiry) = {
+            let lease = slot.lease().expect("a lease");
+            (lease.token, lease.expires_at)
+        };
+        store_state(&world, task, TaskState::Pending);
+        let peer = Arc::clone(&world);
+        rig.engine.nest(A, before_calls(&rig, A) + 1, move || {
+            peer.move_store(past(expiry));
+            let worker = WorkerId::mint(START, 99).expect("an id");
+            let taken = Kernel::new(peer.host().ports(), worker).claim(task);
+            assert_ne!(taken.expect("a takeover").token, token);
+        });
+        assert_eq!(ask(&mut run, &mut slot, None), Ok(Did::Acted));
+        assert!(slot.lease().is_none(), "the lost lease is dropped");
+        assert_eq!(world.task_operations(task).len(), 0, "no intent is stored");
+        let requests = |verb: &Verb| matches!(verb, Verb::RequestEffect(_));
+        assert_eq!(starts(&rig, A, requests), 1, "one request");
+        rig.engine.release();
     }
 
     /// The slot's lease value on the planned task, with the request `Run::request` makes for row 0.
