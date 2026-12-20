@@ -2240,12 +2240,13 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
         fn swapped(_: Duration) {
             let (_word, tod) = LEASE.take().expect("the word's lease");
-            for (from, to) in [("data", "moved"), ("other", "data")] {
+            for (from, to) in [("data", "moved"), (ASIDE, "data")] {
                 fs::rename(tod.join(from), tod.join(to)).expect("a move");
             }
         }
+        const ASIDE: &str = "setup-00000000000000000000000000000001";
         let case = Case::new("setup-lease-moved");
-        let [data, other, moved] = ["data", "other", "moved"].map(|name| case.tod().join(name));
+        let [data, other, moved] = ["data", ASIDE, "moved"].map(|name| case.tod().join(name));
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
         fs::rename(&data, &other).expect("data moves aside");
         drop(set_up(&case, &no_stops()).expect("a second build"));
