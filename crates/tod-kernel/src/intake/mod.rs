@@ -171,9 +171,8 @@ impl Kernel {
             }
             match self.witness(source, arrival.key())? {
                 Some((event, version)) => {
-                    if self.payload_lost_here(&cursor, &event)? {
-                        lost.push((arrival.key(), event.payload_hash));
-                    }
+                    let bytes = self.payload_lost_here(&cursor, &event, arrival.key(), arrivals)?;
+                    lost.extend(bytes);
                     witnesses.push((Key::Event(event.id), version));
                 }
                 None => pending.push((nth, arrival)),
@@ -188,16 +187,10 @@ impl Kernel {
             .iter()
             .map(|(_, arrival)| arrival.payload())
             .collect();
-        // Appending the lost payloads keeps the first `pending.len()` hashes aligned with pending arrivals; see
+        // `lost` holds at most one payload for each found key. Appending the lost payloads keeps the first
+        // `pending.len()` hashes aligned with pending arrivals; see
         // `docs/decisions/407-a-repeat-of-a-delivery-puts-its-event-s-lost-payload-again.md`.
-        for (key, hash) in lost {
-            let mut arrivals = batch
-                .arrivals()
-                .iter()
-                .filter(|arrival| arrival.key() == key);
-            let same = arrivals.find(|arrival| ContentHash::of(arrival.payload()) == hash);
-            payloads.extend(same.map(Arrival::payload));
-        }
+        payloads.extend(lost);
         if !payloads.is_empty() {
             let hashes = self
                 .ports
@@ -272,11 +265,25 @@ impl Kernel {
         stored.map_err(unavailable)?.map(unpack).transpose()
     }
 
-    fn payload_lost_here(&self, cursor: &SourceCursor, event: &Event) -> Result<bool, KernelError> {
+    /// A repeated delivery restores a missing payload when the cursor and the event share a compartment and an
+    /// arrival for `key` supplies bytes that hash to `event.payload_hash`. The function returns the first matching
+    /// arrival's bytes.
+    fn payload_lost_here<'a>(
+        &self,
+        cursor: &SourceCursor,
+        event: &Event,
+        key: &DeliveryKey,
+        arrivals: &'a [Arrival],
+    ) -> Result<Option<&'a [u8]>, KernelError> {
         let blobs = &self.ports.blob_store;
         let read = blobs.get_within(event.compartment, &event.payload_hash, 0);
-        Ok(matches!(read.map_err(unavailable)?, BoundedBlob::Absent)
-            && cursor.compartment == event.compartment)
+        let absent = matches!(read.map_err(unavailable)?, BoundedBlob::Absent);
+        if !absent || cursor.compartment != event.compartment {
+            return Ok(None);
+        }
+        let mut own = arrivals.iter().filter(|arrival| arrival.key() == key);
+        let same = own.find(|arrival| ContentHash::of(arrival.payload()) == event.payload_hash);
+        Ok(same.map(Arrival::payload))
     }
 
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
