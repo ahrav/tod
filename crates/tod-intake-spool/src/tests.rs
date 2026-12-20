@@ -12756,6 +12756,13 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
             Err(REFUSAL),
             "equal copies whose own checksum differs in its second word alone",
         ),
+        (
+            versioned(made(0), 3_007_001),
+            versioned(made(0), 3_007_001),
+            0,
+            Err(REFUSAL),
+            "equal copies whose version word is 3007001 under a checksum over that word",
+        ),
     ] {
         let mut header = vec![0; 136];
         header[..48].copy_from_slice(&first);
@@ -12835,6 +12842,14 @@ fn unsummed(mut copy: Vec<u8>) -> Vec<u8> {
 
 fn second_word(mut copy: Vec<u8>) -> Vec<u8> {
     copy[44] ^= 1;
+    copy
+}
+
+fn versioned(mut copy: Vec<u8>, version: u32) -> Vec<u8> {
+    copy[..4].copy_from_slice(&version.to_ne_bytes());
+    let (first, second) = summed(cfg!(target_endian = "big"), (0, 0), &copy[..40]);
+    copy[40..44].copy_from_slice(&first.to_ne_bytes());
+    copy[44..48].copy_from_slice(&second.to_ne_bytes());
     copy
 }
 

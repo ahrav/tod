@@ -1282,8 +1282,8 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
-/// `compare` reads the index header's `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28 and `aCksum` at
-/// bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
+/// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
+/// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
 fn compare(
     share: Option<&Share>,
     path: &Path,
@@ -1304,6 +1304,7 @@ fn compare(
     if index[..48] != index[48..96] || index[12] == 0 || own != (word(40), word(44)) {
         return Err(MISMATCH);
     }
+    (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
     if frames == 0 {
         return Ok(());
     }
