@@ -169,7 +169,12 @@ binary's step will meet stores that stand, and this step is the first that chang
 - The log's budget. `open` and `from_connection` refuse a log that holds more than `MAX_FRAMES` frames counted at
   536 bytes behind its 32-byte header, about 143.9 GB. Ahead of the third step's copy, under the write lock,
   `migrate` budgets the step's log as the log's bytes at that moment, a 32-byte header and two frames of the
-  store's page size and their 24-byte headers for each page of the store and one more, and where the budget passes
+  store's page size and their 24-byte headers for each page of the store and one more. An empty layout-1 store
+  runs step 2 in the same transaction. Its starting page count excludes the eight index roots that step creates
+  and the pages that hold the expanded schema. For that layout alone the budget reserves 64 additional frames.
+  At 512-byte pages and UTF-8, a ten-page layout-1 store produced 25 frames against 21 without that reserve.
+  The reopen case checks the combined migration at all eight SQLite page sizes and all three database encodings.
+  Where the budget passes
   the bytes the guard admits it refuses the step with `OpenError::LogBudget`, which names the step, the budget
   and the guard's bytes; the store stays at layout 2 with every byte of its file as it was, and a second `open`
   is refused the same way. Below the budget the step runs as stated above, and the log it leaves passes the guard
@@ -201,8 +206,8 @@ binary's step will meet stores that stand, and this step is the first that chang
   takes them, `open` fails at "run the pending layout steps" ahead of the step's `COMMIT` and the store stays at
   layout 2; the log can already hold frames that the transaction spilled.
 - The fill and the whole step, measured at `cedc726f`, the step and the fill as they land, with the file in the
-  page cache, by `open` of a store of layout 2 built by SQL, three runs each, release build, host load 0.7 to
-  0.9: 15.0 to 15.3 ms at 1,000 small pending events (a file of 389,120 bytes ahead of the step), 559.3 to
+  page cache, by `open` of a store of layout 2 built by SQL, three runs each, release build, host load 0.59 to
+  0.86: 15.0 to 15.3 ms at 1,000 small pending events (a file of 389,120 bytes ahead of the step), 559.3 to
   564.2 ms at 100,000 (32,841,728 bytes) and 2,983 to 2,997 ms over 256 pending events of 1,044,602-byte bodies
   (268,668,928 bytes). The fill reads the index in pages of 64. In the same minutes, on the same stores, the
   build at `e338787e`, whose fill held every pending event's pair ahead of its first write and walked the

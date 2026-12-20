@@ -89,7 +89,7 @@ const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const LOG_HEADER: u64 = 32;
 const FRAME: u64 = 536;
 const BUDGET: &str = "budget the third step's log";
-const PEAK: &str = "SELECT (2 * page_count + 1) * (page_size + 24), secure_delete = 1 OR auto_vacuum <> 0 \
+const PEAK: &str = "SELECT (2 * page_count + 1 + ?1) * (page_size + 24), secure_delete = 1 OR auto_vacuum <> 0 \
     FROM pragma_page_count(), pragma_page_size(), pragma_secure_delete(), pragma_auto_vacuum()";
 #[cfg(test)]
 thread_local! {
@@ -707,7 +707,11 @@ fn validate(
             let (current, meta, schema) = check(guard, steps, main)?;
             let early = filled && meta.layout >= layout::LEAST_POPULATED;
             let peak = early && layout::third_pending(steps, current);
-            let peak = if peak { Some(step_peak(guard)?) } else { None };
+            let peak = if peak {
+                Some(step_peak(guard, current)?)
+            } else {
+                None
+            };
             Ok((current, meta, schema, peak))
         },
     )?;
@@ -827,7 +831,7 @@ fn migrate(
                 }
                 if layout::third_pending(steps, current) {
                     let log = log_len(main).map_err(OpenError::io(BUDGET))?;
-                    step_room(step_peak(guard)?, log)?;
+                    step_room(step_peak(guard, current)?, log)?;
                 }
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             }
@@ -1300,8 +1304,11 @@ fn admitted() -> u64 {
 
 /// `step_peak` returns the third step's peak log size in bytes and whether `secure_delete` equals 1 or
 /// `auto_vacuum` is nonzero.
-fn step_peak(connection: &Connection) -> Result<(u64, bool), OpenError> {
-    let read = connection.query_row(PEAK, [], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)));
+fn step_peak(connection: &Connection, current: usize) -> Result<(u64, bool), OpenError> {
+    let schema_frames = if current == 1 { 64 } else { 0 };
+    let read = connection.query_row(PEAK, [schema_frames], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get(1)?))
+    });
     let (peak, unbudgeted) = read.map_err(OpenError::engine(BUDGET))?;
     Ok((peak.cast_unsigned(), unbudgeted))
 }

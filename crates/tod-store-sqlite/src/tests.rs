@@ -1433,7 +1433,7 @@ mod adapter {
     use rusqlite::Connection;
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::record_store::{
-        CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
+        CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
     };
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
@@ -1790,9 +1790,37 @@ mod adapter {
             (3, 3),
             "the store stands at layout 3"
         );
-        assert!(again.get(&subject(2_000).key()).expect("get").is_some());
+        let last = subject(2_000);
+        assert_eq!(again.get(&last.key()), Ok(Some(Versioned::new(last, 1))));
         drop((store, again));
         remove(&dir);
+    }
+
+    #[test]
+    fn an_empty_layout_one_store_reopens_at_its_migration_budget() {
+        for size in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+            for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+                let dir = layout_subjects(
+                    "budget-empty",
+                    1,
+                    0,
+                    &format!("PRAGMA page_size={size}; PRAGMA encoding='{encoding}';"),
+                );
+                let (peak, _) = crate::step_peak(&connect(&dir), 1).expect("read the budget");
+                crate::FRAMES.with(|bound| bound.set(peak.div_ceil(536)));
+                let held = SqliteStore::open(&dir, clock()).expect("the migration fits");
+                let again = SqliteStore::open(&dir, clock()).map(drop);
+                assert_eq!(
+                    again,
+                    Ok(()),
+                    "{size} bytes, {encoding}: WAL {} bytes, budget {} bytes",
+                    log_bytes(&dir),
+                    peak + 32
+                );
+                drop(held);
+                remove(&dir);
+            }
+        }
     }
 
     #[test]
@@ -1908,7 +1936,8 @@ mod adapter {
         let store = SqliteStore::open(&dir, clock()).expect("the next open takes the log");
         let layout = super::state(&connect(&dir));
         assert_eq!((layout.1, (layout.2).1), (3, 3), "the step ran again");
-        assert!(store.get(&subject(2_000).key()).expect("get").is_some());
+        let last = subject(2_000);
+        assert_eq!(store.get(&last.key()), Ok(Some(Versioned::new(last, 1))));
         drop(store);
         remove(&dir);
     }
@@ -2149,7 +2178,7 @@ mod adapter {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .expect("keep the log at close");
         writer.execute_batch(edit).expect(edit);
-        let peak = "SELECT (2 * page_count + 1) * (page_size + 24) FROM pragma_page_count(), pragma_page_size()";
+        let peak = "SELECT (2 * page_count + 1 + CASE user_version WHEN 1 THEN 64 ELSE 0 END) * (page_size + 24) FROM pragma_page_count(), pragma_page_size(), pragma_user_version()";
         let peak: i64 = writer
             .query_row(peak, [], |row| row.get(0))
             .expect("read the store's pages");
