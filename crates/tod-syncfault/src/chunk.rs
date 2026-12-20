@@ -73,6 +73,41 @@ fn positions(opened: &Opened) -> Option<(u64, u64)> {
     Some((acked.get(), cursor.position.get()))
 }
 
+/// `CHUNK_FIRST` holds the index of the process's first arrival; it defaults to 0.
+fn first() -> usize {
+    let given = std::env::var("CHUNK_FIRST").ok();
+    given.and_then(|text| text.parse().ok()).unwrap_or(0)
+}
+
+fn append(spool: &IntakeSpool, kind: &EventKind, n: usize) -> Result<String, String> {
+    let (key, bytes) = arrival(n);
+    let hash = ContentHash::of(&bytes);
+    let length = bytes.len();
+    let id = DeliveryKey::new(&key).map_err(|error| format!("{error:?}"))?;
+    let arrival = Arrival::new(id, kind.clone(), Vec::new(), bytes);
+    let at = spool.append(&setup::source(), &arrival);
+    let at = at.map_err(|error| format!("append: {error:?}"))?;
+    Ok(format!("A\t{}\t{key}\t{}\t{length}", at.get(), hex(&hash)))
+}
+
+/// `produce` acts as a standalone producer with its own `IntakeSpool` handle.
+fn produce(root: &Path, record: &Path, count: usize) -> Result<(), String> {
+    let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL));
+    let spool = spool.map_err(|error| format!("producer: {error:?}"))?;
+    let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
+    let mut record = OpenOptions::new().create(true).append(true).open(record);
+    for n in first()..first() + count {
+        let line = append(&spool, &kind, n)?;
+        let file = record
+            .as_mut()
+            .map_err(|error| format!("record: {error}"))?;
+        file.write_all(format!("{line}\n").as_bytes())
+            .map_err(|error| format!("record: {error}"))?;
+    }
+    Ok(())
+}
+
 fn numbered() -> usize {
     let Some(shadow) = std::env::var_os("SYNCFAULT_SHADOW") else {
         return 0;
@@ -149,18 +184,11 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
     };
     line(format!("B\t{}", numbered()));
     let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
-    let (mut next, mut finished, mut stood) = (0, 0, positions(&opened));
+    let (mut next, mut finished, mut stood) = (first(), 0, positions(&opened));
     for &batch in batches {
         for _ in 0..batch {
-            let (key, bytes) = arrival(next);
+            line(append(&producer, &kind, next)?);
             next += 1;
-            let hash = ContentHash::of(&bytes);
-            let length = bytes.len();
-            let id = DeliveryKey::new(&key).map_err(|error| format!("{error:?}"))?;
-            let arrival = Arrival::new(id, kind.clone(), Vec::new(), bytes);
-            let at = producer.append(&setup::source(), &arrival);
-            let at = at.map_err(|error| format!("append: {error:?}"))?;
-            line(format!("A\t{}\t{key}\t{}\t{length}", at.get(), hex(&hash)));
         }
         let mut idle = 0;
         while idle < IDLE {
@@ -370,6 +398,10 @@ pub fn run(args: &[&str]) -> ExitCode {
             let batches: Vec<usize> = batches.iter().filter_map(|text| text.parse().ok()).collect();
             serve(&PathBuf::from(root), &PathBuf::from(record), &batches).map(|()| true)
         }
+        ["produce", root, record, count] => {
+            let count = count.parse().unwrap_or(0);
+            produce(&PathBuf::from(root), &PathBuf::from(record), count).map(|()| true)
+        }
         ["image", case, into, mask] if mask.len() == 3 => {
             let into = PathBuf::from(into);
             fresh(&into, "image").map(|()| {
@@ -384,7 +416,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             quiet(&PathBuf::from(root), &times).map(|()| true)
         }
         ["checked", root] => checked(&PathBuf::from(root)).map(|()| true),
-        _ => Err("usage: chunk case DIR | serve ROOT RECORD BATCH.. | image CASE INTO MASK | judge ROOT RECORD | quiet ROOT TIME.. | checked ROOT".to_owned()),
+        _ => Err("usage: chunk case DIR | serve ROOT RECORD BATCH.. | produce ROOT RECORD COUNT | image CASE INTO MASK | judge ROOT RECORD | quiet ROOT TIME.. | checked ROOT".to_owned()),
     };
     match answer {
         Ok(true) => ExitCode::SUCCESS,

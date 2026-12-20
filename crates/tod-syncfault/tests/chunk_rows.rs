@@ -58,6 +58,107 @@ fn judged(dir: &Path, cut: usize) -> Vec<String> {
     MASKS.iter().map(judge).collect()
 }
 
+fn tracked(mut command: Command, case: &Path) -> Command {
+    command
+        .env("LD_PRELOAD", library())
+        .env("SYNCFAULT_SHADOW", case.join("shadow"))
+        .env("SYNCFAULT_EVENTS", "1")
+        .env("SYNCFAULT_KERNEL", "skip")
+        .env("SYNCFAULT_NAMES", "journal");
+    command
+}
+
+fn found(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(inner) = found(&path, name) {
+                return Some(inner);
+            }
+        } else if entry.file_name().to_string_lossy() == name {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// A match means the log holds a frame, the chain covers every frame and the last frame is a commit.
+fn ends_at_a_commit(log: &Path) -> bool {
+    let read = Command::new(EXE).arg("frames").arg(log).output();
+    let text = String::from_utf8_lossy(&read.expect("read the log's frames").stdout).into_owned();
+    let Some(end) = text.lines().find(|line| line.starts_with("END\t")) else {
+        return false;
+    };
+    let counts: Vec<u64> = end
+        .split('\t')
+        .filter_map(|field| field.split_once('=')?.1.parse().ok())
+        .collect();
+    matches!(counts.as_slice(), [frames, chain, commit] if *frames >= 1 && chain == frames && commit == frames)
+}
+
+fn a_producer_ends_ahead_of_its_sync(case: &Path, record: &Path, writes: usize) -> bool {
+    let made = chunk("case", &[case], &[]).status();
+    assert!(made.is_ok_and(|status| status.success()), "make the case");
+    fs::write(record, "").expect("empty the record");
+    let world = case.join("world");
+    let served = tracked(chunk("serve", &[&world, record], &["2"]), case).output();
+    let served = served.expect("run the service's loop");
+    assert!(served.status.success(), "the first start: {served:?}");
+    let produced = tracked(chunk("produce", &[&world, record], &["1"]), case)
+        .env("CHUNK_FIRST", "100")
+        .env("SYNCFAULT_CUT_LOG_WRITES", writes.to_string())
+        .env("SYNCFAULT_CUT_LOG", "spool.db-wal")
+        .status();
+    assert!(produced.is_ok(), "run the producer");
+    let answered = fs::read_to_string(record).is_ok_and(|text| text.contains("\tchunk-100\t"));
+    let log = found(&world, "spool.db-wal");
+    !answered && log.is_some_and(|log| ends_at_a_commit(&log))
+}
+
+#[test]
+fn the_service_keeps_each_accepted_arrival_behind_a_producer_that_a_kill_ended_at_its_commits_sync()
+{
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-dead-producer");
+    fs::create_dir_all(&dir).expect("make the test's directory");
+    let (case, record) = (dir.join("case"), dir.join("record"));
+    let writes = (2..=24).step_by(2);
+    let writes: Vec<usize> = writes
+        .filter(|writes| a_producer_ends_ahead_of_its_sync(&case, &record, *writes))
+        .collect();
+    let [writes] = writes[..] else {
+        panic!("the producer's commit ends ahead of its sync at {writes:?} writes");
+    };
+    for cut in (62..=158).step_by(4).chain((170..=410).step_by(40)) {
+        assert!(a_producer_ends_ahead_of_its_sync(&case, &record, writes));
+        let world = case.join("world");
+        let served = tracked(chunk("serve", &[&world, &record], &["0", "3", "2"]), &case)
+            .env("CHUNK_FIRST", "200")
+            .env("SYNCFAULT_CUT_EVENT", cut.to_string())
+            .output()
+            .expect("run the later start");
+        assert!(served.status.success(), "cut {cut}: {served:?}");
+        for mask in MASKS {
+            let (image, later) = (dir.join("image"), dir.join("record-later"));
+            let built = chunk("image", &[&case, &image], &[mask]).status();
+            assert!(built.is_ok_and(|status| status.success()), "build {mask}");
+            fs::copy(&record, &later).expect("copy the record");
+            let appended = chunk("serve", &[&image, &later], &["2"])
+                .env("LD_PRELOAD", library())
+                .env("SYNCFAULT_UNTRACKED", "skip")
+                .env("CHUNK_FIRST", "300")
+                .status();
+            assert!(appended.is_ok(), "run the start behind the image");
+            let answer = chunk("judge", &[&image, &later], &[])
+                .env("LD_PRELOAD", library())
+                .env("SYNCFAULT_UNTRACKED", "skip")
+                .output()
+                .expect("run the judge");
+            let line = String::from_utf8_lossy(&answer.stdout).trim().to_owned();
+            assert!(line.starts_with("OK\t"), "cut {cut}, image {mask}: {line}");
+        }
+    }
+}
+
 #[test]
 fn the_service_keeps_each_accepted_arrival_and_finished_run_in_the_images_of_a_crash() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-kept");
