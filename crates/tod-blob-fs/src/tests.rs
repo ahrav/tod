@@ -7430,8 +7430,10 @@ mod first_use {
                 let entry = crate::Compartment {
                     connection: Connection::open_in_memory().expect("open a connection"),
                     synced: false,
+                    used: false,
                     page,
                     close: None,
+                    share: None,
                 };
                 assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");
                 assert!(

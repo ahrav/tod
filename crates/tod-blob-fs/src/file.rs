@@ -3,8 +3,9 @@ use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -165,7 +166,9 @@ impl FsBlobStore {
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        self.install(&mut state, compartment, connection, Some(saved))
+        let share = fs::symlink_metadata(self.path(compartment)).ok();
+        let share = share.map(|file| Share::take(&file));
+        self.install(&mut state, compartment, share, connection, Some(saved))
     }
 
     /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside
@@ -233,11 +236,12 @@ impl FsBlobStore {
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
+            let share = Share::take(&file);
             let connection = open_file(&path)?;
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, connection, None)?;
+            self.install(state, compartment, Some(share), connection, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -254,6 +258,7 @@ impl FsBlobStore {
         &self,
         state: &mut State,
         compartment: CompartmentId,
+        share: Option<Share>,
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
@@ -277,8 +282,10 @@ impl FsBlobStore {
             Compartment {
                 connection,
                 synced: false,
+                used: false,
                 page,
                 close: deferred.then_some(close),
+                share,
             },
         );
         Ok(())
@@ -762,4 +769,64 @@ pub(crate) fn scalar<T: FromSql>(
     connection
         .query_row(sql, [], |row| row.get(0))
         .map_err(OpenError::engine(step))
+}
+
+/// `INDEXES` groups live shares by device and inode.
+pub(crate) static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+
+pub(crate) struct Index {
+    pub(crate) file: (u64, u64),
+    pub(crate) shares: usize,
+    pub(crate) descriptor: Option<File>,
+}
+
+pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
+pub(crate) struct Share((u64, u64));
+
+impl Share {
+    pub(crate) fn take(file: &Metadata) -> Self {
+        let key = (file.dev(), file.ino());
+        let mut list = indexes();
+        match list.iter_mut().find(|index| index.file == key) {
+            Some(index) => index.shares += 1,
+            None => list.push(Index {
+                file: key,
+                shares: 1,
+                descriptor: None,
+            }),
+        }
+        Self(key)
+    }
+
+    /// `header` reuses the cached descriptor when its device and inode match the `symlink_metadata` for `index`;
+    /// otherwise it opens `index`.
+    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
+        let mut list = indexes();
+        let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
+        let named = fs::symlink_metadata(index).ok()?;
+        let held = entry.descriptor.as_ref().and_then(|held| held.metadata().ok());
+        if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
+            entry.descriptor = Some(File::open(index).ok()?);
+        }
+        let mut header = [0; 100];
+        let descriptor = entry.descriptor.as_ref()?;
+        descriptor.read_exact_at(&mut header, 0).ok()?;
+        Some(header)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        if let Some(at) = list.iter().position(|index| index.file == self.0) {
+            list[at].shares -= 1;
+            if list[at].shares == 0 {
+                drop(list.swap_remove(at));
+            }
+        }
+    }
 }

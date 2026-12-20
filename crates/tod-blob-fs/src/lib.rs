@@ -310,6 +310,7 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
+    used: bool,
     /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
     /// of 512 bytes.
     page: u64,
@@ -317,6 +318,7 @@ struct Compartment {
     /// nonempty WAL. The first put restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
     /// checkpoint.
     close: Option<bool>,
+    share: Option<file::Share>,
 }
 
 impl std::fmt::Debug for FsBlobStore {
