@@ -2325,17 +2325,18 @@ mod conformance {
     }
 
     mod retrieval {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Weak};
+        use std::sync::{Arc, Mutex, PoisonError, Weak};
 
         use tod_core::identity::Identity;
         use tod_core::ports::record_store::PageLimit;
         use tod_core::ports::retrieval::fixture::{CoverWord, Expect, Set, Stage};
         use tod_core::ports::retrieval::{
-            BindAnswer, BindRequest, Binding, Call, Candidate, Content, Entry, Fault, FindAnswer,
-            FindRequest, Hit, InMemoryRetrieval, Logged, MemoryKey, Operation, Provenance, Query,
-            ReadAnswer, ReadRequest, Retrieval, Revision, SourceName, conformance,
+            BindAnswer, BindRequest, Binding, BindingId, Call, Candidate, Content, Entry, Fault,
+            FindAnswer, FindRequest, Hit, InMemoryRetrieval, Logged, MemoryKey, Operation,
+            Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision, SourceName,
+            conformance,
         };
         use tod_core::records::{
             Authority, Budget, ClaimId, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId,
@@ -2347,7 +2348,15 @@ mod conformance {
         #[test]
         fn in_memory() {
             let set = load();
-            let factory = Scripted::new();
+            let reads = Reads::default();
+            let watched = Arc::clone(&reads);
+            let factory = Scripted::wrapped(|provider, _| {
+                Arc::new(Watched {
+                    provider,
+                    bindings: Mutex::default(),
+                    reads: watched,
+                })
+            });
             assert!(
                 factory.provider.requests().is_empty(),
                 "SP-4 row 1: a new adapter's log is empty"
@@ -2390,7 +2399,65 @@ mod conformance {
             the_log_holds_requests_alone(&set, &log);
             the_set_keeps_its_form(&set);
             every_word_is_used(&set);
+            a_key_reads_equal_in_two_workspaces(&reads);
             the_match_rule_and_the_hook();
+        }
+
+        type Reads = Arc<Mutex<Vec<(ReadRequest, ReadAnswer)>>>;
+
+        struct Watched {
+            provider: Arc<InMemoryRetrieval>,
+            bindings: Mutex<BTreeMap<BindingId, Binding>>,
+            reads: Reads,
+        }
+
+        impl Retrieval for Watched {
+            fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+                let reply = self.provider.bind(request);
+                let answer = reply.clone().accept(&request.call, request.call.deadline);
+                if let Ok(BindAnswer::Bound(offer)) = answer
+                    && let Some(binding) = request.take(offer)
+                {
+                    let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+                    bindings.insert(binding.id().clone(), binding);
+                }
+                reply
+            }
+
+            fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+                self.provider.find(request)
+            }
+
+            fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+                let reply = self.provider.read(request);
+                let bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(binding) = bindings.get(&request.binding)
+                    && let Ok(answer) =
+                        reply
+                            .clone()
+                            .accept(&request.call, request.call.deadline, binding)
+                {
+                    let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+                    reads.push((request.clone(), answer));
+                }
+                reply
+            }
+        }
+
+        fn a_key_reads_equal_in_two_workspaces(reads: &Reads) {
+            let reads = reads.lock().unwrap_or_else(PoisonError::into_inner);
+            let drafts: Vec<&ReadAnswer> = reads
+                .iter()
+                .filter(|(read, _)| read.source.as_str() == "handoffs")
+                .filter(|(read, _)| read.key.as_str() == "draft")
+                .map(|(_, answer)| answer)
+                .collect();
+            assert!(
+                drafts.len() == 4 && drafts[0] == drafts[1] && drafts[2] == drafts[3],
+                "RC-10 row 3: cases/hidden-match.json a-revision-ignores-a-hidden-write: a key with \
+                 equal histories in two workspaces reads equal there, also after a hidden write \
+                 beside it in one of them: {drafts:?}"
+            );
         }
 
         fn the_log_holds_requests_alone(set: &Set, log: &[Logged]) {

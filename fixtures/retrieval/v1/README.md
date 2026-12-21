@@ -112,8 +112,9 @@ its own for each Bind) and C20 (a Read at or after its Find's view). Beside them
 C23: the scripted provider holds no clock and ends bindings at its restart, so no case of this set plays a binding's
 end at its stated time. The scripted provider keeps C16, C18 and C20 and ends no binding at its stated time, and the
 ruling that pins a real provider reads all four against that provider. The suite holds C16 and C20 where one play can show them: no answer's names hold a fixture
-token, a key with equal histories in two workspaces reads equal there also after a hidden write beside it in one of
-them, and a Read after its Find gives content at the Find's revision. The suite cannot tell an opaque text from a
+token, and a Read after its Find gives content at the Find's revision. The case `in_memory` holds over the scripted
+provider that a key with equal histories in two workspaces reads equal there also after a hidden write beside it in
+one of them. The suite cannot tell an opaque text from a
 digest of content.
 
 ### Two choices that stay open
@@ -147,7 +148,7 @@ too.
 | `restart` | state | every binding ends: a request under an earlier binding answers `Ended` |
 | `source_down` | fault | the source's cover is `Unavailable` beside the other sources' hits, and a Read of it is `Unavailable` |
 | `source_part` | fault | the source's cover is `Part`, and its hits are hits of the plain Find at the same limit: the scripted provider searches the first half of the source's plain matches, rounded down, in key order and for `tod` in the order the candidates were sent, and drops the plain Find's hits of the other half |
-| `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that changes what the principal reads, with the freshness `Behind(view)`, so a key that a `delete` or a record the principal does not read took from it answers at its earlier revision until `clear`; a write that changes nothing the principal reads, and a `hide`, move neither the state nor the view |
+| `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that changes what the principal reads, with the freshness `Behind(view)`: the lag serves an earlier revision of a key the principal still reads, marked behind, and never serves a key that the principal's current view hides, so a key that a `delete` or a record the principal does not read took from it gives no hit and reads `Missing` at once; a write that changes nothing the principal reads, and a `hide`, move neither the state nor the view |
 | `hold_reply` | the factory's hook | the factory moves its reading of the clock past the call's deadline inside the next call, so `accept` gives `Late` |
 | `clear` | the end of faults | lifts every fault and the held reply; lifts no state |
 
@@ -163,7 +164,7 @@ passed.
 |---|---|
 | `records.json` | three workspaces of two organizations, `a1` and `a2` of `org-a` and `b1` of `org-b`; the principals `a-user-1` and `a-harness-2` of `a1`, `a-user-2` of `a2` and `b-user-1` of `b1`; the sources `notes`, `decisions` and `handoffs`; the seeded entries; the named candidates |
 | `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended` and of a refusal for the version; a stated lag beside a hidden write and beside a `hide`, and after a `delete` and a record the principal does not read; the scene of two principals bound at once under one session name; a Bind that follows an earlier Bind of the same principal; a Find under a binding for `read` alone; and the candidates' source `tod` down |
-| `cases/hidden-match.json` | the provider's side of shared case 1, the row of a second principal over an entry hidden from it, and the row of a revision beside a hidden write |
+| `cases/hidden-match.json` | the provider's side of shared case 1, the row of a second principal over an entry hidden from it, and the row of a revision beside a hidden write. A revision is compared inside one workspace alone: the first case gives the same Find ahead of and behind the hidden record, and each Read of the third case states its text, revision and provenance in its own workspace |
 | `cases/changed-revision.json` | the provider's side of shared case 2, with and without a project path in the provenance; the row of a Read after its Find; the row of one key in two organizations |
 | `cases/replay-and-fresh.json` | the provider's side of shared case 3 |
 | `cases/faults-and-recovery.json` | the provider's side of shared case 4, in the order timeout, mismatched version, late reply, deletion, restart, outage, recovery |

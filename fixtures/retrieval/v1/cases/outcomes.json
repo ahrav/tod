@@ -307,23 +307,23 @@
     {"id": "lag-after-a-delete", "steps": [
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "s1", "stage": {"delete": {"workspace": "a1", "source": "notes", "key": "style"}}},
-      {"id": "f1", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
       {"id": "s2", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "f2", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "f2", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
       {"id": "s3", "stage": "clear"},
       {"id": "s4", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"content": {"text": "Write short sentences vexaqu7z", "revision": "1", "provenance": "path=/srv/project session=shared-session", "behind": true}}, "rule": "lag-is-stated"},
+      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "absent-reads-missing"},
       {"id": "s5", "stage": "clear"}
     ]},
     {"id": "lag-after-a-narrowing-record", "steps": [
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "s1", "stage": {"record": {"workspace": "a1", "source": "notes", "key": "style", "revision": "2", "text": "Write for the harness alone zorvain3", "readers": ["a-harness-2"], "provenance": "path=/srv/project session=shared-session"}}},
-      {"id": "f1", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
       {"id": "s2", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "f2", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "f2", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
       {"id": "s3", "stage": "clear"},
       {"id": "s4", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"content": {"text": "Write short sentences vexaqu7z", "revision": "1", "provenance": "path=/srv/project session=shared-session", "behind": true}}, "rule": "lag-is-stated"},
+      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
       {"id": "s5", "stage": "clear"}
     ]},
     {"id": "find-under-a-read-binding", "steps": [

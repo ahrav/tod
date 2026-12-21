@@ -528,11 +528,14 @@ impl State {
             .filter_map(move |((workspace, held_in, key), kept)| {
                 let (_, held) = kept.iter().rev().find(|(write, _)| *write <= horizon)?;
                 let (revision, entry) = held.as_ref()?;
+                let (_, newest) = kept.last()?;
+                let reads = |entry: &Entry| entry.readers.contains(&who.principal());
+                let current = newest.as_ref().is_some_and(|(_, newest)| reads(newest));
                 let hidden = self
                     .hidden
                     .contains_key(&(who, source.clone(), key.clone()));
                 let seen = *workspace == who.workspace() && held_in == source && !hidden;
-                (seen && entry.readers.contains(&who.principal())).then_some((key, revision, entry))
+                (seen && current && reads(entry)).then_some((key, revision, entry))
             })
     }
 

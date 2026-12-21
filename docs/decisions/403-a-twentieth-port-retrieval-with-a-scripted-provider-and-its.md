@@ -60,8 +60,12 @@ that numbered every write of a store from one count differed from a second world
 of 12,000 steps of an outside measure, and 0 with a count for each key. It names binding ids from a count over its
 life, states each binding's end as the Bind's deadline plus `InMemoryRetrieval::BINDING_LENGTH_MS`, and ends bindings at `restart`
 alone. Under the stated lag a source answers from its state before the last write that changes what the binding's
-principal reads, and names the view from a count of those writes, so a key that a delete or a record the principal
-does not read took from it answers at its earlier revision, marked behind; a write that changes nothing the principal
+principal reads, and names the view from a count of those writes. The lag serves an earlier revision of a key the
+principal still reads, marked behind, and never serves a key that the principal's current view hides: `State::visible`
+also checks the readers of the key's newest record, so a key that a delete or a record the principal does not read
+took from it gives no hit and reads `Missing` at once. The lead ruled so on finding C28 of review round 1: the
+specification's C10 answers `Missing` for a key whose current revision is hidden, with no exception for a stated lag.
+A write that changes nothing the principal
 reads moves neither the answer nor the view, and a `hide` keeps the writes of the key it hides that came before it.
 
 Its nine controls are six states (`record`, `delete`, `hide`, `take_source`, `set_available`, `restart`) and three
