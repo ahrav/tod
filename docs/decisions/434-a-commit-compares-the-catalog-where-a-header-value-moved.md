@@ -30,8 +30,9 @@ handle with the fault `(Phase::Meta, ErrorClass::Other, 0)`, as before, and a qu
 the count as they stand, since a quarantined handle's commit returns ahead of the transaction. No open, read,
 `now` or checkpoint reads or writes them, so no open takes a pair: the open's checks stand in an earlier
 transaction, behind which a peer may commit. An engine error of either read, or a read that answers no row, is
-a fault at `Phase::Meta`, as an error of the comparison's read is; no case plants one, and the mutation stage
-names its mutant with a case or the reason none can tell it. The `meta` row's read stays in every commit.
+a fault at `Phase::Meta`, as an error of the comparison's read is; the case
+`a_denied_or_ignored_read_of_a_header_value_is_a_fault_at_the_meta_phase` of `tests/put_statements.rs` plants
+each through an authorizer that answers `Deny` or `Ignore`. The `meta` row's read stays in every commit.
 
 ## What the form holds and its window
 
