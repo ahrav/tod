@@ -420,7 +420,7 @@ fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_a_bound() {
                 held = Some((seat, made.expect("a worker id inside its range")));
             }
             if let Some((_, worker)) = held.as_mut() {
-                ctx.pass(Vec::new(), worker);
+                ctx.pass(Vec::new(), None, worker);
             }
             Ok(Did::Acted)
         });

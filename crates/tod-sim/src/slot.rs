@@ -118,9 +118,14 @@ impl SlotContext {
         self.filled.ports.clone()
     }
 
-    pub fn pass(&mut self, due: Vec<CorrelationId>, worker: &mut Worker) -> WorkerPass {
+    pub fn pass(
+        &mut self,
+        due: Vec<CorrelationId>,
+        lease: Option<(TaskId, FencingToken)>,
+        worker: &mut Worker,
+    ) -> WorkerPass {
         let engine = &self.shared.engine;
-        engine.pass(self.slot, PassMark::Start(due));
+        engine.pass(self.slot, PassMark::Start(due, lease));
         let pass = worker.pass();
         let started = pass.did == PassKind::Started;
         let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);

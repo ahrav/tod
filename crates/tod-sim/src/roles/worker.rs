@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tod_core::ports::record_store::{PageLimit, Record};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, Runner, ScriptedPeer};
 use tod_core::records::{
-    CancelRule, CorrelationId, EventId, EventStatus, Key, OperationState, TaskId, TaskState,
-    Timestamp, Trigger, Wait, WaitState, WorkerId,
+    CancelRule, CorrelationId, EventId, EventStatus, FencingToken, Key, OperationState, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
@@ -109,6 +109,8 @@ pub struct Stepper {
     worker: Option<(WorkerId, Worker)>,
     rested: Option<Stamp>,
     seen: BTreeMap<CorrelationId, Timestamp>,
+    /// On `PassKind::Claimed`, `Stepper` records the first `(TaskId, FencingToken)` pair newly held by the worker.
+    lease: Option<(TaskId, FencingToken)>,
 }
 
 impl Stepper {
@@ -119,7 +121,18 @@ impl Stepper {
             worker: None,
             rested: None,
             seen: BTreeMap::new(),
+            lease: None,
         }
+    }
+
+    fn leases(&self, ctx: &SlotContext) -> Vec<(TaskId, FencingToken)> {
+        let world = ctx.world();
+        let rows = self.plan.expected.tasks.iter().filter_map(|planned| {
+            let first = world.unique_event(&planned.rows.first()?.delivery)?;
+            world.task(first.task?)
+        });
+        let held = rows.filter(|task| task.state == TaskState::Running);
+        held.map(|task| (task.id, task.fencing_token)).collect()
     }
 
     fn make(&self, ctx: &SlotContext) -> Option<Worker> {
@@ -190,6 +203,7 @@ impl Role for Stepper {
             };
             ctx.count(witness::MADE);
             self.worker = Some((seat, made));
+            self.lease = None;
         }
         let before = ctx.stamp();
         if self.rested == Some(before) {
@@ -201,10 +215,21 @@ impl Role for Stepper {
             return Ok(Did::Idle);
         }
         let due = self.due(ctx);
+        let ahead = self.leases(ctx);
+        let lease = self.lease;
         let Some((_, worker)) = self.worker.as_mut() else {
             return Ok(Did::Idle);
         };
-        let pass = ctx.pass(due, worker);
+        let pass = ctx.pass(due, lease, worker);
+        self.lease = match pass.did {
+            PassKind::Idle | PassKind::Ended(_) => None,
+            PassKind::Claimed => {
+                let granted = self.leases(ctx);
+                let mut granted = granted.into_iter().filter(|held| !ahead.contains(held));
+                granted.next().filter(|_| granted.next().is_none())
+            }
+            PassKind::Started | PassKind::Quiet | PassKind::Relayed(_) => lease,
+        };
         if pass.renewed {
             ctx.count(witness::RENEWED);
         }

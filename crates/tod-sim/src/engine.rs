@@ -26,7 +26,7 @@ use tod_core::records::{
     CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
     SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_core::verbs::{IntakeHealth, LEASE_TERM_MS, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
@@ -53,6 +53,7 @@ pub const KIND_LIVENESS_CLOCK: u16 = 0x0302;
 
 pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
+pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
 
 pub mod witness;
 
@@ -195,6 +196,9 @@ struct Passing {
     failed_read: bool,
     fresh: bool,
     rounds: u32,
+    faulted: bool,
+    /// The lease's task and token with the least expiry that a renewal at the pass's start time gives.
+    owed: Option<(TaskId, FencingToken, Timestamp)>,
 }
 
 /// The engine's state behind its lock.
@@ -1551,12 +1555,21 @@ impl Engine for Run {
 
     fn pass(&self, slot: SlotId, mark: PassMark) {
         let (started, slack) = match mark {
-            PassMark::Start(due) => {
+            PassMark::Start(due, lease) => {
+                let at = self.world.store_time().as_millis();
+                let owed = lease.and_then(|(task, token)| {
+                    let held = self.world.task(task)?;
+                    let live = held.state == TaskState::Running && held.fencing_token == token;
+                    let expiry = held.lease_expires_at.filter(|_| live)?.as_millis();
+                    let least = Timestamp::from_millis(at.saturating_add(LEASE_TERM_MS));
+                    (at.saturating_add(RENEW_BY_MS) >= expiry).then_some((task, token, least))
+                });
                 let mut core = self.core();
                 core.own.entry(slot).or_default();
                 let outside = core.outside(slot);
                 let pass = Passing {
                     due,
+                    owed,
                     fresh: core.rested.get(&slot) != Some(&(outside, core.phase)),
                     ..Passing::default()
                 };
@@ -1568,6 +1581,12 @@ impl Engine for Run {
         let Some(pass) = self.core().passes.remove(&slot) else {
             return;
         };
+        let renewal = pass.owed.filter(|_| !pass.faulted);
+        let renewal = renewal.and_then(|(task, token, least)| {
+            let held = self.world.task(task)?;
+            let live = held.state == TaskState::Running && held.fencing_token == token;
+            live.then_some((task, held.lease_expires_at, least))
+        });
         let sources = &self.world.fixture().sources;
         let refused_head = sources.iter().any(|held| {
             crate::roles::intake::cursor(&self.world, &held.source)
@@ -1595,6 +1614,18 @@ impl Engine for Run {
                     witness::DUE_TIMED_OUT
                 });
             }
+        }
+        let Some((task, expiry, least)) = renewal else {
+            return;
+        };
+        core.count(witness::RENEWAL);
+        drop(core);
+        if expiry < Some(least) && self.oracle == Oracle::On {
+            let id = FailureId::Clause("renewal.late".to_owned());
+            let detail = format!(
+                "a pass that no fault met left the lease of {task:?} to expire at {expiry:?}, where a renewal at the pass's start gives {least:?}"
+            );
+            self.fail(Failure { id, detail });
         }
     }
 
@@ -1754,6 +1785,9 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        if let Some(pass) = core.passes.get_mut(&slot) {
+            pass.faulted |= answer.grant != Grant::Proceed;
+        }
         if call.method == Method::Read
             && let Some(pass) = core.passes.get_mut(&slot)
         {
