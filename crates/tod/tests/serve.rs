@@ -5596,6 +5596,127 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             "no event holds the delivery"
         );
         drop(records);
+        drop(spool);
+        case.finish();
+    }
+
+    #[test]
+    fn a_check_of_ten_reads_writes_each_tenth_once_and_settles_healthy() {
+        use tod_core::ports::intake::COMMIT_BOUND;
+        let clock = StoreClock::at(START);
+        let case = Case::new("serve-held-tenths");
+        let cursor = admitted(&case, &clock, &cycled(10 * COMMIT_BOUND), &KEYS);
+        assert_eq!(acked(&case).get() + 300, cursor.get(), "a gap of 300");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (layout, log) = (case.layout(), Arc::clone(&seen));
+        let stops = support::stops(move |stop| {
+            if let Stop::Cleared = stop {
+                let status = support::status(&layout);
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(status);
+            }
+        });
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        let starting = |reason| ("starting".to_owned(), reason);
+        let tenths = (0..=10).map(|n| starting(format!("spool-check-{n}-of-10").into()));
+        let mut expected = vec![support::healthy(), starting(serde_json::Value::Null)];
+        expected.extend(tenths);
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen, expected);
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
+        case.finish();
+
+        let names = cycled(COMMIT_BOUND + 2);
+        let case = Case::new("serve-held-tenths-refused");
+        assert_eq!(start(&case), 0);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        support::append(&case.layout(), &names);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &KEYS);
+        put_back(&copies);
+        support::append(&case.layout(), &names[..=COMMIT_BOUND]);
+        support::append(&case.layout(), &["new"]);
+        let gap = stored(&case, &clock).get() - acked(&case).get();
+        assert_eq!(gap, 32, "a second read whose last delivery has no event");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (layout, log) = (case.layout(), Arc::clone(&seen));
+        let stops = support::stops(move |stop| {
+            if let Stop::Cleared = stop {
+                let status = support::status(&layout);
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(status);
+            }
+        });
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        let judged =
+            ["spool-check-0-of-10", "spool-check-9-of-10"].map(|text| starting(text.into()));
+        let mut expected = vec![support::healthy(), starting(serde_json::Value::Null)];
+        expected.extend(judged);
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen, expected, "no progress behind the refused read");
+        let unhealthy = ("unhealthy".to_owned(), serde_json::Value::from("spool"));
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        let observed = |case: &Case, fails: usize| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (layout, log) = (case.layout(), Arc::clone(&seen));
+            let stops = support::stops(move |stop| {
+                if let Stop::Cleared = stop {
+                    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                    log.push(support::status(&layout));
+                    if log.len() == fails {
+                        std::fs::write(layout.health_new(), "planted\n")
+                            .expect("an entry at the temporary name");
+                    }
+                }
+            });
+            let host = support::host(&clock, support::done_at_first_wait(), stops);
+            let code = support::entry(support::line(), case.root(), host);
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            (code, seen)
+        };
+        let below = i64::try_from(stored(&case, &clock).get() - 1).expect("a position");
+        let removed = support::spool_file(&case.layout())
+            .execute("DELETE FROM delivery WHERE position = ?1", [below]);
+        assert_eq!(removed.expect("the delete"), 1, "a row of the second read");
+        expected[0] = unhealthy.clone();
+        let ran = observed(&case, 0);
+        assert_eq!(ran, (1, expected), "no progress behind the failed read");
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        let first = i64::try_from(acked(&case).get() + 1).expect("the first position to read");
+        let removed = support::spool_file(&case.layout())
+            .execute("DELETE FROM delivery WHERE position = ?1", [first]);
+        assert_eq!(removed.expect("the delete"), 1, "a row of the first read");
+        let expected = vec![
+            unhealthy.clone(),
+            starting(serde_json::Value::Null),
+            starting("spool-check-0-of-10".into()),
+        ];
+        assert_eq!(observed(&case, 0), (1, expected), "a failed first read");
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        case.finish();
+
+        let case = Case::new("serve-held-tenths-dropped");
+        let cursor = admitted(&case, &clock, &KEYS, &KEYS);
+        let null = starting(serde_json::Value::Null);
+        let ten = starting("spool-check-10-of-10".into());
+        let expected = vec![support::healthy(), null.clone(), null, ten];
+        let ran = observed(&case, 2);
+        assert_eq!(ran, (0, expected), "the failed write of tenth 0 is dropped");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
         case.finish();
     }
 
