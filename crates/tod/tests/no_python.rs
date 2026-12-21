@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 const ENDINGS: [&str; 4] = [".py", ".pyi", ".pyw", ".ipynb"];
@@ -41,10 +41,24 @@ fn python_in_languages(text: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Rule 4: the first line is `#!/bin/sh` and the text holds at most 20 lines, an unended last line counted.
-fn hook_in_form(text: &[u8]) -> bool {
-    let lines = text.split_inclusive(|&byte| byte == b'\n').count();
-    text.split(|&byte| byte == b'\n').next() == Some(b"#!/bin/sh".as_slice()) && lines <= 20
+/// Rule 4 requires an exact sh header and at most 20 lines, including an unterminated last line.
+fn hook_in_form(head: &[u8], lines: usize) -> bool {
+    matches!(head, b"#!/bin/sh\n" | b"#!/bin/sh") && lines <= 20
+}
+
+/// An invalid header makes the line count irrelevant. For a valid header, 21 means at least 21 lines.
+fn hook_line_count(reader: impl Read, head: &mut Vec<u8>) -> io::Result<usize> {
+    let mut reader = BufReader::new(reader);
+    (&mut reader).take(256).read_until(b'\n', head)?;
+    if !hook_in_form(head, 1) || !head.ends_with(b"\n") {
+        return Ok(1);
+    }
+    for lines in 1..20 {
+        if reader.skip_until(b'\n')? == 0 {
+            return Ok(lines);
+        }
+    }
+    Ok(20 + usize::from(!reader.fill_buf()?.is_empty()))
 }
 
 /// `Listed` represents a non-directory entry returned by `walk`.
@@ -117,48 +131,53 @@ fn report(listed: &[Listed], mut faults: Vec<String>) -> Vec<String> {
         faults.push("languages.toml: no regular file at the root".to_owned());
     }
     for entry in listed {
-        let mut bytes = Vec::with_capacity(256);
-        if entry.regular && !python_by_name(&entry.path) {
-            let whole = entry.path == "languages.toml"
-                || entry.file.file_name() == Some("pre-commit".as_ref());
-            let limit = if whole { u64::MAX } else { 256 };
-            let read = fs::File::open(&entry.file)
-                .and_then(|file| file.take(limit).read_to_end(&mut bytes));
-            if let Err(error) = read {
-                faults.push(format!("{}: cannot be read: {error}", entry.path));
-                continue;
-            }
+        let file = (entry.regular && !python_by_name(&entry.path))
+            .then(|| fs::File::open(&entry.file))
+            .transpose();
+        match file.and_then(|file| faults_of(&entry.path, file)) {
+            Ok(lines) => faults.extend(lines),
+            Err(error) => faults.push(format!("{}: cannot be read: {error}", entry.path)),
         }
-        faults.extend(faults_of(&entry.path, entry.regular.then_some(&bytes)));
     }
     faults
 }
 
-/// The caller supplies `Some(bytes)` for regular files and `None` for other entry kinds.
-fn faults_of(path: &str, content: Option<&[u8]>) -> Vec<String> {
+fn faults_of(path: &str, content: Option<impl Read>) -> io::Result<Vec<String>> {
     if python_by_name(path) {
-        return vec![format!("{path}: a Python file by its name")];
+        return Ok(vec![format!("{path}: a Python file by its name")]);
     }
-    let Some(bytes) = content else {
-        return Vec::new();
+    let Some(mut reader) = content else {
+        return Ok(Vec::new());
+    };
+    let mut bytes = Vec::with_capacity(256);
+    let bad_hook = if path.rsplit('/').next() == Some("pre-commit") {
+        let lines = hook_line_count(reader, &mut bytes)?;
+        !hook_in_form(&bytes, lines)
+    } else {
+        if path == "languages.toml" {
+            reader.read_to_end(&mut bytes)?;
+        } else {
+            reader.take(256).read_to_end(&mut bytes)?;
+        }
+        false
     };
     let mut faults = Vec::new();
     let head = &bytes[..bytes.len().min(256)];
     if python_by_shebang(head.split(|&byte| byte == b'\n').next().unwrap_or_default()) {
         faults.push(format!("{path}: a Python file by its first line"));
     }
-    if path.rsplit('/').next() == Some("pre-commit") && !hook_in_form(bytes) {
+    if bad_hook {
         faults.push(format!("{path}: a hook that is not sh within 20 lines"));
     }
     if path == "languages.toml" {
-        let numbers = python_in_languages(&String::from_utf8_lossy(bytes));
+        let numbers = python_in_languages(&String::from_utf8_lossy(&bytes));
         faults.extend(
             numbers
                 .into_iter()
                 .map(|number| format!("languages.toml: line {number} declares Python")),
         );
     }
-    faults
+    Ok(faults)
 }
 
 #[test]
@@ -237,12 +256,19 @@ fn each_rule_refuses_its_row() {
     ];
     assert_eq!(python_in_languages(&languages.join("\n")), [1, 2, 3, 4, 5]);
     let hook = |first: &str, lines: usize| format!("{first}{}", "\n#".repeat(lines - 1));
-    assert!(!hook_in_form(hook("#!/bin/bash", 2).as_bytes()));
-    assert!(!hook_in_form(hook("#!/bin/sh", 21).as_bytes()));
-    assert!(hook_in_form(hook("#!/bin/sh", 20).as_bytes()));
+    let valid = |s: &str| {
+        faults_of("pre-commit", Some(s.as_bytes()))
+            .unwrap()
+            .is_empty()
+    };
+    assert!(!valid(&hook("#!/bin/bash", 2)));
+    assert!(!valid(&hook("#!/bin/sh", 21)));
+    assert!(valid(&hook("#!/bin/sh", 20)));
     let ended = |lines: usize| format!("#!/bin/sh{}", "\n".repeat(lines));
-    assert!(!hook_in_form(ended(21).as_bytes()));
-    assert!(hook_in_form(ended(20).as_bytes()));
+    assert!(!valid(&ended(21)));
+    assert!(valid(&ended(20)));
+    assert!(valid("#!/bin/sh"));
+    assert!(!valid("#!/bin/sh\r\n"));
     let long = format!("#!/usr/bin/env{}python3", " ".repeat(250));
     type Row<'a> = (&'a str, Option<&'a [u8]>, &'a [&'a str]);
     let entries: [Row; 9] = [
@@ -277,15 +303,56 @@ fn each_rule_refuses_its_row() {
         ("scratch/languages.toml", Some(b"[kinds.python]"), &[]),
     ];
     for (path, content, lines) in entries {
-        assert_eq!(faults_of(path, content), lines, "the faults of {path}");
+        assert_eq!(
+            faults_of(path, content).unwrap(),
+            lines,
+            "the faults of {path}"
+        );
     }
     assert_eq!(
-        faults_of("pre-commit", Some(b"#!/usr/bin/python3")),
+        faults_of("pre-commit", Some(b"#!/usr/bin/python3".as_slice())).unwrap(),
         [
             "pre-commit: a Python file by its first line",
             "pre-commit: a hook that is not sh within 20 lines"
         ]
     );
+    for prefix in ["#!/bin/bash\n".to_owned(), ended(20) + "x"] {
+        let tail = io::repeat(b'x').take(1024 * 1024);
+        let mut reader = prefix.as_bytes().chain(tail);
+        assert_eq!(
+            faults_of("pre-commit", Some(&mut reader)).unwrap(),
+            ["pre-commit: a hook that is not sh within 20 lines"]
+        );
+        assert_eq!(
+            reader.get_ref().1.limit(),
+            1024 * 1024,
+            "read past decisive prefix"
+        );
+    }
+    for (spaces, python) in [(245, true), (246, false)] {
+        let prefix = format!("#!env{}python", " ".repeat(spaces));
+        let reader = prefix.as_bytes().chain(io::repeat(b'x').take(1024 * 1024));
+        let faults = faults_of("pre-commit", Some(reader)).unwrap();
+        assert_eq!(
+            faults.first().unwrap() == "pre-commit: a Python file by its first line",
+            python
+        );
+        assert_eq!(
+            faults.last().unwrap(),
+            "pre-commit: a hook that is not sh within 20 lines"
+        );
+    }
+    for (tail, valid) in [(b"".as_slice(), true), (b"\n", true), (b"\nx", false)] {
+        let prefix = ended(19);
+        let reader = prefix
+            .as_bytes()
+            .chain(io::repeat(b'x').take(1024 * 1024))
+            .chain(tail);
+        assert_eq!(
+            faults_of("pre-commit", Some(reader)).unwrap().is_empty(),
+            valid
+        );
+    }
     assert_eq!(escaped("a\nb\"c.PY".as_ref()), r#"a\nb\"c.PY"#);
     assert!(python_by_name(&escaped("a\nb\"c.PY".as_ref())));
     assert!(left_out("target") && left_out(".git"));
