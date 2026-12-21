@@ -12839,3 +12839,142 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
     case.finish();
     held.finish();
 }
+
+#[test]
+fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_cancelled_by_id() {
+    let label = "stuck";
+    if std::env::var_os("TOD_STUCK_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("stuck-root"), Case::new("stuck-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let shown = |path: &Path| path.display().to_string();
+    let (d, h) = (shown(&data(root)), shown(held.root()));
+    let entry = root.join("var/tod/restoring");
+    let count = knob("TOD_STUCK_COUNT", 40);
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let brief = |read: &Document| {
+        format!(
+            "status={} paused={:?} state={} accepted={:?} pending={:?} leases_held={}",
+            read.status, read.paused, read.state, read.accepted, read.pending, read.leases
+        )
+    };
+    let read = || health_through(&side).map_or_else(|error| error, |read| brief(&read));
+    let pending = || health_through(&side).ok().and_then(|read| read.pending);
+    let process = start(root, &side);
+    let first = burst_of(&side, "first-life", knob("TOD_STUCK_BEFORE", 100), &taken);
+    let rested = comes_inside(Duration::from_secs(120), || at_rest(&side));
+    let paused = word_through(&side, "pause", None).map(|said| said.exit);
+    let held_ids = burst_of(&side, "paused-life", count, &taken);
+    let stood = comes_inside(Duration::from_secs(60), || pending() == Some(count));
+    let ahead = read();
+    ended_by_term(process);
+    let copy = timed_line(&format!("rsync -a {d}/ {h}/tree/"));
+    println!(
+        "{label}: a: a first life of {} keys rested={rested}; a pause {paused:?}; {} keys under it stood \
+         pending={stood}; the document: {ahead}; stopped by SIGTERM; the copy: {copy:?}; logs={:?}",
+        first.len(),
+        held_ids.len(),
+        log_bytes(root)
+    );
+    let retired = held.root().join("retired-data");
+    laid(&entry, "file");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let laying = timed_line(&format!("cp -a {h}/tree {d}"));
+    fs::remove_file(file_ending(&data(root).join("blobs"), ".db-wal")).expect("the log leaves");
+    lifted(&entry);
+    let Up {
+        told, mut tried, ..
+    } = up_over(root, &side);
+    let resumed = word_through(&side, "resume", None).map(|said| (said.exit, said.out));
+    println!(
+        "{label}: b: laid={laying:?}; a start: {told}; a resume through the endpoint: {resumed:?}"
+    );
+    let status = || {
+        let said = word_through(&side, "status", None);
+        said.map(|said| said.out).unwrap_or_default()
+    };
+    let alerts_of = |lines: &[String]| -> Vec<String> {
+        let alerts = lines.iter().filter(|line| line.starts_with("alert "));
+        let named = alerts.map(|line| {
+            let words: Vec<&str> = line.split_whitespace().skip(1).take(2).collect();
+            words.join(" ")
+        });
+        named.collect()
+    };
+    let watch = Duration::from_secs(knob("TOD_STUCK_WATCH_S", 280));
+    let (from, mut next) = (Instant::now(), 0_u64);
+    let mut seen = Vec::<(u64, String)>::new();
+    let mut told_alerts = Vec::<(u64, Vec<String>)>::new();
+    while from.elapsed() < watch {
+        let (at, line) = (from.elapsed().as_secs(), read());
+        if seen.last().is_none_or(|last| last.1 != line) {
+            seen.push((at, line));
+        }
+        if at >= next {
+            next += 30;
+            told_alerts.push((at, alerts_of(&status())));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let last = status();
+    let restarts = last
+        .iter()
+        .filter(|line| line.starts_with("alert kind=restarts "));
+    let ids: Vec<String> = restarts
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix("subject="))
+        })
+        .map(str::to_owned)
+        .collect();
+    println!(
+        "{label}: c: the document by s: {seen:?}; the alerts by s: {told_alerts:?}; the status at the \
+         end: {last:?}"
+    );
+    let mut cancelled = Vec::new();
+    for id in &ids {
+        let said = word_through(&side, "cancel", Some(id));
+        let said = said.map(|said| (said.exit, said.out, said.err));
+        cancelled.push(format!("{id}: {said:?}"));
+    }
+    std::thread::sleep(Duration::from_secs(knob("TOD_STUCK_BEHIND_S", 8)));
+    let (behind, status_behind) = (read(), alerts_of(&status()));
+    let answered =
+        |id: &&String| matches!(side.call(&post("/v1/intake", &event(id))), Ok((202, _)));
+    let repeats = held_ids.iter().filter(answered).count();
+    let rested = comes_inside(Duration::from_secs(40), || at_rest(&side));
+    let (at_the_end, status_at_the_end) = (read(), status());
+    let state = |process: &std::process::Child| support::process_state(process.id());
+    let ended = if tried.process.as_ref().map(state) == Some('Z') {
+        let status = tried
+            .process
+            .take()
+            .and_then(|mut process| process.wait().ok());
+        format!("by itself: {status:?}")
+    } else {
+        tried.stop();
+        "by SIGTERM".to_owned()
+    };
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, state) in open_tasks(root) {
+        *states.entry(state).or_default() += 1;
+    }
+    println!(
+        "{label}: d: the restart alerts named {} tasks; a cancel of each through the endpoint: \
+         {cancelled:?}; the document behind them: {behind}; the alerts behind them: {status_behind:?}; \
+         a repeat of each of the {} keys: answered_202={repeats} rested={rested}; the document: \
+         {at_the_end}; the status: {status_at_the_end:?}; the service ended {ended}; the paused life: \
+         {}; tasks that are not done, by state: {states:?}",
+        ids.len(),
+        held_ids.len(),
+        last_life(root, &held_ids)
+    );
+    fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    case.finish();
+    held.finish();
+}
