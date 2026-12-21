@@ -151,6 +151,7 @@ impl Stepper {
         let runner: Arc<dyn Runner> = Arc::new(runner);
         let page = PageLimit::new(PAGE).expect("a page inside the store's limit");
         let limits = RunLimits::new(TURNS, DEADLINE_MS, page);
+        ctx.scans(source(), PAGE);
         Worker::new(ctx.ports(), runner, vec![source()], limits).ok()
     }
 

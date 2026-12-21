@@ -12,9 +12,9 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, Origin, Position,
-    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, Timestamp, WorkerId,
+    DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
+    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -326,6 +326,18 @@ impl World {
             Record::Task(task) => Some(task),
             _ => None,
         }
+    }
+
+    pub(crate) fn pending_events(&self, source: &SourceId) -> Vec<Event> {
+        let rows = stored(self.host.record_store().scan(RecordKind::Event));
+        let events = rows.into_iter().filter_map(|row| match row.into_record() {
+            Record::Event(event) => Some(event),
+            _ => None,
+        });
+        let pending = events.filter(|event| {
+            event.status == EventStatus::Pending && event.delivery_id.source() == source
+        });
+        pending.collect()
     }
 
     pub(crate) fn unique_event(&self, delivery: &DeliveryId) -> Option<Event> {
