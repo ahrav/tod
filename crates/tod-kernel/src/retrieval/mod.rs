@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use tod_core::identity::Identity;
 use tod_core::ports::record_store::{Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::ports::retrieval::{
-    BindAnswer, BindRequest, Binding, Call, Candidate, Content, Cover, Dropped, FindAnswer,
-    FindRequest, Found, Freshness, Hit, MemoryKey, Operation, Provenance, Query, ReadAnswer,
-    ReadRequest, Refusal, Retrieval, Revision, SessionName, SourceName, VERSION,
+    BindAnswer, BindRequest, Binding, Call, Candidate, Content, Cover, FindAnswer, FindRequest,
+    Found, Freshness, Hit, MemoryKey, Operation, Provenance, Query, ReadAnswer, ReadRequest,
+    Refusal, Retrieval, Revision, SessionName, SourceName, VERSION,
 };
 use tod_core::records::{
     Claim, ClaimState, CompartmentId, CorrelationId, Cost, Key, RunId, Statement, SubjectId, Task,
@@ -319,12 +319,13 @@ impl Retriever {
             (Some(provider), true) => provider,
         };
         let mut rows = Vec::new();
-        let Some(identity) = home_identity(kernel, lease.task, &mut rows)? else {
+        let Some((identity, home)) = home_identity(kernel, lease.task, &mut rows)? else {
             return out.put(asked, GapKind::Denied);
         };
         let mut left = BTreeSet::new();
         for source in asked {
             let kind = match self.list.get(source) {
+                _ if !home && *source != tod => GapKind::Denied,
                 None => GapKind::Rejected,
                 Some(Retention::Transient) => GapKind::Withheld(Retention::Transient),
                 Some(&class) if *source == tod && class != Retention::Durable => {
@@ -344,9 +345,8 @@ impl Retriever {
         if !enabled() {
             return out.put(&left, GapKind::Unavailable(Reason::SwitchedOff));
         }
+        let reach = left.clone();
         let sent = left.remove(&tod);
-        let reach = left.iter().chain(sent.then_some(&tod));
-        let reach = reach.cloned().collect::<BTreeSet<_>>();
         let durable = left
             .iter()
             .any(|source| self.list[source] == Retention::Durable);
@@ -370,7 +370,9 @@ impl Retriever {
             }
             let now = kernel.now()?;
             let changed = rows[0].1 != Some(version) || !kernel.unchanged(&rows[1..])?;
-            if changed && home_identity(kernel, lease.task, &mut rows)? != Some(identity) {
+            let again =
+                |(i, at): (Identity, bool)| i == identity && (at || bind.sources.is_empty());
+            if changed && !home_identity(kernel, lease.task, &mut rows)?.is_some_and(again) {
                 return Ok(Err(GapKind::Denied));
             }
             Ok(Ok(now))
@@ -385,18 +387,16 @@ impl Retriever {
             Err(kind) => return out.put(&reach, kind),
         };
         let Some(binding) = bind.take(offer) else {
-            return out.put(&reach, GapKind::Unavailable(Reason::Dropped));
+            return out.put(&reach, DROPPED);
         };
         let granted = binding.sources();
+        let after = || granted.iter().chain(sent.then_some(&tod));
         out.put(bind.sources.difference(granted), GapKind::Denied)?;
         if (granted.is_empty() && !sent) || !binding.operations().contains(&Operation::Find) {
-            return out.put(granted.iter().chain(sent.then_some(&tod)), GapKind::Denied);
+            return out.put(after(), GapKind::Denied);
         }
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
-            return out.put(
-                granted.iter().chain(sent.then_some(&tod)),
-                GapKind::Rejected,
-            );
+            return out.put(after(), GapKind::Rejected);
         };
         let find = FindRequest {
             call: Call { id, deadline },
@@ -448,9 +448,11 @@ impl Retriever {
             }
         }
         let usable = |source: &SourceName| covered(found.covers.get(source)).0;
+        let read = binding.operations().contains(&Operation::Read);
         for hit in found.hits.iter().cloned() {
             match &hit {
                 Hit::Memory(source, ..) if usable(source) => match self.list[source] {
+                    Retention::Durable if !read => out.put([source], GapKind::Denied)?,
                     Retention::Durable => out.hits.push(hit),
                     class => out.put([source], GapKind::Withheld(class))?,
                 },
@@ -458,7 +460,7 @@ impl Retriever {
                 Hit::Memory(..) | Hit::Record(..) => {}
             }
         }
-        (out.more, out.tod, out.binding) = (found.more, usable(&tod), Some(binding));
+        (out.more, out.tod, out.binding) = (found.more, sent && usable(&tod), Some(binding));
         Ok(())
     }
 
@@ -524,7 +526,8 @@ impl Retriever {
             }
             out.put([&source], kind)?;
         }
-        if gave && home_identity(kernel, lease.task, &mut rows)? != Some(binding.identity()) {
+        let at_home = Some((binding.identity(), true));
+        if gave && home_identity(kernel, lease.task, &mut rows)? != at_home {
             items.clear();
             out.put(binding.sources(), GapKind::Denied)?;
         }
@@ -546,7 +549,7 @@ impl Retriever {
             if self.generation.load(SeqCst) != generation {
                 return Ok(Err(Halt::Call(OFF)));
             }
-            if home_identity(kernel, lease.task, rows)? != Some(binding.identity()) {
+            if home_identity(kernel, lease.task, rows)? != Some((binding.identity(), true)) {
                 return Ok(Err(Halt::Call(GapKind::Denied)));
             }
             if refresh {
@@ -560,9 +563,9 @@ impl Retriever {
             if self.generation.load(SeqCst) != generation {
                 return Ok(Err(Halt::Call(OFF)));
             }
-            let answer = reply.accept(&request.call, kernel.now()?, binding);
-            let kind = match answer {
-                Err(Dropped::Late) => return Ok(Err(Halt::Late)),
+            let now = kernel.now()?;
+            let kind = match reply.accept(&request.call, now, binding) {
+                Err(_) if now > request.call.deadline => return Ok(Err(Halt::Late)),
                 Err(_) => DROPPED,
                 Ok(ReadAnswer::Content(served)) if served.revision != request.expected => DROPPED,
                 Ok(ReadAnswer::Content(served))
@@ -694,10 +697,8 @@ pub fn evidence_turn(
     if evidence.iter().any(|item| now > item.deadline()) {
         return Ok(EvidenceTurn::Expired);
     }
-    let mut append = own.to_vec();
-    evidence
-        .iter()
-        .for_each(|item| append.extend_from_slice(item.bytes()));
+    let parts = evidence.iter().map(Item::bytes);
+    let append = [own].into_iter().chain(parts).collect::<Vec<_>>().concat();
     let outcome = kernel.model_call(lease, run, policy, &append, limit)?;
     Ok(EvidenceTurn::Model(outcome))
 }
@@ -724,7 +725,7 @@ fn home_identity(
     kernel: &Kernel,
     task: TaskId,
     rows: &mut Vec<(Key, Option<u64>)>,
-) -> Result<Option<Identity>, KernelError> {
+) -> Result<Option<(Identity, bool)>, KernelError> {
     let identity = match kernel.identity(task) {
         Ok(identity) => identity,
         Err(KernelError::Denied(DenialKind::Read)) => return Ok(None),
@@ -741,9 +742,8 @@ fn home_identity(
             return Ok(Plan::Retry);
         }
         let reads = chain.is_some_and(|chain| chain_reads(&chain, home));
-        Ok(Plan::Done(
-            (row.compartment == home && reads).then_some(identity),
-        ))
+        let at = row.compartment == home && reads;
+        Ok(Plan::Done(Some((identity, at))))
     })
 }
 

@@ -13,7 +13,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::retrieval::{
-    BindAnswer, BindRequest, Binding, BindingId, Candidate, Content, Entry, FindAnswer,
+    BindAnswer, BindRequest, Binding, BindingId, Candidate, Content, Cover, Entry, FindAnswer,
     FindRequest, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey, Offer, Operation,
     Provenance, ReadAnswer, ReadRequest, Refusal, Reply, Retrieval, Revision, Served, SourceName,
     VERSION,
@@ -69,6 +69,10 @@ pub enum Twist {
     RejectRead,
     Serve(Served),
     OldView(Content),
+    FindOnly,
+    TodCover,
+    ReadVersion,
+    ReadBinding,
 }
 
 #[derive(Default)]
@@ -107,8 +111,13 @@ impl Wrapper {
             | Twist::OtherIdentity(_)
             | Twist::OtherVersion
             | Twist::ReadOnly
+            | Twist::FindOnly
             | Twist::Refuse(_) => "bind",
-            Twist::RejectRead | Twist::Serve(_) | Twist::OldView(_) => "read",
+            Twist::RejectRead
+            | Twist::Serve(_)
+            | Twist::OldView(_)
+            | Twist::ReadVersion
+            | Twist::ReadBinding => "read",
             _ => "find",
         };
         held.twist.take_if(|twist| on(twist) == operation)
@@ -156,6 +165,13 @@ impl Retrieval for Wrapper {
                 let id = BindingId::new("b-none").unwrap();
                 let (none, ends) = (BTreeSet::new(), request.call.deadline);
                 let offer = Offer::new(request, id, VERSION, &none, &request.operations, ends);
+                Some(BindAnswer::Bound(offer.unwrap()))
+            }
+            Twist::FindOnly => {
+                let held = locked(&self.held).binding.clone();
+                let id = held.expect("the provider's own binding").id().clone();
+                let (find, ends) = (BTreeSet::from([Operation::Find]), request.call.deadline);
+                let offer = Offer::new(request, id, VERSION, &request.sources, &find, ends);
                 Some(BindAnswer::Bound(offer.unwrap()))
             }
             twist => unreachable!("{twist:?} twists a Find"),
@@ -212,6 +228,10 @@ impl Retrieval for Wrapper {
                 Twist::AddHit(hit) => found.hits.push(hit.clone()),
                 Twist::Twice => found.hits.push(found.hits[0].clone()),
                 Twist::Unreported(source) => drop(found.covers.remove(source)),
+                Twist::TodCover => {
+                    let whole = Cover::Whole(Freshness::Unstated);
+                    drop(found.covers.insert(SourceName::tod(), whole));
+                }
                 _ => {}
             }
         } else {
@@ -231,8 +251,17 @@ impl Retrieval for Wrapper {
         };
         let binding = locked(&self.held).binding.clone().expect("a taken binding");
         let answer = reply.accept(&request.call, request.call.deadline, &binding);
+        let mut under = (request.binding.clone(), VERSION);
         let answer = match (&twist, answer.expect("the provider's own reply")) {
             (Twist::RejectRead, _) => ReadAnswer::Rejected,
+            (Twist::ReadVersion, answer) => {
+                under.1 = 2;
+                answer
+            }
+            (Twist::ReadBinding, answer) => {
+                under.0 = BindingId::new("b-other").unwrap();
+                answer
+            }
             (Twist::Serve(served), _) => ReadAnswer::Content(served.clone()),
             (Twist::OldView(content), ReadAnswer::Changed(_)) => ReadAnswer::Content(Served {
                 content: content.clone(),
@@ -243,7 +272,7 @@ impl Retrieval for Wrapper {
             (twist, answer) => panic!("{twist:?} over {answer:?}"),
         };
         locked(&self.held).fired.push(twist);
-        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+        Reply::served(request.call.id, under.0, under.1, answer)
     }
 }
 
@@ -568,12 +597,18 @@ impl World {
         let rule = "a call writes trace entries alone";
         assert_eq!(apart(&after), apart(&before), "{rule}");
         let row = |rows: &[Versioned]| rows.iter().find(|row| row.record().key() == task).cloned();
+        assert!(
+            row(&before).is_none() || row(&after).is_some(),
+            "the task row stays"
+        );
         if let (Some(was), Some(now)) = (row(&before), row(&after))
             && was != now
         {
             let raised = match (was.record(), now.record()) {
                 (Record::Task(was), Record::Task(now)) => {
-                    now.exposed >= was.exposed && now.read_private >= was.read_private
+                    now.exposed >= was.exposed
+                        && now.read_private >= was.read_private
+                        && (now.exposed, now.read_private) != (was.exposed, was.read_private)
                 }
                 _ => false,
             };
@@ -893,15 +928,6 @@ impl World {
         (key, version)
     }
 
-    pub fn change<T>(&self, key: &Key, change: impl FnOnce(&mut Claim) -> T) -> T {
-        let Record::Claim(mut claim) = self.rig.row(key).into_record() else {
-            panic!("a claim")
-        };
-        let value = change(&mut claim);
-        self.rig.put(Record::Claim(claim));
-        value
-    }
-
     pub fn about(&self, subject: SubjectId, sources: &[&str], limit: usize) -> GatherQuery {
         let sources = sources.iter().map(|source| name(source)).collect();
         GatherQuery::new(TOKEN, limit, 10_000, sources, None, Some(subject)).unwrap()
@@ -918,16 +944,5 @@ pub fn record_item((key, version): &(Key, u64), text: &str) -> Item {
         version: *version,
         statement: Statement::new(text).unwrap(),
         deadline: Timestamp::from_millis(START + 10_000),
-    }
-}
-
-impl World {
-    pub fn writing(&self, step: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
-        let (start, hand) = (self.start(), self.hand());
-        move || {
-            start();
-            step();
-            hand();
-        }
     }
 }

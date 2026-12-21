@@ -32,13 +32,18 @@ nothing more. Facts only rise, and the gate's read is not changed.
 
 ## Two places where the specification leaves a reading
 
-- A task whose identity derives but whose compartment is not its workspace's home compartment sends no Bind
-  and no Find: every asked source and Tod's source hold `Denied`, and the fallback serves the kept claims
-  through the gate. The binding would name an identity that the home-compartment rule refused, and limit L7
-  offers such a task no portable memory.
-- The candidates of a Find are the claims the walk kept. A claim revoked between the walk and the Find, for
-  example while the Bind is out, still goes out as a candidate in that Find; the reread after the Find keeps it
-  out of the result.
+- A task whose identity derives but whose compartment is not its workspace's home compartment, or whose chain
+  does not read that compartment, is offered no provider source: each asked provider source holds `Denied` and no
+  request names it (the companion's step 4.4, limit L7). The rule covers provider sources alone, so Tod's
+  candidates still go through the class check of step 4.5: under a `Durable` entry `tod` a Bind that names no
+  source and the operation find, and a Find that carries the candidates, rank them. Where a Bind names no source,
+  the judgement behind it and behind its Find compares the identity alone.
+- The candidates of a Find are the claims the walk kept, with the statement and the version that the gate served
+  in the walk. A claim revoked, rewritten or disputed between its gate read in the walk and the Find, while the
+  rest of the walk runs or while the Bind is out, still goes out as a candidate in that Find; the reread after the
+  Find keeps it out of the result with `Denied` or `Stale`. The window runs from the claim's gate read in the walk
+  to the provider's receipt of the Find: the walk is bounded by its 64 kept claims and the gate reads they take,
+  and the Bind by the call's deadline, behind which its reply is dropped and no Find follows.
 
 ## What a Partial hands on behind a Read
 
@@ -53,14 +58,21 @@ Evidence that the call built stays in the result behind every answer of a Read b
 - Where a check ahead of a Read fails on the identity or on the home-compartment rule, no memory item of the call
   is handed on, no further Read is sent, and each provider source that the Find asked holds `Denied`.
 - Where a Read of the call gave content, the consumer derives the identity and judges the home-compartment rule
-  once more ahead of the result; where one fails, the result is as for a check that fails ahead of a Read. This
-  costs one more read of the task row and its chain for a call that read content. A move behind that last check
-  is not seen by this call.
-- A reading of the clock that drops a Read's reply as late allows no further provider call, and each source that
-  holds a selected key not read holds `Unavailable`, dropped.
+  once more ahead of the result; where one fails, the result is as for a check that fails ahead of a Read. The
+  check is `Kernel::identity` and the rule's own attempt, each of which reads the task row and each scope of its
+  chain and then reads them again to compare versions: an uncontended check makes four gets of the task row and
+  of each scope of the chain, and a row that moves adds a pass of the attempt loop. The same check runs ahead of
+  every Read and every refresh. A move behind the last check is not seen by this call.
 
 Behind `Ended` at a Read no further request is sent, each provider source that the Find asked holds `Unavailable`,
 ended, and the evidence built before that Read stays: an ended binding says that the binding's time ran out.
+
+A reading of the clock behind a Read that stands past the call's deadline allows no further provider call,
+whatever `accept` answered: each source that holds a selected key not read holds `Unavailable`, dropped, a source
+already denied at a Read keeps its one gap, and the evidence built before that Read stays in the result.
+
+A binding that grants Find and not Read serves no memory: each durable source with a usable hit holds `Denied`,
+and no Read is sent. A reference-only source keeps its gap `Withheld` whatever the binding grants.
 
 Tod's own records are handed on in each of these. Each Tod key of the result is served by `Kernel::read` again
 after the last Read, so the gate judges it by the authority that stands at that moment: where a hook moved the
@@ -76,3 +88,26 @@ The consumer stores no content. A turn that takes a memory as evidence passes it
 which puts the appended part as a blob of the task row's compartment. Tod's stored copy of a memory therefore
 follows the task's compartment and not the provider's readers: a task whose chain reads that compartment can
 reach the copy though the provider hides the entry from its principal (limit L13).
+
+## What this file replaces
+
+This file and `405-evidence-is-priced-inside-the-turn-s-quote-and-expires-at-it.md` replace four sentences of
+ticket 404's decisions, since gather whole gives the query a subject, the result a fallback and the call its
+Reads and rereads. The rest of those files stands.
+
+- `404-the-retrieval-consumer-stands-beside-the-kernel-behind-the-f.md`, "at least one asked source": a query
+  names at least one asked source or a subject, since the kept claims of a subject are candidates without a
+  provider source.
+- The same file, "`more` is false in a result that used no Find reply": `more` is the Find's own value, and it is
+  also true where the fallback ran and more candidates were kept than the limit.
+- `404-a-retrieval-gap-is-a-trace-entry-of-the-label-retrieval-gap.md`, the cause "holds a record hit" of
+  `Unavailable(Dropped)`: a record hit drops the reply where its key and version are no candidate of this Find
+  or where it repeats one. A hit that matches is used only behind a usable cover of Tod's source and a gated
+  reread.
+- The same file, "A gap other than `Part` ends the source's way": a source holds a set of distinct gaps. Tod's
+  source can hold the gap of its cover beside `Denied` or `Stale` from a reread, and a provider source the gap of
+  its cover beside the gaps its Reads give. A `Denied` Read still ends further requests for that source.
+
+The 404 table has no row for a Read or a reread. A Read gives `Missing`, `Denied`, `Unavailable(Unavailable)` or
+`Rejected` as its answer says, `Stale` for a view that is behind or a second `Changed`, `Unavailable(Dropped)` for
+a dropped or late reply and `Unavailable(Ended)` for `Ended`. A reread of a Tod key gives `Denied` or `Stale`.
