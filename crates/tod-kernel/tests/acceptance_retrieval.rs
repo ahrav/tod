@@ -4335,12 +4335,18 @@ fn recovery_and_rollback_body(defect: bool) {
         .iter()
         .map(|call| call.verb)
         .collect();
-    let receipt = world.rig.ports.destination().writes(&tracker())[0]
-        .receipt()
-        .clone();
+    let write = world.rig.ports.destination().writes(&tracker())[0].clone();
     assert_eq!(
-        (verbs, world.rig.operation(operation).receipt),
-        (vec!["deliver", "lookup"], Some(receipt)),
+        (
+            verbs,
+            world.rig.operation(operation).receipt,
+            write.payload()
+        ),
+        (
+            vec!["deliver", "lookup"],
+            Some(write.receipt().clone()),
+            &payload[..]
+        ),
         "row 5: the further worker looks the write up and keeps its receipt"
     );
     if defect {
@@ -4371,9 +4377,13 @@ fn recovery_and_rollback_body(defect: bool) {
             "a call writes one gap entry for each Partial and nothing else"
         );
         let payloads = &stored[stored.len() - gap..];
+        let task = world.rig.task(world.lease.task).0.compartment;
+        let clean = |(at, bytes): &(CompartmentId, Vec<u8>)| {
+            *at == task && !holds(bytes, TOKEN) && !holds(bytes, "/srv/")
+        };
         assert!(
-            payloads.iter().all(|(_, bytes)| !holds(bytes, TOKEN)),
-            "a gap payload holds no byte of a reply"
+            payloads.iter().all(clean),
+            "a gap payload stands in the task's compartment and holds no byte of a reply"
         );
         result
     };
