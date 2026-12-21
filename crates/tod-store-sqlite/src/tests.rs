@@ -10183,7 +10183,10 @@ mod directory_sync {
             fs::create_dir(&dir).expect("make the store directory");
             let main = dir.join(FILE_NAME);
             File::create(&main).expect("make the store file");
-            fs::write(log(&dir), [1; 64]).expect("make the log");
+            let mut made = [1; 64];
+            made[24..28].fill(0x0c);
+            made[28..32].fill(0x14);
+            fs::write(log(&dir), made).expect("make the log");
             let file = File::open(log(&dir)).expect("open the log");
             let syncs = std::cell::Cell::new(0);
             let sync = |_: &File| {
@@ -10280,6 +10283,7 @@ mod directory_sync {
             ] {
                 let mut bytes = [0; 64];
                 bytes[..4].copy_from_slice(&first);
+                bytes[24..32].copy_from_slice(&[0, 0, 0, 5, 0, 0, 0, 8]);
                 bytes[32..36].copy_from_slice(&first.map(|byte| byte * 2));
                 bytes[40..56].fill(0xff);
                 bytes[56..60].copy_from_slice(&first.map(|byte| byte * 3));

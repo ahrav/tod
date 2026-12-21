@@ -3073,7 +3073,10 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
         OpenError::JournalMode
     );
     let log = dir.join(format!("{FILE_NAME}-wal"));
-    fs::write(&log, vec![7_u8; 4096]).expect("write a log with no valid frame");
+    let mut made = vec![7_u8; 4096];
+    made[24..28].fill(0x54);
+    made[28..32].fill(0x8c);
+    fs::write(&log, made).expect("write a log with no valid frame");
     fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600");
     drop(SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode"));
     assert!(!log.exists(), "the sole connection's close removes the log");
@@ -3106,7 +3109,10 @@ fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call(
         "a rollback-mode header"
     );
     let dir = case.store("store");
-    store_beside_log(&dir, &base, 0, &[7_u8; 4096]);
+    let mut made = [7_u8; 4096];
+    made[24..28].fill(0x54);
+    made[28..32].fill(0x8c);
+    store_beside_log(&dir, &base, 0, &made);
     let log = dir.join(format!("{FILE_NAME}-wal"));
     let first =
         SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode");

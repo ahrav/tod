@@ -12677,7 +12677,10 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
     let file = case.database(case.path().join("made.db"));
     std::fs::write(&file, b"made").expect("write the made file");
     let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
-    std::fs::write(&log, vec![5; 32 + 4_120]).expect("write a log of one frame");
+    let mut planted = vec![5; 32 + 4_120];
+    planted[24..28].fill(0x3c);
+    planted[28..32].fill(0x64);
+    std::fs::write(&log, &planted).expect("write a log of one frame");
     let share = super::Share::take(&file).expect("a share of the made file");
     let descriptor = File::options().read(true).write(true).open(&log);
     let descriptor = descriptor.expect("open the log");
@@ -12778,7 +12781,7 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
                 positioned(),
                 std::fs::read(&log).expect("read the log")
             ),
-            (answer, 0, vec![], vec![5; 32 + 4_120]),
+            (answer, 0, vec![], planted.clone()),
             "{leg}: the answer, with no sync, no positioned call of the log and the log's bytes unchanged"
         );
     }
