@@ -321,6 +321,48 @@ fn word(logged: &Logged) -> &'static str {
     }
 }
 
+#[track_caller]
+fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
+    for old in before
+        .iter()
+        .filter(|row| matches!(row.record(), Record::TraceEntry(_)))
+    {
+        assert!(
+            after.contains(old),
+            "the call preserves each old trace and its version: {old:?}"
+        );
+    }
+    after
+        .iter()
+        .filter_map(|row| match row.record() {
+            Record::TraceEntry(entry) if !before.contains(row) => Some(entry.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn old_trace() -> Versioned {
+    let world = World::new();
+    snapshot(world.rig.observer())
+        .into_iter()
+        .find(|row| matches!(row.record(), Record::TraceEntry(_)))
+        .expect("an existing trace")
+}
+
+#[test]
+#[should_panic(expected = "the call preserves each old trace and its version")]
+fn snapshot_comparison_rejects_a_missing_old_trace() {
+    added_traces(&[old_trace()], &[]);
+}
+
+#[test]
+#[should_panic(expected = "the call preserves each old trace and its version")]
+fn snapshot_comparison_rejects_a_changed_trace_version() {
+    let old = old_trace();
+    let rewritten = Versioned::new(old.record().clone(), old.version() + 1);
+    added_traces(&[old], &[rewritten]);
+}
+
 impl World {
     /// `on_call` runs `step` once, inside the first call of `operation`, and counts that run.
     pub fn on_call(
@@ -426,13 +468,7 @@ impl World {
             (models, sends),
             "{rule}"
         );
-        let mut entries = self.rig.trace_entries();
-        let old = |entry: &TraceEntry| {
-            let at =
-                |row: &Versioned| matches!(row.record(), Record::TraceEntry(held) if held == entry);
-            before.iter().any(at)
-        };
-        entries.retain(|entry| !old(entry));
+        let entries = added_traces(&before, &after);
         let partial = matches!(result, Ok(Gathered::Partial { .. }));
         assert_eq!(
             entries.len(),

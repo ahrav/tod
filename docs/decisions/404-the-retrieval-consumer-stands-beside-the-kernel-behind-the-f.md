@@ -3,8 +3,8 @@ Area: Kernel verbs
 
 Ticket 404 is the third pull request of the first retrieval contract. It adds the consumer of the port
 `Retrieval` in `crates/tod-kernel/src/retrieval/mod.rs`, compiled only where the kernel's Cargo feature
-`retrieval` is on. The feature is `retrieval = []` in the kernel's manifest; a command line and the
-`required-features` line of the test target `retrieval` enable it, and no `default` list, dependency line or
+`retrieval` is on. The feature is `retrieval = []` in the kernel's manifest. The command line enables it;
+`required-features` skips the test target `retrieval` unless the feature is enabled. No `default` list, dependency line or
 dev-dependency line of any manifest names it. Every default build, every bench and the workspace run compile no
 line of the module.
 
@@ -14,9 +14,9 @@ line of the module.
 class for each (`Durable`, `ReferenceOnly`, `Transient`), and a switch. `Retriever::new` builds the switch off,
 `enable` turns it on and `disable` turns it off, both through `&self`, so a provider's hook can turn it off while a
 call is out. No code under `crates/` outside the tests calls `enable`. A restart builds a new `Retriever`, which
-starts off whatever the old one was. A `disable` takes effect at the call's next judgement of the switch: at the
-start, ahead of the Bind and after each provider call. A Bind or a Find already past its last judgement still
-leaves the host, and its reply is dropped with the reason switched off.
+starts off whatever the old one was. A call records the enabled generation before reading the identity.
+Disabling ends that generation. The checks before Bind and after each provider call reject an ended generation,
+even if the host has enabled retrieval again. A request past its last check can still leave the host.
 
 The switch and the host's list are one process's state (limit L9). A second process that lists a source under
 another class asks that source under that class, and one list for every worker is the wiring's duty; no binary
@@ -29,7 +29,10 @@ wires the port in this increment.
 the store's clock. It then judges, in this order, the provider, the switch, `Kernel::identity` for the lease's
 task, the home-compartment rule, and the host's list with its class, and sends at most one Bind and one Find,
 each under a request id minted as the kernel mints its ids. After each provider call returns it reads the store's
-clock once and judges the lease, the switch, `accept` and then the outcome. A binding is taken only through
+clock once after checking the lease and switch. It checks the task and scope versions of the home read and
+resolves the current grant again if a version changed. Loss of the grant or a different identity gives `Denied`;
+the consumer sends no Find after that answer to Bind and uses no keys after that answer to Find. It then judges
+`accept` and the outcome. A binding is taken only through
 `BindRequest::take`. A binding that grants no Find, as one whose operations hold Read alone, gives `Denied` on
 each source it granted and sends no Find; the companion's forms name no gap for that case, and this ticket adds
 it. In this form an item is a ranked hit of a durable provider source (its source, key and

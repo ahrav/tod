@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use tod_core::identity::Identity;
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::retrieval::{
-    BindAnswer, BindRequest, Call, Cover, Dropped, FindAnswer, FindRequest, Found, Freshness, Hit,
+    BindAnswer, BindRequest, Call, Cover, FindAnswer, FindRequest, Found, Freshness, Hit,
     MemoryKey, Operation, Query, Refusal, Retrieval, Revision, SessionName, SourceName, VERSION,
 };
 use tod_core::records::{
@@ -141,7 +141,7 @@ impl Gathered {
 pub struct Retriever {
     provider: Option<Arc<dyn Retrieval>>,
     list: BTreeMap<SourceName, Retention>,
-    on: AtomicBool,
+    generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -158,11 +158,9 @@ impl Out {
         sources: impl IntoIterator<Item = &'a SourceName>,
         kind: GapKind,
     ) -> Result<(), KernelError> {
-        let gaps = sources
-            .into_iter()
-            .cloned()
-            .map(|source| Gap { source, kind });
-        self.gaps.extend(gaps);
+        for source in sources.into_iter().cloned() {
+            self.gaps.insert(Gap { source, kind });
+        }
         Ok(())
     }
 }
@@ -173,20 +171,20 @@ impl Retriever {
         provider: Option<Arc<dyn Retrieval>>,
         list: BTreeMap<SourceName, Retention>,
     ) -> Self {
-        let on = AtomicBool::new(false);
-        Self { provider, list, on }
+        Self {
+            provider,
+            list,
+            generation: AtomicU64::new(0),
+        }
     }
 
     pub fn enable(&self) {
-        self.on.store(true, Ordering::SeqCst);
+        self.generation.fetch_or(1, SeqCst);
     }
 
     pub fn disable(&self) {
-        self.on.store(false, Ordering::SeqCst);
-    }
-
-    fn on(&self) -> bool {
-        self.on.load(Ordering::SeqCst)
+        self.generation
+            .update(SeqCst, SeqCst, |n| n.wrapping_add(n & 1));
     }
 
     pub fn gather(
@@ -213,11 +211,8 @@ impl Retriever {
         let cost = Cost::from_billionths(0);
         let context = TraceContext::new(task.id, run, cost, task.scope, task.compartment);
         let kind = TraceKind::new("retrieval-gap").expect("a well-formed label");
-        kernel.record_trace(
-            &context,
-            kind,
-            TracePayload::Bytes(payload(out.bound, &gaps)),
-        )?;
+        let payload = TracePayload::Bytes(payload(out.bound, &gaps));
+        kernel.record_trace(&context, kind, payload)?;
         Ok(Gathered::Partial { items, more, gaps })
     }
 
@@ -230,12 +225,15 @@ impl Retriever {
         out: &mut Out,
     ) -> Result<(), KernelError> {
         let asked = &query.sources;
-        let provider = match (&self.provider, self.on()) {
+        let generation = self.generation.load(SeqCst);
+        let enabled = || self.generation.load(SeqCst) == generation;
+        let provider = match (&self.provider, generation & 1 != 0) {
             (None, _) => return out.put(asked, GapKind::Unavailable(Reason::Absent)),
             (Some(_), false) => return out.put(asked, GapKind::Unavailable(Reason::SwitchedOff)),
             (Some(provider), true) => provider,
         };
-        let Some(identity) = home_identity(kernel, lease.task)? else {
+        let mut rows = Vec::new();
+        let Some(identity) = home_identity(kernel, lease.task, &mut rows)? else {
             return out.put(asked, GapKind::Denied);
         };
         let mut left = BTreeSet::new();
@@ -254,7 +252,7 @@ impl Retriever {
             return Ok(());
         }
         kernel.running(lease)?;
-        if !self.on() {
+        if !enabled() {
             return out.put(&left, GapKind::Unavailable(Reason::SwitchedOff));
         }
         let durable = left
@@ -273,14 +271,26 @@ impl Retriever {
             versions: BTreeSet::from([VERSION]),
         };
         out.bound = Some(identity);
+        let mut judged = || -> Result<Result<Timestamp, GapKind>, KernelError> {
+            let (_, version) = kernel.running(lease)?;
+            if !enabled() {
+                return Ok(Err(GapKind::Unavailable(Reason::SwitchedOff)));
+            }
+            let now = kernel.now()?;
+            let changed = rows[0].1 != Some(version) || !kernel.unchanged(&rows[1..])?;
+            if changed && home_identity(kernel, lease.task, &mut rows)? != Some(identity) {
+                return Ok(Err(GapKind::Denied));
+            }
+            Ok(Ok(now))
+        };
+        let dropped = |_| GapKind::Unavailable(Reason::Dropped);
         let reply = provider.bind(&bind);
-        let accept = |now| reply.accept(&bind.call, now);
-        let offer = match self.judged(kernel, lease, accept)? {
+        let offer = match judged()?.and_then(|now| reply.accept(&bind.call, now).map_err(dropped)) {
             Ok(BindAnswer::Bound(offer)) => offer,
             Ok(BindAnswer::Refused(refusal)) => {
                 return out.put(&bind.sources, refused(&refusal));
             }
-            Err(reason) => return out.put(&bind.sources, GapKind::Unavailable(reason)),
+            Err(kind) => return out.put(&bind.sources, kind),
         };
         let Some(binding) = bind.take(offer) else {
             return out.put(&bind.sources, GapKind::Unavailable(Reason::Dropped));
@@ -302,29 +312,16 @@ impl Retriever {
             limit: query.limit,
         };
         let reply = provider.find(&find);
-        let accept = |now| reply.accept(&find.call, now, &binding);
-        let kind = match self.judged(kernel, lease, accept)? {
+        let kind = match judged()?
+            .and_then(|now| reply.accept(&find.call, now, &binding).map_err(dropped))
+        {
             Ok(FindAnswer::Found(found)) => return self.found(&find, found, out),
             Ok(FindAnswer::Unavailable) => GapKind::Unavailable(Reason::Unavailable),
             Ok(FindAnswer::Ended) => GapKind::Unavailable(Reason::Ended),
             Ok(FindAnswer::Rejected) => GapKind::Rejected,
-            Err(reason) => GapKind::Unavailable(reason),
+            Err(kind) => kind,
         };
         out.put(&find.sources, kind)
-    }
-
-    fn judged<T>(
-        &self,
-        kernel: &Kernel,
-        lease: &Lease,
-        accept: impl FnOnce(Timestamp) -> Result<T, Dropped>,
-    ) -> Result<Result<T, Reason>, KernelError> {
-        let now = kernel.now()?;
-        kernel.running(lease)?;
-        if !self.on() {
-            return Ok(Err(Reason::SwitchedOff));
-        }
-        Ok(accept(now).map_err(|_| Reason::Dropped))
     }
 
     fn found(&self, request: &FindRequest, found: Found, out: &mut Out) -> Result<(), KernelError> {
@@ -339,19 +336,15 @@ impl Retriever {
         if !kept {
             return out.put(&request.sources, GapKind::Unavailable(Reason::Dropped));
         }
-        let mut usable = BTreeSet::new();
         for source in &request.sources {
-            let (used, lack) = covered(found.covers.get(source));
-            if used {
-                usable.insert(source);
-            }
+            let (_, lack) = covered(found.covers.get(source));
             if let Some(kind) = lack {
                 out.put([source], kind)?;
             }
         }
         for hit in found.hits {
             if let Hit::Memory(source, key, revision) = hit
-                && usable.contains(&source)
+                && covered(found.covers.get(&source)).0
             {
                 match self.list[&source] {
                     Retention::Durable => out.items.push(Item {
@@ -387,7 +380,11 @@ const fn refused(refusal: &Refusal) -> GapKind {
     }
 }
 
-fn home_identity(kernel: &Kernel, task: TaskId) -> Result<Option<Identity>, KernelError> {
+fn home_identity(
+    kernel: &Kernel,
+    task: TaskId,
+    rows: &mut Vec<(Key, Option<u64>)>,
+) -> Result<Option<Identity>, KernelError> {
     let identity = match kernel.identity(task) {
         Ok(identity) => identity,
         Err(KernelError::Denied(DenialKind::Read)) => return Ok(None),
@@ -397,9 +394,10 @@ fn home_identity(kernel: &Kernel, task: TaskId) -> Result<Option<Identity>, Kern
     kernel.attempt(|| {
         let key = Key::Task(task);
         let (row, version) = kernel.fetch::<Task>(key.clone())?;
-        let mut rows = vec![(key, Some(version))];
-        let chain = kernel.scope_chain(row.scope, &mut rows)?;
-        if !kernel.unchanged(&rows)? {
+        rows.clear();
+        rows.push((key, Some(version)));
+        let chain = kernel.scope_chain(row.scope, rows)?;
+        if !kernel.unchanged(rows)? {
             return Ok(Plan::Retry);
         }
         let reads = chain.is_some_and(|chain| chain_reads(&chain, home));

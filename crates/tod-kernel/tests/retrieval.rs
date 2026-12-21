@@ -174,6 +174,59 @@ fn a_disable_inside_a_call_drops_the_reply_and_no_key_of_it_stands() {
 }
 
 #[test]
+fn reenable_only_admits_new_calls() {
+    for operation in ["bind", "find"] {
+        let world = World::new();
+        let retriever = std::sync::Arc::new(world.on());
+        let held = retriever.clone();
+        world.on_call(operation, move || {
+            held.disable();
+            held.enable();
+        });
+        let query = world.query(&["memo"]);
+        assert_eq!(
+            world.call(&retriever, &query).result,
+            Ok(lacking(&[("memo", OFF)]))
+        );
+        assert!(
+            world
+                .call(&retriever, &query)
+                .result
+                .unwrap()
+                .whole()
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn authority_is_current_after_each_provider_call() {
+    for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
+        let world = World::new();
+        let rig = &world.rig;
+        let denied = rig.scope_record(rig.scope, None, &[]);
+        let revoke = support::peer_put(rig, Record::Scope(denied));
+        world.on_call(operation, world.peer(revoke));
+        let called = world.call(&world.on(), &world.query(&["memo"]));
+        assert_eq!(called.result, Ok(lacking(&[("memo", GapKind::Denied)])));
+        assert_eq!(world.logged(), logged);
+    }
+}
+
+#[test]
+fn a_cancelled_lease_takes_precedence_over_a_clock_fault() {
+    let world = World::new();
+    let (cancel, store) = (world.cancel(), world.store.clone());
+    world.on_call("bind", move || {
+        cancel();
+        store.fail_next_clock(tod_core::port_error::PortErrorKind::Unavailable);
+    });
+    let called = world.call(&world.on(), &world.query(&["memo"]));
+    assert_eq!(called.result, Err(KernelError::TaskCancelled));
+    assert_eq!(world.logged(), ["bind"]);
+}
+
+#[test]
 fn a_disable_while_the_identity_is_read_sends_no_bind() {
     let world = World::new();
     let retriever = std::sync::Arc::new(world.on());
@@ -795,6 +848,76 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         context,
         (task.scope, task.compartment, 0, &Cause::Unrecorded)
     );
+}
+
+#[test]
+fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
+    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::records::{
+        Budget, Cost, EffectKind, InstructionVersion, ModelVersion, OperationState,
+    };
+    use tod_core::verbs::{EffectRequest, ModelOutcome, ModelPolicy};
+
+    let cap = Cost::from_billionths(1 << 40);
+    let policy = ModelPolicy::new(
+        ModelVersion::new("model-1").unwrap(),
+        InstructionVersion::new("rules-1").unwrap(),
+        b"the host's rules".to_vec(),
+        8,
+    );
+    for part in [false, true] {
+        let world = World::new();
+        let rig = &world.rig;
+        let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
+        scope.budget = Budget::capped_at(cap);
+        rig.put(Record::Scope(scope));
+        world.record("memo", "key-1", TOKEN);
+        world.record("memo", "key-2", TOKEN);
+        if part {
+            world
+                .provider
+                .fault(world.identity.workspace(), name("memo"), Fault::Part);
+        }
+        let called = world.call(&world.on(), &world.query(&["memo"]));
+        let result = called.result.unwrap();
+        if part {
+            assert!(matches!(&result, Gathered::Partial { items, .. } if !items.is_empty()));
+        }
+
+        let step = result.whole().map(|items| {
+            let key = items[0].key.as_str().as_bytes();
+            let answer = world
+                .kernel
+                .model_call(&world.lease, world.run, &policy, key, cap)
+                .unwrap();
+            assert!(
+                matches!(answer, ModelOutcome::Answered { .. }),
+                "{answer:?}"
+            );
+            let effect = EffectRequest::new(
+                EffectKind::new("comment").unwrap(),
+                support::tracker(),
+                key.to_vec(),
+            );
+            let id = world.kernel.request_effect(&world.lease, effect).unwrap();
+            world.kernel.dispatch(&world.lease, id).unwrap()
+        });
+
+        let spend = rig.observer().scan(RecordKind::Spend).unwrap();
+        let operations = rig.observer().scan(RecordKind::Operation).unwrap();
+        let models = rig.ports.model_access().calls().len();
+        let sends = rig.destination.log().len();
+        if part {
+            assert_eq!(step, Err(&gaps(&[("memo", GapKind::Part)])));
+            assert_eq!((models, spend.len(), operations.len(), sends), (0, 0, 0, 0));
+        } else {
+            assert_eq!(step, Ok(OperationState::Confirmed));
+            assert_eq!((models, spend.len(), operations.len(), sends), (1, 1, 1, 1));
+            assert!(
+                matches!(spend[0].record(), Record::Spend(row) if row.settled.billionths() > 0)
+            );
+        }
+    }
 }
 
 fn hex(scope: tod_core::records::ScopeId) -> String {
