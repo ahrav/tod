@@ -243,7 +243,9 @@ impl FsBlobStore {
                 owner_only(&at, &found)?;
             }
             let share = Share::take(&file);
-            let connection = open_file(&path)?;
+            let mut connection = open_file(&path)?;
+            crate::write::poll(&mut connection, BUSY_TIMEOUT)
+                .map_err(OpenError::engine("set the busy timeout"))?;
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
@@ -292,6 +294,7 @@ impl FsBlobStore {
                 used: false,
                 page,
                 close: deferred.then_some(close),
+                wait: saved.is_none().then_some(BUSY_TIMEOUT),
                 share,
             },
         );
