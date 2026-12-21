@@ -34,6 +34,9 @@ pub struct Fixture {
     pub sources: Vec<FixtureSource>,
     pub destinations: Vec<DestinationId>,
     pub subjects: usize,
+    /// Each `ladders` entry specifies a rung count. Each rung takes the next rung as its parent; the last rung
+    /// takes `root` as its parent.
+    pub ladders: Vec<usize>,
     /// A positive `links` value creates the `judges` compartment.
     pub links: usize,
 }
@@ -116,6 +119,7 @@ pub struct World {
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
+    ladders: Vec<Vec<ScopeId>>,
     judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
@@ -197,6 +201,16 @@ impl World {
             let subject = Subject::new(id, finding.clone(), root, CompartmentId::of(root), start);
             Record::Subject(subject)
         }));
+        let mut ladders = Vec::new();
+        for &length in &fixture.ladders {
+            let rungs: Vec<ScopeId> = (0..length).map(|_| checked(scope())).collect();
+            for (at, &id) in rungs.iter().enumerate() {
+                let mut rung = grant(id);
+                rung.parent = Some(rungs.get(at + 1).copied().unwrap_or(root));
+                records.push(Record::Scope(rung));
+            }
+            ladders.push(rungs);
+        }
         let judged = judges.map(|compartment| {
             let kind = LinkKind::new(JUDGES).expect("a valid label");
             let statement = Statement::new("the verifier ran the copy this result cites");
@@ -262,6 +276,7 @@ impl World {
             host,
             fixture,
             subjects,
+            ladders,
             judged,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
@@ -282,6 +297,11 @@ impl World {
 
     pub const fn judged(&self) -> Option<&Judged> {
         self.judged.as_ref()
+    }
+
+    /// The rung ids of each ladder, from the rung farthest from the root to the root's child.
+    pub fn ladders(&self) -> &[Vec<ScopeId>] {
+        &self.ladders
     }
 
     pub(crate) fn read(&self, key: &Key) -> Option<Record> {
@@ -574,6 +594,7 @@ pub(crate) mod testing {
             sources: vec![source(0), source(1)],
             destinations: vec![to(0), to(1)],
             subjects: 2,
+            ladders: Vec::new(),
             links: 0,
         }
     }
@@ -1000,6 +1021,7 @@ mod tests {
             destinations,
             sources: vec![],
             subjects: 0,
+            ladders: Vec::new(),
             links: 0,
         };
         assert!(matches!(

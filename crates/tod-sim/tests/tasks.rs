@@ -106,6 +106,10 @@ mod sim {
             tod_sim::cases::all()
         );
         graded!(
+            a_size_refusal_rests_on_one_state_of_the_chain,
+            tod_sim::cases::all()
+        );
+        graded!(
             a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for,
             tod_sim::cases::all()
         );
