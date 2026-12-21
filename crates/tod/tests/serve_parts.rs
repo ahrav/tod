@@ -1390,6 +1390,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         );
         fs::set_permissions(main, Permissions::from_mode(0o600)).expect("a mode");
         let index = spool.join(format!("{}-shm", tod_intake_spool::FILE_NAME));
+        fs::remove_file(&index).expect("the kept index is removed");
         DirBuilder::new()
             .mode(0o700)
             .create(&index)
@@ -1534,7 +1535,9 @@ mod sv_05_setup_acts_by_what_it_finds {
         let case = Case::new(name);
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
         let index = spool_index(&case);
-        assert!(fs::symlink_metadata(&index).is_err(), "a closed spool");
+        let kept = fs::symlink_metadata(&index).map(|found| found.is_file());
+        assert_eq!(kept.ok(), Some(true), "a closed spool");
+        fs::remove_file(&index).expect("the kept index is removed");
         plant(&index);
         let first = refusal(&case, "an index of another kind");
         assert_eq!(first, Some(Reason::Spool), "an index of another kind");
@@ -1595,7 +1598,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         let left = fs::read(&index).expect("the open spool's index");
         assert!(!left.is_empty(), "the engine wrote the index");
         drop(opened);
-        assert!(fs::symlink_metadata(&index).is_err(), "a closed spool");
+        let kept = fs::symlink_metadata(&index).map(|found| found.is_file());
+        assert_eq!(kept.ok(), Some(true), "a closed spool");
         fs::write(&index, &left).expect("the index stands again");
         fs::set_permissions(&index, Permissions::from_mode(0o600)).expect("a mode");
         let found = fs::symlink_metadata(&index).expect("metadata");
@@ -4783,6 +4787,7 @@ mod the_compartment_files_at_the_reopen {
         symlink(&away, &registered).expect("a link at the compartment's name");
         refused_ahead_of_every_open(&case, "a link to a regular file");
         let index = sv_05_setup_acts_by_what_it_finds::spool_index(&case);
+        fs::remove_file(&index).expect("the kept index is removed");
         DirBuilder::new()
             .mode(0o700)
             .create(&index)

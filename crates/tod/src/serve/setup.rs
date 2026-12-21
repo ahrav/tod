@@ -457,7 +457,7 @@ pub fn judge(
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
     }
-    let spool = IntakeSpool::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
+    let spool = IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let at = || refused(Reason::Sink, sink.display());
     let unknown = || {
         Refusal::new(
