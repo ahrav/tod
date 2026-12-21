@@ -1026,3 +1026,45 @@ fn an_acknowledgement_ahead_of_the_stored_position_fails_the_run_with_i1_b() {
         failure.detail
     );
 }
+
+#[test]
+fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
+    use tod_core::records::{FencingToken, TaskId};
+
+    use crate::engine::Sought;
+    use crate::ports::{Asked, Found, Reading};
+
+    let task = TaskId::mint(Timestamp::from_millis(1_000_000), 2).expect("an id");
+    let row = |version: u64| Reading {
+        asked: Asked::Row,
+        rows: vec![(Key::Task(task), Some(version))],
+    };
+    let mut sought = Sought {
+        task,
+        token: FencingToken::INITIAL,
+        verb: Verb::RequestEffect(to(0)),
+        last: None,
+        fresh: None,
+        reads: Vec::new(),
+    };
+    sought.read(row(1));
+    sought.last = Some(Found::Sent);
+    assert_eq!(sought.fresh, None, "a judged state alone moves no cut");
+    sought.read(row(1));
+    assert_eq!(sought.fresh, None, "a repeated read keeps the cut");
+    sought.read(row(2));
+    assert_eq!(sought.fresh, Some(Found::Sent));
+    sought.last = None;
+    let page = Reading {
+        asked: Asked::Open(task, None),
+        rows: Vec::new(),
+    };
+    sought.read(page.clone());
+    assert_eq!(
+        sought.fresh, None,
+        "an empty page asked first is a new read"
+    );
+    sought.last = Some(Found::Sent);
+    sought.read(page);
+    assert_eq!((sought.fresh, sought.reads.len()), (None, 3));
+}
