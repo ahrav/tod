@@ -204,6 +204,10 @@ struct Passing {
     spared: Option<(TaskId, FencingToken, Timestamp)>,
     kept: Vec<(TaskId, FencingToken)>,
     woken: Vec<(TaskId, FencingToken, Timestamp)>,
+    /// `unbound` records IDs of pending events in the slot's scanned source whose `task` and `correlation_id`
+    /// are both `None` at pass start.
+    unbound: Vec<EventId>,
+    pending: usize,
 }
 
 /// The engine's state behind its lock.
@@ -268,6 +272,8 @@ struct Core {
     own: BTreeMap<SlotId, u64>,
     /// `rested` stores `(outside(slot), phase)` from the latest pass for `slot` that ended with `slack == true`.
     rested: BTreeMap<SlotId, (u64, Phase)>,
+    scans: BTreeMap<SlotId, (SourceId, usize)>,
+    late: BTreeMap<(SlotId, EventId), (u32, usize)>,
 }
 
 impl Core {
@@ -552,6 +558,8 @@ fn launch(
         pass_calls: [0; 2],
         own: BTreeMap::new(),
         rested: BTreeMap::new(),
+        scans: BTreeMap::new(),
+        late: BTreeMap::new(),
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -1579,6 +1587,13 @@ impl Engine for Run {
                 let least = Timestamp::from_millis(at.saturating_add(LEASE_TERM_MS));
                 let owed = left(RENEW_BY_MS).map(|(task, token, _)| (task, token, least));
                 let spared = held.filter(|_| left(RENEW_FROM_MS).is_none());
+                let scan = self.core().scans.get(&slot).cloned();
+                let pending = scan.map(|(source, _)| self.world.pending_events(&source));
+                let pending = pending.unwrap_or_default();
+                let free = pending
+                    .iter()
+                    .filter(|event| event.task.is_none() && event.correlation_id.is_none());
+                let unbound = free.map(|event| event.id).collect();
                 let mut core = self.core();
                 core.own.entry(slot).or_default();
                 let outside = core.outside(slot);
@@ -1588,6 +1603,8 @@ impl Engine for Run {
                     spared,
                     kept,
                     woken,
+                    unbound,
+                    pending: pending.len(),
                     fresh: core.rested.get(&slot) != Some(&(outside, core.phase)),
                     ..Passing::default()
                 };
@@ -1632,6 +1649,14 @@ impl Engine for Run {
             .or(woken)
             .filter(|_| !pass.faulted)
             .map(|held| (held.0, resumed));
+        let free = |id: &EventId| match self.world.read(&Key::Event(*id)) {
+            Some(Record::Event(event)) => {
+                event.status == EventStatus::Pending && event.task.is_none()
+            }
+            _ => false,
+        };
+        let sought = pass.rounds > 0 && !pass.faulted;
+        let left: Vec<EventId> = pass.unbound.iter().copied().filter(free).collect();
         let sources = &self.world.fixture().sources;
         let refused_head = sources.iter().any(|held| {
             crate::roles::intake::cursor(&self.world, &held.source)
@@ -1669,9 +1694,33 @@ impl Engine for Run {
         if resume.is_some() {
             core.count(witness::RESUME);
         }
+        let page = core.scans.get(&slot).map_or(1, |scan| scan.1.max(1));
+        let mut late = None;
+        for id in pass.unbound.iter().filter(|_| sought) {
+            if !left.contains(id) {
+                core.late.remove(&(slot, *id));
+                continue;
+            }
+            let held = core.late.entry((slot, *id)).or_insert((0, 0));
+            *held = (held.0 + 1, held.1.max(pass.pending));
+            let sweeps = u32::try_from(held.1.div_ceil(page)).unwrap_or(u32::MAX);
+            if held.0 >= sweeps.saturating_mul(2) {
+                late = Some((*id, held.0, held.1));
+            }
+        }
+        if sought && !pass.unbound.is_empty() {
+            core.count(witness::BIND);
+        }
         drop(core);
         if self.oracle == Oracle::Off {
             return;
+        }
+        if let Some((event, passes, pending)) = late {
+            let id = FailureId::Clause("bind.late".to_owned());
+            let detail = format!(
+                "{passes} seeking passes that no fault met left {event:?} with no task, beside at most {pending} pending events of its source in pages of {page}"
+            );
+            self.fail(Failure { id, detail });
         }
         if let Some((task, false)) = resume {
             let id = FailureId::Clause("resume.late".to_owned());
@@ -1694,6 +1743,10 @@ impl Engine for Run {
             );
             self.fail(Failure { id, detail });
         }
+    }
+
+    fn scans(&self, slot: SlotId, source: SourceId, page: usize) {
+        self.core().scans.insert(slot, (source, page));
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {

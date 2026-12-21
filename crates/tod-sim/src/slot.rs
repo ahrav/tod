@@ -144,6 +144,10 @@ impl SlotContext {
         pass
     }
 
+    pub fn scans(&self, source: SourceId, page: usize) {
+        self.shared.engine.scans(self.slot, source, page);
+    }
+
     pub fn is_dead(&self) -> bool {
         self.filled.gate.is_dead()
     }
