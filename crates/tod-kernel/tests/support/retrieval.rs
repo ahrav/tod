@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::identity::Identity;
@@ -8,8 +8,8 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, Binding, BindingId, Content, Entry, FindAnswer, FindRequest, Hit,
-    InMemoryRetrieval, Logged, MemoryKey, Offer, Provenance, ReadAnswer, ReadRequest, Refusal,
-    Reply, Retrieval, Revision, SourceName, VERSION,
+    InMemoryRetrieval, Logged, MemoryKey, Offer, Operation, Provenance, ReadAnswer, ReadRequest,
+    Refusal, Reply, Retrieval, Revision, SourceName, VERSION,
 };
 use tod_core::records::{
     CompartmentId, ContentHash, Key, PayloadRef, RunId, Timestamp, TraceEntry, WorkerId,
@@ -50,6 +50,7 @@ pub enum Twist {
     OtherVersion,
     Refuse(Refusal),
     RejectFind,
+    ReadOnly,
     FindVersion,
     AddHit(Hit),
     Twice,
@@ -81,10 +82,10 @@ impl Wrapper {
     fn take(&self, bind: bool) -> Option<Twist> {
         let mut held = locked(&self.held);
         let on_bind = |twist: &Twist| {
-            use Twist::{EarlierBind, OtherIdentity, OtherVersion, Refuse};
+            use Twist::{EarlierBind, OtherIdentity, OtherVersion, ReadOnly, Refuse};
             matches!(
                 twist,
-                EarlierBind | OtherIdentity(_) | OtherVersion | Refuse(_)
+                EarlierBind | OtherIdentity(_) | OtherVersion | ReadOnly | Refuse(_)
             )
         };
         held.twist.take_if(|twist| on_bind(twist) == bind)
@@ -121,6 +122,13 @@ impl Retrieval for Wrapper {
             Twist::OtherIdentity(other) => Some(BindAnswer::Bound(offer(request, *other, VERSION))),
             Twist::OtherVersion => Some(BindAnswer::Bound(offer(request, request.identity, 2))),
             Twist::Refuse(refusal) => Some(BindAnswer::Refused(refusal.clone())),
+            Twist::ReadOnly => {
+                let id = BindingId::new("b-read").unwrap();
+                let read = BTreeSet::from([Operation::Read]);
+                let ends = request.call.deadline;
+                let offer = Offer::new(request, id, VERSION, &request.sources, &read, ends);
+                Some(BindAnswer::Bound(offer.unwrap()))
+            }
             twist => unreachable!("{twist:?} twists a Find"),
         };
         locked(&self.held).fired.push(twist);
@@ -164,6 +172,8 @@ impl Retrieval for Wrapper {
 }
 
 pub const TOKEN: &str = "qzvkt";
+
+pub const DEADLINE_MS: u64 = 10_000;
 
 pub fn name(text: &str) -> SourceName {
     SourceName::new(text).unwrap()
@@ -260,7 +270,7 @@ impl World {
 
     pub fn query(&self, sources: &[&str]) -> GatherQuery {
         let sources = sources.iter().map(|source| name(source)).collect();
-        GatherQuery::new(TOKEN, 8, 10_000, sources, None).unwrap()
+        GatherQuery::new(TOKEN, 8, DEADLINE_MS, sources, None).unwrap()
     }
 
     pub fn record(&self, source: &str, key: &str, text: &str) -> (MemoryKey, Revision) {
@@ -300,18 +310,37 @@ fn word(logged: &Logged) -> &'static str {
 }
 
 impl World {
-    pub fn on_call(&self, operation: &'static str, step: impl FnOnce() + Send + 'static) {
+    /// `on_call` runs `step` once, inside the first call of `operation`, and counts that run.
+    pub fn on_call(
+        &self,
+        operation: &'static str,
+        step: impl FnOnce() + Send + 'static,
+    ) -> Arc<AtomicUsize> {
         let provider = Arc::downgrade(&self.provider);
         let step = Mutex::new(Some(step));
+        let count = Arc::new(AtomicUsize::new(0));
+        let runs = count.clone();
         let ran = move || {
             let last = provider.upgrade().and_then(|held| held.requests().pop());
             if last.as_ref().map(word) == Some(operation)
                 && let Some(step) = locked(&step).take()
             {
                 step();
+                runs.fetch_add(1, Ordering::SeqCst);
             }
         };
         self.provider.on_call(Box::new(ran));
+        count
+    }
+
+    /// `peer` lets `call_as` compare the store against a snapshot taken after `step` returns.
+    pub fn peer(&self, step: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+        let (start, hand) = (self.start(), self.hand());
+        move || {
+            start();
+            step();
+            hand();
+        }
     }
 
     pub fn take_lease(&self) -> impl FnOnce() + Send + 'static {
@@ -399,7 +428,7 @@ impl World {
             "one gap entry for each Partial"
         );
         let puts = locked(&self.blobs.puts)[from..].to_vec();
-        if result.is_ok() {
+        if !self.blobs.refusing.load(Ordering::SeqCst) {
             assert_eq!(
                 puts.len(),
                 entries.len(),

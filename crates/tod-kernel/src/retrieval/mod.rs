@@ -209,6 +209,7 @@ impl Retriever {
         if gaps.is_empty() {
             return Ok(Gathered::Whole { items, more });
         }
+        assert!(!gaps.is_empty(), "a partial result names a gap");
         let cost = Cost::from_billionths(0);
         let context = TraceContext::new(task.id, run, cost, task.scope, task.compartment);
         let kind = TraceKind::new("retrieval-gap").expect("a well-formed label");
@@ -217,7 +218,6 @@ impl Retriever {
             kind,
             TracePayload::Bytes(payload(out.bound, &gaps)),
         )?;
-        assert!(!gaps.is_empty(), "a partial result names a gap");
         Ok(Gathered::Partial { items, more, gaps })
     }
 
@@ -243,7 +243,7 @@ impl Retriever {
             let kind = match self.list.get(source) {
                 None => GapKind::Rejected,
                 Some(Retention::Transient) => GapKind::Withheld(Retention::Transient),
-                Some(_) => {
+                Some(Retention::Durable | Retention::ReferenceOnly) => {
                     left.insert(source.clone());
                     continue;
                 }
@@ -264,7 +264,7 @@ impl Retriever {
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
             return out.put(&left, GapKind::Rejected);
         };
-        let request = BindRequest {
+        let bind = BindRequest {
             call: Call { id, deadline },
             identity,
             sources: left,
@@ -273,27 +273,27 @@ impl Retriever {
             versions: BTreeSet::from([VERSION]),
         };
         out.bound = Some(identity);
-        let reply = provider.bind(&request);
-        let accept = |now| reply.accept(&request.call, now);
+        let reply = provider.bind(&bind);
+        let accept = |now| reply.accept(&bind.call, now);
         let offer = match self.judged(kernel, lease, accept)? {
             Ok(BindAnswer::Bound(offer)) => offer,
             Ok(BindAnswer::Refused(refusal)) => {
-                return out.put(&request.sources, refused(&refusal));
+                return out.put(&bind.sources, refused(&refusal));
             }
-            Err(reason) => return out.put(&request.sources, GapKind::Unavailable(reason)),
+            Err(reason) => return out.put(&bind.sources, GapKind::Unavailable(reason)),
         };
-        let Some(binding) = request.take(offer) else {
-            return out.put(&request.sources, GapKind::Unavailable(Reason::Dropped));
+        let Some(binding) = bind.take(offer) else {
+            return out.put(&bind.sources, GapKind::Unavailable(Reason::Dropped));
         };
         let granted = binding.sources();
-        out.put(request.sources.difference(granted), GapKind::Denied)?;
-        if granted.is_empty() {
-            return Ok(());
+        out.put(bind.sources.difference(granted), GapKind::Denied)?;
+        if granted.is_empty() || !binding.operations().contains(&Operation::Find) {
+            return out.put(granted, GapKind::Denied);
         }
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
             return out.put(granted, GapKind::Rejected);
         };
-        let request = FindRequest {
+        let find = FindRequest {
             call: Call { id, deadline },
             binding: binding.id().clone(),
             query: query.text.clone(),
@@ -301,16 +301,16 @@ impl Retriever {
             candidates: Vec::new(),
             limit: query.limit,
         };
-        let reply = provider.find(&request);
-        let accept = |now| reply.accept(&request.call, now, &binding);
+        let reply = provider.find(&find);
+        let accept = |now| reply.accept(&find.call, now, &binding);
         let kind = match self.judged(kernel, lease, accept)? {
-            Ok(FindAnswer::Found(found)) => return self.found(&request, found, out),
+            Ok(FindAnswer::Found(found)) => return self.found(&find, found, out),
             Ok(FindAnswer::Unavailable) => GapKind::Unavailable(Reason::Unavailable),
             Ok(FindAnswer::Ended) => GapKind::Unavailable(Reason::Ended),
             Ok(FindAnswer::Rejected) => GapKind::Rejected,
             Err(reason) => GapKind::Unavailable(reason),
         };
-        out.put(&request.sources, kind)
+        out.put(&find.sources, kind)
     }
 
     fn judged<T>(
@@ -369,12 +369,11 @@ impl Retriever {
 }
 
 const fn covered(cover: Option<&Cover>) -> (bool, Option<GapKind>) {
+    use Freshness::{Behind, Current, Unstated};
     match cover {
-        Some(Cover::Whole(Freshness::Behind(_)) | Cover::Part(Freshness::Behind(_))) => {
-            (false, Some(GapKind::Stale))
-        }
-        Some(Cover::Whole(_)) => (true, None),
-        Some(Cover::Part(_)) => (true, Some(GapKind::Part)),
+        Some(Cover::Whole(Behind(_)) | Cover::Part(Behind(_))) => (false, Some(GapKind::Stale)),
+        Some(Cover::Whole(Current(_) | Unstated)) => (true, None),
+        Some(Cover::Part(Current(_) | Unstated)) => (true, Some(GapKind::Part)),
         Some(Cover::Denied) => (false, Some(GapKind::Denied)),
         None | Some(Cover::Unavailable) => (false, Some(GapKind::Unavailable(Reason::Unavailable))),
     }
@@ -426,9 +425,94 @@ fn payload(bound: Option<Identity>, gaps: &BTreeSet<Gap>) -> Vec<u8> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use tod_core::ports::retrieval::SourceName;
+    use tod_core::ports::retrieval::{Cover, Freshness, SourceName, View};
 
-    use super::{Gap, GapKind, Reason, Retention, payload};
+    use super::{Gap, GapKind, Reason, Retention, covered, payload};
+
+    const fn word(kind: GapKind) -> &'static str {
+        match kind {
+            GapKind::Part => "part",
+            GapKind::Stale => "stale",
+            GapKind::Missing => "missing",
+            GapKind::Denied => "denied",
+            GapKind::Unavailable(Reason::Absent) => "unavailable absent",
+            GapKind::Unavailable(Reason::SwitchedOff) => "unavailable switched-off",
+            GapKind::Unavailable(Reason::Unavailable) => "unavailable unavailable",
+            GapKind::Unavailable(Reason::Dropped) => "unavailable dropped",
+            GapKind::Unavailable(Reason::Ended) => "unavailable ended",
+            GapKind::Rejected => "rejected",
+            GapKind::Withheld(Retention::Durable) => "withheld durable",
+            GapKind::Withheld(Retention::ReferenceOnly) => "withheld reference-only",
+            GapKind::Withheld(Retention::Transient) => "withheld transient",
+        }
+    }
+
+    #[test]
+    fn each_kind_reason_and_class_has_the_word_of_the_total_match() {
+        let reasons = [
+            Reason::Absent,
+            Reason::SwitchedOff,
+            Reason::Unavailable,
+            Reason::Dropped,
+            Reason::Ended,
+        ];
+        let classes = [
+            Retention::Durable,
+            Retention::ReferenceOnly,
+            Retention::Transient,
+        ];
+        let mut kinds = vec![
+            GapKind::Part,
+            GapKind::Stale,
+            GapKind::Missing,
+            GapKind::Denied,
+            GapKind::Rejected,
+        ];
+        kinds.extend(reasons.map(GapKind::Unavailable));
+        kinds.extend(classes.map(GapKind::Withheld));
+        for kind in kinds {
+            assert_eq!(kind.words(), word(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn each_cover_decides_whether_its_keys_are_used_and_which_gap_it_leaves() {
+        let view = || View::new("v0").unwrap();
+        let rows = [
+            (Some(Cover::Whole(Freshness::Unstated)), true, None),
+            (Some(Cover::Whole(Freshness::Current(view()))), true, None),
+            (
+                Some(Cover::Part(Freshness::Unstated)),
+                true,
+                Some(GapKind::Part),
+            ),
+            (
+                Some(Cover::Part(Freshness::Current(view()))),
+                true,
+                Some(GapKind::Part),
+            ),
+            (
+                Some(Cover::Whole(Freshness::Behind(view()))),
+                false,
+                Some(GapKind::Stale),
+            ),
+            (
+                Some(Cover::Part(Freshness::Behind(view()))),
+                false,
+                Some(GapKind::Stale),
+            ),
+            (Some(Cover::Denied), false, Some(GapKind::Denied)),
+            (
+                Some(Cover::Unavailable),
+                false,
+                Some(GapKind::Unavailable(Reason::Unavailable)),
+            ),
+            (None, false, Some(GapKind::Unavailable(Reason::Unavailable))),
+        ];
+        for (cover, used, lack) in rows {
+            assert_eq!(covered(cover.as_ref()), (used, lack), "{cover:?}");
+        }
+    }
 
     #[test]
     fn the_payload_writes_each_kind_reason_and_class_word_in_the_order_of_the_set() {
