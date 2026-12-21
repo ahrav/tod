@@ -7904,6 +7904,19 @@ mod directory_sync {
             );
             held.join().expect("the holder gives the lock back");
             set_wait(&store, WAIT);
+            assert_eq!(store.commit(put(4)), Ok(()), "a second commit into the log");
+            let two = len(&dir);
+            store.raw().bound = 1;
+            assert_eq!(
+                store.commit(put(5)),
+                Ok(()),
+                "the commit behind a whole pass at the bound"
+            );
+            store.raw().bound = crate::store::BOUND;
+            assert!(
+                len(&dir) < two,
+                "the whole pass emptied the log of two commits ahead of the third's frames"
+            );
             let holder = connect(&dir);
             holder
                 .execute_batch("BEGIN IMMEDIATE")

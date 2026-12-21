@@ -8908,6 +8908,25 @@ mod first_use {
                     .expect("the compartment is open"),
                 WAIT,
             );
+            let third = numbered(2, 1_000);
+            assert_eq!(
+                store.put(at, &third),
+                Ok(ContentHash::of(&third)),
+                "a second put into the log"
+            );
+            let two = log_len(&path);
+            store.lock().bound = 1;
+            let fourth = numbered(3, 1_000);
+            assert_eq!(
+                store.put(at, &fourth),
+                Ok(ContentHash::of(&fourth)),
+                "the put behind a whole pass at the bound"
+            );
+            store.lock().bound = crate::write::LOG_BOUND;
+            assert!(
+                log_len(&path) < two,
+                "the whole pass emptied the log of two puts ahead of the third's frames"
+            );
             let holder = open_file(&path).expect("open a further connection");
             holder
                 .execute_batch("BEGIN IMMEDIATE")
@@ -8991,6 +9010,46 @@ mod first_use {
                 1_234,
                 "the adopted connection holds its caller's busy timeout behind the pass"
             );
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn behind_the_first_use_pass_a_lazily_opened_compartment_waits_for_a_held_lock() {
+            let peer = peer(
+                "behind_the_first_use_pass_a_lazily_opened_compartment",
+                143,
+                Durability::Full,
+            );
+            let store = open(&peer.root);
+            assert!(
+                log_len(&peer.path) > 0,
+                "the log holds the peer's frames ahead of the first use"
+            );
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "the first use runs its pass"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            assert_eq!(
+                store.lock().open[&peer.at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the lazily opened compartment holds the handle's wait behind the pass"
+            );
+            assert_eq!(
+                busy_timeout(&store, peer.at),
+                0,
+                "the busy timeout reads 0 behind the pass"
+            );
+            let next = numbered(0, 1_000);
+            let held = held_briefly(&peer.path);
+            assert_eq!(
+                store.put(peer.at, &next),
+                Ok(ContentHash::of(&next)),
+                "the put behind the first use meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
             drop((store, peer.connection));
             peer.dir.finish();
         }
