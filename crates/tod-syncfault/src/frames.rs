@@ -336,9 +336,10 @@ pub struct Places {
     pub blocks: usize,
     /// Of those, the blocks whose earlier bytes differ from the new bytes at bytes 8 to 23 of frames alone.
     pub blocks_equal: usize,
-    /// The same two counts for sectors of 512 bytes.
+    /// The same two counts for sectors of 512 bytes, and the offset of each such sector.
     pub sectors: usize,
     pub sectors_equal: usize,
+    pub sectors_at: Vec<usize>,
 }
 
 /// `places` compares a log's bytes ahead of a write (`before`) with its bytes behind it (`after`), place by
@@ -374,7 +375,7 @@ pub fn places(before: &[u8], after: &[u8]) -> Option<Places> {
         .min(before.len())
         .min(after.len());
     let words = |at: usize| at >= LOG_HEADER && (8..24).contains(&((at - LOG_HEADER) % frame));
-    let count = |size: usize| {
+    let count = |size: usize, at: &mut Vec<usize>| {
         let (mut changed, mut equal) = (0, 0);
         for from in (0..end / size).map(|block| block * size) {
             let (old, new) = (&before[from..from + size], &after[from..from + size]);
@@ -384,11 +385,16 @@ pub fn places(before: &[u8], after: &[u8]) -> Option<Places> {
             changed += 1;
             let differ = old.iter().zip(new).enumerate();
             let mut other = differ.filter(|(at, (a, b))| a != b && !words(from + at));
-            equal += usize::from(other.next().is_none());
+            if other.next().is_none() {
+                equal += 1;
+                at.push(from);
+            }
         }
         (changed, equal)
     };
-    (found.blocks, found.blocks_equal) = count(4_096);
-    (found.sectors, found.sectors_equal) = count(512);
+    (found.blocks, found.blocks_equal) = count(4_096, &mut Vec::new());
+    let mut sectors_at = Vec::new();
+    (found.sectors, found.sectors_equal) = count(512, &mut sectors_at);
+    found.sectors_at = sectors_at;
     Some(found)
 }

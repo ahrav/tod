@@ -596,9 +596,11 @@ fn log_under(dir: &Path) -> Option<PathBuf> {
 
 /// `places` puts `count` times and, behind each put, compares the store's log with its bytes ahead of the put
 /// through `frames::places`. `PASS_SIZES` holds the blob payloads' lengths, taken in turn, and `PASS_BATCH`
-/// the count of payloads a put of the blob store carries. The log gets one line for each frame that stands
-/// where an earlier generation's frame held the same first eight bytes and page, and the output one line of
-/// counts.
+/// the count of payloads a put of the blob store carries. The log gets one line `T` for each frame that stands
+/// where an earlier generation's frame held the same first eight bytes and page, one line `S` for each
+/// 512-byte sector whose earlier bytes differ from the new ones at bytes 8 to 23 of frames alone, and the output
+/// one line of counts. `PASS_DUMP` names a directory that takes the log's bytes ahead of and behind each put
+/// with such a line.
 fn places(store: &Held, dir: &Path, log: &Path, from: u64, count: u64) -> ExitCode {
     let sizes = std::env::var("PASS_SIZES").unwrap_or_default();
     let mut sizes: Vec<usize> = sizes
@@ -664,6 +666,17 @@ fn places(store: &Held, dir: &Path, log: &Path, from: u64, count: u64) -> ExitCo
         blocks_equal += found.blocks_equal;
         sectors += found.sectors;
         sectors_equal += found.sectors_equal;
+        for at in &found.sectors_at {
+            line(log, &format!("S\t{n}\t{at}"));
+        }
+        if let Some(dump) = std::env::var_os("PASS_DUMP").map(PathBuf::from)
+            && !(found.sectors_at.is_empty() && found.equal.is_empty())
+        {
+            std::fs::write(dump.join(format!("before-{n}.wal")), &before)
+                .expect("write the earlier bytes");
+            std::fs::write(dump.join(format!("after-{n}.wal")), &after)
+                .expect("write the later bytes");
+        }
         before = after;
     }
     println!(
