@@ -147,6 +147,12 @@ value cannot serve both uses, since each says which act ran behind its value: a 
 would leave the comparison out at the commit behind a peer's change of the catalog, and a stamp that a commit's
 read moved would leave a peer's insert out of the next summary.
 
+The case `a_summary_beside_a_peer_s_schema_change_leaves_the_next_commit_s_comparison_in` of `src/tests.rs` holds
+the pair apart from the summary's read. A handle commits and answers a summary, a peer changes the catalog, by a
+trigger or by an edit of the stored text at the same schema version, and the handle's next commit answers
+`Unavailable` with the fault `(Phase::Meta, ErrorClass::Other, 0)`, with a second summary between the peer's
+change and that commit and without one.
+
 ## What a caller sees
 
 - Every commit runs the two reads, and a commit that leaves the comparison out runs no read of the catalog.

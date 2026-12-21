@@ -3082,6 +3082,46 @@ mod adapter {
         remove(&dir);
     }
 
+    #[test]
+    fn a_summary_beside_a_peer_s_schema_change_leaves_the_next_commit_s_comparison_in() {
+        let edits = [
+            "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END;",
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+             WHERE name = 'record_delivery';",
+        ];
+        let source = SourceId::new("beside").expect("a valid source");
+        let rows = edits
+            .into_iter()
+            .flat_map(|edit| [(edit, false), (edit, true)]);
+        for (edit, behind) in rows {
+            let (dir, store) = store_with("summary-change", subject(1));
+            assert_eq!(store.commit(put(subject(2))), Ok(()));
+            let summary = || {
+                let found = store.pending_event_summary(&source);
+                found
+                    .map(|found| found.count())
+                    .map_err(|error| error.kind())
+            };
+            assert_eq!(summary(), Ok(0), "{edit}: the summary ahead of the edit");
+            sql(&dir, edit);
+            if behind {
+                assert_eq!(summary(), Ok(0), "{edit}: the summary behind the edit");
+            }
+            assert_eq!(
+                store.commit(put(subject(3))),
+                Err(CommitError::Unavailable),
+                "{edit}, a summary behind the edit: {behind}"
+            );
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Meta, ErrorClass::Other, 0)),
+                "{edit}, a summary behind the edit: {behind}"
+            );
+            drop(store);
+            remove(&dir);
+        }
+    }
+
     /// Only a busy start that began nothing leaves the handle usable: a lost race on the log's index, code 15,
     /// quarantines as any other code does.
     #[test]
