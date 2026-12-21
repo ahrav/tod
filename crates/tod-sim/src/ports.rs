@@ -402,6 +402,7 @@ impl Reading {
 pub enum Stage {
     Protected,
     Size,
+    Cut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
