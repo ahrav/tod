@@ -2514,9 +2514,11 @@ mod acceptance {
         }
 
         #[test]
-        fn replay_against_fresh_work_fails_under_its_rule_over_a_list_that_declares_them_durable() {
+        fn replay_against_fresh_work_fails_under_its_rule_over_a_list_that_declares_restricted_sources_durable()
+         {
+            let rule = format!("{RESTRICTED}: row 5: a blob");
             let body = || replay_against_fresh_work_body(true);
-            assert_eq!(control(RESTRICTED, body), Ok(()));
+            assert_eq!(control(&rule, body), Ok(()));
         }
 
         #[test]
@@ -3877,8 +3879,9 @@ fn turn(
     world: &World,
     run: RunId,
     evidence: &[Item],
+    limit: Cost,
 ) -> Result<EvidenceTurn, KernelError> {
-    evidence_turn(kernel, &world.lease, run, &policy(), OWN, evidence, roomy())
+    evidence_turn(kernel, &world.lease, run, &policy(), OWN, evidence, limit)
 }
 
 fn answered(
@@ -3886,13 +3889,23 @@ fn answered(
     world: &World,
     run: RunId,
     evidence: &[Item],
+    limit: Cost,
 ) -> (u64, Vec<u8>) {
-    let turned = turn(kernel, world, run, evidence);
-    let Ok(EvidenceTurn::Model(ModelOutcome::Answered { charge, .. })) = turned else {
+    let turned = turn(kernel, world, run, evidence, limit);
+    let Ok(EvidenceTurn::Model(ModelOutcome::Answered { charge, output, .. })) = turned else {
         panic!("the turn is answered: {turned:?}")
     };
-    let joined = [OWN].into_iter().chain(evidence.iter().map(Item::bytes));
-    (charge.billionths(), joined.collect::<Vec<_>>().concat())
+    (charge.billionths(), output)
+}
+
+fn appended(texts: &[&String]) -> Vec<u8> {
+    let texts = texts.iter().map(|text| text.as_bytes());
+    [OWN].into_iter().chain(texts).collect::<Vec<_>>().concat()
+}
+
+fn price(call: &tod_core::ports::model_access::Sent, output: &[u8]) -> u64 {
+    use tod_core::ports::model_access::InMemoryModelAccess as Model;
+    Model::PRICE_IN * call.prompt.len() as u64 + Model::PRICE_OUT * output.len() as u64
 }
 
 fn replay_against_fresh_work_body(defect: bool) {
@@ -3913,7 +3926,8 @@ fn replay_against_fresh_work_body(defect: bool) {
     let retriever = Retriever::new(Some(world.wrapper.clone() as Arc<dyn Retrieval>), list);
     retriever.enable();
     let answer =
-        |run: RunId, evidence: &[Item]| drop(answered(&world.kernel, &world, run, evidence));
+        |run: RunId, evidence: &[Item]| answered(&world.kernel, &world, run, evidence, roomy());
+    let mut turns = Vec::new();
     let query = world.query(&["memo"]);
     let first = world.record("memo", "template-zqvxe", &texts[0]);
     let one = ok(world.call(&retriever, &query).result);
@@ -3922,15 +3936,23 @@ fn replay_against_fresh_work_body(defect: bool) {
         whole(vec![memo(&world, &first, &texts[0])], false),
         "row 1"
     );
-    answer(world.run, items(&one));
+    let spend = Key::Spend(world.rig.scope);
+    assert!(
+        world.rig.observer().get(&spend).unwrap().is_none(),
+        "row 1: the scope has spent nothing before the first turn"
+    );
+    turns.push(answer(world.run, items(&one)));
     let [sent1] = &sent(&world)[..] else {
         panic!("row 1: one model call")
     };
     let at = policy().instruction_text.len();
     assert!(
         sent1.breakpoints == [at as u64, sent1.prompt.len() as u64]
-            && sent1.prompt[..at] == policy().instruction_text[..]
-            && holds(&sent1.prompt[at..], &texts[0]),
+            && sent1.prompt[..at] == policy().instruction_text[..],
+        "row 1: the breakpoints stand at the instruction's length and the prompt's length"
+    );
+    assert!(
+        sent1.prompt[at..].ends_with(&appended(&[&texts[0]])),
         "row 1: the memory's text lies behind the instruction breakpoint"
     );
     world.provider.set_available(false);
@@ -3970,10 +3992,10 @@ fn replay_against_fresh_work_body(defect: bool) {
         whole(vec![memo(&world, &second, &texts[1])], false),
         "row 3"
     );
-    answer(run, items(&three));
+    turns.push(answer(run, items(&three)));
     let prompt = &sent(&world)[1].prompt;
     assert!(
-        holds(prompt, &texts[1]) && !holds(prompt, &texts[0]),
+        prompt.ends_with(&appended(&[&texts[1]])) && !holds(prompt, &texts[0]),
         "row 3: a fresh run sees the second revision alone"
     );
     let again = world.kernel.rebuild_prompt(entry.id).unwrap();
@@ -3997,7 +4019,8 @@ fn replay_against_fresh_work_body(defect: bool) {
     );
     world.provider.take_source(world.identity, name("memo"));
     let (run, from) = (fresh(&world), world.logged().len());
-    let taken = ok(world.call_as(&retriever, &world.lease, run, &query).result);
+    let denied = world.call_as(&retriever, &world.lease, run, &query);
+    let taken = ok(denied.result);
     assert_eq!(
         (&taken, &world.logged()[from..]),
         (
@@ -4006,7 +4029,12 @@ fn replay_against_fresh_work_body(defect: bool) {
         ),
         "row 4: the source taken from the principal"
     );
-    answer(run, items(&taken));
+    let gap = format!(
+        "retrieval-gap 1\nbind {}\nmemo denied\n",
+        bind_words(&world)
+    );
+    assert_eq!(denied.payloads, [gap], "row 4: the gap names no key");
+    turns.push(answer(run, items(&taken)));
     let prompt = &sent(&world)[2].prompt;
     assert!(
         !holds(prompt, &texts[0]) && !holds(prompt, &texts[1]),
@@ -4029,7 +4057,7 @@ fn replay_against_fresh_work_body(defect: bool) {
     );
     let result = ok(five.result);
     if let Ok(evidence) = result.whole() {
-        answer(run, evidence);
+        turns.push(answer(run, evidence));
     }
     let bare = [&texts[2], &texts[3]].map(|text| watch_for(text, vec![], vec![]));
     let hits = world.hits(&bare, &[]).into_iter();
@@ -4083,6 +4111,7 @@ fn replay_against_fresh_work_body(defect: bool) {
         watch_for(&texts[1], vec![home], shown()),
         watch_for(&texts[2], vec![], vec![]),
         watch_for(&texts[3], vec![], vec![]),
+        watch_for(first.0.as_str(), vec![], vec!["provider", "returned"]),
         watch_for(refs.0.as_str(), vec![], vec![]),
         watch_for(temp.0.as_str(), vec![], vec![]),
     ];
@@ -4092,13 +4121,31 @@ fn replay_against_fresh_work_body(defect: bool) {
         vec![],
         "{RESTRICTED}: row 6: the zeros"
     );
-    let Record::Spend(spend) = world.rig.row(&Key::Spend(world.rig.scope)).into_record() else {
+    let Record::Spend(spend) = world.rig.row(&spend).into_record() else {
         panic!("the scope's spend row")
     };
     assert_eq!(
-        (effects(&world), sent(&world).len(), spend.holds.len()),
-        ((0, 0, 0), 3, 0),
+        (
+            effects(&world),
+            sent(&world).len(),
+            turns.len(),
+            spend.holds.len()
+        ),
+        ((0, 0, 0), 3, 3, 0),
         "the end: no effect, three model calls and no hold"
+    );
+    for (at, (call, (charge, output))) in sent(&world).iter().zip(&turns).enumerate() {
+        assert_eq!(
+            *charge,
+            price(call, output),
+            "the end: turn {at}: the charge is the model's price of its prompt and its output"
+        );
+    }
+    let charges = turns.iter().map(|turn| turn.0).sum::<u64>();
+    assert_eq!(
+        spend.settled.billionths(),
+        charges,
+        "the end: the settled sum equals the charges of the three turns"
     );
 }
 
@@ -4149,6 +4196,8 @@ impl Retrieval for Crossed {
     }
 }
 
+/// `at_read` schedules `step` at Read count `reads(world).len() + later` and returns a counter that changes from 0
+/// to 1 after `step` returns.
 fn at_read(world: &World, later: usize, step: impl FnOnce() + Send + 'static) -> Arc<AtomicUsize> {
     let (ran, at) = (Arc::new(AtomicUsize::new(0)), reads(world).len() + later);
     let runs = ran.clone();
@@ -4180,11 +4229,114 @@ fn effects(world: &World) -> (usize, usize, usize) {
     (operations(world), delivered, writes)
 }
 
+fn checkpoint(world: &World) -> Vec<u8> {
+    let entries = world.rig.trace_entries().into_iter();
+    let mut run =
+        entries.filter(|entry| entry.kind.as_str() == "checkpoint" && entry.run == world.run);
+    let entry = run.next().expect("run 1's checkpoint entry");
+    let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
+        panic!("run 1's checkpoint names a stored payload")
+    };
+    let mut blobs = world.rig.blobs.stored().into_iter().map(|(_, bytes)| bytes);
+    let named = |bytes: &Vec<u8>| tod_core::records::ContentHash::of(bytes) == hash;
+    blobs.find(named).expect("run 1's checkpoint payload")
+}
+
+struct Accounted {
+    charge: u64,
+    output: Vec<u8>,
+    cost: u64,
+    holds: usize,
+    settled: u64,
+    appended: Vec<u8>,
+}
+
+#[track_caller]
+fn gather_behind_restart(
+    world: &World,
+    (kernel, retriever): (&tod_kernel::Kernel, &Retriever),
+    query: &GatherQuery,
+    row: &str,
+) -> (Gathered, Vec<&'static str>) {
+    let trace = |row: &&tod_core::ports::record_store::Versioned| {
+        matches!(row.record(), Record::TraceEntry(_))
+    };
+    let apart = |rows: &[tod_core::ports::record_store::Versioned]| {
+        let kept = rows.iter().filter(|row| !trace(row));
+        kept.cloned().collect::<Vec<_>>()
+    };
+    let before = support::snapshot(world.rig.observer());
+    let (put, stored) = (puts(world), world.rig.blobs.stored().len());
+    let (calls, sends, from) = (
+        sent(world).len(),
+        world.rig.destination.log(),
+        world.logged().len(),
+    );
+    let result = ok(retriever.gather(kernel, &world.lease, world.run, query));
+    let after = support::snapshot(world.rig.observer());
+    let rule = "a call writes trace entries alone";
+    assert_eq!(apart(&after), apart(&before), "{row}: {rule}");
+    assert_eq!(
+        (sent(world).len(), world.rig.destination.log()),
+        (calls, sends),
+        "{row}: {rule}"
+    );
+    assert!(
+        before.iter().filter(trace).all(|old| after.contains(old)),
+        "{row}: the call keeps each old trace at its version"
+    );
+    let entries = after
+        .iter()
+        .filter(|row| trace(row) && !before.contains(row));
+    let entries = entries.filter_map(|row| match row.record() {
+        Record::TraceEntry(entry) => Some(entry.clone()),
+        _ => None,
+    });
+    let entries = entries.collect::<Vec<_>>();
+    let payloads = world.rig.blobs.stored()[stored..].to_vec();
+    let gap = usize::from(result.whole().is_err());
+    assert_eq!(
+        (entries.len(), puts(world) - put, payloads.len()),
+        (gap, gap, gap),
+        "{row}: a call writes one gap entry for each Partial and nothing else"
+    );
+    for entry in &entries {
+        let named = |(_, bytes): &(CompartmentId, Vec<u8>)| {
+            let hash = tod_core::records::ContentHash::of(bytes);
+            entry.payload_ref == tod_core::records::PayloadRef::Stored(hash)
+        };
+        assert!(
+            payloads.iter().any(named),
+            "{row}: the gap entry names the payload the call put"
+        );
+    }
+    let task = world.rig.task(world.lease.task).0.compartment;
+    let clean = |(at, bytes): &(CompartmentId, Vec<u8>)| {
+        *at == task && !holds(bytes, TOKEN) && !holds(bytes, "/srv/")
+    };
+    assert!(
+        payloads.iter().all(clean),
+        "{row}: a gap payload stands in the task's compartment and holds neither the query text nor a provenance"
+    );
+    (result, world.logged()[from..].to_vec())
+}
+
 fn recovery_and_rollback_body(defect: bool) {
     let mut world = World::new();
     world.root_reads(&[]);
     let quotes = p5_model::Quotes::over(world.ports.model_access.clone());
     world.ports.model_access = quotes.clone();
+    let inside = Arc::new(Mutex::new(Vec::new()));
+    let (store, scope, record) = (world.rig.worker_store(), world.rig.scope, inside.clone());
+    world.rig.ports.model_access().on_call(Box::new(move || {
+        let row = store.get(&Key::Spend(scope)).unwrap().expect("a spend row");
+        let Record::Spend(spend) = row.into_record() else {
+            panic!("the scope's spend row")
+        };
+        let holds = spend.holds.iter();
+        let holds = holds.map(|hold| (hold.correlation, hold.amount.billionths()));
+        locked(&record).push(holds.collect::<Vec<_>>());
+    }));
     let texts = [
         format!("{TOKEN} claim-zqvxh"),
         format!("{TOKEN} {TOKEN} kept-zqvxi"),
@@ -4225,8 +4377,27 @@ fn recovery_and_rollback_body(defect: bool) {
             .unwrap()
     };
     let unspent = spend_row();
+    let spent = || {
+        let Some(Record::Spend(spend)) = spend_row().map(|row| row.into_record()) else {
+            panic!("the scope's spend row")
+        };
+        spend
+    };
+    let answer =
+        |kernel: &tod_kernel::Kernel, evidence: &[Item], limit: Cost, texts: &[&String]| {
+            let (charge, output) = answered(kernel, &world, world.run, evidence, limit);
+            let (cost, after) = (quotes.last_answer().cost.billionths(), spent());
+            Accounted {
+                charge,
+                output,
+                cost,
+                holds: after.holds.len(),
+                settled: after.settled.billionths(),
+                appended: appended(texts),
+            }
+        };
     assert_eq!(
-        turn(&kernel, &world, world.run, items(&r1)),
+        turn(&kernel, &world, world.run, items(&r1), roomy()),
         Ok(EvidenceTurn::Expired),
         "row 1: the items are past the call's deadline"
     );
@@ -4235,22 +4406,31 @@ fn recovery_and_rollback_body(defect: bool) {
         (0, 0, unspent),
         "row 1: nothing quoted, sent or held"
     );
-    let now = DEADLINE + 10_001;
-    let standing = due(memo(&world, &kept, &texts[1]), now);
-    let deleted = due(memo(&world, &gone, &texts[2]), now);
+    let later_deadline = DEADLINE + 10_001;
+    let standing = due(memo(&world, &kept, &texts[1]), later_deadline);
+    let deleted = due(memo(&world, &gone, &texts[2]), later_deadline);
+    let from = world.logged().len();
     let again = ok(world.call(&retriever, &query).result);
-    let all = vec![standing.clone(), ranked(now), deleted];
-    assert_eq!(again, whole(all, false), "row 1: the caller gathers again");
+    let all = vec![standing.clone(), ranked(later_deadline), deleted];
+    assert_eq!(
+        (again.clone(), &world.logged()[from..]),
+        (whole(all, false), &["bind", "find", "read", "read"][..]),
+        "row 1: the caller gathers again"
+    );
     world.wrapper.twist(Twist::OtherVersion);
     let from = world.logged().len();
     let r2 = ok(world.call(&retriever, &query).result);
-    assert_eq!(r2, partial(vec![ranked(now)], false, &both), "row 2");
+    assert_eq!(
+        r2,
+        partial(vec![ranked(later_deadline)], false, &both),
+        "row 2"
+    );
     assert_eq!(
         (world.wrapper.fired(), &world.logged()[from..]),
         (vec![Twist::OtherVersion], &["bind"][..]),
         "row 2: the binding under a version that was not offered is not taken"
     );
-    turns.push(answered(&kernel, &world, world.run, items(&r2)));
+    turns.push(answer(&kernel, items(&r2), roomy(), &[&texts[0]]));
     assert!(
         holds(&sent(&world)[0].prompt, &texts[0]),
         "row 2: the prompt holds the claim"
@@ -4258,7 +4438,7 @@ fn recovery_and_rollback_body(defect: bool) {
     locked(&crossed.held).armed = true;
     let from = world.logged().len();
     let r3 = ok(world.call(&retriever, &query).result);
-    let first = vec![standing.clone(), ranked(now)];
+    let first = vec![standing.clone(), ranked(later_deadline)];
     assert_eq!(
         r3,
         partial(first.clone(), false, &[("memo", DROPPED)]),
@@ -4275,7 +4455,23 @@ fn recovery_and_rollback_body(defect: bool) {
         ),
         "row 3: the second Read gets the first Read's held answer"
     );
-    turns.push(answered(&kernel, &world, world.run, items(&r3)));
+    let requests = world.provider.requests();
+    let asked = requests[from..].iter().filter_map(|logged| match logged {
+        Logged::Read(read) => Some((&read.key, &read.expected)),
+        _ => None,
+    });
+    let [(one, at), (other, also)] = &asked.collect::<Vec<_>>()[..] else {
+        panic!("row 3: two Reads")
+    };
+    assert!(
+        one != other && at == also,
+        "row 3: the two Reads ask two keys at one revision, so the held answer differs by its request id"
+    );
+    let joined = [&texts[1], &texts[0]];
+    let length = sent(&world)[0].prompt.len() + turns[0].output.len() + appended(&joined).len();
+    let model = world.rig.ports.model_access();
+    let own = model.quote(&policy().model, length as u64, policy().max_output);
+    turns.push(answer(&kernel, items(&r3), own, &joined));
     let (store, workspace) = (world.provider.clone(), world.identity.workspace());
     let delete = |key: &MemoryKey| {
         let (store, key) = (store.clone(), key.clone());
@@ -4283,8 +4479,19 @@ fn recovery_and_rollback_body(defect: bool) {
     };
     let hook = at_read(&world, 2, delete(&gone.0));
     let from = world.logged().len();
+    let (calls, rows) = (sent(&world).len(), operations(&world));
     let four = world.call(&retriever, &query);
     let r4 = ok(four.result);
+    if let Ok(evidence) = r4.whole() {
+        turns.push(answer(&kernel, evidence, roomy(), &[]));
+        let effect = EffectRequest::new(EffectKind::new("document").unwrap(), tracker(), vec![]);
+        let _ = kernel.request_effect(&world.lease, effect);
+    }
+    assert_eq!(
+        (sent(&world).len(), operations(&world)),
+        (calls, rows),
+        "row 4: a step that requires the deleted key's evidence stops on the gap"
+    );
     let missing = [("memo", GapKind::Missing)];
     assert_eq!(r4, partial(first.clone(), false, &missing), "row 4");
     assert_eq!(
@@ -4297,17 +4504,6 @@ fn recovery_and_rollback_body(defect: bool) {
         bind_words(&world)
     );
     assert_eq!(four.payloads, [words], "row 4: the gap names no key");
-    let (calls, rows) = (sent(&world).len(), operations(&world));
-    if let Ok(evidence) = r4.whole() {
-        turns.push(answered(&kernel, &world, world.run, evidence));
-        let effect = EffectRequest::new(EffectKind::new("document").unwrap(), tracker(), vec![]);
-        let _ = kernel.request_effect(&world.lease, effect);
-    }
-    assert_eq!(
-        (sent(&world).len(), operations(&world)),
-        (calls, rows),
-        "row 4: a step that requires the deleted key's evidence stops on the gap"
-    );
     let payload = [items(&r3)[0].bytes(), items(&r3)[1].bytes()].concat();
     let document = |kind: &str| {
         let kind = EffectKind::new(kind).unwrap();
@@ -4320,11 +4516,11 @@ fn recovery_and_rollback_body(defect: bool) {
     let state = kernel.dispatch(&world.lease, operation);
     let unknown = tod_core::records::OperationState::Unknown;
     assert_eq!(state, Ok(unknown), "row 5: the response is lost");
-    let kernel = world.worker();
-    let retriever = Arc::new(Retriever::new(Some(provider), listed(Retention::Durable)));
+    let further = world.worker();
+    let further_retriever = Arc::new(Retriever::new(Some(provider), listed(Retention::Durable)));
     let confirmed = tod_core::records::OperationState::Confirmed;
     assert_eq!(
-        kernel.reconcile(operation),
+        further.reconcile(operation),
         Ok(confirmed),
         "row 5: the further worker settles it"
     );
@@ -4350,8 +4546,8 @@ fn recovery_and_rollback_body(defect: bool) {
         "row 5: the further worker looks the write up and keeps its receipt"
     );
     if defect {
-        let copy = kernel.request_effect(&world.lease, document("document-copy"));
-        let delivered = kernel.dispatch(&world.lease, copy.unwrap());
+        let copy = further.request_effect(&world.lease, document("document-copy"));
+        let delivered = further.dispatch(&world.lease, copy.unwrap());
         assert_eq!(delivered, Ok(confirmed), "the copy is delivered");
     }
     assert_eq!(
@@ -4359,86 +4555,57 @@ fn recovery_and_rollback_body(defect: bool) {
         (1, 1, 1),
         "{DOCUMENT}: row 5: one operation row, one deliver call and one held write"
     );
-    let gather = || {
-        let rows = || {
-            let rows = support::snapshot(world.rig.observer()).into_iter();
-            let kept = |row: &tod_core::ports::record_store::Versioned| {
-                !matches!(row.record(), Record::TraceEntry(_))
-            };
-            rows.filter(kept).collect::<Vec<_>>()
-        };
-        let (before, put, traces) = (rows(), puts(&world), world.rig.trace_entries().len());
-        let result = ok(retriever.gather(&kernel, &world.lease, world.run, &query));
-        let gap = usize::from(result.whole().is_err());
-        let stored = world.rig.blobs.stored();
-        let added = (puts(&world) - put, world.rig.trace_entries().len() - traces);
-        assert!(
-            rows() == before && added == (gap, gap),
-            "a call writes one gap entry for each Partial and nothing else"
-        );
-        let payloads = &stored[stored.len() - gap..];
-        let task = world.rig.task(world.lease.task).0.compartment;
-        let clean = |(at, bytes): &(CompartmentId, Vec<u8>)| {
-            *at == task && !holds(bytes, TOKEN) && !holds(bytes, "/srv/")
-        };
-        assert!(
-            payloads.iter().all(clean),
-            "a gap payload stands in the task's compartment and holds no byte of a reply"
-        );
-        result
-    };
-    let from = world.logged().len();
-    let off = gather();
+    let behind = (&further, &*further_retriever);
+    let gather = |row: &str| gather_behind_restart(&world, behind, &query, row);
+    let (off, logged) = gather("row 6");
     let switched = [("memo", OFF), ("tod", OFF)];
     assert_eq!(
-        (&off, world.logged().len()),
-        (&partial(vec![ranked(now)], false, &switched), from),
+        (&off, logged.len()),
+        (&partial(vec![ranked(later_deadline)], false, &switched), 0),
         "row 6: the new Retriever starts off"
     );
-    retriever.enable();
-    let r6 = gather();
+    further_retriever.enable();
+    let (r6, logged) = gather("row 6");
     assert_eq!(
-        r6,
-        whole(first.clone(), false),
+        (r6.clone(), logged),
+        (whole(first.clone(), false), vec!["bind", "find", "read"]),
         "row 6: one gather behind the enable is whole"
     );
-    turns.push(answered(&kernel, &world, world.run, items(&r6)));
+    turns.push(answer(&further, items(&r6), roomy(), &joined));
     let outage = world.provider.clone();
     let hook = at_read(&world, 1, move || outage.set_available(false));
-    let from = world.logged().len();
-    let r7 = gather();
+    let (r7, logged) = gather("row 7");
     assert_eq!(
         r7,
-        partial(vec![ranked(now)], false, &[("memo", OUT)]),
+        partial(vec![ranked(later_deadline)], false, &[("memo", OUT)]),
         "row 7"
     );
     assert_eq!(
-        (hook.load(Ordering::SeqCst), &world.logged()[from..]),
-        (1, &["bind", "find", "read"][..]),
+        (hook.load(Ordering::SeqCst), logged),
+        (1, vec!["bind", "find", "read"]),
         "row 7: the provider is made unavailable behind an accepted Find"
     );
     world.provider.set_available(true);
-    let back = gather();
+    let (back, logged) = gather("row 7");
     assert_eq!(
-        back,
-        whole(first.clone(), false),
+        (back.clone(), logged),
+        (whole(first.clone(), false), vec!["bind", "find", "read"]),
         "row 7: the provider available again"
     );
-    let switch = Arc::downgrade(&retriever);
+    let switch = Arc::downgrade(&further_retriever);
     let hook = at_read(&world, 1, move || switch.upgrade().unwrap().disable());
-    let from = world.logged().len();
-    let r8 = gather();
+    let (r8, logged) = gather("row 8");
     assert_eq!(
         r8,
-        partial(vec![ranked(now)], false, &[("memo", OFF)]),
+        partial(vec![ranked(later_deadline)], false, &[("memo", OFF)]),
         "row 8"
     );
     assert_eq!(
-        (hook.load(Ordering::SeqCst), &world.logged()[from..]),
-        (1, &["bind", "find", "read"][..]),
+        (hook.load(Ordering::SeqCst), logged),
+        (1, vec!["bind", "find", "read"]),
         "row 8: the host's switch turned off behind an accepted Find"
     );
-    retriever.enable();
+    further_retriever.enable();
     let read_gone = || {
         reads(&world)
             .iter()
@@ -4446,44 +4613,77 @@ fn recovery_and_rollback_body(defect: bool) {
             .count()
     };
     let before = read_gone();
-    let r9 = gather();
+    let (r9, logged) = gather("row 9");
     assert_eq!(
-        (&r9, read_gone()),
-        (&whole(first.clone(), false), before),
+        (&r9, read_gone(), logged),
+        (
+            &whole(first.clone(), false),
+            before,
+            vec!["bind", "find", "read"]
+        ),
         "row 9: no item and no Read of the deleted key"
     );
     let _ = world.record("memo", gone.0.as_str(), &texts[3]);
     let hook = at_read(&world, 1, delete(&gone.0));
-    let recorded = gather();
-    assert_eq!(recorded, partial(first, false, &missing), "row 9");
+    let (recorded, logged) = gather("row 9");
+    assert_eq!(
+        (recorded.clone(), logged),
+        (
+            partial(first, false, &missing),
+            vec!["bind", "find", "read", "read"]
+        ),
+        "row 9"
+    );
     assert_eq!(
         (hook.load(Ordering::SeqCst), read_gone()),
         (1, before + 1),
         "row 9: the key recorded again is deleted inside its one Read"
     );
-    let (quoted, prompts) = (quotes.seen(), sent(&world));
+    let (quoted, prompts, inside) = (quotes.seen(), sent(&world), locked(&inside).clone());
     assert_eq!(
-        (quoted.len(), prompts.len(), turns.len()),
-        (3, 3, 3),
+        (quoted.len(), prompts.len(), turns.len(), inside.len()),
+        (3, 3, 3, 3),
         "row 10: the answered turns"
     );
-    let instruction = policy().instruction_text;
-    for (at, ((_, length, _, quote), call)) in quoted.iter().zip(&prompts).enumerate() {
-        let earlier = at
-            .checked_sub(1)
-            .map_or(&instruction, |prior| &prompts[prior].prompt);
-        assert!(
-            *length == call.prompt.len() as u64
-                && call.prompt.starts_with(earlier)
-                && call.prompt.ends_with(&turns[at].1)
-                && turns[at].0 < quote.billionths(),
+    assert_eq!(
+        quoted[1].3.billionths(),
+        own.billionths(),
+        "row 10: turn 1 runs at a limit equal to its own quote"
+    );
+    let mut earlier = [&policy().instruction_text[..], &checkpoint(&world)].concat();
+    let mut settled = 0;
+    let rows = quoted.iter().zip(&prompts).zip(turns.iter().zip(&inside));
+    for (at, (((_, length, _, quote), call), (turn, held))) in rows.enumerate() {
+        let expected = [&earlier[..], &turn.appended].concat();
+        assert_eq!(
+            (*length, &call.prompt),
+            (call.prompt.len() as u64, &expected),
             "row 10: turn {at}: the quote covers the instruction, the history and the appended part"
         );
+        assert_eq!(
+            held,
+            &vec![(call.correlation, quote.billionths())],
+            "row 10: turn {at}: inside the call the scope holds the turn's quote alone"
+        );
+        assert_eq!(
+            turn.charge, turn.cost,
+            "row 10: turn {at}: the charge is the model's cost"
+        );
+        assert!(
+            turn.charge < quote.billionths(),
+            "row 10: turn {at}: the charge {} stands under the quote {}",
+            turn.charge,
+            quote.billionths()
+        );
+        settled += turn.cost;
+        assert_eq!(
+            (turn.holds, turn.settled),
+            (0, settled),
+            "row 10: turn {at}: behind the answer no hold stands and the settled sum grew by its cost"
+        );
+        earlier = [&call.prompt[..], &turn.output].concat();
     }
-    let Record::Spend(spend) = world.rig.row(&Key::Spend(world.rig.scope)).into_record() else {
-        panic!("row 10: the scope's spend row")
-    };
-    let settled = turns.iter().map(|turn| turn.0).sum::<u64>();
+    let spend = spent();
     assert_eq!(
         (spend.holds.len(), spend.settled.billionths()),
         (0, settled),
