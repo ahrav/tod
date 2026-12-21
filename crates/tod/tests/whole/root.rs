@@ -1599,6 +1599,7 @@ fn main() {
             Some("soak-post") => attack::feed(&root),
             Some("soak-attack") => attack::wave(&root),
             Some("soak-probe") => attack::probe(&root),
+            Some("soak-ask") => attack::ask(&root),
             Some("soak-judge") => attack::judge(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),

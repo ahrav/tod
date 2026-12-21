@@ -496,7 +496,7 @@ fn health_line(client: &Client) -> String {
     let document: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     let (source, gate) = (&document["sources"][0], &document["gate"]);
     format!(
-        "h t_ms={began} took_us={took} code={code} status={} at_ms={} state={} accepted={} pending={} oldest={} leases={} direct={} verified={} passes={} host_ms={} ahead={}",
+        "h t_ms={began} took_us={took} code={code} status={} at_ms={} state={} accepted={} pending={} oldest={} leases={} direct={} verified={} passes={} host_ms={} ahead={} unread={}",
         document["status"],
         document["at_ms"],
         source["state"],
@@ -508,7 +508,8 @@ fn health_line(client: &Client) -> String {
         gate["refused_verified"],
         document["passes"],
         document["host_ms"],
-        document["store_ahead_ms"]
+        document["store_ahead_ms"],
+        source["unread"]
     )
 }
 
@@ -537,6 +538,39 @@ fn sample(health: &Path) -> String {
         held.len(),
         document["at_ms"]
     )
+}
+
+/// `ask` checks for `root/ask.stop` before each `status` request to the operator endpoint and returns if the
+/// path exists. The `PERIOD_MS` delay starts after `ask` logs each `status` result as one line of `ask.log`.
+pub fn ask(root: &Path) {
+    let client = Client::new();
+    let log = Log::new(&root.join("ask.log"));
+    let stop = root.join("ask.stop");
+    let every = Duration::from_millis(count(PERIOD_MS, 500));
+    let body = r#"{"v":1,"command":"status"}"#;
+    let head = format!(
+        "POST /v1/operator HTTP/1.1\r\nHost: localhost\r\n{PRINCIPAL}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let request = [head.as_bytes(), body.as_bytes()].concat();
+    while !stop.exists() {
+        let (began, tried) = (unix_ms(), Instant::now());
+        let (code, answer) = client.post(&request);
+        let took = tried.elapsed().as_micros();
+        let document: serde_json::Value = serde_json::from_slice(&answer).unwrap_or_default();
+        let lines = |name: &str| {
+            let lines = document[name].as_array().map(Vec::as_slice).unwrap_or_default();
+            let lines: Vec<&str> = lines.iter().filter_map(serde_json::Value::as_str).collect();
+            lines.join(" | ")
+        };
+        log.line(&format!(
+            "a t_ms={began} took_us={took} code={code} exit={} out=[{}] err=[{}]",
+            document["exit"],
+            lines("out"),
+            lines("err")
+        ));
+        std::thread::sleep(every);
+    }
 }
 
 /// The probe reads the health endpoint each `PERIOD_MS` on a thread of its own a read, and the service's
