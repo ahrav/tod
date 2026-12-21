@@ -269,9 +269,11 @@ fn each_rule_refuses_its_row() {
     assert!(valid(&ended(20)));
     assert!(valid("#!/bin/sh"));
     assert!(!valid("#!/bin/sh\r\n"));
+    assert!(!valid("#!/bin/sh\r"));
     let long = format!("#!/usr/bin/env{}python3", " ".repeat(250));
+    let wide = format!("{}\n[kinds.python]", " ".repeat(300));
     type Row<'a> = (&'a str, Option<&'a [u8]>, &'a [&'a str]);
-    let entries: [Row; 9] = [
+    let entries: [Row; 11] = [
         (
             "scratch/a.IpYnB",
             Some(b"#!/usr/bin/python3"),
@@ -295,9 +297,15 @@ fn each_rule_refuses_its_row() {
             Some(b"#!/bin/bash"),
             &["scratch/pre-commit: a hook that is not sh within 20 lines"],
         ),
+        ("scratch/a-pre-commit", Some(b"#!/bin/bash"), &[]),
         (
             "languages.toml",
             Some(b"x = 1\n[kinds.python]"),
+            &["languages.toml: line 2 declares Python"],
+        ),
+        (
+            "languages.toml",
+            Some(wide.as_bytes()),
             &["languages.toml: line 2 declares Python"],
         ),
         ("scratch/languages.toml", Some(b"[kinds.python]"), &[]),
@@ -316,7 +324,11 @@ fn each_rule_refuses_its_row() {
             "pre-commit: a hook that is not sh within 20 lines"
         ]
     );
-    for prefix in ["#!/bin/bash\n".to_owned(), ended(20) + "x"] {
+    for prefix in [
+        "#!/bin/bash\n".to_owned(),
+        ended(20) + "x",
+        format!("#!/bin/bash{}", "x".repeat(245)),
+    ] {
         let tail = io::repeat(b'x').take(1024 * 1024);
         let mut reader = prefix.as_bytes().chain(tail);
         assert_eq!(
@@ -353,6 +365,28 @@ fn each_rule_refuses_its_row() {
             valid
         );
     }
+    let mut reader = b"#!/bin/sh\n".chain(io::repeat(b'x').take(1024 * 1024));
+    assert!(
+        faults_of("scratch/b", Some(&mut reader))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader.get_ref().1.limit(),
+        1024 * 1024 - 246,
+        "read past 256 bytes"
+    );
+    let unopened = [Listed {
+        path: "x".to_owned(),
+        file: PathBuf::new(),
+        regular: true,
+    }];
+    let lines = report(&unopened, Vec::new());
+    assert!(
+        matches!(&lines[..], [root, line] if root == "languages.toml: no regular file at the root"
+            && line.starts_with("x: cannot be read: ")),
+        "{lines:?}"
+    );
     assert_eq!(escaped("a\nb\"c.PY".as_ref()), r#"a\nb\"c.PY"#);
     assert!(python_by_name(&escaped("a\nb\"c.PY".as_ref())));
     assert!(left_out("target") && left_out(".git"));
