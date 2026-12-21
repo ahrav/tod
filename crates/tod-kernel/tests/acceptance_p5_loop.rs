@@ -7862,6 +7862,74 @@ mod acceptance {
                 assert_eq!(grants, 1, "one grant");
                 assert!(fx.now() <= expiry, "the claim falls inside the kept lease");
             }
+
+            struct Gone {
+                inner: Arc<dyn BlobStore>,
+                hash: ContentHash,
+            }
+
+            impl BlobStore for Gone {
+                fn put(
+                    &self,
+                    compartment: CompartmentId,
+                    bytes: &[u8],
+                ) -> Result<ContentHash, PortError> {
+                    self.inner.put(compartment, bytes)
+                }
+
+                fn get(
+                    &self,
+                    compartment: CompartmentId,
+                    hash: &ContentHash,
+                ) -> Result<Option<Vec<u8>>, PortError> {
+                    if *hash == self.hash {
+                        return Ok(None);
+                    }
+                    self.inner.get(compartment, hash)
+                }
+            }
+
+            #[test]
+            fn held_run_s_take_in_replaces_the_list_of_take_lost() {
+                let seed = tod_seed();
+                let name = "held_run_s_take_in_replaces_the_list_of_take_lost";
+                let mut stream = Stream::new(seed, name);
+                let page = stream.between(4, 16);
+                let late = stream.between(0, 5_000);
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let lease = fx.rig.leased_task("parked");
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                let done = arrival("done").with_correlation_id(awaited);
+                let delivery = DeliveryId::new(fx.rig.source.clone(), done.key().clone());
+                let mut ports = fx.own.ports();
+                ports.record_store = fx.clocked.clone();
+                ports.destination = fx.destination.clone();
+                ports.blob_store = Arc::new(Gone {
+                    inner: fx.blobs.clone(),
+                    hash: ContentHash::of(done.payload()),
+                });
+                let sources = vec![fx.rig.source.clone()];
+                let limits = limits(200, LONG, page);
+                fx.worker = Worker::new(ports, fx.logged.clone(), sources, limits).unwrap();
+                let task = fx.task("held");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                fx.start();
+                assert_eq!(fx.worker.take_lost(), [], "the claiming pass loses nothing");
+                fx.rig.ports.intake().push(&fx.rig.source, done);
+                fx.at(TAKE_IN_MS + late);
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                let event = fx.rig.observer().event_by_delivery(&delivery).unwrap();
+                let lost = event.expect("the completion's event").record().key();
+                assert_eq!(
+                    fx.worker.take_lost(),
+                    [lost],
+                    "the take-in beside the run lists its lost key"
+                );
+                assert_eq!(fx.worker.take_lost(), [], "the list is read once");
+            }
         }
     }
 }
