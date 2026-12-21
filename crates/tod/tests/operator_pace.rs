@@ -12228,12 +12228,15 @@ fn one_more_life(
     (ids, ahead)
 }
 
+type AtomicCount = std::sync::atomic::AtomicU64;
+
 fn status_until(
     root: &Path,
     gap: Duration,
     halt: &AtomicBool,
     tally: &Mutex<BTreeMap<String, u64>>,
     (says, phase): (&[&str], Duration),
+    (first, base, mark, flown): (usize, Instant, &AtomicCount, &AtomicCount),
 ) {
     let shown = root.display().to_string();
     let waited = |length: Duration| {
@@ -12243,7 +12246,7 @@ fn status_until(
         }
     };
     waited(phase);
-    let mut said = 0_usize;
+    let mut said = first;
     while !halt.load(Ordering::SeqCst) {
         let word = says[said % says.len()];
         let (word, task) = word
@@ -12258,12 +12261,27 @@ fn status_until(
         for name in NAMES {
             command.env_remove(name);
         }
+        let began = base.elapsed().as_micros();
         let Ok(output) = command.output() else {
             continue;
         };
+        let ended = base.elapsed().as_micros();
+        let entry_at = u128::from(mark.load(Ordering::SeqCst));
+        let in_flight = entry_at > 0 && began <= entry_at && ended >= entry_at;
+        if in_flight {
+            flown.fetch_add(1, Ordering::SeqCst);
+        }
         let err = String::from_utf8_lossy(&output.stderr);
         let first = err.lines().next().unwrap_or("").replace(&shown, "<root>");
-        let key = format!("{word} code={:?} err={first:?}", output.status.code());
+        let flight = if in_flight {
+            " in-flight-at-the-entry"
+        } else {
+            ""
+        };
+        let key = format!(
+            "{word}{flight} code={:?} err={first:?}",
+            output.status.code()
+        );
         *tally.lock().expect("the tally").entry(key).or_default() += 1;
         waited(gap);
     }
@@ -12408,6 +12426,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     );
     let line_of = |tool: &str| match tool {
         "cp" => format!("cp -a {c} {d}"),
+        "cpb" => format!("cp -a --reflink=never {c} {d}"),
         "tar" => format!("tar -C {t} -xf {a}"),
         "last" => format!("tar -C {t} -xf {o}"),
         _ => format!("rsync -a {c}/ {d}/"),
@@ -12444,6 +12463,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     let holders = knob("TOD_LOOP_HOLDERS", 0);
     let phase_ms = knob("TOD_LOOP_PHASE_MS", 0);
     let start_equal = knob("TOD_LOOP_START_EQUAL", 1) == 1;
+    let held_us = knob("TOD_LOOP_HELD_US", 12_000).max(1);
     let sized = |files: &[(String, u64, u64)]| -> Vec<(String, u64)> {
         files.iter().map(|file| (file.0.clone(), file.1)).collect()
     };
@@ -12459,6 +12479,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
             let lengths = Mutex::new(Vec::new());
             let (mut same, mut whole, mut lost, mut ended) = (0_u64, 0_u64, 0_u64, 0_u64);
             let mut alike = 0_u64;
+            let (mut flights, mut flight_differs, mut ahead_of_stop) = (0_u64, 0_u64, 0_u64);
             let mut lay_ms = Vec::new();
             for round in 0..rounds {
                 let halt = AtomicBool::new(false);
@@ -12468,17 +12489,60 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     0 => Duration::ZERO,
                     phase_ms => Duration::from_millis(next_of(&mut seed) % phase_ms),
                 };
+                let (held_arm, gated) = (arm.starts_with("held"), arm.ends_with("-gate"));
+                let turn = usize::try_from(round).unwrap_or(0);
+                let (base, mark) = (Instant::now(), AtomicCount::new(0));
+                let flown = AtomicCount::new(0);
+                let first = if gap.is_zero() { 0 } else { turn };
+                let mut held_word = None;
+                if held_arm {
+                    let word = says[turn % says.len()];
+                    let (word, task) = word
+                        .split_once(':')
+                        .map_or((word, None), |(word, task)| (word, Some(task)));
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+                    command.arg(word).arg(data(root)).stdin(Stdio::null());
+                    if let Some(task) = task {
+                        command.arg(task);
+                    }
+                    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                    for name in NAMES {
+                        command.env_remove(name);
+                    }
+                    let child = command.spawn().expect("the word runs");
+                    let pid = child.id();
+                    std::thread::sleep(Duration::from_micros(next_of(&mut seed) % held_us));
+                    let _ = support::signal(pid, SUSPEND);
+                    if halted(pid, Duration::from_millis(200)) == 'Z' {
+                        let _ = child.wait_with_output();
+                        ahead_of_stop += 1;
+                        continue;
+                    }
+                    let key = format!("the held word {word} stood at {}", stands_at(root, pid));
+                    *tally.lock().expect("the tally").entry(key).or_default() += 1;
+                    held_word = Some((child, word));
+                }
+                let held_pid = held_word.as_ref().map(|(child, _)| child.id());
+                let continued = AtomicBool::new(false);
+                let (loops_now, readers_now) = if held_arm { (0, 0) } else { (words, holders) };
                 let laying = std::thread::scope(|scope| {
-                    let loops: Vec<_> = (0..words)
+                    let loops: Vec<_> = (0..loops_now)
                         .map(|_| {
-                            scope.spawn(|| status_until(root, gap, &halt, &tally, (&says, phase)))
+                            scope.spawn(|| {
+                                let flight = (first, base, &mark, &flown);
+                                status_until(root, gap, &halt, &tally, (&says, phase), flight);
+                            })
                         })
                         .collect();
-                    let readers: Vec<_> = (0..holders)
+                    let readers: Vec<_> = (0..readers_now)
                         .map(|_| scope.spawn(|| holders_until(&t, &halt, &tally, &lengths)))
                         .collect();
-                    std::thread::sleep(wait);
+                    if !held_arm {
+                        std::thread::sleep(wait);
+                    }
                     if arm != "bare" {
+                        let at = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        mark.store(at.max(1), Ordering::SeqCst);
                         laid(&entry, "file");
                     }
                     if arm == "entry-lsof" {
@@ -12488,6 +12552,29 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                         *tally.lock().expect("the tally").entry(key).or_default() += 1;
                         lengths.lock().expect("the lengths").push(ms);
                     }
+                    if gated {
+                        let (mut reads, mut named) = (0_u64, 0_u64);
+                        loop {
+                            let (names, ms) = holders_named(&t);
+                            lengths.lock().expect("the lengths").push(ms);
+                            reads += 1;
+                            if names.is_empty() || reads >= 200 {
+                                break;
+                            }
+                            named += 1;
+                            if let Some(pid) = held_pid
+                                && !continued.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = support::signal(pid, CONTINUE);
+                                let _ = ends_within(pid, Duration::from_secs(20));
+                            }
+                        }
+                        let key = format!(
+                            "the gate passed behind {reads} reads of the holders, {named} of which \
+                             named a process"
+                        );
+                        *tally.lock().expect("the tally").entry(key).or_default() += 1;
+                    }
                     fs::rename(data(root), &retired).expect("data is moved away");
                     let laying = timed_line(&line_of(tool));
                     halt.store(true, Ordering::SeqCst);
@@ -12496,6 +12583,27 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     }
                     laying
                 });
+                if let Some((mut child, word)) = held_word {
+                    let pid = child.id();
+                    if !continued.swap(true, Ordering::SeqCst) {
+                        let _ = support::signal(pid, CONTINUE);
+                    }
+                    if !ends_within(pid, Duration::from_secs(20)) {
+                        let _ = child.kill();
+                    }
+                    let output = child.wait_with_output().expect("the word ends");
+                    let err = String::from_utf8_lossy(&output.stderr);
+                    let shown_root = root.display().to_string();
+                    let first = err.lines().next().unwrap_or("");
+                    let first = first.replace(&shown_root, "<root>");
+                    let key = format!(
+                        "the held word {word} ended with code={:?} err={first:?}",
+                        output.status.code()
+                    );
+                    *tally.lock().expect("the tally").entry(key).or_default() += 1;
+                }
+                let in_flight = flown.load(Ordering::SeqCst) > 0;
+                flights += u64::from(in_flight);
                 lay_ms.push(laying.1);
                 let found = prints(&data(root));
                 let told = against(&reference, &found);
@@ -12506,6 +12614,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     lifted(&entry);
                 }
                 same += u64::from(equal);
+                flight_differs += u64::from(!equal && in_flight);
                 alike += u64::from(!equal && by_sizes);
                 if !equal || (arm == "bare" && start_equal) {
                     let Up {
@@ -12526,7 +12635,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                         (false, false) => ended += 1,
                     }
                     println!(
-                        "{label}: b: arm={arm} tool={tool} round={round}: laid={laying:?}; against the \
+                        "{label}: b: arm={arm} tool={tool} round={round} in_flight={in_flight}: laid={laying:?}; against the \
                          copy: differ={:?} absent={:?} extra={:?} names_and_sizes_equal={by_sizes}; a start: {start}; accepted equal to \
                          the count ahead={}; events, and of the last life found, handled, held={scan:?}; \
                          sound={sound}",
@@ -12552,6 +12661,11 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     read_ms.get(read_ms.len() / 2),
                     read_ms.last()
                 )
+            );
+            println!(
+                "{label}: c: arm={arm} tool={tool}: rounds with a word in flight when the entry was laid=\
+                 {flights}, of which differ={flight_differs}; held words that ended ahead of their \
+                 stop={ahead_of_stop}"
             );
             println!(
                 "{label}: c: arm={arm} tool={tool}: rounds={rounds} loops={words} says={says:?} gap={gap:?} phase_below_ms={phase_ms}; the laying \
@@ -12968,6 +13082,14 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
         "{label}: arm={arm}: the record store's cached bytes ahead: {:?}",
         cached().trim()
     );
+    if arm == "order" {
+        if manager() {
+            raise_order(label, root, &side, limit);
+        }
+        case.finish();
+        held.finish();
+        return;
+    }
     if arm == "unit" {
         if manager() {
             raise_unit(label, root, &side, limit);
@@ -13021,6 +13143,279 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
     );
     case.finish();
     held.finish();
+}
+
+fn raise_order(label: &str, root: &Path, side: &Side, limit: Duration) {
+    let mistake = std::env::var("TOD_RAISE_MISTAKE").unwrap_or_else(|_| "none".to_owned());
+    let hand = std::env::var("TOD_RAISE_HAND").unwrap_or_else(|_| "status".to_owned());
+    let act_ms = knob("TOD_RAISE_ACT_MS", 10_000);
+    let watch = Duration::from_secs(knob("TOD_START_LIMIT_S", 300));
+    let after = Duration::from_secs(knob("TOD_RAISE_AFTER_S", 3));
+    let left_ms = u128::from(knob("TOD_RAISE_LEFT_S", 40)) * 1_000;
+    let health = root.join("var/tod/health.json");
+    let store = data(root).join("records/store.db");
+    let cached = || {
+        let said = said_by(&format!("fincore --noheadings -o RES {}", store.display()));
+        said.trim().to_owned()
+    };
+    let layout = || {
+        let mut head = [0_u8; 64];
+        let read = File::open(&store).and_then(|mut file| file.read_exact(&mut head));
+        read.map(|()| big_word(&head, 60)).ok()
+    };
+    let word = |dir: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("status").arg(dir).stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        for name in NAMES {
+            command.env_remove(name);
+        }
+        command.spawn().expect("the word runs")
+    };
+    let shown = root.display().to_string();
+    let said = |child: std::process::Child, from: Instant| {
+        let output = child.wait_with_output().expect("the word ends");
+        let ms = from.elapsed().as_millis();
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr).replace(&shown, "<root>");
+        let first: Option<String> = out
+            .lines()
+            .next()
+            .map(|line| line.chars().take(100).collect());
+        format!(
+            "ended with {} {ms} ms in; lines on standard output: {}; the first: {first:?}; standard \
+             error: {:?}",
+            output.status,
+            out.lines().count(),
+            err.trim_end()
+        )
+    };
+    let mut steps = Vec::<String>::new();
+    let cold = matches!(
+        mistake.as_str(),
+        "no-read" | "no-hand" | "ended" | "early-unit" | "second-word"
+    );
+    steps.push(format!(
+        "ahead: cached {}; layout {:?}; the health file: {}",
+        cached(),
+        layout(),
+        health_of(root)
+    ));
+    if mistake == "root" {
+        let from = Instant::now();
+        let child = word(root);
+        steps.push(format!(
+            "`tod status <root>`, the service's root in the place of data: {}; layout {:?}; cached {}",
+            said(child, from),
+            layout(),
+            cached()
+        ));
+    }
+    if !cold {
+        let read = timed_line(&format!("cat {} > /dev/null", store.display()));
+        steps.push(format!(
+            "the store's file read once: {read:?}; cached {}",
+            cached()
+        ));
+    }
+    let mut running: Option<(std::process::Child, Instant)> = None;
+    let mut left: Option<std::process::Child> = None;
+    if mistake == "no-hand" {
+        steps.push("no open by hand".to_owned());
+    } else if hand == "start" || mistake == "left" {
+        let (lines, from) = (side.lines(), Instant::now());
+        let process = plain(root, side);
+        let up = comes_inside(watch, || side.lines() > lines);
+        let (at, read) = (from.elapsed().as_millis(), health_of(root));
+        if mistake == "left" {
+            steps.push(format!(
+                "a start by hand: its start line={up} {at} ms in; the health file: {read}; left running"
+            ));
+            left = Some(process);
+        } else {
+            ended_by_term(process);
+            steps.push(format!(
+                "a start by hand: its start line={up} {at} ms in; the health file: {read}; ended by \
+                 SIGTERM at its start line; the health file behind it: {}; layout {:?}",
+                health_of(root),
+                layout()
+            ));
+        }
+    } else {
+        let from = Instant::now();
+        let child = word(&data(root));
+        match mistake.as_str() {
+            "ended" => {
+                std::thread::sleep(Duration::from_millis(act_ms));
+                let sent = support::signal(child.id(), 2);
+                steps.push(format!(
+                    "`tod status <data>` by hand, SIGINT {act_ms} ms in sent={sent}: {}; cached {}; \
+                     layout {:?}; the files: {:?}",
+                    said(child, from),
+                    cached(),
+                    layout(),
+                    sizes_under(&data(root))
+                ));
+                let from = Instant::now();
+                let again = word(&data(root));
+                steps.push(format!(
+                    "said again: {}; layout {:?}",
+                    said(again, from),
+                    layout()
+                ));
+            }
+            "second-word" => {
+                std::thread::sleep(Duration::from_millis(act_ms));
+                let beside = Instant::now();
+                let second = word(&data(root));
+                steps.push(format!(
+                    "a second `tod status <data>` {act_ms} ms in, beside the first: {}; the health \
+                     file: {}",
+                    said(second, beside),
+                    health_of(root)
+                ));
+                steps.push(format!(
+                    "the first: {}; layout {:?}",
+                    said(child, from),
+                    layout()
+                ));
+            }
+            "early-unit" => {
+                std::thread::sleep(Duration::from_millis(act_ms));
+                steps.push(format!(
+                    "`tod status <data>` by hand runs; the unit is started {act_ms} ms in"
+                ));
+                running = Some((child, from));
+            }
+            _ => steps.push(format!(
+                "`tod status <data>` by hand: {}; layout {:?}; cached {}",
+                said(child, from),
+                layout(),
+                cached()
+            )),
+        }
+    }
+    let settings: Vec<String> = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .iter()
+    .map(|setting| (*setting).to_owned())
+    .collect();
+    let read_health = || {
+        let text = fs::read_to_string(&health).unwrap_or_default();
+        let line: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let word = |name: &str| line[name].as_str().unwrap_or("-").to_owned();
+        let pid = line["pid"].as_u64().unwrap_or(0);
+        (format!("{}/{}", word("status"), word("reason")), pid)
+    };
+    let began_ms = now_ms();
+    let unit = Unit::service("order", &settings, root, side);
+    let from = Instant::now();
+    let mut seen = Vec::<(u128, String)>::new();
+    let mut mains = Vec::<(u128, String)>::new();
+    let mut checks = Vec::<String>::new();
+    let (mut judged, mut since) = (String::new(), Instant::now());
+    let mut up = None::<(u128, Instant)>;
+    while from.elapsed() < watch {
+        let at = from.elapsed().as_millis();
+        let shown_unit = unit.show();
+        let main = shown_unit.get("MainPID").cloned().unwrap_or_default();
+        let runs = !main.is_empty() && main != "0";
+        let (read, pid) = read_health();
+        let ours = runs && pid.to_string() == main;
+        let whose = if ours { "" } else { " of another process" };
+        let line = format!("unit={} health={read}{whose}", state_of(&shown_unit));
+        if seen.last().is_none_or(|last| last.1 != line) {
+            seen.push((at, line));
+        }
+        if runs && mains.last().is_none_or(|last| last.1 != main) {
+            mains.push((at, main.clone()));
+            since = Instant::now();
+        }
+        let good = ours && read.starts_with("healthy/");
+        if runs && judged != main && since.elapsed() >= limit {
+            judged.clone_from(&main);
+            let verdict = if good {
+                "a good start"
+            } else {
+                "no good start"
+            };
+            checks.push(format!(
+                "at {at} ms the check read {read}{whose} for {main}: {verdict}"
+            ));
+        }
+        let ended = running
+            .as_mut()
+            .is_some_and(|(child, _)| matches!(child.try_wait(), Ok(Some(_))));
+        if ended && let Some((child, began)) = running.take() {
+            steps.push(format!(
+                "{at} ms behind the unit's start the open by hand: {}; layout {:?}",
+                said(child, began),
+                layout()
+            ));
+        }
+        if at >= left_ms
+            && let Some(process) = left.take()
+        {
+            let document = health_through(side).map_or_else(|error| error, |read| read.line());
+            ended_by_term(process);
+            steps.push(format!(
+                "{at} ms behind the unit's start: the document: {document}; the start by hand is \
+                 ended by SIGTERM"
+            ));
+        }
+        if good {
+            up = up.or(Some((at, Instant::now())));
+        } else {
+            up = None;
+        }
+        let stood = up.is_some_and(|(_, since)| since.elapsed() >= after);
+        if stood && running.is_none() && left.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let document = health_through(side).map_or_else(|error| error, |read| read.line());
+    let journal: Vec<String> = unit
+        .journal()
+        .into_iter()
+        .map(|(at, said)| format!("{}: {said}", i128::from(at) - i128::from(began_ms)))
+        .collect();
+    let mut errors: BTreeMap<String, u64> = BTreeMap::new();
+    for line in side.text("err").lines() {
+        *errors.entry(line.replace(&shown, "<root>")).or_default() += 1;
+    }
+    println!(
+        "{label}: order: mistake={mistake} hand={hand}: the steps: {steps:#?}; healthy at {:?} ms behind \
+         the unit's start; the main processes by ms: {mains:?}; the unit and the health file by ms: \
+         {seen:#?}; the check {limit:?} behind each start: {checks:#?}; the journal by ms: \
+         {journal:#?}; the service's standard error by line and count: {errors:#?}; the unit at the \
+         end: {}; cached: {}; the document: {document}",
+        up.map(|(at, _)| at),
+        state_of(&unit.show()),
+        cached()
+    );
+    let stop_ms = unit.stop();
+    drop(unit);
+    if let Some(process) = left.take() {
+        ended_by_term(process);
+    }
+    if let Some((child, began)) = running.take() {
+        println!(
+            "{label}: order: the open by hand at the end: {}",
+            said(child, began)
+        );
+    }
+    println!(
+        "{label}: order: stopped in {stop_ms} ms; the status on the stopped root: {}; layout behind: \
+         {:?}; the files under data: {:?}",
+        binary(root, &["status"]),
+        layout(),
+        sizes_under(&data(root))
+    );
 }
 
 fn raise_unit(label: &str, root: &Path, side: &Side, limit: Duration) {
@@ -14034,15 +14429,32 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         assert!(came, "{label}: the life {tag} came up: {told}");
         let before = accepted.unwrap_or(0);
         ids.extend(burst_of(&side, tag, count, &taken));
-        let rests = || {
+        let rests_at = |want: u64| {
             let read = health_through(&side).ok();
             read.is_some_and(|read| {
-                read.accepted == Some(before + count) && read.pending == Some(0) && read.leases == 0
+                read.accepted == Some(want) && read.pending == Some(0) && read.leases == 0
             })
         };
-        let rested = comes_inside(Duration::from_secs(240), rests);
+        let rested = comes_inside(Duration::from_secs(240), || rests_at(before + count));
+        let repeats = if tag == "third-life" {
+            knob("TOD_LIVES_THIRD_REPEATS", 0)
+        } else {
+            0
+        };
+        let mut repeated = 0_u64;
+        for nth in 0..repeats {
+            let Some(id) = ids.get(usize::try_from(nth).unwrap_or(0) % ids.len().max(1)) else {
+                break;
+            };
+            let answered = side.call(&post("/v1/intake", &event(id)));
+            repeated += u64::from(matches!(answered, Ok((202, _))));
+            let taken_in = before + count + repeated;
+            let _ = comes_inside(Duration::from_secs(10), || rests_at(taken_in));
+        }
+        let count_all = count + repeated;
         std::thread::sleep(Duration::from_millis(300));
-        let rested = rested && comes_inside(Duration::from_secs(60), rests);
+        let rested =
+            rested && comes_inside(Duration::from_secs(60), || rests_at(before + count_all));
         let ended = if kill {
             let mut process = tried.process.take().expect("the life's process");
             process.kill().expect("the service takes SIGKILL");
@@ -14056,12 +14468,13 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let closed = (close && !kill).then(|| binary(root, &["status"]));
         let (brief, lines) = told_under(&data(root));
         println!(
-            "{label}: a: the life {tag}: {count} new keys from accepted={before}, rested={rested}, \
+            "{label}: a: the life {tag}: {count} new keys from accepted={before}, then {repeated} repeats one \
+             at a time, rested={rested}, \
              stopped by {ended}; the files at the stop: {at_the_stop:?}; a status on the stopped root \
              behind it: {closed:?}; the files then: {:?}; the reads: {brief}; {lines:#?}",
             sizes_under(&data(root))
         );
-        before + count
+        before + count_all
     };
     let at_1 = life("first-life", knob("TOD_LIVES_BEFORE", 300), &mut ids, false);
     let copy_1 = timed_line(&format!("cp -a {d} {h}/copy-1"));
@@ -14072,10 +14485,26 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         false,
     );
     let copy_2 = timed_line(&format!("cp -a {d} {h}/copy-2"));
-    let status = binary(root, &["status"]);
+    let status = if std::env::var_os("TOD_LIVES_NO_STATUS").is_some() {
+        "none said".to_owned()
+    } else {
+        binary(root, &["status"])
+    };
     let behind_status = told_under(&data(root)).0;
     let killed = std::env::var("TOD_LIVES_END").is_ok_and(|end| end == "kill");
     let at_3 = life("third-life", knob("TOD_LIVES_THIRD", 1), &mut ids, killed);
+    let same_as_copy_2: Vec<(String, bool)> = ["records/store.db", "spool/spool.db", "blobs/*.db"]
+        .iter()
+        .map(|name| {
+            let same = shell(&format!("cmp -s {d}/{name} {h}/copy-2/{name}"));
+            ((*name).to_owned(), same)
+        })
+        .collect();
+    println!(
+        "{label}: a: each main file as the root stands against copy-2's, equal by bytes: \
+         {same_as_copy_2:?}; the files of copy-2: {:?}",
+        sizes_under(&held.root().join("copy-2"))
+    );
     println!(
         "{label}: a: accepted behind each life: {at_1}, {at_2}, {at_3}; copy-1 and copy-2 by cp -a: \
          {copy_1:?} {copy_2:?}; a status on the stopped root between the second and the third life: \
