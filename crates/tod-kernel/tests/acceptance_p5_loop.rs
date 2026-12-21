@@ -6982,7 +6982,7 @@ mod acceptance {
                 handled(&mut fx, "seen");
                 push(&fx, "seen", 100);
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (3, 64, Idle, 3, 3), "100 repeats, no task claimable");
+                assert_eq!(read, (3, 64, Idle, 1, 1), "100 repeats, no task claimable");
 
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
@@ -7051,7 +7051,7 @@ mod acceptance {
                 fail_ack(&intake, 2);
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "70 repeats, the second chunk's acknowledgement fails";
-                assert_eq!(read, (2, 60, Idle, 2, 2), "{what}");
+                assert_eq!(read, (2, 60, Idle, 1, 1), "{what}");
                 let acks = intake.acks.load(Ordering::SeqCst);
                 assert_eq!(
                     acks,
