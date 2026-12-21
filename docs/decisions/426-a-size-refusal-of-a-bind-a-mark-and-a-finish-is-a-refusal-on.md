@@ -31,8 +31,9 @@ holds 58 scopes, and behind a span 64.
 
 **The window's general form.** `ports::Stage` names a ground's stage, `Protected` or `Size`, and `Engine::window`
 and `SlotContext::window` take a stage. `slot::Ground` is one reason for a refusal as a test of one snapshot:
-`Unproven(task)` holds where `protected` fails for the task, `TooLarge { scope, least }` where the chain from
-`scope` to the root resolves and holds `least` scopes or more, and `Walk { scope, least }` where the kernel's
+`Unproven(task)` holds where `protected` fails for the task. `TooLarge` tests a fixed count against the bound,
+including the resolved chain length when the transaction guards a scope. `FinishWithWaits` counts the finish's
+puts in the snapshot, as described below. `Walk { scope, least }` holds where the kernel's
 walk from `scope` loads `least` scope rows or more: each row up to and including the first absent or ill-formed
 one, ending ahead of a repeated scope and of the store's own scope, whether or not the chain resolves. The
 engine holds a list of `Held`, one ground with its window, for each slot. At the start mark of a verb that
@@ -51,12 +52,13 @@ step with the oracle on, and no decision is drawn for it; with the oracle off no
 event `Walk` from the event's scope with `least(4)`, 61 rows, since the kernel's bind counts the store's scope row
 and the rows its walk loaded, the absent or ill-formed one where the walk stops among them, and refuses by size
 where they and three puts pass the bound. A leased `Dispatch` gets `TooLarge` from the task's scope with
-`least(4)`. A leased finishing step gets `Unproven` where the world holds links. Where it names no wait, it gets
-`TooLarge` from the task's scope with `least(2 + handled)`, `handled` counting each distinct id once, for a task
-that serves a finding, 63 for the roles' finish, and `usize::MAX`, a count that no chain reaches, for any other
-task. A finishing step that names a wait gets no `TooLarge`: the kernel puts a new wait and the completion it
-finds and no row for a registered wait, so a count of named ids is no count of the commit's puts, and a `TooLarge`
-of such a step is a refusal beside no window. Every other verb gets none. The kernel's bind binds at a chain of 60
+`least(4)`. A leased finishing step gets `Unproven` where the world holds links. Its size ground counts the
+lease fence, the task put and one put per distinct handled event. Only a task serving a finding adds its scope
+chain. An empty finish for a finding therefore reaches the bound's first refusal at 63 scopes. A finish for
+another task can exceed the bound through its event puts alone: 62 events fit and 63 do not. Each distinct new
+wait adds a wait put, and its selected completion adds an event put unless that event is already counted. A
+registered wait adds no put. The window evaluates those choices against each snapshot it observes.
+Every other verb gets no size ground. The kernel's bind binds at a chain of 60
 scopes and answers `TooLarge` at 61, which the unit test
 `a_bind_is_refused_by_size_from_the_chain_length_that_its_ground_names` reads beside the ground, and
 `a_bind_is_refused_by_size_from_the_rows_its_walk_loads_where_the_chain_does_not_resolve` reads a bind of 60 rows
@@ -112,14 +114,15 @@ and its fixture holds no link. While the source's scope alone hangs, a bind, a m
 span the kernel answers them `TooLarge`, the role takes it as a refusal beside that state and holds the attempt
 until the state changes, and behind the operator's restores the verb commits.
 
-**Two seed lines.** Seed 209 fails the case as `unclassified-error` with the finish's second read behind a size
+**Regression seeds.** Seed 209 fails the case as `unclassified-error` with the finish's second read behind a size
 refusal made and its answer left unused (g068), left out (g069), or with the refusal standing where either read
 holds (c629w); seed 121 fails it as `liveness-bound` with a mark over the bound planning again or answering
 `Contended` whether or not its rows held (c365w). Each is the first failing seed of seeds 0 to 1,023 of the case
 under its planted change, and before these lines each of the four planted changes passed every line of the list.
 By the lead's ruling for this cycle a tried row red in that walk takes a line at its first failing seed, so
 c365w's line stands beside the line of g068 that the ticket names. The other planted rows fail first at seeds the
-list holds: 0, 1, 8 and 11.
+list holds: 0, 1, 8 and 11. Seed 134 covers a separate bind regression: when the kernel skips its second read
+of the rows of an oversized bind, the case fails as `unclassified-error`. The unchanged kernel passes all three seeds.
 
 **What the build of the ticket leaves out, and why.** The independent build's judge of a denied send waits with
 the unit that cuts a window at the call's last new read: no worded row fails by it at this head, and
@@ -128,10 +131,11 @@ record of a call's reads, so no test of `ports.rs` moves. `Operator::on_ladders`
 of spans at none, and the test of one-row moves sets that count on a span operator. The operator's detour with
 its case and the walk case wait with later units. The window that opens on the last judged snapshot waits with
 the judges of a call's answer, so the engine builds one snapshot of its own at each bind, dispatch and finishing
-step. The build's seed lines stay out, and the two lines above stand in their place.
+step. The three regression seeds above come from runs of this case.
 
-**What stays untested.** A finish that handles events beside a size refusal, against the kernel. A step and a
-park over the transaction bound have no window of a stage of their own and keep the wildcard arm.
+**Coverage limits.** The tests compare a non-finding finish that handles events against the kernel at 64 and
+65 entries. The listed span case uses an empty finish; it does not exercise the wait-bearing finish. A continuing
+step and a park over the transaction bound have no size window and keep the wildcard arm.
 
 **The run's cap.** Over seeds 0 to 1,023 of the case with the oracle on and the unchanged kernel, the largest
 count of port calls of one run is 979, 872 in the fault phase and 107 in the liveness phase, at seed 647, against

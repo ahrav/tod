@@ -509,14 +509,22 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
     })
 }
 
-/// A `Ground` is one reason for a refusal, which `holds` tests against one snapshot. `Unproven(task)` holds
-/// where `protected` fails for `task`. `TooLarge` holds where the chain from `scope` resolves and holds `least`
-/// scopes or more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ground {
     Unproven(TaskId),
-    TooLarge { scope: ScopeId, least: usize },
-    Walk { scope: ScopeId, least: usize },
+    TooLarge {
+        scope: Option<ScopeId>,
+        least: usize,
+    },
+    FinishWithWaits {
+        task: TaskId,
+        waits: BTreeSet<CorrelationId>,
+        handled: BTreeSet<EventId>,
+    },
+    Walk {
+        scope: ScopeId,
+        least: usize,
+    },
 }
 
 impl Ground {
@@ -524,7 +532,7 @@ impl Ground {
     pub const fn stage(&self) -> Stage {
         match self {
             Self::Unproven(_) => Stage::Protected,
-            Self::TooLarge { .. } | Self::Walk { .. } => Stage::Size,
+            Self::TooLarge { .. } | Self::FinishWithWaits { .. } | Self::Walk { .. } => Stage::Size,
         }
     }
 
@@ -534,12 +542,60 @@ impl Ground {
     pub fn holds(&self, snapshot: &Snapshot) -> bool {
         match *self {
             Self::Unproven(task) => !protected(snapshot, task),
-            Self::TooLarge { scope, least } => {
-                chain(snapshot, scope).is_some_and(|chain| chain.len() >= least)
-            }
+            Self::TooLarge { scope, least } => chain_reaches(snapshot, scope, least),
+            Self::FinishWithWaits {
+                task,
+                ref waits,
+                ref handled,
+            } => oversized_finish(snapshot, task, waits, handled),
             Self::Walk { scope, least } => walked(snapshot, scope) >= least,
         }
     }
+}
+
+fn chain_reaches(snapshot: &Snapshot, scope: Option<ScopeId>, least: usize) -> bool {
+    match scope {
+        Some(scope) => chain(snapshot, scope).is_some_and(|chain| chain.len() >= least),
+        None => least == 0,
+    }
+}
+
+fn oversized_finish(
+    snapshot: &Snapshot,
+    task: TaskId,
+    waits: &BTreeSet<CorrelationId>,
+    handled: &BTreeSet<EventId>,
+) -> bool {
+    let Some(task) = snapshot.task(task) else {
+        return false;
+    };
+    let mut new = BTreeSet::new();
+    for &id in waits {
+        match snapshot.wait(id) {
+            None => {
+                new.insert(id);
+            }
+            Some(wait) if wait.task == task.id && wait.state == WaitState::Open => return false,
+            Some(_) => (),
+        }
+    }
+    let mut beside = 2 + handled.len() + new.len();
+    if !new.is_empty() {
+        for event in snapshot.events() {
+            if event.status == EventStatus::Pending
+                && event.compartment == task.compartment
+                && event.task.is_none_or(|bound| bound == task.id)
+                && event.correlation_id.is_some_and(|id| new.remove(&id))
+            {
+                beside += usize::from(!handled.contains(&event.id));
+                if new.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    let scope = matches!(task.serves, Serves::Finding(_)).then_some(task.scope);
+    new.is_empty() && chain_reaches(snapshot, scope, least(beside))
 }
 
 /// `walked` counts the scopes whose rows the kernel's `scope_chain` loads from `scope` in `snapshot`, an absent
@@ -569,6 +625,10 @@ pub const fn opens(verb: &Verb) -> bool {
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
 /// `TRANSACTION_BOUND`.
+fn least(beside: usize) -> usize {
+    (TRANSACTION_BOUND + 1).saturating_sub(beside)
+}
+
 #[must_use]
 pub fn grounds(
     verb: &Verb,
@@ -576,7 +636,6 @@ pub fn grounds(
     snapshot: &Snapshot,
     judged: bool,
 ) -> Vec<Ground> {
-    let least = |beside: usize| (TRANSACTION_BOUND + 1).saturating_sub(beside);
     let mut grounds = Vec::new();
     if !opens(verb) {
         return grounds;
@@ -595,7 +654,7 @@ pub fn grounds(
             if let Some(task) = snapshot.task(lease.task) {
                 let scope = task.scope;
                 grounds.push(Ground::TooLarge {
-                    scope,
+                    scope: Some(scope),
                     least: least(4),
                 });
             }
@@ -612,15 +671,21 @@ pub fn grounds(
             if judged {
                 grounds.push(Ground::Unproven(lease.task));
             }
-            if let Some(task) = snapshot.task(lease.task)
-                && waits.is_empty()
-            {
-                let chained = matches!(task.serves, Serves::Finding(_));
-                let handled: BTreeSet<&EventId> = handled.iter().collect();
-                let beside = 2 + handled.len();
-                let least = if chained { least(beside) } else { usize::MAX };
-                let scope = task.scope;
-                grounds.push(Ground::TooLarge { scope, least });
+            if let Some(task) = snapshot.task(lease.task) {
+                let handled = handled.iter().copied().collect::<BTreeSet<_>>();
+                let ground = if waits.is_empty() {
+                    Ground::TooLarge {
+                        scope: matches!(task.serves, Serves::Finding(_)).then_some(task.scope),
+                        least: least(2 + handled.len()),
+                    }
+                } else {
+                    Ground::FinishWithWaits {
+                        task: task.id,
+                        waits: waits.iter().copied().collect(),
+                        handled,
+                    }
+                };
+                grounds.push(ground);
             }
         }
         _ => {}
@@ -1656,7 +1721,7 @@ mod tests {
             let [mark, bind] = marks();
             let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &held, true);
             let size = |least| Ground::TooLarge {
-                scope: scope(),
+                scope: Some(scope()),
                 least,
             };
             let walk = |least| Ground::Walk {
@@ -1675,8 +1740,10 @@ mod tests {
                 },
                 ..step_mark(&[])
             };
-            let unchained = [Ground::Unproven(task()), size(usize::MAX)];
-            assert_eq!(of(&finish(Vec::new(), Vec::new())), unchained);
+            let unchained = of(&finish(Vec::new(), Vec::new()));
+            assert_eq!(unchained[0], Ground::Unproven(task()));
+            assert_eq!(unchained[1].stage(), crate::ports::Stage::Size);
+            assert!(!unchained[1].holds(&held));
             let marks = [mark.clone(), bind.clone(), step_mark(&[])];
             let finishing = finish(Vec::new(), vec![correlation()]);
             let open = [true, true, false, true];
@@ -1701,7 +1768,9 @@ mod tests {
             assert_eq!(of(&finish(handled.clone(), Vec::new())), [size(62)]);
             let twice = vec![handled[0], handled[0]];
             assert_eq!(of(&finish(twice, Vec::new())), [size(62)]);
-            assert_eq!(of(&finish(handled, vec![correlation()])), []);
+            let named = of(&finish(handled, vec![correlation()]));
+            assert_eq!(named.len(), 1);
+            assert!(!named[0].holds(&serving));
             assert!(size(2).holds(&held));
             assert!(!size(3).holds(&held));
             assert!(walk(2).holds(&held));
@@ -1718,6 +1787,89 @@ mod tests {
             assert!(!size(1).holds(&ill));
             assert!(walk(1).holds(&ill));
             assert!(!walk(2).holds(&ill));
+        }
+
+        #[test]
+        fn finish_size_without_scope_guards_counts_distinct_event_puts() {
+            use super::{
+                A, Expect, RecordStore, Step, StepEnd, Transaction, rig, source, step_verb,
+            };
+            let rig = rig();
+            let mut slot = rig.slot(A, 0);
+            let world = &rig.shared.world;
+            let scope = world.snapshot().cursor(source(0)).unwrap().scope;
+            let row = Task::new(task(), Serves::Goal, scope, home(), START);
+            let mut put = Transaction::new().put(Record::Task(row), Expect::Absent);
+            let events: Vec<_> = (0..63).map(|n| event(n, &format!("e{n}"))).collect();
+            for mut event in events.iter().cloned() {
+                event.status = EventStatus::Handled;
+                put = put.put(Record::Event(event), Expect::Absent);
+            }
+            world.host().record_store().commit(put).unwrap();
+            let lease = slot
+                .call(Verb::Claim(task()), None, |k| k.claim(task()))
+                .unwrap();
+            let state = world.snapshot();
+            for count in [63, 62] {
+                let mut handled: Vec<_> = events[..count].iter().map(|event| event.id).collect();
+                handled.push(handled[0]);
+                let step = Step::new(handled, vec![], vec![], StepEnd::Finish);
+                let verb = step_verb(&step);
+                let size = grounds(&verb, Some(&lease), &state, false);
+                let result = slot.call(verb, Some(&lease), |k| k.commit_step(&lease, step));
+                let expected = if count == 63 {
+                    Err(tod_kernel::KernelError::TooLarge)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(result, expected);
+                assert_eq!(size.len(), 1);
+                assert_eq!(size[0].holds(&state), count == 63);
+            }
+        }
+
+        #[test]
+        fn finish_size_recounts_waits_and_the_first_matching_completion_in_each_state() {
+            let events: Vec<_> = (0..59).map(|n| event(n, &format!("e{n}"))).collect();
+            let mut rows = vec![
+                Record::Task(Task::new(
+                    task(),
+                    Serves::Finding(finding()),
+                    scope(),
+                    home(),
+                    START,
+                )),
+                Record::Scope(granting(scope())),
+                Record::Scope(granting(root())),
+            ];
+            rows.extend(events.iter().cloned().map(Record::Event));
+            let mut extra = event(100, "extra");
+            extra.task = None;
+            extra.correlation_id = Some(correlation());
+            rows.push(Record::Event(extra));
+            let verb = Verb::CommitStep {
+                then: super::StepEnd::Finish,
+                handled: events.iter().map(|e| e.id).collect(),
+                waits: vec![correlation(); 2],
+                destinations: vec![],
+            };
+            let mut registered = rows.clone();
+            registered.push(Record::Wait(wait(WaitState::Completed)));
+            let registered = snapshot(registered);
+            let size = grounds(&verb, step_mark(&[]).lease.as_ref(), &registered, false);
+            assert_eq!(size.len(), 1, "a registered wait still opens a size window");
+            assert!(!size[0].holds(&registered), "63 entries");
+            assert!(
+                size[0].holds(&snapshot(rows.clone())),
+                "65 with a new wait and event"
+            );
+            let mut first = events[0].clone();
+            first.correlation_id = Some(correlation());
+            rows.push(Record::Event(first));
+            assert!(
+                !size[0].holds(&snapshot(rows)),
+                "64 when the first completion is listed"
+            );
         }
 
         #[test]
