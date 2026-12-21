@@ -209,7 +209,7 @@
       {"id": "b2", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"same_as": "b1"}, "rule": "binding-states-the-request"},
       {"id": "r3", "under": "b2", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
       {"id": "b3", "bind": {"principal": "a-harness-2", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"same_as": "b1"}, "rule": "binding-states-the-request"},
-      {"id": "r4", "under": "b3", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"same_as": "r1"}, "rule": "hidden-reads-as-absent"},
+      {"id": "r4", "under": "b3", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"content": {"text": "Write short sentences vexaqu7z", "revision": "1", "provenance": "path=/srv/project session=shared-session"}}, "rule": "hidden-reads-as-absent"},
       {"id": "f1", "under": "b3", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "style", "revision": "1"}}, {"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 2, "more": false, "covers": {"notes": "whole"}}}, "rule": "hidden-reads-as-absent"}
     ]},
     {"id": "read-missing-current-revision-hidden", "steps": [
@@ -220,7 +220,16 @@
       {"id": "r2", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "2"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
       {"id": "s2", "stage": "restart"},
       {"id": "b2", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
-      {"id": "r3", "under": "b2", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "hidden-reads-as-absent"}
+      {"id": "r3", "under": "b2", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
+      {"id": "s3", "stage": {"record": {"workspace": "a1", "source": "notes", "key": "style", "revision": "3", "text": "Write for both readers zubrite3", "readers": ["a-user-1", "a-harness-2"], "provenance": "session=shared-session"}}},
+      {"id": "f1", "under": "b2", "find": {"query": "zubrite3", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "style", "revision": "3"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "r4", "under": "b2", "read": {"source": "notes", "key": "style", "expected": "2"}, "expect": {"changed": "3"}, "rule": "changed-carries-the-revision"},
+      {"id": "s4", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
+      {"id": "f2", "under": "b2", "find": {"query": "zubrite3", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [], "count": 0, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "s5", "stage": "clear"},
+      {"id": "s6", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
+      {"id": "r5", "under": "b2", "read": {"source": "notes", "key": "style", "expected": "2"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
+      {"id": "s7", "stage": "clear"}
     ]},
     {"id": "read-denied-for-a-source", "steps": [
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
@@ -307,24 +316,34 @@
     {"id": "lag-after-a-delete", "steps": [
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "s1", "stage": {"delete": {"workspace": "a1", "source": "notes", "key": "style"}}},
-      {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 1}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
       {"id": "s2", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "f2", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "f2", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 1}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
       {"id": "s3", "stage": "clear"},
+      {"id": "r0", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "absent-reads-missing"},
       {"id": "s4", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "absent-reads-missing"},
-      {"id": "s5", "stage": "clear"}
+      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"same_as": "r0"}, "rule": "absent-reads-missing"},
+      {"id": "s5", "stage": "clear"},
+      {"id": "f3", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "s6", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
+      {"id": "f4", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "s7", "stage": "clear"}
     ]},
     {"id": "lag-after-a-narrowing-record", "steps": [
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "s1", "stage": {"record": {"workspace": "a1", "source": "notes", "key": "style", "revision": "2", "text": "Write for the harness alone zorvain3", "readers": ["a-harness-2"], "provenance": "path=/srv/project session=shared-session"}}},
-      {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 1}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
       {"id": "s2", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "f2", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "f2", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 1}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
       {"id": "s3", "stage": "clear"},
+      {"id": "r0", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
       {"id": "s4", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
-      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": "missing", "rule": "hidden-reads-as-absent"},
-      {"id": "s5", "stage": "clear"}
+      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"same_as": "r0"}, "rule": "hidden-reads-as-absent"},
+      {"id": "s5", "stage": "clear"},
+      {"id": "f3", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
+      {"id": "s6", "stage": {"lag_stated": {"workspace": "a1", "source": "notes"}}},
+      {"id": "f4", "under": "b1", "find": {"query": "quvalet6", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "plan", "revision": "1"}}], "count": 1, "more": false, "covers": {"notes": "whole"}, "behind": ["notes"]}}, "rule": "lag-is-stated"},
+      {"id": "s7", "stage": "clear"}
     ]},
     {"id": "find-under-a-read-binding", "steps": [
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["read"], "version": 1}}, "rule": "binding-states-the-request"},

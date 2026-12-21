@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::retrieval::fixture::Set;
 use tod_core::ports::retrieval::{
-    Declined, Factory, InMemoryRetrieval, Logged, Retrieval, Revision, Staging,
+    BindAnswer, BindRequest, Binding, BindingId, Declined, Factory, InMemoryRetrieval, Logged,
+    Reply, Retrieval, Revision, Staging,
 };
 use tod_core::records::Timestamp;
 
@@ -43,8 +45,21 @@ pub fn layout(root: &Path) -> Vec<String> {
 }
 
 pub fn texts() -> Vec<(&'static str, String)> {
+    texts_in(&directory())
+}
+
+pub fn texts_in(root: &Path) -> Vec<(&'static str, String)> {
+    let mut files = FILES.map(str::to_owned).to_vec();
+    files.sort();
+    let folder = std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir());
+    assert!(folder, "SP-11 row 1: the fixture directory is a folder");
+    assert_eq!(
+        layout(root),
+        files,
+        "SP-11 row 1: the directory holds the six files"
+    );
     let read = |name: &'static str| {
-        let text = std::fs::read_to_string(directory().join(name));
+        let text = std::fs::read_to_string(root.join(name));
         (name, text.unwrap_or_else(|error| panic!("{name}: {error}")))
     };
     FILES.map(read).to_vec()
@@ -54,10 +69,48 @@ pub fn load() -> Set {
     parse(&texts()).unwrap_or_else(|refusal| panic!("{refusal}"))
 }
 
+pub fn only(file: &str, case: Option<&str>) -> Set {
+    let mut set = load();
+    set.files.retain(|(name, _)| name == file);
+    for (_, cases) in &mut set.files {
+        cases
+            .cases
+            .retain(|played| case.is_none_or(|case| played.id == case));
+    }
+    set
+}
+
+#[derive(Default)]
+pub struct Bindings(Mutex<BTreeMap<BindingId, Binding>>);
+
+impl Bindings {
+    pub fn bind(&self, provider: &dyn Retrieval, request: &BindRequest) -> Reply<BindAnswer> {
+        let reply = provider.bind(request);
+        let answer = reply.clone().accept(&request.call, request.call.deadline);
+        if let Ok(BindAnswer::Bound(offer)) = answer {
+            let binding = request
+                .take(offer)
+                .expect("the provider's binding stands within its request");
+            let mut bindings = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            bindings.insert(binding.id().clone(), binding);
+        }
+        reply
+    }
+
+    pub fn get(&self, id: &BindingId) -> Option<Binding> {
+        let bindings = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        bindings.get(id).cloned()
+    }
+}
+
 #[derive(serde::Deserialize)]
-struct Header {
+struct Format {
     #[serde(default)]
     format: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+struct Contract {
     #[serde(default)]
     contract: serde_json::Value,
 }
@@ -67,10 +120,11 @@ pub fn parse(texts: &[(&str, String)]) -> Result<Set, String> {
     let mut files = Vec::new();
     for (name, text) in texts {
         let malformed = |error: serde_json::Error| format!("{name}: {error}");
-        let header: Header = serde_json::from_str(text).map_err(malformed)?;
+        let header: Format = serde_json::from_str(text).map_err(malformed)?;
         if header.format != 1 {
             return Err(format!("{name}: the fixture's format is 1"));
         }
+        let header: Contract = serde_json::from_str(text).map_err(malformed)?;
         if header.contract != 1 {
             return Err(format!("{name}: the fixture's contract version is 1"));
         }

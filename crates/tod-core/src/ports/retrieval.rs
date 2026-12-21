@@ -586,24 +586,26 @@ impl State {
             return FindAnswer::Rejected;
         }
         let tod = (!keys.is_empty()).then(SourceName::tod);
-        let (mut covers, mut ranked, mut unsearched) = (BTreeMap::new(), Vec::new(), Vec::new());
+        let (mut covers, mut ranked) = (BTreeMap::new(), Vec::new());
         for source in tod.iter().chain(&request.sources) {
             let cover = self.cover(binding.identity, source);
-            let mut matched = self.matches(binding.identity, source, request);
-            match &cover {
-                Cover::Whole(_) => {}
-                Cover::Part(_) => unsearched.extend_from_slice(&matched[matched.len() / 2..]),
-                Cover::Denied | Cover::Unavailable => matched.clear(),
-            }
-            ranked.append(&mut matched);
+            let matched = match &cover {
+                Cover::Whole(_) | Cover::Part(_) => self.matches(binding.identity, source, request),
+                Cover::Denied | Cover::Unavailable => Vec::new(),
+            };
+            let searched = match &cover {
+                Cover::Part(_) => matched.len() / 2,
+                Cover::Whole(_) | Cover::Denied | Cover::Unavailable => matched.len(),
+            };
+            let flagged = matched.into_iter().enumerate();
+            ranked.extend(flagged.map(|(at, matched)| (matched, at < searched)));
             covers.insert(source.clone(), cover);
         }
         ranked.sort();
-        let searched = ranked.iter().filter(|r| !unsearched.contains(r)).count();
-        let limited = ranked.iter().take(request.limit.get());
+        let searched = ranked.iter().filter(|(_, searched)| *searched).count();
+        let limited = ranked.into_iter().take(request.limit.get());
         let hits: Vec<Hit> = limited
-            .filter(|r| !unsearched.contains(r))
-            .map(|(.., h)| h.clone())
+            .filter_map(|((.., hit), searched)| searched.then_some(hit))
             .collect();
         let more = searched > hits.len();
         FindAnswer::Found(Found { hits, more, covers })
@@ -734,7 +736,9 @@ const REPORTED: &str = "every asked source has one cover";
 const TOKENS: &str = "no key, revision, view, source name or binding id holds a fixture's token";
 const PLACES: &str = "a set holds at most 65,535 cases";
 const STEP_IDS: &str = "the steps of a case have distinct ids";
+const COUNTED: &str = "a found row states its count unless a cover is part";
 const SCOPES: &str = "the workspaces and the principals of a set have distinct names and scope ids";
+const CANDIDATE_NAMES: &str = "the candidates of a set have distinct names";
 
 pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
     let numbers = set
@@ -753,6 +757,15 @@ pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
             place = u16::checked_add(place, 1).unwrap_or_else(|| panic!("{at}: {PLACES}"));
             let ids: BTreeSet<&str> = case.steps.iter().map(|step| step.id.as_str()).collect();
             assert_eq!(ids.len(), case.steps.len(), "{at}: {STEP_IDS}");
+            for step in &case.steps {
+                if let Some(fixture::Expect::Found(found)) = &step.expect {
+                    let part = found
+                        .covers
+                        .values()
+                        .any(|c| *c == fixture::CoverWord::Part);
+                    assert!(part || found.count.is_some(), "{at} {}: {COUNTED}", step.id);
+                }
+            }
             let mut play = Play::new(factory, set, &tokens, bindings, place, &at);
             for step in &case.steps {
                 let at = format!("{at} {}", step.id);
@@ -823,6 +836,7 @@ impl<'a> Play<'a> {
             .iter()
             .map(|w| (w.name.as_str(), play.scope(&w.id, None)))
             .collect();
+        let mut children = Vec::new();
         for principal in &set.records.principals {
             let root = roots
                 .get(principal.workspace.as_str())
@@ -831,18 +845,31 @@ impl<'a> Play<'a> {
                 .id
                 .as_ref()
                 .map(|id| play.scope(id, Some(root.id)));
+            children.extend(own.as_ref().map(|own| own.id));
             let identity = Identity::of_chain(own.iter().chain([root]))
                 .unwrap_or_else(|| play.unknown(at, &principal.name));
             play.workspaces
                 .insert(principal.workspace.as_str(), identity.workspace());
             play.principals.insert(principal.name.as_str(), identity);
         }
-        let root_ids: BTreeSet<ScopeId> = roots.values().map(|root| root.id).collect();
+        let root_ids = roots.values().map(|root| root.id);
+        let scope_ids: BTreeSet<ScopeId> = root_ids.chain(children.iter().copied()).collect();
         let identities: BTreeSet<&Identity> = play.principals.values().collect();
         assert!(
-            root_ids.len() == set.records.workspaces.len()
+            scope_ids.len() == set.records.workspaces.len() + children.len()
                 && identities.len() == set.records.principals.len(),
             "{at}: {SCOPES}"
+        );
+        let names: BTreeSet<&str> = set
+            .records
+            .candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            names.len(),
+            set.records.candidates.len(),
+            "{at}: {CANDIDATE_NAMES}"
         );
         for entry in &set.records.entries {
             play.stage(&fixture::Stage::Record(entry.clone()), at);
@@ -1729,7 +1756,6 @@ pub mod fixture {
     #[serde(deny_unknown_fields)]
     pub struct Found {
         pub among: Vec<Hit>,
-        #[serde(default)]
         pub count: Option<usize>,
         pub more: bool,
         pub covers: BTreeMap<SourceName, CoverWord>,

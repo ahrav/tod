@@ -27,12 +27,13 @@
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["handoffs"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["handoffs"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "b2", "bind": {"principal": "a-user-2", "sources": ["handoffs"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["handoffs"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "r1", "under": "b1", "read": {"source": "handoffs", "key": "draft", "expected": "1"}, "expect": {"content": {"text": "Draft one belvoq8t", "revision": "1", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
-      {"id": "r2", "under": "b2", "read": {"source": "handoffs", "key": "draft", "expected": "1"}, "expect": {"content": {"text": "Draft one belvoq8t", "revision": "1", "provenance": "session=shared-session"}}, "rule": "revision-of-its-own-key"},
+      {"id": "r2", "under": "b2", "read": {"source": "handoffs", "key": "draft", "expected": "1"}, "expect": {"content": {"text": "Draft one belvoq8t", "revision": "1", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
       {"id": "s3", "stage": {"record": {"workspace": "a1", "source": "handoffs", "key": "aside", "revision": "1", "text": "Aside for the harness rimvoxe5", "readers": ["a-harness-2"], "provenance": "session=shared-session"}}},
+      {"id": "r5", "under": "b1", "read": {"source": "handoffs", "key": "draft", "expected": "1"}, "expect": {"content": {"text": "Draft one belvoq8t", "revision": "1", "provenance": "session=shared-session"}}, "rule": "revision-of-its-own-key"},
       {"id": "s4", "stage": {"record": {"workspace": "a1", "source": "handoffs", "key": "draft", "revision": "2", "text": "Draft two tasmuro3", "readers": ["a-user-1"], "provenance": "session=shared-session"}}},
       {"id": "s5", "stage": {"record": {"workspace": "a2", "source": "handoffs", "key": "draft", "revision": "2", "text": "Draft two tasmuro3", "readers": ["a-user-2"], "provenance": "session=shared-session"}}},
       {"id": "r3", "under": "b1", "read": {"source": "handoffs", "key": "draft", "expected": "2"}, "expect": {"content": {"text": "Draft two tasmuro3", "revision": "2", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
-      {"id": "r4", "under": "b2", "read": {"source": "handoffs", "key": "draft", "expected": "2"}, "expect": {"content": {"text": "Draft two tasmuro3", "revision": "2", "provenance": "session=shared-session"}}, "rule": "revision-of-its-own-key"}
+      {"id": "r4", "under": "b2", "read": {"source": "handoffs", "key": "draft", "expected": "2"}, "expect": {"content": {"text": "Draft two tasmuro3", "revision": "2", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"}
     ]}
   ]
 }

@@ -286,7 +286,7 @@ mod conformance {
         use std::sync::{Arc, Mutex, PoisonError};
 
         use tod_core::identity::WorkspaceId;
-        use tod_core::ports::retrieval::fixture::Set;
+        use tod_core::ports::retrieval::fixture::{Case, Deadline, Expect, Step};
         use tod_core::ports::retrieval::{
             BindAnswer, BindRequest, Binding, BindingId, Cover, Entry, FindAnswer, FindRequest,
             Found, Freshness, InMemoryRetrieval, MemoryKey, Offer, ReadAnswer, ReadRequest, Reply,
@@ -294,17 +294,19 @@ mod conformance {
         };
 
         use super::refuses;
-        use crate::retrieval_set::{FILES, Scripted, Staged, lay, load, parse, texts};
+        use crate::retrieval_set::{
+            Bindings, FILES, Scripted, Staged, lay, load, only, parse, texts,
+        };
 
         struct Inner {
             provider: Arc<InMemoryRetrieval>,
             staged: Staged,
-            bindings: Mutex<BTreeMap<BindingId, Binding>>,
+            bindings: Bindings,
         }
 
         impl Inner {
             fn new(provider: Arc<InMemoryRetrieval>, staged: Staged) -> Self {
-                let bindings = Mutex::default();
+                let bindings = Bindings::default();
                 Self {
                     provider,
                     staged,
@@ -313,24 +315,11 @@ mod conformance {
             }
 
             fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
-                let reply = self.provider.bind(request);
-                match reply.clone().accept(&request.call, request.call.deadline) {
-                    Ok(BindAnswer::Bound(offer)) => {
-                        let binding = request
-                            .take(offer)
-                            .expect("the provider's binding stands within its request");
-                        let mut bindings =
-                            self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
-                        bindings.insert(binding.id().clone(), binding);
-                    }
-                    Ok(BindAnswer::Refused(_)) | Err(_) => {}
-                }
-                reply
+                self.bindings.bind(&*self.provider, request)
             }
 
             fn binding(&self, id: &BindingId) -> Option<Binding> {
-                let bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
-                bindings.get(id).cloned()
+                self.bindings.get(id)
             }
 
             fn records(
@@ -439,17 +428,6 @@ mod conformance {
 
         fn row(rule: Rule, row: &str) -> String {
             format!("{}: {row}", rule.sentence())
-        }
-
-        fn only(file: &str, case: Option<&str>) -> Set {
-            let mut set = load();
-            set.files.retain(|(name, _)| name == file);
-            for (_, cases) in &mut set.files {
-                cases
-                    .cases
-                    .retain(|played| case.is_none_or(|case| played.id == case));
-            }
-            set
         }
 
         fn part_as_whole(
@@ -809,6 +787,8 @@ mod conformance {
             );
         }
 
+        type Plant = fn(&mut [Step]);
+
         #[test]
         fn fixture_refuses_format() {
             let committed = texts();
@@ -863,6 +843,29 @@ mod conformance {
             copy[3].1 = value.to_string();
             let refused = parse(&copy).expect_err(FILES[3]);
             assert!(refused.contains("the fixture's format is 1"), "{refused}");
+            let doubled = committed[1]
+                .1
+                .replacen("\"format\": 1,", "\"format\": 2,", 1)
+                .replacen("\"contract\": 1,", "\"contract\": 1, \"contract\": 1,", 1);
+            let mut copy = committed.clone();
+            copy[1].1 = doubled;
+            let refused = parse(&copy).expect_err(FILES[1]);
+            assert!(refused.contains("the fixture's format is 1"), "{refused}");
+            let mut set = load();
+            let case = set.files[0]
+                .1
+                .cases
+                .iter_mut()
+                .find(|case| case.id == "find-hits");
+            let step = case.and_then(|case| case.steps.iter_mut().find(|step| step.id == "f1"));
+            match step.and_then(|step| step.expect.as_mut()) {
+                Some(Expect::Found(found)) => found.count = None,
+                other => panic!("find-hits f1 is a found row: {other:?}"),
+            }
+            refuses(
+                "cases/outcomes.json find-hits f1: a found row states its count unless a cover is part",
+                || drop(conformance(&Scripted::new(), &set)),
+            );
             let mut set = load();
             set.files[0].1.cases[1].steps[1].id = set.files[0].1.cases[1].steps[0].id.clone();
             refuses(
@@ -876,20 +879,73 @@ mod conformance {
                 "the workspaces and the principals of a set have distinct names",
                 || drop(conformance(&Scripted::new(), &set)),
             );
-            for plant in ["under", "expect", "rule"] {
+            let scopes =
+                "the workspaces and the principals of a set have distinct names and scope ids";
+            let mut set = load();
+            let harness = set.records.principals[1]
+                .id
+                .clone()
+                .expect("a-harness-2 has an id");
+            set.records.principals[3].id = Some(format!("ffff{}", &harness[4..]));
+            refuses(scopes, || drop(conformance(&Scripted::new(), &set)));
+            let mut set = load();
+            let mut second = set.records.principals[0].clone();
+            second.name = "a-user-3".to_owned();
+            set.records.principals.push(second);
+            refuses(scopes, || drop(conformance(&Scripted::new(), &set)));
+            let mut set = load();
+            let mut fourth = set.records.workspaces[0].clone();
+            fourth.name = "c1".to_owned();
+            fourth.id = format!("ffff{}", &fourth.id[4..]);
+            set.records.workspaces.push(fourth);
+            refuses(scopes, || drop(conformance(&Scripted::new(), &set)));
+            let mut set = load();
+            set.records.candidates[1].name = set.records.candidates[0].name.clone();
+            refuses("the candidates of a set have distinct names", || {
+                drop(conformance(&Scripted::new(), &set))
+            });
+            let mut set = load();
+            set.records.workspaces.clear();
+            set.records.principals.clear();
+            set.records.entries.clear();
+            set.files.truncate(1);
+            let empty = |n: usize| Case {
+                id: format!("c{n}"),
+                steps: Vec::new(),
+            };
+            set.files[0].1.cases = (1..=65_535).map(empty).collect();
+            assert!(
+                conformance(&Scripted::new(), &set).calls.is_empty(),
+                "65,535 cases play"
+            );
+            set.files[0].1.cases.push(empty(65_536));
+            refuses(
+                "cases/outcomes.json c65536: a set holds at most 65,535 cases",
+                || drop(conformance(&Scripted::new(), &set)),
+            );
+            let plants: [(usize, &str, Plant); 8] = [
+                (4, "b0", |steps| steps[0].under = Some(steps[0].id.clone())),
+                (4, "s1", |steps| steps[1].expect = steps[0].expect.clone()),
+                (4, "s1", |steps| steps[1].rule = steps[0].rule),
+                (4, "s1", |steps| steps[1].deadline = Some(Deadline::Past)),
+                (4, "s1", |steps| steps[1].under = Some(steps[0].id.clone())),
+                (4, "s1", |steps| {
+                    steps[1].earlier = Some(steps[0].id.clone())
+                }),
+                (1, "f1", |steps| {
+                    steps[1].earlier = Some(steps[0].id.clone())
+                }),
+                (1, "r1", |steps| {
+                    steps[2].earlier = Some(steps[0].id.clone())
+                }),
+            ];
+            for (case, at, plant) in plants {
                 let mut set = load();
-                let steps = &mut set.files[0].1.cases[4].steps;
-                let (bind, stage) = (steps[0].clone(), &mut steps[1]);
-                match plant {
-                    "under" => steps[0].under = Some(bind.id),
-                    "expect" => stage.expect = bind.expect,
-                    _ => stage.rule = bind.rule,
-                }
-                let at = if plant == "under" { "b0" } else { "s1" };
+                let planted = &mut set.files[0].1.cases[case];
+                plant(&mut planted.steps);
+                let id = planted.id.clone();
                 refuses(
-                    &format!(
-                        "bind-refused-for-scope {at}: a step holds one of stage, bind, find and read"
-                    ),
+                    &format!("{id} {at}: a step holds one of stage, bind, find and read"),
                     || drop(conformance(&Scripted::new(), &set)),
                 );
             }

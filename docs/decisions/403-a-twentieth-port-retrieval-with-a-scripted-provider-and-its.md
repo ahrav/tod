@@ -76,8 +76,9 @@ deadline is a factory's use of the hook, which moves the reader's clock inside t
 
 Its match rule is its own and makes its answers a function of the request: an item matches where its text holds
 the query's bytes, more occurrences rank first, and ties break by the request's order (candidates as sent, then
-sources as asked) and then by key bytes. Under `Part` a source searches the first half of its matching items in
-key order.
+sources as asked) and then by key bytes. Under `Part` a source searches the first half of its matching items,
+rounded down, in key order for a memory source and in the order the candidates were sent for `tod`; a part's hits
+are the plain Find's hits at the same limit, with the hits of the other half dropped.
 
 ## The suite and its eight wrong adapters
 

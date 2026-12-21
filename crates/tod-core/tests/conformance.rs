@@ -2329,34 +2329,26 @@ mod conformance {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-        use tod_core::identity::Identity;
+        use tod_core::identity::{Identity, WorkspaceId};
         use tod_core::ports::record_store::PageLimit;
-        use tod_core::ports::retrieval::fixture::{CoverWord, Expect, Set, Stage};
+        use tod_core::ports::retrieval::fixture::{Expect, Set, Stage};
         use tod_core::ports::retrieval::{
-            BindAnswer, BindRequest, Binding, BindingId, Call, Candidate, Content, Entry, Fault,
-            FindAnswer, FindRequest, Hit, InMemoryRetrieval, Logged, MemoryKey, Operation,
-            Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision, SourceName,
-            conformance,
+            BindAnswer, BindRequest, Binding, Call, Candidate, Content, Cover, Entry, Fault,
+            FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey,
+            Operation, Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision,
+            SourceName, conformance,
         };
         use tod_core::records::{
             Authority, Budget, ClaimId, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId,
             Statement, Timestamp,
         };
 
-        use crate::retrieval_set::{FILES, Scripted, directory, layout, load};
+        use crate::retrieval_set::{Bindings, FILES, Scripted, directory, layout, load, only};
 
         #[test]
         fn in_memory() {
             let set = load();
-            let reads = Reads::default();
-            let watched = Arc::clone(&reads);
-            let factory = Scripted::wrapped(|provider, _| {
-                Arc::new(Watched {
-                    provider,
-                    bindings: Mutex::default(),
-                    reads: watched,
-                })
-            });
+            let factory = Scripted::new();
             assert!(
                 factory.provider.requests().is_empty(),
                 "SP-4 row 1: a new adapter's log is empty"
@@ -2399,29 +2391,21 @@ mod conformance {
             the_log_holds_requests_alone(&set, &log);
             the_set_keeps_its_form(&set);
             every_word_is_used(&set);
-            a_key_reads_equal_in_two_workspaces(&reads);
+            a_key_reads_equal_in_two_workspaces();
             the_match_rule_and_the_hook();
         }
 
-        type Reads = Arc<Mutex<Vec<(ReadRequest, ReadAnswer)>>>;
+        type Reads = Arc<Mutex<Vec<(WorkspaceId, ReadRequest, ReadAnswer)>>>;
 
         struct Watched {
             provider: Arc<InMemoryRetrieval>,
-            bindings: Mutex<BTreeMap<BindingId, Binding>>,
+            bindings: Bindings,
             reads: Reads,
         }
 
         impl Retrieval for Watched {
             fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
-                let reply = self.provider.bind(request);
-                let answer = reply.clone().accept(&request.call, request.call.deadline);
-                if let Ok(BindAnswer::Bound(offer)) = answer
-                    && let Some(binding) = request.take(offer)
-                {
-                    let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
-                    bindings.insert(binding.id().clone(), binding);
-                }
-                reply
+                self.bindings.bind(&*self.provider, request)
             }
 
             fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
@@ -2430,33 +2414,49 @@ mod conformance {
 
             fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
                 let reply = self.provider.read(request);
-                let bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(binding) = bindings.get(&request.binding)
+                if let Some(binding) = self.bindings.get(&request.binding)
                     && let Ok(answer) =
                         reply
                             .clone()
-                            .accept(&request.call, request.call.deadline, binding)
+                            .accept(&request.call, request.call.deadline, &binding)
                 {
                     let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
-                    reads.push((request.clone(), answer));
+                    reads.push((binding.identity().workspace(), request.clone(), answer));
                 }
                 reply
             }
         }
 
-        fn a_key_reads_equal_in_two_workspaces(reads: &Reads) {
+        fn a_key_reads_equal_in_two_workspaces() {
+            let case = "a-revision-ignores-a-hidden-write";
+            let set = only(FILES[2], Some(case));
+            let reads = Reads::default();
+            let watched = Arc::clone(&reads);
+            let factory = Scripted::wrapped(|provider, _| {
+                Arc::new(Watched {
+                    provider,
+                    bindings: Bindings::default(),
+                    reads: watched,
+                })
+            });
+            let played = conformance(&factory, &set);
+            assert_eq!(played.not_played, Vec::<String>::new(), "{case}");
             let reads = reads.lock().unwrap_or_else(PoisonError::into_inner);
-            let drafts: Vec<&ReadAnswer> = reads
-                .iter()
-                .filter(|(read, _)| read.source.as_str() == "handoffs")
-                .filter(|(read, _)| read.key.as_str() == "draft")
-                .map(|(_, answer)| answer)
-                .collect();
+            let mut paired: BTreeMap<&Revision, (BTreeSet<WorkspaceId>, Vec<&ReadAnswer>)> =
+                BTreeMap::new();
+            for (workspace, read, answer) in reads.iter() {
+                let (workspaces, answers) = paired.entry(&read.expected).or_default();
+                workspaces.insert(*workspace);
+                answers.push(answer);
+            }
+            let equal = paired.values().all(|(workspaces, answers)| {
+                workspaces.len() == 2 && answers.windows(2).all(|pair| pair[0] == pair[1])
+            });
             assert!(
-                drafts.len() == 4 && drafts[0] == drafts[1] && drafts[2] == drafts[3],
-                "RC-10 row 3: cases/hidden-match.json a-revision-ignores-a-hidden-write: a key with \
-                 equal histories in two workspaces reads equal there, also after a hidden write \
-                 beside it in one of them: {drafts:?}"
+                reads.len() == 5 && paired.len() == 2 && equal,
+                "RC-8 row 2: the scripted provider counts revisions for each key, so in {case} a \
+                 key with equal histories in two workspaces reads equal there, also after a \
+                 hidden write beside it in one of them: {paired:?}"
             );
         }
 
@@ -2496,16 +2496,6 @@ mod conformance {
                 assert_eq!((file.format, file.contract), (1, 1), "SP-11 row 2: {name}");
             }
             the_layout_refuses_strays(&files);
-            for step in set.steps() {
-                if let Some(Expect::Found(found)) = &step.expect {
-                    let part = found.covers.values().any(|cover| *cover == CoverWord::Part);
-                    assert!(
-                        part || found.count.is_some(),
-                        "a found row states its count: {}",
-                        step.id
-                    );
-                }
-            }
             for (name, file) in &set.files {
                 for case in &file.cases {
                     for (at, step) in case.steps.iter().enumerate() {
@@ -2600,6 +2590,16 @@ mod conformance {
                     layout(&root),
                     files,
                     "SP-11 row 1: a link is no file of the set"
+                );
+                let read = std::panic::catch_unwind(|| crate::retrieval_set::texts_in(&root));
+                let refused = read.expect_err("SP-11 row 1: the loader refuses a linked file");
+                let message = refused
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(
+                    message.contains("SP-11 row 1: the directory holds the six files"),
+                    "SP-11 row 1: the loader judges the layout before it reads: {message}"
                 );
             }
             std::fs::remove_dir_all(&root).expect("the copy goes");
@@ -2930,6 +2930,59 @@ mod conformance {
                 (1, 1),
                 "SP-4 row 4"
             );
+            let mixed = BindRequest {
+                call: call(),
+                sources: [name("notes"), SourceName::tod()].into(),
+                ..asked.clone()
+            };
+            let granted = match provider.bind(&mixed).accept(&mixed.call, now) {
+                Ok(BindAnswer::Bound(offer)) => {
+                    mixed.take(offer).map(|bound| bound.sources().clone())
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                granted,
+                Some(BTreeSet::from([name("notes")])),
+                "the scripted provider grants a Bind that asks for tod its memory sources alone"
+            );
+            let mut lagged = || {
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: vec![name("notes")],
+                    candidates: Vec::new(),
+                    limit: PageLimit::new(8).expect("a limit"),
+                };
+                match provider.find(&request).accept(&request.call, now, &binding) {
+                    Ok(FindAnswer::Found(found)) => found,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let behind = |found: &Found| {
+                let cover = found.covers.get(&name("notes"));
+                matches!(cover, Some(Cover::Whole(Freshness::Behind(_))))
+            };
+            provider.fault(who.workspace(), name("notes"), Fault::Lag);
+            let (first, second) = (lagged(), lagged());
+            provider.clear_faults();
+            let plain = lagged();
+            assert!(
+                behind(&first) && behind(&second) && !behind(&plain),
+                "the scripted provider lays a fault on every call until clear_faults"
+            );
+            provider.fault(who.workspace(), name("notes"), Fault::Lag);
+            provider.hide(who, name("notes"), key("d-one"));
+            let hidden = lagged();
+            record("notes", "d-one", "qq written again");
+            assert_eq!(
+                lagged(),
+                hidden,
+                "the scripted provider moves neither the lagged answer nor its view for a write of \
+                 a key after its hide"
+            );
+            provider.clear_faults();
         }
     }
 

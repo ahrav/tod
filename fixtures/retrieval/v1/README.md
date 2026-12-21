@@ -195,8 +195,9 @@ The form of every file:
 - Each case stands in workspaces of its own. Its place is its position in the set, counted from 1 over the case
   files in the order above and the cases in each file's order. The scope id of a fixture id in the case at place `p`
   is the fixture id with its first four hex digits replaced by `p` as four lowercase hex digits. Before each case
-  the suite stages every entry of `records.json` under that case's ids. Two workspace ids, or two principal ids, of one set differ
-  after their first four hex digits; the workspaces and the principals have distinct names; the steps of a case have
+  the suite stages every entry of `records.json` under that case's ids. The workspace ids and the principal ids of one set
+  differ from each other after their first four hex digits; the workspaces, the principals and the candidates have
+  distinct names; the steps of a case have
   distinct ids; a set holds at most 65,535 cases; and each case ends with the provider available and no fault laid.
 - A revision in a file is a label. A `record` step returns the revision the provider made, and the suite sends and
   compares that revision wherever a row names the label under the same workspace, source and key; the newest
