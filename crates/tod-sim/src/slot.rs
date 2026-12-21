@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::ports::record_store::{IndexEntry, Record, RecordStore, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, FencingToken, Key, Link,
@@ -15,7 +15,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Found, Probe, SlotId, Verb, Window, hold};
+use crate::ports::{Asked, Engine, Found, Probe, Reading, SlotId, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -603,15 +603,102 @@ fn fenced(held: &Task, token: FencingToken) -> bool {
     held.fencing_token == token && granted && held.lease_holder.is_some() && held.is_well_formed()
 }
 
-/// `finished` fails clause `admitted.finish` at the task of a finishing commit whose window never passed the
-/// protected check.
-pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
+pub type Counted = Vec<(Key, u64)>;
+
+/// `counted` returns the rows that the protected check of `task` rests on in `snapshot`, each with its store
+/// version: scopes in task-to-root order, then each counting link followed by the first `Verified` claim for
+/// the finding whose first evidence item matches the link's first blob.
+#[must_use]
+pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
+    if !protected(snapshot, task) {
+        return None;
+    }
+    let held = snapshot.task(task)?;
+    let Serves::Finding(finding) = held.serves else {
+        return Some(Vec::new());
+    };
+    let chain = chain(snapshot, held.scope)?;
+    let mut rows = Vec::new();
+    for scope in &chain {
+        let key = Key::Scope(scope.id);
+        let version = snapshot.records().get(&key)?.version();
+        rows.push((key, version));
+    }
+    for (key, row) in snapshot.records() {
+        let Record::Link(link) = row.record() else {
+            continue;
+        };
+        let reads = |scope: &&Scope| scope.authority.can_read(link.compartment);
+        let judges = link.origin == Origin::Owner && link.kind.as_str() == JUDGES;
+        if link.to != finding || !judges || !chain.iter().all(reads) {
+            continue;
+        }
+        let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
+        let copy = link.evidence.iter().find(blob)?;
+        let verified = |held: &&Versioned| match held.record() {
+            Record::Claim(claim) => {
+                claim.subject == finding
+                    && claim.evidence.first() == Some(copy)
+                    && claim.state == ClaimState::Verified
+            }
+            _ => false,
+        };
+        let result = snapshot.records().values().find(verified)?;
+        rows.push((key.clone(), row.version()));
+        rows.push((result.record().key(), result.version()));
+    }
+    Some(rows)
+}
+
+fn stands(rows: &[(Key, u64)], after: &Snapshot, room: usize) -> bool {
+    let same = |(key, version): &&(Key, u64)| {
+        let held = after.records().get(key);
+        held.is_some_and(|held| held.version() == *version)
+    };
+    let scope = |(key, _): &&(Key, u64)| matches!(key, Key::Scope(_));
+    let (scopes, results): (Vec<_>, Vec<_>) = rows.iter().partition(scope);
+    scopes.iter().all(same) && results.iter().take(room).all(same)
+}
+
+fn reread(rows: &[(Key, u64)], room: usize, reads: &[Reading]) -> bool {
+    use IndexEntry::{OwnerLinkTo, ResultOf};
+    let walked =
+        |seen: &Reading| matches!(seen.asked, Asked::Page(OwnerLinkTo(_) | ResultOf(_), _));
+    let behind = &reads[reads.iter().rposition(walked).map_or(0, |at| at + 1)..];
+    let results = rows.iter().filter(|(key, _)| !matches!(key, Key::Scope(_)));
+    results.skip(room).all(|(key, version)| {
+        let again = [(key.clone(), Some(*version))];
+        let by_key = |seen: &Reading| seen.asked == Asked::Row && seen.rows == again;
+        behind.iter().any(by_key)
+    })
+}
+
+pub fn finished(
+    mark: &Mark,
+    after: &Snapshot,
+    window: Option<Window>,
+    passing: &[Counted],
+    room: usize,
+    reads: &[Reading],
+) -> Tally {
     const NAME: &str = "finished";
     let mut tally = rule(NAME, true);
-    if let Some(lease) = &mark.lease
-        && window.is_some_and(|window| !window.passed)
-    {
+    let Some((lease, window)) = mark.lease.as_ref().zip(window) else {
+        return tally;
+    };
+    if protected(after, lease.task) {
+        return tally;
+    }
+    if !window.passed {
         fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
+        return tally;
+    }
+    let held = |room: usize| passing.iter().filter(move |rows| stands(rows, after, room));
+    if held(usize::MAX).next().is_none()
+        && held(room).next().is_some()
+        && !held(room).any(|rows| reread(rows, room, reads))
+    {
+        fail(&mut tally, NAME, "reads.room", Key::Task(lease.task));
     }
     tally
 }
@@ -2227,9 +2314,12 @@ mod tests {
         }
 
         #[test]
-        fn finished_fails_a_finishing_commit_whose_window_never_passed() {
-            use super::super::finished;
-            use crate::ports::Window;
+        fn finished_fails_a_commit_that_no_state_admits_and_a_counted_row_past_the_room_left_unread()
+         {
+            use tod_core::ports::record_store::{IndexEntry, RecordKind};
+
+            use super::super::{counted, finished};
+            use crate::ports::{Asked, Reading, Window};
 
             let verb = Verb::CommitStep {
                 then: super::StepEnd::Finish,
@@ -2242,21 +2332,55 @@ mod tests {
                 verb,
                 lease: Some(Lease::new(task(), FencingToken::INITIAL, START)),
             };
+            let view = judging(Box::new(|_, _| ()));
+            let rows = counted(&view, task()).expect("the view passes the protected check");
+            let kinds: Vec<_> = rows.iter().map(|(key, _)| key.kind()).collect();
+            let (scope, link, claim) = (RecordKind::Scope, RecordKind::Link, RecordKind::Claim);
+            assert_eq!(kinds, [scope, scope, link, claim]);
+            let disputed = judging(Box::new(|_, claim| claim.state = ClaimState::Disputed));
+            assert_eq!(counted(&disputed, task()), None);
+            let moved = disputed.records().values().map(|held| {
+                let version = 1 + u64::from(matches!(held.record(), Record::Claim(_)));
+                Versioned::new(held.record().clone(), version)
+            });
+            let after = Snapshot::new(START, moved, Vec::new(), Vec::new());
             let window = |passed: bool| {
                 Some(Window {
                     passed,
-                    refused: !passed,
+                    refused: true,
                 })
             };
-            let passing = finished(&mark, window(true));
+            let passing = [rows.clone()];
+            let judged = |passed: bool, room: usize, reads: &[Reading]| {
+                let views = if passed { &passing[..] } else { &[] };
+                concerns(&finished(&mark, &after, window(passed), views, room, reads))
+            };
+            let at_task = |clause: &'static str| [(clause, Concern::Key(Key::Task(task())))];
+            assert_eq!(judged(false, 2, &[]), at_task("admitted.finish"));
             assert_eq!(
-                (concerns(&passing), passing.premise_count("finished")),
+                judged(true, 2, &[]),
+                [],
+                "the moved claim lies inside the room"
+            );
+            assert_eq!(judged(true, 1, &[]), at_task("reads.room"));
+            let by_key = |version: u64| Reading {
+                asked: Asked::Row,
+                rows: vec![(rows[3].0.clone(), Some(version))],
+            };
+            assert_eq!(judged(true, 1, &[by_key(1)]), []);
+            assert_eq!(judged(true, 1, &[by_key(2)]), at_task("reads.room"));
+            let page = Reading {
+                asked: Asked::Page(IndexEntry::ResultOf(finding()), None),
+                rows: Vec::new(),
+            };
+            let walked_behind = [by_key(1), page];
+            assert_eq!(judged(true, 1, &walked_behind), at_task("reads.room"));
+            let passes = finished(&mark, &view, window(false), &[], 0, &[]);
+            assert_eq!(
+                (concerns(&passes), passes.premise_count("finished")),
                 (vec![], 1)
             );
-            let failed = concerns(&finished(&mark, window(false)));
-            let task = Concern::Key(Key::Task(task()));
-            assert_eq!(failed, [("admitted.finish", task)]);
-            assert_eq!(concerns(&finished(&mark, None)), []);
+            assert_eq!(concerns(&finished(&mark, &after, None, &[], 0, &[])), []);
         }
     }
 }

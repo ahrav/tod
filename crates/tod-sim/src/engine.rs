@@ -42,8 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished, found,
-    protected, registration, woke,
+    Attempt, Counted, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, counted,
+    finished, found, registration, woke,
 };
 use crate::world::World;
 
@@ -153,6 +153,12 @@ impl Acks {
     }
 }
 
+#[derive(Default)]
+struct Finish {
+    passing: Vec<Counted>,
+    reads: Vec<Reading>,
+}
+
 struct Sought {
     task: TaskId,
     token: FencingToken,
@@ -223,6 +229,7 @@ struct Core {
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
     windows: BTreeMap<SlotId, (TaskId, Window)>,
+    finishes: BTreeMap<SlotId, Finish>,
     sought: BTreeMap<SlotId, Sought>,
     /// `last_version` records the store's maximum version sampled after `judge` builds the snapshot stored in
     /// `last`.
@@ -510,6 +517,7 @@ fn launch(
         paths: Paths::default(),
         lost_send: None,
         windows: BTreeMap::new(),
+        finishes: BTreeMap::new(),
         sought: BTreeMap::new(),
         last_version: 0,
         granted: None,
@@ -1227,24 +1235,32 @@ impl Run {
         }
         let after = Arc::new(self.world.snapshot());
         let version = self.world.host().record_store().max_version();
-        let (before, ordinal, paths, passed) = {
+        let (before, ordinal, paths, finish) = {
             let mut core = self.core();
+            let core = &mut *core;
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
             core.last_version = version;
             for sought in core.sought.values_mut() {
                 sought.last = found(&after, sought.task, sought.token, &sought.verb);
             }
-            for (task, window) in core.windows.values_mut() {
-                if protected(&after, *task) {
-                    window.passed = true;
-                } else {
+            for (slot, (task, window)) in &mut core.windows {
+                let Some(rows) = counted(&after, *task) else {
                     window.refused = true;
+                    continue;
+                };
+                window.passed = true;
+                if let Some(finish) = core.finishes.get_mut(slot)
+                    && !finish.passing.contains(&rows)
+                {
+                    finish.passing.push(rows);
                 }
             }
-            let window = |mark: &Mark| core.windows.get(&mark.slot).map(|(_, window)| *window);
-            let passed = rules.finished.as_ref().and_then(window);
-            (before, core.snapshots, core.paths.clone(), passed)
+            let finish = rules.finished.as_ref().map(|(mark, _)| {
+                let window = core.windows.get(&mark.slot).map(|(_, window)| *window);
+                (window, core.finishes.remove(&mark.slot).unwrap_or_default())
+            });
+            (before, core.snapshots, core.paths.clone(), finish)
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
@@ -1275,8 +1291,9 @@ impl Run {
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
         }
-        if let Some(mark) = &rules.finished {
-            tally = tally.join(finished(mark, passed));
+        if let (Some((mark, room)), Some((window, finish))) = (&rules.finished, &finish) {
+            let (passing, reads) = (&finish.passing, &finish.reads);
+            tally = tally.join(finished(mark, &after, *window, passing, *room, reads));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1433,7 +1450,7 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
-    finished: Option<Mark>,
+    finished: Option<(Mark, usize)>,
 }
 
 impl Engine for Run {
@@ -1449,6 +1466,8 @@ impl Engine for Run {
         }
         if let Some(sought) = core.sought.get_mut(&slot) {
             sought.read(read());
+        } else if let Some(finish) = core.finishes.get_mut(&slot) {
+            finish.reads.push(read());
         }
     }
 
@@ -1886,8 +1905,12 @@ impl Engine for Run {
                     let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
                     let done = task.is_some_and(|task| puts.contains(&task));
                     if done && self.world.judged().is_some() {
-                        rules.finished = Some(mark.clone());
                         let entries = call.fences.len() + call.checks.len() + puts.len();
+                        let result =
+                            |(key, _): &&(Key, _)| matches!(key, Key::Link(_) | Key::Claim(_));
+                        let fixed = entries - call.checks.iter().filter(result).count();
+                        let room = TRANSACTION_BOUND.saturating_sub(fixed);
+                        rules.finished = Some((mark.clone(), room));
                         let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));
                         if call.checks.iter().any(counted) {
                             core.count(witness::FINISH_COUNTED);
@@ -1937,12 +1960,16 @@ impl Engine for Run {
         );
         let judged = finish && self.oracle == Oracle::On && self.world.judged().is_some();
         let window = lease.filter(|_| judged).map(|lease| {
-            let passed = protected(&self.world.snapshot(), lease.task);
+            let passing = counted(&self.world.snapshot(), lease.task);
             let window = Window {
-                passed,
-                refused: !passed,
+                passed: passing.is_some(),
+                refused: passing.is_none(),
             };
-            (lease.task, window)
+            let finish = Finish {
+                passing: passing.into_iter().collect(),
+                reads: Vec::new(),
+            };
+            ((lease.task, window), finish)
         });
         let seeks = matches!(
             verb,
@@ -1968,8 +1995,10 @@ impl Engine for Run {
         });
         let mut core = self.core();
         core.windows.remove(&slot);
-        if let Some(window) = window {
+        core.finishes.remove(&slot);
+        if let Some((window, finish)) = window {
             core.windows.insert(slot, window);
+            core.finishes.insert(slot, finish);
         }
         core.sought.remove(&slot);
         if let Some(sought) = sought {
