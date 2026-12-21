@@ -1775,7 +1775,15 @@ mod tests {
             let twice = vec![handled[0], handled[0]];
             assert_eq!(of(&finish(twice, Vec::new())), [size(62)]);
             let named = of(&finish(handled, vec![correlation()]));
-            assert_eq!(named.len(), 1);
+            assert_eq!(
+                named,
+                [Ground::FinishWithWaits {
+                    task: task(),
+                    waits: std::collections::BTreeSet::from([correlation()]),
+                    handled: std::collections::BTreeSet::from([event(4, "k1").id]),
+                }]
+            );
+            assert_eq!(named[0].stage(), crate::ports::Stage::Size);
             assert!(!named[0].holds(&serving));
             assert!(size(2).holds(&held));
             assert!(!size(3).holds(&held));
