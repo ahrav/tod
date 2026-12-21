@@ -10917,6 +10917,13 @@ fn ends_within(pid: u32, limit: Duration) -> bool {
     true
 }
 
+const HELD_LAYING: &str = "set -e\numask 077\ntree=$1\ndata=$2\nmkdir \"$data\"\n\
+cp -a \"$tree/sink.jsonl\" \"$tree/records\" \"$tree/spool\" \"$data/\"\nmkdir \"$data/blobs\"\n\
+for file in \"$tree\"/blobs/*; do\n  case \"$file\" in\n    *-wal|*-shm) ;;\n    *) cp -a \"$file\" \"$data/blobs/\" ;;\n  esac\ndone\n\
+for file in \"$tree\"/blobs/*-wal; do\n  exec 3> \"$data/blobs/${file##*/}\"\n\
+  if [ -n \"${TOD_LAY_STOP:-}\" ]; then kill -STOP $$; fi\n  cat \"$file\" >&3\n  exec 3>&-\ndone\n\
+for file in \"$tree\"/blobs/*-shm; do cp -a \"$file\" \"$data/blobs/\"; done\n";
+
 fn lay_by(tool: &str, tree: &Path, archive: &Path, root: &Path) -> Command {
     use std::os::unix::process::CommandExt;
 
@@ -10928,6 +10935,12 @@ fn lay_by(tool: &str, tree: &Path, archive: &Path, root: &Path) -> Command {
         }
         "mv" => {
             let mut command = Command::new("mv");
+            command.arg(tree).arg(data(root));
+            command
+        }
+        "held" => {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(HELD_LAYING).arg("sh");
             command.arg(tree).arg(data(root));
             command
         }
@@ -11135,7 +11148,7 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
     let retired = held.root().join("retired-data");
     fs::rename(data(root), &retired).expect("data is moved away");
     let mut lay_us: BTreeMap<&str, u64> = BTreeMap::new();
-    for tool in ["cp", "tar", "rsync"] {
+    for tool in ["cp", "tar", "rsync", "held"] {
         for nth in 0..3 {
             let from = Instant::now();
             let whole = lay_by(tool, &tree_of("unpaused"), &archive_of("unpaused"), root).status();
@@ -11183,7 +11196,7 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
             if word == "resume" {
                 let _ = word_on(root, "pause", None);
             }
-            for tool in ["cp", "tar", "rsync"] {
+            for tool in ["cp", "tar", "rsync", "held"] {
                 if !only("TOD_LAYING_TOOLS", tool) {
                     continue;
                 }
@@ -11225,13 +11238,22 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
                     let retired_before = stamps(&retired);
                     let (tree, archive) = (tree_of(state), archive_of(state));
                     let mut line = lay_by(tool, &tree, &archive, root);
+                    let stops_itself = tool == "held" && mode == "held";
+                    if stops_itself {
+                        line.env("TOD_LAY_STOP", "1");
+                    }
                     let laying = line.spawn().expect("the laying runs");
                     let leader = laying.id();
                     let lay = lay_us.get(tool).copied().unwrap_or(0);
-                    std::thread::sleep(Duration::from_micros(lay * (share + 1) / (each + 2)));
+                    if !stops_itself {
+                        std::thread::sleep(Duration::from_micros(lay * (share + 1) / (each + 2)));
+                    }
                     let (laying_stood, present, touched, hung) = if mode == "held" {
-                        group_signal(leader, "-STOP");
-                        let mark = halted(leader, Duration::from_millis(200));
+                        if !stops_itself {
+                            group_signal(leader, "-STOP");
+                        }
+                        let limit = if stops_itself { 5_000 } else { 200 };
+                        let mark = halted(leader, Duration::from_millis(limit));
                         let present = stamps(&data(root));
                         let _ = support::signal(pid, CONTINUE);
                         let ended = ends_within(pid, Duration::from_secs(20));
