@@ -1,20 +1,25 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tod::cli::{self, Line};
+use tod::cli::{self, Command, Line, USAGE};
+use tod::drill::{self, Recovery};
+use tod::forward::{self, Client};
 use tod::load;
 use tod::operator::{self, Exit};
-use tod::stores;
-use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::compute::InMemoryCompute;
-use tod_core::ports::destination::InMemoryDestination;
-use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::intake::InMemoryIntake;
-use tod_core::ports::model_access::InMemoryModelAccess;
-use tod_core::ports::sandbox::InMemorySandbox;
-use tod_core::ports::wiring::Ports;
-use tod_core::records::Timestamp;
+use tod::serve::health::{self, Refusal};
+use tod::serve::host::HostFns;
+use tod::serve::layout::{self, Layout};
+use tod::serve::setup::Opened;
+use tod::serve::{status, wire};
+use tod::stores::{self, Lock, Stores, Unlocked};
+use tod_core::ports::clock::Clock;
+use tod_host_os::OsClock;
+
+fn parent() -> PathBuf {
+    load::parent(std::env::var_os("TMPDIR"))
+}
 
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
@@ -24,7 +29,7 @@ fn main() -> ExitCode {
             Exit::Usage
         }
         Ok(Line::Load(name)) => {
-            let line = load::run(name, &load::parent(std::env::var_os("TMPDIR")));
+            let line = load::run(name, &parent());
             match writeln!(out, "{line}").and_then(|()| out.flush()) {
                 Ok(()) => Exit::Ran,
                 Err(_) => {
@@ -33,33 +38,171 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Operator(command)) => match stores::open(command.root()) {
-            Err(_) => {
-                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+        Ok(Line::Drill(name)) => {
+            match drill::world::run(
+                name,
+                drill::seed(),
+                &parent(),
+                Recovery::Played,
+                &drill::kill::image(),
+                &mut out,
+                &mut err,
+            ) {
+                Ok(()) => Exit::Ran,
+                Err(_) => {
+                    let _ = writeln!(err, "tod drill: standard output failed");
+                    Exit::Failed
+                }
+            }
+        }
+        Ok(Line::Hold(hold)) => {
+            drop(out);
+            match drill::kill::hold(&hold.dir, hold.at, hold.seed) {
+                Ok(()) => Exit::Ran,
+                Err(drill::kill::Held::Usage) => {
+                    let _ = writeln!(err, "{USAGE}");
+                    Exit::Usage
+                }
+                Err(drill::kill::Held::Failed) => Exit::Failed,
+            }
+        }
+        Ok(Line::Version) => {
+            let line = format!(
+                "version build={} form_level={} records_layout={} spool_layout={}",
+                env!("CARGO_PKG_VERSION"),
+                tod_core::records::FORM_LEVEL.get(),
+                tod_store_sqlite::LAYOUT,
+                tod_intake_spool::LAYOUT,
+            );
+            match writeln!(out, "{line}").and_then(|()| out.flush()) {
+                Ok(()) => Exit::Ran,
+                Err(_) => {
+                    let _ = writeln!(err, "tod version: standard output failed");
+                    Exit::Failed
+                }
+            }
+        }
+        Ok(Line::Operator(command)) => match leased(&command) {
+            Err(Unopened::Held) => held(&command, &mut out, &mut err),
+            Err(Unopened::Refused(refusal)) => {
+                let word = command.word();
+                let _ = writeln!(err, "tod {word}: the stores did not open: {refusal}");
                 Exit::Failed
             }
-            Ok(stores) => {
+            Err(Unopened::Failed(error)) => {
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
+                };
+                let clause = beside.map(|text| format!(": {text}"));
+                let newer = error.as_ref().filter(|error| error.is_newer());
+                let clause = newer.map(|newer| format!(": {newer}")).or(clause);
+                let clause =
+                    clause.or_else(|| error.as_ref().map(|error| format!(": {}", cause(error))));
+                let clause = clause
+                    .unwrap_or_default()
+                    .replace('\r', "\\r")
+                    .replace('\n', "\\n");
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
+                Exit::Failed
+            }
+            Ok(Leased::Stores(stores, _lease)) => {
                 // The four commands read the store's clock and no worker clock, draw no entropy, read no
                 // source and send nothing; `no_command_calls_an_unused_port` counts zero calls on each of
                 // these four ports for the four commands. A command that mints ids from the worker's clock or
                 // entropy needs host ports in their place first, and one that claims a lease needs a worker id
                 // that tells claimants apart, which the fixed id of `operator::run` does not. No command calls
                 // the model stand-in.
-                let compute = Arc::new(InMemoryCompute::default());
-                let ports = Ports {
-                    record_store: Arc::new(stores.records),
-                    blob_store: Arc::new(stores.blobs),
-                    clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
-                    entropy: Arc::new(InMemoryEntropy::new(0)),
-                    intake: Arc::new(InMemoryIntake::new()),
-                    destination: Arc::new(InMemoryDestination::new()),
-                    sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
-                    compute,
-                    model_access: Arc::new(InMemoryModelAccess::default()),
+                let ports = operator::ports(Arc::new(stores.records), Arc::new(stores.blobs));
+                // `status` reads host time through `Beside::host`, which calls `OsClock::system().now()`.
+                let beside = operator::Beside {
+                    host: Some(Box::new(|| OsClock::system().now())),
+                    service: match command {
+                        Command::Status { .. } => health::beside(command.root()),
+                        _ => None,
+                    },
+                    spooled: None,
                 };
-                operator::run(&command, &ports, &mut out, &mut err)
+                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
+            }
+            Ok(Leased::Served(opened)) => {
+                let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
+                let beside = operator::Beside {
+                    host: Some(Box::new(|| OsClock::system().now())),
+                    service: health::beside(command.root()),
+                    spooled: Some(status::read(&opened.spool, None, None)),
+                };
+                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
         },
     };
     ExitCode::from(exit as u8)
+}
+
+enum Leased {
+    Stores(Box<Stores>, Lock),
+    Served(Opened),
+}
+
+enum Unopened {
+    Held,
+    Failed(Option<stores::Error>),
+    Refused(Refusal),
+}
+
+fn leased(command: &Command) -> Result<Leased, Unopened> {
+    let root = command.root();
+    if tod::serve::setup::restoring(root).is_some() {
+        return Err(Unopened::Failed(None));
+    }
+    if root
+        .canonicalize()
+        .is_ok_and(|target| tod::serve::setup::restoring(&target).is_some())
+    {
+        return Err(Unopened::Failed(None));
+    }
+    let lease = stores::lock(root).map_err(|unlocked| match unlocked {
+        Unlocked::Held => Unopened::Held,
+        Unlocked::Failed(kind) => Unopened::Failed(Some(stores::Error::Root(kind))),
+    })?;
+    if tod::serve::setup::restoring(root).is_some() {
+        return Err(Unopened::Failed(None));
+    }
+    if !lease.stands(root) {
+        return Err(Unopened::Failed(None));
+    }
+    if matches!(command, Command::Status { .. }) && layout::serves(root) {
+        return wire::judged(root, lease)
+            .map(Leased::Served)
+            .map_err(Unopened::Refused);
+    }
+    let fns = HostFns::system();
+    let mains = stores::main_files(root)
+        .map_err(|error| Unopened::Failed(Some(stores::Error::Root(error.kind()))))?;
+    fns.drop_logs(&mains)
+        .map_err(|error| Unopened::Failed(Some(error)))?;
+    let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
+    Ok(Leased::Stores(Box::new(stores), lease))
+}
+
+fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    let values = [
+        std::env::var_os("TOD_FRONT_FOR"),
+        std::env::var_os("TOD_FRONT"),
+        std::env::var_os("TOD_FRONT_REGION"),
+    ];
+    forward::held(command, values, Client::system(), out, err)
+}
+
+fn cause(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text = format!("{text}: {next}");
+        source = next.source();
+    }
+    text
 }

@@ -81,6 +81,7 @@ fn first_host(
         clock: host_clock,
         entropy,
         listener,
+        producer,
         ..
     } = support::wired_at(root, clock);
     let settled = if listener.wired() {
@@ -94,9 +95,10 @@ fn first_host(
         blobs: Arc::clone(&opened.blobs),
         spool: Arc::clone(&opened.spool),
     };
-    let faults = Faults::of(&opened);
+    let faults = Faults::of(&opened, &producer);
     let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
     let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let board = support::board(&stepper, &health, &opened.spool);
     let failed = Arc::new(AtomicBool::new(false));
     let (seen, behind) = (reads.clone(), Arc::clone(&failed));
     let stops = support::stops(move |stop| {
@@ -119,7 +121,7 @@ fn first_host(
         wait(period)
     });
     let (wait, stops) = support::guarded(wait, stops);
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     let line = reads.line();
     println!("{line}");
     (status, line)
@@ -243,7 +245,7 @@ fn done_behind_the_start_line() -> Woke {
 fn set_up(root: &Path, clock: &StoreClock) {
     let wait: Wait = Box::new(|_| done_behind_the_start_line());
     let host = support::host(clock, wait, support::no_stops());
-    let status = tod::serve::entry(support::line(), root, host, support::tls());
+    let status = support::entry(support::line(), root, host);
     assert_eq!(status, 0, "the set-up start");
 }
 
@@ -272,7 +274,7 @@ fn followed(root: &Path, clock: &StoreClock, owed: usize) -> u8 {
         }
     });
     let host = support::host(clock, wait, stops);
-    tod::serve::entry(support::line(), root, host, support::tls())
+    support::entry(support::line(), root, host)
 }
 
 fn shelled(ahead: &[&str], script: &str, command: &Command) -> Command {
@@ -430,7 +432,7 @@ fn settled_after(root: &Path, arrivals: &[Arrival]) {
     );
     assert_eq!(
         support::status(&layout),
-        support::gate(),
+        support::healthy(),
         "the line of a start whose parts open"
     );
     for kind in [RecordKind::Event, RecordKind::Task] {
@@ -555,6 +557,91 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
         positions(&producer(&layout)),
         (issued, issued),
         "the host that follows acknowledges the chunk through its last position"
+    );
+    case.finish();
+}
+
+#[test]
+fn limited_child() {
+    let Some((role, _)) = support::role() else {
+        return;
+    };
+    let dir = std::env::current_dir().expect("the child's working directory");
+    if role == "limited set-ups" {
+        let load = match tod::load::set_up(&dir, &tod::load::host_clock()) {
+            Ok(_) => 1,
+            Err(tod::load::Word::Workload) => 0,
+            Err(_) => 4,
+        };
+        let world = tod::drill::world::World::build(&dir, tod::drill::Drill::StopIntake, 0);
+        std::process::exit(SET_UPS + load + 2 * i32::from(world.is_some()));
+    }
+    let clock = StoreClock::at(START);
+    let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+    host.fns = tod::serve::host::HostFns {
+        file_limit: match role.as_str() {
+            "unread limit" => || None,
+            "limited start" => tod::serve::host::HostFns::system().file_limit,
+            _ => panic!("unknown child role: {role}"),
+        },
+        ..support::fns()
+    };
+    let status = support::entry(support::line(), &dir, host);
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn a_start_under_a_file_size_limit_is_refused_with_stores_and_builds_no_data() {
+    let case = Case::new("serve-limit-start");
+    let layout = case.layout();
+    let script = limited(1 << 30);
+    let command = support::rerun("limited_child", "limited start", case.root(), &LINE);
+    let ran = support::ran(shelled(&[], &script, &command), "limited start");
+    assert_eq!(ran.status.code(), Some(1), "{}", text(&ran));
+    assert_eq!(support::status(&layout), support::unhealthy("stores"));
+    let data = fs::symlink_metadata(layout.data()).map_err(|error| error.kind());
+    assert_eq!(data.err(), Some(std::io::ErrorKind::NotFound), "no data");
+    let line = "tod serve: stores: the process's file size limit: 1073742336 bytes\n";
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    case.finish();
+}
+
+const SET_UPS: i32 = 40;
+
+#[test]
+fn an_unreadable_limit_is_named_on_standard_error() {
+    let case = Case::new("serve-limit-unreadable");
+    let ran = support::spawn("limited_child", "unread limit", case.root(), &LINE);
+    assert_eq!(ran.status.code(), Some(1));
+    assert_eq!(
+        ran.stderr,
+        b"tod serve: stores: the process's file size limit: unreadable\n"
+    );
+    assert_eq!(
+        support::status(&case.layout()),
+        support::unhealthy("stores")
+    );
+    case.finish();
+}
+
+#[test]
+fn the_load_and_a_drill_under_a_file_size_limit_set_nothing_up() {
+    let case = Case::new("serve-limit-set-ups");
+    let role = "limited set-ups";
+    let command = support::rerun("limited_child", role, case.root(), &LINE);
+    let ran = support::ran(shelled(&[], &limited(1 << 30), &command), role);
+    assert_eq!(
+        ran.status.code(),
+        Some(SET_UPS),
+        "under a limit the load answers workload and no world is built: {}",
+        text(&ran)
+    );
+    let ran = support::ran(shelled(&[], "true", &command), role);
+    assert_eq!(
+        ran.status.code(),
+        Some(SET_UPS + 3),
+        "with no limit the load sets up and a world is built: {}",
+        text(&ran)
     );
     case.finish();
 }

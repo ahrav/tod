@@ -1255,6 +1255,61 @@ mod ld_5_concurrent_ends_300_runs {
         );
     }
 
+    #[test]
+    fn the_traced_load_counts_its_source_once() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use tod_store_sqlite::{FILE_NAME, SqliteStore};
+
+        let case = Fixture::new("load-traced");
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let opened = load::set_up(case.root(), &ticking).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&texts);
+        let record = move |traced: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(statement, _) = traced {
+                let mut texts = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                texts.push(statement.sql().into_owned());
+            }
+        };
+        let file = case.layout().data().join(RECORDS).join(FILE_NAME);
+        let mut connection = rusqlite::Connection::open(file).expect("open the store file");
+        connection
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
+            .expect("install the trace");
+        let traced = SqliteStore::from_connection(connection, ticking.clone());
+        let fixed = Fixed::default();
+        let mut ports = host_ports(&opened, &fixed);
+        ports.record_store = Arc::new(traced.expect("adopt the connection"));
+        let figures = load::drive(&opened, ports, fixed.runner.clone());
+        drop(opened);
+        assert!(
+            matches!(
+                figures.as_deref(),
+                Ok([Figure::Value(_), Figure::Count(300)])
+            ),
+            "{figures:?}"
+        );
+        let texts = std::mem::take(&mut *texts.lock().unwrap_or_else(PoisonError::into_inner));
+        let counts = texts.iter().filter(|sql| {
+            sql.contains("INDEXED BY record_pending_source") && sql.contains("pending_since")
+        });
+        assert_eq!(counts.count(), 1, "the reads of the pending index's times");
+        let full = texts.iter().filter(|sql| {
+            sql.starts_with("UPDATE main.record SET") && sql.contains("delivery = :delivery")
+        });
+        assert_eq!(full.count(), 0, "the runs of the full update");
+        let kept = texts
+            .iter()
+            .filter(|sql| sql.contains("delivery IS :delivery"));
+        assert_ne!(kept.count(), 0, "the runs of the kept update");
+        support::ended(
+            &support::open_records(&case.layout(), &support::StoreClock::at(START)),
+            300,
+        );
+        case.finish();
+    }
+
     fn positions(case: &Fixture) -> (u64, u64) {
         let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         let last = spool
@@ -1515,7 +1570,7 @@ mod ld_5_concurrent_ends_300_runs {
         let figures = load::drive(&opened, ports, runner.clone());
         drop(opened);
         assert_eq!(figures, Err(Word::Stalled));
-        let moved = 3 * (load::ARRIVALS.div_ceil(tod::serve::run::PAGE.get()) - 1) + 1;
+        let moved = 3 * (load::ARRIVALS.div_ceil(tod_core::ports::intake::COMMIT_BOUND) - 1) + 1;
         let steps = moved + 64;
         let after_a_step = [
             Call::Get(Key::SourceCursor(support::source())),
@@ -1541,7 +1596,11 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(support::events(&records).len(), 300);
         let tasks = support::tasks(&records);
         let running = tasks.iter().filter(|task| task.state == TaskState::Running);
-        assert_eq!(running.count(), steps.div_ceil(3), "the claims: {tasks:?}");
+        assert_eq!(
+            running.count(),
+            tod_core::ports::intake::COMMIT_BOUND,
+            "the first chunk's 30 tasks run; claim 31 grants the first again: {tasks:?}"
+        );
         assert!(
             tasks.iter().all(|task| task.state != TaskState::Done),
             "no run finished: {tasks:?}"
@@ -1644,7 +1703,7 @@ mod ld_5_concurrent_ends_300_runs {
             let serve = || {
                 let wait = done_behind_the_start_line();
                 let host = support::host(&clock, wait, support::no_stops());
-                tod::serve::entry(support::line(), case.root(), host, support::tls())
+                support::entry(support::line(), case.root(), host)
             };
             assert_eq!(serve(), 0, "the service sets the root up and steps");
             if !ids.is_empty() {
@@ -1656,6 +1715,7 @@ mod ld_5_concurrent_ends_300_runs {
             assert_eq!(before.0, before.1, "{ids:?}: the spool is drained");
             let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
             case.stores(case.root(), &*opened.records);
+            case.keep(case.layout().client(), true);
             let (figures, calls) = watched(&opened, false);
             drop(opened);
             assert_eq!(figures, Err(Word::Workload), "{ids:?}");
@@ -1786,13 +1846,14 @@ mod ld_5_concurrent_ends_300_runs {
         let serve = || {
             let wait = done_behind_the_start_line();
             let host = support::host(&clock, wait, support::no_stops());
-            tod::serve::entry(support::line(), donor.root(), host, support::tls())
+            support::entry(support::line(), donor.root(), host)
         };
         assert_eq!(serve(), 0, "the service sets the donor's root up");
         support::append(&donor.layout(), &["a"]);
         assert_eq!(serve(), 0, "the service handles one arrival");
         let records = support::open_records(&donor.layout(), &clock);
         donor.stores(donor.root(), &records);
+        donor.keep(donor.layout().client(), true);
         let (events, tasks) = (
             support::rows(&records, RecordKind::Event),
             support::rows(&records, RecordKind::Task),

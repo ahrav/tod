@@ -1,9 +1,11 @@
 use std::ffi::OsStr;
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -13,8 +15,10 @@ use rusqlite::{
 };
 use tod_core::records::CompartmentId;
 
+use crate::build::private;
 use crate::root::OWNER_FILE;
-use crate::{Compartment, FsBlobStore, OpenError, State};
+use crate::write::SMALLEST_FRAME;
+use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
 
@@ -41,7 +45,18 @@ const WRITES: &str = "check that the files write";
 const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
 const AUTOMATIC: &str = "turn the automatic checkpoint off";
+const OWNER: &str = "refuse a file of another owner";
+const USER: &str = "read this process's user";
+const LINKED: &str = "refuse a linked engine file";
+const LINKED_FILE: &str = "refuse a linked compartment's file";
+const SWEEP: &str = "remove a builder's private name";
+const LOG_LENGTH: &str = "check the log's length";
+/// `MAX_FRAMES` ends at the last frame of region 65,527, as `MAX_FRAMES` in `crates/tod-store-sqlite/src/lib.rs`
+/// and in `crates/tod-intake-spool/src/lib.rs` does.
+const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
 
 impl FsBlobStore {
     /// `adopt` runs the checks of a compartment's file on a connection the caller opened on
@@ -56,10 +71,12 @@ impl FsBlobStore {
     /// the next call on the compartment opens the file through the lazy open.
     ///
     /// A busy handler the caller set lasts until the handle's first `pass`, which installs its own and then restores the busy timeout.
-    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` holds the handle's lock.
+    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` or the read that runs
+    /// `first_use` holds the handle's lock.
     /// A closure whose `Drop` waits on the same handle therefore deadlocks that handle.
     /// While installed, the connection keeps its busy timeout, remaining hooks, limits, cache size and checkpoint
-    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
+    /// settings; `adopt` turns `SQLITE_DBCONFIG_ENABLE_QPSG` on, sets `synchronous` from the marker and
+    /// `read_uncommitted` to 0 and reads both back,
     /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to
     /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so
     /// a put past the cap fails as a full file. The cap is set once at admission, and the engine raises a
@@ -68,7 +85,9 @@ impl FsBlobStore {
     /// shrank it again, and a read that counts a padded tail past the image's last page. The store's bound
     /// holds, since `admit` refuses with `Length` a connection whose committed page count, read back after the
     /// cap, passes the bound in whole pages. An accepted `adopt` leaves these settings
-    /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its
+    /// changed. An accepted `adopt` restores the caller's `NO_CHECKPOINT_ON_CLOSE` setting immediately unless
+    /// both conditions hold: `Durability::Full` and a nonempty WAL at admission; then the handle's first use
+    /// restores it. A refused `adopt` drops the connection with its
     /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its
     /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
     /// main database's name and the length check reads the file's metadata. All four checks preserve the
@@ -93,7 +112,8 @@ impl FsBlobStore {
     /// the device out, so a replacement on another file system whose file has the same inode number passes it.
     /// The caller hands the connection over configured and unused: a write or a checkpoint made through it
     /// before `adopt` at a lower `synchronous` level can leave rows in the compartment's file that no sync
-    /// covers, and the sync before a handle's first put covers the log alone; every other connection that
+    /// covers, and the syncs before a handle's first put cover the log, and the compartment's file only where
+    /// `empty` copies frames into it; every other connection that
     /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's
     /// durability section states. A connection that the store did not open or adopt, another program's or a
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and
@@ -140,6 +160,10 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
+        let share = fs::symlink_metadata(self.path(compartment)).ok();
+        let share = share.map(|file| Share::take(&file));
+        // Locals drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
+        let connection = connection;
         let saved = connection
             .db_config(NO_CHECKPOINT_ON_CLOSE)
             .map_err(OpenError::engine(GUARD))?;
@@ -150,7 +174,7 @@ impl FsBlobStore {
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        self.install(&mut state, compartment, connection, Some(saved))
+        self.install(&mut state, compartment, share, connection, Some(saved))
     }
 
     /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside
@@ -173,48 +197,64 @@ impl FsBlobStore {
                 None => regular(&path)?.ok_or(OpenError::unsupported(ORPHANS))?,
             };
             let mut mode = file.permissions().mode();
-            let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, false);
-            let mut masked = Vec::new();
+            let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, Ok(()));
+            let (mut log, mut masked) = (None, Vec::new());
             for suffix in ENGINE_FILES {
                 if let Some(found) = regular(&sidecar(&path, suffix))? {
                     let bits = found.permissions().mode();
                     mode |= bits;
-                    linked |= found.nlink() > 1;
+                    linked = linked.and(single(&found));
                     journal |= suffix == "-journal";
+                    let unreadable = suffix == "-wal" && bits & 0o400 == 0;
+                    if suffix == "-wal" {
+                        log = Some((found.uid(), found.len()));
+                    }
                     if found.len() == 0 && bits & 0o777 != OWNER_FILE {
                         masked.push((sidecar(&path, suffix), found));
                     } else {
-                        protected |= bits & 0o200 == 0;
+                        protected |= bits & 0o200 == 0 || unreadable;
                     }
                 }
+            }
+            let user = run_user().map_err(OpenError::io(USER))?;
+            if file.uid() != user || log.is_some_and(|(owner, _)| owner != user) {
+                return Err(OpenError::unsupported(OWNER));
             }
             if mode & 0o077 != 0 {
                 return Err(OpenError::ModeBits);
             }
             self.bound.length(file.len())?;
+            if log.is_some_and(|(_, len)| len.saturating_sub(32) / SMALLEST_FRAME > MAX_FRAMES) {
+                return Err(OpenError::Failed {
+                    step: LOG_LENGTH,
+                    class: crate::ErrorClass::Other,
+                    code: 0,
+                });
+            }
             if journal {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
             }
             if protected {
                 return Err(OpenError::unsupported(WRITES));
             }
-            if linked {
-                return Err(OpenError::unsupported("refuse a linked engine file"));
-            }
+            linked?;
+            self.sweep(&path, &file)?;
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
+            let share = Share::take(&file);
             let connection = open_file(&path)?;
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, connection, None)?;
+            self.install(state, compartment, Some(share), connection, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
 
     /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
-    /// engine's default for the lazy open. A refused connection closes with its close checkpoint held, so the
+    /// engine's default for the lazy open. Under `Durability::Full`, where the log holds bytes, the connection
+    /// keeps its close checkpoint held. A refused connection closes with its close checkpoint held, so the
     /// refused file keeps its bytes. `admit` refuses an attached database before its first statement, so
     /// every connection that reaches `release` holds the main file alone. `admit` clears the chunk size and
     /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
@@ -224,6 +264,8 @@ impl FsBlobStore {
         &self,
         state: &mut State,
         compartment: CompartmentId,
+        // Parameters drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
+        share: Option<Share>,
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
@@ -232,15 +274,25 @@ impl FsBlobStore {
         if checked.is_err() && made {
             release(&connection);
         }
-        checked?;
-        connection
-            .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
-            .map_err(OpenError::engine(GUARD))?;
+        let page = checked?;
+        let close = saved.unwrap_or(false);
+        let deferred = self.durability == Durability::Full
+            && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
+                .is_ok_and(|log| log.len() > 0);
+        if !deferred {
+            connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, close)
+                .map_err(OpenError::engine(GUARD))?;
+        }
         state.open.insert(
             compartment,
             Compartment {
                 connection,
                 synced: false,
+                used: false,
+                page,
+                close: deferred.then_some(close),
+                share,
             },
         );
         Ok(())
@@ -252,7 +304,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         adopted: bool,
         made: &mut bool,
-    ) -> Result<(), OpenError> {
+    ) -> Result<u64, OpenError> {
         if !connection.is_autocommit() || connection.is_busy() {
             return Err(OpenError::InTransaction);
         }
@@ -266,12 +318,17 @@ impl FsBlobStore {
             return Err(OpenError::OtherFile);
         }
         if adopted {
-            self.bound.length(
-                fs::symlink_metadata(self.path(compartment))
-                    .map_err(OpenError::io(METADATA))?
-                    .len(),
-            )?;
+            let path = self.path(compartment);
+            let file = fs::symlink_metadata(&path).map_err(OpenError::io(METADATA))?;
+            if file.uid() != run_user().map_err(OpenError::io(USER))? {
+                return Err(OpenError::unsupported(OWNER));
+            }
+            self.bound.length(file.len())?;
+            self.sweep(&path, &file)?;
         }
+        connection
+            .set_db_config(STABLE_PLANS, true)
+            .map_err(OpenError::engine(PLANS))?;
         connection
             .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
             .map_err(OpenError::engine(CHUNK))?;
@@ -358,8 +415,15 @@ impl FsBlobStore {
         self.bound.holds(
             held.unsigned_abs().saturating_mul(page.unsigned_abs()),
             page,
-        )
+        )?;
+        Ok(page_bytes(page))
     }
+}
+
+/// The page size in bytes that the bound and the handle's pass count with: the engine's answer, at least its
+/// smallest page of 512 bytes.
+fn page_bytes(page: i64) -> u64 {
+    page.max(512).unsigned_abs()
 }
 
 /// `Bound` holds the largest compartment's file the checks pass, in two limbs: its length in bytes and its
@@ -398,7 +462,7 @@ impl Bound {
     /// counted as a page, than the lower of `most` and `longest` in whole pages. Admission calls it on the
     /// file's length by metadata and on the engine's committed page count times the page size.
     pub(crate) fn holds(self, len: u64, page: i64) -> Result<(), OpenError> {
-        let page = page.max(512).unsigned_abs();
+        let page = page_bytes(page);
         if len.div_ceil(page) > self.most.min(self.longest / page) {
             return Err(OpenError::Length { found: len });
         }
@@ -409,7 +473,7 @@ impl Bound {
     /// both terms give a cap of `BOUND.most - 1` pages. With the chunk size cleared, a store connection's file
     /// is its pages alone, so a file at the cap passes both limbs.
     pub(crate) fn pages(self, page: i64) -> i64 {
-        let pages = (self.longest / page.max(512).unsigned_abs()).min(self.most.saturating_sub(1));
+        let pages = (self.longest / page_bytes(page)).min(self.most.saturating_sub(1));
         i64::try_from(pages).unwrap_or(i64::MAX)
     }
 }
@@ -526,6 +590,97 @@ fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
     }
 }
 
+fn single(found: &Metadata) -> Result<(), OpenError> {
+    if found.nlink() > 1 {
+        Err(OpenError::unsupported(LINKED))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn log_entry(
+    path: &Path,
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<std::io::Result<File>, OpenError> {
+    let found = regular(path)?;
+    if let Some(found) = &found {
+        single(found)?;
+    }
+    let log = match open(path) {
+        Ok(log) => log,
+        Err(error) => {
+            let identity = |file: &Metadata| (file.dev(), file.ino());
+            if found.as_ref().map(identity) != regular(path)?.as_ref().map(identity) {
+                return Err(OpenError::NotRegularFile);
+            }
+            return Ok(Err(error));
+        }
+    };
+    let opened = match log.metadata() {
+        Ok(opened) => opened,
+        Err(error) => return Ok(Err(error)),
+    };
+    match found {
+        Some(found) if (found.dev(), found.ino()) == (opened.dev(), opened.ino()) => Ok(Ok(log)),
+        _ => Err(OpenError::NotRegularFile),
+    }
+}
+
+fn run_user() -> std::io::Result<u32> {
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+impl FsBlobStore {
+    pub(crate) fn leftovers(
+        &self,
+        path: &Path,
+        file: &Metadata,
+    ) -> Result<Vec<PathBuf>, OpenError> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(OpenError::io("read the root"))? {
+            let name = entry.map_err(OpenError::io("read the root"))?.file_name();
+            if !private(&name) {
+                continue;
+            }
+            let at = self.root.join(name);
+            match fs::symlink_metadata(&at) {
+                Ok(held) if (held.dev(), held.ino()) == (file.dev(), file.ino()) => found.push(at),
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(OpenError::io(METADATA)(error));
+                }
+                _ => {}
+            }
+        }
+        let count = u64::try_from(found.len()).unwrap_or(u64::MAX);
+        if file.nlink().saturating_sub(1) != count {
+            let again = fs::symlink_metadata(path).map_err(OpenError::io(METADATA))?;
+            let moved = (again.dev(), again.ino()) != (file.dev(), file.ino());
+            if moved || again.nlink().saturating_sub(1) != count {
+                return Err(OpenError::unsupported(LINKED_FILE));
+            }
+        }
+        Ok(found)
+    }
+
+    fn sweep(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
+        if file.nlink() <= 1 {
+            return Ok(());
+        }
+        for at in self.leftovers(path, file)? {
+            self.unlink(&at).map_err(OpenError::io(SWEEP))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unlink(&self, at: &Path) -> std::io::Result<()> {
+        match (self.remove)(at) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    }
+}
+
 /// `owner_only` sets 0600 by path when a second metadata read finds an empty, singly linked file with
 /// `found`'s device and inode. The engine sets 0600 on a log or index right after it creates one under the
 /// umask, so this repairs the mode where a process died between the create and the mode change. The change
@@ -624,4 +779,90 @@ pub(crate) fn scalar<T: FromSql>(
     connection
         .query_row(sql, [], |row| row.get(0))
         .map_err(OpenError::engine(step))
+}
+
+/// `INDEXES` groups live shares by device and inode.
+static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+/// `STRAYS` keeps descriptors that `header` cannot verify against `named` open until `INDEXES` becomes empty.
+/// Closing one earlier could release the process's POSIX locks on that inode.
+static STRAYS: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+pub(crate) fn strays(
+    _list: &mut MutexGuard<'static, Vec<Index>>,
+) -> MutexGuard<'static, Vec<File>> {
+    STRAYS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct Index {
+    pub(crate) file: (u64, u64),
+    pub(crate) shares: usize,
+    pub(crate) descriptor: Option<File>,
+    retired: Vec<File>,
+}
+
+pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
+pub(crate) struct Share((u64, u64));
+
+impl Share {
+    pub(crate) fn take(file: &Metadata) -> Self {
+        let key = (file.dev(), file.ino());
+        let mut list = indexes();
+        match list.iter_mut().find(|index| index.file == key) {
+            Some(index) => index.shares += 1,
+            None => list.push(Index {
+                file: key,
+                shares: 1,
+                descriptor: None,
+                retired: Vec::new(),
+            }),
+        }
+        Self(key)
+    }
+
+    /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached
+    /// descriptor when its device and inode match the `symlink_metadata` for `index`; otherwise it opens `index`.
+    /// If `opened.metadata()` fails or its device and inode differ from `named`'s, `header` retains `opened` in
+    /// `STRAYS` and returns `None`.
+    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
+        let mut list = indexes();
+        let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
+        let named = fs::symlink_metadata(index).ok();
+        let named = named.filter(|named| named.is_file() && single(named).is_ok())?;
+        let held = entry
+            .descriptor
+            .as_ref()
+            .and_then(|held| held.metadata().ok());
+        if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
+            let opened = File::open(index).ok()?;
+            let found = opened.metadata().ok();
+            if found.is_none_or(|found| (found.dev(), found.ino()) != (named.dev(), named.ino())) {
+                strays(&mut list).push(opened);
+                return None;
+            }
+            entry.retired.extend(entry.descriptor.replace(opened));
+        }
+        let mut header = [0; 100];
+        let descriptor = entry.descriptor.as_ref()?;
+        descriptor.read_exact_at(&mut header, 0).ok()?;
+        Some(header)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        if let Some(at) = list.iter().position(|index| index.file == self.0) {
+            list[at].shares -= 1;
+            if list[at].shares == 0 {
+                drop(list.swap_remove(at));
+                if list.is_empty() {
+                    strays(&mut list).clear();
+                }
+            }
+        }
+    }
 }

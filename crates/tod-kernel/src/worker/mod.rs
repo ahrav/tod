@@ -1,8 +1,3 @@
-//! The caller steps `Worker` one pass at a time for one untrusted run. Each pass seeks work, follows the wake
-//! path (`claim`, `reconcile_task`, `wake_context`, `begin_run`, `submit`), or relays at most one request of the
-//! run under the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's
-//! clock at its top.
-
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -18,10 +13,14 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
+use crate::intake::Taking;
 use crate::{Kernel, KernelError, Plan, unpack};
+use inbox::Ahead;
 
 mod inbox;
 mod relay;
+
+const SEEK_PAGES: usize = 4;
 
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
@@ -29,8 +28,11 @@ const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
 
+const WALK_PERIOD_MS: u64 = LEASE_TERM_MS;
+
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
-/// the run. `page` sets the row limit of each source's pending page, and the `max` of `intake_into`.
+/// the run. `page` sets the row limit of each source's pending page, the `max` of `intake_into`, and the `max` of
+/// each source's `Taking` in a seeking pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunLimits {
     pub turns: u32,
@@ -121,7 +123,9 @@ pub enum EndCause {
 }
 
 /// `stored`, `bound` and `retired` count events of one take-in. `offered` counts its `settle_wait` calls with
-/// a completion, and `settled` counts its `settle_wait` calls that return `Settled`.
+/// a completion, and `settled` counts its `settle_wait` calls that return `Settled`. `lost` holds each key at
+/// most once: `Key::Event(event)` where `settle_event` returned `PayloadMissing` for that completion, or
+/// `Key::Wait` where `serve_parked` returned `PayloadMissing` for that wait.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TakeIn {
@@ -130,6 +134,7 @@ pub struct TakeIn {
     pub offered: usize,
     pub retired: usize,
     pub settled: usize,
+    pub lost: Vec<Key>,
 }
 
 enum Phase {
@@ -157,6 +162,10 @@ pub struct Worker {
     claim_after: Option<(Timestamp, Key)>,
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
+    walk_after: Option<(Timestamp, Key)>,
+    walk_through: Timestamp,
+    walk_ended: Option<Timestamp>,
+    lost: Vec<Key>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -205,6 +214,10 @@ impl Worker {
             completion_after: None,
             claim_after: None,
             kept: VecDeque::new(),
+            walk_after: None,
+            walk_through: Timestamp::from_millis(0),
+            walk_ended: None,
+            lost: Vec::new(),
             limits,
             model: None,
             phase: Phase::Seeking,
@@ -289,28 +302,58 @@ impl Worker {
         self.kept.push_back(task);
     }
 
+    /// `seek` calls `take` and `claim` even when the first call to `take_chunks` returns zero. A zero on a later
+    /// round ends the pass before `take`.
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
-        self.take_in();
-        let page = self.limits.page;
-        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
-        let after = self.claim_after.take();
-        if let Some(ended) = self.claim_kept(now) {
-            return ended;
-        }
-        let Ok(listed) = self.claimable_page(after.as_ref()) else {
-            return (Phase::Seeking, PassKind::Idle);
-        };
-        for &(task, _) in &listed {
-            match self.kernel.claim(task) {
-                Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
-                Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
-                Err(_) => {}
+        let page = self.limits.page.get();
+        let mut open = Vec::new();
+        open.resize_with(self.sources.len(), || Some(Taking::new(page)));
+        let mut done = TakeIn::default();
+        for round in 0_usize.. {
+            if self.take_chunks(&mut open) == 0 && round > 0 {
+                break;
+            }
+            self.take(Ahead::Chunks, &mut done);
+            if let Some(ended) = self.claim(now) {
+                return ended;
             }
         }
-        let last = listed.last().filter(|_| listed.len() == page.get());
-        self.claim_after = last.map(|&(task, at)| (at, Key::Task(task)));
         (Phase::Seeking, PassKind::Idle)
+    }
+
+    fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
+        let page = self.limits.page;
+        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
+        let mut after = self.claim_after.take();
+        if let Some(ended) = self.claim_kept(now) {
+            return Some(ended);
+        }
+        for _ in 0..SEEK_PAGES {
+            let Ok(listed) = self.claimable_page(after.as_ref()) else {
+                return Some((Phase::Seeking, PassKind::Idle));
+            };
+            let mut all_bound = true;
+            for &(task, _) in &listed {
+                match self.kernel.claim(task) {
+                    Ok(lease) => {
+                        return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
+                    Err(KernelError::Unavailable | KernelError::Paused) => {
+                        return Some((Phase::Seeking, PassKind::Idle));
+                    }
+                    Err(KernelError::RestartBound) => {}
+                    Err(_) => all_bound = false,
+                }
+            }
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|&(task, at)| (at, Key::Task(task)));
+            if after.is_none() || !all_bound {
+                break;
+            }
+        }
+        self.claim_after = after;
+        None
     }
 
     fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
@@ -330,7 +373,9 @@ impl Worker {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
-                    Err(KernelError::Unavailable) => return Some((Phase::Seeking, PassKind::Idle)),
+                    Err(KernelError::Unavailable | KernelError::Paused) => {
+                        return Some((Phase::Seeking, PassKind::Idle));
+                    }
                     Err(_) => at += 1,
                 },
                 None | Some(TaskState::Running | TaskState::Done | TaskState::Cancelled) => {
@@ -341,8 +386,7 @@ impl Worker {
         None
     }
 
-    /// `seek` takes its cursor from the `ClaimableFrom` time listed here, so a renewal of the page's last task
-    /// that commits inside the pass leaves the cursor at the page's end.
+    /// When `claim` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,
@@ -402,11 +446,14 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        let task = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
-        let _ = self.kernel.settle_left_holds(lease, &task);
+        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
+        let _ = self.kernel.settle_left_holds(lease, &owner);
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
-        let jobs = self.kernel.jobs(lease.task)?;
+        let mut jobs = self.kernel.jobs(lease.task)?;
+        if self.kernel.serve_gone(lease, &owner, &jobs)? {
+            jobs = self.kernel.jobs(lease.task)?;
+        }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))

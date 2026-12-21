@@ -4,23 +4,55 @@ use tod_core::ports::record_store::{
 use tod_core::records::{
     CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
 };
-use tod_core::verbs::{IntakeOutcome, SettleOutcome, Settlement};
+use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
-use super::{TakeIn, Worker};
+use super::{TakeIn, WALK_PERIOD_MS, Worker};
+use crate::intake::Taking;
 use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
-use KernelError::{Contended, NotCorrelated, NotFound, Unavailable, WrongTask};
+use KernelError::{Contended, NotCorrelated, NotFound, PayloadMissing, Unavailable, WrongTask};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ahead {
+    Intake,
+    Chunks,
+}
 
 impl Worker {
-    /// If the due walk fails, `take_in` preserves the observed completion.
+    /// If the due walk fails, `take_in` preserves the observed completion. After the due walk, `take_in` attempts to
+    /// read one page of open tool calls for parked tasks during an active walk, and starts a walk once
+    /// `WALK_PERIOD_MS` of store time has passed since the short page that ended the last one.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
+        self.take(Ahead::Intake, &mut done);
+        done
+    }
+
+    /// `take_chunks` attempts one chunk per source paired with a `Some` slot. `Ok(true)` keeps the slot open for
+    /// another chunk; every other result clears it. `take_chunks` returns the total count of stored events and
+    /// duplicates across attempted chunks.
+    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>]) -> usize {
+        let mut consumed = 0;
+        for ((source, _), slot) in self.sources.iter().zip(open) {
+            let Some(taking) = slot else { continue };
+            let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
+            if taking.take(&self.kernel, source, &mut intake) != Ok(true) {
+                *slot = None;
+            }
+            consumed += intake.stored.len() + intake.duplicates;
+        }
+        consumed
+    }
+
+    pub(super) fn take(&mut self, ahead: Ahead, done: &mut TakeIn) {
         let page = self.limits.page;
         let mut deferred = Vec::new();
         for (source, scan) in &mut self.sources {
-            let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
-            let _ = self.kernel.intake_into(source, page.get(), &mut intake);
-            done.stored += intake.stored.len();
+            if ahead == Ahead::Intake {
+                let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
+                let _ = self.kernel.intake_into(source, page.get(), &mut intake);
+                done.stored += intake.stored.len();
+            }
             let store = &self.kernel.ports.record_store;
             let after = scan.as_ref().map(|(key, _)| key);
             let left = match scan.as_ref() {
@@ -44,7 +76,7 @@ impl Worker {
             };
             for row in rows {
                 if let Record::Event(event) = row.into_record()
-                    && take_event(&self.kernel, &event, &mut done).is_some()
+                    && take_event(&self.kernel, &event, done).is_some()
                 {
                     deferred.push(event);
                 }
@@ -54,8 +86,53 @@ impl Worker {
             deferrals_for(&deferred, wait).any(|event| event.id <= *searched)
         });
         let stale = stale.map(|(wait, _)| wait.correlation_id);
-        let _ = self.settle_due_page(&deferred, stale, &mut done);
-        done
+        let _ = self.settle_due_page(&deferred, stale, done);
+        let _ = self.walk_open_calls(&deferred, done);
+        self.lost.clone_from(&done.lost);
+    }
+
+    /// Returns the `lost` list of the last take-in and leaves the worker's list empty.
+    pub fn take_lost(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.lost)
+    }
+
+    fn walk_open_calls(
+        &mut self,
+        deferred: &[Event],
+        done: &mut TakeIn,
+    ) -> Result<(), KernelError> {
+        let now = self.kernel.now()?;
+        let rest =
+            |end: Timestamp| now.as_millis().saturating_sub(end.as_millis()) < WALK_PERIOD_MS;
+        if self.walk_after.is_none() && self.walk_ended.is_some_and(rest) {
+            return Ok(());
+        }
+        let store = self.kernel.load_store_scope()?;
+        if store.is_some_and(|(scope, _)| scope.paused_at.is_some()) {
+            return Ok(());
+        }
+        if self.walk_after.is_none() {
+            let through = now.as_millis().saturating_add(SANDBOX_TERM_MS);
+            self.walk_through = Timestamp::from_millis(through);
+        }
+        let page = self.limits.page;
+        let index = DueIndex::OpenWaitDeadline;
+        let after = self.walk_after.as_ref();
+        let rows = rows_due(&self.kernel, index, self.walk_through, after, page)?;
+        let last = rows.len() < page.get();
+        for row in rows {
+            let (wait, _) = unpack::<Wait>(row)?;
+            let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
+            if self.kernel.serve_parked(&wait, seen) == Err(PayloadMissing) {
+                lose(done, Key::Wait(wait.correlation_id));
+            }
+            self.walk_after = Some((wait.deadline, Key::Wait(wait.correlation_id)));
+        }
+        if last {
+            self.walk_after = None;
+            self.walk_ended = Some(now);
+        }
+        Ok(())
     }
 
     fn settle_due_page(
@@ -135,6 +212,16 @@ pub(super) fn due_page(
     page: PageLimit,
 ) -> Result<Vec<Versioned>, KernelError> {
     let through = kernel.now()?;
+    rows_due(kernel, index, through, after, page)
+}
+
+fn rows_due(
+    kernel: &Kernel,
+    index: DueIndex,
+    through: Timestamp,
+    after: Option<&(Timestamp, Key)>,
+    page: PageLimit,
+) -> Result<Vec<Versioned>, KernelError> {
     let store = &kernel.ports.record_store;
     let rows = store
         .records_due(index, through, after, page)
@@ -169,7 +256,13 @@ fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<Corre
     }
     let id = event.correlation_id?;
     let answer = settle(kernel, id, Settlement::Completion(event.id), done);
-    matches!(answer, Err(Contended | Unavailable)).then_some(id)
+    matches!(answer, Err(Contended | Unavailable | PayloadMissing)).then_some(id)
+}
+
+fn lose(done: &mut TakeIn, key: Key) {
+    if !done.lost.contains(&key) {
+        done.lost.push(key);
+    }
 }
 
 fn settle(
@@ -181,7 +274,11 @@ fn settle(
     if matches!(settlement, Settlement::Completion(_)) {
         done.offered += 1;
     }
-    let (answer, bound) = kernel.settle_event(id, settlement)?;
+    let settled = kernel.settle_event(id, settlement);
+    if let (Err(PayloadMissing), Settlement::Completion(event)) = (&settled, settlement) {
+        lose(done, Key::Event(event));
+    }
+    let (answer, bound) = settled?;
     done.bound += usize::from(bound);
     done.settled += usize::from(answer == SettleOutcome::Settled);
     Ok(answer)

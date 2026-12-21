@@ -13,6 +13,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -25,7 +26,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Batch, Intake};
@@ -37,6 +38,8 @@ use error::{busy, code, port};
 
 /// The name of the spool's file inside its directory.
 pub const FILE_NAME: &str = "spool.db";
+/// A spool file's `user_version` counts applied layout steps.
+pub const LAYOUT: i64 = layout::LAYOUT;
 /// Paths using `LOCK_FILE` resolve relative to the spool directory.
 pub const LOCK_FILE: &str = "spool.lock";
 /// `append` accepts at most `MAX_SUBJECTS` subjects per arrival; at 16 bytes a subject the bound leaves 4,096
@@ -80,6 +83,7 @@ const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
 const LOG_SYNC: &str = "sync the spool's log";
+const COMPARE: &str = "compare the log with the engine's index";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -102,6 +106,25 @@ const _: () = assert!(BUDGET + 3 * GROWTH <= MAX_FRAMES);
 const LAYOUT_PAGES: u64 = 5;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
+
+trait Kept: std::borrow::Borrow<Connection> {
+    fn execute_kept(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+        self.borrow().prepare_cached(sql)?.execute(params)
+    }
+
+    fn query_row_kept<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.borrow().prepare_cached(sql)?.query_row(params, row)
+    }
+}
+
+impl Kept for Connection {}
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
 /// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
@@ -130,8 +153,47 @@ pub struct IntakeSpool {
 
 struct LiveConnection {
     db: Connection,
+    // `LiveConnection` keeps its `INDEXES` share until after `db` closes.
+    indexed: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
     live: Option<File>,
+}
+
+/// The engine holds its locks on the log's index as record locks, and when the process closes any descriptor of
+/// that file, every record lock it holds there ends. So `INDEXES` keeps at most one descriptor on each spool
+/// file's index, keyed by the file's device and inode, and the drop of the entry's last `Share` closes it under
+/// the list's lock.
+static INDEXES: Mutex<BTreeMap<(u64, u64), Indexed>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Indexed {
+    shares: usize,
+    index: Option<File>,
+}
+
+struct Share((u64, u64));
+
+impl Share {
+    fn take(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let found = fs::symlink_metadata(path).ok()?;
+        let file = (found.dev(), found.ino());
+        let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
+        list.entry(file).or_default().shares += 1;
+        Some(Self(file))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = list.get_mut(&self.0) {
+            entry.shares -= 1;
+            if entry.shares == 0 {
+                drop(list.remove(&self.0));
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for LiveConnection {
@@ -289,6 +351,8 @@ impl IntakeSpool {
                 "sync the spool file",
             ],
         )?;
+        // `_made` keeps the entry's index descriptor open through `connect` and `Self::lay`.
+        let _made = Share::take(&path).ok_or(MISMATCH)?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
         Self::lay(
             connect(&path)?,
@@ -319,6 +383,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
+            indexed: None,
             live,
         };
         let synced = |handle: Option<&File>, step| match handle {
@@ -343,7 +408,7 @@ impl IntakeSpool {
         synced(above.as_ref(), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
         synced(connection.live.as_ref(), DIR_SYNC)?;
-        let LiveConnection { db, live } = connection;
+        let LiveConnection { db, live, .. } = connection;
         Self::adopt(db, &dir.join(FILE_NAME), live, Some(base), &|_| Ok(()))
     }
 
@@ -361,6 +426,7 @@ impl IntakeSpool {
     /// For a regular log file with one hard link, `sound` rejects an owner mismatch at "find the spool's files
     /// under this process's user" and a nonempty log missing either the owner read bit or the owner write bit at
     /// "find the spool's log as a regular file", each with code 0; an empty log passes whatever its mode.
+    /// An index of irregular file type yields `Failed` at "find the spool's log as a regular file" with code 0.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
@@ -374,6 +440,8 @@ impl IntakeSpool {
     /// Admission compares the stored schema rows with the layout's expected rows in the same read transaction, after
     /// validating `main.user_version` and before reading `base.position`. A mismatch immediately returns
     /// `OpenError::Schema` under either lock.
+    /// After `check_quiescent` succeeds under the exclusive lock, the first handle applies `index_owner_only` to
+    /// `spool.db-shm` before opening the kept connection.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -390,12 +458,13 @@ impl IntakeSpool {
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, `Layout`, or `Schema` for the corresponding
     /// validation errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
-    /// checkpoint, or a `PRAGMA main.wal_checkpoint(NOOP)` result with a nonzero busy flag or a negative frame count,
-    /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
+    /// checkpoint returns `Failed` at "empty the spool's log" with code 5; another engine error of
     /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
+    /// When `compare` detects a log/index header mismatch or `index_header(share, path)` returns `None`, the open
+    /// returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
@@ -479,8 +548,12 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
+                // `_attempt` keeps the entry's descriptor open across the attempt's connections: an entry's last
+                // `Share` closes it, and that close ends every record lock the process holds on the index.
+                let _attempt = Share::take(&path).ok_or(MISMATCH)?;
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
+                        index_owner_only(&sidecar(&path, "-shm"), user)?;
                         let log = sidecar(&path, "-wal");
                         let (owed, prior) = match optional_metadata(&log)? {
                             Some(found) => (Owed::Stood, repair(&log, &found, user)?),
@@ -567,11 +640,15 @@ impl IntakeSpool {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
             db: connection,
+            indexed: Some(Share::take(path).ok_or(MISMATCH)?),
             live: None,
         };
         connection
             .set_db_config(HOLD, true)
             .map_err(OpenError::engine(HOLD_STEP))?;
+        connection
+            .set_db_config(STABLE_PLANS, true)
+            .map_err(OpenError::engine(PLANS))?;
         let base = check(&connection)?;
         if expected.is_some_and(|expected| expected != base) {
             return Err(OpenError::Failed {
@@ -611,7 +688,13 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            empty_log(&mut connection.db, path, owed, sync)?;
+            empty_log(
+                &mut connection.db,
+                connection.indexed.as_ref(),
+                path,
+                owed,
+                sync,
+            )?;
             if share {
                 let started = std::time::Instant::now();
                 let shared = until(|| started.elapsed(), || live.try_lock_shared());
@@ -678,14 +761,14 @@ impl IntakeSpool {
             let (name, last) = (source.as_str().as_bytes(), last + 1);
             let long = self.room(&write, WriteKind::Append)?;
             write
-                .execute(
+                .execute_kept(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
                      ON CONFLICT (name) DO UPDATE SET last = ?2",
                     params![name, last, acked],
                 )
                 .map_err(Fault::engine(RAISE))?;
             write
-                .execute(
+                .execute_kept(
                     "INSERT INTO delivery (source, position, key, kind, subjects, payload, correlation, task)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
@@ -962,7 +1045,7 @@ impl IntakeSpool {
     fn range(&self, connection: &Connection, source: &SourceId) -> Result<(i64, i64), Fault> {
         // One SQL statement checks the source row and its deliveries against the same snapshot.
         let stored = connection
-            .query_row(
+            .query_row_kept(
                 "SELECT s.last, s.acked,
                    EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position <= s.acked)
                    OR EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position > s.last)
@@ -1019,7 +1102,7 @@ impl Intake for IntakeSpool {
             // The window's bound and a limit of one row past `count` let a repeated position anywhere in the
             // window shift the rows, which the checks below answer as damage.
             let mut statement = read
-                .prepare(
+                .prepare_cached(
                     "SELECT position, key, kind, subjects, payload, correlation, task FROM delivery
                      WHERE source = ?1 AND position > ?2 AND position <= ?5
                        AND spool_check_size(?4, octet_length(key), octet_length(kind), octet_length(subjects),
@@ -1085,12 +1168,12 @@ impl Intake for IntakeSpool {
                 },
             )?;
             write
-                .execute(
+                .execute_kept(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
                     params![name, through],
                 )
                 .and_then(|_| {
-                    write.execute(
+                    write.execute_kept(
                         "DELETE FROM delivery WHERE source = ?1 AND position <= ?2",
                         params![name, through],
                     )
@@ -1152,6 +1235,7 @@ fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
 
 fn empty_log(
     connection: &mut Connection,
+    share: Option<&Share>,
     path: &Path,
     owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -1179,7 +1263,7 @@ fn empty_log(
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
-        rewrite(connection, &log, sync)?;
+        rewrite(connection, share, path, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1199,51 +1283,128 @@ fn empty_log(
 
 fn rewrite(
     connection: &Connection,
+    share: Option<&Share>,
+    path: &Path,
     log: &File,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+) -> Result<(), OpenError> {
+    let page: i64 = connection
+        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(OpenError::engine(EMPTY))?;
+    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
+        let code = if busy(&error) { 5 } else { code(&error) };
+        return Err(OpenError::Failed { step: EMPTY, code });
+    }
+    let written = compare(share, path, log, 24 + page.unsigned_abs(), sync);
+    let ended = connection.execute_batch("ROLLBACK");
+    written?;
+    ended.map_err(OpenError::engine(EMPTY))
+}
+
+const MISMATCH: OpenError = OpenError::Failed {
+    step: COMPARE,
+    code: 0,
+};
+
+/// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
+/// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
+fn compare(
+    share: Option<&Share>,
+    path: &Path,
+    log: &File,
+    frame: u64,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
-    let (held, frames) = connection
-        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })
-        .map_err(OpenError::engine(EMPTY))?;
-    let (0, Ok(frames)) = (held, u64::try_from(frames)) else {
-        return Err(OpenError::Failed {
-            step: EMPTY,
-            code: 5,
-        });
-    };
-    let page: i64 = connection
-        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
-        .map_err(OpenError::engine(EMPTY))?;
-    let end = 32 + frames * (24 + page.unsigned_abs());
-    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
-        let code = if busy(&error) { 5 } else { code(&error) };
-        return Err(OpenError::Failed { step: EMPTY, code });
+    let io = OpenError::io(LOG_SYNC);
+    let index = index_header(share, path).ok_or(MISMATCH)?;
+    let word =
+        |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let frames = u64::from(word(16));
+    let own = checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+    if index[..48] != index[48..96] || index[12] == 0 || own != (word(40), word(44)) {
+        return Err(MISMATCH);
     }
-    let written = (|| {
-        let mut piece = vec![0; size(end)];
-        let mut at = 0;
-        while at < end {
-            let read = log.read_at(&mut piece[..size(end - at)], at)?;
-            if read == 0 && frames > 0 {
-                return Err(ErrorKind::UnexpectedEof.into());
-            } else if read == 0 {
-                break;
-            }
-            log.write_all_at(&piece[..read], at)?;
-            at += read as u64;
+    (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
+    if frames == 0 {
+        return Ok(());
+    }
+    let end = 32 + frames * frame;
+    if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
+        return Err(MISMATCH);
+    }
+    let mut header = [0; 32];
+    log.read_exact_at(&mut header, 0).map_err(&io)?;
+    if header[16..24] != index[32..40] {
+        return Err(MISMATCH);
+    }
+    log.write_all_at(&header, 0).map_err(&io)?;
+    let big = header[3] & 1 == 1;
+    let mut sum = checksum(big, (0, 0), &header[..24]);
+    let most = ((1 << 20) / frame).max(1) * frame;
+    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
+    let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
+    let mut at = 32;
+    while at < end {
+        let bytes = &mut piece[..size(end - at)];
+        log.read_exact_at(bytes, at).map_err(&io)?;
+        for one in bytes.chunks(each) {
+            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
         }
-        sync(log)
-    })();
-    let ended = connection.execute_batch("ROLLBACK");
-    written.map_err(OpenError::io(LOG_SYNC))?;
-    ended.map_err(OpenError::engine(EMPTY))
+        log.write_all_at(bytes, at).map_err(&io)?;
+        at += bytes.len() as u64;
+    }
+    if sum != (word(24), word(28)) {
+        return Err(MISMATCH);
+    }
+    sync(log).map_err(&io)
+}
+
+/// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device
+/// and inode match those observed at the `-shm` path.
+fn index_header(share: Option<&Share>, path: &Path) -> Option<[u8; 100]> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let identity = |found: fs::Metadata| (found.dev(), found.ino());
+    let name = sidecar(path, "-shm");
+    let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = list.get_mut(&share?.0)?;
+    let found = fs::symlink_metadata(&name).ok();
+    let named = identity(found.filter(|found| found.is_file() && !has_second_link(found))?);
+    let held = match &entry.index {
+        Some(index) => Some(identity(index.metadata().ok()?)),
+        None => None,
+    };
+    if held != Some(named) {
+        let opened = File::open(&name).ok()?;
+        (identity(opened.metadata().ok()?) == named).then_some(())?;
+        entry.index = Some(opened);
+    }
+    let mut header = [0; 100];
+    entry.index.as_ref()?.read_exact_at(&mut header, 0).ok()?;
+    Some(header)
+}
+
+/// `checksum` continues the checksum from (`first`, `second`) over complete 8-byte chunks of `bytes`.
+fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32, u32) {
+    let word = |four: [u8; 4]| {
+        if big {
+            u32::from_be_bytes(four)
+        } else {
+            u32::from_le_bytes(four)
+        }
+    };
+    for [a, b, c, d, e, f, g, h] in bytes.as_chunks::<8>().0 {
+        first = first
+            .wrapping_add(word([*a, *b, *c, *d]))
+            .wrapping_add(second);
+        second = second
+            .wrapping_add(word([*e, *f, *g, *h]))
+            .wrapping_add(first);
+    }
+    (first, second)
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
@@ -1421,9 +1582,9 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 
 /// `sound` reads the entries at `path` by name and returns the lengths of `spool.db` and its log, 0 for an
 /// absent log. If `spool.db` has length 0 or 1 byte, `sound` returns `ApplicationId { found: 0 }`. For a
-/// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
-/// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
-/// the log and its index.
+/// rollback journal, a log or an index of irregular file type, and a log or its index that is a regular file with
+/// more than one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG`
+/// for both the log and its index.
 fn sound(path: &Path, user: u32) -> Result<(u64, u64), OpenError> {
     let file = entry(path, fs::Metadata::is_file)?;
     owned(&file, user)?;
@@ -1442,7 +1603,7 @@ fn sound(path: &Path, user: u32) -> Result<(u64, u64), OpenError> {
         return Err(OpenError::Failed { step, code: 0 });
     }
     let index = optional_metadata(&sidecar(path, "-shm"))?;
-    if index.is_some_and(|index| index.is_file() && has_second_link(&index)) {
+    if index.is_some_and(|index| !index.is_file() || has_second_link(&index)) {
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
@@ -1479,6 +1640,33 @@ fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
             step: OWNER,
             code: 0,
         });
+    }
+    Ok(())
+}
+
+fn index_owner_only(index: &Path, owner: u32) -> Result<(), OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    let empty = |found: &fs::Metadata| found.is_file() && found.nlink() == 1 && found.len() == 0;
+    let Some(first) = optional_metadata(index)?
+        .filter(|found| empty(found) && found.permissions().mode() & 0o777 != OWNER_FILE)
+    else {
+        return Ok(());
+    };
+    let require_owner = |found: &fs::Metadata| {
+        if found.uid() == owner {
+            Ok(())
+        } else {
+            Err(OpenError::Failed { step: LOG, code: 1 })
+        }
+    };
+    require_owner(&first)?;
+    let Some(held) = optional_metadata(index)? else {
+        return Ok(());
+    };
+    require_owner(&held)?;
+    if empty(&held) && (held.dev(), held.ino()) == (first.dev(), first.ino()) {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io(LOG))?;
     }
     Ok(())
 }
@@ -1716,11 +1904,7 @@ fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
     };
     // The magic's low bit names the byte order of the checksum's words; the sums are stored big-endian.
     let big = word(0, true) & 1 == 1;
-    let (mut first, mut second) = (0_u32, 0_u32);
-    for at in (0..24).step_by(8) {
-        first = first.wrapping_add(word(at, big)).wrapping_add(second);
-        second = second.wrapping_add(word(at + 4, big)).wrapping_add(first);
-    }
+    let (first, second) = checksum(big, (0, 0), &header[..24]);
     let accepted = found.len() == log
         && word(0, true) & !1 == 0x377F_0682
         && word(4, true) == 3_007_000

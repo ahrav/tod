@@ -411,12 +411,14 @@ mod adopt {
         )
     }
 
-    /// An authorizer that ignores reads of `blob.hash` turns the key into NULL, so `get` answers none for a
-    /// stored payload, as `adopt` documents; a second handle still reads the bytes. The engine refuses the
+    /// The engine substitutes NULL for reads of `blob.hash` in statements compiled while `armed` is true. The
+    /// engine consults the authorizer only during compilation, so the second `get` reuses the read compiled
+    /// before `armed` became true and returns the payload. A second handle also reads the payload. The put's
+    /// probe and upsert compile while `armed` is true. The engine refuses the
     /// upsert, whose conflict target names `blob.hash`, so the put fails at "write the payload" inside its
     /// transaction and quarantines the handle.
     #[test]
-    fn an_authorizer_that_ignores_reads_of_the_hash_hides_the_payload() {
+    fn a_read_kept_ahead_of_an_authorizer_s_switch_answers_the_payload() {
         let at = compartment(8);
         let (dir, root) = stored("an_authorizer_that_ignores_reads_of_the_hash", at, b"kept");
         let hash = ContentHash::of(b"kept");
@@ -427,8 +429,8 @@ mod adopt {
         armed.store(true, Ordering::SeqCst);
         assert_eq!(
             store.get(at, &hash),
-            Ok(None),
-            "the ignored read hides the row"
+            Ok(Some(b"kept".to_vec())),
+            "the read compiled before the switch answers the row"
         );
         assert_eq!(store.fault(), None);
         assert_eq!(open(&root).get(at, &hash), Ok(Some(b"kept".to_vec())));
@@ -713,5 +715,80 @@ mod adopt {
         }
         drop(store);
         dir.finish();
+    }
+
+    #[test]
+    fn adopt_refuses_a_second_name_and_sweeps_a_builders_private_name() {
+        use std::os::unix::fs::MetadataExt;
+        let at = compartment(312);
+        let payload: &[u8] = b"the payload of the adopted file";
+        let linked = OpenError::Unsupported {
+            check: "refuse a linked compartment's file",
+        };
+        for (row, names, inside, admits) in [
+            ("alias inside", &["alias.db"][..], true, false),
+            ("alias outside", &["alias.db"], false, false),
+            ("malformed", &[".new-x.db"], true, false),
+            ("one leftover", &[".new-12-34.db"], true, true),
+            (
+                "two leftovers",
+                &[".new-12-34.db", ".new-12-35.db"],
+                true,
+                true,
+            ),
+            ("mixed names", &[".new-12-34.db", "alias.db"], true, false),
+        ] {
+            let (dir, root) = stored(&format!("adopt_beside_{row}"), at, payload);
+            let outside = dir.owner_dir(dir.join("outside"));
+            let file = file_of(&root, at);
+            let aliases: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let alias = dir.made_file(if inside { &root } else { &outside }.join(name));
+                    fs::hard_link(&file, &alias).expect("link another name to the file");
+                    alias
+                })
+                .collect();
+            let before = (
+                crate::scratch::listing(&root),
+                crate::scratch::listing(&outside),
+            );
+            let store = open(&root);
+            let answered = store.adopt(at, engine_open(&file));
+            let links = fs::symlink_metadata(&file).expect("read the file").nlink();
+            if admits {
+                assert_eq!(answered, Ok(()), "{row}");
+                assert!(
+                    aliases.iter().all(|path| fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+                    "{row}: every private name is gone"
+                );
+                assert_eq!(links, 1, "{row}: the file keeps one name");
+            } else {
+                assert_eq!(answered, Err(linked.clone()), "{row}");
+                assert!(
+                    (
+                        crate::scratch::listing(&root),
+                        crate::scratch::listing(&outside)
+                    ) == before,
+                    "{row}: every name and byte as found"
+                );
+                for alias in aliases {
+                    fs::remove_file(alias).expect("remove the planted name");
+                }
+                assert_eq!(
+                    store.adopt(at, engine_open(&file)),
+                    Ok(()),
+                    "{row}: one name"
+                );
+            }
+            assert_eq!(
+                store.get(at, &ContentHash::of(payload)),
+                Ok(Some(payload.to_vec())),
+                "{row}: the payload reads"
+            );
+            drop(store);
+            dir.finish();
+        }
     }
 }

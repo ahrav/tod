@@ -227,10 +227,10 @@ mod acceptance {
                     ),
                     (
                         "newer_layout",
-                        format!("PRAGMA user_version = {}", 2 + schedule.newer_by),
+                        format!("PRAGMA user_version = {}", 4 + schedule.newer_by),
                         OpenError::NewerLayout {
-                            found: 2 + schedule.newer_by,
-                            known: 2,
+                            found: 4 + schedule.newer_by,
+                            known: 4,
                         },
                     ),
                     (
@@ -262,8 +262,8 @@ mod acceptance {
                         OpenError::Meta,
                     ),
                     (
-                        "meta_layout_3",
-                        "UPDATE meta SET layout = 3".to_owned(),
+                        "meta_layout_5",
+                        "UPDATE meta SET layout = 5".to_owned(),
                         OpenError::Meta,
                     ),
                 ] {

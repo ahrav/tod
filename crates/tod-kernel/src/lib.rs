@@ -45,6 +45,7 @@ use tod_core::trace::TraceError;
 mod context;
 mod entries;
 mod gate;
+mod identity;
 mod intake;
 mod leases;
 mod ledger;
@@ -93,8 +94,7 @@ pub enum KernelError {
     LeaseHeld,
     /// `claim` read a pause time on the store's own scope row.
     Paused,
-    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`. The first such answer at one
-    /// fencing token of the task follows the commit of the restart alert's note.
+    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`.
     RestartBound,
     TaskCancelled,
     OutcomeUnknown,
@@ -126,7 +126,9 @@ pub enum KernelError {
     WrongTask,
     /// A completion event lacks the wait's correlation id, or stands in a compartment other than the wait's.
     NotCorrelated,
-    /// The blob store holds no bytes for the payload hash an operation names.
+    /// The blob store reports the payload an operation names as absent, or `payload_stands` reports the
+    /// payload of a `Pending` event as absent or as bytes whose hash differs from `event.payload_hash`, or
+    /// `get_within` reports a parked task's stored command `report.command` as `BoundedBlob::Absent`.
     PayloadMissing,
     /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
     /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past
