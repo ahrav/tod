@@ -1768,3 +1768,125 @@ fn an_open_by_another_process_beside_a_sole_owner_is_refused_in_both_modes() {
     drop(child);
     case.remove();
 }
+
+fn file_faulted(dir: &Path) -> bool {
+    let share = Share::take(&dir.join(FILE_NAME)).expect("a share of the file");
+    share.with(|entry| entry.faulted)
+}
+
+#[test]
+fn a_commit_that_passes_behind_the_mark_leaves_the_mark_standing() {
+    let mut case = case("marked-then-committed");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let mut peer = IntakeSpool::open_sole(&dir).expect("a peer opens");
+    let reader = IntakeSpool::open(&dir).expect("a third handle joins ahead of the mark");
+    let name = source("producer");
+    for key in ["a", "b"] {
+        peer.append(&name, &arrival(key)).expect("append");
+    }
+    peer.threshold = 1;
+    peer.threshold_sql = failing(&peer);
+    let (handle, levels) = levels(&dir, None);
+    let through = name.clone();
+    *levels.before_begin.lock().expect("the hook's lock") = Some(Box::new(move || {
+        let answer = (peer.ack(&through, at(BASE + 1)), peer.is_dead());
+        format!("the peer marked the file: {answer:?}")
+    }));
+    assert_eq!(
+        (
+            handle.append(&name, &arrival("c")),
+            levels.take(),
+            file_faulted(&dir)
+        ),
+        (
+            Ok(at(BASE + 3)),
+            texts(["the peer marked the file: (Ok(()), true)", BEGIN, COMMIT]),
+            true
+        ),
+        "the write read the mark ahead of its BEGIN, the peer marked the file on the same thread inside that \
+         BEGIN, and the write's commit passed: the mark stands behind the passed commit"
+    );
+    assert_eq!(
+        (stored(&dir), read_len(&reader), handle.is_dead()),
+        (positions(BASE + 3, BASE + 1), closed(), true),
+        "the append is stored, and the third handle's next read and the writer's next call meet the mark"
+    );
+    drop((handle, reader));
+    case.remove();
+}
+
+const JOINED: &str = "TOD_SPOOL_SOLE_JOINED_HANDLE";
+const JOINED_CASE: &str = "tests::unsynced::another_process_stays_refused_while_a_joined_handle_outlives_the_handle_that_took_the_lock";
+
+fn asked(dir: &Path) {
+    let declined = |_: &dyn Fn() -> Duration, _: &OpenError| false;
+    let road = |sole: bool| {
+        let (hold, now) = (|at: &Path| File::open(at), std::time::Instant::now);
+        IntakeSpool::enter_as(sole, dir, connect, hold, &File::sync_all, now, declined).map(drop)
+    };
+    for _ in std::io::stdin().lines().map_while(Result::ok) {
+        println!("{REPORT}{:?}", (road(false), road(true)));
+    }
+}
+
+#[test]
+fn another_process_stays_refused_while_a_joined_handle_outlives_the_handle_that_took_the_lock() {
+    if let Some(dir) = std::env::var_os(JOINED) {
+        return asked(Path::new(&dir));
+    }
+    let mut case = case("sole-joined-outlives");
+    let (dir, owner) = owned(&mut case);
+    let joined = IntakeSpool::open(&dir).expect("a plain open joins through the entry");
+    let child = Command::new(std::env::current_exe().expect("the test binary's path"))
+        .args([JOINED_CASE, "--exact", "--nocapture", "--test-threads=1"])
+        .env(JOINED, &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the child");
+    let mut child = Started(child);
+    let id = child.0.id().to_string();
+    let noted = case.file(case.path().join("child.pid"));
+    std::fs::write(&noted, &id).expect("write the child's id");
+    assert_eq!(
+        std::fs::read_to_string(&noted).ok(),
+        Some(id),
+        "the child's id reads back as written"
+    );
+    let mut input = child.0.stdin.take().expect("the child's input");
+    let output = child.0.stdout.take().expect("the child's output");
+    let mut lines = BufReader::new(output).lines().map_while(Result::ok);
+    let mut report = || {
+        input.write_all(b"ask\n").expect("ask the child");
+        lines.find_map(|line| {
+            line.find(REPORT)
+                .map(|at| line[at + REPORT.len()..].to_owned())
+        })
+    };
+    let held = "Err(Failed { step: \"hold the live spool\", code: 0 })";
+    let refused = Some(format!("({held}, {held})"));
+    assert_eq!(
+        report(),
+        refused,
+        "beside the owner's two handles the child's open and its sole open answer the held live lock"
+    );
+    drop(owner);
+    assert_eq!(
+        report(),
+        refused,
+        "behind the drop of the handle whose open took the lock, the joined handle keeps the file's entry and \
+         the entry keeps the lock: the child's two opens answer the held live lock"
+    );
+    drop(joined);
+    assert_eq!(
+        report(),
+        Some("(Ok(()), Ok(()))".to_owned()),
+        "behind the drop of the joined handle, the file's last, the child opens in each mode"
+    );
+    drop(input);
+    let ended = child.0.wait().expect("the child ends");
+    assert!(ended.success(), "the child's own run passes: {ended}");
+    drop(child);
+    case.remove();
+}

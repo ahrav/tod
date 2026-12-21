@@ -386,6 +386,25 @@ constructors, with every assertion kept: twenty turned red at the commit of poin
 move. None asserted that the last close removes the log behind a lowered acknowledgement, so no expectation
 moved.
 
+*The second mutation step.* The mutation tool read the production lines changed since the lane's first mutation
+run, and twelve defects were planted by hand, six of the mark and the gate and six of the sole mode. Two more
+cases of `unsynced.rs`, which now holds thirty-four, each shown red once by its plant:
+
+| Case | What it holds | Its red run |
+|---|---|---|
+| `a_commit_that_passes_behind_the_mark_leaves_the_mark_standing` | a write reads the mark unset ahead of its `BEGIN`; inside that `BEGIN`, on the same thread, a peer's lowered acknowledgement meets the failing threshold checkpoint and marks the file; the write's commit passes, and behind it the file's `faulted` reads `true`, the append is stored, and a third handle's next read and the writer's next call meet the mark | a passed commit of `append` or of `ack` clears `faulted`: behind the commit the file's `faulted` reads `false` |
+| `another_process_stays_refused_while_a_joined_handle_outlives_the_handle_that_took_the_lock` | beside a sole owner's handle and a handle that `open` joined through the entry, a child process's plain open and its sole open, each on the open's road with its retry declined, answer the held live lock; behind the drop of the owner's handle they answer it again, and behind the drop of the joined handle each passes. The test starts the child, writes its id and reads it back | the connection of the first sole open keeps the locked directory handle and the entry an unlocked one: behind the owner's drop the child's two opens answer `Ok(())` |
+
+The first case reaches its order of events through the test's authorizer, which runs the peer's call inside the
+writer's `BEGIN`: the gate admits one thread to a file's write sections, so the crate's own calls put no commit
+behind the mark. The two cases of the table above with no red run have one from this step. With `ack` lowering on
+every connection that holds a share, `a_shared_handle_s_ack_commits_at_full_and_its_last_close_removes_the_log`
+reads the two statements on the level around its `BEGIN` and `COMMIT` and the file's `lowered` set. With the hold
+of a plain open's join released,
+`a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused` reads
+the log and the index gone behind the joined handle's close, and with the clause `sole ||` out of the lock's
+match it reads the sole open's road answer `Ok(())` beside the shared handle.
+
 *The landed cases of the package `tod`.* With the service's three sites in the sole mode, nineteen landed cases
 turned red, each by point 2 or point 5. The lead ruled that they move, as a closed list, and said that the
 panel's seats had not seen them by name. Seven cases of `endpoints.rs` read what they need through the health
@@ -513,7 +532,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the thirty-two cases passing and the trace below repeated.
+A change of the engine's version lands only with the thirty-four cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
