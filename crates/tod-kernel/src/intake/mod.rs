@@ -41,6 +41,37 @@ struct Chunk {
     prefix: Option<DatedPrefix>,
 }
 
+/// `Taking` holds one source's `Chunk` and its count of deliveries still to take across calls of `take`.
+pub(crate) struct Taking {
+    left: usize,
+    chunk: Chunk,
+}
+
+impl Taking {
+    pub(crate) const fn new(max: usize) -> Self {
+        Self {
+            left: max,
+            chunk: Chunk {
+                limit: 0,
+                prefix: None,
+            },
+        }
+    }
+
+    /// `Ok(true)` tells the caller to take another chunk from `source`.
+    pub(crate) fn take(
+        &mut self,
+        kernel: &Kernel,
+        source: &SourceId,
+        outcome: &mut IntakeOutcome,
+    ) -> Result<bool, KernelError> {
+        self.chunk.limit = self.left.min(COMMIT_BOUND);
+        let consumed = kernel.intake_chunk(source, &mut self.chunk, outcome)?;
+        self.left = self.left.saturating_sub(consumed);
+        Ok(consumed > 0 && self.left > 0)
+    }
+}
+
 impl Kernel {
     /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk reads after the stored
     /// position and commits its new events with the cursor. A chunk that commits its arrivals then
@@ -72,19 +103,9 @@ impl Kernel {
         max: usize,
         outcome: &mut IntakeOutcome,
     ) -> Result<(), KernelError> {
-        let mut remaining = max;
-        let mut chunk = Chunk {
-            limit: 0,
-            prefix: None,
-        };
-        loop {
-            chunk.limit = remaining.min(COMMIT_BOUND);
-            let consumed = self.intake_chunk(source, &mut chunk, outcome)?;
-            remaining = remaining.saturating_sub(consumed);
-            if consumed == 0 || remaining == 0 {
-                return Ok(());
-            }
-        }
+        let mut taking = Taking::new(max);
+        while taking.take(self, source, outcome)? {}
+        Ok(())
     }
 
     /// A committed chunk joins `outcome` ahead of its acknowledgement, so a chunk whose acknowledgement fails

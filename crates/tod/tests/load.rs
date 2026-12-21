@@ -1570,7 +1570,7 @@ mod ld_5_concurrent_ends_300_runs {
         let figures = load::drive(&opened, ports, runner.clone());
         drop(opened);
         assert_eq!(figures, Err(Word::Stalled));
-        let moved = 3 * (load::ARRIVALS.div_ceil(tod::serve::run::PAGE.get()) - 1) + 1;
+        let moved = 3 * (load::ARRIVALS.div_ceil(tod_core::ports::intake::COMMIT_BOUND) - 1) + 1;
         let steps = moved + 64;
         let after_a_step = [
             Call::Get(Key::SourceCursor(support::source())),
@@ -1596,7 +1596,11 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(support::events(&records).len(), 300);
         let tasks = support::tasks(&records);
         let running = tasks.iter().filter(|task| task.state == TaskState::Running);
-        assert_eq!(running.count(), steps.div_ceil(3), "the claims: {tasks:?}");
+        assert_eq!(
+            running.count(),
+            tod_core::ports::intake::COMMIT_BOUND,
+            "the first chunk's 30 tasks run; claim 31 grants the first again: {tasks:?}"
+        );
         assert!(
             tasks.iter().all(|task| task.state != TaskState::Done),
             "no run finished: {tasks:?}"

@@ -163,6 +163,7 @@ fn base() -> Base {
         }],
         destinations: vec![destination(0)],
         subjects: 1,
+        ladders: Vec::new(),
         links: 0,
     };
     let world = World::new(1, STORE_START, fixture);

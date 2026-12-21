@@ -350,9 +350,17 @@ pub trait Engine: Send + Sync {
     /// with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
 
-    fn window(&self, _slot: SlotId) -> Option<Window> {
+    fn window(&self, _slot: SlotId, _stage: Stage) -> Option<Window> {
         None
     }
+}
+
+/// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
+/// for the `TooLarge` ground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Protected,
+    Size,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
