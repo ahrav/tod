@@ -8052,6 +8052,14 @@ mod directory_sync {
                     0,
                     "the busy timeout reads 0 behind the failed pass; {leg}"
                 );
+                let held = held_briefly(&dir);
+                let waited = live(&store.raw()).execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+                held.join().expect("the holder gives the lock back");
+                assert_eq!(
+                    waited,
+                    Ok(()),
+                    "behind the failed pass the handle's wait of 5,000 ms outlasts the peer's hold, so the statement that takes the write lock waits and succeeds; it runs on the handle's connection because the quarantined handle refuses its next commit; {leg}"
+                );
                 let answer = store.commit(put(3));
                 assert_eq!(
                     answer,
@@ -8213,6 +8221,14 @@ mod directory_sync {
                 setting(&store, "busy_timeout"),
                 0,
                 "the busy timeout reads 0 behind the failed pass"
+            );
+            let held = held_briefly(&dir);
+            let waited = live(&store.raw()).execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            held.join().expect("the holder gives the lock back");
+            assert_eq!(
+                waited,
+                Ok(()),
+                "behind the failed pass the handle's wait of 5,000 ms outlasts the peer's hold, so the statement that takes the write lock waits and succeeds; it runs on the handle's connection because the quarantined handle refuses its next commit"
             );
             assert_eq!(
                 store.commit(put(draw)),

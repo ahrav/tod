@@ -9130,6 +9130,16 @@ mod first_use {
                 0,
                 "the busy timeout reads 0 behind the failed pass"
             );
+            let held = held_briefly(&path);
+            let waited = store.lock().open[&at]
+                .connection
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            held.join().expect("the holder gives the lock back");
+            assert_eq!(
+                waited,
+                Ok(()),
+                "behind the failed pass the handle's wait of 5,000 ms outlasts the peer's hold, so the statement that takes the write lock waits and succeeds; it runs on the handle's connection because the quarantined handle refuses its next put"
+            );
             let later = numbered(2, 1_000);
             let refused = store
                 .put(at, &later)
@@ -10026,6 +10036,22 @@ mod first_use {
                 0,
                 "the busy timeout reads 0 behind the pass"
             );
+            let held = held_briefly(&path);
+            let start = Instant::now();
+            let answer = store.lock().open[&at]
+                .connection
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            let spent = start.elapsed();
+            held.join().expect("the holder gives the lock back");
+            assert_eq!(
+                answer.map_err(|error| error.sqlite_error_code()),
+                Err(Some(ErrorCode::DatabaseBusy)),
+                "behind the pass the handle's wait of {WAIT:?} ends inside the peer's hold, so the statement that takes the write lock answers busy"
+            );
+            assert!(
+                spent >= WAIT,
+                "behind the pass the statement that takes the write lock waits at least the handle's wait of {WAIT:?} before it answers busy: {spent:?}; it runs on the handle's connection because a put at the bound runs its own pass, under the pass's own handler, ahead of the write"
+            );
             reader
                 .execute_batch("COMMIT")
                 .expect("end the reader's snapshot");
@@ -10676,6 +10702,14 @@ mod first_use {
                 0,
                 "the busy timeout reads 0 behind the pass"
             );
+            let held = held_briefly(&path);
+            let waited = numbered(3, 1_000);
+            assert_eq!(
+                store.put(at, &waited),
+                Ok(ContentHash::of(&waited)),
+                "behind the pass the handle's wait of 5,000 ms outlasts the peer's hold, so the put waits for the write lock and succeeds"
+            );
+            held.join().expect("the holder gives the lock back");
             let last = numbered(2, 1_000);
             assert_eq!(store.put(at, &last), Ok(ContentHash::of(&last)));
             let third = open_file(&path).expect("open a third connection");
