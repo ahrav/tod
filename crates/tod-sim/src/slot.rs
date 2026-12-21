@@ -8,13 +8,14 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, EventId, EventStatus, EvidenceRef, Key, Link, Origin,
-    Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, DestinationId, EventId, EventStatus, EvidenceRef,
+    FencingToken, Key, Link, OperationState, Origin, Scope, ScopeId, Serves, SourceId, Task,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -322,6 +323,10 @@ impl SlotContext {
 
     pub fn window(&self, stage: Stage) -> Option<Window> {
         self.shared.engine.window(self.slot, stage)
+    }
+
+    pub fn found(&self) -> Option<Option<Found>> {
+        self.shared.engine.found(self.slot)
     }
 }
 
@@ -753,7 +758,6 @@ pub fn wakes(task: &Task) -> Task {
 /// premise. Clause `woke.task` fails at the wait's task where its row in `after` differs from `wakes` of its row
 /// in `before`. Clause `woke.put` fails at each task row whose store version differs between the two, unless
 /// that row is the wait's task and `wakes` changes it.
-#[must_use]
 pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "woke";
     let settled = |id| {
@@ -794,7 +798,6 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
     tally
 }
 
-#[must_use]
 pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
     const NAME: &str = "finished";
     let mut tally = rule(NAME, true);
@@ -804,6 +807,53 @@ pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
         fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
     }
     tally
+}
+
+/// `found` models the kernel's answer to `verb` for `task` under `token` using `view`. The task's row must be
+/// well-formed, have a lease holder and hold the granted `token`. A `Dispatch` reads the kernel's admission of
+/// a send.
+#[must_use]
+pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Found> {
+    let granted = (1..u64::MAX).contains(&token.get());
+    let held = view.task(task).filter(|held| {
+        granted
+            && held.fencing_token == token
+            && held.lease_holder.is_some()
+            && held.is_well_formed()
+    })?;
+    match verb {
+        Verb::RequestEffect(to) => {
+            let mut ours = view
+                .operations()
+                .filter(|op| op.task == task && op.destination == *to);
+            ours.any(|op| op.state != OperationState::Intended)
+                .then_some(Found::Sent)
+        }
+        Verb::RegisterWait(id) => {
+            let stored = view.wait(*id).filter(|wait| wait.task == task);
+            stored.map(|wait| Found::Stored(wait.state))
+        }
+        Verb::Dispatch(id) => {
+            let operation = view.operation(*id);
+            let operation =
+                operation.filter(|op| op.task == task && op.compartment == held.compartment)?;
+            match operation.state {
+                OperationState::Intended | OperationState::Dispatched => {
+                    blocked(view, held, &operation.destination).then_some(Found::Denied)
+                }
+                settled => Some(Found::Settled(settled)),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn blocked(view: &Snapshot, task: &Task, to: &DestinationId) -> bool {
+    let barred = |scope: &&Scope| scope.paused_at.is_some() || !scope.authority.can_publish(to);
+    let chain = chain(view, task.scope);
+    store_paused(view)
+        || chain.is_none_or(|chain| chain.iter().any(barred))
+        || (task.exposed && task.read_private)
 }
 
 fn settles(
@@ -2555,6 +2605,7 @@ mod tests {
         #[test]
         fn woke_fails_a_task_that_a_settlement_leaves_asleep_and_a_put_that_wakes_no_task() {
             use tod_core::records::TaskState::{Done, Pending, Running, Waiting};
+            use tod_core::records::WaitState::{Cancelled, Completed, Open, TimedOut};
 
             use super::super::woke;
             let other = TaskId::mint(START, 30).expect("a time inside the id range");
@@ -2563,81 +2614,53 @@ mod tests {
                 (held.state, held.woken) = (state, woken);
                 held
             };
-            let at = |state: WaitState, rows: [(&Task, u64); 2], version: u64| {
-                let rows = rows.map(|(held, at)| Versioned::new(Record::Task(held.clone()), at));
-                let stored = Versioned::new(Record::Wait(wait(state)), version);
-                Snapshot::new(
-                    START,
-                    rows.into_iter().chain([stored]),
-                    Vec::new(),
-                    Vec::new(),
-                )
+            let by = row(other, Pending, false);
+            let at = |state, version, (held, v): (&Task, u64), moved| {
+                let wait = Versioned::new(Record::Wait(wait(state)), version);
+                let task = Versioned::new(Record::Task(held.clone()), v);
+                let rows = [wait, task, Versioned::new(Record::Task(by.clone()), moved)];
+                Snapshot::new(START, rows, Vec::new(), Vec::new())
             };
-            let bystander = row(other, Pending, false);
-            let before = |held: &Task| at(WaitState::Open, [(held, 1), (&bystander, 1)], 1);
+            let judge = |from: &Snapshot, to: &Snapshot| {
+                let tally = woke(from, to);
+                (concerns(&tally), tally.premises["woke"])
+            };
+            let own = Concern::Key(Key::Task(task()));
+            let theirs = Concern::Key(Key::Task(other));
             let woken = [
                 (row(task(), Waiting, false), row(task(), Pending, false)),
                 (row(task(), Running, false), row(task(), Running, true)),
             ];
-            let (judged, moved) = (
-                Concern::Key(Key::Task(task())),
-                Concern::Key(Key::Task(other)),
-            );
-            for (asleep, awake) in woken {
-                for settled in [WaitState::Completed, WaitState::TimedOut] {
-                    let tally = woke(
-                        &before(&asleep),
-                        &at(settled, [(&awake, 2), (&bystander, 1)], 2),
-                    );
-                    assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 1));
-                    let left = woke(
-                        &before(&asleep),
-                        &at(settled, [(&asleep, 1), (&bystander, 1)], 2),
-                    );
-                    assert_eq!(concerns(&left), [("woke.task", judged.clone())]);
-                    let wide = woke(
-                        &before(&asleep),
-                        &at(settled, [(&awake, 2), (&bystander, 2)], 2),
-                    );
-                    assert_eq!(concerns(&wide), [("woke.put", moved.clone())]);
+            for (asleep, awake) in &woken {
+                let from = at(Open, 1, (asleep, 1), 1);
+                for settled in [Completed, TimedOut] {
+                    assert_eq!(judge(&from, &at(settled, 2, (awake, 2), 1)), (vec![], 1));
+                    let left = judge(&from, &at(settled, 2, (asleep, 1), 1));
+                    assert_eq!(left, (vec![("woke.task", own.clone())], 1));
+                    let wide = judge(&from, &at(settled, 2, (awake, 2), 2));
+                    assert_eq!(wide, (vec![("woke.put", theirs.clone())], 1));
                 }
             }
-            for held in [
-                row(task(), Pending, false),
-                row(task(), Running, true),
-                row(task(), Done, false),
-            ] {
-                let settled = WaitState::Completed;
-                let unmoved = woke(
-                    &before(&held),
-                    &at(settled, [(&held, 1), (&bystander, 1)], 2),
-                );
-                assert_eq!((concerns(&unmoved), unmoved.premises["woke"]), (vec![], 1));
-                let put = woke(
-                    &before(&held),
-                    &at(settled, [(&held, 2), (&bystander, 1)], 2),
-                );
-                assert_eq!(concerns(&put), [("woke.put", judged.clone())]);
+            let awake = [(Pending, false), (Running, true), (Done, false)];
+            for held in awake.map(|(state, woken)| row(task(), state, woken)) {
+                let from = at(Open, 1, (&held, 1), 1);
+                assert_eq!(judge(&from, &at(Completed, 2, (&held, 1), 1)), (vec![], 1));
+                let put = judge(&from, &at(Completed, 2, (&held, 2), 1));
+                assert_eq!(put, (vec![("woke.put", own.clone())], 1));
             }
-            let asleep = row(task(), Waiting, false);
-            let stored = at(WaitState::Completed, [(&asleep, 1), (&bystander, 1)], 1);
-            for (from, to) in [
-                (
-                    before(&asleep),
-                    at(WaitState::Open, [(&asleep, 2), (&bystander, 2)], 1),
-                ),
-                (
-                    before(&asleep),
-                    at(WaitState::Cancelled, [(&asleep, 2), (&bystander, 1)], 2),
-                ),
-                (
-                    stored,
-                    at(WaitState::Completed, [(&asleep, 1), (&bystander, 1)], 2),
-                ),
-            ] {
-                let tally = woke(&from, &to);
-                assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 0));
-            }
+            let asleep = &woken[0].0;
+            let from = at(Open, 1, (asleep, 1), 1);
+            let unsettled = judge(&from, &at(Open, 1, (asleep, 2), 2));
+            assert_eq!(unsettled, (vec![], 0), "a change that settles no wait");
+            let cancelled = judge(&from, &at(Cancelled, 2, (asleep, 2), 1));
+            assert_eq!(cancelled, (vec![], 0), "a change that cancels the wait");
+            let settled = at(Completed, 1, (asleep, 1), 1);
+            let again = judge(&settled, &at(Completed, 2, (asleep, 1), 1));
+            assert_eq!(
+                again,
+                (vec![], 0),
+                "a change that stores a wait already settled"
+            );
         }
 
         #[test]
@@ -2656,19 +2679,127 @@ mod tests {
                 verb,
                 lease,
             };
-            let refused = Some(Window {
-                passed: false,
-                refused: true,
-            });
-            let passed = Some(Window {
-                passed: true,
-                refused: true,
-            });
+            let (mut passed, mut refused) = (Window::default(), Window::default());
+            (passed.passed, passed.refused, refused.refused) = (true, true, true);
             let unproven = ("admitted.finish", Concern::Key(Key::Task(task())));
-            for (window, failed) in [(passed, vec![]), (refused, vec![unproven]), (None, vec![])] {
+            let windows = [
+                (Some(passed), vec![]),
+                (Some(refused), vec![unproven]),
+                (None, vec![]),
+            ];
+            for (window, failed) in windows {
                 let tally = finished(&mark, window);
                 assert_eq!((concerns(&tally), tally.premises["finished"]), (failed, 1));
             }
+        }
+
+        #[test]
+        fn found_reports_a_sent_request_a_stored_wait_and_a_settled_operation_under_the_held_lease()
+        {
+            use tod_core::records::OperationState::{
+                Confirmed, Dispatched, Failed, Intended, Unknown,
+            };
+            use tod_core::records::{OperationState, WorkerId};
+
+            use super::super::found;
+            use crate::ports::Found::{Denied, Sent, Settled, Stored};
+            type Scopes = fn(&mut Vec<Scope>);
+            type Edit = fn(&mut Task);
+            fn view(state: OperationState, scopes: Scopes, edit: Edit) -> Snapshot {
+                let token = FencingToken::INITIAL.successor();
+                let base = admitting(scopes);
+                let rows = base
+                    .records()
+                    .values()
+                    .map(|held| match held.record().clone() {
+                        Record::Task(mut held) => {
+                            held.lease_holder = WorkerId::mint(START, 40);
+                            held.lease_expires_at = Some(START);
+                            held.fencing_token = token.expect("a token above the initial one");
+                            edit(&mut held);
+                            Record::Task(held)
+                        }
+                        Record::Operation(mut held) => {
+                            held.state = state;
+                            Record::Operation(held)
+                        }
+                        other => other,
+                    });
+                snapshot(rows.collect())
+            }
+            fn paused(mut scope: Scope) -> Scope {
+                scope.paused_at = Some(START);
+                scope
+            }
+            let rows = |at: Snapshot| {
+                at.records()
+                    .values()
+                    .map(Versioned::record)
+                    .cloned()
+                    .collect()
+            };
+            let plain = |state| view(state, |_| (), |_| ());
+            let stored =
+                |wait| snapshot([rows(plain(Intended)), vec![Record::Wait(wait)]].concat());
+            let lacking: Vec<Record> = rows(plain(Confirmed));
+            let absent = lacking
+                .into_iter()
+                .filter(|row| row.key() != Key::Task(task()));
+            let unheld: Edit = |held| (held.lease_holder, held.lease_expires_at) = (None, None);
+            let bare: Scopes = |scopes| scopes[0].authority = Authority::empty();
+            let mut theirs = wait(WaitState::Open);
+            theirs.task = TaskId::mint(START, 41).expect("a time inside the id range");
+            let send = Verb::RequestEffect(to(0));
+            let elsewhere = Verb::RequestEffect(to(1));
+            let register = Verb::RegisterWait(correlation());
+            let dispatch = Verb::Dispatch(operation().id);
+            let mut cases = vec![
+                (plain(Intended), &send, None),
+                (plain(Confirmed), &elsewhere, None),
+                (plain(Intended), &register, None),
+                (stored(theirs), &register, None),
+                (plain(Intended), &dispatch, None),
+                (plain(Dispatched), &dispatch, None),
+                (snapshot(absent.collect()), &dispatch, None),
+                (view(Confirmed, |_| (), unheld), &dispatch, None),
+            ];
+            for state in [Dispatched, Confirmed, Failed, Unknown] {
+                cases.push((plain(state), &send, Some(Sent)));
+            }
+            for state in [WaitState::Open, WaitState::Completed, WaitState::TimedOut] {
+                cases.push((stored(wait(state)), &register, Some(Stored(state))));
+            }
+            for state in [Confirmed, Failed, Unknown] {
+                cases.push((plain(state), &dispatch, Some(Settled(state))));
+                cases.push((view(state, bare, |_| ()), &dispatch, Some(Settled(state))));
+            }
+            let grounds: [(Scopes, Edit); 6] = [
+                (|scopes| scopes.push(paused(Scope::store(START))), |_| ()),
+                (|scopes| scopes.truncate(1), |_| ()),
+                (|scopes| scopes[0] = paused(scopes[0].clone()), |_| ()),
+                (|scopes| scopes[1] = paused(scopes[1].clone()), |_| ()),
+                (
+                    |scopes| scopes[1].authority = Authority::empty().with_publish(to(1)),
+                    |_| (),
+                ),
+                (
+                    |_| (),
+                    |held| (held.exposed, held.read_private) = (true, true),
+                ),
+            ];
+            for (scopes, edit) in grounds {
+                for state in [Intended, Dispatched] {
+                    cases.push((view(state, scopes, edit), &dispatch, Some(Denied)));
+                }
+            }
+            let token = FencingToken::INITIAL.successor().expect("a token");
+            for (at, (held, verb, answer)) in cases.iter().enumerate() {
+                let got = found(held, task(), token, verb);
+                assert_eq!(got, *answer, "case {at}, {verb:?}");
+            }
+            let later = token.successor().expect("a later token");
+            let got = found(&plain(Confirmed), task(), later, &dispatch);
+            assert_eq!(got, None, "another token");
         }
     }
 }

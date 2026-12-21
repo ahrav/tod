@@ -34,8 +34,8 @@ use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
+    Reading, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -44,7 +44,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    grounds, opens, registration, woke,
+    found, grounds, opens, registration, woke,
 };
 use crate::world::World;
 
@@ -206,6 +206,7 @@ struct Core {
     /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a bind, a dispatch or a
     /// finishing step then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
+    sought: BTreeMap<SlotId, Sought>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -493,6 +494,7 @@ fn launch(
         paths: Paths::default(),
         lost_send: None,
         windows: BTreeMap::new(),
+        sought: BTreeMap::new(),
         granted: None,
         lost_answer: None,
         stale: None,
@@ -1202,6 +1204,9 @@ impl Run {
             for held in core.windows.values_mut().flatten() {
                 held.take(&after);
             }
+            for sought in core.sought.values_mut() {
+                sought.take(&after);
+            }
             let finishing = rules.finished.as_ref();
             let window = finishing.and_then(|mark| core.window(mark.slot, Stage::Protected));
             (before, core.snapshots, core.paths.clone(), window)
@@ -1422,12 +1427,68 @@ impl Held {
     }
 }
 
+/// The watch of a slot's leased `RequestEffect`, `RegisterWait` or `Dispatch`. `last` is `found` in the run's
+/// last judged snapshot, and `fresh` is `last` at the call's last new reading.
+#[derive(Debug)]
+struct Sought {
+    task: TaskId,
+    token: FencingToken,
+    verb: Verb,
+    last: Option<Found>,
+    fresh: Option<Found>,
+    reads: Vec<Reading>,
+}
+
+impl Sought {
+    fn open(lease: &Lease, verb: &Verb, view: &Snapshot) -> Self {
+        let answer = found(view, lease.task, lease.token, verb);
+        Self {
+            task: lease.task,
+            token: lease.token,
+            verb: verb.clone(),
+            last: answer,
+            fresh: answer,
+            reads: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, view: &Snapshot) {
+        self.last = found(view, self.task, self.token, &self.verb);
+    }
+
+    fn read(&mut self, reading: Reading) {
+        if !self.reads.contains(&reading) {
+            self.fresh = self.last;
+            self.reads.push(reading);
+        }
+    }
+}
+
 impl Engine for Run {
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
         self.core().window(slot, stage)
     }
 
+    fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
+        let mut core = self.core();
+        let Core {
+            flights, sought, ..
+        } = &mut *core;
+        if flights.contains_key(&slot)
+            && let Some(sought) = sought.get_mut(&slot)
+        {
+            sought.read(read());
+        }
+    }
+
+    fn found(&self, slot: SlotId) -> Option<Option<Found>> {
+        self.core().sought.get(&slot).map(|sought| sought.fresh)
+    }
+
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
+        if matches!(call.method, Method::Deliver | Method::Lookup) {
+            self.core().sought.remove(&slot);
+        }
         if self.fail_at_bound() {
             return Grant::Crash;
         }
@@ -1695,6 +1756,9 @@ impl Engine for Run {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
             core.committed[at] = applied;
+            if applied {
+                core.sought.remove(&slot);
+            }
             for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
@@ -1908,6 +1972,16 @@ impl Engine for Run {
         core.windows.remove(&slot);
         if !held.is_empty() {
             core.windows.insert(slot, held);
+        }
+        core.sought.remove(&slot);
+        let watched = matches!(
+            verb,
+            Verb::RequestEffect(_) | Verb::RegisterWait(_) | Verb::Dispatch(_)
+        );
+        if let (true, Oracle::On, Some(lease), Some(last)) =
+            (watched, self.oracle, lease, core.last.clone())
+        {
+            core.sought.insert(slot, Sought::open(lease, verb, &last));
         }
         let flight = Flight {
             mark: Mark {

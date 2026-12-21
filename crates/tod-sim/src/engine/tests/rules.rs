@@ -1026,3 +1026,165 @@ fn an_acknowledgement_ahead_of_the_stored_position_fails_the_run_with_i1_b() {
         failure.detail
     );
 }
+
+#[test]
+fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
+    use tod_core::ports::record_store::{IndexEntry, Record, Versioned};
+    use tod_core::predicates::Snapshot;
+    use tod_core::records::{
+        CancelRule, CompartmentId, FencingToken, ScopeId, Serves, Task, TaskId, Trigger, Wait,
+        WaitState, WorkerId,
+    };
+    use tod_core::verbs::Lease;
+
+    use crate::engine::Sought;
+    use crate::ports::{Asked, Found, Reading};
+    use crate::world::testing::START;
+    let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+    let home = CompartmentId::of(scope);
+    let id = TaskId::mint(START, 2).expect("a time inside the id range");
+    let token = FencingToken::INITIAL.successor().expect("a granted token");
+    let mut task = Task::new(id, Serves::Goal, scope, home, START);
+    (task.lease_holder, task.lease_expires_at) = (WorkerId::mint(START, 3), Some(START));
+    task.fencing_token = token;
+    let view = |state: Option<WaitState>| {
+        let stored = state.map(|state| {
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let mut wait = Wait::new(correlation(), id, trigger, START, rule, scope, home, START);
+            wait.state = state;
+            Record::Wait(wait)
+        });
+        let rows = std::iter::once(Record::Task(task.clone())).chain(stored);
+        let rows = rows.map(|row| Versioned::new(row, 1));
+        Snapshot::new(START, rows, Vec::new(), Vec::new())
+    };
+    let verb = Verb::RegisterWait(correlation());
+    let mut sought = Sought::open(&Lease::new(id, token, START), &verb, &view(None));
+    assert_eq!((sought.last, sought.fresh), (None, None));
+    let (open, done) = (
+        Some(Found::Stored(WaitState::Open)),
+        Some(Found::Stored(WaitState::Completed)),
+    );
+    sought.take(&view(Some(WaitState::Open)));
+    assert_eq!(
+        (sought.last, sought.fresh),
+        (open, None),
+        "a judged state alone"
+    );
+    let row = |version| Reading {
+        asked: Asked::Row,
+        rows: vec![(Key::Wait(correlation()), version)],
+    };
+    sought.read(row(Some(1)));
+    assert_eq!(sought.fresh, open, "a new reading takes the last answer");
+    sought.take(&view(Some(WaitState::Completed)));
+    sought.read(row(Some(1)));
+    assert_eq!(sought.fresh, open, "a repeated reading keeps the cut");
+    sought.read(row(Some(2)));
+    assert_eq!(sought.fresh, done, "the same key at another version");
+    let empty = || Reading {
+        asked: Asked::Page(IndexEntry::ChildOf(id), None),
+        rows: Vec::new(),
+    };
+    sought.take(&view(None));
+    sought.read(empty());
+    assert_eq!(sought.fresh, None, "an empty page asked first");
+    sought.take(&view(Some(WaitState::Open)));
+    sought.read(empty());
+    assert_eq!(sought.fresh, None, "the empty page asked again");
+}
+
+#[test]
+fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
+    use tod_core::message::OWNER;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{DestinationId, EffectKind, OperationState};
+    use tod_core::verbs::EffectRequest;
+    use tod_kernel::{DenialKind, KernelError};
+
+    use crate::ports::Found;
+    use crate::roles::settled;
+    type Seen = (
+        Result<OperationState, KernelError>,
+        Option<Option<Found>>,
+        Result<(), Failure>,
+    );
+    let seen: Arc<Mutex<Option<Seen>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let owner = DestinationId::new(OWNER).expect("the owner's destination");
+    let (mut acts, mut sent) = (0, None);
+    let role = holder(move |ctx, _, lease| {
+        acts += 1;
+        match acts {
+            1 => {
+                let mut next = ctx.world().task(lease.task).map(|task| task.scope);
+                let mut grant = Transaction::new();
+                while let Some(id) = next
+                    && let Some(held) = ctx.world().stored(&Key::Scope(id))
+                    && let (version, Record::Scope(mut scope)) =
+                        (held.version(), held.into_record())
+                {
+                    next = scope.parent;
+                    scope.authority = scope.authority.with_publish(owner.clone());
+                    grant = grant.put(Record::Scope(scope), Expect::Version(version));
+                }
+                let store = ctx.world().host().record_store();
+                store.commit(grant).expect("the grant commits");
+                Some(Ok(None))
+            }
+            2 => {
+                let kind = EffectKind::new("send").expect("a valid label");
+                let request = EffectRequest::new(kind, owner.clone(), b"hello".to_vec());
+                let verb = Verb::RequestEffect(owner.clone());
+                let stored = ctx.call(verb, Some(&lease), |kernel| {
+                    kernel.request_effect(&lease, request)
+                });
+                sent = Some(stored.expect("the request stores its intent"));
+                Some(Ok(None))
+            }
+            3 => {
+                let held = ctx.world().stored(&Key::Operation(sent?))?;
+                let version = held.version();
+                let Record::Operation(mut operation) = held.into_record() else {
+                    return None;
+                };
+                let blobs = ctx.world().host().ports().blob_store;
+                let swapped = blobs.put(operation.compartment, b"no header");
+                operation.payload_hash = swapped.expect("the blob is stored");
+                let swap =
+                    Transaction::new().put(Record::Operation(operation), Expect::Version(version));
+                let store = ctx.world().host().record_store();
+                store.commit(swap).expect("the swap commits");
+                Some(Ok(None))
+            }
+            4 => {
+                let id = sent?;
+                let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+                    kernel.dispatch(&lease, id)
+                });
+                let watched = ctx.found();
+                let judged = settled(ctx, id, &answer);
+                *hold(&sink, "seen") = Some((answer, watched, judged));
+                Some(Ok(None))
+            }
+            5 => {
+                let verb = Verb::CancelTask(lease.task);
+                let result = ctx.call(verb, None, |kernel| kernel.cancel_task(lease.task));
+                Some(taken(result))
+            }
+            _ => None,
+        }
+    });
+    let scenario = calm(scenario(vec![vec![pump(), role]], one_arrival()));
+    let report = run(scenario, CASE, 0, Oracle::On);
+    assert_eq!(
+        report.failure,
+        None,
+        "{}",
+        report.failure_text().unwrap_or_default()
+    );
+    let (answer, watched, judged) = hold(&seen, "seen").take().expect("the role dispatched");
+    assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
+    assert_eq!(watched, Some(None));
+    assert_eq!(judged, Ok(()));
+}
