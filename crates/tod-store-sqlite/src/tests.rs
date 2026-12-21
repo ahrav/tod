@@ -3068,6 +3068,20 @@ mod adapter {
         remove(&dir);
     }
 
+    #[test]
+    fn a_meta_row_moved_through_the_handle_s_own_connection_quarantines_the_next_commit() {
+        let (dir, store) = store_with("own-meta", subject(1));
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        let before = header(&store);
+        let edit = "UPDATE meta SET layout = layout + 1 WHERE id = 1";
+        live(&store.raw()).execute_batch(edit).expect(edit);
+        assert_eq!(header(&store), before, "the edit moves neither value");
+        assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
+        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
+        drop(store);
+        remove(&dir);
+    }
+
     /// Only a busy start that began nothing leaves the handle usable: a lost race on the log's index, code 15,
     /// quarantines as any other code does.
     #[test]
