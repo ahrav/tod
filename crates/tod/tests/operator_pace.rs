@@ -12246,9 +12246,13 @@ fn status_until(
     let mut said = 0_usize;
     while !halt.load(Ordering::SeqCst) {
         let word = says[said % says.len()];
+        let (word, task) = word.split_once(':').map_or((word, None), |(word, task)| (word, Some(task)));
         said += 1;
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
         command.arg(word).arg(data(root)).stdin(Stdio::null());
+        if let Some(task) = task {
+            command.arg(task);
+        }
         for name in NAMES {
             command.env_remove(name);
         }
@@ -12261,6 +12265,90 @@ fn status_until(
         *tally.lock().expect("the tally").entry(key).or_default() += 1;
         waited(gap);
     }
+}
+
+fn holders_named(dir: &str) -> (Vec<String>, u128) {
+    let from = Instant::now();
+    let said = said_by(&format!("lsof +D {dir} 2>/dev/null"));
+    let ms = from.elapsed().as_millis();
+    let commands = said.lines().skip(1);
+    let mut names: Vec<String> = commands
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    (names, ms)
+}
+
+fn holders_until(
+    dir: &str,
+    halt: &AtomicBool,
+    tally: &Mutex<BTreeMap<String, u64>>,
+    lengths: &Mutex<Vec<u128>>,
+) {
+    while !halt.load(Ordering::SeqCst) {
+        let (names, ms) = holders_named(dir);
+        let key = format!("a read of the holders in the loop named {names:?}");
+        *tally.lock().expect("the tally").entry(key).or_default() += 1;
+        lengths.lock().expect("the lengths").push(ms);
+    }
+}
+
+fn left_open(label: &str, root: &Path, side: &Side, held: &Path) -> (u64, Option<String>) {
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let claims = || -> usize { side.lives().iter().map(|life| life.claims.len()).sum() };
+    let (mut ahead, mut tries) = (0, Vec::new());
+    for nth in 0..knob("TOD_LOOP_OPEN_TRIES", 8) {
+        let Up {
+            came,
+            told,
+            mut tried,
+            ..
+        } = up_over(root, side);
+        assert!(came, "{label}: the start of the open life came up: {told}");
+        let rested = comes_inside(Duration::from_secs(60), || at_rest(side));
+        let paused = word_through(side, "pause", None).map(|said| said.exit);
+        let before = health_through(side).ok().and_then(|read| read.accepted);
+        let count = knob("TOD_LOOP_OPEN_KEYS", 64);
+        let ids = burst_of(side, &format!("open-life-{nth}"), count, &taken);
+        let stood = comes_inside(Duration::from_secs(60), || {
+            let read = health_through(side).ok();
+            read.and_then(|read| read.pending) == Some(count)
+        });
+        ahead = health_through(side).ok().and_then(|read| read.accepted).unwrap_or(0);
+        let claimed = claims();
+        let resumed = word_through(side, "resume", None).map(|said| said.exit);
+        let from = Instant::now();
+        while claims() == claimed && from.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let mut process = tried.process.take().expect("the open life's process");
+        process.kill().expect("the service takes SIGKILL");
+        let _ = process.wait();
+        let probe = held.join(format!("probe-{nth}"));
+        fs::create_dir(&probe).expect("the probe's directory");
+        let copied = shell(&format!(
+            "cp -a --reflink=always {}/var {}/",
+            root.display(),
+            probe.display()
+        ));
+        let open = open_tasks(&probe);
+        let _ = fs::remove_dir_all(&probe);
+        tries.push(format!(
+            "try {nth}: rested={rested} pause={paused:?} accepted before={before:?} keys={} pending \
+             stood={stood} accepted={ahead} resume={resumed:?} killed {} us behind the resume; the \
+             probe copied={copied}; tasks that are not done: {open:?}",
+            ids.len(),
+            from.elapsed().as_micros()
+        ));
+        if let Some((id, _)) = open.first() {
+            println!("{label}: a: a life ended by SIGKILL inside its drain: {tries:#?}; logs={:?}", log_bytes(root));
+            return (ahead, Some(id.clone()));
+        }
+    }
+    println!("{label}: a: no task was left open: {tries:#?}");
+    (ahead, None)
 }
 
 #[test]
@@ -12288,6 +12376,11 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     let (d, t) = (shown(&data(root)), shown(&tod));
     let last = knob("TOD_LOOP_LAST", 40);
     let (ids, ahead) = one_more_life(label, root, &side, "last-life", last);
+    let (ahead, task) = if std::env::var_os("TOD_LOOP_OPEN").is_some() {
+        left_open(label, root, &side, held.root())
+    } else {
+        (ahead, None)
+    };
     let (tree, archive) = (held.root().join("tree"), held.root().join("copy.tar"));
     let (c, a) = (shown(&tree), shown(&archive));
     let o = shown(&held.root().join("blobs-last.tar"));
@@ -12329,7 +12422,12 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     let gap = Duration::from_millis(gap);
     let mut seed = knob("TOD_LOOP_SEED", 27);
     let says = std::env::var("TOD_LOOP_SAYS").unwrap_or_else(|_| "status".to_owned());
-    let says: Vec<&str> = says.split(',').collect();
+    let cancel = format!("cancel:{}", task.as_deref().unwrap_or(NO_TASK));
+    let says = says.split(',');
+    let says: Vec<&str> = says
+        .map(|word| if word == "cancel" { cancel.as_str() } else { word })
+        .collect();
+    let holders = knob("TOD_LOOP_HOLDERS", 0);
     let phase_ms = knob("TOD_LOOP_PHASE_MS", 0);
     let start_equal = knob("TOD_LOOP_START_EQUAL", 1) == 1;
     let sized = |files: &[(String, u64, u64)]| -> Vec<(String, u64)> {
@@ -12344,6 +12442,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
         };
         for tool in tools.split(',') {
             let tally = Mutex::new(BTreeMap::new());
+            let lengths = Mutex::new(Vec::new());
             let (mut same, mut whole, mut lost, mut ended) = (0_u64, 0_u64, 0_u64, 0_u64);
             let mut alike = 0_u64;
             let mut lay_ms = Vec::new();
@@ -12361,17 +12460,23 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                             scope.spawn(|| status_until(root, gap, &halt, &tally, (&says, phase)))
                         })
                         .collect();
+                    let readers: Vec<_> = (0..holders)
+                        .map(|_| scope.spawn(|| holders_until(&t, &halt, &tally, &lengths)))
+                        .collect();
                     std::thread::sleep(wait);
                     if arm != "bare" {
                         laid(&entry, "file");
                     }
                     if arm == "entry-lsof" {
-                        let _ = said_by(&format!("lsof +D {t}"));
+                        let (names, ms) = holders_named(&t);
+                        let key = format!("the read of the holders behind the entry named {names:?}");
+                        *tally.lock().expect("the tally").entry(key).or_default() += 1;
+                        lengths.lock().expect("the lengths").push(ms);
                     }
                     fs::rename(data(root), &retired).expect("data is moved away");
                     let laying = timed_line(&line_of(tool));
                     halt.store(true, Ordering::SeqCst);
-                    for one in loops {
+                    for one in loops.into_iter().chain(readers) {
                         one.join().expect("a loop ends");
                     }
                     laying
@@ -12422,6 +12527,13 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                 fs::rename(&retired, data(root)).expect("the retired data is laid back");
             }
             lay_ms.sort_unstable();
+            let mut read_ms = lengths.into_inner().expect("the lengths");
+            read_ms.sort_unstable();
+            println!(
+                "{label}: c: arm={arm} tool={tool}: reads of the holders={} ms min, median, max={:?}",
+                read_ms.len(),
+                (read_ms.first(), read_ms.get(read_ms.len() / 2), read_ms.last())
+            );
             println!(
                 "{label}: c: arm={arm} tool={tool}: rounds={rounds} loops={words} says={says:?} gap={gap:?} phase_below_ms={phase_ms}; the laying \
                  ms min, median, max={:?}; the words by code and line={:?}; layings whose files \
@@ -13812,12 +13924,13 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let lines: Vec<String> = pairs.iter().map(Pair::line).collect();
         (brief.join(" "), lines)
     };
-    let life = |tag: &str, count: u64, ids: &mut Vec<String>| {
+    let close = std::env::var_os("TOD_LIVES_CLOSE").is_some();
+    let life = |tag: &str, count: u64, ids: &mut Vec<String>, kill: bool| {
         let Up {
             came,
             told,
             accepted,
-            tried,
+            mut tried,
         } = up_over(root, &side);
         assert!(came, "{label}: the life {tag} came up: {told}");
         let before = accepted.unwrap_or(0);
@@ -13831,21 +13944,34 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let rested = comes_inside(Duration::from_secs(240), rests);
         std::thread::sleep(Duration::from_millis(300));
         let rested = rested && comes_inside(Duration::from_secs(60), rests);
-        tried.stop();
+        let ended = if kill {
+            let mut process = tried.process.take().expect("the life's process");
+            process.kill().expect("the service takes SIGKILL");
+            let _ = process.wait();
+            "SIGKILL"
+        } else {
+            tried.stop();
+            "SIGTERM"
+        };
+        let at_the_stop = sizes_under(&data(root));
+        let closed = (close && !kill).then(|| binary(root, &["status"]));
         let (brief, lines) = told_under(&data(root));
         println!(
             "{label}: a: the life {tag}: {count} new keys from accepted={before}, rested={rested}, \
-             stopped by SIGTERM; the reads: {brief}; {lines:#?}"
+             stopped by {ended}; the files at the stop: {at_the_stop:?}; a status on the stopped root \
+             behind it: {closed:?}; the files then: {:?}; the reads: {brief}; {lines:#?}",
+            sizes_under(&data(root))
         );
         before + count
     };
-    let at_1 = life("first-life", knob("TOD_LIVES_BEFORE", 300), &mut ids);
+    let at_1 = life("first-life", knob("TOD_LIVES_BEFORE", 300), &mut ids, false);
     let copy_1 = timed_line(&format!("cp -a {d} {h}/copy-1"));
-    let at_2 = life("second-life", knob("TOD_LIVES_LAST", 1_700), &mut ids);
+    let at_2 = life("second-life", knob("TOD_LIVES_LAST", 1_700), &mut ids, false);
     let copy_2 = timed_line(&format!("cp -a {d} {h}/copy-2"));
     let status = binary(root, &["status"]);
     let behind_status = told_under(&data(root)).0;
-    let at_3 = life("third-life", 1, &mut ids);
+    let killed = std::env::var("TOD_LIVES_END").is_ok_and(|end| end == "kill");
+    let at_3 = life("third-life", knob("TOD_LIVES_THIRD", 1), &mut ids, killed);
     println!(
         "{label}: a: accepted behind each life: {at_1}, {at_2}, {at_3}; copy-1 and copy-2 by cp -a: \
          {copy_1:?} {copy_2:?}; a status on the stopped root between the second and the third life: \
