@@ -6614,6 +6614,196 @@ mod sv_27_the_listeners_rows {
         drop(reader);
         case.finish();
     }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_on_a_socket_without_a_spare_thread() {
+        held_on_a_socket("serve-held-socket", 2, "fit 0");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_on_a_socket_with_a_spare_thread() {
+        held_on_a_socket("serve-held-socket-thread", 10, "fit 8");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn held_on_a_socket(name: &str, stacks: usize, fit: &str) {
+        let case = Case::new(name);
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, stacks, &stand_in, &support::references());
+        let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        command
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let mut child = support::Child::start(command, "stacks");
+        child.attach(support::ERR, peer, support::CAPTURE);
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
+        assert_eq!(stderr(&ran), "tod serve: another process holds the root\n");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_ends_at_status_1_on_a_socket_whose_peer_closed() {
+        let case = Case::new("serve-held-socket-closed");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, 2, &stand_in, &support::references());
+        let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        command
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_in_a_regular_file_without_a_spare_thread() {
+        held_in_a_file("serve-held-file", 2, "fit 0");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_in_a_regular_file_with_a_spare_thread() {
+        held_in_a_file("serve-held-file-thread", 10, "fit 8");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn held_in_a_file(name: &str, stacks: usize, fit: &str) {
+        let case = Case::new(name);
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, stacks, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let ahead = "an earlier line\n";
+        std::io::Write::write_all(&mut file, ahead.as_bytes()).unwrap();
+        let kept = file.try_clone().unwrap();
+        let read = std::fs::File::open(&path).unwrap();
+        command.stderr(file).stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
+        let line = "tod serve: another process holds the root\n";
+        let mut written = String::new();
+        let bound = u64::try_from(ahead.len() + line.len() + 1).unwrap();
+        std::io::Read::read_to_string(&mut std::io::Read::take(read, bound), &mut written).unwrap();
+        let (earlier, behind) = written
+            .split_at_checked(ahead.len())
+            .unwrap_or((&written, ""));
+        assert_eq!(earlier, ahead);
+        assert_eq!(behind, line);
+        let at = std::io::Seek::stream_position(&mut &kept).unwrap();
+        assert_eq!(at, bound - 1);
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_failed_listener_spawn_returns_with_a_full_stderr_socket() {
+        use std::io::Write;
+        let case = Case::new("serve-full-socket");
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut child = stack_command(&case, 10, &stand_in, &support::references());
+        let (mut end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        end.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        let full = loop {
+            match end.write(&[b'\n'; 4096]) {
+                Ok(count) => filled += count,
+                Err(error) => break error.kind(),
+            }
+        };
+        assert_eq!(full, std::io::ErrorKind::WouldBlock, "{filled} bytes");
+        end.set_nonblocking(false).unwrap();
+        let kept = end.try_clone().unwrap();
+        let flags = || {
+            let at = std::os::fd::AsRawFd::as_raw_fd(&kept);
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{at}")).unwrap();
+            let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+            flags.expect("a flags line").trim().to_owned()
+        };
+        let before = flags();
+        child
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(child, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        assert_eq!(flags(), before);
+        drop(peer);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_returns_status_1_with_no_thread_and_stderr_at_the_file_limit() {
+        let case = Case::new("serve-held-file-limit");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let stacks = stack_command(&case, 2, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(1024).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "ulimit -c 0 && ulimit -f 1 && exec \"$0\" \"$@\""])
+            .arg(stacks.get_program())
+            .args(stacks.get_args())
+            .current_dir(case.root())
+            .envs(
+                stacks
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(file);
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(
+            marks(&String::from_utf8_lossy(&ran.stdout))
+                .first()
+                .map(String::as_str),
+            Some("fit 0"),
+            "{ran:?}"
+        );
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 1024);
+        drop(lock);
+        case.finish();
+    }
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
