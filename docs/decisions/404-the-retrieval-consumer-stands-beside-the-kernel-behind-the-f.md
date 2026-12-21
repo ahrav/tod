@@ -14,7 +14,9 @@ line of the module.
 class for each (`Durable`, `ReferenceOnly`, `Transient`), and a switch. `Retriever::new` builds the switch off,
 `enable` turns it on and `disable` turns it off, both through `&self`, so a provider's hook can turn it off while a
 call is out. No code under `crates/` outside the tests calls `enable`. A restart builds a new `Retriever`, which
-starts off whatever the old one was.
+starts off whatever the old one was. A `disable` takes effect at the call's next judgement of the switch: at the
+start, ahead of the Bind and after each provider call. A Bind or a Find already past its last judgement still
+leaves the host, and its reply is dropped with the reason switched off.
 
 The switch and the host's list are one process's state (limit L9). A second process that lists a source under
 another class asks that source under that class, and one list for every worker is the wiring's duty; no binary
@@ -31,16 +33,20 @@ clock once and judges the lease, the switch, `accept` and then the outcome. A bi
 `BindRequest::take`. In this form an item is a ranked hit of a durable provider source (its source, key and
 revision); the Find carries no candidate, and Tod's own records, the Reads and the content come with ticket 405.
 
-The lease is judged twice more by one get of the task row each: ahead of the Bind, so a lease lost while the call
-reads the identity's rows sends no request, and ahead of the result, so a call that sent no request, and a call
-whose Find gave the last reply, end with the kernel's answer (`LeaseLost` or `TaskCancelled`), no result and no
-gap entry.
+The lease is judged twice more by one get of the task row each: ahead of the Bind, beside a second judgement of
+the switch, so a lease lost or a switch turned off while the call reads the identity's rows sends no request; and
+ahead of the result, so every call whose lease was lost after its last provider judgement ends with the kernel's
+answer (`LeaseLost` or `TaskCancelled`), no result and no gap entry. Each check is the caller's own: the Bind and
+the Find carry no fencing token, so a lease lost after the last check and before a request still sends that
+request, and the kernel's fence stands at the caller's later model call.
 
 ## The query and the result
 
 `GatherQuery::new` gives a query only for a text of 1 to 4,096 bytes, a limit of 1 to 64, a deadline length of 1
 to 10,000 ms (a third of `LEASE_TERM_MS`), at least one asked source and no source named twice, and it refuses the
-reserved name `tod` as an asked source. `Gathered` is `Whole` (the items and `more`) or `Partial` (the items that
+reserved name `tod` as an asked source and a source name that holds ASCII whitespace, since the gap entry's
+payload writes one line of space-separated words for each gap. `Gathered` is `Whole` (the items and `more`) or
+`Partial` (the items that
 may be used, `more` and a set of gaps), is `#[must_use]`, and `Whole` is built by one expression of the module,
 where the gap set is empty. `Gathered::whole` gives the items of a `Whole` or the gaps of a `Partial`. `more` is
 false in a result that used no Find reply.

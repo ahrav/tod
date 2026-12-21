@@ -12,7 +12,7 @@ use tod_core::ports::retrieval::{
     MemoryKey, Operation, Query, Refusal, Retrieval, Revision, SessionName, SourceName, VERSION,
 };
 use tod_core::records::{
-    CompartmentId, CorrelationId, Cost, Key, RunId, ScopeId, Task, TaskId, Timestamp, TraceKind,
+    CompartmentId, CorrelationId, Cost, Key, RunId, Task, TaskId, Timestamp, TraceKind,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload, run_entry_id};
 use tod_core::verbs::{LEASE_TERM_MS, Lease};
@@ -84,6 +84,9 @@ pub struct GatherQuery {
 }
 
 impl GatherQuery {
+    /// `new` returns `Some` when `Query::new` accepts `text`, `PageLimit::new` accepts `limit`, `deadline_ms`
+    /// lies in `1..=LEASE_TERM_MS / 3`, and `sources` is nonempty with each name once, none `tod` and none
+    /// holding ASCII whitespace.
     #[must_use]
     pub fn new(
         text: &str,
@@ -93,7 +96,12 @@ impl GatherQuery {
         session: Option<SessionName>,
     ) -> Option<Self> {
         let mut names = BTreeSet::from([SourceName::tod()]);
-        let named = !sources.is_empty() && sources.iter().all(|name| names.insert(name.clone()));
+        let plain =
+            |name: &SourceName| !name.as_str().bytes().any(|byte| byte.is_ascii_whitespace());
+        let named = !sources.is_empty()
+            && sources
+                .iter()
+                .all(|name| plain(name) && names.insert(name.clone()));
         let timed = (1..=LEASE_TERM_MS / 3).contains(&deadline_ms);
         let (text, limit) = (Query::new(text).ok()?, PageLimit::new(limit)?);
         (named && timed).then_some(Self {
@@ -137,7 +145,6 @@ pub struct Retriever {
 
 #[derive(Default)]
 struct Out {
-    reached: Vec<SourceName>,
     gaps: BTreeSet<Gap>,
     items: Vec<Item>,
     more: bool,
@@ -145,14 +152,16 @@ struct Out {
 }
 
 impl Out {
-    fn put(&mut self, source: SourceName, kind: GapKind) {
-        self.gaps.insert(Gap { source, kind });
-    }
-
-    fn stop(&mut self, kind: GapKind) -> Result<(), KernelError> {
-        for source in self.reached.clone() {
-            self.put(source, kind);
-        }
+    fn stop<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a SourceName>,
+        kind: GapKind,
+    ) -> Result<(), KernelError> {
+        let gaps = sources
+            .into_iter()
+            .cloned()
+            .map(|source| Gap { source, kind });
+        self.gaps.extend(gaps);
         Ok(())
     }
 }
@@ -175,6 +184,10 @@ impl Retriever {
         self.on.store(false, Ordering::SeqCst);
     }
 
+    fn on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
     pub fn gather(
         &self,
         kernel: &Kernel,
@@ -189,30 +202,20 @@ impl Retriever {
         let deadline = kernel.now()?.as_millis().checked_add(query.deadline_ms);
         let deadline = Timestamp::from_millis(deadline.ok_or(KernelError::OutOfRange)?);
         let mut out = Out::default();
-        out.reached.clone_from(&query.sources);
-        self.provider_part(kernel, lease, &task, deadline, query, &mut out)?;
+        self.provider_part(kernel, lease, deadline, query, &mut out)?;
         kernel.running(lease)?;
         let (items, more, gaps) = (out.items, out.more, out.gaps);
         if gaps.is_empty() {
             return Ok(Gathered::Whole { items, more });
         }
-        let mut text = String::from("retrieval-gap 1\n");
-        if let Some(identity) = out.bound {
-            let hex = |scope: ScopeId| format!("{:032x}", u128::from_be_bytes(scope.to_bytes()));
-            let workspace = hex(identity.workspace().scope());
-            let _ = writeln!(
-                text,
-                "bind {workspace} {}",
-                hex(identity.principal().scope())
-            );
-        }
-        for gap in &gaps {
-            let _ = writeln!(text, "{} {}", gap.source.as_str(), gap.kind.words());
-        }
         let cost = Cost::from_billionths(0);
         let context = TraceContext::new(task.id, run, cost, task.scope, task.compartment);
-        let kind = TraceKind::new("retrieval-gap").map_err(|_| KernelError::Unavailable)?;
-        kernel.record_trace(&context, kind, TracePayload::Bytes(text.into_bytes()))?;
+        let kind = TraceKind::new("retrieval-gap").expect("a well-formed label");
+        kernel.record_trace(
+            &context,
+            kind,
+            TracePayload::Bytes(payload(out.bound, &gaps)),
+        )?;
         assert!(!gaps.is_empty(), "a partial result names a gap");
         Ok(Gathered::Partial { items, more, gaps })
     }
@@ -221,42 +224,44 @@ impl Retriever {
         &self,
         kernel: &Kernel,
         lease: &Lease,
-        task: &Task,
         deadline: Timestamp,
         query: &GatherQuery,
         out: &mut Out,
     ) -> Result<(), KernelError> {
-        let provider = match (&self.provider, self.on.load(Ordering::SeqCst)) {
-            (None, _) => return out.stop(GapKind::Unavailable(Reason::Absent)),
-            (Some(_), false) => return out.stop(GapKind::Unavailable(Reason::SwitchedOff)),
+        let asked = &query.sources;
+        let provider = match (&self.provider, self.on()) {
+            (None, _) => return out.stop(asked, GapKind::Unavailable(Reason::Absent)),
+            (Some(_), false) => return out.stop(asked, GapKind::Unavailable(Reason::SwitchedOff)),
             (Some(provider), true) => provider,
         };
-        let identity = match kernel.identity(task.id) {
-            Ok(identity) if reads_home(kernel, task.id, identity)? => identity,
-            Ok(_) | Err(KernelError::Denied(DenialKind::Read)) => return out.stop(GapKind::Denied),
-            Err(error) => return Err(error),
+        let Some(identity) = home_identity(kernel, lease.task)? else {
+            return out.stop(asked, GapKind::Denied);
         };
         let mut left = BTreeSet::new();
-        for source in &query.sources {
-            match self.list.get(source) {
-                None => out.put(source.clone(), GapKind::Rejected),
-                Some(Retention::Transient) => {
-                    out.put(source.clone(), GapKind::Withheld(Retention::Transient));
+        for source in asked {
+            let kind = match self.list.get(source) {
+                None => GapKind::Rejected,
+                Some(Retention::Transient) => GapKind::Withheld(Retention::Transient),
+                Some(_) => {
+                    left.insert(source.clone());
+                    continue;
                 }
-                Some(_) => drop(left.insert(source.clone())),
-            }
+            };
+            out.stop([source], kind)?;
         }
-        out.reached = left.iter().cloned().collect();
         if left.is_empty() {
             return Ok(());
         }
         kernel.running(lease)?;
+        if !self.on() {
+            return out.stop(&left, GapKind::Unavailable(Reason::SwitchedOff));
+        }
         let durable = left
             .iter()
             .any(|source| self.list[source] == Retention::Durable);
         let read = durable.then_some(Operation::Read);
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
-            return out.stop(GapKind::Rejected);
+            return out.stop(&left, GapKind::Rejected);
         };
         let request = BindRequest {
             call: Call { id, deadline },
@@ -268,91 +273,80 @@ impl Retriever {
         };
         out.bound = Some(identity);
         let reply = provider.bind(&request);
-        let offer = match self.judged(kernel, lease, out, |now| reply.accept(&request.call, now))? {
-            Some(BindAnswer::Bound(offer)) => offer,
-            Some(BindAnswer::Refused(refusal)) => return out.stop(refused(&refusal)),
-            None => return Ok(()),
+        let accept = |now| reply.accept(&request.call, now);
+        let offer = match self.judged(kernel, lease, accept)? {
+            Ok(BindAnswer::Bound(offer)) => offer,
+            Ok(BindAnswer::Refused(refusal)) => {
+                return out.stop(&request.sources, refused(&refusal));
+            }
+            Err(reason) => return out.stop(&request.sources, GapKind::Unavailable(reason)),
         };
         let Some(binding) = request.take(offer) else {
-            return out.stop(GapKind::Unavailable(Reason::Dropped));
+            return out.stop(&request.sources, GapKind::Unavailable(Reason::Dropped));
         };
-        for source in request.sources.difference(binding.sources()) {
-            out.put(source.clone(), GapKind::Denied);
-        }
-        out.reached = binding.sources().iter().cloned().collect();
-        if out.reached.is_empty() {
+        let granted = binding.sources();
+        out.stop(request.sources.difference(granted), GapKind::Denied)?;
+        if granted.is_empty() {
             return Ok(());
         }
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
-            return out.stop(GapKind::Rejected);
+            return out.stop(granted, GapKind::Rejected);
         };
         let request = FindRequest {
             call: Call { id, deadline },
             binding: binding.id().clone(),
             query: query.text.clone(),
-            sources: out.reached.clone(),
+            sources: granted.iter().cloned().collect(),
             candidates: Vec::new(),
             limit: query.limit,
         };
         let reply = provider.find(&request);
         let accept = |now| reply.accept(&request.call, now, &binding);
-        let kind = match self.judged(kernel, lease, out, accept)? {
-            Some(FindAnswer::Found(found)) => return self.found(&request, found, out),
-            Some(FindAnswer::Unavailable) => GapKind::Unavailable(Reason::Unavailable),
-            Some(FindAnswer::Ended) => GapKind::Unavailable(Reason::Ended),
-            Some(FindAnswer::Rejected) => GapKind::Rejected,
-            None => return Ok(()),
+        let kind = match self.judged(kernel, lease, accept)? {
+            Ok(FindAnswer::Found(found)) => return self.found(&request, found, out),
+            Ok(FindAnswer::Unavailable) => GapKind::Unavailable(Reason::Unavailable),
+            Ok(FindAnswer::Ended) => GapKind::Unavailable(Reason::Ended),
+            Ok(FindAnswer::Rejected) => GapKind::Rejected,
+            Err(reason) => GapKind::Unavailable(reason),
         };
-        out.stop(kind)
+        out.stop(&request.sources, kind)
     }
 
     fn judged<T>(
         &self,
         kernel: &Kernel,
         lease: &Lease,
-        out: &mut Out,
         accept: impl FnOnce(Timestamp) -> Result<T, Dropped>,
-    ) -> Result<Option<T>, KernelError> {
+    ) -> Result<Result<T, Reason>, KernelError> {
         let now = kernel.now()?;
         kernel.running(lease)?;
-        let accepted = match self.on.load(Ordering::SeqCst) {
-            true => accept(now).map_err(|_| Reason::Dropped),
-            false => Err(Reason::SwitchedOff),
-        };
-        match accepted {
-            Ok(body) => Ok(Some(body)),
-            Err(reason) => out.stop(GapKind::Unavailable(reason)).map(|()| None),
+        if !self.on() {
+            return Ok(Err(Reason::SwitchedOff));
         }
+        Ok(accept(now).map_err(|_| Reason::Dropped))
     }
 
     fn found(&self, request: &FindRequest, found: Found, out: &mut Out) -> Result<(), KernelError> {
         let mut seen = BTreeSet::new();
-        let asked = |source| request.sources.contains(source);
-        let shaped = found.hits.iter().all(|hit| match hit {
-            Hit::Memory(source, key, _) => asked(source) && seen.insert((source, key)),
-            Hit::Record(..) => false,
-        });
-        if !shaped || found.hits.len() > request.limit.get() {
-            return out.stop(GapKind::Unavailable(Reason::Dropped));
+        let kept = found.hits.len() <= request.limit.get()
+            && found.hits.iter().all(|hit| match hit {
+                Hit::Memory(source, key, _) => {
+                    request.sources.contains(source) && seen.insert((source, key))
+                }
+                Hit::Record(..) => false,
+            });
+        if !kept {
+            return out.stop(&request.sources, GapKind::Unavailable(Reason::Dropped));
         }
         let mut usable = BTreeSet::new();
         for source in &request.sources {
-            let kind = match found.covers.get(source) {
-                Some(Cover::Whole(Freshness::Behind(_)) | Cover::Part(Freshness::Behind(_))) => {
-                    GapKind::Stale
-                }
-                Some(Cover::Whole(_)) => {
-                    usable.insert(source);
-                    continue;
-                }
-                Some(Cover::Part(_)) => {
-                    usable.insert(source);
-                    GapKind::Part
-                }
-                Some(Cover::Denied) => GapKind::Denied,
-                None | Some(Cover::Unavailable) => GapKind::Unavailable(Reason::Unavailable),
-            };
-            out.put(source.clone(), kind);
+            let (used, lack) = covered(found.covers.get(source));
+            if used {
+                usable.insert(source);
+            }
+            if let Some(kind) = lack {
+                out.stop([source], kind)?;
+            }
         }
         for hit in found.hits {
             if let Hit::Memory(source, key, revision) = hit
@@ -364,12 +358,24 @@ impl Retriever {
                         key,
                         revision,
                     }),
-                    class => out.put(source, GapKind::Withheld(class)),
+                    class => out.stop([&source], GapKind::Withheld(class))?,
                 }
             }
         }
         out.more = found.more;
         Ok(())
+    }
+}
+
+const fn covered(cover: Option<&Cover>) -> (bool, Option<GapKind>) {
+    match cover {
+        Some(Cover::Whole(Freshness::Behind(_)) | Cover::Part(Freshness::Behind(_))) => {
+            (false, Some(GapKind::Stale))
+        }
+        Some(Cover::Whole(_)) => (true, None),
+        Some(Cover::Part(_)) => (true, Some(GapKind::Part)),
+        Some(Cover::Denied) => (false, Some(GapKind::Denied)),
+        None | Some(Cover::Unavailable) => (false, Some(GapKind::Unavailable(Reason::Unavailable))),
     }
 }
 
@@ -381,7 +387,12 @@ const fn refused(refusal: &Refusal) -> GapKind {
     }
 }
 
-fn reads_home(kernel: &Kernel, task: TaskId, identity: Identity) -> Result<bool, KernelError> {
+fn home_identity(kernel: &Kernel, task: TaskId) -> Result<Option<Identity>, KernelError> {
+    let identity = match kernel.identity(task) {
+        Ok(identity) => identity,
+        Err(KernelError::Denied(DenialKind::Read)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let home = CompartmentId::of(identity.workspace().scope());
     kernel.attempt(|| {
         let key = Key::Task(task);
@@ -392,6 +403,78 @@ fn reads_home(kernel: &Kernel, task: TaskId, identity: Identity) -> Result<bool,
             return Ok(Plan::Retry);
         }
         let reads = chain.is_some_and(|chain| chain_reads(&chain, home));
-        Ok(Plan::Done(row.compartment == home && reads))
+        Ok(Plan::Done(
+            (row.compartment == home && reads).then_some(identity),
+        ))
     })
+}
+
+fn payload(bound: Option<Identity>, gaps: &BTreeSet<Gap>) -> Vec<u8> {
+    let mut text = String::from("retrieval-gap 1\n");
+    if let Some(identity) = bound {
+        let (workspace, principal) = (identity.workspace().scope(), identity.principal().scope());
+        let _ = writeln!(text, "bind {workspace} {principal}");
+    }
+    for gap in gaps {
+        let _ = writeln!(text, "{} {}", gap.source.as_str(), gap.kind.words());
+    }
+    text.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use tod_core::ports::retrieval::SourceName;
+
+    use super::{Gap, GapKind, Reason, Retention, payload};
+
+    #[test]
+    fn the_payload_writes_each_kind_reason_and_class_word_in_the_order_of_the_set() {
+        let reasons = [
+            Reason::Ended,
+            Reason::Absent,
+            Reason::Dropped,
+            Reason::SwitchedOff,
+            Reason::Unavailable,
+        ];
+        let mut kinds = vec![
+            GapKind::Withheld(Retention::Transient),
+            GapKind::Rejected,
+            GapKind::Withheld(Retention::ReferenceOnly),
+            GapKind::Denied,
+            GapKind::Missing,
+            GapKind::Stale,
+            GapKind::Part,
+        ];
+        kinds.extend(reasons.map(GapKind::Unavailable));
+        let source = SourceName::new("memo").unwrap();
+        let gaps: BTreeSet<Gap> = kinds
+            .into_iter()
+            .map(|kind| Gap {
+                source: source.clone(),
+                kind,
+            })
+            .collect();
+        let words = [
+            "part",
+            "stale",
+            "missing",
+            "denied",
+            "unavailable absent",
+            "unavailable switched-off",
+            "unavailable unavailable",
+            "unavailable dropped",
+            "unavailable ended",
+            "rejected",
+            "withheld reference-only",
+            "withheld transient",
+        ];
+        let lines: String = words
+            .iter()
+            .map(|words| format!("memo {words}\n"))
+            .collect();
+        let text = String::from_utf8(payload(None, &gaps)).unwrap();
+        assert_eq!(text, format!("retrieval-gap 1\n{lines}"));
+    }
 }

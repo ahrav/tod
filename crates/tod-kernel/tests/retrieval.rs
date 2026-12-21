@@ -26,8 +26,12 @@ fn gaps(pairs: &[(&str, GapKind)]) -> BTreeSet<Gap> {
 }
 
 fn lacking(pairs: &[(&str, GapKind)]) -> Gathered {
+    holding(vec![], pairs)
+}
+
+fn holding(items: Vec<Item>, pairs: &[(&str, GapKind)]) -> Gathered {
     Gathered::Partial {
-        items: vec![],
+        items,
         more: false,
         gaps: gaps(pairs),
     }
@@ -58,10 +62,12 @@ fn with_no_provider_wired_each_asked_source_is_absent_and_one_gap_entry_stands()
     let world = World::new();
     let retriever = world.retriever(false);
     retriever.enable();
-    let called = world.call(&retriever, &world.query(&["memo", "refs"]));
+    let called = world.call(&retriever, &world.query(&["refs", "memo"]));
+    let gaps = [("memo", ABSENT), ("refs", ABSENT)];
     assert_eq!(
         called.result,
-        Ok(lacking(&[("memo", ABSENT), ("refs", ABSENT)]))
+        Ok(lacking(&gaps)),
+        "the gaps order by source name"
     );
     let [entry] = &called.entries[..] else {
         panic!("one gap entry")
@@ -75,6 +81,7 @@ fn with_no_provider_wired_each_asked_source_is_absent_and_one_gap_entry_stands()
         ["retrieval-gap 1\nmemo unavailable absent\nrefs unavailable absent\n"]
     );
     assert_eq!(world.logged(), Vec::<&str>::new());
+    world.quiet();
 }
 
 #[test]
@@ -93,6 +100,7 @@ fn the_switch_starts_off_only_enable_turns_it_on_and_a_new_retriever_is_off() {
         Vec::<&str>::new(),
         "no request leaves while the switch is off"
     );
+    world.quiet();
     retriever.enable();
     let _ = world.call(&retriever, &query);
     assert_eq!(
@@ -121,10 +129,19 @@ fn the_switch_starts_off_only_enable_turns_it_on_and_a_new_retriever_is_off() {
 fn an_unavailable_provider_answers_the_bind_and_no_find_follows() {
     let world = World::new();
     world.provider.set_available(false);
-    let gaps = partial(&world, &world.on(), &world.query(&["memo", "refs"]));
+    let retriever = world.on();
+    let gaps = partial(&world, &retriever, &world.query(&["memo", "refs"]));
     assert_eq!(gaps, self::gaps(&[("memo", OUT), ("refs", OUT)]));
     assert_eq!(world.logged(), ["bind"], "the outage answered the one Bind");
     world.quiet();
+    world.provider.set_available(true);
+    let _ = world.record("memo", "key-1", TOKEN);
+    let called = world.call(&retriever, &world.query(&["memo"]));
+    assert!(
+        matches!(called.result, Ok(Gathered::Whole { .. })),
+        "the next call reaches the provider"
+    );
+    assert_eq!(world.logged(), ["bind", "bind", "find"]);
 }
 
 #[test]
@@ -152,15 +169,46 @@ fn a_disable_inside_a_call_drops_the_reply_and_no_key_of_it_stands() {
 }
 
 #[test]
+fn a_disable_while_the_identity_is_read_sends_no_bind() {
+    let world = World::new();
+    let retriever = std::sync::Arc::new(world.on());
+    let held = retriever.clone();
+    world
+        .store
+        .after_get(Key::Scope(world.rig.scope), move || held.disable());
+    let called = world.call(&retriever, &world.query(&["memo", "temp"]));
+    let transient = GapKind::Withheld(Retention::Transient);
+    assert_eq!(
+        called.result,
+        Ok(lacking(&[("memo", OFF), ("temp", transient)]))
+    );
+    assert_eq!(
+        world.logged(),
+        Vec::<&str>::new(),
+        "no request leaves behind the disable"
+    );
+    assert_eq!(
+        world.store.ran().after_get,
+        1,
+        "the hook ran inside the identity's reads"
+    );
+}
+
+fn lose(world: &World, cancel: bool) -> (KernelError, Box<dyn FnOnce() + Send>) {
+    world.rig.observer().advance(25_000);
+    match cancel {
+        true => (KernelError::TaskCancelled, Box::new(world.cancel())),
+        false => (KernelError::LeaseLost, Box::new(world.take_lease())),
+    }
+}
+
+#[test]
 fn a_lease_lost_inside_a_call_returns_the_kernels_error_with_no_gap_entry() {
     for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
         for cancel in [true, false] {
             let world = World::new();
             let _ = world.record("memo", "key-1", TOKEN);
-            let (want, step): (_, Box<dyn FnOnce() + Send>) = match cancel {
-                true => (KernelError::TaskCancelled, Box::new(world.cancel())),
-                false => (KernelError::LeaseLost, Box::new(world.take_lease())),
-            };
+            let (want, step) = lose(&world, cancel);
             world.on_call(operation, step);
             let called = world.call(&world.on(), &world.query(&["memo"]));
             assert_eq!(called.result, Err(want), "{operation}");
@@ -174,17 +222,29 @@ fn a_lease_lost_inside_a_call_returns_the_kernels_error_with_no_gap_entry() {
 }
 
 #[test]
-fn the_lease_is_judged_ahead_of_the_switch() {
-    let world = World::new();
-    let retriever = std::sync::Arc::new(world.on());
-    let (held, cancel) = (retriever.clone(), world.cancel());
-    world.on_call("find", move || {
-        held.disable();
-        cancel();
-    });
-    let called = world.call(&retriever, &world.query(&["memo"]));
-    assert_eq!(called.result, Err(KernelError::TaskCancelled));
-    assert_eq!(world.logged(), ["bind", "find"]);
+fn the_lease_is_judged_ahead_of_the_switch_after_each_call() {
+    for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
+        let world = World::new();
+        let retriever = std::sync::Arc::new(world.on());
+        let (held, cancel, store) = (retriever.clone(), world.cancel(), world.store.clone());
+        let task = Key::Task(world.lease.task);
+        world.on_call(operation, move || {
+            held.disable();
+            store.after_get(task, cancel);
+        });
+        let called = world.call(&retriever, &world.query(&["memo"]));
+        assert_eq!(
+            called.result,
+            Err(KernelError::TaskCancelled),
+            "{operation}"
+        );
+        assert_eq!(world.logged(), logged, "{operation}");
+        assert_eq!(
+            world.store.ran().after_get,
+            1,
+            "the cancel landed behind the call's lease check"
+        );
+    }
 }
 
 #[test]
@@ -193,10 +253,7 @@ fn the_lease_is_judged_ahead_of_the_bind_and_ahead_of_the_result() {
         for cancel in [true, false] {
             let world = World::new();
             let _ = world.record("memo", "key-1", TOKEN);
-            let (want, step): (_, Box<dyn FnOnce() + Send>) = match cancel {
-                true => (KernelError::TaskCancelled, Box::new(world.cancel())),
-                false => (KernelError::LeaseLost, Box::new(world.take_lease())),
-            };
+            let (want, step) = lose(&world, cancel);
             let (store, task) = (world.store.clone(), Key::Task(world.lease.task));
             match logged {
                 0 => world.store.after_get(Key::Scope(world.rig.scope), step),
@@ -205,8 +262,41 @@ fn the_lease_is_judged_ahead_of_the_bind_and_ahead_of_the_result() {
             let called = world.call(&world.on(), &world.query(sources));
             assert_eq!(called.result, Err(want), "{sources:?}");
             assert_eq!(world.logged().len(), logged, "{sources:?}");
+            assert_eq!(world.store.ran().after_get, 1, "{sources:?}: the hook ran");
         }
     }
+}
+
+#[test]
+fn a_lease_lost_ahead_of_the_call_is_answered_ahead_of_the_run() {
+    for cancel in [true, false] {
+        let world = World::new();
+        let (want, step) = lose(&world, cancel);
+        step();
+        let unbegun = tod_core::records::RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+        let retriever = world.on();
+        let query = world.query(&["memo"]);
+        let before = support::snapshot(world.rig.observer());
+        assert_eq!(
+            retriever.gather(&world.kernel, &world.lease, unbegun, &query),
+            Err(want)
+        );
+        assert_eq!(
+            support::snapshot(world.rig.observer()),
+            before,
+            "nothing is written"
+        );
+        assert!(world.logged().is_empty(), "no request leaves");
+    }
+}
+
+fn bind_line(world: &World) -> String {
+    let (workspace, principal) = (world.identity.workspace(), world.identity.principal());
+    format!(
+        "bind {} {}\n",
+        hex(workspace.scope()),
+        hex(principal.scope())
+    )
 }
 
 #[test]
@@ -216,12 +306,14 @@ fn before_the_bind_an_unresolved_chain_or_a_task_away_from_home_is_denied_with_n
     let mut root = rig.scope_record(rig.scope, None, &[]);
     root.parent = Some(tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap());
     rig.put(Record::Scope(root));
-    let gaps = partial(&world, &world.on(), &world.query(&["memo"]));
+    let gaps = partial(&world, &world.on(), &world.query(&["memo", "unlisted"]));
+    let denied = [("memo", GapKind::Denied), ("unlisted", GapKind::Denied)];
     assert_eq!(
         gaps,
-        self::gaps(&[("memo", GapKind::Denied)]),
-        "an unresolved chain"
+        self::gaps(&denied),
+        "an unresolved chain denies each asked source"
     );
+    assert_eq!(world.logged(), Vec::<&str>::new(), "no request leaves");
     let gaps = partial(&world, &world.retriever(false), &world.query(&["memo"]));
     assert_eq!(
         gaps,
@@ -231,12 +323,20 @@ fn before_the_bind_an_unresolved_chain_or_a_task_away_from_home_is_denied_with_n
     let world = World::new();
     let rig = &world.rig;
     rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
-    let gaps = partial(&world, &world.on(), &world.query(&["memo", "refs"]));
+    assert!(
+        world.kernel.identity(world.lease.task).is_ok(),
+        "the identity stands"
+    );
+    let called = world.call(&world.on(), &world.query(&["memo", "refs"]));
     let denied = [("memo", GapKind::Denied), ("refs", GapKind::Denied)];
     assert_eq!(
-        gaps,
-        self::gaps(&denied),
+        called.result,
+        Ok(lacking(&denied)),
         "a root that does not read its home"
+    );
+    assert_eq!(
+        called.payloads,
+        ["retrieval-gap 1\nmemo denied\nrefs denied\n"]
     );
     assert_eq!(world.logged(), Vec::<&str>::new());
 }
@@ -255,6 +355,10 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
     task.scope = child;
     task.compartment = tod_core::records::CompartmentId::of(child);
     rig.put(Record::Task(task));
+    assert!(
+        world.kernel.identity(world.lease.task).is_ok(),
+        "the identity stands"
+    );
     let gaps = partial(&world, &world.on(), &world.query(&["memo", "refs"]));
     assert_eq!(
         gaps,
@@ -268,21 +372,36 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
 }
 
 #[test]
+fn a_gap_entry_stands_in_the_task_s_compartment_with_the_task_s_scope() {
+    let world = World::new();
+    let (lease, child) = world.rig.leased_apart();
+    let run = tod_core::records::RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    world.rig.kernel.begin_run(&lease, run, &[]).unwrap();
+    let task = world.rig.task(lease.task).0;
+    assert_ne!(
+        task.compartment,
+        tod_core::records::CompartmentId::of(child)
+    );
+    let called = world.call_as(&world.retriever(true), &lease, run, &world.query(&["memo"]));
+    assert_eq!(called.result, Ok(lacking(&[("memo", OFF)])));
+    let [entry] = &called.entries[..] else {
+        panic!("one gap entry")
+    };
+    let context = (entry.task, entry.run, entry.scope, entry.compartment);
+    assert_eq!(context, (lease.task, run, child, task.compartment));
+}
+
+#[test]
 fn a_transient_source_gets_no_request_and_an_unlisted_one_is_rejected() {
     let world = World::new();
     let key = world.record("memo", "key-1", TOKEN);
     let called = world.call(&world.on(), &world.query(&["memo", "temp", "unlisted"]));
     let withheld = GapKind::Withheld(Retention::Transient);
-    let gaps = self::gaps(&[("temp", withheld), ("unlisted", GapKind::Rejected)]);
-    let items = vec![item("memo", &key)];
-    assert_eq!(
-        called.result,
-        Ok(Gathered::Partial {
-            items,
-            more: false,
-            gaps
-        })
+    let want = holding(
+        vec![item("memo", &key)],
+        &[("temp", withheld), ("unlisted", GapKind::Rejected)],
     );
+    assert_eq!(called.result, Ok(want));
     let Some(Logged::Bind(bind)) = world.provider.requests().first().cloned() else {
         panic!()
     };
@@ -291,10 +410,18 @@ fn a_transient_source_gets_no_request_and_an_unlisted_one_is_rejected() {
         BTreeSet::from([name("memo")]),
         "the Bind names the durable source alone"
     );
+    let payload = format!(
+        "retrieval-gap 1\n{}temp withheld transient\nunlisted rejected\n",
+        bind_line(&world)
+    );
+    assert_eq!(called.payloads, [payload]);
     let world = World::new();
+    let called = world.call(&world.on(), &world.query(&["temp"]));
+    assert_eq!(called.result, Ok(lacking(&[("temp", withheld)])));
     assert_eq!(
-        partial(&world, &world.on(), &world.query(&["temp"])),
-        self::gaps(&[("temp", withheld)])
+        called.payloads,
+        ["retrieval-gap 1\ntemp withheld transient\n"],
+        "no Bind, no bind line"
     );
     assert_eq!(world.logged(), Vec::<&str>::new(), "nothing is left to ask");
     let gaps = partial(&world, &world.retriever(false), &world.query(&["temp"]));
@@ -323,18 +450,20 @@ fn a_reference_only_source_is_found_and_its_hits_are_withheld() {
         ("refs", reference),
         ("temp", GapKind::Withheld(Retention::Transient)),
     ];
-    let items = vec![item("memo", &durable)];
-    let want = Gathered::Partial {
-        items,
-        more: false,
-        gaps: gaps(&withheld),
-    };
-    assert_eq!(called.result, Ok(want));
+    assert_eq!(
+        called.result,
+        Ok(holding(vec![item("memo", &durable)], &withheld))
+    );
     let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
         panic!()
     };
     assert_eq!(bind.sources, BTreeSet::from([name("memo"), name("refs")]));
     assert_eq!(find.sources, [name("memo"), name("refs")]);
+    let lines = "refs withheld reference-only\ntemp withheld transient\n";
+    assert_eq!(
+        called.payloads,
+        [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
+    );
     let text = format!(
         "{:?}{:?}{:?}",
         called.result,
@@ -348,31 +477,42 @@ fn a_reference_only_source_is_found_and_its_hits_are_withheld() {
 
 #[test]
 fn the_bind_states_the_identity_the_sources_left_the_operations_the_session_and_version_one() {
+    use tod_core::ports::retrieval::{Operation, SessionName};
     let world = World::new();
-    let session = tod_core::ports::retrieval::SessionName::new("session-1").unwrap();
+    let session = SessionName::new("session-1").unwrap();
     let sources = vec![name("memo"), name("refs")];
     let query = GatherQuery::new(TOKEN, 8, 10_000, sources, Some(session.clone())).unwrap();
+    let at = tod_core::ports::record_store::RecordStore::now(world.rig.observer()).unwrap();
     let _ = world.call(&world.on(), &query);
-    let Some(Logged::Bind(bind)) = world.provider.requests().first().cloned() else {
+    let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
         panic!()
     };
     assert_eq!(
-        (bind.identity, bind.session),
-        (world.identity, Some(session))
+        (bind.identity, &bind.session),
+        (world.identity, &Some(session))
     );
     assert_eq!(bind.sources, BTreeSet::from([name("memo"), name("refs")]));
-    let operations = [
-        tod_core::ports::retrieval::Operation::Find,
-        tod_core::ports::retrieval::Operation::Read,
-    ];
-    assert_eq!(bind.operations, BTreeSet::from(operations));
+    assert_eq!(
+        bind.operations,
+        BTreeSet::from([Operation::Find, Operation::Read])
+    );
     assert_eq!(bind.versions, BTreeSet::from([1]));
+    let deadline = tod_core::records::Timestamp::from_millis(at.as_millis() + 10_000);
+    assert_eq!(
+        (bind.call.deadline, find.call.deadline),
+        (deadline, deadline),
+        "one deadline for the call"
+    );
+    assert_ne!(
+        bind.call.id, find.call.id,
+        "a fresh request id for each request"
+    );
     let world = World::new();
     let _ = world.call(&world.on(), &world.query(&["refs"]));
     let Some(Logged::Bind(bind)) = world.provider.requests().first().cloned() else {
         panic!()
     };
-    let find = BTreeSet::from([tod_core::ports::retrieval::Operation::Find]);
+    let find = BTreeSet::from([Operation::Find]);
     assert_eq!(
         (bind.operations, bind.session),
         (find, None),
@@ -383,13 +523,17 @@ fn the_bind_states_the_identity_the_sources_left_the_operations_the_session_and_
 #[test]
 fn each_refusal_of_the_bind_gives_its_gap_and_no_find_follows() {
     let refusals = [
-        (Some(Refusal::Version(BTreeSet::from([2]))), OUT),
-        (None, GapKind::Denied),
-        (Some(Refusal::Session), GapKind::Rejected),
-        (Some(Refusal::Unavailable), OUT),
-        (Some(Refusal::Rejected), GapKind::Rejected),
+        (
+            Some(Refusal::Version(BTreeSet::from([2]))),
+            OUT,
+            "unavailable unavailable",
+        ),
+        (None, GapKind::Denied, "denied"),
+        (Some(Refusal::Session), GapKind::Rejected, "rejected"),
+        (Some(Refusal::Unavailable), OUT, "unavailable unavailable"),
+        (Some(Refusal::Rejected), GapKind::Rejected, "rejected"),
     ];
-    for (refusal, kind) in refusals {
+    for (refusal, kind, words) in refusals {
         let world = World::new();
         match refusal.clone() {
             Some(Refusal::Unavailable) => world.provider.set_available(false),
@@ -400,11 +544,16 @@ fn each_refusal_of_the_bind_gives_its_gap_and_no_find_follows() {
                 }
             }
         }
-        let gaps = partial(&world, &world.on(), &world.query(&["memo", "refs"]));
+        let called = world.call(&world.on(), &world.query(&["memo", "refs", "temp"]));
+        let transient = GapKind::Withheld(Retention::Transient);
+        let want = [("memo", kind), ("refs", kind), ("temp", transient)];
+        assert_eq!(called.result, Ok(lacking(&want)), "{refusal:?}");
+        let lines = format!("memo {words}\nrefs {words}\ntemp withheld transient\n");
+        let payload = format!("retrieval-gap 1\n{}{lines}", bind_line(&world));
         assert_eq!(
-            gaps,
-            self::gaps(&[("memo", kind), ("refs", kind)]),
-            "{refusal:?}"
+            called.payloads,
+            [payload],
+            "{refusal:?}: the bind line names the sent Bind"
         );
         assert_eq!(world.logged(), ["bind"], "{refusal:?}");
         let made = refusal
@@ -415,6 +564,7 @@ fn each_refusal_of_the_bind_gives_its_gap_and_no_find_follows() {
             Vec::from_iter(made),
             "the wrapper's refusal fired"
         );
+        world.quiet();
     }
 }
 
@@ -422,16 +572,10 @@ fn each_refusal_of_the_bind_gives_its_gap_and_no_find_follows() {
 fn a_binding_for_another_identity_under_another_version_or_another_request_is_dropped() {
     let world = World::new();
     let rig = &world.rig;
-    let child = rig.scope_record(
-        tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap(),
-        Some(rig.scope),
-        &[rig.scope],
-    );
-    let other = tod_core::identity::Identity::of_chain([
-        &child,
-        &rig.scope_record(rig.scope, None, &[rig.scope]),
-    ])
-    .unwrap();
+    let id = tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let child = rig.scope_record(id, Some(rig.scope), &[rig.scope]);
+    let root = rig.scope_record(rig.scope, None, &[rig.scope]);
+    let other = tod_core::identity::Identity::of_chain([&child, &root]).unwrap();
     assert_ne!(other, world.identity);
     for twist in [
         Twist::OtherIdentity(other),
@@ -451,11 +595,16 @@ fn a_binding_for_another_identity_under_another_version_or_another_request_is_dr
             _ => 0,
         };
         world.wrapper.twist(twist.clone());
-        let gaps = partial(&world, &retriever, &query);
+        let called = world.call(&retriever, &query);
         assert_eq!(
-            gaps,
-            self::gaps(&[("memo", DROPPED), ("refs", DROPPED)]),
+            called.result,
+            Ok(lacking(&[("memo", DROPPED), ("refs", DROPPED)])),
             "{twist:?}"
+        );
+        let lines = "memo unavailable dropped\nrefs unavailable dropped\n";
+        assert_eq!(
+            called.payloads,
+            [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
         );
         assert_eq!(
             world.logged()[before..],
@@ -468,6 +617,25 @@ fn a_binding_for_another_identity_under_another_version_or_another_request_is_dr
 }
 
 #[test]
+fn the_switch_is_judged_ahead_of_accept() {
+    let world = World::new();
+    let retriever = std::sync::Arc::new(world.on());
+    let query = world.query(&["memo"]);
+    let _ = world.call(&retriever, &query);
+    world.provider.restart();
+    world.wrapper.twist(Twist::EarlierBind);
+    let held = retriever.clone();
+    world.on_call("bind", move || held.disable());
+    let called = world.call(&retriever, &query);
+    assert_eq!(
+        called.result,
+        Ok(lacking(&[("memo", OFF)])),
+        "a switched-off reply that accept drops"
+    );
+    assert_eq!(world.wrapper.fired(), [Twist::EarlierBind]);
+}
+
+#[test]
 fn a_source_the_binding_did_not_grant_is_denied_and_not_asked() {
     let world = World::new();
     let (memo, notes) = (
@@ -477,14 +645,9 @@ fn a_source_the_binding_did_not_grant_is_denied_and_not_asked() {
     world.provider.take_source(world.identity, name("refs"));
     let called = world.call(&world.on(), &world.query(&["memo", "notes", "refs"]));
     let items = vec![item("memo", &memo), item("notes", &notes)];
-    let gaps = gaps(&[("refs", GapKind::Denied)]);
     assert_eq!(
         called.result,
-        Ok(Gathered::Partial {
-            items,
-            more: false,
-            gaps
-        })
+        Ok(holding(items, &[("refs", GapKind::Denied)]))
     );
     let [Logged::Bind(_), Logged::Find(find)] = &world.provider.requests()[..] else {
         panic!()
@@ -526,6 +689,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
         called.entries.is_empty(),
         "an empty whole answer writes no gap entry"
     );
+    assert_eq!(world.logged(), ["bind", "find", "bind", "find"]);
 }
 
 #[test]
@@ -552,17 +716,11 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         Err(gaps),
         "never the items of a Partial"
     );
-    assert_eq!(called.payloads.len(), 1);
-    let bind = format!(
-        "bind {} {}",
-        hex(world.identity.workspace().scope()),
-        hex(world.identity.principal().scope())
-    );
     assert_eq!(
-        called.payloads[0],
-        format!("retrieval-gap 1\n{bind}\nmemo part\n")
+        called.payloads,
+        [format!("retrieval-gap 1\n{}memo part\n", bind_line(&world))]
     );
-    let [Logged::Bind(sent), ..] = &world.provider.requests()[..] else {
+    let [Logged::Bind(sent), Logged::Find(_)] = &world.provider.requests()[..] else {
         panic!()
     };
     assert_eq!(
@@ -585,6 +743,43 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
     );
 }
 
+#[test]
+fn a_step_that_needs_the_evidence_stops_on_the_gaps() {
+    let world = World::new();
+    let called = world.call(&world.retriever(false), &world.query(&["memo"]));
+    let gathered = called.result.unwrap();
+    let before = (
+        support::snapshot(world.rig.observer()),
+        world.rig.destination.log(),
+    );
+    let version = |text| tod_core::records::ModelVersion::new(text).unwrap();
+    let instructions = tod_core::records::InstructionVersion::new("i-1").unwrap();
+    let policy =
+        tod_core::verbs::ModelPolicy::new(version("m-1"), instructions, b"answer".to_vec(), 64);
+    let limit = tod_core::records::Cost::from_billionths(1);
+    let step = match gathered.whole() {
+        Ok(_) => Some(
+            world
+                .kernel
+                .model_call(&world.lease, world.run, &policy, b"", limit),
+        ),
+        Err(gaps) => {
+            assert_eq!(gaps, &self::gaps(&[("memo", ABSENT)]));
+            None
+        }
+    };
+    assert!(step.is_none(), "the step stops on the gaps");
+    let after = (
+        support::snapshot(world.rig.observer()),
+        world.rig.destination.log(),
+    );
+    assert_eq!(
+        after, before,
+        "no model call, spend row, operation row or send"
+    );
+    assert!(world.rig.ports.model_access().calls().is_empty());
+}
+
 fn hex(scope: tod_core::records::ScopeId) -> String {
     scope
         .to_bytes()
@@ -603,15 +798,21 @@ fn a_stated_lag_is_stale_and_no_key_of_it_is_used() {
         .provider
         .fault(world.identity.workspace(), name("memo"), Fault::Lag);
     let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
-    let gaps = gaps(&[("memo", GapKind::Stale)]);
     assert_eq!(
         called.result,
-        Ok(Gathered::Partial {
-            items: vec![item("notes", &notes)],
-            more: false,
-            gaps
-        })
+        Ok(holding(
+            vec![item("notes", &notes)],
+            &[("memo", GapKind::Stale)]
+        ))
     );
+    assert_eq!(
+        called.payloads,
+        [format!(
+            "retrieval-gap 1\n{}memo stale\n",
+            bind_line(&world)
+        )]
+    );
+    assert_eq!(world.logged(), ["bind", "find"], "no confirming Find");
 }
 
 #[test]
@@ -635,33 +836,32 @@ fn each_failed_cover_and_each_failed_find_gives_its_gap() {
         world.on_call("find", move || provider.restart());
     };
     let reject: Lay = |world| world.wrapper.twist(Twist::RejectFind);
-    let rows: [(Lay, &[(&str, GapKind)]); 5] = [
-        (take, &[("memo", GapKind::Denied)]),
-        (down, &[("memo", OUT)]),
-        (out, &[("memo", OUT), ("notes", OUT)]),
-        (restart, &[("memo", ENDED), ("notes", ENDED)]),
-        (
-            reject,
-            &[("memo", GapKind::Rejected), ("notes", GapKind::Rejected)],
-        ),
+    let rows: [(Lay, GapKind, &str, bool); 5] = [
+        (take, GapKind::Denied, "denied", false),
+        (down, OUT, "unavailable unavailable", false),
+        (out, OUT, "unavailable unavailable", true),
+        (restart, ENDED, "unavailable ended", true),
+        (reject, GapKind::Rejected, "rejected", true),
     ];
-    for (at, (lay, want)) in rows.into_iter().enumerate() {
+    for (at, (lay, kind, words, each)) in rows.into_iter().enumerate() {
         let world = World::new();
         let _ = world.record("memo", "key-1", TOKEN);
         let notes = world.record("notes", "key-2", TOKEN);
         lay(&world);
         let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
-        let items = if want.len() == 1 {
-            vec![item("notes", &notes)]
-        } else {
-            vec![]
-        };
-        let want = Gathered::Partial {
-            items,
-            more: false,
-            gaps: gaps(want),
+        let want = match each {
+            true => lacking(&[("memo", kind), ("notes", kind)]),
+            false => holding(vec![item("notes", &notes)], &[("memo", kind)]),
         };
         assert_eq!(called.result, Ok(want), "row {at}");
+        let lines = match each {
+            true => format!("memo {words}\nnotes {words}\n"),
+            false => format!("memo {words}\n"),
+        };
+        assert_eq!(
+            called.payloads,
+            [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
+        );
         assert_eq!(
             world.logged(),
             ["bind", "find"],
@@ -680,25 +880,24 @@ fn each_failed_cover_and_each_failed_find_gives_its_gap() {
 fn a_reply_that_breaks_its_request_is_dropped_whole_and_its_planted_key_stands_nowhere() {
     let planted = || MemoryKey::new("key-wqpzx").unwrap();
     let revision = || Revision::new("r1").unwrap();
-    let twists = [
-        Twist::AddHit(Hit::Memory(name("memo"), planted(), revision())),
-        Twist::AddHit(Hit::Memory(name("other"), planted(), revision())),
-        Twist::Twice,
-        Twist::FindVersion,
+    let rows = [
+        (
+            Twist::AddHit(Hit::Memory(name("memo"), planted(), revision())),
+            1,
+        ),
+        (
+            Twist::AddHit(Hit::Memory(name("other"), planted(), revision())),
+            8,
+        ),
+        (Twist::Twice, 8),
+        (Twist::FindVersion, 8),
     ];
-    for twist in twists {
+    for (twist, limit) in rows {
         let world = World::new();
         let _ = world.record("memo", "key-1", TOKEN);
         world.wrapper.twist(twist.clone());
-        let limit = if matches!(twist, Twist::AddHit(Hit::Memory(ref source, ..)) if *source == name("memo"))
-        {
-            1
-        } else {
-            8
-        };
-        let query =
-            GatherQuery::new(TOKEN, limit, 10_000, vec![name("memo"), name("refs")], None).unwrap();
-        let called = world.call(&world.on(), &query);
+        let query = GatherQuery::new(TOKEN, limit, 10_000, vec![name("memo"), name("refs")], None);
+        let called = world.call(&world.on(), &query.unwrap());
         assert_eq!(
             called.result,
             Ok(lacking(&[("memo", DROPPED), ("refs", DROPPED)])),
@@ -721,16 +920,13 @@ fn an_asked_source_left_unreported_is_unavailable_while_the_other_keys_are_used(
     let _ = world.record("notes", "key-2", TOKEN);
     world.wrapper.twist(Twist::Unreported(name("notes")));
     let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
-    let gaps = gaps(&[("notes", OUT)]);
     assert_eq!(
         called.result,
-        Ok(Gathered::Partial {
-            items: vec![item("memo", &memo)],
-            more: false,
-            gaps
-        })
+        Ok(holding(vec![item("memo", &memo)], &[("notes", OUT)])),
+        "no key of notes"
     );
     assert_eq!(world.wrapper.fired(), [Twist::Unreported(name("notes"))]);
+    assert_eq!(world.logged(), ["bind", "find"]);
 }
 
 #[test]
@@ -758,15 +954,7 @@ fn two_principals_of_one_workspace_get_their_own_keys() {
         "a child scope in the root's compartment"
     );
     let own = world.record("memo", "key-pqxzv", TOKEN);
-    let entry = tod_core::ports::retrieval::Entry {
-        workspace: principal.workspace(),
-        source: name("memo"),
-        key: MemoryKey::new("key-zvxqp").unwrap(),
-        content: tod_core::ports::retrieval::Content::new(TOKEN.as_bytes().to_vec()),
-        readers: BTreeSet::from([principal.principal()]),
-        provenance: tod_core::ports::retrieval::Provenance::new("/srv/notes").unwrap(),
-    };
-    let theirs = (entry.key.clone(), world.provider.record(entry));
+    let theirs = world.record_as(principal, "memo", "key-zvxqp", TOKEN);
     let retriever = world.on();
     let first = world.call(&retriever, &world.query(&["memo"])).result;
     assert_eq!(
@@ -776,7 +964,9 @@ fn two_principals_of_one_workspace_get_their_own_keys() {
             more: false
         })
     );
-    let other = retriever.gather(&world.kernel, &second, run, &world.query(&["memo"]));
+    let other = world
+        .call_as(&retriever, &second, run, &world.query(&["memo"]))
+        .result;
     assert_eq!(
         other,
         Ok(Gathered::Whole {
@@ -784,14 +974,15 @@ fn two_principals_of_one_workspace_get_their_own_keys() {
             more: false
         })
     );
+    let bound = |logged| match logged {
+        Logged::Bind(bind) => Some(bind.identity),
+        _ => None,
+    };
     let binds: Vec<_> = world
         .provider
         .requests()
         .into_iter()
-        .filter_map(|logged| match logged {
-            Logged::Bind(bind) => Some(bind.identity),
-            _ => None,
-        })
+        .filter_map(bound)
         .collect();
     assert_eq!(
         binds,
@@ -824,6 +1015,16 @@ fn a_query_is_built_inside_its_bounds_or_not_at_all() {
     assert!(
         !built("q", 8, 10_000, vec![name("memo"), name("memo")]),
         "a source named twice"
+    );
+    for spaced in ["two words", "line\nfeed", "tab\tbed"] {
+        assert!(
+            !built("q", 8, 10_000, vec![name(spaced)]),
+            "{spaced:?} would break a payload line"
+        );
+    }
+    assert!(
+        built("q", 8, 10_000, vec![name("memo"), name("notes")]),
+        "two sources"
     );
 }
 
@@ -955,7 +1156,9 @@ fn no_product_code_calls_enable() {
     }
     assert!(sources.len() > 100, "the crates' sources are read");
     assert!(
-        sources.iter().all(|text| !text.contains(".enable()")),
+        sources
+            .iter()
+            .all(|text| !text.contains(".enable(") && !text.contains("::enable(")),
         "no source under src/ calls enable"
     );
 }

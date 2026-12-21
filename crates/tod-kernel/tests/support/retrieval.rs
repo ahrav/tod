@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex};
 use tod_core::identity::Identity;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::{Record, Versioned};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, Binding, BindingId, Content, Entry, FindAnswer, FindRequest, Hit,
     InMemoryRetrieval, Logged, MemoryKey, Offer, Provenance, ReadAnswer, ReadRequest, Refusal,
     Reply, Retrieval, Revision, SourceName, VERSION,
 };
-use tod_core::records::{CompartmentId, ContentHash, Key, PayloadRef, RunId, TraceEntry, WorkerId};
-use tod_core::verbs::{LEASE_TERM_MS, Lease};
+use tod_core::records::{
+    CompartmentId, ContentHash, Key, PayloadRef, RunId, Timestamp, TraceEntry, WorkerId,
+};
+use tod_core::verbs::Lease;
 use tod_kernel::{GatherQuery, Gathered, Kernel, KernelError, Retention, Retriever};
 
 use super::support::{Hooked, Rig, locked, snapshot};
@@ -85,9 +87,7 @@ impl Wrapper {
                 EarlierBind | OtherIdentity(_) | OtherVersion | Refuse(_)
             )
         };
-        let twist = held.twist.take_if(|twist| on_bind(twist) == bind)?;
-        held.fired.push(twist.clone());
-        Some(twist)
+        held.twist.take_if(|twist| on_bind(twist) == bind)
     }
 }
 
@@ -113,15 +113,21 @@ impl Retrieval for Wrapper {
             held.binding = binding;
             held.bind.replace(reply.clone())
         };
-        let answer = match self.take(true) {
-            None => return reply,
-            Some(Twist::EarlierBind) => return earlier.expect("a Bind ahead of this one"),
-            Some(Twist::OtherIdentity(other)) => BindAnswer::Bound(offer(request, other, VERSION)),
-            Some(Twist::OtherVersion) => BindAnswer::Bound(offer(request, request.identity, 2)),
-            Some(Twist::Refuse(refusal)) => BindAnswer::Refused(refusal),
-            Some(twist) => unreachable!("{twist:?} twists a Find"),
+        let Some(twist) = self.take(true) else {
+            return reply;
         };
-        Reply::bind(request.call.id, answer)
+        let answer = match &twist {
+            Twist::EarlierBind => None,
+            Twist::OtherIdentity(other) => Some(BindAnswer::Bound(offer(request, *other, VERSION))),
+            Twist::OtherVersion => Some(BindAnswer::Bound(offer(request, request.identity, 2))),
+            Twist::Refuse(refusal) => Some(BindAnswer::Refused(refusal.clone())),
+            twist => unreachable!("{twist:?} twists a Find"),
+        };
+        locked(&self.held).fired.push(twist);
+        match answer {
+            Some(answer) => Reply::bind(request.call.id, answer),
+            None => earlier.expect("a Bind ahead of this one"),
+        }
     }
 
     fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
@@ -135,22 +141,20 @@ impl Retrieval for Wrapper {
         let mut version = VERSION;
         let reject = twist == Twist::RejectFind;
         if let FindAnswer::Found(found) = &mut answer {
-            match twist {
+            match &twist {
                 Twist::FindVersion => version = 2,
-                Twist::AddHit(hit) => found.hits.push(hit),
+                Twist::AddHit(hit) => found.hits.push(hit.clone()),
                 Twist::Twice => found.hits.push(found.hits[0].clone()),
-                Twist::Unreported(source) => {
-                    found.covers.remove(&source);
-                    found
-                        .hits
-                        .retain(|hit| !matches!(hit, Hit::Memory(held, ..) if *held == source));
-                }
+                Twist::Unreported(source) => drop(found.covers.remove(source)),
                 _ => {}
             }
+        } else {
+            assert!(reject, "{twist:?} changes a Found answer");
         }
         if reject {
             answer = FindAnswer::Rejected;
         }
+        locked(&self.held).fired.push(twist);
         Reply::served(request.call.id, request.binding.clone(), version, answer)
     }
 
@@ -193,6 +197,7 @@ pub struct World {
     pub lease: Lease,
     pub run: RunId,
     pub identity: Identity,
+    started: Arc<Mutex<Option<Vec<Versioned>>>>,
     handed: Arc<Mutex<Option<Vec<Versioned>>>>,
     read: Result<Record, KernelError>,
 }
@@ -223,7 +228,7 @@ impl World {
             inner: provider.clone(),
             held,
         });
-        let handed = Arc::default();
+        let (started, handed) = (Arc::default(), Arc::default());
         let read = kernel.read(lease.task, &Key::Scope(rig.scope));
         Self {
             rig,
@@ -236,6 +241,7 @@ impl World {
             lease,
             run,
             identity,
+            started,
             handed,
             read,
         }
@@ -258,25 +264,38 @@ impl World {
     }
 
     pub fn record(&self, source: &str, key: &str, text: &str) -> (MemoryKey, Revision) {
+        self.record_as(self.identity, source, key, text)
+    }
+
+    pub fn record_as(
+        &self,
+        reader: Identity,
+        source: &str,
+        key: &str,
+        text: &str,
+    ) -> (MemoryKey, Revision) {
         let key = MemoryKey::new(key).unwrap();
         let entry = Entry {
-            workspace: self.identity.workspace(),
+            workspace: reader.workspace(),
             source: name(source),
             key: key.clone(),
             content: Content::new(text.as_bytes().to_vec()),
-            readers: BTreeSet::from([self.identity.principal()]),
+            readers: BTreeSet::from([reader.principal()]),
             provenance: Provenance::new("/srv/notes").unwrap(),
         };
         (key, self.provider.record(entry))
     }
 
     pub fn logged(&self) -> Vec<&'static str> {
-        let word = |logged: &Logged| match logged {
-            Logged::Bind(_) => "bind",
-            Logged::Find(_) => "find",
-            Logged::Read(_) => "read",
-        };
         self.provider.requests().iter().map(word).collect()
+    }
+}
+
+fn word(logged: &Logged) -> &'static str {
+    match logged {
+        Logged::Bind(_) => "bind",
+        Logged::Find(_) => "find",
+        Logged::Read(_) => "read",
     }
 }
 
@@ -286,12 +305,7 @@ impl World {
         let step = Mutex::new(Some(step));
         let ran = move || {
             let last = provider.upgrade().and_then(|held| held.requests().pop());
-            let named = match last {
-                Some(Logged::Bind(_)) => "bind",
-                Some(Logged::Find(_)) => "find",
-                _ => "read",
-            };
-            if named == operation
+            if last.as_ref().map(word) == Some(operation)
                 && let Some(step) = locked(&step).take()
             {
                 step();
@@ -302,29 +316,53 @@ impl World {
 
     pub fn take_lease(&self) -> impl FnOnce() + Send + 'static {
         let (store, other, task) = (self.rig.worker_store(), self.other.clone(), self.lease.task);
-        let hand = self.hand();
+        let (start, hand) = (self.start(), self.hand());
         move || {
-            store.advance(LEASE_TERM_MS + 1);
+            start();
+            let row = store.get(&Key::Task(task)).unwrap().unwrap();
+            let Record::Task(held) = row.into_record() else {
+                panic!("a task row")
+            };
+            let expiry = held.lease_expires_at.expect("a leased task");
+            store.set(Timestamp::from_millis(expiry.as_millis() + 1));
             other.claim(task).unwrap();
             hand();
         }
     }
 
     pub fn cancel(&self) -> impl FnOnce() + Send + 'static {
-        let (other, task, hand) = (self.other.clone(), self.lease.task, self.hand());
+        let (other, task) = (self.other.clone(), self.lease.task);
+        let (start, hand) = (self.start(), self.hand());
         move || {
+            start();
             other.cancel_task(task).unwrap();
             hand();
         }
     }
 
-    pub fn hand(&self) -> impl Fn() + Send + Sync + 'static {
+    fn start(&self) -> impl Fn() + Send + Sync + 'static {
+        let (store, started) = (self.rig.worker_store(), self.started.clone());
+        move || *locked(&started) = Some(snapshot(&store))
+    }
+
+    fn hand(&self) -> impl Fn() + Send + Sync + 'static {
         let (store, handed) = (self.rig.worker_store(), self.handed.clone());
         move || *locked(&handed) = Some(snapshot(&store))
     }
 
     #[track_caller]
     pub fn call(&self, retriever: &Retriever, query: &GatherQuery) -> Called {
+        self.call_as(retriever, &self.lease, self.run, query)
+    }
+
+    #[track_caller]
+    pub fn call_as(
+        &self,
+        retriever: &Retriever,
+        lease: &Lease,
+        run: RunId,
+        query: &GatherQuery,
+    ) -> Called {
         let apart = |rows: &[Versioned]| {
             let kept = rows
                 .iter()
@@ -334,8 +372,11 @@ impl World {
         let before = snapshot(self.rig.observer());
         let from = locked(&self.blobs.puts).len();
         let (models, sends) = (self.models(), self.rig.destination.log());
-        let result = retriever.gather(&self.kernel, &self.lease, self.run, query);
+        let result = retriever.gather(&self.kernel, lease, run, query);
         let after = snapshot(self.rig.observer());
+        if let Some(started) = locked(&self.started).take() {
+            assert_eq!(started, before, "the call writes nothing ahead of the hook");
+        }
         let before = locked(&self.handed).take().unwrap_or(before);
         let rule = "a call writes trace entries alone";
         assert_eq!(apart(&after), apart(&before), "{rule}");
@@ -358,11 +399,23 @@ impl World {
             "one gap entry for each Partial"
         );
         let puts = locked(&self.blobs.puts)[from..].to_vec();
-        let task = self.rig.task(self.lease.task).0;
-        for (compartment, _) in &puts {
+        if result.is_ok() {
+            assert_eq!(
+                puts.len(),
+                entries.len(),
+                "the blob puts are the payloads alone"
+            );
+        }
+        let task = self.rig.task(lease.task).0;
+        for (compartment, bytes) in &puts {
             assert_eq!(
                 *compartment, task.compartment,
                 "a payload stands in the task's compartment"
+            );
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                !text.contains(TOKEN) && !text.contains("/srv/"),
+                "no query text or provenance"
             );
         }
         let payloads = entries.iter().map(|entry| {
@@ -372,10 +425,8 @@ impl World {
             let bytes = puts
                 .iter()
                 .find(named)
-                .expect("the entry's payload was put")
-                .1
-                .clone();
-            String::from_utf8(bytes).unwrap()
+                .expect("the entry's payload was put");
+            String::from_utf8(bytes.1.clone()).unwrap()
         });
         let payloads = payloads.collect();
         Called {

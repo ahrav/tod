@@ -13,7 +13,8 @@ entry of the call's run, written through the trace module's public host call `Ke
 context of the lease's task: its id, the run, the task's scope and compartment and a cost of zero. Its cause is
 unrecorded and its write carries no fence. No receipt's and no error's cause path passes through it: a caller
 finds a gap entry by the run's trace, and `Partial` carries no id of it. A `Whole` result and an error write no
-entry. Where that write fails, the call returns the kernel's error and no result: a refused put of the payload
+entry, but for an `OutcomeUnknown` from the entry's own commit, after which the entry may stand; a retried call
+then writes a second one (L16). Where that write fails, the call returns the kernel's error and no result: a refused put of the payload
 returns `KernelError::Trace`, and a worker clock past what an id holds returns
 `KernelError::Trace(TraceError::IdUnavailable)` after the payload's blob was put. The same clock gives no request
 id, so such a call sends no request and each source it reached holds `Rejected`.
