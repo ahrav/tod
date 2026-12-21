@@ -164,6 +164,10 @@ L1 to L9 are the places where a restriction cannot be held in this increment, an
 | L9 | the list and its declarations are one process's state: a second process with another list reads under another declaration. Registration is trusted: one adapter registered under two ids, or in two lists, answers under each registration's own declaration, and the guarantee of the one function holds for an answer read through one registration | a declaration in a stored record that every worker reads |
 | L22 | content kept while a connection was declared `Durable` stays at rest where a later list declares it otherwise | a declaration in a stored record (L9) |
 
+A record of another kind under the connection's key that the gate denies ends the read in `HostRefusal::Gate`, and one
+the gate returns ends it in `KernelError::Unavailable`, since the module reads a row's kind only from a record the gate
+returns; in both answers no connector is called and the source read puts no blob and commits no note.
+
 ## Doc comments that stand here
 
 The worker's comment check judges each doc comment, and these sentences stand here in place of the ones it refused:
