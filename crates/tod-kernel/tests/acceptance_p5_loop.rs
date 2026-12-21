@@ -7445,6 +7445,24 @@ mod acceptance {
             }
 
             #[test]
+            fn a_later_round_s_claim_that_ends_with_no_grant_ends_the_pass() {
+                use PassKind::{Claimed, Idle};
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 30);
+                push(&fx, "new", 1);
+                push(&fx, "seen", 40);
+                *locked(&fx.clocked.fail_due) = Some(3);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "30 repeats, a new key and 40 repeats, a failed read of the second round's claimable page";
+                assert_eq!(read, (2, 60, Idle, 2, 1), "{what}");
+                let armed = *locked(&fx.clocked.fail_due);
+                assert_eq!(armed, None, "{what}: the failure fired");
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (1, 11, Claimed, 1, 1), "{what}: the next pass");
+            }
+
+            #[test]
             fn a_pass_counts_the_bound_from_its_own_reading_across_two_moves_of_the_clock() {
                 use PassKind::{Claimed, Idle};
                 let bound = LEASE_TERM_MS / 6;
