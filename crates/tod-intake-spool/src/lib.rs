@@ -186,12 +186,17 @@ struct Indexed {
     lowered: bool,
     faulted: bool,
     gate: Option<std::thread::ThreadId>,
+    sole: Option<File>,
 }
 
 impl Indexed {
     fn meets(&mut self, error: &rusqlite::Error) -> bool {
         self.faulted |= self.lowered && code(error) & 0xff == rusqlite::ffi::SQLITE_IOERR;
         self.faulted
+    }
+
+    fn owned(&mut self) -> bool {
+        self.sole.is_some()
     }
 }
 
@@ -275,6 +280,13 @@ impl Drop for IntakeSpool {
     fn drop(&mut self) {
         drop(self.lock());
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lock {
+    Kept,
+    Shared,
+    Sole,
 }
 
 impl std::fmt::Debug for IntakeSpool {
@@ -557,6 +569,20 @@ impl IntakeSpool {
         Self::enter(dir, connect, |dir: &Path| File::open(dir), &File::sync_all)
     }
 
+    pub fn open_sole(dir: &Path) -> Result<Self, OpenError> {
+        let (hold, now) = (|dir: &Path| File::open(dir), std::time::Instant::now);
+        let sync = &File::sync_all;
+        Self::enter_as(true, dir, connect, hold, sync, now, sleep_to_retry)
+    }
+
+    /// Dropping `create`'s handle releases `dir`'s advisory lock before `open_sole` tries to acquire it. Where
+    /// another opener still holds the lock when retries end, `create_sole` returns `open_sole`'s error and the new
+    /// spool stays in place.
+    pub fn create_sole(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
+        drop(Self::create(dir, now)?);
+        Self::open_sole(dir)
+    }
+
     /// `enter` runs `open` with the functions that open the kept connection, open the directory's handle and
     /// sync that handle as arguments, so the unit tests reach each step.
     fn enter(
@@ -577,6 +603,18 @@ impl IntakeSpool {
 
     /// `retry` receives the shared elapsed-time clock and the error to return if it declines another attempt.
     fn enter_then(
+        dir: &Path,
+        connect: impl Fn(&Path) -> Result<Connection, OpenError>,
+        hold: impl FnOnce(&Path) -> std::io::Result<File>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+        now: impl Fn() -> std::time::Instant,
+        retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
+    ) -> Result<Self, OpenError> {
+        Self::enter_as(false, dir, connect, hold, sync, now, retry)
+    }
+
+    fn enter_as(
+        sole: bool,
         dir: &Path,
         connect: impl Fn(&Path) -> Result<Connection, OpenError>,
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
@@ -613,7 +651,7 @@ impl IntakeSpool {
             // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
-                Err(TryLockError::WouldBlock) if !gated => None,
+                Err(TryLockError::WouldBlock) if sole || !gated => None,
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
                     Ok(()) => Some(false),
                     Err(TryLockError::WouldBlock) => None,
@@ -637,8 +675,13 @@ impl IntakeSpool {
                             None => (Owed::Made, None),
                         };
                         let mut live = Some(live);
+                        let lock = match (sole, gated) {
+                            (true, _) => Lock::Sole,
+                            (false, true) => Lock::Shared,
+                            (false, false) => Lock::Kept,
+                        };
                         let opened = kept(&connect, &path, user).and_then(|kept| {
-                            Self::admit(kept, &path, &mut live, Some(base), sync, gated, owed)
+                            Self::admit_as(kept, &path, &mut live, Some(base), sync, lock, owed)
                         });
                         match opened {
                             Err(error) => {
@@ -681,6 +724,11 @@ impl IntakeSpool {
                     }
                     Err(error) => return Err(error),
                 }
+            } else if gated
+                && let Some(_owner) = Share::take(&path).filter(|share| share.with(Indexed::owned))
+                && let Some(kept) = joined(&connect, &path, user)?
+            {
+                return Self::admit(kept, &path, &mut None, None, sync, true, Owed::Nothing);
             }
             if !retry(&elapsed, &answer) {
                 return Err(answer);
@@ -712,6 +760,19 @@ impl IntakeSpool {
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
+        owed: Owed,
+    ) -> Result<Self, OpenError> {
+        let lock = if share { Lock::Shared } else { Lock::Kept };
+        Self::admit_as(connection, path, held, expected, sync, lock, owed)
+    }
+
+    fn admit_as(
+        connection: Connection,
+        path: &Path,
+        held: &mut Option<File>,
+        expected: Option<i64>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+        lock: Lock,
         owed: Owed,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
@@ -772,7 +833,7 @@ impl IntakeSpool {
                 owed,
                 sync,
             )?;
-            if share {
+            if lock == Lock::Shared {
                 let started = std::time::Instant::now();
                 let shared = until(|| started.elapsed(), || live.try_lock_shared());
                 connection.live = held.take();
@@ -787,6 +848,9 @@ impl IntakeSpool {
         connection
             .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
             .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
+        if lock == Lock::Sole {
+            connection.file(|entry| entry.sole = entry.sole.take().or(held.take()));
+        }
         connection
             .set_db_config(HOLD, false)
             .map_err(OpenError::engine(HOLD_STEP))?;
