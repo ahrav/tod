@@ -63,6 +63,30 @@ engine's first call of the handler in that step of its statement; at the bound t
 which the measurement read as 0.20 in 100 of a processor against 0.02 under the engine's timeout. An adopted
 connection keeps its caller's timeout. No public item, port, statement, write or sync changes.
 
+## A limit: a compile under a held lock
+
+The engine also sets the count to 0 at each checkpoint call and inside the compile of a `PRAGMA`, ahead of that
+compile's schema read. A compile of any other statement reads the count that the last step left. A busy lock met in
+such a compile is judged against the clock of the handle's last wait, and behind a wait that gave up it answers busy
+at once.
+
+On an own connection of either store the first statement behind the installation is a `PRAGMA`: `synchronous` in the
+record store, and `mmap_size` and then `synchronous` in the blob store. The compile of `synchronous` reads the
+schema and waits under the handler from a count of 0. Behind it the connection holds the main file's shared lock for
+its life, so no connection takes the lock that blocks a read, and both stores refuse a file outside the write-ahead
+log.
+
+The probe of #451 read these rows, one run each. Beside a further connection that held the main file's exclusive
+lock for 200 ms, `SqliteStore::open` answered `Ok` in 206.1 ms; beside one that kept the lock, it answered `Failed`
+at the step `set synchronous to FULL` in 5,000.8 ms. The blob store's lazy open read 202.2 ms and 5,000.9 ms. On a
+rollback-journal file with two raw connections and `store::poll` at 300 ms, the first compile of a `SELECT` behind a
+`BEGIN IMMEDIATE` that gave up answered busy in 0.024 ms under an exclusive lock, and the same compile again in
+300.1 ms.
+
+Two changes would reach the limit: one that puts a statement other than a `PRAGMA` first on an own connection, and
+one that lets a store serve a rollback-journal file. The probe did not try a recovery of the index by another
+connection while a handle is open.
+
 ## What was weighed
 
 The engine's timeout sleeps by a table of rising pauses, up to 100 ms at a time, and answers busy once its sleeps
