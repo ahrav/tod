@@ -461,15 +461,15 @@ mod tests {
     use tod_core::records::{EventId, OperationId, WaitState};
 
     use super::fixture::{
-        PARK_DEADLINE, Windowed, another, before_calls, claims, methods_since, operation_at, park,
-        park_step, past, planned, send_request, starts, step_and_dispatch, step_to,
+        PARK_DEADLINE, another, before_calls, claims, methods_since, operation_at, park, park_step,
+        past, planned, send_request, starts, step_and_dispatch, step_to,
     };
     use super::{
         Class, Did, FINISH_TOO_LARGE, FINISH_UNPROVEN, RowState, attempt, claim, classify, fenced,
         finish, finish_class, rows, step_verb, windowed,
     };
-    use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, Method, Outcome, SlotId, Stage, Verb, Window};
+    use crate::ports::scripted::{Scripted, Seen};
+    use crate::ports::{Call, Engine, Grant, Method, Outcome, Probe, SlotId, Stage, Verb, Window};
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::seed::below;
@@ -2047,6 +2047,60 @@ mod tests {
         assert_eq!(lost, Ok(Class::Refused));
     }
 
+    #[derive(Clone, Copy)]
+    struct StagedWindow(Stage, Option<Window>);
+
+    impl From<Option<Window>> for StagedWindow {
+        fn from(window: Option<Window>) -> Self {
+            Self(Stage::Protected, window)
+        }
+    }
+
+    struct Windowed<W> {
+        inner: std::sync::Arc<Scripted>,
+        slot: SlotId,
+        window: W,
+    }
+
+    impl<W: Copy + Into<StagedWindow> + Send + Sync> Engine for Windowed<W> {
+        fn before(&self, slot: SlotId, call: &Call) -> Grant {
+            self.inner.before(slot, call)
+        }
+
+        fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
+            self.inner.after(slot, call, outcome);
+        }
+
+        fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>) {
+            self.inner.start(slot, verb, lease);
+        }
+
+        fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
+            self.inner.end(slot, verb, probe);
+        }
+
+        fn local(&self, slot: SlotId) -> bool {
+            self.inner.local(slot)
+        }
+
+        fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+            let StagedWindow(held_stage, window) = self.window.into();
+            window.filter(|_| slot == self.slot && stage == held_stage)
+        }
+    }
+
+    pub(super) fn windowed_rig(ladder: usize, stage: Stage, window: Option<Window>) -> Rig {
+        let mut laddered = fixture();
+        laddered.ladders = vec![ladder];
+        let mut rig = rig_with(laddered);
+        rig.shared.engine = std::sync::Arc::new(Windowed {
+            inner: std::sync::Arc::clone(&rig.engine),
+            slot: A,
+            window: StagedWindow(stage, window),
+        });
+        rig
+    }
+
     fn finding_work(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId) {
         let world = &rig.shared.world;
         let kind = EventKind::new("request").expect("a valid label");
@@ -2086,7 +2140,6 @@ mod tests {
                 inner: std::sync::Arc::clone(&rig.engine),
                 slot: windowed,
                 window: held,
-                stage: Stage::Protected,
             });
             let (mut slot, mut other) = (rig.slot(A, 0), rig.slot(B, 0));
             let (work, task) = finding_work(&rig, &mut slot);
@@ -2134,15 +2187,7 @@ mod tests {
             (62, Stage::Size, window(true, false), Ok(Did::Acted), 0),
         ];
         for (depth, stage, held, answer, counted) in rows {
-            let mut laddered = fixture();
-            laddered.ladders = vec![depth - 2];
-            let mut rig = rig_with(laddered);
-            rig.shared.engine = std::sync::Arc::new(Windowed {
-                inner: std::sync::Arc::clone(&rig.engine),
-                slot: A,
-                window: held,
-                stage,
-            });
+            let rig = windowed_rig(depth - 2, stage, held);
             let mut slot = rig.slot(A, 0);
             let (work, task) = finding_work(&rig, &mut slot);
             claim(&mut slot, &work).expect("a claim");

@@ -759,13 +759,13 @@ mod tests {
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::roles::fixture::{
-        Windowed, another, before_calls, methods_since, past, planned, row_event, starts,
-        step_and_dispatch, step_to,
+        another, before_calls, methods_since, past, planned, row_event, starts, step_and_dispatch,
+        step_to,
     };
+    use crate::roles::tests::windowed_rig;
     use crate::scenarios::tasks::{I2, I2_SHAPE};
     use crate::world::World;
     use crate::world::testing::{A, B, Rig, START, arrival, rig, source, to};
-    use crate::world::testing::{fixture, rig_with};
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
@@ -1482,21 +1482,9 @@ mod tests {
             (Stage::Size, window(true, true), Ok(Did::Acted), 1),
             (Stage::Protected, window(true, false), Ok(Did::Acted), 1),
         ];
-        let windowed = |stage, held| {
-            let mut laddered = fixture();
-            laddered.ladders = vec![59];
-            let mut rig = rig_with(laddered);
-            rig.shared.engine = Arc::new(Windowed {
-                inner: Arc::clone(&rig.engine),
-                slot: A,
-                window: held,
-                stage,
-            });
-            rig
-        };
         for (stage, held, answer, counted) in rows {
             let label = format!("the window {held:?} of {stage:?}");
-            let rig = windowed(stage, held);
+            let rig = windowed_rig(59, stage, held);
             let world = Arc::clone(&rig.shared.world);
             let mut slot = rig.slot(A, 0);
             let row = Row::new(delivery(0, 0), RowKind::Effect(destination(0)));
@@ -1520,7 +1508,7 @@ mod tests {
             let event = snapshot.events().next().expect("the stored event");
             assert_eq!(event.task, None, "a bind under {label}");
             rig.engine.release();
-            let rig = windowed(stage, held);
+            let rig = windowed_rig(59, stage, held);
             let world = Arc::clone(&rig.shared.world);
             let mut slot = rig.slot(A, 0);
             let (planned, task) = another(&rig, &mut slot, "t0r0", 0);

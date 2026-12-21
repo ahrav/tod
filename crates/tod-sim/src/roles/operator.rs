@@ -337,6 +337,7 @@ impl Role for Operator {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
@@ -735,15 +736,30 @@ mod tests {
     }
 
     fn depth(world: &World) -> usize {
-        let (mut next, mut count) = (Some(own_scope(world)), 0);
+        let mut next = Some(own_scope(world));
+        let mut seen = BTreeSet::new();
         while let Some(id) = next {
+            assert!(seen.insert(id), "cycle in ladder depth at {id:?}");
             let Some(Record::Scope(held)) = world.read(&Key::Scope(id)) else {
                 panic!("a stored scope");
             };
             next = held.parent;
-            count += 1;
         }
-        count
+        seen.len()
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle in ladder depth")]
+    fn depth_detects_a_cycle_between_ladder_rungs() {
+        let rig = rig_with(laddered(&[2]));
+        let world = &rig.shared.world;
+        let mut slot = rig.slot(A, 0);
+        let rungs = &world.ladders()[0];
+        let top = Form::Hang(rungs[0]);
+        assert!(Operator::put(&mut slot, own_scope(world), top, &[]));
+        assert!(Operator::put(&mut slot, rungs[1], top, &[]));
+        rig.engine.release();
+        depth(world);
     }
 
     fn root_of(world: &World) -> ScopeId {
