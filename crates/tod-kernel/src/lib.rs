@@ -53,6 +53,8 @@ mod ledger;
 mod model;
 mod operator;
 mod queue;
+#[cfg(feature = "retrieval")]
+mod retrieval;
 mod router;
 mod spend;
 mod tasks;
@@ -65,6 +67,8 @@ pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worke
 
 pub use intake::{INTAKE_CONNECTION, intake_connection};
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
+#[cfg(feature = "retrieval")]
+pub use retrieval::{Gap, GapKind, GatherQuery, Gathered, Item, Reason, Retention, Retriever};
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
 /// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.

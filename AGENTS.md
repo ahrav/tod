@@ -27,6 +27,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   run of that form is no verdict on such a case.
 - `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
   descriptor check, whose feature no default build of `tod` holds
+- `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
+  consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`
 - the deterministic simulation's seed run, `cargo run --release --locked --bin tod-sim -- --seeds sim/seeds.txt`
 
