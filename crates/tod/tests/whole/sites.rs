@@ -31,6 +31,7 @@ use crate::hold::{HoldRule, commit_under_hold};
 use crate::pace::Tally;
 
 pub const ONE_A_READ: &str = "TOD_WHOLE_ONE_A_READ";
+const PROBE_US: &str = "TOD_WHOLE_PROBE_US";
 
 pub struct Sites {
     /// `true` from a commit whose one put is a source cursor to the next commit.
@@ -428,6 +429,14 @@ impl Sandbox for Sited<dyn Sandbox> {
     }
 
     fn probe(&self, handle: ResourceHandle) -> Presence {
+        static WAIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let wait = WAIT.get_or_init(|| {
+            let set = std::env::var(PROBE_US).ok();
+            set.and_then(|text| text.parse().ok())
+        });
+        if let Some(micros) = wait {
+            std::thread::sleep(std::time::Duration::from_micros(*micros));
+        }
         self.inner.probe(handle)
     }
 }
