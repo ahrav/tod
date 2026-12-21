@@ -250,6 +250,9 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
         assert_eq!(*counted, expected, "the run counters of {sql}");
     }
     let commits = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let catalog =
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+    assert_eq!(runs.get(catalog).map(Vec::as_slice), Some(&[1, 2][..]));
     let both = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     for (sql, uses) in COMMIT_READS.into_iter().zip([&both[..], &commits[..]]) {
         let counted = runs.get(sql).map(Vec::as_slice);
