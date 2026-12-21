@@ -1059,11 +1059,18 @@ fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
         Snapshot::new(START, rows, Vec::new(), Vec::new())
     };
     let verb = Verb::RegisterWait(correlation());
-    let mut sought = Sought::open(&Lease::new(id, token, START), &verb, &view(None));
+    let lease = Lease::new(id, token, START);
+    let mut sought = Sought::open(&lease, &verb, &view(None));
     assert_eq!((sought.last, sought.fresh), (None, None));
     let (open, done) = (
         Some(Found::Stored(WaitState::Open)),
         Some(Found::Stored(WaitState::Completed)),
+    );
+    let opened = Sought::open(&lease, &verb, &view(Some(WaitState::Open)));
+    assert_eq!(
+        (opened.last, opened.fresh),
+        (open, open),
+        "an open takes the answer"
     );
     sought.take(&view(Some(WaitState::Open)));
     assert_eq!(
@@ -1092,26 +1099,33 @@ fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
     sought.take(&view(Some(WaitState::Open)));
     sought.read(empty());
     assert_eq!(sought.fresh, None, "the empty page asked again");
+    sought.take(&view(Some(WaitState::Completed)));
+    sought.read(Reading {
+        asked: Asked::Open(id, None),
+        rows: Vec::new(),
+    });
+    assert_eq!(sought.fresh, done, "an empty page of another ask");
 }
 
-#[test]
-fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
-    use tod_core::message::OWNER;
-    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-    use tod_core::records::{DestinationId, EffectKind, OperationState};
-    use tod_core::verbs::EffectRequest;
-    use tod_kernel::{DenialKind, KernelError};
+type Dispatched = (
+    Result<tod_core::records::OperationState, tod_kernel::KernelError>,
+    Option<Option<crate::ports::Found>>,
+    Result<(), Failure>,
+);
 
-    use crate::ports::Found;
+/// The role takes one action per step under the lease for the first arrival's task. The host grants publish
+/// authority for `to` throughout the task's scope chain.
+fn dispatched_behind(
+    to: tod_core::records::DestinationId,
+    edit: fn(&crate::slot::SlotContext, &tod_core::verbs::Lease, tod_core::records::OperationId),
+) -> (Report, Option<Dispatched>) {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::EffectKind;
+    use tod_core::verbs::EffectRequest;
+
     use crate::roles::settled;
-    type Seen = (
-        Result<OperationState, KernelError>,
-        Option<Option<Found>>,
-        Result<(), Failure>,
-    );
-    let seen: Arc<Mutex<Option<Seen>>> = Arc::default();
+    let seen: Arc<Mutex<Option<Dispatched>>> = Arc::default();
     let sink = Arc::clone(&seen);
-    let owner = DestinationId::new(OWNER).expect("the owner's destination");
     let (mut acts, mut sent) = (0, None);
     let role = holder(move |ctx, _, lease| {
         acts += 1;
@@ -1125,7 +1139,7 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
                         (held.version(), held.into_record())
                 {
                     next = scope.parent;
-                    scope.authority = scope.authority.with_publish(owner.clone());
+                    scope.authority = scope.authority.with_publish(to.clone());
                     grant = grant.put(Record::Scope(scope), Expect::Version(version));
                 }
                 let store = ctx.world().host().record_store();
@@ -1134,8 +1148,8 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
             }
             2 => {
                 let kind = EffectKind::new("send").expect("a valid label");
-                let request = EffectRequest::new(kind, owner.clone(), b"hello".to_vec());
-                let verb = Verb::RequestEffect(owner.clone());
+                let request = EffectRequest::new(kind, to.clone(), b"hello".to_vec());
+                let verb = Verb::RequestEffect(to.clone());
                 let stored = ctx.call(verb, Some(&lease), |kernel| {
                     kernel.request_effect(&lease, request)
                 });
@@ -1143,18 +1157,7 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
                 Some(Ok(None))
             }
             3 => {
-                let held = ctx.world().stored(&Key::Operation(sent?))?;
-                let version = held.version();
-                let Record::Operation(mut operation) = held.into_record() else {
-                    return None;
-                };
-                let blobs = ctx.world().host().ports().blob_store;
-                let swapped = blobs.put(operation.compartment, b"no header");
-                operation.payload_hash = swapped.expect("the blob is stored");
-                let swap =
-                    Transaction::new().put(Record::Operation(operation), Expect::Version(version));
-                let store = ctx.world().host().record_store();
-                store.commit(swap).expect("the swap commits");
+                edit(ctx, &lease, sent?);
                 Some(Ok(None))
             }
             4 => {
@@ -1175,16 +1178,78 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
             _ => None,
         }
     });
-    let scenario = calm(scenario(vec![vec![pump(), role]], one_arrival()));
-    let report = run(scenario, CASE, 0, Oracle::On);
-    assert_eq!(
-        report.failure,
-        None,
-        "{}",
-        report.failure_text().unwrap_or_default()
+    let report = run(
+        calm(scenario(vec![vec![pump(), role]], one_arrival())),
+        CASE,
+        0,
+        Oracle::On,
     );
-    let (answer, watched, judged) = hold(&seen, "seen").take().expect("the role dispatched");
+    let seen = hold(&seen, "seen").take();
+    (report, seen)
+}
+
+/// `host_put` applies `edit` to the row at `key` and writes it through the unwrapped host handle, using the stored
+/// version as the write precondition.
+fn host_put(
+    ctx: &crate::slot::SlotContext,
+    key: &Key,
+    edit: impl FnOnce(&mut tod_core::ports::record_store::Record),
+) {
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    let held = ctx.world().stored(key).expect("a stored row");
+    let version = held.version();
+    let mut row = held.into_record();
+    edit(&mut row);
+    let put = Transaction::new().put(row, Expect::Version(version));
+    let store = ctx.world().host().record_store();
+    store.commit(put).expect("the host's put commits");
+}
+
+#[test]
+fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
+    use tod_core::message::OWNER;
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::DestinationId;
+    use tod_kernel::{DenialKind, KernelError};
+    let owner = DestinationId::new(OWNER).expect("the owner's destination");
+    let (report, seen) = dispatched_behind(owner, |ctx, _, id| {
+        let blobs = ctx.world().host().ports().blob_store;
+        host_put(ctx, &Key::Operation(id), |row| {
+            if let Record::Operation(operation) = row {
+                let swapped = blobs.put(operation.compartment, b"no header");
+                operation.payload_hash = swapped.expect("the blob is stored");
+            }
+        });
+    });
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(report.failure, None, "{text}");
+    let (answer, watched, judged) = seen.expect("the role dispatched");
     assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
     assert_eq!(watched, Some(None));
     assert_eq!(judged, Ok(()));
+}
+
+#[test]
+fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::Authority;
+    use tod_kernel::{DenialKind, KernelError};
+    let (report, seen) = dispatched_behind(to(0), |ctx, lease, _| {
+        let scope = ctx.world().task(lease.task).expect("the leased task").scope;
+        host_put(ctx, &Key::Scope(scope), |row| {
+            if let Record::Scope(scope) = row {
+                scope.authority = Authority::empty();
+            }
+        });
+    });
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(report.failure, None, "{text}");
+    let (answer, watched, judged) = seen.expect("the role dispatched");
+    assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
+    assert_eq!(watched, Some(None));
+    let unclassified = Failure {
+        id: FailureId::UnclassifiedError,
+        detail: "Denied(Publish)".to_owned(),
+    };
+    assert_eq!(judged, Err(unclassified));
 }

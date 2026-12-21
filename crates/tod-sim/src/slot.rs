@@ -783,17 +783,18 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
             _ => None,
         })
         .collect();
+    let mut woken = BTreeSet::new();
     for task in tasks {
         let row = before.task(task);
         if row.map(wakes).as_ref() != after.task(task) {
             fail(&mut tally, NAME, "woke.task", Key::Task(task));
         }
-        for &id in &moved {
-            let wakes_it = id == task && row.is_some_and(|row| wakes(row) != *row);
-            if !wakes_it {
-                fail(&mut tally, NAME, "woke.put", Key::Task(id));
-            }
+        if row.is_some_and(|row| wakes(row) != *row) {
+            woken.insert(task);
         }
+    }
+    for &id in moved.difference(&woken) {
+        fail(&mut tally, NAME, "woke.put", Key::Task(id));
     }
     tally
 }
@@ -2615,10 +2616,10 @@ mod tests {
                 held
             };
             let by = row(other, Pending, false);
-            let at = |state, version, (held, v): (&Task, u64), moved| {
-                let wait = Versioned::new(Record::Wait(wait(state)), version);
-                let task = Versioned::new(Record::Task(held.clone()), v);
-                let rows = [wait, task, Versioned::new(Record::Task(by.clone()), moved)];
+            let at = |state, wait_at, (held, held_at): (&Task, u64), by_at| {
+                let wait = Versioned::new(Record::Wait(wait(state)), wait_at);
+                let task = Versioned::new(Record::Task(held.clone()), held_at);
+                let rows = [wait, task, Versioned::new(Record::Task(by.clone()), by_at)];
                 Snapshot::new(START, rows, Vec::new(), Vec::new())
             };
             let judge = |from: &Snapshot, to: &Snapshot| {
@@ -2641,8 +2642,8 @@ mod tests {
                     assert_eq!(wide, (vec![("woke.put", theirs.clone())], 1));
                 }
             }
-            let awake = [(Pending, false), (Running, true), (Done, false)];
-            for held in awake.map(|(state, woken)| row(task(), state, woken)) {
+            let unwoken = [(Pending, false), (Running, true), (Done, false)];
+            for held in unwoken.map(|(state, woken)| row(task(), state, woken)) {
                 let from = at(Open, 1, (&held, 1), 1);
                 assert_eq!(judge(&from, &at(Completed, 2, (&held, 1), 1)), (vec![], 1));
                 let put = judge(&from, &at(Completed, 2, (&held, 2), 1));
@@ -2731,7 +2732,7 @@ mod tests {
                 scope.paused_at = Some(START);
                 scope
             }
-            let rows = |at: Snapshot| {
+            let rows = |at: Snapshot| -> Vec<Record> {
                 at.records()
                     .values()
                     .map(Versioned::record)
@@ -2741,11 +2742,23 @@ mod tests {
             let plain = |state| view(state, |_| (), |_| ());
             let stored =
                 |wait| snapshot([rows(plain(Intended)), vec![Record::Wait(wait)]].concat());
-            let lacking: Vec<Record> = rows(plain(Confirmed));
-            let absent = lacking
-                .into_iter()
-                .filter(|row| row.key() != Key::Task(task()));
+            let moved = |edit: fn(&mut Operation)| {
+                let held = rows(plain(Confirmed)).into_iter().map(|row| match row {
+                    Record::Operation(mut held) => {
+                        edit(&mut held);
+                        Record::Operation(held)
+                    }
+                    other => other,
+                });
+                snapshot(held.collect())
+            };
+            let theirs_op: fn(&mut Operation) =
+                |held| held.task = TaskId::mint(START, 41).expect("a time inside the id range");
+            let elsewhere_op: fn(&mut Operation) =
+                |held| held.compartment = CompartmentId::of(root());
             let unheld: Edit = |held| (held.lease_holder, held.lease_expires_at) = (None, None);
+            let exposed: Edit = |held| held.exposed = true;
+            let private: Edit = |held| held.read_private = true;
             let bare: Scopes = |scopes| scopes[0].authority = Authority::empty();
             let mut theirs = wait(WaitState::Open);
             theirs.task = TaskId::mint(START, 41).expect("a time inside the id range");
@@ -2756,12 +2769,17 @@ mod tests {
             let mut cases = vec![
                 (plain(Intended), &send, None),
                 (plain(Confirmed), &elsewhere, None),
+                (moved(theirs_op), &send, None),
                 (plain(Intended), &register, None),
                 (stored(theirs), &register, None),
                 (plain(Intended), &dispatch, None),
                 (plain(Dispatched), &dispatch, None),
-                (snapshot(absent.collect()), &dispatch, None),
+                (moved(theirs_op), &dispatch, None),
+                (moved(elsewhere_op), &dispatch, None),
+                (lacking(&Key::Task(task())), &dispatch, None),
                 (view(Confirmed, |_| (), unheld), &dispatch, None),
+                (view(Intended, |_| (), exposed), &dispatch, None),
+                (view(Intended, |_| (), private), &dispatch, None),
             ];
             for state in [Dispatched, Confirmed, Failed, Unknown] {
                 cases.push((plain(state), &send, Some(Sent)));
@@ -2773,29 +2791,45 @@ mod tests {
                 cases.push((plain(state), &dispatch, Some(Settled(state))));
                 cases.push((view(state, bare, |_| ()), &dispatch, Some(Settled(state))));
             }
-            let grounds: [(Scopes, Edit); 6] = [
-                (|scopes| scopes.push(paused(Scope::store(START))), |_| ()),
-                (|scopes| scopes.truncate(1), |_| ()),
-                (|scopes| scopes[0] = paused(scopes[0].clone()), |_| ()),
-                (|scopes| scopes[1] = paused(scopes[1].clone()), |_| ()),
-                (
-                    |scopes| scopes[1].authority = Authority::empty().with_publish(to(1)),
-                    |_| (),
-                ),
-                (
-                    |_| (),
-                    |held| (held.exposed, held.read_private) = (true, true),
-                ),
-            ];
-            for (scopes, edit) in grounds {
-                for state in [Intended, Dispatched] {
-                    cases.push((view(state, scopes, edit), &dispatch, Some(Denied)));
-                }
-            }
             let token = FencingToken::INITIAL.successor().expect("a token");
             for (at, (held, verb, answer)) in cases.iter().enumerate() {
                 let got = found(held, task(), token, verb);
                 assert_eq!(got, *answer, "case {at}, {verb:?}");
+            }
+            fn ungranted() -> Authority {
+                Authority::empty().with_publish(to(1))
+            }
+            let grounds: [(&str, Scopes); 6] = [
+                ("a paused store", |scopes| {
+                    scopes.push(paused(Scope::store(START)))
+                }),
+                ("an unresolved chain", |scopes| scopes.truncate(1)),
+                ("a paused scope", |scopes| {
+                    scopes[0] = paused(scopes[0].clone())
+                }),
+                ("a paused root", |scopes| {
+                    scopes[1] = paused(scopes[1].clone())
+                }),
+                ("a scope with no grant", |scopes| {
+                    scopes[0].authority = ungranted()
+                }),
+                ("a root with no grant", |scopes| {
+                    scopes[1].authority = ungranted()
+                }),
+            ];
+            let (none, both): (Edit, Edit) = (
+                |_| (),
+                |held| (held.exposed, held.read_private) = (true, true),
+            );
+            let mut grounds: Vec<(&str, Scopes, Edit)> = grounds
+                .map(|(ground, scopes)| (ground, scopes, none))
+                .to_vec();
+            grounds.push(("an exposed and private task", |_| (), both));
+            for (ground, scopes, edit) in grounds {
+                for state in [Intended, Dispatched] {
+                    let got = found(&view(state, scopes, edit), task(), token, &dispatch);
+                    assert_eq!(got, Some(Denied), "{ground}, {state:?}");
+                }
             }
             let later = token.successor().expect("a later token");
             let got = found(&plain(Confirmed), task(), later, &dispatch);

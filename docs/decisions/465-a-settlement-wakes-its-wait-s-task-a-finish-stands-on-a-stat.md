@@ -14,9 +14,9 @@ opens, and both settings give one digest.
 `Completed` or `TimedOut` in `after`, the two states that the kernel's settlement writes, counts one premise of
 `woke` and judges two clauses. `woke.task`, at the key of the wait's task: its row in `after` equals `wakes` of
 its row in `before`. `woke.put`, at the key of each task row whose store version differs between the two: only
-the wait's task moves, and only where `wakes` changes its row. A change that settles no wait, that cancels one,
-or that stores a wait already settled counts no premise. `Run::judge` joins the rule for every judged change that
-has an earlier snapshot, under any verb's mark and under none.
+a settled wait's task moves, and only where `wakes` changes its row; a change judges each moved row once. A change
+that settles no wait, that cancels one, or that stores a wait already settled counts no premise. `Run::judge`
+joins the rule for every judged change that has an earlier snapshot, under any verb's mark and under none.
 
 **The clause `admitted.finish`.** `Rules` gains `finished`, which `Engine::after` sets in its arm of an applied
 finishing step where the commit puts the lease's task and the world holds owner links, the condition under which
@@ -71,8 +71,10 @@ watch. `Run::judge` sets `last` to `found` in each judged snapshot. `Sought::rea
 equal to none that the call has made sets `fresh` to `last` and is kept in `reads`, and a repeated reading changes
 nothing. `Run`'s `reading` hands a reading to the watch of a slot that has a verb in flight. The watch ends at the
 slot's own applied commit and at its `Deliver` or `Lookup` call, which `Engine::before` sees ahead of the grant:
-behind either the verb's answer no longer comes from stored rows alone. `Engine::found(slot)` has the default
-body `None`, and `SlotContext::found()` gives nothing where no watch stands, else `fresh`.
+behind either the verb's answer no longer comes from stored rows alone. The watch outlives the verb's end mark, so
+the role reads its cut behind the call, and the next start mark of the slot drops it. `Engine::found(slot)` has
+the default body `None`, and `SlotContext::found()` gives nothing where no watch stands, else `fresh`. A role's
+check passes where no watch stands, as behind the call's own commit.
 
 **The roles' checks.** `roles::found(ctx, answer)` fails the run with clause `answer.found` where a watch stands
 and gives another answer than `answer`. The run role checks `Found::Sent` behind an `Ok` of its
@@ -118,7 +120,11 @@ operation's payload, and the role's dispatch is denied by the header check alone
 answer. The host's commits go through the unwrapped host handle and are not judged, so the watch opened on the
 snapshot of the request's commit, which holds the grant; the swap changes a field that `found` does not read. The
 control ends by `cancel_task`, since the kernel has no verb that cancels an operation, and the end rule accepts
-the operation left `Intended` beside its cancelled task.
+the operation left `Intended` beside its cancelled task. Its twin,
+`a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error`, takes the same acts to another
+destination, where the host's unjudged act clears the authority of the task's scope: the kernel denies the send,
+the watch stands on no answer, and `settled` fails as `unclassified-error` with `Denied(Publish)`. The twin shows
+the judge's failing branch; it rests on a host commit that the judge does not see, which no listed case makes.
 
 **The cost.** With the oracle on, a watched call builds one `Reading` for each of its answered reads, and each
 judged snapshot takes one `found` for each slot's watch. With the oracle off no watch opens and no `Reading` is
@@ -127,10 +133,11 @@ built.
 **Limits.** The watch ends at the slot's applied commit and at its `Deliver` or `Lookup` call, so an answer that
 rests on a commit or a destination call inside the verb is unjudged. The owner-bound arm leaves a denied send to
 the owner unjudged. A commit through the host handle is not judged, so a watch that opens behind one stands on the
-snapshot ahead of it. A dispatch's stored answer is judged in few lines: an earlier text counted 7 of 11,264, and
-at this head the watch compares a dispatch's `Ok` with a stored `Settled` in 7 lines of 11,264 and a
-`Denied(Publish)` with a stored `Denied` in 484, all of the second in
-`sim::i4::a_bind_and_a_send_commit_under_the_stored_authority`. Two states that no listed case reaches give
+snapshot ahead of it, and `woke` counts a task row that such a commit put ahead of a judged settlement as moved.
+A dispatch's stored answer is judged in few lines: an earlier text counted 7 of 11,264. At this head a scratch
+build that prints each comparison of a role's check counts a dispatch's `Ok` against a stored `Settled` in 7 lines
+of 11,264 and a `Denied(Publish)` against a stored `Denied` in 484, all of the second in
+`sim::i4::a_bind_and_a_send_commit_under_the_stored_authority`; no witness of the repository counts them. Two states that no listed case reaches give
 `found` nothing while the unchanged kernel answers a request `Ok` with no commit: an `Intended` row with too few
 store versions left for a send, and a sent operation that another task of the same finding stored. A scenario that
 reaches one brings its arm.
@@ -147,5 +154,8 @@ the ticket that first changes its code.
 stands at its base wording, and this entry says what it would have said. `slot::finished` has no doc comment: it
 judges a finishing commit beside owner links by the `Protected` window of its slot as the commit's judged
 snapshot leaves it, as the paragraph "The clause `admitted.finish`" states. `Engine::found`, `ports::Found` and
-the field `Core.sought` have none: the paragraph "The watch and `Found`" states each. The doc comment of
-`Run::judge` keeps its base wording; the paragraph "The windows judged under the lock" states what it would add.
+the field `Core.sought` have none: the paragraph "The watch and `Found`" states each, and the lifetime of a watch
+that the doc of `Sought` would add. The doc comment of `Run::judge` and the module doc of `engine.rs` keep their
+base wording, which says the engine releases its lock before a predicate; the paragraph "The windows judged under
+the lock" states the exception, and the start mark's `found` stands under the lock as well. The doc of
+`slot::woke` says "the wait's task", which the paragraph "The rule `woke`" states for several settlements.

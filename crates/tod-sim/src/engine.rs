@@ -2,8 +2,7 @@
 //! the oracle after each change and the fault phase.
 //!
 //! One thread runs a run. The engine holds its lock for one decision or one record, and releases it before a
-//! role step, an adapter call, a snapshot or a predicate of the oracle. A slot on the stack stands outside the
-//! slot table, and
+//! role step, an adapter call, a snapshot or a predicate. A slot on the stack stands outside the slot table, and
 //! only table entries take a step or a refill. The engine reads a stacked slot's verb and lease from its own
 //! state, recorded at the verb's start mark and cleared at its end mark.
 
@@ -1471,11 +1470,8 @@ impl Engine for Run {
 
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         let mut core = self.core();
-        let Core {
-            flights, sought, ..
-        } = &mut *core;
-        if flights.contains_key(&slot)
-            && let Some(sought) = sought.get_mut(&slot)
+        if core.flights.contains_key(&slot)
+            && let Some(sought) = core.sought.get_mut(&slot)
         {
             sought.read(read());
         }
@@ -1978,8 +1974,10 @@ impl Engine for Run {
             verb,
             Verb::RequestEffect(_) | Verb::RegisterWait(_) | Verb::Dispatch(_)
         );
-        if let (true, Oracle::On, Some(lease), Some(last)) =
-            (watched, self.oracle, lease, core.last.clone())
+        if watched
+            && self.oracle == Oracle::On
+            && let Some(lease) = lease
+            && let Some(last) = core.last.clone()
         {
             core.sought.insert(slot, Sought::open(lease, verb, &last));
         }

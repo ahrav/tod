@@ -498,6 +498,17 @@ impl Gate {
         }
     }
 
+    fn paged(
+        &self,
+        method: Method,
+        asked: impl Fn() -> Asked,
+        read: impl FnOnce(Grant) -> Result<Vec<Versioned>, PortError>,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let page = self.pass(&Call::plain(method), read)?;
+        self.reading(|| Reading::page(asked(), &page));
+        Ok(page)
+    }
+
     fn pass<T>(
         &self,
         call: &Call,
@@ -587,15 +598,12 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::PendingByCorrelation);
         let read = |_| {
             self.inner
                 .pending_events_by_correlation(correlation, after, limit)
         };
-        let page = self.gate.pass(&call, read)?;
         let asked = || Asked::Pending(correlation, after);
-        self.gate.reading(|| Reading::page(asked(), &page));
-        Ok(page)
+        self.gate.paged(Method::PendingByCorrelation, asked, read)
     }
 
     fn open_waits_of_task(
@@ -604,12 +612,9 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::OpenWaitsOfTask);
         let read = |_| self.inner.open_waits_of_task(task, after, limit);
-        let page = self.gate.pass(&call, read)?;
-        self.gate
-            .reading(|| Reading::page(Asked::Open(task, after), &page));
-        Ok(page)
+        let asked = || Asked::Open(task, after);
+        self.gate.paged(Method::OpenWaitsOfTask, asked, read)
     }
 
     fn records_with(
@@ -618,12 +623,9 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::RecordsWith);
         let read = |_| self.inner.records_with(entry, after, limit);
-        let page = self.gate.pass(&call, read)?;
         let asked = || Asked::Page(entry.clone(), after.cloned());
-        self.gate.reading(|| Reading::page(asked(), &page));
-        Ok(page)
+        self.gate.paged(Method::RecordsWith, asked, read)
     }
 
     fn records_due(

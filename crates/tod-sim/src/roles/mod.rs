@@ -422,13 +422,13 @@ pub fn settled(
     };
     let owner = matches!(ctx.world().read(&Key::Operation(operation)),
         Some(Record::Operation(held)) if is_owner_bound(&held.destination));
-    match ctx.found() {
-        Some(watched) if !owner && watched != Some(Found::Denied) => Err(Failure {
-            id: FailureId::UnclassifiedError,
-            detail: format!("{error:?}"),
-        }),
-        _ => Ok(()),
+    if owner {
+        return Ok(());
     }
+    found(ctx, Found::Denied).map_err(|_| Failure {
+        id: FailureId::UnclassifiedError,
+        detail: format!("{error:?}"),
+    })
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
