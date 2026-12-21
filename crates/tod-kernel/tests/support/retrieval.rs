@@ -714,6 +714,17 @@ impl World {
                 "the matcher finds each of the five forms"
             );
         }
+        let hash = ContentHash::of(made.as_bytes());
+        for form in [
+            &b"6d6164652d717a76786b"[..],
+            b"6D6164652D717A76786B",
+            hash.as_bytes(),
+        ] {
+            assert!(
+                holds(form, made),
+                "the matcher finds a form built apart from it"
+            );
+        }
         let mut hits = Vec::new();
         for (rule, place, at, bytes) in self.places(returned) {
             for watch in watched {

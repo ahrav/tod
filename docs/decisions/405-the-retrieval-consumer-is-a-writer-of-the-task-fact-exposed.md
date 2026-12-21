@@ -25,9 +25,20 @@ Each claim of the candidate walk and of the reread is served by `Kernel::read` f
 commits the gate's two facts for every claim it serves, kept or not: `exposed` for a claim of untrusted origin and
 `read_private` for a claim of another compartment than the task's. Its commit carries no fence. In a call whose
 query names a subject with a claim in another compartment, the gate's own commit puts `read_private` on the task
-row whoever holds the lease, so behind `Err(LeaseLost)` the row can hold that one new fact and never `exposed`.
-The same holds behind a cancel or a take of the lease that lands before a gate read of the call: the row can hold
-`read_private` and never `exposed`. The gate's read is not changed.
+row whoever holds the lease, and `exposed` as well for a served claim of untrusted origin. A put of the consumer
+that the fence refuses adds no fact, so behind `Err(LeaseLost)`, a cancel or a take of the lease the row holds
+the facts that the gate's unfenced commits and the consumer's earlier fenced puts of the call gave it, and
+nothing more. Facts only rise, and the gate's read is not changed.
+
+## Two places where the specification leaves a reading
+
+- A task whose identity derives but whose compartment is not its workspace's home compartment sends no Bind
+  and no Find: every asked source and Tod's source hold `Denied`, and the fallback serves the kept claims
+  through the gate. The binding would name an identity that the home-compartment rule refused, and limit L7
+  offers such a task no portable memory.
+- The candidates of a Find are the claims the walk kept. A claim revoked between the walk and the Find, for
+  example while the Bind is out, still goes out as a candidate in that Find; the reread after the Find keeps it
+  out of the result.
 
 ## What a Partial hands on behind a Read
 

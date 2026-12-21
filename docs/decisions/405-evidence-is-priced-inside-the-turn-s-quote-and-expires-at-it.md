@@ -30,7 +30,8 @@ a refresh hands on was ranked by no Find.
 `evidence_turn(kernel, lease, run, policy, own, evidence, limit)` reads the store's clock once. Where the reading
 has passed the deadline of one item, it answers `EvidenceTurn::Expired` and calls nothing, writes nothing and
 sends nothing. Otherwise it joins `own` and then each item's bytes, in the order given, with nothing between
-them, and passes the joined bytes as the appended part of one `Kernel::model_call` with the caller's limit. It
+them, and passes the joined bytes as the appended part of one `Kernel::model_call` with the caller's limit. The
+retrieved bytes share the data role with the caller's bytes, and no marker stands between them. It
 returns that call's answer as `EvidenceTurn::Model` or its error as it is. The consumer has no other route to the
 model port and makes no reservation of its own.
 
