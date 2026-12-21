@@ -9,7 +9,7 @@ use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
-    ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -551,6 +551,46 @@ pub fn admitted(mark: &Mark, after: &Snapshot) -> Tally {
         }
         _ => rule(NAME, false),
     }
+}
+
+/// `wakes` returns the task row expected after its wait settles.
+#[must_use]
+pub fn wakes(ahead: &Task) -> Task {
+    let mut task = ahead.clone();
+    match task.state {
+        TaskState::Waiting => task.state = TaskState::Pending,
+        TaskState::Running => task.woken = true,
+        _ => {}
+    }
+    task
+}
+
+/// `woke` counts one premise per wait that transitions from `Open` in `before` to settled in `after`.
+pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
+    const NAME: &str = "woke";
+    let mut tally = rule(NAME, false);
+    let version = |held: &Snapshot, key: &Key| held.records().get(key).map(Versioned::version);
+    for wait in after.waits().filter(|wait| wait.state != WaitState::Open) {
+        let open = |held: &Wait| held.state == WaitState::Open;
+        if !before.wait(wait.correlation_id).is_some_and(open) {
+            continue;
+        }
+        tally = tally.join(rule(NAME, true));
+        let ahead = before.task(wait.task);
+        let stated = ahead.map(wakes);
+        if stated.as_ref() != after.task(wait.task) {
+            fail(&mut tally, NAME, "woke.task", Key::Task(wait.task));
+        }
+        let written = stated.as_ref() != ahead;
+        for key in after.records().keys() {
+            let Key::Task(put) = key else { continue };
+            let moved = version(before, key) != version(after, key);
+            if moved && (*put != wait.task || !written) {
+                fail(&mut tally, NAME, "woke.put", key.clone());
+            }
+        }
+    }
+    tally
 }
 
 fn settles(
@@ -1261,7 +1301,7 @@ mod tests {
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, admitted, commit_step, protected, registration};
+        use super::super::{Mark, admitted, commit_step, protected, registration, wakes, woke};
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -2018,6 +2058,65 @@ mod tests {
                 let tally = registration(&other, &start, &open);
                 assert_eq!(tally.premise_count("registration"), 0);
             }
+        }
+
+        #[test]
+        fn woke_fails_a_task_that_a_settlement_leaves_asleep_and_a_put_that_wakes_no_task() {
+            use tod_core::records::TaskState;
+
+            let other = TaskId::mint(START, 7).expect("an id");
+            let held = |id: TaskId, state: TaskState, woken: bool| {
+                let mut held = Task::new(id, Serves::Goal, scope(), home(), START);
+                (held.state, held.woken) = (state, woken);
+                held
+            };
+            let rows = |state: WaitState, tasks: &[(&Task, u64)]| {
+                let wait = Versioned::new(Record::Wait(wait(state)), 1);
+                let tasks = tasks
+                    .iter()
+                    .map(|(task, version)| Versioned::new(Record::Task((*task).clone()), *version));
+                let records = std::iter::once(wait).chain(tasks);
+                Snapshot::new(START, records, Vec::new(), Vec::new())
+            };
+            let fails = |clause: &'static str, id: TaskId| (clause, Concern::Key(Key::Task(id)));
+            let bystander = held(other, TaskState::Pending, false);
+            for state in [TaskState::Waiting, TaskState::Running] {
+                let ahead = held(task(), state, false);
+                let behind = wakes(&ahead);
+                let before = rows(WaitState::Open, &[(&ahead, 1), (&bystander, 1)]);
+                for settled in [WaitState::Completed, WaitState::TimedOut] {
+                    let after = rows(settled, &[(&behind, 2), (&bystander, 1)]);
+                    let tally = woke(&before, &after);
+                    assert_eq!((concerns(&tally), tally.premise_count("woke")), (vec![], 1));
+                }
+                let asleep = rows(WaitState::Completed, &[(&ahead, 1), (&bystander, 1)]);
+                let failed = concerns(&woke(&before, &asleep));
+                assert_eq!(failed, [fails("woke.task", task())], "{state:?}");
+                let stray = rows(WaitState::Completed, &[(&behind, 2), (&bystander, 2)]);
+                let failed = concerns(&woke(&before, &stray));
+                assert_eq!(failed, [fails("woke.put", other)], "{state:?}");
+            }
+            let kept = [
+                (TaskState::Pending, false),
+                (TaskState::Running, true),
+                (TaskState::Done, false),
+            ];
+            for (state, woken) in kept {
+                let ahead = held(task(), state, woken);
+                let before = rows(WaitState::Open, &[(&ahead, 1)]);
+                let tally = woke(&before, &rows(WaitState::TimedOut, &[(&ahead, 1)]));
+                assert_eq!((concerns(&tally), tally.premise_count("woke")), (vec![], 1));
+                let again = woke(&before, &rows(WaitState::TimedOut, &[(&ahead, 2)]));
+                assert_eq!(concerns(&again), [fails("woke.put", task())], "{state:?}");
+            }
+            let open = rows(WaitState::Open, &[(&bystander, 1)]);
+            let unsettled = woke(&open, &rows(WaitState::Open, &[(&bystander, 2)]));
+            assert_eq!(
+                (concerns(&unsettled), unsettled.premise_count("woke")),
+                (vec![], 0)
+            );
+            let born = rows(WaitState::Completed, &[(&bystander, 2)]);
+            assert_eq!(woke(&snapshot(Vec::new()), &born).premise_count("woke"), 0);
         }
     }
 }
