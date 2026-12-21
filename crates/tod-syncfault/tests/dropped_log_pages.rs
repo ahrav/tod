@@ -1120,7 +1120,7 @@ fn behind_a_pause_that_a_kill_ended(emptied: bool, evict: bool) -> (String, Stri
 }
 
 #[test]
-#[ignore = "stale on main at 6b60672a: the pause word ends ahead of the cut, cause not traced"]
+#[ignore = "void on main at 40084621: tod pause beside the live holder ends with no sole lease on store.db or its log and writes no frame, so the command never reaches its cut"]
 fn record_store_reads_every_commit_behind_a_pause_that_a_kill_ended_beside_a_holder() {
     let (sum, said) = behind_a_pause_that_a_kill_ended(true, false);
     reads_every_put(&sum);
@@ -1128,7 +1128,7 @@ fn record_store_reads_every_commit_behind_a_pause_that_a_kill_ended_beside_a_hol
 }
 
 #[test]
-#[ignore = "fails on main at dc3b2627: the first-use step copies the first frame of a command that a kill ended"]
+#[ignore = "void on main at 40084621: tod pause beside the live holder ends with no sole lease on store.db or its log and writes no frame, so the device never holds a first frame of the command"]
 fn record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended()
  {
     let (sum, said) = behind_a_pause_that_a_kill_ended(true, true);
@@ -1137,7 +1137,7 @@ fn record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_p
 }
 
 #[test]
-#[ignore = "stale on main at 6b60672a: the pause word ends ahead of the cut, cause not traced"]
+#[ignore = "void on main at 40084621: tod pause beside the live holder ends with no sole lease on store.db or its log and writes no frame, so the command never reaches its cut"]
 fn no_pause_stands_behind_a_pause_that_a_kill_ended_ahead_of_its_commit_mark() {
     let (sum, said) = behind_a_pause_that_a_kill_ended(false, false);
     reads_every_put(&sum);
@@ -1145,7 +1145,7 @@ fn no_pause_stands_behind_a_pause_that_a_kill_ended_ahead_of_its_commit_mark() {
 }
 
 #[test]
-#[ignore = "fails on main at dc3b2627: the first-use step copies the first frame of a command that a kill ended"]
+#[ignore = "void on main at 40084621: tod pause beside the live holder ends with no sole lease on store.db or its log and writes no frame, so the device never holds a first frame of the command"]
 fn no_pause_stands_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended() {
     let (sum, said) = behind_a_pause_that_a_kill_ended(false, true);
     reads_every_put(&sum);
@@ -1288,6 +1288,8 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     } else {
         "store.db-wal".to_owned()
     };
+    let logged = || fs::read_to_string(case.dir.join("shadow/sync.log")).unwrap_or_default();
+    let ahead_of_the_holder = logged().lines().count();
     let mut holder = serve("holder");
     let failing = if alone { "1" } else { "2" };
     holder
@@ -1371,6 +1373,18 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     }
     fs::write(case.dir.join("step-holder"), "behind").expect("write the holder's step");
     fs::remove_file(notes("holder").with_extension("hold")).expect("release the holder");
+    let mut late = None;
+    if opener == Opener::Spool {
+        until("the holder runs its third task", &|| {
+            held(&notes("holder"), "Ended(Finished)") == 3
+        });
+        let mut command = case.under_the_library();
+        command.arg("feed").arg(&world).arg("b4");
+        command
+            .env("SYNCFAULT_STEP", case.dir.join("step-feed"))
+            .stdout(std::process::Stdio::null());
+        late = Some(command.spawn().expect("start the feeder"));
+    }
     if opener == Opener::Closed {
         let reached = shadow.join("hold.reached");
         wait_for(&reached, "the holder's close reaches its copy");
@@ -1386,6 +1400,22 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         fs::write(shadow.join("hold.release"), "").expect("release the holder's close");
     }
     let ended = ended_within_120_seconds(&mut holder, "the holder ends");
+    if let Some(mut late) = late {
+        late.kill().expect("end the feeder");
+        late.wait().expect("wait for the feeder");
+        let logged = logged();
+        let numbered = |line: &&str| line.contains("\tspool.db-wal\t") && !line.starts_with("0\t");
+        let syncs: Vec<&str> = logged
+            .lines()
+            .skip(ahead_of_the_holder)
+            .filter(numbered)
+            .collect();
+        println!("WITNESS\t{syncs:?}");
+        assert!(
+            syncs.len() == 1 && syncs[0].ends_with("FAIL"),
+            "behind the acknowledgement the append's sync is the first of the spool's log: {syncs:?}"
+        );
+    }
     if killed {
         assert!(wal.exists(), "the holder's process ended and its log stays");
         let (cached, _, commit) = ends(&wal);
@@ -1667,8 +1697,8 @@ fn the_service_alone_opens_where_a_compartments_log_pages_leave_behind_a_kill_in
 }
 
 #[test]
-#[ignore = "stale on main at d2bbf38f: the service's acknowledgement commits with no sync of its own, so the refused sync that the case arms at the acknowledgement is not made and the holder does not end"]
-fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_its_spool_acknowledgement() {
+fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_the_append_behind_its_spool_acknowledgement()
+ {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
         true,
         false,
@@ -1677,8 +1707,7 @@ fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_its_spool_ack
 }
 
 #[test]
-#[ignore = "stale on main at d2bbf38f: the service's acknowledgement commits with no sync of its own, so the refused sync that the case arms at the acknowledgement is not made and the holder does not end"]
-fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_its_acknowledgement()
+fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_the_append_behind_its_acknowledgement()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
         true,

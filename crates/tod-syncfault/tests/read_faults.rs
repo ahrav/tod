@@ -1235,13 +1235,34 @@ fn arm_at_a_cell(root: &Root, arm: &str) -> String {
     let (cell, tail) = rest.split_once(' ').expect("an answer behind the cell");
     let (which, key) = cell.split_once(':').expect("a cell and a key");
     let bytes = fs::read(root.file("spool")).expect("read the spool's file");
+    let mut log = root.file("spool").into_os_string();
+    log.push("-wal");
+    let log = fs::read(log).unwrap_or_default();
+    let needle = format!("{key}feed.mail");
+    let newest = log
+        .windows(needle.len())
+        .rposition(|window| window == needle.as_bytes());
+    if let Some(row) = newest.filter(|_| which == "key" || which == "kind") {
+        let at = if which == "key" {
+            row + key.len() - 1
+        } else {
+            row + key.len() + 1
+        };
+        let page = 32 + (at - 32) / 4120 * 4120 + 24;
+        assert!(at >= page, "the cell stands in a frame's page");
+        let number =
+            |at: usize| u32::from_be_bytes([log[at], log[at + 1], log[at + 2], log[at + 3]]);
+        let main = (number(page - 24) as usize - 1) * 4096;
+        let tail = tail.replacen("flip", &format!("flip:{}", at - page), 1);
+        return format!("{head}@{main} {tail}");
+    }
     let find = |from: usize, needle: &str| {
         let found = bytes[from..]
             .windows(needle.len())
             .position(|window| window == needle.as_bytes());
         from + found.unwrap_or_else(|| panic!("{needle} in the spool's file"))
     };
-    let row = find(0, &format!("{key}feed.mail"));
+    let row = find(0, &needle);
     let at = match which {
         "key" => row + key.len() - 1,
         "kind" => row + key.len() + 1,
@@ -1313,7 +1334,6 @@ fn a_read_of_the_spools_file_that_answers_another_pages_bytes_inside_a_payload_s
 }
 
 #[test]
-#[ignore = "stale on main at d2bbf38f: the fixture looks for the standing delivery's row in the spool's main file, and behind a sole owner's close the log keeps that row"]
 fn the_loop_takes_a_delivery_in_under_another_key_where_a_read_of_the_spools_file_changes_a_byte_of_its_key()
  {
     let row = Row::standing("read-faults-spool-key", "spool.db@CELL:key:p1 flip 1 once");
