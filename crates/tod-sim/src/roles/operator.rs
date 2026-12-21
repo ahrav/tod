@@ -97,7 +97,7 @@ fn changed(
     Some(scope)
 }
 
-fn open_work(snapshot: &Snapshot) -> bool {
+pub(super) fn open_work(snapshot: &Snapshot) -> bool {
     let unbound = |event: &Event| {
         event.status == EventStatus::Pending
             && event.task.is_none()
