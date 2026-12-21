@@ -7,6 +7,7 @@ pub mod layout;
 pub mod peer;
 pub mod run;
 pub mod setup;
+pub mod status;
 pub mod stop;
 #[cfg(feature = "host-os")]
 pub mod wire;
@@ -246,6 +247,7 @@ pub fn entry(
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
+    health.stage();
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
     let stepper = match Stepper::new(ports.clone(), wired.fixed.runner.clone()) {
         Ok(stepper) => stepper,
@@ -274,6 +276,7 @@ pub fn entry(
     let settled_flag = Arc::new(AtomicBool::new(false));
     let handler = endpoints::handler(Endpoints {
         producer: wired.producer,
+        spool: wired.opened.spool.clone(),
         wake: host.wake,
         stops: host.stops.clone(),
         shown: board.shown.clone(),

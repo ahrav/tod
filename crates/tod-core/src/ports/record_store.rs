@@ -544,6 +544,9 @@ pub enum IndexEntry {
     ClaimableFrom(Timestamp),
     /// An `Open` wait holds the entry of its deadline.
     OpenWaitDeadline(Timestamp),
+    /// A task with an [`IndexEntry::ClaimableFrom`] time and `grants_since_step` at or above
+    /// [`crate::verbs::RESTART_BOUND`] holds the entry at that time.
+    AtRestartBound(Timestamp),
     /// Every source cursor holds the `Source` index entry.
     Source,
 }
@@ -563,7 +566,7 @@ impl IndexEntry {
             Self::OperationTask(_) => RecordKind::Operation,
             Self::OwnerLinkTo(_) => RecordKind::Link,
             Self::ResultOf(_) => RecordKind::Claim,
-            Self::ChildOf(_) | Self::ClaimableFrom(_) => RecordKind::Task,
+            Self::ChildOf(_) | Self::ClaimableFrom(_) | Self::AtRestartBound(_) => RecordKind::Task,
             Self::Source => RecordKind::SourceCursor,
         }
     }
@@ -594,6 +597,8 @@ pub enum DueIndex {
     ClaimableFrom,
     /// The waits by [`IndexEntry::OpenWaitDeadline`].
     OpenWaitDeadline,
+    /// The index orders tasks with `grants_since_step >= RESTART_BOUND` by their [`IndexEntry::ClaimableFrom`] time.
+    AtRestartBound,
 }
 
 impl DueIndex {
@@ -601,7 +606,7 @@ impl DueIndex {
     #[must_use]
     pub const fn kind(self) -> RecordKind {
         match self {
-            Self::ClaimableFrom => RecordKind::Task,
+            Self::ClaimableFrom | Self::AtRestartBound => RecordKind::Task,
             Self::OpenWaitDeadline => RecordKind::Wait,
         }
     }
@@ -614,7 +619,8 @@ impl DueIndex {
             .into_iter()
             .find_map(|entry| match (self, entry) {
                 (Self::ClaimableFrom, IndexEntry::ClaimableFrom(at))
-                | (Self::OpenWaitDeadline, IndexEntry::OpenWaitDeadline(at)) => Some(at),
+                | (Self::OpenWaitDeadline, IndexEntry::OpenWaitDeadline(at))
+                | (Self::AtRestartBound, IndexEntry::AtRestartBound(at)) => Some(at),
                 _ => None,
             })
     }
@@ -653,7 +659,11 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
                 .map(IndexEntry::ChildOf)
                 .into_iter()
                 .collect();
-            entries.extend(claimable_from(task).map(IndexEntry::ClaimableFrom));
+            let claimable = claimable_from(task);
+            entries.extend(claimable.map(IndexEntry::ClaimableFrom));
+            if task.grants_since_step >= crate::verbs::RESTART_BOUND {
+                entries.extend(claimable.map(IndexEntry::AtRestartBound));
+            }
             entries
         }
         Record::Operation(operation) => vec![IndexEntry::OperationTask(operation.task)],
@@ -677,7 +687,9 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
     }
 }
 
-/// The timestamp of `task`'s [`IndexEntry::ClaimableFrom`] entry, if it holds one.
+/// The timestamp of `task`'s [`IndexEntry::ClaimableFrom`] entry, if it holds one. A task at or above the restart
+/// bound with a [`IndexEntry::ClaimableFrom`] entry also holds an [`IndexEntry::AtRestartBound`] entry at that
+/// timestamp.
 fn claimable_from(task: &Task) -> Option<Timestamp> {
     match task.state {
         TaskState::Pending | TaskState::Running => match task.lease_expires_at {
@@ -2244,6 +2256,15 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
                     ..last.clone()
                 },
             ];
+            let rule = "the first flip is the last state with exposed negated alone";
+            assert_eq!(
+                flips[0],
+                Task {
+                    exposed: !last.exposed,
+                    ..last.clone()
+                },
+                "{rule}"
+            );
             for flipped in flips.map(Record::Task) {
                 let rule = "a Task keeps the facts of a put that leaves its state";
                 lands(store, put(&flipped, Expect::Version(version)), rule);
@@ -2392,11 +2413,18 @@ fn same_state_puts_keep_task_facts(store: &dyn RecordStore, mint: &mut Mint) {
         task.state = TaskState::Cancelled;
         put_new(store, &Record::Task(task.clone()));
         for version in [1, 2] {
+            let before = (task.exposed, task.read_private);
             if version == 1 {
                 task.exposed = !task.exposed;
             } else {
                 task.read_private = !task.read_private;
             }
+            let rule = "the put at version 1 flips exposed alone and the put at version 2 read_private alone";
+            assert_eq!(
+                (task.exposed != before.0, task.read_private != before.1),
+                (version == 1, version == 2),
+                "{rule}"
+            );
             let flipped = Record::Task(task.clone());
             let rule = "a Task keeps the facts of a put that leaves its state";
             lands(store, put(&flipped, Expect::Version(version)), rule);
@@ -3325,6 +3353,17 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
         created_at: Timestamp::from_millis(HIGH_TIME + 1_000),
         ..oldest.clone()
     });
+    let rule = "the refused lowering puts the oldest event at a created_at above 2^63";
+    assert!(
+        matches!(&lowered, Record::Event(event) if event.created_at > Timestamp::from_millis(HIGH_TIME)),
+        "{rule}"
+    );
+    let rule =
+        "the refused lowering puts the oldest event at a created_at below the summary's least time";
+    assert!(
+        matches!((&lowered, first.oldest()), (Record::Event(event), Some(least)) if event.created_at < least),
+        "{rule}"
+    );
     let failing = put(&lowered, Expect::Version(1)).put(conflicting.clone(), Expect::Version(1));
     let rule = "a lowered created_at beside a put that conflicts is refused";
     refused(
@@ -3357,6 +3396,8 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
             summary_of(2, Some(HIGH_TIME + 4_000)),
         ),
     ];
+    let rule = "the third step marks the oldest event Handled at the second step's time";
+    assert_eq!(steps[2].1, steps[1].1, "{rule}");
     for (version, (status, millis, expected)) in (1..).zip(steps) {
         oldest.status = status;
         oldest.created_at = Timestamp::from_millis(millis);
@@ -3510,7 +3551,9 @@ fn land_paged(
     times.swap(0, 1);
     let timed = matches!(
         read.entry(),
-        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+        IndexEntry::ClaimableFrom(_)
+            | IndexEntry::OpenWaitDeadline(_)
+            | IndexEntry::AtRestartBound(_)
     );
     for (record, millis) in matching.iter_mut().zip(times).filter(|_| !timed) {
         let at = Timestamp::from_millis(millis);
@@ -3555,6 +3598,10 @@ fn land_paged(
         Record::Task(task) if timed => with_token(&task, 7),
         wait => touched(&wait),
     };
+    let rule = "the second put of a task in an untimed fixture keeps the task's fencing token";
+    if let (false, Record::Task(old), Record::Task(new)) = (timed, &matching[middle], &again) {
+        assert_eq!(new.fencing_token, old.fencing_token, "{rule}");
+    }
     lands(
         store,
         put(&again, Expect::Version(1)),
@@ -3653,6 +3700,22 @@ fn correlation_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
     let last = page.last().expect("a full first page");
     let span = page[0].record().key()..last.record().key();
     let inside = |record: &&Record| span.contains(&record.key());
+    let rule =
+        "the pending misses inside the first full page hold elsewhere, none and the twin id, twice";
+    let missed: Vec<Option<CorrelationId>> = others
+        .iter()
+        .filter(inside)
+        .filter_map(|record| match record {
+            Record::Event(Event {
+                status: EventStatus::Pending,
+                correlation_id,
+                ..
+            }) => Some(*correlation_id),
+            _ => None,
+        })
+        .collect();
+    let ids = [Some(elsewhere), None, Some(twin)];
+    assert_eq!(missed, [ids, ids].concat(), "{rule}");
     let twin = IndexEntry::PendingCorrelation(twin);
     let rule = "a pending event of the twin id stands inside the first full page";
     let held = |record: &Record| index_entries(record).contains(&twin);
@@ -4614,7 +4677,11 @@ fn stopped_handle_refuses_commits(
         scan(store, RecordKind::Subject),
         "{rule}"
     );
-    for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
+    for index in [
+        DueIndex::ClaimableFrom,
+        DueIndex::OpenWaitDeadline,
+        DueIndex::AtRestartBound,
+    ] {
         let walk = |handle| walk_due(handle, index, open.deadline, None, PageLimit::MAX);
         let rule = "the stopped handle's whole due walk equals the live handle's";
         assert_eq!(walk(stopped), walk(store), "{rule}: {index:?}");
@@ -4734,7 +4801,9 @@ fn nobody() -> TaskId {
 
 /// `record` after a commit that takes it out of `entry`'s read: an operation or a wait moves to [`nobody`], an
 /// owner link becomes an agent's, a result goes back to `Claimed`, a child loses its parent and a pending event
-/// is handled. A time entry's record takes a state that holds no time entry.
+/// is handled. A task leaves `ClaimableFrom` when it enters `Waiting`. Resetting `grants_since_step` to 0 removes
+/// the task from `AtRestartBound` and keeps its `ClaimableFrom` time. An open wait leaves `OpenWaitDeadline` when
+/// it settles.
 fn left(entry: &IndexEntry, record: &Record) -> Record {
     match (entry, record.clone()) {
         (IndexEntry::OperationTask(_), Record::Operation(operation)) => {
@@ -4761,6 +4830,10 @@ fn left(entry: &IndexEntry, record: &Record) -> Record {
         }),
         (IndexEntry::ClaimableFrom(_), Record::Task(task)) => Record::Task(Task {
             state: TaskState::Waiting,
+            ..task
+        }),
+        (IndexEntry::AtRestartBound(_), Record::Task(task)) => Record::Task(Task {
+            grants_since_step: 0,
             ..task
         }),
         (IndexEntry::PendingEventTask(_), event @ Record::Event(_)) => PagedRead::settled(&event),
@@ -5130,7 +5203,7 @@ fn waits_of_a_task(mint: &mut Mint) -> EqualRead {
 }
 
 /// Runs the paged reads' rules over each equality entry's fixture, then the landed reads' agreement with
-/// `records_with` and the two time-ordered entries. `conformance_indexed` calls it once, after the landed rules.
+/// `records_with` and the three time-ordered entries. `conformance_indexed` calls it once, after the landed rules.
 fn entries_hold_their_records(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
@@ -5141,7 +5214,11 @@ fn entries_hold_their_records(
     for read in equal_reads(mint) {
         equal_read_holds_its_rules(store, other, read, mint.task().id);
     }
-    for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
+    for index in [
+        DueIndex::ClaimableFrom,
+        DueIndex::OpenWaitDeadline,
+        DueIndex::AtRestartBound,
+    ] {
         due_read_holds_its_rules(store, other, mint, index);
     }
     for read in exact_time_reads(store, mint) {
@@ -5151,7 +5228,8 @@ fn entries_hold_their_records(
 
 /// Exact-time `records_with` reads share the equality-read contract.
 fn exact_time_reads(store: &dyn RecordStore, mint: &mut Mint) -> Vec<EqualRead> {
-    // Distinct residues modulo eight keep the selectors apart when either index skips occupied times.
+    // The three selectors start at residues 0, 2 and 4 modulo eight and step by eight, so they stay apart when an
+    // index skips occupied times.
     let unused = |index: DueIndex, start: u64| {
         let occupied: BTreeSet<_> = scan(store, index.kind())
             .iter()
@@ -5163,46 +5241,69 @@ fn exact_time_reads(store: &dyn RecordStore, mint: &mut Mint) -> Vec<EqualRead> 
             .expect("an unused exact-time selector")
     };
     vec![
-        tasks_claimable_from_a_time(mint, unused(DueIndex::ClaimableFrom, 1 << 41)),
+        tasks_claimable_from_a_time(
+            mint,
+            DueIndex::ClaimableFrom,
+            unused(DueIndex::ClaimableFrom, 1 << 41),
+        ),
         open_waits_due_at_a_time(mint, unused(DueIndex::OpenWaitDeadline, (1 << 41) + 4)),
+        tasks_claimable_from_a_time(
+            mint,
+            DueIndex::AtRestartBound,
+            unused(DueIndex::AtRestartBound, (1 << 41) + 2),
+        ),
     ]
 }
 
-fn tasks_claimable_from_a_time(mint: &mut Mint, t: u64) -> EqualRead {
+fn tasks_claimable_from_a_time(mint: &mut Mint, index: DueIndex, t: u64) -> EqualRead {
     let (pending, running) = (TaskState::Pending, TaskState::Running);
-    let cycle: [Miss<'_>; 7] = [
+    let bound = index == DueIndex::AtRestartBound;
+    let count = if bound {
+        crate::verbs::RESTART_BOUND
+    } else {
+        0
+    };
+    let task =
+        |mint: &mut Mint, state, created, expiry| counted_task(mint, state, created, expiry, count);
+    let shared: [Miss<'_>; 7] = [
         ("a pending task created one millisecond earlier", &|mint| {
-            due_task(mint, pending, t - 1, None)
+            task(mint, pending, t - 1, None)
         }),
         ("a pending task created one millisecond later", &|mint| {
-            due_task(mint, pending, t + 1, None)
+            task(mint, pending, t + 1, None)
         }),
         ("a running task whose lease expires at the time", &|mint| {
-            due_task(mint, running, t, Some(t))
+            task(mint, running, t, Some(t))
         }),
         (
             "a task created at the time whose lease expired earlier",
-            &|mint| due_task(mint, pending, t, Some(t - 2)),
+            &|mint| task(mint, pending, t, Some(t - 2)),
         ),
         ("a waiting task created at the time", &|mint| {
-            due_task(mint, TaskState::Waiting, t, None)
+            task(mint, TaskState::Waiting, t, None)
         }),
         ("a finished task created at the time", &|mint| {
-            due_task(mint, TaskState::Done, t, None)
+            task(mint, TaskState::Done, t, None)
         }),
         ("an open wait whose deadline is the time", &|mint| {
             due_wait(mint, WaitState::Open, t)
         }),
     ];
+    let below: Miss<'_> = (
+        "a task claimable at the time one grant below the bound",
+        &|mint| counted_task(mint, pending, t, None, crate::verbs::RESTART_BOUND - 1),
+    );
+    let cycle: Vec<Miss<'_>> = shared.into_iter().chain(bound.then_some(below)).collect();
+    let cycle = &cycle[..];
     let candidate = |mint: &mut Mint, place: usize| match place % 3 {
-        0 => due_task(mint, pending, t, None),
-        1 => due_task(mint, running, 0, Some(t - 1)),
-        _ => due_task(mint, pending, t + 1, Some(t - 1)),
+        0 => task(mint, pending, t, None),
+        1 => task(mint, running, 0, Some(t - 1)),
+        _ => task(mint, pending, t + 1, Some(t - 1)),
     };
-    let (candidates, misses) = interleaved(mint, candidate, &cycle);
+    let (candidates, misses) = interleaved(mint, candidate, cycle);
     let claimable = |(record, _): &(Record, &str)| {
         let leased = matches!(record, Record::Task(task) if task.lease_expires_at.is_some());
-        Some((DueIndex::ClaimableFrom.time_of(record)?.as_millis(), leased))
+        Some((index.time_of(record)?.as_millis(), leased))
     };
     let near: BTreeSet<(u64, bool)> = misses.iter().filter_map(claimable).collect();
     let both = [(t - 1, false), (t - 1, true), (t + 1, false), (t + 1, true)];
@@ -5234,8 +5335,12 @@ fn tasks_claimable_from_a_time(mint: &mut Mint, t: u64) -> EqualRead {
     let rule = "past the first full page stand a match without a lease, a running match and a leased match created later";
     assert_eq!((past.len(), each), (classes.len(), true), "{rule}");
     EqualRead {
-        name: "tasks claimable from a time",
-        entry: IndexEntry::ClaimableFrom(Timestamp::from_millis(t)),
+        name: if bound {
+            "tasks at the restart bound from a time"
+        } else {
+            "tasks claimable from a time"
+        },
+        entry: due_entry(index, Timestamp::from_millis(t)),
         candidates,
         misses,
     }
@@ -5943,6 +6048,7 @@ fn refused_commit_changes_no_read(
     let index = match paged.read.entry() {
         IndexEntry::ClaimableFrom(_) => Some(DueIndex::ClaimableFrom),
         IndexEntry::OpenWaitDeadline(_) => Some(DueIndex::OpenWaitDeadline),
+        IndexEntry::AtRestartBound(_) => Some(DueIndex::AtRestartBound),
         _ => None,
     };
     let mut changes = vec![paged.read.leave(fixture)];
@@ -6101,8 +6207,19 @@ struct Due {
 }
 
 fn due_task(mint: &mut Mint, state: TaskState, created: u64, expiry: Option<u64>) -> Record {
+    counted_task(mint, state, created, expiry, 0)
+}
+
+fn counted_task(
+    mint: &mut Mint,
+    state: TaskState,
+    created: u64,
+    expiry: Option<u64>,
+    count: u32,
+) -> Record {
     let mut task = mint.task();
     task.state = state;
+    task.grants_since_step = count;
     task.created_at = Timestamp::from_millis(created);
     if let Some(expiry) = expiry {
         task.lease_holder =
@@ -6175,6 +6292,60 @@ fn due_fixture(mint: &mut Mint, index: DueIndex) -> Due {
             ];
             Due {
                 name: "open waits by deadline",
+                index,
+                matches,
+                misses,
+            }
+        }
+        DueIndex::AtRestartBound => {
+            let (pending, running) = (TaskState::Pending, TaskState::Running);
+            let bound = crate::verbs::RESTART_BOUND;
+            let matches = vec![
+                counted_task(mint, pending, t + 1, None, bound),
+                counted_task(mint, running, 0, Some(t - 1), bound + 1),
+                counted_task(mint, pending, t, None, u32::MAX),
+                counted_task(mint, running, t + 5, Some(t), bound),
+                counted_task(mint, pending, 0, Some(t - 1), bound + 1),
+                counted_task(mint, pending, t - 1, None, u32::MAX),
+                counted_task(mint, pending, 0, None, bound),
+                counted_task(mint, running, 0, Some(u64::MAX - 1), bound + 1),
+            ];
+            let misses = vec![
+                (
+                    counted_task(mint, TaskState::Waiting, t, None, bound),
+                    "a waiting task at the bound",
+                ),
+                (
+                    counted_task(mint, TaskState::Done, t, None, bound),
+                    "a finished task at the bound",
+                ),
+                (
+                    counted_task(mint, TaskState::Cancelled, t, None, bound),
+                    "a cancelled task at the bound",
+                ),
+                (
+                    counted_task(mint, running, 0, Some(u64::MAX), bound),
+                    "a task at the bound whose expiry is the largest time",
+                ),
+                (
+                    counted_task(mint, pending, t, None, bound - 1),
+                    "a claimable task one grant below the bound",
+                ),
+                (
+                    counted_task(mint, pending, t, None, 0),
+                    "a claimable task with no grant",
+                ),
+                (
+                    counted_task(mint, running, 0, Some(t - 1), bound - 1),
+                    "a leased claimable task one grant below the bound",
+                ),
+                (
+                    counted_task(mint, running, 0, Some(t - 1), 0),
+                    "a leased claimable task with no grant",
+                ),
+            ];
+            Due {
+                name: "tasks at the restart bound",
                 index,
                 matches,
                 misses,
@@ -6276,6 +6447,17 @@ fn due_read_holds_its_rules(
     let time = |record: &Record| index.time_of(record).expect("a match holds the index");
     let t = Timestamp::from_millis(DUE_AT);
     let throughs = [0, DUE_AT - 1, DUE_AT, DUE_AT + 1, u64::MAX].map(Timestamp::from_millis);
+    let rule = format!(
+        "{name}: the fixture's matches at or before the five cutoffs number 1, 2, 5, 7 and 8"
+    );
+    assert_eq!(
+        throughs.map(|through| matches
+            .iter()
+            .filter(|record| time(record) <= through)
+            .count()),
+        [1, 2, 5, 7, 8],
+        "{rule}"
+    );
     for through in throughs {
         let expected = filtered_due(store, index, through, None);
         for size in [PAGE_BOUND, 2, 1] {
@@ -6330,13 +6512,14 @@ fn due_entry(index: DueIndex, at: Timestamp) -> IndexEntry {
     match index {
         DueIndex::ClaimableFrom => IndexEntry::ClaimableFrom(at),
         DueIndex::OpenWaitDeadline => IndexEntry::OpenWaitDeadline(at),
+        DueIndex::AtRestartBound => IndexEntry::AtRestartBound(at),
     }
 }
 
 /// A key of the index's kind that the suite mints and never stores.
 fn unstored_key(mint: &mut Mint, index: DueIndex) -> Key {
     match index {
-        DueIndex::ClaimableFrom => Key::Task(mint.task().id),
+        DueIndex::ClaimableFrom | DueIndex::AtRestartBound => Key::Task(mint.task().id),
         DueIndex::OpenWaitDeadline => Key::Wait(correlation_id(mint)),
     }
 }
@@ -6492,13 +6675,17 @@ fn time_entry_reads_exactly_its_time(
 /// `record` with its time under `index` moved to one past `at`.
 fn moved_to(index: DueIndex, record: &Record, at: Timestamp) -> Record {
     match record.clone() {
-        Record::Task(task) if index == DueIndex::ClaimableFrom => Record::Task(Task {
-            lease_holder: task.lease_holder.or(Some(
-                WorkerId::mint(Timestamp::from_millis(0), 1).expect("the least id time"),
-            )),
-            lease_expires_at: Some(at),
-            ..task
-        }),
+        Record::Task(task)
+            if matches!(index, DueIndex::ClaimableFrom | DueIndex::AtRestartBound) =>
+        {
+            Record::Task(Task {
+                lease_holder: task.lease_holder.or(Some(
+                    WorkerId::mint(Timestamp::from_millis(0), 1).expect("the least id time"),
+                )),
+                lease_expires_at: Some(at),
+                ..task
+            })
+        }
         Record::Wait(wait) if index == DueIndex::OpenWaitDeadline => Record::Wait(Wait {
             deadline: Timestamp::from_millis(at.as_millis() + 1),
             ..wait
@@ -6614,10 +6801,11 @@ mod tests {
         PENDING_HANDLES, PENDING_LEFT, PENDING_LIMIT, PENDING_ORDER, PENDING_TASK, PageLimit,
         PagedRead, PendingEvent, PendingSummary, Put, Record, RecordKind, RecordStore,
         TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        conformance_max_version, correlation_id, delivery, equal_read_holds_its_rules, equal_reads,
-        exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
-        leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
-        source_pages_are_slices, touched, wait_of, waits_of_a_task, with_schema,
+        conformance_max_version, correlation_id, counted_task, delivery,
+        equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan, holds,
+        index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, moved_to, put_new,
+        read_in_pages, scan, source_holds_its_rules, source_pages_are_slices, touched, wait_of,
+        waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -6754,6 +6942,25 @@ mod tests {
         let one = PageLimit::new(1).expect("a limit of one");
         let rows = read_in_pages(&store, &PagedRead::Correlation(correlation), one, |_| {});
         assert_eq!(rows.len(), count, "a walk in pages of 1 reads every match");
+    }
+
+    #[test]
+    fn same_state_puts_store_two_cancelled_tasks_at_version_3() {
+        let store = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        super::same_state_puts_keep_task_facts(&store, &mut mint);
+        let held: Vec<_> = scan(&store, RecordKind::Task)
+            .iter()
+            .map(|row| match row.record() {
+                Record::Task(task) => (task.state, row.version()),
+                other => panic!("a scan of tasks returns a {:?}", other.kind()),
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [(TaskState::Cancelled, 3), (TaskState::Cancelled, 3)],
+            "the helper leaves two Cancelled tasks at version 3"
+        );
     }
 
     #[test]
@@ -7245,6 +7452,98 @@ mod tests {
         assert!(waits > 0, "the fixture holds an open wait");
     }
 
+    #[test]
+    fn a_task_holds_the_restart_bound_s_entry_only_at_or_above_the_bound_with_a_claimable_time() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        let at = |millis: u64| Timestamp::from_millis(millis);
+        let Record::Task(plain) = mint.record(RecordKind::Task, false) else {
+            unreachable!("the builder builds a task")
+        };
+        let created = plain.created_at.as_millis();
+        let bound = crate::verbs::RESTART_BOUND;
+        let task = |state, expires: Option<u64>, grants| {
+            Record::Task(super::Task {
+                state,
+                lease_expires_at: expires.map(at),
+                grants_since_step: grants,
+                ..plain.clone()
+            })
+        };
+        let both = |time| {
+            vec![
+                IndexEntry::ClaimableFrom(time),
+                IndexEntry::AtRestartBound(time),
+            ]
+        };
+        let rows = [
+            (task(TaskState::Pending, None, bound), both(at(created))),
+            (task(TaskState::Running, Some(41), u32::MAX), both(at(42))),
+            (
+                task(TaskState::Pending, None, bound - 1),
+                vec![IndexEntry::ClaimableFrom(at(created))],
+            ),
+            (task(TaskState::Waiting, None, bound), Vec::new()),
+            (task(TaskState::Done, None, bound), Vec::new()),
+            (task(TaskState::Cancelled, None, bound), Vec::new()),
+            (task(TaskState::Running, Some(u64::MAX), bound), Vec::new()),
+        ];
+        let mut held = 0;
+        for (record, entries) in rows {
+            let rule = format!("the index entries and due times of {record:?}");
+            assert_eq!(index_entries(&record), entries, "{rule}");
+            let time = |pick: fn(&IndexEntry) -> Option<Timestamp>| entries.iter().find_map(pick);
+            let claimable = time(|entry| match entry {
+                IndexEntry::ClaimableFrom(time) => Some(*time),
+                _ => None,
+            });
+            let restart = time(|entry| match entry {
+                IndexEntry::AtRestartBound(time) => Some(*time),
+                _ => None,
+            });
+            assert_eq!(
+                (
+                    DueIndex::ClaimableFrom.time_of(&record),
+                    DueIndex::AtRestartBound.time_of(&record)
+                ),
+                (claimable, restart),
+                "{rule}"
+            );
+            held += usize::from(restart.is_some());
+        }
+        assert_eq!(held, 2, "two rows hold the entry at the restart bound");
+    }
+
+    #[test]
+    fn a_task_moved_past_a_time_holds_a_lease_s_holder_beside_its_expiry() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        let (at, bound) = (1 << 40, crate::verbs::RESTART_BOUND);
+        let later = Some(Timestamp::from_millis(at + 1));
+        for index in [DueIndex::ClaimableFrom, DueIndex::AtRestartBound] {
+            let free = counted_task(&mut mint, TaskState::Pending, at, None, bound);
+            let held = counted_task(&mut mint, TaskState::Running, 0, Some(at - 1), bound);
+            for record in [free, held] {
+                let Record::Task(was) = &record else {
+                    unreachable!("counted_task builds a task")
+                };
+                let moved = moved_to(index, &record, Timestamp::from_millis(at));
+                let Record::Task(task) = &moved else {
+                    unreachable!("a moved task is a task")
+                };
+                let rule = format!("{index:?}: a moved task holds a whole lease at its new time");
+                let whole = (task.is_well_formed(), task.lease_holder.is_some());
+                assert_eq!(
+                    (whole, index.time_of(&moved)),
+                    ((true, true), later),
+                    "{rule}"
+                );
+                let rule =
+                    format!("{index:?}: a leased task keeps its holder where its time moves");
+                let kept = was.lease_holder.or(task.lease_holder);
+                assert_eq!(task.lease_holder, kept, "{rule}");
+            }
+        }
+    }
+
     fn run_indexed(store: &InMemoryRecordStore, run: u64) {
         let (other, stopped) = (store.worker(), store.worker());
         stopped.kill_after(0);
@@ -7373,6 +7672,7 @@ mod tests {
         PagesReturnAStrayRow,
         WithReadsResultOfAClaimedClaim,
         WithReadsThroughATime,
+        WithTakesATaskOneGrantBelowTheBound,
         WithComparesKeyBytes,
         WithReadsPastALaterKindCursor,
         WithDropsLandedEntries,
@@ -9031,7 +9331,9 @@ mod tests {
                 (Fault::WithCapsATimeEntryAtOnePage, _)
                     if matches!(
                         entry,
-                        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+                        IndexEntry::ClaimableFrom(_)
+                            | IndexEntry::OpenWaitDeadline(_)
+                            | IndexEntry::AtRestartBound(_)
                     ) =>
                 {
                     let rows = self.inner.records_with(entry, None, PageLimit::MAX)?;
@@ -9056,6 +9358,7 @@ mod tests {
                 self.fault,
                 Fault::WithReadsResultOfAClaimedClaim
                     | Fault::WithReadsThroughATime
+                    | Fault::WithTakesATaskOneGrantBelowTheBound
                     | Fault::WithKeepsAStaleEntry
                     | Fault::WithKeepsARefusedEntry
                     | Fault::WithDropsAMovedOperation
@@ -9084,6 +9387,20 @@ mod tests {
                         DueIndex::OpenWaitDeadline
                             .time_of(record)
                             .is_some_and(|time| time <= *at)
+                    }
+                    (Fault::WithReadsThroughATime, IndexEntry::AtRestartBound(at), _) => {
+                        DueIndex::AtRestartBound
+                            .time_of(record)
+                            .is_some_and(|time| time <= *at)
+                    }
+                    (
+                        Fault::WithTakesATaskOneGrantBelowTheBound,
+                        IndexEntry::AtRestartBound(at),
+                        Record::Task(task),
+                    ) => {
+                        let claimable = DueIndex::ClaimableFrom.time_of(record) == Some(*at);
+                        let below = crate::verbs::RESTART_BOUND.checked_sub(1);
+                        holds || (claimable && below == Some(task.grants_since_step))
                     }
                     (Fault::WithKeepsAStaleEntry, _, _) => stale
                         .get(&record.key())
@@ -10547,6 +10864,10 @@ mod tests {
                 Fault::StoppedReadsOnlyThrough(DueIndex::OpenWaitDeadline),
                 "the stopped handle's whole due walk equals the live handle's: OpenWaitDeadline",
             ),
+            (
+                Fault::StoppedReadsOnlyThrough(DueIndex::AtRestartBound),
+                "the stopped handle's whole due walk equals the live handle's: AtRestartBound",
+            ),
         ];
         for (fault, rule) in cases {
             let text = refusal_of(fault);
@@ -10657,6 +10978,10 @@ mod tests {
                 "open waits due at a time: a refused commit changes no indexed read",
             ),
             (
+                Fault::DueTakesARefusedPut(DueIndex::AtRestartBound),
+                "tasks at the restart bound from a time: a refused commit changes no indexed read",
+            ),
+            (
                 Fault::WithDropsAMovedOperation,
                 "operations of a task: a record that moves is read under its new entry after that commit",
             ),
@@ -10675,6 +11000,24 @@ mod tests {
     }
 
     #[test]
+    fn the_second_suite_catches_a_live_due_read_of_one_time_alone_at_the_restart_bound() {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let (worker, stopped) = (inner.worker(), inner.worker());
+        stopped.kill_after(0);
+        let fault = Fault::StoppedReadsOnlyThrough(DueIndex::AtRestartBound);
+        let live = Faulty::new(&inner, fault);
+        let call = AssertUnwindSafe(|| conformance_indexed(&live, &worker, &stopped, 1));
+        let refusal = std::panic::catch_unwind(call).expect_err("the suite refuses the store");
+        let text = refusal
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        let rule = "tasks at the restart bound: a walk through 1099511627775 in pages of 64 equals a filter of scan in time order";
+        assert!(text.contains(rule), "the refusal names the rule: {text}");
+    }
+
+    #[test]
     #[should_panic(
         expected = "results of a finding come in key order and equal a filter of scan through index_entries"
     )]
@@ -10688,6 +11031,14 @@ mod tests {
     )]
     fn the_second_suite_catches_a_time_entry_read_through_its_time() {
         run_faulty(Fault::WithReadsThroughATime);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "tasks at the restart bound: records_with over a time entry returns the records at exactly that time, in key order"
+    )]
+    fn the_second_suite_catches_a_read_at_the_restart_bound_that_takes_a_task_one_grant_below_it() {
+        run_faulty(Fault::WithTakesATaskOneGrantBelowTheBound);
     }
 
     #[test]

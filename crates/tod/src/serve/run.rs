@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
@@ -25,6 +26,7 @@ pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
 pub const PAGE: PageLimit = PageLimit::new(64).expect("64 lies inside the page bound");
 pub const LIMITS: RunLimits = RunLimits::new(200, 600_000, PAGE);
+const UNREAD: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stepped {
@@ -103,7 +105,8 @@ impl Stepper {
     }
 
     /// `at_ms` timestamps the start of collection; the pause, health, and spool reads follow. A field reads `None`
-    /// where a read it needs fails, and `state` reads `unreadable` where any of these reads fails. `state`
+    /// when a required read fails. `state` is `unreadable` if any of `at`, `chain`, `health`, or `accepted` is
+    /// `None`, and the `acked` read feeds `unread` alone. `state`
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
@@ -113,7 +116,10 @@ impl Stepper {
         let chain = paused.zip(self.source_paused());
         let chain = chain.map(|(store, source)| store || source);
         let health = self.reader.intake_health(&source()).ok();
-        let accepted = accepted(spool);
+        let (accepted, last) = accepted(spool).unzip();
+        let acked = spool.acked(&source()).ok().map(Position::get);
+        let position = health.as_ref().map(|health| health.position.get());
+        let unread = crate::render::unread(last, acked, position);
         let state = match (&health, chain, at, accepted) {
             (Some(health), Some(paused), Some(_), Some(_)) => SourceState::of(health.state, paused),
             _ => None,
@@ -132,6 +138,9 @@ impl Stepper {
             accepted,
             pending,
             oldest_pending_age_ms: age,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            unread,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
             passes: self.passes,
@@ -146,16 +155,19 @@ impl Stepper {
 
 /// When `spool.left` returns `0`, `accepted` uses the second `spool.last` remainder, interpreting `0` as
 /// `POSITIONS`.
-fn accepted(spool: &IntakeSpool) -> Option<u64> {
-    let count = spool.last(&source()).ok()?.get() % POSITIONS;
+/// `accepted` pairs the count with the latest `spool.last` value.
+fn accepted(spool: &IntakeSpool) -> Option<(u64, u64)> {
+    let last = spool.last(&source()).ok()?.get();
+    let count = last % POSITIONS;
     if count != 0 {
-        return Some(count);
+        return Some((count, last));
     }
     if spool.left(&source()).ok()? != 0 {
-        return Some(0);
+        return Some((0, last));
     }
-    let full = spool.last(&source()).ok()?.get() % POSITIONS;
-    Some(if full == 0 { POSITIONS } else { full })
+    let last = spool.last(&source()).ok()?.get();
+    let full = last % POSITIONS;
+    Some((if full == 0 { POSITIONS } else { full }, last))
 }
 
 /// The count of positions of one source in one spool.
@@ -196,12 +208,12 @@ impl Board {
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let mut figures = stepper.figures(&self.spool, (self.refused)());
-        if self
-            .shown
-            .append_failed
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let (failed, since) = self.shown.sample(figures.at_ms);
+        if let Some(kind) = failed {
             figures.state = SourceState::Unreadable.as_str();
+            figures.append_failure_kind = Some(crate::render::kind(kind));
+            let age = figures.at_ms.zip(since);
+            figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
         }
         self.shown.show(health.document(&figures));
     }
@@ -223,6 +235,7 @@ pub struct Faults {
     blobs: Arc<FsBlobStore>,
     spool: Arc<IntakeSpool>,
     producer: Arc<IntakeSpool>,
+    unread: AtomicUsize,
 }
 
 impl Faults {
@@ -233,20 +246,15 @@ impl Faults {
             blobs: opened.blobs.clone(),
             spool: opened.spool.clone(),
             producer: Arc::clone(producer),
+            unread: AtomicUsize::new(0),
         }
     }
 
-    /// `any` reads `IntakeSpool::is_dead` on the producer handle last; where a listener's worker holds that
-    /// handle in an append, the read waits for the append to return.
     #[must_use]
     pub fn any(&self) -> bool {
         self.first().is_some()
     }
 
-    /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
-    /// `named` reads the handles again and returns `None` when no handle holds a fault at that read; otherwise
-    /// it returns a `FAULTED` refusal whose entry names `data.join(RECORDS)` for records, `data.join(BLOBS)` for
-    /// blobs, and `data.join(SPOOL)` for either spool or producer.
     #[must_use]
     pub fn named(&self, data: &Path) -> Option<Refusal> {
         let (part, found) = match self.first()? {
@@ -254,6 +262,10 @@ impl Faults {
             Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
             Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
             Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+            Faulted::Unread => {
+                let found = format!("the store's scope did not read at {UNREAD} steps in a row");
+                (RECORDS, found)
+            }
         };
         Some(Refusal::new(FAULTED, data.join(part).display(), found))
     }
@@ -268,7 +280,18 @@ impl Faults {
         if self.spool.is_dead() {
             return Some(Faulted::Spool);
         }
-        self.producer.is_dead().then_some(Faulted::Producer)
+        if self.producer.is_dead() {
+            return Some(Faulted::Producer);
+        }
+        (self.unread.load(Ordering::Relaxed) >= UNREAD).then_some(Faulted::Unread)
+    }
+
+    fn counted(&self, stepped: &Stepped) {
+        if *stepped == Stepped::Unread {
+            self.unread.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.unread.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -277,6 +300,7 @@ enum Faulted {
     Blobs(tod_blob_fs::Fault),
     Spool,
     Producer,
+    Unread,
 }
 
 /// The health status and the refusal returned by `named` share the same fault reason.
@@ -296,6 +320,7 @@ pub fn run(
     loop {
         let before = position(&*store);
         let stepped = stepper.step();
+        faults.counted(&stepped);
         if let Ok(now) = store.now()
             && due(called, now)
         {

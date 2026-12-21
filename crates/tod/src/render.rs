@@ -4,7 +4,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::records::{Alert, ScopeId, TaskId, TaskState, Timestamp};
 use tod_kernel::{FleetStatus, SourceStatus, StandingAlert};
 
-use crate::operator::LastWord;
+use crate::operator::{LastWord, Spooled};
 
 /// `escape` keeps a source's name on one line and inside its field.
 #[must_use]
@@ -43,11 +43,7 @@ pub fn header(at: Timestamp, paused_at: Option<Timestamp>, sources: Option<usize
 pub fn source(status: &SourceStatus, at: Timestamp) -> String {
     let health = &status.health;
     let failure = health.last_failure.as_ref();
-    let kind = failure.map_or("-", |failure| match failure.reason().kind() {
-        PortErrorKind::Unavailable => "unavailable",
-        PortErrorKind::Refused => "refused",
-        _ => "outcome_unknown",
-    });
+    let kind = failure.map_or("-", |failure| kind(failure.reason().kind()));
     format!(
         "source={} state={} position={} pending={} oldest_pending_age_ms={} last_good_check_age_ms={} \
          last_failure_age_ms={} last_failure_kind={kind}",
@@ -59,6 +55,46 @@ pub fn source(status: &SourceStatus, at: Timestamp) -> String {
         age(at, health.checked_at),
         age(at, failure.map(|failure| failure.at())),
     )
+}
+
+#[must_use]
+pub fn kind(kind: PortErrorKind) -> &'static str {
+    match kind {
+        PortErrorKind::Unavailable => "unavailable",
+        PortErrorKind::Refused => "refused",
+        _ => "outcome_unknown",
+    }
+}
+
+/// A cursor that has taken nothing in stands at 0, under the spool's base, so `acked` bounds what reads as
+/// taken; a delivery between `acked` and the cursor's `position` is stored and counts as read.
+#[must_use]
+pub fn unread(last: Option<u64>, acked: Option<u64>, position: Option<u64>) -> Option<u64> {
+    Some(last?.saturating_sub(acked?.max(position?)))
+}
+
+/// `spool` returns a string with `unread` equal to `max(0, last - max(acked, position))` when all three inputs
+/// are present.
+#[must_use]
+pub fn spool(spooled: &Spooled, position: Option<u64>, at: Timestamp) -> String {
+    let unread = unread(spooled.last, spooled.acked, position);
+    let since = spooled.failed.and(spooled.failing_since_ms);
+    format!(
+        "spool source={} layout={} left={} unread={} range={} append_failure_kind={} \
+         append_failure_age_ms={}",
+        escape(&spooled.source),
+        spooled.layout,
+        dash(spooled.left),
+        dash(unread),
+        spooled.range.unwrap_or("-"),
+        spooled.failed.map_or("-", kind),
+        dash(since.map(|since| at.as_millis().saturating_sub(since))),
+    )
+}
+
+#[must_use]
+pub fn store(form_level: u64, layout: i64) -> String {
+    format!("store form_level={form_level} layout={layout}")
 }
 
 #[must_use]
@@ -131,8 +167,8 @@ mod tests {
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::{SourceState, SourceStatus, StandingAlert};
 
-    use super::{alert, escape, header, service, source, task};
-    use crate::operator::{LastWord, Process};
+    use super::{alert, escape, header, service, source, spool, store, task};
+    use crate::operator::{LastWord, Process, Spooled};
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -270,6 +306,68 @@ mod tests {
             alert(&StandingAlert::new(restarts, false)),
             "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded=no"
         );
+    }
+
+    #[test]
+    fn the_spool_line_and_the_store_line_hold_their_fields_in_order() {
+        let spooled = Spooled {
+            source: "intake".to_owned(),
+            layout: 1,
+            left: Some(1_048_573),
+            range: Some("open"),
+            last: Some(10),
+            acked: Some(7),
+            failed: None,
+            failing_since_ms: Some(2),
+            form_level: 2,
+            records_layout: 2,
+        };
+        let line = "spool source=intake layout=1 left=1048573 unread=3 range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(spool(&spooled, Some(0), at(9)), line, "the acked position");
+        let line = "spool source=intake layout=1 left=1048573 unread=1 range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(
+            spool(&spooled, Some(9), at(9)),
+            line,
+            "the cursor's position"
+        );
+        let failing = Spooled {
+            failed: Some(PortErrorKind::Unavailable),
+            ..spooled.clone()
+        };
+        let line = "spool source=intake layout=1 left=1048573 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=7";
+        assert_eq!(spool(&failing, Some(12), at(9)), line, "unread saturates");
+        let line = "spool source=intake layout=1 left=1048573 unread=- range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(
+            spool(&spooled, None, at(9)),
+            line,
+            "no cursor of the source"
+        );
+        let unacked = Spooled {
+            acked: None,
+            ..spooled.clone()
+        };
+        assert_eq!(
+            spool(&unacked, Some(0), at(9)),
+            line,
+            "no acknowledged position"
+        );
+        let unread = Spooled {
+            left: None,
+            range: None,
+            last: None,
+            failed: Some(PortErrorKind::Refused),
+            failing_since_ms: None,
+            ..spooled
+        };
+        let line = "spool source=intake layout=1 left=- unread=- range=- \
+                    append_failure_kind=refused append_failure_age_ms=-";
+        assert_eq!(spool(&unread, Some(0), at(9)), line, "a failed read");
+        assert_eq!(store(2, 2), "store form_level=2 layout=2");
+        assert_eq!(store(3, 4), "store form_level=3 layout=4");
     }
 
     #[test]

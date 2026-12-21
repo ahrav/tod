@@ -224,8 +224,16 @@ impl FsBlobStore {
     /// the lookup's error and another entry a fault of class other, each at "sync the root".
     pub(crate) fn sync_root(&self) -> Result<(), Fault> {
         let root = self.root_handle.as_ref().map_err(|&fault| fault)?;
+        root.sync_all()
+            .map_err(|error| Fault::io(ROOT_SYNC, &error))?;
+        self.compare_root()
+    }
+
+    /// `compare_root` returns `Fault::other(ROOT_SYNC)` when the root path entry and the kept handle differ in device
+    /// or inode.
+    pub(crate) fn compare_root(&self) -> Result<(), Fault> {
+        let root = self.root_handle.as_ref().map_err(|&fault| fault)?;
         let io = |error| Fault::io(ROOT_SYNC, &error);
-        root.sync_all().map_err(io)?;
         let (kept, found) = (
             root.metadata().map_err(io)?,
             fs::symlink_metadata(&self.root).map_err(io)?,

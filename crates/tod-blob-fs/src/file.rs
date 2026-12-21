@@ -3,8 +3,9 @@ use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -54,6 +55,8 @@ const LOG_LENGTH: &str = "check the log's length";
 /// and in `crates/tod-intake-spool/src/lib.rs` does.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
 
 impl FsBlobStore {
     /// `adopt` runs the checks of a compartment's file on a connection the caller opened on
@@ -68,10 +71,12 @@ impl FsBlobStore {
     /// the next call on the compartment opens the file through the lazy open.
     ///
     /// A busy handler the caller set lasts until the handle's first `pass`, which installs its own and then restores the busy timeout.
-    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` holds the handle's lock.
+    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` or the read that runs
+    /// `first_use` holds the handle's lock.
     /// A closure whose `Drop` waits on the same handle therefore deadlocks that handle.
     /// While installed, the connection keeps its busy timeout, remaining hooks, limits, cache size and checkpoint
-    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
+    /// settings; `adopt` turns `SQLITE_DBCONFIG_ENABLE_QPSG` on, sets `synchronous` from the marker and
+    /// `read_uncommitted` to 0 and reads both back,
     /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to
     /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so
     /// a put past the cap fails as a full file. The cap is set once at admission, and the engine raises a
@@ -155,6 +160,10 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
+        let share = fs::symlink_metadata(self.path(compartment)).ok();
+        let share = share.map(|file| Share::take(&file));
+        // Locals drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
+        let connection = connection;
         let saved = connection
             .db_config(NO_CHECKPOINT_ON_CLOSE)
             .map_err(OpenError::engine(GUARD))?;
@@ -165,7 +174,7 @@ impl FsBlobStore {
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        self.install(&mut state, compartment, connection, Some(saved))
+        self.install(&mut state, compartment, share, connection, Some(saved))
     }
 
     /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside
@@ -233,11 +242,12 @@ impl FsBlobStore {
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
+            let share = Share::take(&file);
             let connection = open_file(&path)?;
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, connection, None)?;
+            self.install(state, compartment, Some(share), connection, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -254,6 +264,8 @@ impl FsBlobStore {
         &self,
         state: &mut State,
         compartment: CompartmentId,
+        // Parameters drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
+        share: Option<Share>,
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
@@ -277,8 +289,10 @@ impl FsBlobStore {
             Compartment {
                 connection,
                 synced: false,
+                used: false,
                 page,
                 close: deferred.then_some(close),
+                share,
             },
         );
         Ok(())
@@ -312,6 +326,9 @@ impl FsBlobStore {
             self.bound.length(file.len())?;
             self.sweep(&path, &file)?;
         }
+        connection
+            .set_db_config(STABLE_PLANS, true)
+            .map_err(OpenError::engine(PLANS))?;
         connection
             .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
             .map_err(OpenError::engine(CHUNK))?;
@@ -762,4 +779,90 @@ pub(crate) fn scalar<T: FromSql>(
     connection
         .query_row(sql, [], |row| row.get(0))
         .map_err(OpenError::engine(step))
+}
+
+/// `INDEXES` groups live shares by device and inode.
+static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+/// `STRAYS` keeps descriptors that `header` cannot verify against `named` open until `INDEXES` becomes empty.
+/// Closing one earlier could release the process's POSIX locks on that inode.
+static STRAYS: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+pub(crate) fn strays(
+    _list: &mut MutexGuard<'static, Vec<Index>>,
+) -> MutexGuard<'static, Vec<File>> {
+    STRAYS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct Index {
+    pub(crate) file: (u64, u64),
+    pub(crate) shares: usize,
+    pub(crate) descriptor: Option<File>,
+    retired: Vec<File>,
+}
+
+pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
+pub(crate) struct Share((u64, u64));
+
+impl Share {
+    pub(crate) fn take(file: &Metadata) -> Self {
+        let key = (file.dev(), file.ino());
+        let mut list = indexes();
+        match list.iter_mut().find(|index| index.file == key) {
+            Some(index) => index.shares += 1,
+            None => list.push(Index {
+                file: key,
+                shares: 1,
+                descriptor: None,
+                retired: Vec::new(),
+            }),
+        }
+        Self(key)
+    }
+
+    /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached
+    /// descriptor when its device and inode match the `symlink_metadata` for `index`; otherwise it opens `index`.
+    /// If `opened.metadata()` fails or its device and inode differ from `named`'s, `header` retains `opened` in
+    /// `STRAYS` and returns `None`.
+    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
+        let mut list = indexes();
+        let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
+        let named = fs::symlink_metadata(index).ok();
+        let named = named.filter(|named| named.is_file() && single(named).is_ok())?;
+        let held = entry
+            .descriptor
+            .as_ref()
+            .and_then(|held| held.metadata().ok());
+        if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
+            let opened = File::open(index).ok()?;
+            let found = opened.metadata().ok();
+            if found.is_none_or(|found| (found.dev(), found.ino()) != (named.dev(), named.ino())) {
+                strays(&mut list).push(opened);
+                return None;
+            }
+            entry.retired.extend(entry.descriptor.replace(opened));
+        }
+        let mut header = [0; 100];
+        let descriptor = entry.descriptor.as_ref()?;
+        descriptor.read_exact_at(&mut header, 0).ok()?;
+        Some(header)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        if let Some(at) = list.iter().position(|index| index.file == self.0) {
+            list[at].shares -= 1;
+            if list[at].shares == 0 {
+                drop(list.swap_remove(at));
+                if list.is_empty() {
+                    strays(&mut list).clear();
+                }
+            }
+        }
+    }
 }

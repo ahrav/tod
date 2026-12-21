@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -9,17 +10,31 @@ use crate::stores;
 pub const HEALTH: &str = "health.json";
 pub const TOD: &str = "var/tod";
 pub const HEALTH_NEW: &str = "health.json.new";
+pub const HEALTH_NEXT: &str = "health.json.next";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
+pub(crate) const RESTORING: &str = "restoring";
+pub(crate) const STAGING: &str = "setup-";
+const KEPT: [&str; 5] = [DATA, HEALTH, HEALTH_NEW, HEALTH_NEXT, CLIENT];
+
+/// `serves` strips trailing separators and interior `.` components from `dir`, then answers whether the result
+/// is a directory that holds an entry `SPOOL` or `SINK`, by `fs::symlink_metadata` alone.
+#[must_use]
+pub fn serves(dir: &Path) -> bool {
+    let dir: PathBuf = dir.components().collect();
+    let entry = |name| fs::symlink_metadata(dir.join(name)).is_ok();
+    fs::symlink_metadata(&dir).is_ok_and(|found| found.is_dir()) && (entry(SPOOL) || entry(SINK))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     tod: PathBuf,
     health: PathBuf,
     health_new: PathBuf,
+    health_next: PathBuf,
     data: PathBuf,
     client: PathBuf,
     user: u32,
@@ -32,6 +47,7 @@ impl Layout {
         Ok(Self {
             health: tod.join(HEALTH),
             health_new: tod.join(HEALTH_NEW),
+            health_next: tod.join(HEALTH_NEXT),
             data: tod.join(DATA),
             client: tod.join(CLIENT),
             tod,
@@ -53,6 +69,11 @@ impl Layout {
     #[must_use]
     pub fn health_new(&self) -> &Path {
         &self.health_new
+    }
+
+    #[must_use]
+    pub fn health_next(&self) -> &Path {
+        &self.health_next
     }
 
     #[must_use]
@@ -92,18 +113,32 @@ impl Layout {
     }
 
     pub fn leftovers(&self) -> io::Result<usize> {
-        let kept = [DATA, HEALTH, HEALTH_NEW, CLIENT];
         let mut count = 0;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            count += usize::from(!kept.iter().any(|kept| name == *kept));
+            count += usize::from(!KEPT.iter().any(|kept| name == *kept));
         }
         Ok(count)
     }
 
-    /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
-    /// `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count at or
-    /// above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
+    /// `foreign` lists `self.tod` and returns the first name in byte order outside `DATA`, `HEALTH`, `HEALTH_NEW`,
+    /// `HEALTH_NEXT`, `CLIENT` and the staging names. The listing's descriptor closes before `foreign` returns.
+    pub(crate) fn foreign(&self) -> io::Result<Option<OsString>> {
+        let mut first: Option<OsString> = None;
+        for entry in fs::read_dir(&self.tod)? {
+            let name = entry?.file_name();
+            let own = KEPT.iter().any(|kept| name == *kept) || staging(&name);
+            if !own && first.as_ref().is_none_or(|first| name < *first) {
+                first = Some(name);
+            }
+        }
+        Ok(first)
+    }
+
+    /// `crowded` counts entries in `self.tod` whose names fall outside `KEPT` (`DATA`, `HEALTH`, `HEALTH_NEW`,
+    /// `HEALTH_NEXT`, `CLIENT`) toward `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of
+    /// <LEFTOVERS>")` for a count at or above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors
+    /// from `self.leftovers()`.
     pub fn crowded(&self) -> io::Result<Option<String>> {
         let count = self.leftovers()?;
         let text = || format!("{count} entries beside data, at the bound of {LEFTOVERS}");
@@ -136,4 +171,36 @@ impl Error for Unread {}
 /// `unread` returns true when `Layout::new` propagates a `stores::run_user` error.
 pub(super) fn unread(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Unread>())
+}
+
+/// `staging` holds for `setup-` followed by 32 lowercase hexadecimal digits, the name that a first start gives its
+/// staging directory.
+fn staging(name: &OsStr) -> bool {
+    let hex = name.as_encoded_bytes().strip_prefix(STAGING.as_bytes());
+    let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    hex.is_some_and(|hex| hex.len() == 32 && hex.iter().all(digit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::staging;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_staging_name_is_the_prefix_and_32_lowercase_hexadecimal_digits() {
+        let digits = "0123456789abcdef".repeat(2);
+        let rows = [
+            (format!("setup-{digits}"), true),
+            (format!("setup-{}", "f".repeat(32)), true),
+            (format!("setup-{}", &digits[..31]), false),
+            (format!("setup-{digits}0"), false),
+            (format!("setup-{}A", &digits[..31]), false),
+            (format!("setup-{}g", &digits[..31]), false),
+            (format!("setup{digits}"), false),
+            (format!("Setup-{digits}"), false),
+        ];
+        for (name, held) in rows {
+            assert_eq!(staging(OsStr::new(&name)), held, "{name}");
+        }
+    }
 }

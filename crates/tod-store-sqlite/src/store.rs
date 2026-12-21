@@ -7,7 +7,8 @@
 //! meets, makes the handle refuse every later commit, as does a failed directory sync at `open` or
 //! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
-//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
+//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate"
+//! and "Ports".
 //!
 //! When `log_length` returns at least `bound` bytes before the write, `commit` requires a complete `TRUNCATE` checkpoint; on `Pass::Held` it returns `CommitError::Unavailable` before `apply` starts the write, and the handle stays usable.
 
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, ToSql, named_params, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingEvent, PendingSummary, Put,
@@ -31,23 +32,24 @@ use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
-    pending_event_task, wait_task, claimable_from, open_wait_deadline, pending_compartment) VALUES (:kind, :key, 1, \
+    pending_event_task, wait_task, claimable_from, open_wait_deadline, pending_compartment, at_restart_bound) \
+    VALUES (:kind, :key, 1, \
     :body, :delivery, :pending_source, :pending_since, :pending_correlation, :open_wait_task, :operation_task, \
     :owner_link_to, :result_of, :child_of, :pending_event_task, :wait_task, :claimable_from, :open_wait_deadline, \
-    :pending_compartment) ON CONFLICT (kind, key) DO NOTHING";
+    :pending_compartment, :at_restart_bound) ON CONFLICT (kind, key) DO NOTHING";
 const UPDATE: &str = "UPDATE main.record SET version = :version, body = :body, delivery = :delivery, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
-    pending_compartment = :pending_compartment \
+    pending_compartment = :pending_compartment, at_restart_bound = :at_restart_bound \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer'";
 const UPDATE_KEPT: &str = "UPDATE main.record SET version = :version, body = :body, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
-    pending_compartment = :pending_compartment \
+    pending_compartment = :pending_compartment, at_restart_bound = :at_restart_bound \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer' \
     AND delivery IS :delivery";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
@@ -85,10 +87,9 @@ const PENDING_OF: [&str; 2] = [
      INDEXED BY record_pending_source WHERE pending_source = ?1 AND kind = ?2 AND key > ?3 \
      ORDER BY key LIMIT ?4",
 ];
-/// The named parameters of the twelve entry columns in `IndexEntry`'s order; each column is the name past the
-/// colon, and its index is `record_` and the column. A put binds each of them, null where the record holds no
-/// entry of that column.
-const ENTRY_PARAMS: [&str; 12] = [
+/// `ENTRY_PARAMS` follows `IndexEntry` order. Each `:column` names the `record_column` index. A put binds SQL
+/// `NULL` for each missing entry.
+const ENTRY_PARAMS: [&str; 13] = [
     ":delivery",
     ":pending_source",
     ":pending_correlation",
@@ -101,6 +102,7 @@ const ENTRY_PARAMS: [&str; 12] = [
     ":wait_task",
     ":claimable_from",
     ":open_wait_deadline",
+    ":at_restart_bound",
 ];
 /// The page of `IndexEntry::Source`, which every cursor holds, answered from the primary key. It binds the same
 /// five values as a column's page, so `?1` stands unused and `?2` to `?5` keep their roles.
@@ -113,7 +115,7 @@ const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND 
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
 pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
-pub(crate) const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: i64 = 1_000;
 pub(crate) const BOUND: u64 = 256 << 20;
 /// `LONG` counts WAL frame bytes at SQLite's default autocheckpoint threshold of 1,000 frames with 512-byte pages.
@@ -126,7 +128,7 @@ const HELD: [i32; 2] = [SQLITE_BUSY, SQLITE_INTERRUPT];
 
 /// `entries` follows `ENTRY_PARAMS` order.
 struct Columns {
-    entries: [Option<Vec<u8>>; 12],
+    entries: [Option<Vec<u8>>; 13],
     pending_since: Option<i64>,
     pending_compartment: Option<[u8; 16]>,
 }
@@ -151,18 +153,21 @@ fn column(entry: &IndexEntry) -> Option<(&'static str, Vec<u8>)> {
         IndexEntry::WaitTask(task) => (":wait_task", task.to_bytes().into()),
         IndexEntry::ClaimableFrom(at) => (DUE_CLAIMABLE, time(*at)),
         IndexEntry::OpenWaitDeadline(at) => (DUE_DEADLINE, time(*at)),
+        IndexEntry::AtRestartBound(at) => (DUE_RESTART, time(*at)),
         IndexEntry::Source => return None,
     })
 }
 
 const DUE_CLAIMABLE: &str = ":claimable_from";
 const DUE_DEADLINE: &str = ":open_wait_deadline";
+const DUE_RESTART: &str = ":at_restart_bound";
 
 /// The named parameter of `index`'s time column.
 const fn due_column(index: DueIndex) -> &'static str {
     match index {
         DueIndex::ClaimableFrom => DUE_CLAIMABLE,
         DueIndex::OpenWaitDeadline => DUE_DEADLINE,
+        DueIndex::AtRestartBound => DUE_RESTART,
     }
 }
 
@@ -240,6 +245,23 @@ fn engine_stop(phase: Phase) -> impl Fn(rusqlite::Error) -> Stop {
     move |error| Stop::Fault(Fault::engine(phase, &error))
 }
 
+trait Kept: std::borrow::Borrow<Connection> {
+    fn execute_kept(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+        self.borrow().prepare_cached(sql)?.execute(params)
+    }
+
+    fn query_row_kept<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.borrow().prepare_cached(sql)?.query_row(params, row)
+    }
+}
+
+impl Kept for Connection {}
+
 /// `BEGIN` and `COMMIT` fault at their respective phases if SQLite reports success but leaves autocommit
 /// unchanged, as an authorizer that answers `Ignore` does.
 fn boundary(connection: &Connection, idle: bool, phase: Phase) -> Result<(), Stop> {
@@ -300,7 +322,7 @@ fn primary(error: &rusqlite::Error) -> i32 {
     extended_code(error) & 0xff
 }
 
-pub(crate) fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
     connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
 }
 
@@ -329,6 +351,9 @@ impl SqliteStore {
 impl Inner {
     fn quarantine(&mut self, fault: Fault) {
         self.fault.get_or_insert(fault);
+        if let Some(connection) = &self.connection {
+            connection.set_prepared_statement_cache_capacity(0);
+        }
     }
 
     fn log_length(&self) -> u64 {
@@ -401,7 +426,11 @@ impl Inner {
             Err(error) => Fault::engine(Phase::Rollback, &error),
         };
         if !connection.is_autocommit() {
-            drop(self.connection.take().map(Connection::close));
+            let closed = self.connection.take().map(Connection::close);
+            // If `Connection::close` returns `Err`, `_share` stays until `Inner` drops.
+            if closed.is_some_and(|closed| closed.is_ok()) {
+                self._share = None;
+            }
         }
         Err(found)
     }
@@ -446,7 +475,7 @@ impl Inner {
                 })
                 .and_then(|()| {
                     connection
-                        .execute(RAISE_MARK, [mark])
+                        .execute_kept(RAISE_MARK, [mark])
                         .map_err(engine_stop(Phase::ClockMark))?;
                     connection
                         .execute_batch("COMMIT")
@@ -491,7 +520,9 @@ impl Inner {
 
     /// The `meta` row's clock mark, read under the rules of the other reads. A negative mark is damage.
     pub(crate) fn mark(&mut self) -> Result<u64, PortError> {
-        let read = self.idle()?.query_row(MARK, [], |row| row.get::<_, i64>(0));
+        let read = self
+            .idle()?
+            .query_row_kept(MARK, [], |row| row.get::<_, i64>(0));
         match read.map(u64::try_from) {
             Ok(Ok(mark)) => Ok(mark),
             Ok(Err(_)) => Err(self.damaged()),
@@ -519,7 +550,7 @@ impl Inner {
     ) -> Result<Vec<T>, PortError> {
         let connection = self.idle()?;
         let read = (|| -> rusqlite::Result<Result<Vec<T>, Bad>> {
-            let mut statement = connection.prepare(sql)?;
+            let mut statement = connection.prepare_cached(sql)?;
             let mut rows = statement.query(bound)?;
             let mut found = Vec::new();
             while let Some(row) = rows.next()? {
@@ -626,7 +657,7 @@ fn listed(row: &Row<'_>) -> Result<PendingEvent, Bad> {
 fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option<u64>, Stop> {
     let bound = params![key.kind().code(), key.to_bytes()];
     let cell = connection
-        .query_row(VERSION, bound, |row| {
+        .query_row_kept(VERSION, bound, |row| {
             Ok(match row.get_ref(0)? {
                 ValueRef::Integer(version) => positive(version),
                 _ => None,
@@ -662,9 +693,9 @@ fn judge(
             mark,
         ))
     };
-    let read = connection.query_row(META, [], meta).optional();
+    let read = connection.query_row_kept(META, [], meta).optional();
     let read = read.map_err(engine_stop(Phase::Meta))?;
-    let same = layout::holds(connection, schema).map_err(engine_stop(Phase::Meta))?;
+    let same = layout::holds_kept(connection, schema).map_err(engine_stop(Phase::Meta))?;
     let Some((_, mark)) = read.filter(|(meta, _)| *meta == handle && same) else {
         return Err(Stop::Fault(Fault::other(Phase::Meta)));
     };
@@ -681,7 +712,7 @@ fn judge(
             Guard::Fence(task, token) => {
                 let bound = params![RecordKind::Task.code(), Key::Task(*task).to_bytes()];
                 let held = connection
-                    .query_row(ROW, bound, |row| {
+                    .query_row_kept(ROW, bound, |row| {
                         Ok(checked(RecordKind::Task, row, Wanted::Any))
                     })
                     .optional()
@@ -723,7 +754,7 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
             .map(|(name, value)| (*name, value as &dyn ToSql)),
     );
     let changed = match put.expect {
-        Expect::Absent => connection.execute(INSERT, row.as_slice()),
+        Expect::Absent => connection.execute_kept(INSERT, row.as_slice()),
         Expect::Version(held) => {
             let versions = i64::try_from(held)
                 .ok()
@@ -734,7 +765,7 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
             };
             row.extend_from_slice(named_params! { ":version": next, ":held": held });
             let kept = connection
-                .execute(UPDATE_KEPT, row.as_slice())
+                .execute_kept(UPDATE_KEPT, row.as_slice())
                 .map_err(engine_stop(Phase::Put))?;
             if kept > 0 {
                 return Ok(());
@@ -745,7 +776,7 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
             {
                 return Err(conflict());
             }
-            connection.execute(UPDATE, row.as_slice())
+            connection.execute_kept(UPDATE, row.as_slice())
         }
     }
     .map_err(engine_stop(Phase::Put))?;
@@ -807,7 +838,7 @@ impl RecordStore for SqliteStore {
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
         let mut inner = self.settled();
         let bound = params![source.as_str().as_bytes(), RecordKind::Event.code()];
-        let read = inner.idle()?.query_row(SUMMARY, bound, |row| {
+        let read = inner.idle()?.query_row_kept(SUMMARY, bound, |row| {
             let low = row.get::<_, Option<i64>>(1)?;
             Ok((row.get::<_, i64>(0)?, low.or(row.get(2)?)))
         });

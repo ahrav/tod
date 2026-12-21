@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
 
 use super::Stops;
@@ -39,7 +39,7 @@ impl Reason {
     }
 }
 
-/// `Refusal` displays `<word>: <entry>: <found>` using the `reason.word()` value captured at construction.
+/// `Refusal` displays `<word>: <entry>: <found>` on one line, escaping carriage returns and line feeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     reason: Reason,
@@ -50,6 +50,11 @@ impl Refusal {
     #[must_use]
     pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
         let text = format!("{}: {entry}: {found}", reason.word());
+        let text = if text.contains(['\r', '\n']) {
+            text.replace('\r', "\\r").replace('\n', "\\n")
+        } else {
+            text
+        };
         Self { reason, text }
     }
 
@@ -116,6 +121,9 @@ pub struct HealthFile {
     stops: Stops,
     last: Option<Status>,
     kept: Option<File>,
+    staged: Option<io::Result<File>>,
+    tried: Option<u8>,
+    written: Option<u8>,
 }
 
 impl HealthFile {
@@ -129,7 +137,27 @@ impl HealthFile {
             stops,
             last: None,
             kept: None,
+            staged: None,
+            tried: None,
+            written: None,
         }
+    }
+
+    pub fn stage(&mut self) {
+        self.staged = None;
+        let made = match fs::remove_file(self.layout.health_next()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.layout.health_next()),
+        };
+        let made = made.and_then(|file| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            Ok(file)
+        });
+        self.staged = Some(made);
     }
 
     pub fn write(&mut self, status: Status) -> io::Result<()> {
@@ -139,16 +167,37 @@ impl HealthFile {
         if !follows(self.last, status) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.put(status, self.written, false)
+    }
+
+    pub fn walked(&mut self, done: u64, of: u64) {
+        if self.last != Some(Status::Starting) || of == 0 {
+            return;
+        }
+        let tenth = u8::try_from(u128::from(done) * 10 / u128::from(of)).map_or(10, |n| n.min(10));
+        if self.tried.is_some_and(|tried| tenth <= tried) {
+            return;
+        }
+        self.tried = Some(tenth);
+        if self.put(Status::Starting, Some(tenth), true).is_ok() {
+            self.written = Some(tenth);
+        }
+    }
+
+    fn put(&mut self, status: Status, tenth: Option<u8>, progress: bool) -> io::Result<()> {
         self.layout.make()?;
         if self.kept.is_none() {
             self.kept = File::open(self.layout.tod()).ok();
         }
-        let line = self.line(status, self.clock.now().as_millis());
+        let line = self.line(status, tenth, self.clock.now().as_millis());
         match fs::remove_file(self.layout.health_new()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         (self.stops)(Stop::Cleared);
+        if !progress && let Some(written) = self.write_staged(status, &line) {
+            return written;
+        }
         drop(self.kept.take());
         let created = OpenOptions::new()
             .write(true)
@@ -160,7 +209,16 @@ impl HealthFile {
             file.write_all(line.as_bytes())
         });
         self.kept = File::open(self.layout.tod()).ok();
-        written?;
+        written.map_err(|error| match &self.staged {
+            Some(Err(staging)) => io::Error::new(
+                error.kind(),
+                format!("{error}: no file was staged ahead of this write: {staging}"),
+            ),
+            _ => error,
+        })?;
+        if progress {
+            return fs::rename(self.layout.health_new(), self.layout.health());
+        }
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -170,11 +228,35 @@ impl HealthFile {
         Ok(())
     }
 
-    fn line(&self, status: Status, at_ms: u64) -> String {
-        let reason = match status {
-            Status::Unhealthy(reason) => format!("\"{}\"", reason.word()),
-            Status::Starting | Status::Healthy => "null".to_owned(),
+    fn write_staged(&mut self, status: Status, line: &str) -> Option<io::Result<()>> {
+        let Some(Ok(mut file)) = self.staged.take_if(|staged| staged.is_ok()) else {
+            return None;
         };
+        let linked = fs::hard_link(self.layout.health_next(), self.layout.health_new());
+        let _ = fs::remove_file(self.layout.health_next());
+        if let Err(error) = linked {
+            return (error.kind() != io::ErrorKind::NotFound).then_some(Err(error));
+        }
+        if let Err(error) = names(&file, self.layout.health_new()) {
+            let _ = fs::remove_file(self.layout.health_new());
+            return Some(Err(error));
+        }
+        let mode = Permissions::from_mode(0o600);
+        let reset = file.set_len(0).and_then(|()| file.set_permissions(mode));
+        let written = reset.and_then(|()| file.write_all(line.as_bytes()));
+        Some(written.and_then(|()| {
+            (self.stops)(Stop::Written(status));
+            fs::rename(self.layout.health_new(), self.layout.health())?;
+            self.last = Some(status);
+            drop(file);
+            self.stage();
+            Ok(())
+        }))
+    }
+
+    fn line(&self, status: Status, tenth: Option<u8>, at_ms: u64) -> String {
+        let reason =
+            reason(status, tenth).map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         format!(
             "{{\"v\":1,\"status\":\"{}\",\"reason\":{reason},\"at_ms\":{at_ms},\"started_at_ms\":{},\"pid\":{},\"mode\":\"shadow\",\"region\":\"{}\"}}\n",
             status.word(),
@@ -185,6 +267,24 @@ impl HealthFile {
     }
 }
 
+impl Drop for HealthFile {
+    fn drop(&mut self) {
+        if let Some(Ok(file)) = &self.staged
+            && names(file, self.layout.health_next()).is_ok()
+        {
+            let _ = fs::remove_file(self.layout.health_next());
+        }
+    }
+}
+
+fn names(file: &File, name: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |found: fs::Metadata| (found.dev(), found.ino());
+    let same = id(file.metadata()?) == id(fs::symlink_metadata(name)?);
+    same.then_some(())
+        .ok_or_else(|| io::Error::other("the staged name names another file"))
+}
+
 const fn follows(last: Option<Status>, next: Status) -> bool {
     match (last, next) {
         (None, Status::Starting)
@@ -193,6 +293,14 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
         (None, Status::Healthy | Status::Unhealthy(_))
         | (Some(_), Status::Starting)
         | (Some(Status::Unhealthy(_)), Status::Healthy) => false,
+    }
+}
+
+fn reason(status: Status, tenth: Option<u8>) -> Option<String> {
+    match (status, tenth) {
+        (Status::Starting, Some(tenth)) => Some(format!("spool-check-{tenth}-of-10")),
+        (Status::Starting, None) | (Status::Healthy, _) => None,
+        (Status::Unhealthy(reason), _) => Some(reason.word().to_owned()),
     }
 }
 
@@ -283,6 +391,9 @@ pub struct Figures {
     pub accepted: Option<u64>,
     pub pending: Option<u64>,
     pub oldest_pending_age_ms: Option<u64>,
+    pub append_failure_kind: Option<&'static str>,
+    pub append_failure_age_ms: Option<u64>,
+    pub unread: Option<u64>,
     pub refused_direct: u64,
     pub refused_verified: u64,
     pub passes: u64,
@@ -314,6 +425,9 @@ struct Source<'a> {
     accepted: Option<u64>,
     pending: Option<u64>,
     oldest_pending_age_ms: Option<u64>,
+    append_failure_kind: Option<&'a str>,
+    append_failure_age_ms: Option<u64>,
+    unread: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -333,19 +447,15 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// The document reports `starting` when `self.last` is `None`. Only `Status::Unhealthy` supplies a reason.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         let status = self.last.unwrap_or(Status::Starting);
-        let reason = match status {
-            Status::Unhealthy(reason) => Some(reason.word()),
-            Status::Starting | Status::Healthy => None,
-        };
+        let reason = reason(status, self.written);
         let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
             status: status.word(),
-            reason,
+            reason: reason.as_deref(),
             at_ms: figures.at_ms,
             host_ms,
             store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
@@ -362,6 +472,9 @@ impl HealthFile {
                 accepted: figures.accepted,
                 pending: figures.pending,
                 oldest_pending_age_ms: figures.oldest_pending_age_ms,
+                append_failure_kind: figures.append_failure_kind,
+                append_failure_age_ms: figures.append_failure_age_ms,
+                unread: figures.unread,
             }],
             gate: Gate {
                 refused_direct: figures.refused_direct,
@@ -375,8 +488,14 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    pub(super) append_failed: Arc<AtomicBool>,
+    route: Arc<std::sync::Mutex<Route>>,
     appending: Arc<std::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Route {
+    kind: Option<PortErrorKind>,
+    since_ms: Option<u64>,
 }
 
 impl Shown {
@@ -384,17 +503,34 @@ impl Shown {
     pub fn new(first: HealthDocument) -> Self {
         Self {
             slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
-            append_failed: Arc::default(),
+            route: Arc::default(),
             appending: Arc::default(),
         }
     }
 
-    /// The intake's handler holds the guard of `appending` from its `append` through its store of
-    /// `append_failed`, so the stores of `append_failed` follow the order in which the appends end.
+    /// Both return values reflect the same route snapshot.
+    #[must_use]
+    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
+        let route = *held(&self.route);
+        (route.kind, route.since_ms)
+    }
+
+    pub(super) fn fail(&self, kind: Option<PortErrorKind>) {
+        held(&self.route).kind = kind;
+    }
+
+    /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
+    /// `route.kind` is `None`, `sample` clears `route.since_ms`.
+    pub(super) fn sample(&self, at_ms: Option<u64>) -> (Option<PortErrorKind>, Option<u64>) {
+        let mut route = held(&self.route);
+        route.since_ms = route.kind.and(route.since_ms.or(at_ms));
+        (route.kind, route.since_ms)
+    }
+
+    /// The intake's handler holds the guard of `appending` from its `append` through its call of `fail`, so the
+    /// kinds that `fail` stores in `route` follow the order in which the appends end.
     pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.appending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        held(&self.appending)
     }
 
     pub fn show(&self, document: HealthDocument) {
@@ -407,10 +543,14 @@ impl Shown {
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
-        self.slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        held(&self.slot)
     }
+}
+
+fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

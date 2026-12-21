@@ -1,9 +1,9 @@
 use std::io::Read;
 
 use serde::Deserialize;
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::Arrival;
-use tod_core::records::{DeliveryKey, EventKind};
+use tod_core::records::{DeliveryKey, EventKind, Position};
 use tod_listener_https::{Admission, Answer, Code};
 
 use super::{Endpoints, read, refused, unavailable};
@@ -29,10 +29,7 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     };
     let order = endpoints.shown.appending();
     let appended = endpoints.producer.append(&source(), &arrival);
-    endpoints
-        .shown
-        .append_failed
-        .store(appended.is_err(), std::sync::atomic::Ordering::Relaxed);
+    endpoints.shown.fail(failed(&appended));
     drop(order);
     (endpoints.wake)();
     if let Err(error) = appended {
@@ -43,6 +40,10 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         code: Code::Accepted,
         body: br#"{"v":1}"#.to_vec(),
     }
+}
+
+fn failed(appended: &Result<Position, PortError>) -> Option<PortErrorKind> {
+    appended.as_ref().err().map(PortError::kind)
 }
 
 /// `arrival` requires one UTF-8 JSON object and returns `None` if `v`, `feed`, or `id` appears more than once.
@@ -64,9 +65,25 @@ pub const fn unappended(_: PortErrorKind) -> Answer {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::port_error::PortErrorKind;
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::records::Position;
 
-    use super::unappended;
+    use super::{failed, unappended};
+
+    #[test]
+    fn each_kind_of_a_failed_append_has_its_word() {
+        let kinds = [
+            (PortErrorKind::Unavailable, "unavailable"),
+            (PortErrorKind::Refused, "refused"),
+            (PortErrorKind::OutcomeUnknown, "outcome_unknown"),
+        ];
+        for (kind, word) in kinds {
+            let kept = failed(&Err(PortError::new(kind, "x")));
+            assert_eq!(kept, Some(kind));
+            assert_eq!(kept.map(crate::render::kind), Some(word), "{kind:?}");
+        }
+        assert_eq!(failed(&Ok(Position::new(1).expect("a position"))), None);
+    }
 
     #[test]
     fn each_kind_of_the_spools_errors_answers_503_with_0_bytes() {
