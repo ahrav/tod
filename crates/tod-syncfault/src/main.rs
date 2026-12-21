@@ -100,8 +100,13 @@ fn run() -> ExitCode {
             let read = frames::road(&PathBuf::from(log), &PathBuf::from(shm));
             ExitCode::from(u8::from(!read))
         }
+        ["frames", "lay", live, device, kind, count] => {
+            let count = count.parse().expect("a count of frames");
+            let (live, device) = (PathBuf::from(live), PathBuf::from(device));
+            ExitCode::from(u8::from(!frames::lay(&live, &device, kind, Some(count))))
+        }
         ["frames", "lay", live, device, kind] => {
-            let laid = frames::lay(&PathBuf::from(live), &PathBuf::from(device), kind);
+            let laid = frames::lay(&PathBuf::from(live), &PathBuf::from(device), kind, None);
             ExitCode::from(u8::from(!laid))
         }
         ["frames", "evict", live, device] => {

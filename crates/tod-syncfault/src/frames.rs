@@ -220,8 +220,9 @@ pub fn road(log: &Path, shm: &Path) -> bool {
 /// `lay` copies into `device` each frame of `live` behind the device's own chain, up to the end of the live
 /// chain, with the frame's bytes 8 to 23 replaced: 16 zero bytes where `kind` is `zeros`, and where it is
 /// `other` the header's first salt less 1, its second salt with every bit inverted and the frame's stored
-/// checksum with every bit inverted. It prints the two chain lengths and the count of frames laid.
-pub fn lay(live: &Path, device: &Path, kind: &str) -> bool {
+/// checksum with every bit inverted. Where `kind` is `same` the frame keeps its bytes. `count` bounds the frames
+/// laid. It prints the two chain lengths and the count of frames laid.
+pub fn lay(live: &Path, device: &Path, kind: &str, count: Option<usize>) -> bool {
     let cached = std::fs::read(live).unwrap_or_default();
     let mut held = std::fs::read(device).unwrap_or_default();
     let Some(whole) = chain(&cached) else {
@@ -237,8 +238,12 @@ pub fn lay(live: &Path, device: &Path, kind: &str) -> bool {
     if from == 0 {
         held[..LOG_HEADER].copy_from_slice(&cached[..LOG_HEADER]);
     }
-    for at in (from..whole.holds).map(|index| LOG_HEADER + index * frame) {
+    let last = count.map_or(whole.holds, |count| (from + count).min(whole.holds));
+    for at in (from..last).map(|index| LOG_HEADER + index * frame) {
         held[at..at + frame].copy_from_slice(&cached[at..at + frame]);
+        if kind == "same" {
+            continue;
+        }
         if kind == "zeros" {
             held[at + 8..at + 24].fill(0);
         } else {
@@ -253,7 +258,7 @@ pub fn lay(live: &Path, device: &Path, kind: &str) -> bool {
     println!(
         "LAY\tdevice_chain={from}\tlive_chain={}\tlaid={}\tkind={kind}",
         whole.holds,
-        whole.holds - from
+        last - from
     );
     true
 }
