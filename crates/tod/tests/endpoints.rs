@@ -524,7 +524,7 @@ fn child() {
     let late = START + tod_core::verbs::LEASE_TERM_MS + 1;
     let clock = StoreClock::at(if role == "late" { late } else { START });
     let (wait, wake, lines) = waking(&clock);
-    let woken = !matches!(role.as_str(), "appended" | "spooled");
+    let woken = !matches!(role.as_str(), "appended" | "spooled" | "late");
     let stops = support::stops(move |stop| match (role.as_str(), stop) {
         ("appended", Stop::Appended) => park("appended"),
         ("claimed", Stop::Stepped(stepped)) if claimed(stepped) => park("claimed"),
@@ -645,6 +645,17 @@ fn health(up: &Up, client: &Arc<rustls::ClientConfig>) -> serde_json::Value {
 
 fn accepted(up: &Up, client: &Arc<rustls::ClientConfig>) -> Option<u64> {
     health(up, client)["sources"][0]["accepted"].as_u64()
+}
+
+fn spool_of(answer: &[u8]) -> String {
+    let ran = support::document(answer);
+    let out = ran["out"].as_array().expect("the lines");
+    let spool = out.iter().filter_map(serde_json::Value::as_str);
+    let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
+    let [line] = found[..] else {
+        panic!("one spool line: {ran}")
+    };
+    line.to_owned()
 }
 
 fn intake(document: &serde_json::Value) -> &serde_json::Value {
@@ -2220,12 +2231,19 @@ mod sv_30_kills_behind_a_202 {
         let events = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
         let before = accepted(&after, &client);
         let before = before.expect("the count of accepted deliveries");
+        let status = operator("status", None);
+        let unread_is = |up: &Up, field: &str| {
+            let line = spool_of(&up.exchange(&client, &status));
+            assert!(line.split_whitespace().any(|word| word == field), "{line}");
+        };
+        unread_is(&after, "unread=0");
         assert_eq!(
             after.exchange(&client, &post("/v1/intake", &second)),
             ACCEPTED,
             "the repeat"
         );
-        after.idle();
+        unread_is(&after, "unread=1");
+        after.pass();
         assert_eq!(
             accepted(&after, &client),
             Some(before + 1),
@@ -2718,17 +2736,6 @@ mod figures_of_a_pass {
 
     fn spool_line(served: &Served) -> String {
         spool_of(&served.exchange(&operator("status", None)))
-    }
-
-    fn spool_of(answer: &[u8]) -> String {
-        let ran = support::document(answer);
-        let out = ran["out"].as_array().expect("the lines");
-        let spool = out.iter().filter_map(serde_json::Value::as_str);
-        let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
-        let [line] = found[..] else {
-            panic!("one spool line: {ran}")
-        };
-        line.to_owned()
     }
 
     fn posted(served: &Served) -> [serde_json::Value; 3] {

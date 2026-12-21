@@ -1415,6 +1415,7 @@ fn checkpoint(
         .busy_timeout(wait)
         .and_then(|()| timeout(connection));
     match (answer, restored) {
+        (failed @ Checkpoint::Failed(_), Err(_)) if patient => Ok(failed),
         (Checkpoint::Failed(error), Err(_)) => Err(error),
         (answer, restored) => restored.map(|_| answer),
     }

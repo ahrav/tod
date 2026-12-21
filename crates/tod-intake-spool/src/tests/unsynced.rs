@@ -1241,54 +1241,72 @@ fn a_refused_write_whose_rollback_fails_beside_the_mark_closes_with_its_checkpoi
 
 #[test]
 fn a_failed_threshold_checkpoint_whose_busy_timeout_restore_fails_still_marks_the_file() {
-    let mut case = case("marked-behind-restore");
-    let (dir, mut first, second) = pair(&mut case);
-    let name = source("producer");
-    for key in ["a", "b"] {
-        first.append(&name, &arrival(key)).expect("append");
+    for truncate in [false, true] {
+        let mut case = case("marked-behind-restore");
+        let (dir, mut first, second) = pair(&mut case);
+        let name = source("producer");
+        for key in ["a", "b"] {
+            first.append(&name, &arrival(key)).expect("append");
+        }
+        let (through, expected) = if truncate {
+            first
+                .ack(&name, at(BASE + 1))
+                .expect("a lowered acknowledgement");
+            first.frames = 0;
+            first.truncate_sql = failing(&first);
+            (
+                BASE + 2,
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "truncate the log failed with code 1034",
+                )),
+            )
+        } else {
+            first.threshold = 1;
+            first.threshold_sql = failing(&first);
+            (BASE + 1, Ok(()))
+        };
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = Arc::clone(&reads);
+        first
+            .lock()
+            .as_mut()
+            .expect("a live connection")
+            .authorizer(Some(
+                move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                    AuthAction::Pragma { pragma_name, .. }
+                        if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                            && seen.fetch_add(1, Ordering::Relaxed) + 1 == 3 =>
+                    {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                },
+            ))
+            .expect("install the authorizer");
+        assert_eq!(
+            (first.ack(&name, at(through)), first.is_dead()),
+            (expected, true),
+            "checkpoint failure with a failed timeout restore, truncate={truncate}"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            3,
+            "the reads of the busy timeout up to the denied one, behind the failed checkpoint statement"
+        );
+        assert_eq!(
+            second.append(&name, &arrival("c")),
+            closed(),
+            "the second handle's next append"
+        );
+        assert_eq!(
+            stored(&dir),
+            positions(BASE + 2, BASE + 1),
+            "the refused append committed nothing"
+        );
+        drop((first, second));
+        case.remove();
     }
-    first.threshold = 1;
-    first.threshold_sql = failing(&first);
-    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let seen = Arc::clone(&reads);
-    first
-        .lock()
-        .as_mut()
-        .expect("a live connection")
-        .authorizer(Some(
-            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
-                AuthAction::Pragma { pragma_name, .. }
-                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
-                        && seen.fetch_add(1, Ordering::Relaxed) + 1 == 3 =>
-                {
-                    Authorization::Deny
-                }
-                _ => Authorization::Allow,
-            },
-        ))
-        .expect("install the authorizer");
-    assert_eq!(
-        (first.ack(&name, at(BASE + 1)), first.is_dead()),
-        (Ok(()), true),
-        "the lowered acknowledgement answers its committed value, and its handle closes"
-    );
-    assert_eq!(
-        reads.load(Ordering::Relaxed),
-        3,
-        "the reads of the busy timeout up to the denied one, behind the failed checkpoint statement"
-    );
-    assert_eq!(
-        second.append(&name, &arrival("c")),
-        closed(),
-        "the second handle's next append"
-    );
-    assert_eq!(
-        stored(&dir),
-        positions(BASE + 2, BASE + 1),
-        "the refused append committed nothing"
-    );
-    drop((first, second));
-    case.remove();
 }
 
 #[test]
