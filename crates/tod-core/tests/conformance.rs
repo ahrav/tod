@@ -2335,8 +2335,8 @@ mod conformance {
         use tod_core::ports::retrieval::{
             BindAnswer, BindRequest, Binding, Call, Candidate, Content, Cover, Entry, Fault,
             FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey,
-            Operation, Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision,
-            SourceName, conformance,
+            Operation, Provenance, Query, ReadAnswer, ReadRequest, Refusal, Reply, Retrieval,
+            Revision, SourceName, conformance,
         };
         use tod_core::records::{
             Authority, Budget, ClaimId, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId,
@@ -2758,12 +2758,17 @@ mod conformance {
                 Ok(BindAnswer::Refused(refusal)) => panic!("{refusal:?}"),
                 Err(dropped) => panic!("{dropped:?}"),
             };
-            let claim = Key::Claim(ClaimId::mint(Timestamp::from_millis(1), 9).expect("an id"));
-            let text = Statement::new("qq record").expect("a text");
-            let candidate = Candidate {
-                key: claim.clone(),
-                version: 4,
-                text,
+            let claim =
+                |draw| Key::Claim(ClaimId::mint(Timestamp::from_millis(1), draw).expect("an id"));
+            let (claim, lesser) = if claim(9) > claim(3) {
+                (claim(9), claim(3))
+            } else {
+                (claim(3), claim(9))
+            };
+            let candidate = |key: &Key, version| Candidate {
+                key: key.clone(),
+                version,
+                text: Statement::new("qq record").expect("a text"),
             };
             let mut sent = vec![Logged::Bind(asked.clone())];
             let mut find = |sources: &[&str], candidates: Vec<Candidate>| {
@@ -2800,15 +2805,19 @@ mod conformance {
             );
             let two = vec![
                 memory("notes", "a-three"),
-                Hit::Record(claim, 4),
+                Hit::Record(claim.clone(), 4),
+                Hit::Record(lesser.clone(), 2),
                 memory("notes", "b-one"),
                 memory("notes", "d-one"),
                 memory("decisions", "a-one"),
             ];
             assert_eq!(
-                find(&["notes", "decisions"], vec![candidate]),
+                find(
+                    &["notes", "decisions"],
+                    vec![candidate(&claim, 4), candidate(&lesser, 2)]
+                ),
                 two,
-                "SP-5 row 2: candidates, then sources as asked"
+                "SP-5 row 2: candidates as sent, then sources as asked"
             );
             let three = vec![
                 memory("notes", "a-three"),
@@ -2983,6 +2992,115 @@ mod conformance {
                  a key after its hide"
             );
             provider.clear_faults();
+            let view = |found: &Found| found.covers.get(&name("notes")).cloned();
+            provider.fault(who.workspace(), name("notes"), Fault::Lag);
+            let earlier = view(&lagged());
+            record("notes", "e-new", "qq new");
+            assert_ne!(
+                view(&lagged()),
+                earlier,
+                "the scripted provider names another view after a write that its principal sees"
+            );
+            provider.fault(who.workspace(), name("notes"), Fault::Part);
+            let part = ReadRequest {
+                call: call(),
+                binding: binding.id().clone(),
+                source: name("notes"),
+                key: key("a-three"),
+                expected: Revision::new("r1").expect("a revision"),
+            };
+            let served = provider.read(&part).accept(&part.call, now, &binding);
+            assert!(
+                matches!(served, Ok(ReadAnswer::Content(_))),
+                "the scripted provider serves a Read of a source in part: {served:?}"
+            );
+            let far = ScopeId::mint(Timestamp::from_millis(1), 8).expect("an id");
+            let far = Scope::new(
+                far,
+                Authority::empty(),
+                Budget::capped_at(Cost::from_billionths(0)),
+                CompartmentId::of(far),
+                Timestamp::from_millis(1),
+            );
+            let far = Identity::of_chain([&far]).expect("a root scope");
+            provider.record(Entry {
+                workspace: far.workspace(),
+                source: name("notes"),
+                key: key("a-far"),
+                content: Content::new(b"qq far".to_vec()),
+                readers: BTreeSet::from([far.principal()]),
+                provenance: Provenance::new("made by the case").expect("a provenance"),
+            });
+            provider.fault(who.workspace(), name("notes"), Fault::Down);
+            provider.restart();
+            let mut bound = |identity: Identity| {
+                let request = BindRequest {
+                    call: call(),
+                    identity,
+                    ..asked.clone()
+                };
+                match provider.bind(&request).accept(&request.call, now) {
+                    Ok(BindAnswer::Bound(offer)) => {
+                        request.take(offer).expect("a binding within its request")
+                    }
+                    other => panic!("{other:?}"),
+                }
+            };
+            let (near, far) = (bound(who), bound(far));
+            let mut cover = |binding: &Binding| {
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: vec![name("notes")],
+                    candidates: Vec::new(),
+                    limit: PageLimit::new(8).expect("a limit"),
+                };
+                match provider.find(&request).accept(&request.call, now, binding) {
+                    Ok(FindAnswer::Found(found)) => view(&found),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let covers = (cover(&near), cover(&far));
+            provider.clear_faults();
+            assert_eq!(
+                covers,
+                (
+                    Some(Cover::Unavailable),
+                    Some(Cover::Whole(Freshness::Unstated))
+                ),
+                "the scripted provider keeps a fault over restart and lays it on the named \
+                 workspace's source alone"
+            );
+            let turned = Arc::downgrade(&provider);
+            provider.on_call(Box::new(move || {
+                let provider = Weak::upgrade(&turned).expect("the provider stands");
+                provider.set_available(false);
+            }));
+            let out = BindRequest {
+                call: call(),
+                ..asked.clone()
+            };
+            let refused = provider.bind(&out).accept(&out.call, now);
+            provider.set_available(true);
+            let asked = FindRequest {
+                call: call(),
+                binding: near.id().clone(),
+                query: Query::new("qq").expect("a query"),
+                sources: vec![name("notes")],
+                candidates: Vec::new(),
+                limit: PageLimit::new(8).expect("a limit"),
+            };
+            let out = provider.find(&asked).accept(&asked.call, now, &near);
+            provider.set_available(true);
+            assert_eq!(
+                (refused, out),
+                (
+                    Ok(BindAnswer::Refused(Refusal::Unavailable)),
+                    Ok(FindAnswer::Unavailable)
+                ),
+                "SP-4 row 3: a Bind's and a Find's answer read the state the hook left"
+            );
         }
     }
 
