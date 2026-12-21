@@ -170,3 +170,147 @@ pub fn print(log: &Path, shm: Option<&Path>) -> bool {
     );
     true
 }
+
+/// `road` reads the log as the landed first-use step reads it: the running checksum over the header's first
+/// 24 bytes and each admitted frame's first 8 bytes and page. It prints whether that sum equals the index
+/// header's, the first admitted frame whose salts or stored checksum differ from the header's salts and the
+/// running sum, and the counts of admitted frames by what their bytes 8 to 23 hold.
+pub fn road(log: &Path, shm: &Path) -> bool {
+    let bytes = std::fs::read(log).unwrap_or_default();
+    let (Some(read), Some(index)) = (
+        chain(&bytes),
+        index(&std::fs::read(shm).unwrap_or_default()),
+    ) else {
+        println!("ROAD\tno header");
+        return false;
+    };
+    let swapped = big(&bytes, 0) & 1 == 1;
+    let admitted = index.frames.min(read.whole);
+    let mut running = sum(&bytes[..24], swapped, (0, 0));
+    let (mut first, mut zeros, mut other, mut stale) = (None, 0, 0, 0);
+    for frame in 0..admitted {
+        let at = LOG_HEADER + frame * (FRAME_HEADER + read.page);
+        running = sum(&bytes[at..at + 8], swapped, running);
+        let data = at + FRAME_HEADER;
+        running = sum(&bytes[data..data + read.page], swapped, running);
+        let salted = bytes[at + 8..at + 16] == read.salts;
+        let stored = (big(&bytes, at + 16), big(&bytes, at + 20)) == running;
+        if bytes[at + 8..at + 24].iter().all(|byte| *byte == 0) {
+            zeros += 1;
+        } else if !salted {
+            other += 1;
+        } else if !stored {
+            stale += 1;
+        }
+        if first.is_none() && !(salted && stored) {
+            first = Some(frame + 1);
+        }
+    }
+    let covered = admitted == index.frames && running == index.sum && read.salts == index.salts;
+    println!(
+        "ROAD\tadmitted={}\tin_log={}\tcovered={}\tfirst={}\tzeros={zeros}\tother_salts={other}\tstale_sums={stale}",
+        index.frames,
+        read.whole,
+        if covered { "same" } else { "differs" },
+        first.map_or_else(|| "none".to_owned(), |frame| frame.to_string()),
+    );
+    true
+}
+
+/// `lay` copies into `device` each frame of `live` behind the device's own chain, up to the end of the live
+/// chain, with the frame's bytes 8 to 23 replaced: 16 zero bytes where `kind` is `zeros`, and where it is
+/// `other` the header's first salt less 1, its second salt with every bit inverted and the frame's stored
+/// checksum with every bit inverted. It prints the two chain lengths and the count of frames laid.
+pub fn lay(live: &Path, device: &Path, kind: &str) -> bool {
+    let cached = std::fs::read(live).unwrap_or_default();
+    let mut held = std::fs::read(device).unwrap_or_default();
+    let Some(whole) = chain(&cached) else {
+        println!("LAY\tno header in the live log");
+        return false;
+    };
+    let from = chain(&held).map_or(0, |read| read.holds);
+    let frame = FRAME_HEADER + whole.page;
+    let end = LOG_HEADER + whole.holds * frame;
+    if held.len() < end {
+        held.resize(end, 0);
+    }
+    if from == 0 {
+        held[..LOG_HEADER].copy_from_slice(&cached[..LOG_HEADER]);
+    }
+    for at in (from..whole.holds).map(|index| LOG_HEADER + index * frame) {
+        held[at..at + frame].copy_from_slice(&cached[at..at + frame]);
+        if kind == "zeros" {
+            held[at + 8..at + 24].fill(0);
+        } else {
+            let first = big(&cached, 16).wrapping_sub(1);
+            held[at + 8..at + 12].copy_from_slice(&first.to_be_bytes());
+            for byte in &mut held[at + 12..at + 24] {
+                *byte = !*byte;
+            }
+        }
+    }
+    std::fs::write(device, &held).expect("write the device's copy of the log");
+    println!(
+        "LAY\tdevice_chain={from}\tlive_chain={}\tlaid={}\tkind={kind}",
+        whole.holds,
+        whole.holds - from
+    );
+    true
+}
+
+/// `evict` writes the device's copy over the live log through a descriptor of its own and zeros the live
+/// bytes behind the copy's end, so the live length stays. It prints the count of bytes that changed.
+pub fn evict(live: &Path, device: &Path) -> bool {
+    use std::os::unix::fs::FileExt;
+    let cached = std::fs::read(live).unwrap_or_default();
+    let mut held = std::fs::read(device).unwrap_or_default();
+    held.resize(cached.len(), 0);
+    let changed = cached.iter().zip(&held).filter(|(a, b)| a != b).count();
+    let file = std::fs::OpenOptions::new().write(true).open(live);
+    let written = file.and_then(|file| file.write_all_at(&held, 0));
+    println!(
+        "EVICT\tbytes={}\tchanged={changed}\twritten={}",
+        held.len(),
+        written.is_ok()
+    );
+    written.is_ok()
+}
+
+/// `twins` counts the frames of a log whose page number, commit mark and page equal those of an earlier
+/// frame of the same log. It prints one line for each with the two frames' numbers and whether each holds the
+/// header's salts, and the count beside the log's count of whole frames.
+pub fn twins(log: &Path) -> bool {
+    let bytes = std::fs::read(log).unwrap_or_default();
+    let Some(read) = chain(&bytes) else {
+        println!("TWINS\tno header");
+        return false;
+    };
+    let mut seen = std::collections::HashMap::new();
+    let mut twins = 0;
+    for frame in 0..read.whole {
+        let at = LOG_HEADER + frame * (FRAME_HEADER + read.page);
+        let data = at + FRAME_HEADER;
+        let covered = (&bytes[at..at + 8], &bytes[data..data + read.page]);
+        if let Some(first) = seen.insert(covered, frame + 1) {
+            let salted = |frame: usize| {
+                let at = LOG_HEADER + (frame - 1) * (FRAME_HEADER + read.page);
+                if bytes[at + 8..at + 16] == read.salts {
+                    "same"
+                } else {
+                    "other"
+                }
+            };
+            println!(
+                "T\t{}\tsalts={}\tpage={}\tcommit={}\tearlier={first}\tsalts={}",
+                frame + 1,
+                salted(frame + 1),
+                big(&bytes, at),
+                big(&bytes, at + 4),
+                salted(first)
+            );
+            twins += 1;
+        }
+    }
+    println!("TWINS\tframes={}\ttwins={twins}", read.whole);
+    true
+}

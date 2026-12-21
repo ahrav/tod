@@ -44,7 +44,9 @@
 //! `rewrite`, it stops ahead of its next `pwrite` to a log. With `byte`, it stops ahead of its next `pread`
 //! of one byte from a log, the read by which a store's open tells a log that holds bytes. With `touch`, it
 //! stops ahead of its next `pwrite` to a log or its next `fsync` or `fdatasync` of a log. With `spool`, it
-//! stops ahead of its next `pwrite` to the log `spool.db-wal`. The stopped
+//! stops ahead of its next `pwrite` to the log `spool.db-wal`. With `fill`, it stops ahead of its next
+//! `pwrite` of 24 bytes that ends ahead of a log's last byte, the write by which the engine fills in a frame
+//! header at a commit where the log holds no frame behind the transaction's. The stopped
 //! thread removes `hold.arm`, writes
 //! `hold.reached` and goes on once `hold.release` stands.
 //!
@@ -565,6 +567,13 @@ fn descriptor_name(fd: c_int) -> String {
     )
 }
 
+/// `ends_inside` answers whether a write of 24 bytes at `at` ends ahead of the file's last byte.
+fn ends_inside(fd: c_int, at: off_t) -> bool {
+    // SAFETY: `stat` is plain data that `fstat` fills, and `fd` is the caller's descriptor.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &raw mut stat) }) == 0 && at + 24 < stat.st_size
+}
+
 /// Numbers one write, truncation or sync of a tracked file ahead of the call and logs it. The process ends
 /// here where the event is the one `SYNCFAULT_CUT_EVENT` numbers.
 /// `event` numbers and logs tracked-file events. If a logged `ftruncate` or `pwrite` event matches
@@ -763,7 +772,7 @@ fn gate(fd: c_int, kind: &str) {
         };
         let fits = || match kind {
             "read" => true,
-            "rewrite" | "byte" | "touch" => descriptor_name(fd).ends_with("-wal"),
+            "rewrite" | "byte" | "touch" | "fill" => descriptor_name(fd).ends_with("-wal"),
             "spool" => descriptor_name(fd) == "spool.db-wal",
             _ => !log(),
         };
@@ -1385,6 +1394,9 @@ pub unsafe extern "C" fn pwrite(
     gate(fd, "rewrite");
     gate(fd, "touch");
     gate(fd, "spool");
+    if count == 24 && ends_inside(fd, at) {
+        gate(fd, "fill");
+    }
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if count > 0 {
         let call = real!("pwrite", WriteAt);
@@ -1426,6 +1438,9 @@ pub unsafe extern "C" fn pwrite64(
     gate(fd, "rewrite");
     gate(fd, "touch");
     gate(fd, "spool");
+    if count == 24 && ends_inside(fd, at) {
+        gate(fd, "fill");
+    }
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if count > 0 {
         let call = real!("pwrite64", WriteAt);

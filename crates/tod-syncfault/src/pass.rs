@@ -433,6 +433,43 @@ pub fn run(args: &[&str]) -> ExitCode {
             wait(std::env::var_os("PASS_LINGER").map(PathBuf::from));
             std::process::exit(0)
         }
+        ["road", store, dir, log, ahead] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let ahead: u64 = ahead.parse().expect("a count");
+            let from = next(&log);
+            step("ahead");
+            let held = match held(store, &dir) {
+                Ok(held) => held,
+                Err(error) => {
+                    line(&log, &format!("O\tERR\t{error}"));
+                    std::process::exit(1);
+                }
+            };
+            line(&log, "O\tOK");
+            let done = puts(&held, &log, from, ahead, 0);
+            step("x");
+            let wide = std::env::var_os("PASS_WIDE").is_some();
+            let count = sized_by("PASS_MANY", 0) as u64;
+            let answer = match &held {
+                _ if count > 0 => many(&held, from, count),
+                _ if !wide => held.put(from + ahead).map(|()| "PUT"),
+                Held::Records(records) => refused(records, from),
+                Held::Blobs(blobs) => refused_batch(blobs, from),
+                Held::Spool(spool) => {
+                    let kind = EventKind::new("note").expect("a valid kind");
+                    let body = sized(from, sized_by("PASS_SIZE", 4_000_000));
+                    let wide = Arrival::new(delivery(9_000_000 + from), kind, Vec::new(), body);
+                    let put = spool.append(&feed(), &wide);
+                    put.map(|_| "APPENDED")
+                        .map_err(|error| format!("{error:?}"))
+                }
+            };
+            match answer {
+                Ok(answer) => line(&log, &format!("X\t{answer}")),
+                Err(error) => line(&log, &format!("X\tERR\t{error}")),
+            }
+            std::process::exit(i32::from(!done))
+        }
         ["check", store, dir, log] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let store = match held(store, &dir) {
@@ -454,7 +491,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass check records|blobs|spool DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass road records|blobs|spool DIR LOG AHEAD | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
@@ -485,6 +522,34 @@ fn grow(store: &Held, dir: &Path, log: &Path, first: u64, count: u64) {
             log,
             &format!("G\t{round}\t{small}\t{small_millis}\t{large:?}\t{large_millis}\t{length}"),
         );
+    }
+}
+
+/// `many` commits `count` puts in one transaction: large notes whose draws are spread over the id's range
+/// for the record store, and payloads of 2,000 bytes in one batch for the blob store.
+fn many(held: &Held, from: u64, count: u64) -> Result<&'static str, String> {
+    match held {
+        Held::Records(records) => {
+            let mut puts = Transaction::new();
+            for at in 0..count {
+                let spread = (u128::from(at) * 7_919 + u128::from(from)) % 1_000_003;
+                puts = puts.put(large(5_000_000 + spread), Expect::Absent);
+            }
+            let committed = records.commit(puts);
+            committed
+                .map(|()| "COMMITTED")
+                .map_err(|error| format!("{error:?}"))
+        }
+        Held::Blobs(blobs) => {
+            let payloads: Vec<Vec<u8>> = (0..count)
+                .map(|at| sized(2_000_000 + from * 100_000 + at, 2_000))
+                .collect();
+            let batch: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+            let put = blobs.put_batch(CompartmentId::of(scope()), &batch);
+            put.map(|_| "COMMITTED")
+                .map_err(|error| format!("{error:?}"))
+        }
+        Held::Spool(_) => Err("the spool appends one arrival in a transaction".to_owned()),
     }
 }
 

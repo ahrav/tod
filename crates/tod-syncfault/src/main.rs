@@ -95,6 +95,19 @@ fn run() -> ExitCode {
             writes::apply(&log, &image, entry(from), entry(to), part, &skip);
             ExitCode::SUCCESS
         }
+        ["frames", "twins", log] => ExitCode::from(u8::from(!frames::twins(&PathBuf::from(log)))),
+        ["frames", "road", log, shm] => {
+            let read = frames::road(&PathBuf::from(log), &PathBuf::from(shm));
+            ExitCode::from(u8::from(!read))
+        }
+        ["frames", "lay", live, device, kind] => {
+            let laid = frames::lay(&PathBuf::from(live), &PathBuf::from(device), kind);
+            ExitCode::from(u8::from(!laid))
+        }
+        ["frames", "evict", live, device] => {
+            let done = frames::evict(&PathBuf::from(live), &PathBuf::from(device));
+            ExitCode::from(u8::from(!done))
+        }
         ["frames", log] => ExitCode::from(u8::from(!frames::print(&PathBuf::from(log), None))),
         ["frames", log, shm] => {
             let read = frames::print(&PathBuf::from(log), Some(&PathBuf::from(shm)));
