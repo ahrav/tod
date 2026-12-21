@@ -563,7 +563,7 @@ fn each_word_over_a_record_store_whose_first_page_holds_zeros_exits_1_with_one_l
     assert!(refused(&err, "status", reason), "{err}");
     for name in ["pause", "resume"] {
         let said = word(&root, name);
-        let line = format!("tod {name}: the stores did not open\n");
+        let line = format!("tod {name}: the stores did not open: {reason}\n");
         assert_eq!(said, (Some(1), String::new(), line));
     }
 }
