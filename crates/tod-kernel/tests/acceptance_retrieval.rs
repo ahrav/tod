@@ -1507,6 +1507,21 @@ fn a_move_inside_the_last_read_is_judged_ahead_of_the_result() {
     );
     assert_eq!(reads(&world).len(), 1);
     assert!(world.rig.task(task.lease.task).0.exposed);
+    let world = World::new();
+    let task = child(&world, &[world.rig.scope]);
+    let _ = world.record_as(task.identity, "memo", "key-1", TOKEN);
+    let rig = &world.rig;
+    let narrow = support::peer_put(rig, Record::Scope(rig.scope_record(rig.scope, None, &[])));
+    on_read(&world, 1, narrow);
+    let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
+    assert_eq!(
+        result,
+        Ok(partial(vec![], false, &[("memo", GapKind::Denied)])),
+        "the identity stands and the chain no longer reads the home compartment"
+    );
+    assert_eq!(world.kernel.identity(task.lease.task), Ok(task.identity));
+    assert_eq!(reads(&world).len(), 1);
+    assert!(world.rig.task(task.lease.task).0.exposed);
 }
 
 #[test]
@@ -1688,6 +1703,10 @@ fn one_call_sends_at_most_one_bind_one_find_and_twice_the_limit_of_reads() {
         [
             "bind", "find", "read", "read", "read", "read", "read", "read"
         ]
+    );
+    assert!(
+        distinct(&ids(&world)),
+        "each of the three refreshes goes out under a request id of its own"
     );
 }
 
@@ -2723,6 +2742,51 @@ fn the_zeros_helper_fails_a_planted_disclosure() {
     );
     let said = panics_with(DISCLOSURE, || world.zeros(&watched, &[&result]));
     assert!(said.contains(&text) && said.contains("provider"));
+    let origin = "protected-qzvxp".to_owned();
+    let planted = whole(
+        vec![Item::Memory {
+            source: name("memo"),
+            key: MemoryKey::new("key-1").unwrap(),
+            revision: Revision::new("r1").unwrap(),
+            provenance: Provenance::new(&origin).unwrap(),
+            content: Content::new(b"plain-qzvxq".to_vec()),
+            deadline: Timestamp::from_millis(DEADLINE),
+        }],
+        false,
+    );
+    let watched = [Watch {
+        text: origin.clone(),
+        homes: vec![],
+        sinks: vec![],
+    }];
+    assert_eq!(
+        world.hits(&watched, &[&planted]),
+        [(DISCLOSURE, origin, "returned")],
+        "the provenance of a returned item is scanned"
+    );
+}
+
+#[test]
+fn the_call_helper_fails_a_planted_trace_entry_beside_a_whole_result() {
+    use tod_core::records::TraceKind;
+    use tod_core::trace::{TraceContext, TracePayload};
+    let world = World::new();
+    let _ = world.record("memo", "key-1", TOKEN);
+    let (task, _) = world.rig.task(world.lease.task);
+    let cost = Cost::from_billionths(0);
+    let context = TraceContext::new(task.id, world.run, cost, task.scope, task.compartment);
+    let other = world.other.clone();
+    let _ = world.on_call("find", move || {
+        let kind = TraceKind::new("planted-entry").unwrap();
+        let written = other.record_trace(&context, kind, TracePayload::Bytes(vec![]));
+        assert!(written.is_ok(), "the planted entry is written");
+    });
+    let _ = panics_with(
+        "assertion `left == right` failed: one gap entry for each Partial",
+        || {
+            let _ = world.call(&world.on(), &world.query(&["memo"]));
+        },
+    );
 }
 
 #[test]
@@ -3374,4 +3438,279 @@ fn the_check_ahead_of_the_result_runs_where_a_read_gave_content_that_a_later_den
     );
     assert_eq!(result, Ok(want), "each source the Find asked holds Denied");
     assert_eq!(reads(&world).len(), 2);
+}
+
+#[test]
+fn a_find_that_covers_tod_s_source_decides_more_alone() {
+    let world = World::new();
+    let subject = subject();
+    let text = format!("{TOKEN} matched-qvzxc");
+    let kept = world.claim(subject, &text, world.rig.scope);
+    let _ = world.claim(subject, "plain-qvzxd", world.rig.scope);
+    let _ = world.claim(subject, "plain-qvzxe", world.rig.scope);
+    let called = world.call(&tod(&world), &world.about(subject, &[], 2));
+    assert_eq!(
+        called.result,
+        Ok(whole(vec![record_item(&kept, &text)], false)),
+        "three kept claims, a limit of two and a Find that says no more"
+    );
+    assert_eq!(found(&world).len(), 3);
+}
+
+#[test]
+fn a_disable_behind_a_reply_s_judgement_sends_no_further_read() {
+    for changed in [false, true] {
+        let world = World::new();
+        let _ = world.record("memo", "key-1", TOKEN);
+        let retriever = Arc::new(world.on());
+        let (off, store) = (Arc::downgrade(&retriever), world.store.clone());
+        let task = Key::Task(world.lease.task);
+        let from = world.store.ran().before_get;
+        let arm = move || {
+            store.before_get(task.clone(), || ());
+            store.before_get(task, move || off.upgrade().unwrap().disable());
+        };
+        if changed {
+            changed_at_first_read(&world, arm);
+        } else {
+            drop(world.on_call("find", arm));
+        }
+        let called = world.call(&retriever, &world.query(&["memo"]));
+        assert_eq!(
+            called.result,
+            Ok(partial(vec![], false, &[("memo", OFF)])),
+            "changed {changed}"
+        );
+        assert_eq!(
+            world.store.ran().before_get - from,
+            2,
+            "the switch went off at the second read of the task row behind the reply"
+        );
+        assert_eq!(
+            reads(&world).len(),
+            usize::from(changed),
+            "changed {changed}: no Read behind the switch"
+        );
+    }
+}
+
+#[test]
+fn a_lease_taken_inside_a_read_whose_reply_is_on_time_ends_the_call_with_the_kernel_s_error() {
+    for changed in [false, true] {
+        let world = World::new();
+        let _ = world.record("memo", "key-1", TOKEN);
+        let expiry = world.rig.task(world.lease.task).0.lease_expires_at;
+        let expiry = expiry.expect("a leased task").as_millis();
+        world
+            .rig
+            .worker_store()
+            .set(Timestamp::from_millis(expiry - 1));
+        assert!(
+            expiry + 1 < expiry - 1 + retrieval::DEADLINE_MS,
+            "the take leaves the clock inside the deadline"
+        );
+        let take = world.take_lease();
+        if changed {
+            changed_at_first_read(&world, take);
+        } else {
+            on_read(&world, 1, take);
+        }
+        let called = world.call(&world.on(), &world.query(&["memo"]));
+        assert_eq!(
+            called.result,
+            Err(KernelError::LeaseLost),
+            "changed {changed}"
+        );
+        assert_eq!(
+            world.logged(),
+            ["bind", "find", "read"],
+            "changed {changed}: no request behind the lost lease"
+        );
+    }
+}
+
+#[test]
+fn a_record_hit_under_an_unreported_cover_of_tod_s_source_is_served_by_the_fallback_alone() {
+    let world = World::new();
+    let subject = subject();
+    let text = [
+        format!("{TOKEN} lower-qvzxf"),
+        format!("{TOKEN} {TOKEN} higher-qvzxg"),
+    ];
+    let kept = claims(&world, subject, &text);
+    world.wrapper.twist(Twist::Unreported(name("tod")));
+    let called = world.call(&tod(&world), &world.about(subject, &[], 8));
+    let want = vec![
+        record_item(&kept[0], &text[0]),
+        record_item(&kept[1], &text[1]),
+    ];
+    assert_eq!(
+        called.result,
+        Ok(partial(want, false, &[("tod", OUT)])),
+        "each kept claim once, in key order"
+    );
+    assert_eq!(world.wrapper.fired(), [Twist::Unreported(name("tod"))]);
+    assert_eq!(found(&world).len(), 2);
+}
+
+#[test]
+fn the_call_s_deadline_is_read_behind_the_candidate_walk() {
+    let world = World::new();
+    let subject = subject();
+    let text = format!("{TOKEN} walked-qvzxh");
+    let kept = world.claim(subject, &text, world.rig.scope);
+    let clock = world.rig.worker_store();
+    world
+        .store
+        .before_get(kept.0.clone(), move || clock.advance(7));
+    let called = world.call(&tod(&world), &world.about(subject, &[], 8));
+    let want = Item::Record {
+        key: kept.0.clone(),
+        version: kept.1,
+        statement: Statement::new(&text).unwrap(),
+        deadline: Timestamp::from_millis(START + 7 + retrieval::DEADLINE_MS),
+    };
+    assert_eq!(called.result, Ok(whole(vec![want], false)));
+    let sent = world
+        .provider
+        .requests()
+        .into_iter()
+        .map(|logged| match logged {
+            Logged::Bind(request) => request.call.deadline,
+            Logged::Find(request) => request.call.deadline,
+            Logged::Read(request) => request.call.deadline,
+        });
+    let late = Timestamp::from_millis(START + 7 + retrieval::DEADLINE_MS);
+    assert_eq!(sent.collect::<Vec<_>>(), [late, late]);
+}
+
+#[test]
+fn a_mint_that_gives_no_id_sends_no_request_and_leaves_rejected_on_each_source_it_reached() {
+    use tod_core::trace::TraceError;
+    for place in ["bind", "find", "read"] {
+        let world = World::new();
+        let subject = subject();
+        let kept = claims(&world, subject, &texts(1)).remove(0);
+        let _ = world.record("memo", "key-1", TOKEN);
+        let clock = world.clock.clone();
+        let past = move || clock.set(Timestamp::from_millis(1 << 48));
+        let ran = match place {
+            "bind" => {
+                world.store.before_get(kept.0.clone(), past);
+                None
+            }
+            "find" => Some(world.on_call("bind", past)),
+            _ => Some(world.on_call("find", past)),
+        };
+        let retriever = tod(&world);
+        let query = world.about(subject, &["memo"], 8);
+        support::assert_refused(
+            world.rig.observer(),
+            world.store.records(),
+            &world.rig.destination,
+            KernelError::Trace(TraceError::IdUnavailable),
+            || retriever.gather(&world.kernel, &world.lease, world.run, &query),
+        );
+        let moved = match ran {
+            Some(ran) => ran.load(std::sync::atomic::Ordering::SeqCst),
+            None => world.store.ran().before_get,
+        };
+        assert_eq!(moved, 1, "the clock moved ahead of the {place}");
+        let (sent, lines) = match place {
+            "bind" => (vec![], "memo rejected\ntod rejected\n".to_owned()),
+            "find" => (
+                vec!["bind"],
+                format!("bind {}\nmemo rejected\ntod rejected\n", bind_words(&world)),
+            ),
+            _ => (
+                vec!["bind", "find"],
+                format!("bind {}\nmemo rejected\n", bind_words(&world)),
+            ),
+        };
+        assert_eq!(world.logged(), sent, "no request without an id: {place}");
+        let payload = format!("retrieval-gap 1\n{lines}");
+        let task = world.rig.task(world.lease.task).0;
+        assert_eq!(
+            *locked(&world.blobs.puts),
+            [(task.compartment, payload.into_bytes())],
+            "{place}: the one put names each source the call reached as rejected"
+        );
+    }
+}
+
+#[test]
+fn a_disable_while_the_identity_is_read_leaves_switched_off_on_tod_s_source_too() {
+    let world = World::new();
+    let subject = subject();
+    let text = texts(1);
+    let kept = claims(&world, subject, &text);
+    let retriever = Arc::new(tod(&world));
+    let (held, store) = (retriever.clone(), world.store.clone());
+    let root = Key::Scope(world.rig.scope);
+    for _ in 0..2 {
+        world.store.before_get(kept[0].0.clone(), || ());
+    }
+    world.store.before_get(kept[0].0.clone(), move || {
+        store.after_get(root, move || held.disable());
+    });
+    let called = world.call(&retriever, &world.about(subject, &["memo"], 8));
+    let want = partial(
+        vec![record_item(&kept[0], &text[0])],
+        false,
+        &[("memo", OFF), ("tod", OFF)],
+    );
+    assert_eq!(called.result, Ok(want));
+    assert_eq!(world.logged(), Vec::<&str>::new(), "no request leaves");
+    let ran = world.store.ran();
+    assert_eq!((ran.before_get, ran.after_get), (3, 1));
+}
+
+#[test]
+fn a_disable_behind_a_served_read_hands_on_no_memory_item_and_sends_no_further_read() {
+    let world = World::new();
+    let _ = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN}"));
+    let _ = world.record("notes", "key-2", TOKEN);
+    let retriever = Arc::new(world.on());
+    let (off, store) = (Arc::downgrade(&retriever), world.store.clone());
+    let task = Key::Task(world.lease.task);
+    let from = world.store.ran().before_get;
+    on_read(&world, 1, move || {
+        store.before_get(task.clone(), || ());
+        store.before_get(task, move || off.upgrade().unwrap().disable());
+    });
+    let called = world.call(&retriever, &world.query(&["memo", "notes"]));
+    assert_eq!(
+        called.result,
+        Ok(partial(vec![], false, &[("memo", OFF), ("notes", OFF)]))
+    );
+    assert_eq!(world.store.ran().before_get - from, 2);
+    assert_eq!(reads(&world).len(), 1, "no Read behind the switch");
+}
+
+#[test]
+fn a_principal_moved_behind_the_find_s_judgement_denies_each_asked_source_with_no_read() {
+    let world = World::new();
+    let task = child(&world, &[world.rig.scope]);
+    let _ = world.record_as(task.identity, "memo", "key-1", TOKEN);
+    let moved = world.peer(sibling(&world, &task, &[world.rig.scope]));
+    let (store, row) = (world.store.clone(), Key::Task(task.lease.task));
+    let from = world.store.ran().before_get;
+    drop(world.on_call("find", move || {
+        store.before_get(row.clone(), || ());
+        store.before_get(row, moved);
+    }));
+    let query = world.query(&["memo", "notes"]);
+    let called = world.call_as(&world.on(), &task.lease, task.run, &query);
+    let want = partial(
+        vec![],
+        false,
+        &[("memo", GapKind::Denied), ("notes", GapKind::Denied)],
+    );
+    assert_eq!(
+        called.result,
+        Ok(want),
+        "each source the Find asked holds Denied"
+    );
+    assert_eq!(world.store.ran().before_get - from, 2);
+    assert!(reads(&world).is_empty(), "no Read behind the move");
 }
