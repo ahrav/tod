@@ -9,8 +9,11 @@ use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, RunId, Scope, Serves, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
-use tod_kernel::{Gap, GapKind, GatherQuery, Gathered, Kernel, KernelError, Retention, Retriever};
+use tod_kernel::{
+    Gap, GapKind, GatherQuery, Gathered, Kernel, KernelError, Reason, Retention, Retriever,
+};
 
+use crate::kept::Kept;
 use crate::served::wall_ms;
 
 pub struct Seat {
@@ -22,6 +25,7 @@ pub struct Seat {
 pub struct Desk {
     pub kernel: Kernel,
     pub store: Arc<dyn RecordStore>,
+    pub blobs: Arc<Kept>,
     pub seats: Vec<Seat>,
 }
 
@@ -44,6 +48,8 @@ impl Desk {
         let mut ports = InMemoryPorts::new(seed).ports();
         let store = store.unwrap_or_else(|| ports.record_store.clone());
         ports.record_store = store.clone();
+        let blobs = Arc::new(Kept::over(ports.blob_store.clone()));
+        ports.blob_store = blobs.clone();
         let at = store.now().expect("the store reads its clock");
         let worker = WorkerId::mint(at, 0x300).expect("the clock lies inside the id range");
         let kernel = Kernel::new(ports, worker);
@@ -80,6 +86,7 @@ impl Desk {
         Self {
             kernel,
             store,
+            blobs,
             seats,
         }
     }
@@ -103,7 +110,9 @@ impl Desk {
 pub fn words(gaps: &BTreeSet<Gap>) -> String {
     let word = |gap: &Gap| {
         let kind = match gap.kind {
+            GapKind::Unavailable(Reason::SwitchedOff) => "unavailable switched-off".to_owned(),
             GapKind::Unavailable(reason) => format!("unavailable {reason:?}"),
+            GapKind::Withheld(Retention::ReferenceOnly) => "withheld reference-only".to_owned(),
             GapKind::Withheld(class) => format!("withheld {class:?}"),
             kind => format!("{kind:?}"),
         };

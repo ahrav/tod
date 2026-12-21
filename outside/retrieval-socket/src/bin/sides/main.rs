@@ -46,7 +46,9 @@ fn play(program: &Path, dir: &Path, cell: Cell, deadline: u64) -> String {
     if cell.kind != 0 {
         scene.remote.arm(cell.kind, cell.on, cell.value);
     }
+    scene.desk.blobs.taken();
     calls.push(scene.timed(0, &asked));
+    let entries = scene.desk.blobs.taken().join(" // ");
     let log = scene.remote.log();
     let tags: Vec<String> = log
         .iter()
@@ -64,7 +66,11 @@ fn play(program: &Path, dir: &Path, cell: Cell, deadline: u64) -> String {
     calls.extend([scene.timed(0, &asked), scene.timed(0, &asked)]);
     let told = |(text, micros): &(String, u128)| format!("{text}\t{:.1}", *micros as f64 / 1000.0);
     let calls: Vec<String> = calls.iter().map(told).collect();
-    format!("{}\t{}\t{dead}", calls.join("\t"), tags.join(","))
+    format!(
+        "{}\t{}\t{dead}\t{entries}",
+        calls.join("\t"),
+        tags.join(",")
+    )
 }
 
 fn main() {
@@ -75,7 +81,7 @@ fn main() {
     let program = std::env::current_exe().expect("the program's path");
     let program = program.with_file_name("provider");
     println!(
-        "cell\tplay\tfirst\tms\tfaulted\tms\tnext\tms\tlater\tms\tlast\tms\trequests\tdied\tdeadline {deadline}"
+        "cell\tplay\tfirst\tms\tfaulted\tms\tnext\tms\tlater\tms\tlast\tms\trequests\tdied\tgap entry of the faulted call\tdeadline {deadline}"
     );
     for (place, cell) in cells(deadline).into_iter().enumerate() {
         for repeat in 0..repeats {
