@@ -1,7 +1,8 @@
 use retrieval_port::frames::{BIND, FIND};
 use retrieval_socket::link::Mend;
 use retrieval_socket::served::{
-    DIE_AHEAD, DIE_INSIDE, EARLIER_AHEAD, EARLIER_BEHIND, GARBLED, HOLD, LONG, SHORT, SILENT, STALL,
+    DIE_AHEAD, DIE_INSIDE, EARLIER_AHEAD, EARLIER_BEHIND, GARBLED, HOLD, HUGE, LONG, SHORT, SILENT,
+    STALL,
 };
 
 #[derive(Clone, Copy)]
@@ -113,6 +114,22 @@ pub fn cells(deadline: u64) -> Vec<Cell> {
             Skew::Ahead(2 * deadline),
         ),
         skewed("clock behind by half, no fault", 0, Skew::Behind(half)),
+        Cell {
+            skew: Skew::Ahead(half),
+            ..cell(
+                "clock ahead by half, the find's reply at two thirds",
+                HOLD,
+                FIND,
+                2 * deadline / 3,
+            )
+        },
+        cell("the bind's reply stalls, a new connection", STALL, BIND, 5),
+        cell(
+            "a count past the bound ahead of the find's reply",
+            HUGE,
+            FIND,
+            0,
+        ),
         skewed("clock still, no fault", 0, Skew::Still),
         skewed("clock still, no reply to the find", SILENT, Skew::Still),
     ]

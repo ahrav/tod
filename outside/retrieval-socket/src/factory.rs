@@ -1,0 +1,52 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use retrieval_port::adapter::Wired;
+use retrieval_port::flaw::Flaw;
+use tod_core::ports::retrieval::{Declined, Factory, Retrieval, Revision, Staging};
+use tod_core::records::Timestamp;
+
+use crate::desk::wall;
+use crate::link::{Mend, Socket, Wait};
+use crate::remote::Remote;
+use crate::served::SILENT;
+
+pub struct Socketed {
+    pub remote: Remote,
+    pub port: Wired<Socket>,
+}
+
+impl Socketed {
+    pub fn new(program: &Path, dir: &Path) -> Self {
+        let remote = Remote::start(program, dir);
+        let socket = Socket::new(remote.data(), Arc::new(wall), Wait::Clock, Mend::Fresh);
+        Self {
+            port: Wired::new(socket, Flaw::None),
+            remote,
+        }
+    }
+}
+
+impl Factory for Socketed {
+    fn port(&self) -> &dyn Retrieval {
+        &self.port
+    }
+
+    fn now(&self) -> Timestamp {
+        wall()
+    }
+
+    /// `HoldReply` lets the provider serve the next request, then suppresses the reply.
+    fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined> {
+        if matches!(staging, Staging::HoldReply) {
+            self.remote.arm(SILENT, 0, 0);
+            return Ok(None);
+        }
+        Ok(self.remote.lay(staging))
+    }
+
+    fn reset_after_decline(&self) {
+        self.remote.lay(&Staging::ClearFaults);
+        self.remote.lay(&Staging::Available(true));
+    }
+}

@@ -88,10 +88,14 @@ impl<T: Transport> Wired<T> {
                 ];
                 let own = self.is(Flaw::AnAdapterTakesABindingOfAnotherParty)
                     || self.is(Flaw::AnAdapterKeepsABindingForTheNextBind);
+                let rejected = Some(BindAnswer::Refused(Refusal::Rejected));
                 if party != asked && !own {
-                    return None;
+                    return rejected;
                 }
-                let offer = Offer::new(request, id.clone(), version, &sources, &operations, ends)?;
+                let made = Offer::new(request, id.clone(), version, &sources, &operations, ends);
+                let Some(offer) = made else {
+                    return rejected;
+                };
                 let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
                 versions.insert(id, version);
                 return Some(BindAnswer::Bound(offer));
@@ -145,7 +149,7 @@ impl<T: Transport> Retrieval for Wired<T> {
             None => BindAnswer::Refused(Refusal::Unavailable),
             Some(body) => {
                 let answer = self.bound(request, &mut In(body));
-                answer.unwrap_or(BindAnswer::Refused(Refusal::Rejected))
+                answer.unwrap_or(BindAnswer::Refused(Refusal::Unavailable))
             }
         };
         if let (Some(body), true) = (body, reuse) {

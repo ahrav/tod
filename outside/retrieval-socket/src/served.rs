@@ -21,6 +21,7 @@ pub const DIE_INSIDE: u8 = 7;
 pub const EARLIER_AHEAD: u8 = 8;
 pub const EARLIER_BEHIND: u8 = 9;
 pub const STALL: u8 = 10;
+pub const HUGE: u8 = 11;
 
 pub struct Served {
     pub provider: Provider,
@@ -109,6 +110,7 @@ pub fn serve_data(shared: &Shared, mut stream: UnixStream) {
                     let _ = write_frame(&mut stream, earlier);
                 }
             }
+            HUGE => drop(stream.write_all(&[0xff; 4])),
             _ => {}
         }
         let _ = write_frame(&mut stream, &reply);
