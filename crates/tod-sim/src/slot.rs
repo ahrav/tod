@@ -123,7 +123,8 @@ impl SlotContext {
         engine.pass(self.slot, PassMark::Start(due));
         let pass = worker.pass();
         let started = pass.did == PassKind::Started;
-        engine.pass(self.slot, PassMark::End { started });
+        let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
+        engine.pass(self.slot, PassMark::End { started, slack });
         pass
     }
 

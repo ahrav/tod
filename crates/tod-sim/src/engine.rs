@@ -193,6 +193,8 @@ struct Passing {
     due: Vec<CorrelationId>,
     timed: Vec<CorrelationId>,
     failed_read: bool,
+    fresh: bool,
+    rounds: u32,
 }
 
 /// The engine's state behind its lock.
@@ -254,6 +256,9 @@ struct Core {
     probed_failures: u64,
     passes: BTreeMap<SlotId, Passing>,
     pass_calls: [u32; 2],
+    own: BTreeMap<SlotId, u64>,
+    /// `rested` stores `(outside(slot), phase)` from the latest pass for `slot` that ended with `slack == true`.
+    rested: BTreeMap<SlotId, (u64, Phase)>,
 }
 
 impl Core {
@@ -294,6 +299,11 @@ impl Core {
 
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
+    }
+
+    fn outside(&self, slot: SlotId) -> u64 {
+        let own = self.own.get(&slot).copied().unwrap_or(0);
+        self.changes.wrapping_sub(own)
     }
 }
 
@@ -531,6 +541,8 @@ fn launch(
         probed_failures: 0,
         passes: BTreeMap::new(),
         pass_calls: [0; 2],
+        own: BTreeMap::new(),
+        rested: BTreeMap::new(),
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -811,6 +823,9 @@ impl Run {
         }
         if did == Did::Acted {
             core.changed();
+            if let Some(own) = core.own.get_mut(&slot) {
+                *own += 1;
+            }
             if core.calls[at] == calls {
                 let phase = core.phase_index();
                 core.silent[phase] = core.silent[phase].saturating_add(1);
@@ -1535,16 +1550,20 @@ impl Engine for Run {
     }
 
     fn pass(&self, slot: SlotId, mark: PassMark) {
-        let started = match mark {
+        let (started, slack) = match mark {
             PassMark::Start(due) => {
+                let mut core = self.core();
+                core.own.entry(slot).or_default();
+                let outside = core.outside(slot);
                 let pass = Passing {
                     due,
+                    fresh: core.rested.get(&slot) != Some(&(outside, core.phase)),
                     ..Passing::default()
                 };
-                self.core().passes.insert(slot, pass);
+                core.passes.insert(slot, pass);
                 return;
             }
-            PassMark::End { started } => started,
+            PassMark::End { started, slack } => (started, slack),
         };
         let Some(pass) = self.core().passes.remove(&slot) else {
             return;
@@ -1555,6 +1574,12 @@ impl Engine for Run {
                 .is_some_and(|cursor| cursor.last_failure.is_some())
         });
         let mut core = self.core();
+        if slack {
+            let behind = (core.outside(slot), core.phase);
+            core.rested.insert(slot, behind);
+        } else {
+            core.rested.remove(&slot);
+        }
         if started {
             let at = core.phase_index();
             core.pass_calls[at] = core.pass_calls[at].saturating_add(crate::liveness::PER_WAKE);
@@ -1733,8 +1758,12 @@ impl Engine for Run {
             && let Some(pass) = core.passes.get_mut(&slot)
         {
             pass.failed_read |= answer.grant != Grant::Proceed;
-            let at = core.phase_index();
-            core.pass_calls[at] = core.pass_calls[at].saturating_add(crate::liveness::PER_SEEK);
+            let counts = pass.fresh || pass.rounds > 0;
+            pass.rounds += 1;
+            if counts {
+                let at = core.phase_index();
+                core.pass_calls[at] = core.pass_calls[at].saturating_add(crate::liveness::PER_SEEK);
+            }
         }
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
@@ -1840,6 +1869,9 @@ impl Engine for Run {
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();
+                if core.passes.contains_key(&slot) {
+                    *core.own.entry(slot).or_default() += 1;
+                }
                 if core.stack.len() > 1 {
                     core.plan.land(Word::Reorder);
                 }
