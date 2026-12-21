@@ -25,16 +25,16 @@ fn clock(skew: Skew) -> Reading {
     }
 }
 
-fn play(program: &Path, dir: &Path, cell: Cell, deadline: u64) -> String {
+fn play(program: &Path, dir: &Path, cell: Cell, deadline: u64, margin: u64) -> String {
     let people = [principals()[0]];
-    let mut scene = Scene::new(
-        program,
-        dir,
-        &people,
-        clock(cell.skew),
-        Wait::Clock,
-        cell.mend,
-    );
+    let reading = clock(cell.skew);
+    let mut scene = match margin {
+        0 => Scene::new(program, dir, &people, reading, Wait::Clock, cell.mend),
+        margin => {
+            let margin = Duration::from_millis(margin);
+            Scene::watched(program, dir, &people, reading, cell.mend, margin)
+        }
+    };
     let lay = |scene: &Scene| {
         scene.record(0, "notes", "k1", "qzvkt one");
         scene.record(0, "notes", "k2", "qzvkt two");
@@ -78,6 +78,7 @@ fn main() {
     let base = PathBuf::from(args.next().expect("a directory for the plays"));
     let mut number = |default: u64| args.next().and_then(|n| n.parse().ok()).unwrap_or(default);
     let (deadline, repeats, only) = (number(300), number(3), number(u64::MAX));
+    let margin = number(0);
     let program = std::env::current_exe().expect("the program's path");
     let program = program.with_file_name("provider");
     println!(
@@ -92,7 +93,7 @@ fn main() {
             std::fs::create_dir_all(&dir).expect("the play's directory");
             let (row, rows) = mpsc::channel();
             let (program, held) = (program.clone(), dir.clone());
-            std::thread::spawn(move || row.send(play(&program, &held, cell, deadline)));
+            std::thread::spawn(move || row.send(play(&program, &held, cell, deadline, margin)));
             let bound = Duration::from_millis(10 * deadline + 10_000);
             match rows.recv_timeout(bound) {
                 Ok(row) => println!("{}\t{repeat}\t{row}", cell.name),

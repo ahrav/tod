@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use retrieval_port::adapter::Wired;
 use retrieval_port::flaw::Flaw;
@@ -15,6 +15,7 @@ use crate::desk::{Desk, list, wall, words};
 use crate::link::{Mend, Reading, Socket, Wait};
 use crate::remote::Remote;
 use crate::routed::Routed;
+use crate::watched::Watched;
 
 pub struct Scene {
     pub remote: Remote,
@@ -77,6 +78,21 @@ impl Scene {
             people,
             Arc::new(Wired::new(socket, Flaw::None)),
         )
+    }
+
+    /// `watched` wraps the socket adapter in `Watched`, which reads `wall`, the clock of the SQLite store.
+    pub fn watched(
+        program: &Path,
+        dir: &Path,
+        people: &[Identity],
+        clock: Reading,
+        mend: Mend,
+        margin: Duration,
+    ) -> Self {
+        let socket = Socket::new(dir.join("data.sock"), clock, Wait::Clock, mend);
+        let inner: Arc<dyn Retrieval> = Arc::new(Wired::new(socket, Flaw::None));
+        let port = Watched::new(inner, Arc::new(wall), margin);
+        Self::over(program, dir, people, Arc::new(port))
     }
 
     pub fn routed(program: &Path, dir: &Path, people: &[Identity]) -> Self {
