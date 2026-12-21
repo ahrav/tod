@@ -42,8 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, found,
-    grounds, opens, registration, woke,
+    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
+    found, grounds, opens, registration, woke,
 };
 use crate::world::World;
 
@@ -1227,6 +1227,13 @@ impl Run {
         for held in open.values_mut().flatten() {
             held.take(&after);
         }
+        let passed = rules.finished.as_ref().and_then(|mark| {
+            let held = open.get(&mark.slot)?;
+            let held = held
+                .iter()
+                .find(|held| held.ground.stage() == Stage::Protected)?;
+            Some(held.window)
+        });
         if !open.is_empty() {
             self.core().windows = open;
         }
@@ -1258,6 +1265,9 @@ impl Run {
         }
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
+        }
+        if let Some(mark) = &rules.finished {
+            tally = tally.join(finished(mark, passed));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1414,6 +1424,7 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
+    finished: Option<Mark>,
 }
 
 #[derive(Debug)]
@@ -1893,6 +1904,7 @@ impl Engine for Run {
                     let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
                     let done = task.is_some_and(|task| puts.contains(&task));
                     if done && self.world.judged().is_some() {
+                        rules.finished = Some(mark.clone());
                         let entries = call.fences.len() + call.checks.len() + puts.len();
                         let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));
                         if call.checks.iter().any(counted) {
