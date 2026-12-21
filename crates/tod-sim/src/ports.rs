@@ -369,6 +369,7 @@ pub enum Found {
     Sent,
     Stored(WaitState),
     Settled(OperationState),
+    Denied,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
