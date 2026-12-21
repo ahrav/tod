@@ -14694,6 +14694,23 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
          {same_as_copy_2:?}; the files of copy-2: {:?}",
         sizes_under(&held.root().join("copy-2"))
     );
+    let head_of = |path: String| {
+        let mut head = [0_u8; 64];
+        let read = File::open(&path).and_then(|mut file| file.read_exact(&mut head));
+        let words = [24, 28, 36].map(|at| big_word(&head, at));
+        read.map(|()| words).ok()
+    };
+    let differing = said_by(&format!(
+        "cmp -l {h}/copy-2/records/store.db {d}/records/store.db 2>/dev/null | awk '{{ print \
+         int(($1 - 1) / 4096) + 1 }}' | uniq | tr '\\n' ' '"
+    ));
+    println!(
+        "{label}: a: the record store's header [change counter, pages, free pages] in copy-2: \
+         {:?}; as the root stands: {:?}; the pages that differ by bytes inside copy-2's length: {}",
+        head_of(format!("{h}/copy-2/records/store.db")),
+        head_of(format!("{d}/records/store.db")),
+        differing.trim()
+    );
     println!(
         "{label}: a: accepted behind each life: {at_1}, {at_2}, {at_3}; copy-1 and copy-2 by cp -a: \
          {copy_1:?} {copy_2:?}; a status on the stopped root between the second and the third life: \
