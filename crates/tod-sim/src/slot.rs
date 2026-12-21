@@ -1380,7 +1380,9 @@ mod tests {
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Ground, Mark, admitted, commit_step, grounds, protected, registration};
+        use super::super::{
+            Ground, Mark, admitted, commit_step, grounds, opens, protected, registration,
+        };
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1675,6 +1677,23 @@ mod tests {
             };
             let unchained = [Ground::Unproven(task()), size(usize::MAX)];
             assert_eq!(of(&finish(Vec::new(), Vec::new())), unchained);
+            let marks = [mark.clone(), bind.clone(), step_mark(&[])];
+            let finishing = finish(Vec::new(), vec![correlation()]);
+            let open = [true, true, false, true];
+            let verbs = marks.iter().chain([&finishing]);
+            assert_eq!(
+                verbs.map(|mark| opens(&mark.verb)).collect::<Vec<_>>(),
+                open
+            );
+            let alpha = SourceId::new("alpha").expect("a valid source");
+            let closed = [
+                Verb::Intake(alpha),
+                Verb::Claim(task()),
+                Verb::RegisterWait(correlation()),
+            ];
+            for verb in closed {
+                assert!(!opens(&verb), "{verb:?}");
+            }
             let serving = judging(Box::new(|_, _| ()));
             let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &serving, false);
             assert_eq!(of(&finish(Vec::new(), Vec::new())), [size(63)]);

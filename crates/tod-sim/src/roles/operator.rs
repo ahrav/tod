@@ -1043,6 +1043,42 @@ mod tests {
     }
 
     #[test]
+    fn on_three_ladders_a_hang_of_row_0_offers_its_restore_and_a_span_past_the_restore_of_each_row()
+    {
+        let rig = rig_with(laddered(&[3, 2, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_span();
+        open_bind(&world, &mut slot);
+        let top = world.ladders()[0][0];
+        let own = own_scope(&world);
+        assert!(Operator::put(&mut slot, own, Form::Hang(top), &[]));
+        let hung = granted(&world);
+        let first = before_calls(&rig, A);
+        for nth in 0..2 {
+            rig.engine.grant(A, first + 2 * nth + 1, Grant::FailBefore);
+        }
+        let mut picks = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+            picks.push(last_pick(&rig));
+        }
+        let offered: Vec<u64> = picks.iter().map(|(count, _)| *count).collect();
+        assert_eq!(offered, [2, 1]);
+        let mut ordinals: Vec<u64> = picks.iter().map(|(_, ordinal)| *ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, [1, 6], "the restore of row 0 and the span");
+        assert_eq!(
+            operator.step(&mut slot),
+            Ok(Did::Idle),
+            "each move is tried"
+        );
+        assert_eq!(granted(&world), hung);
+        assert_eq!(operator.spans, MOVES);
+        rig.engine.release();
+    }
+
+    #[test]
     fn while_a_task_runs_and_no_bind_or_send_is_open_a_ladder_operator_hangs_by_its_late_count() {
         let rig = rig_with(laddered(&[3, 2]));
         let world = Arc::clone(&rig.shared.world);
