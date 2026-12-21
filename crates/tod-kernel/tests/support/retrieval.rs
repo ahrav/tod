@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use tod_core::identity::Identity;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, Binding, BindingId, Content, Entry, FindAnswer, FindRequest, Hit,
@@ -51,6 +52,7 @@ pub enum Twist {
     Refuse(Refusal),
     RejectFind,
     ReadOnly,
+    NoSource,
     FindVersion,
     AddHit(Hit),
     Twice,
@@ -82,10 +84,10 @@ impl Wrapper {
     fn take(&self, bind: bool) -> Option<Twist> {
         let mut held = locked(&self.held);
         let on_bind = |twist: &Twist| {
-            use Twist::{EarlierBind, OtherIdentity, OtherVersion, ReadOnly, Refuse};
+            use Twist::{EarlierBind, NoSource, OtherIdentity, OtherVersion, ReadOnly, Refuse};
             matches!(
                 twist,
-                EarlierBind | OtherIdentity(_) | OtherVersion | ReadOnly | Refuse(_)
+                EarlierBind | NoSource | OtherIdentity(_) | OtherVersion | ReadOnly | Refuse(_)
             )
         };
         held.twist.take_if(|twist| on_bind(twist) == bind)
@@ -127,6 +129,12 @@ impl Retrieval for Wrapper {
                 let read = BTreeSet::from([Operation::Read]);
                 let ends = request.call.deadline;
                 let offer = Offer::new(request, id, VERSION, &request.sources, &read, ends);
+                Some(BindAnswer::Bound(offer.unwrap()))
+            }
+            Twist::NoSource => {
+                let id = BindingId::new("b-none").unwrap();
+                let (none, ends) = (BTreeSet::new(), request.call.deadline);
+                let offer = Offer::new(request, id, VERSION, &none, &request.operations, ends);
                 Some(BindAnswer::Bound(offer.unwrap()))
             }
             twist => unreachable!("{twist:?} twists a Find"),
@@ -201,6 +209,7 @@ pub struct World {
     pub store: Arc<Hooked>,
     pub blobs: Arc<Blobs>,
     pub kernel: Kernel,
+    pub clock: Arc<InMemoryClock>,
     pub other: Arc<Kernel>,
     pub provider: Arc<InMemoryRetrieval>,
     pub wrapper: Arc<Wrapper>,
@@ -226,6 +235,8 @@ impl World {
         ports.record_store = store.clone();
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
+        let clock = Arc::new(InMemoryClock::new(rig.at()));
+        ports.clock = clock.clone();
         let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
         let other = Arc::new(rig.other_worker());
         let lease = rig.leased_task("task-1");
@@ -245,6 +256,7 @@ impl World {
             store,
             blobs,
             kernel,
+            clock,
             other,
             provider,
             wrapper,

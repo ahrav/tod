@@ -926,6 +926,14 @@ fn a_reply_that_breaks_its_request_is_dropped_whole_and_its_planted_key_stands_n
             8,
         ),
         (Twist::Twice, 8),
+        (
+            Twist::AddHit(Hit::Memory(
+                name("memo"),
+                MemoryKey::new("key-1").unwrap(),
+                Revision::new("r9").unwrap(),
+            )),
+            8,
+        ),
         (Twist::FindVersion, 8),
     ];
     for (twist, limit) in rows {
@@ -1398,4 +1406,244 @@ fn a_lease_lost_behind_the_last_check_leaves_the_result_and_its_gap_entry() {
         before + 1,
         "the entry stands behind its lost reply"
     );
+}
+
+#[test]
+fn a_reply_behind_the_deadline_is_dropped_and_one_at_the_deadline_is_taken() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
+        let world = World::new();
+        let _ = world.record("memo", "key-pzqxv", TOKEN);
+        let clock = world.rig.worker_store();
+        let ran = world.on_call(operation, move || clock.advance(DEADLINE_MS + 1));
+        let called = world.call(&world.on(), &world.query(&["memo", "refs"]));
+        assert_eq!(
+            called.result,
+            Ok(lacking(&[("memo", DROPPED), ("refs", DROPPED)])),
+            "a reply to the {operation} one millisecond behind the deadline"
+        );
+        assert_eq!(
+            ran.load(SeqCst),
+            1,
+            "the clock moved inside the {operation}"
+        );
+        assert_eq!(world.logged(), logged, "{operation}");
+        let lines = "memo unavailable dropped\nrefs unavailable dropped\n";
+        assert_eq!(
+            called.payloads,
+            [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
+        );
+        let text = format!("{:?}{}", called.result, world.stores());
+        assert!(
+            !text.contains("key-pzqxv"),
+            "no key of the late reply stands"
+        );
+        world.quiet();
+        let world = World::new();
+        let key = world.record("memo", "key-1", TOKEN);
+        let clock = world.rig.worker_store();
+        let ran = world.on_call(operation, move || clock.advance(DEADLINE_MS));
+        let called = world.call(&world.on(), &world.query(&["memo"]));
+        let want = Gathered::Whole {
+            items: vec![item("memo", &key)],
+            more: false,
+        };
+        assert_eq!(
+            called.result,
+            Ok(want),
+            "a reply to the {operation} at the deadline is taken"
+        );
+        assert_eq!(
+            ran.load(SeqCst),
+            1,
+            "the clock moved inside the {operation}"
+        );
+        assert_eq!(world.logged(), ["bind", "find"], "{operation}");
+    }
+}
+
+#[test]
+fn a_binding_that_grants_no_source_gets_no_find_and_each_source_is_denied() {
+    let world = World::new();
+    let _ = world.record("memo", "key-1", TOKEN);
+    world.wrapper.twist(Twist::NoSource);
+    let called = world.call(&world.on(), &world.query(&["memo", "refs"]));
+    let denied = [("memo", GapKind::Denied), ("refs", GapKind::Denied)];
+    assert_eq!(called.result, Ok(lacking(&denied)));
+    assert_eq!(world.logged(), ["bind"], "one Bind and no Find");
+    assert_eq!(world.wrapper.fired(), [Twist::NoSource]);
+    let lines = "memo denied\nrefs denied\n";
+    assert_eq!(
+        called.payloads,
+        [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
+    );
+    world.quiet();
+    let called = world.call(&world.on(), &world.query(&["memo", "refs"]));
+    assert!(
+        matches!(called.result, Ok(Gathered::Whole { .. })),
+        "the provider's own binding grants both sources"
+    );
+    assert_eq!(world.logged(), ["bind", "bind", "find"]);
+}
+
+#[test]
+fn one_key_under_two_sources_is_two_hits() {
+    let world = World::new();
+    let memo = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN}"));
+    let notes = world.record("notes", "key-1", TOKEN);
+    let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
+    let items = vec![item("memo", &memo), item("notes", &notes)];
+    assert_eq!(
+        called.result,
+        Ok(Gathered::Whole { items, more: false }),
+        "one key text under two sources is no hit twice"
+    );
+    assert_eq!(world.logged(), ["bind", "find"]);
+}
+
+#[test]
+fn a_mint_that_gives_no_id_sends_no_request_and_each_source_the_call_reached_is_rejected() {
+    use tod_core::records::Timestamp;
+    use tod_core::trace::TraceError;
+    let past = Timestamp::from_millis(1 << 48);
+    let rows = [
+        (
+            "ahead of the Bind",
+            false,
+            &[][..],
+            "memo rejected\nnotes rejected\n",
+        ),
+        (
+            "ahead of the Find",
+            true,
+            &["bind"],
+            "memo rejected\nnotes denied\n",
+        ),
+    ];
+    for (place, inside, sent, lines) in rows {
+        let world = World::new();
+        let _ = world.record("memo", "key-1", TOKEN);
+        world.provider.take_source(world.identity, name("notes"));
+        let clock = world.clock.clone();
+        let ran = match inside {
+            true => Some(world.on_call("bind", move || clock.set(past))),
+            false => {
+                clock.set(past);
+                None
+            }
+        };
+        let retriever = world.on();
+        let query = world.query(&["memo", "notes", "temp"]);
+        support::assert_refused(
+            world.rig.observer(),
+            world.store.records(),
+            &world.rig.destination,
+            KernelError::Trace(TraceError::IdUnavailable),
+            || retriever.gather(&world.kernel, &world.lease, world.run, &query),
+        );
+        assert_eq!(world.logged(), sent, "no request leaves {place}");
+        if let Some(ran) = ran {
+            let runs = ran.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(runs, 1, "the clock moved inside the Bind");
+        }
+        let line = match inside {
+            true => bind_line(&world),
+            false => String::new(),
+        };
+        let payload = format!("retrieval-gap 1\n{line}{lines}temp withheld transient\n");
+        let task = world.rig.task(world.lease.task).0;
+        assert_eq!(
+            *world.blobs.puts.lock().unwrap(),
+            [(task.compartment, payload.into_bytes())],
+            "{place}: the one put names each source the call reached as rejected"
+        );
+    }
+    let world = World::new();
+    let key = world.record("memo", "key-1", TOKEN);
+    world.clock.set(Timestamp::from_millis((1 << 48) - 1));
+    let called = world.call(&world.on(), &world.query(&["memo"]));
+    let want = Gathered::Whole {
+        items: vec![item("memo", &key)],
+        more: false,
+    };
+    assert_eq!(
+        called.result,
+        Ok(want),
+        "a clock at the last millisecond an id holds"
+    );
+}
+
+#[test]
+fn a_hit_under_a_denied_or_an_unavailable_cover_is_not_used_and_the_reply_is_kept() {
+    type Lay = fn(&World);
+    let take: Lay = |world| {
+        let (provider, identity) = (world.provider.clone(), world.identity);
+        world.on_call("find", move || provider.take_source(identity, name("memo")));
+    };
+    let down: Lay = |world| {
+        world
+            .provider
+            .fault(world.identity.workspace(), name("memo"), Fault::Down)
+    };
+    for (lay, kind, words) in [
+        (take, GapKind::Denied, "denied"),
+        (down, OUT, "unavailable unavailable"),
+    ] {
+        let world = World::new();
+        let _ = world.record("memo", "key-1", TOKEN);
+        let notes = world.record("notes", "key-2", TOKEN);
+        lay(&world);
+        let planted = MemoryKey::new("key-wqpzx").unwrap();
+        let hit = Hit::Memory(name("memo"), planted, Revision::new("r1").unwrap());
+        world.wrapper.twist(Twist::AddHit(hit.clone()));
+        let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
+        assert_eq!(
+            called.result,
+            Ok(holding(vec![item("notes", &notes)], &[("memo", kind)])),
+            "{words}: the other source's key is used and the reply is not dropped"
+        );
+        assert_eq!(
+            called.payloads,
+            [format!(
+                "retrieval-gap 1\n{}memo {words}\n",
+                bind_line(&world)
+            )]
+        );
+        assert_eq!(world.logged(), ["bind", "find"], "{words}");
+        assert_eq!(world.wrapper.fired(), [Twist::AddHit(hit)], "{words}");
+        let text = format!("{:?}{:?}{}", called.result, called.payloads, world.stores());
+        assert!(
+            !text.contains("key-wqpzx") && !text.contains("key-1"),
+            "{words}: no key of the barred source stands"
+        );
+    }
+}
+
+#[test]
+fn an_off_state_answers_ahead_of_the_rows_of_the_identity() {
+    use tod_core::port_error::PortErrorKind;
+    for (wired, kind) in [(false, ABSENT), (true, OFF)] {
+        let world = World::new();
+        world
+            .store
+            .fail_get_of(Key::Scope(world.rig.scope), PortErrorKind::Unavailable);
+        let retriever = world.retriever(wired);
+        if !wired {
+            retriever.enable();
+        }
+        let called = world.call(&retriever, &world.query(&["memo"]));
+        assert_eq!(
+            called.result,
+            Ok(lacking(&[("memo", kind)])),
+            "wired {wired}: the off state answers and the store's fault is not met"
+        );
+        assert_eq!(world.store.ran().read_faults, 0, "wired {wired}");
+        let called = world.call(&world.on(), &world.query(&["memo"]));
+        assert_eq!(
+            called.result,
+            Err(KernelError::Unavailable),
+            "wired {wired}: the same fault ends a call that reads the identity"
+        );
+        assert_eq!(world.store.ran().read_faults, 1, "wired {wired}");
+    }
 }
