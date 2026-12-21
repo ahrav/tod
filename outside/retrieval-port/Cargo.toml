@@ -1,0 +1,34 @@
+[package]
+name = "retrieval-port"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "An adapter of the port Retrieval over a provider of its own behind a made wire of byte frames, with a factory for the port's suite, wrong variants of the adapter and of the provider, and a seeded comparison with the scripted provider."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` enables faulty adapter and provider variants.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+retrieval-port = { path = ".", features = ["mutants"] }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "verdicts"
+required-features = ["mutants"]
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]
