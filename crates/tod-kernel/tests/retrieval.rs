@@ -1977,8 +1977,8 @@ fn the_identity_is_derived_once_and_once_more_for_a_row_that_moved_as_it_stood()
     assert_eq!(result, whole, "no row moved");
     assert_eq!(
         reads,
-        derived + 2,
-        "one derivation, then one read of the chain's row behind each provider call"
+        3 * derived + 2,
+        "one derivation, one read of the chain's row behind the Bind and behind the Find, and one derivation ahead of the Read and behind the Read that gave content"
     );
     for operation in ["bind", "find"] {
         for (task_row, check) in [(true, 1), (false, 2)] {
@@ -2006,7 +2006,7 @@ fn the_identity_is_derived_once_and_once_more_for_a_row_that_moved_as_it_stood()
             );
             assert_eq!(
                 reads,
-                2 * derived + check,
+                4 * derived + check,
                 "{operation}: one more derivation for the {row_name} row that moved, and no other"
             );
         }
