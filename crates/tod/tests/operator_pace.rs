@@ -13380,6 +13380,74 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
             read()
         )
     };
+    let slow_of = |seconds: u64, tag: &str| {
+        let each = knob("TOD_STUCK_SLOW_EACH_MS", 15_000).max(1);
+        let look = knob("TOD_STUCK_SLOW_LOOK_MS", 5_000);
+        let (began, ahead) = (now_ms(), read());
+        let noted = |which: usize| -> Vec<u64> {
+            let lives = side.lives();
+            let notes = lives.iter().flat_map(|life| match which {
+                0 => life.claims.clone(),
+                1 => life.ends.clone(),
+                _ => life.waits.clone(),
+            });
+            let mut all: Vec<u64> = notes.filter(|at| *at >= began).collect();
+            all.sort_unstable();
+            all
+        };
+        let (sent, looks) = std::thread::scope(|scope| {
+            let feeding = scope.spawn(|| {
+                let mut sent = Vec::<(u64, u64, Option<u16>)>::new();
+                for nth in 0..seconds * 1_000 / each {
+                    let due = began + nth * each;
+                    std::thread::sleep(Duration::from_millis(due.saturating_sub(now_ms())));
+                    let from = now_ms();
+                    let answered = side.call(&post("/v1/intake", &event(&format!("{tag}-{nth}"))));
+                    sent.push((from, now_ms() - from, answered.ok().map(|(code, _)| code)));
+                }
+                sent
+            });
+            let (mut looks, mut due) = (Vec::new(), 0_u64);
+            while !feeding.is_finished() {
+                let at = now_ms() - began;
+                if look > 0 && at >= due {
+                    due = at + look;
+                    let seen = health_through(&side).ok();
+                    looks.push((at / 1_000, seen.map(|read| (read.accepted, read.pending))));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            (feeding.join().expect("the slow feed ends"), looks)
+        });
+        let taken = sent.iter().filter(|post| post.2 == Some(202)).count();
+        let limit = Duration::from_secs(knob("TOD_STUCK_DRAIN_S", 120));
+        let drained = comes_inside(limit, || noted(1).len() >= taken);
+        let drained_ms = now_ms() - began;
+        let (claims, ends, waits) = (noted(0), noted(1), noted(2).len());
+        let posts = sent.iter().enumerate();
+        let rows: Vec<String> = posts
+            .map(|(nth, (at, ms, code))| {
+                let wait = |notes: &[u64]| notes.get(nth).map(|end| end.saturating_sub(*at));
+                format!(
+                    "{} s: {code:?} in {ms} ms, claim {:?} ms, end {:?} ms",
+                    (at - began) / 1_000,
+                    wait(&claims),
+                    wait(&ends)
+                )
+            })
+            .collect();
+        format!(
+            "{tag}: one new key each {each} ms for {seconds} s: posts={} answered_202={taken}; \
+             drained={drained} {drained_ms} ms behind its start; claims behind its start: {}, ends: {}, \
+             the loop's waits: {waits}; each post by its s, with ms from the post to the claim and the \
+             end of the same rank: {rows:#?}; the document ahead: {ahead}; (accepted, pending) by s: \
+             {looks:?}; behind: {}",
+            sent.len(),
+            claims.len(),
+            ends.len(),
+            read()
+        )
+    };
     let watch_to = |until_s: u64| {
         let (mut rows, mut last) = (Vec::<String>::new(), String::new());
         let (mut due, mut alerts) = (0_u64, String::new());
@@ -13450,6 +13518,10 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
                 }
                 "feed" => {
                     let fed = feed_of(size, &format!("feed{nth}"));
+                    rows.push(format!("from {at} s behind the resume: {fed}"));
+                }
+                "slow" => {
+                    let fed = slow_of(size, &format!("slow{nth}"));
                     rows.push(format!("from {at} s behind the resume: {fed}"));
                 }
                 "watch" => rows.extend(watch_to(size)),
