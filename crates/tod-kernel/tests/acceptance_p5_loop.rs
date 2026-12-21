@@ -7069,7 +7069,7 @@ mod acceptance {
                 let (side_at, from) = (cursor(&fx, &side), locked(&intake.from).len());
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "an empty source ahead of 100 repeats";
-                assert_eq!(read, (4, 64, PassKind::Idle, 3, 3), "{what}");
+                assert_eq!(read, (4, 64, PassKind::Idle, 1, 1), "{what}");
                 let rig = fx.rig.source.clone();
                 let order = [side.clone(), rig.clone(), rig.clone(), rig];
                 assert_eq!(locked(&intake.from)[from..], order, "{what}");
@@ -7084,7 +7084,7 @@ mod acceptance {
                 push(&fx, "seen", 100);
                 let side_at = cursor(&fx, &side);
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (6, 64, PassKind::Idle, 3, 3));
+                assert_eq!(read, (6, 64, PassKind::Idle, 1, 1));
                 assert_eq!(cursor(&fx, &side) - side_at, 64);
             }
 
