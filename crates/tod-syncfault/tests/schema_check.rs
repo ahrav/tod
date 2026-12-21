@@ -1723,3 +1723,163 @@ fn a_summary_that_follows_a_comparison_counts_a_peers_pending_event_and_the_next
     );
     row.expect(&[1, 1, 1, 1], &[1, 0, 1, 1]);
 }
+
+fn denying(name: &str, armed: bool) -> (PathBuf, Connection, Arc<AtomicBool>) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let (records, mut connection) = connection_of(name);
+    let switch = Arc::new(AtomicBool::new(armed));
+    let seen = Arc::clone(&switch);
+    let deny = move |context: AuthContext<'_>| {
+        let version = matches!(
+            context.action,
+            AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("data_version")
+        );
+        if version && seen.load(Ordering::Relaxed) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    };
+    connection
+        .authorizer(Some(deny))
+        .expect("install the authorizer");
+    (records, connection, switch)
+}
+
+fn asked_summary(store: &SqliteStore) -> Result<usize, String> {
+    let summary = store.pending_event_summary(&asked());
+    summary
+        .map(|summary| summary.count())
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn paged(store: &SqliteStore) -> Result<usize, String> {
+    use tod_core::ports::record_store::{IndexEntry, PageLimit};
+    let entry = IndexEntry::PendingSource(asked());
+    let page = PageLimit::new(3).expect("a page limit");
+    let (mut after, mut count) = (None, 0);
+    loop {
+        let rows = store.records_with(&entry, after.as_ref(), page);
+        let rows = rows.map_err(|error| format!("{error:?}"))?;
+        let Some(last) = rows.last() else {
+            return Ok(count);
+        };
+        after = Some(last.record().key());
+        count += rows.len();
+    }
+}
+
+fn stored(records: &Path) -> usize {
+    paged(&second_handle(records)).expect("a second handle counts the pending events")
+}
+
+fn fault_word(store: &SqliteStore) -> String {
+    store
+        .fault()
+        .map_or("none".to_owned(), |fault| format!("{fault:?}"))
+}
+
+fn asked_row(name: &str, step: &str, store: &SqliteStore, records: &Path) -> Result<usize, String> {
+    let summary = asked_summary(store);
+    let held = stored(records);
+    println!(
+        "AUTH|{:?}|{name}|{step}|summary={summary:?}|paged={:?}|stored={held}|fault={}",
+        form(),
+        paged(store),
+        fault_word(store)
+    );
+    if let Ok(count) = summary {
+        assert_eq!(count, held, "{name}: {step}: a summary that answers");
+    }
+    summary
+}
+
+#[test]
+fn a_summary_of_an_adopted_connection_whose_authorizer_denies_the_data_version_answers_no_kept_figure()
+ {
+    let name = "auth-summary";
+    let (records, connection, switch) = denying(name, true);
+    let peer = second_handle(&records);
+    assert_eq!(peer.commit(pending(1)), Ok(()), "the peer's first commit");
+    assert_eq!(peer.commit(pending(2)), Ok(()), "the peer's second commit");
+    let store = match SqliteStore::from_connection(connection, clock()) {
+        Ok(store) => store,
+        Err(error) => {
+            println!("AUTH|{:?}|{name}|adopt|refused={error:?}", form());
+            return;
+        }
+    };
+    let first = asked_row(name, "the first summary, denied", &store, &records);
+    let again = asked_row(name, "the second summary, denied", &store, &records);
+    switch.store(false, Ordering::Relaxed);
+    let lifted = asked_row(name, "the summary behind the lift", &store, &records);
+    assert_eq!(peer.commit(pending(3)), Ok(()), "the peer's third commit");
+    let moved = asked_row(name, "the summary behind a peer's commit", &store, &records);
+    if first.is_err() && store.fault().is_none() {
+        assert_eq!(
+            (again.is_err(), lifted, moved),
+            (true, Ok(2), Ok(3)),
+            "{name}: a handle with no fault answers once its read is allowed"
+        );
+    }
+}
+
+#[test]
+fn a_commit_of_an_adopted_connection_whose_authorizer_denies_the_data_version_leaves_no_usable_handle_over_an_unread_state()
+ {
+    let name = "auth-commit";
+    let (records, connection, switch) = denying(name, true);
+    let store = match SqliteStore::from_connection(connection, clock()) {
+        Ok(store) => store,
+        Err(error) => {
+            println!("AUTH|{:?}|{name}|adopt|refused={error:?}", form());
+            return;
+        }
+    };
+    let first = store.commit(pending(1));
+    let behind_first = stored(&records);
+    println!(
+        "AUTH|{:?}|{name}|the first commit, denied|commit={first:?}|stored={behind_first}|fault={}",
+        form(),
+        fault_word(&store)
+    );
+    switch.store(false, Ordering::Relaxed);
+    let second = store.commit(pending(2));
+    println!(
+        "AUTH|{:?}|{name}|the second commit, lifted|commit={second:?}|stored={}|fault={}",
+        form(),
+        stored(&records),
+        fault_word(&store)
+    );
+    asked_row(name, "the summary behind the lift", &store, &records).ok();
+    assert_eq!(
+        usize::from(first.is_ok()),
+        behind_first,
+        "{name}: the first commit's answer and its event"
+    );
+    if first.is_err() && store.fault().is_some() {
+        assert_eq!(
+            second,
+            Err(CommitError::Unavailable),
+            "{name}: a handle with a fault"
+        );
+    }
+}
+
+#[test]
+fn a_summary_behind_an_authorizer_that_denies_the_data_version_from_the_second_summary_on_answers_no_kept_figure()
+ {
+    let name = "auth-later";
+    let (records, connection, switch) = denying(name, false);
+    let peer = second_handle(&records);
+    assert_eq!(peer.commit(pending(1)), Ok(()), "the peer's first commit");
+    assert_eq!(peer.commit(pending(2)), Ok(()), "the peer's second commit");
+    let store = SqliteStore::from_connection(connection, clock()).expect("adopt the connection");
+    asked_row(name, "the first summary", &store, &records).expect("the first summary answers");
+    assert_eq!(peer.commit(pending(3)), Ok(()), "the peer's third commit");
+    switch.store(true, Ordering::Relaxed);
+    asked_row(name, "the second summary, denied", &store, &records).ok();
+    asked_row(name, "the third summary, denied", &store, &records).ok();
+    switch.store(false, Ordering::Relaxed);
+    asked_row(name, "the summary behind the lift", &store, &records).ok();
+}
