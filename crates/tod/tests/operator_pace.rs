@@ -10888,3 +10888,633 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
     );
     held.finish();
 }
+
+fn group_signal(leader: u32, signal: &str) {
+    let group = format!("-{leader}");
+    let mut kill = Command::new("kill");
+    kill.args([signal, "--", &group]).stdin(Stdio::null());
+    let _ = kill.status();
+}
+
+fn halted(pid: u32, limit: Duration) -> char {
+    let from = Instant::now();
+    let mut state = support::process_state(pid);
+    while !matches!(state, 'T' | 'Z') && from.elapsed() < limit {
+        std::thread::sleep(Duration::from_micros(100));
+        state = support::process_state(pid);
+    }
+    state
+}
+
+fn ends_within(pid: u32, limit: Duration) -> bool {
+    let from = Instant::now();
+    while support::process_state(pid) != 'Z' {
+        if from.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    true
+}
+
+fn lay_by(tool: &str, tree: &Path, archive: &Path, root: &Path) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = match tool {
+        "cp" => {
+            let mut command = Command::new("cp");
+            command.arg("-a").arg(tree).arg(data(root));
+            command
+        }
+        "mv" => {
+            let mut command = Command::new("mv");
+            command.arg(tree).arg(data(root));
+            command
+        }
+        "tar" => {
+            let mut command = Command::new("tar");
+            command.arg("-C").arg(root.join("var/tod"));
+            command.arg("-xf").arg(archive);
+            command
+        }
+        _ => {
+            let mut command = Command::new("rsync");
+            let from = format!("{}/", tree.display());
+            let to = format!("{}/", data(root).display());
+            command.arg("-a").arg(from).arg(to);
+            command
+        }
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    command
+}
+
+fn names_changed(
+    before: &[(String, u64, i64, i64)],
+    behind: &[(String, u64, i64, i64)],
+) -> Vec<String> {
+    let mut moved: Vec<String> = Vec::new();
+    for stamp in before.iter().chain(behind) {
+        let both = before.contains(stamp) && behind.contains(stamp);
+        if !both && !moved.contains(&stamp.0) {
+            moved.push(stamp.0.clone());
+        }
+    }
+    moved.sort();
+    moved
+}
+
+struct Against {
+    differ: Vec<String>,
+    absent: Vec<String>,
+    extra: Vec<String>,
+}
+
+fn against(reference: &[(String, u64, u64)], found: &[(String, u64, u64)]) -> Against {
+    let mut told = Against {
+        differ: Vec::new(),
+        absent: Vec::new(),
+        extra: Vec::new(),
+    };
+    for file in reference {
+        match found.iter().find(|other| other.0 == file.0) {
+            Some(other) if other == file => {}
+            Some(_) => told.differ.push(file.0.clone()),
+            None => told.absent.push(file.0.clone()),
+        }
+    }
+    for file in found {
+        if !reference.iter().any(|other| other.0 == file.0) {
+            told.extra.push(file.0.clone());
+        }
+    }
+    told
+}
+
+struct Rested {
+    ids: Vec<String>,
+    ahead: u64,
+}
+
+fn two_lives(label: &str, root: &Path, side: &Side, before: u64, last: u64) -> Rested {
+    let accepted = || health_through(side).ok().and_then(|read| read.accepted);
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let (mut ids, mut total, mut ahead) = (Vec::new(), 0, 0);
+    for (tag, count) in [("first-life", before), ("second-life", last)] {
+        let process = start(root, side);
+        ids.extend(burst_of(side, tag, count, &taken));
+        total += count;
+        until("a life's arrivals end", Duration::from_secs(600), || {
+            accepted() == Some(total) && at_rest(side)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = comes_inside(Duration::from_secs(30), || at_rest(side));
+        let read = accepted();
+        ahead = read.unwrap_or(0);
+        ended_by_term(process);
+        println!(
+            "{label}: a: the life {tag}: answered_202={} accepted at rest={read:?}; stopped by \
+             SIGTERM; logs={:?}",
+            ids.len(),
+            log_bytes(root)
+        );
+    }
+    Rested { ids, ahead }
+}
+
+struct Behind {
+    came: bool,
+    line: String,
+    accepted: Option<u64>,
+    paused: Option<bool>,
+    scan: Option<(usize, usize, [usize; 5])>,
+}
+
+impl Behind {
+    fn told(&self, ahead: u64) -> String {
+        format!(
+            "start={} start_line={:?} accepted={:?} ahead={ahead} equal={} paused_doc={:?} \
+             scan_events_done_faults={:?}",
+            if self.came { "up" } else { "ended" },
+            self.line,
+            self.accepted,
+            self.accepted == Some(ahead),
+            self.paused,
+            self.scan
+        )
+    }
+}
+
+fn start_over(root: &Path, side: &Side, ids: &[String]) -> Behind {
+    let start = tried(root, side);
+    let came = start.up.is_some() && start.end.is_none();
+    let read = if came {
+        let _ = comes_inside(Duration::from_secs(5), || at_rest(side));
+        health_through(side).ok()
+    } else {
+        None
+    };
+    let line = if came {
+        String::new()
+    } else {
+        let first = start.err.lines().next().unwrap_or("");
+        format!("health={} {first}", start.health)
+    };
+    start.stop();
+    let scan = std::panic::catch_unwind(|| {
+        let rows = rows(root, ids);
+        (rows.events, rows.done, rows.faults)
+    });
+    Behind {
+        came,
+        line,
+        accepted: read.as_ref().and_then(|read| read.accepted),
+        paused: read.and_then(|read| read.paused),
+        scan: scan.ok(),
+    }
+}
+
+#[test]
+fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_count_and_a_scan() {
+    let label = "laying";
+    if std::env::var_os("TOD_LAYING_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("laying-root"), Case::new("laying-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let (tod, entry) = (root.join("var/tod"), root.join("var/tod/restoring"));
+    let shown = |path: &Path| path.display().to_string();
+    let (d, t) = (shown(&data(root)), shown(&tod));
+    let before = knob("TOD_LAYING_BEFORE", 400);
+    let rested = two_lives(label, root, &side, before, knob("TOD_LAYING_LAST", 40));
+    let (mut ids, ahead) = (rested.ids, rested.ahead);
+    let tree_of = |state: &str| held.root().join(format!("copy-{state}"));
+    let archive_of = |state: &str| held.root().join(format!("copy-{state}.tar"));
+    let copied = |state: &str| {
+        let tree = format!("rsync -a {d}/ {}/", shown(&tree_of(state)));
+        let archive = format!("tar -C {t} -cf {} data", shown(&archive_of(state)));
+        assert!(
+            shell(&tree) && shell(&archive),
+            "{label}: the copies of the {state} root"
+        );
+        let held_files = prints(&data(root));
+        println!(
+            "{label}: a: the copies of the {state} root: files={} names={:?}",
+            held_files.len(),
+            held_files
+                .iter()
+                .map(|file| format!("{}={}", file.0, file.1))
+                .collect::<Vec<_>>()
+        );
+        held_files
+    };
+    let unpaused = copied("unpaused");
+    let process = start(root, &side);
+    let said = word_through(&side, "pause", None).map(|said| said.exit);
+    std::thread::sleep(Duration::from_millis(300));
+    ended_by_term(process);
+    println!("{label}: a: a third life: pause through the endpoint: {said:?}; stopped by SIGTERM");
+    let paused = copied("paused");
+    println!(
+        "{label}: a: the stopped root is resumed for the words: {}",
+        word_on(root, "resume", None)
+    );
+    let retired = held.root().join("retired-data");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let mut lay_us: BTreeMap<&str, u64> = BTreeMap::new();
+    for tool in ["cp", "tar", "rsync"] {
+        let from = Instant::now();
+        let whole = lay_by(tool, &tree_of("unpaused"), &archive_of("unpaused"), root).status();
+        let micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let told = against(&unpaused, &prints(&data(root)));
+        println!(
+            "{label}: b: a whole laying by {tool}: ok={} took {micros} us; differ={:?} absent={:?} \
+             extra={:?}",
+            whole.is_ok_and(|status| status.success()),
+            told.differ,
+            told.absent,
+            told.extra
+        );
+        lay_us.insert(tool, micros);
+        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+    }
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    let from_us = knob("TOD_LAYING_FROM_US", 400);
+    let step = knob("TOD_LAYING_STEP_US", 250);
+    let stops = knob("TOD_LAYING_STOPS", 8);
+    let shares = knob("TOD_LAYING_SHARES", 4);
+    let free_shares = knob("TOD_LAYING_FREE", 2);
+    let words: [(&str, Option<&str>, &str); 4] = [
+        ("status", None, "unpaused"),
+        ("pause", None, "unpaused"),
+        ("resume", None, "paused"),
+        ("cancel", Some(NO_TASK), "unpaused"),
+    ];
+    let mut round = 0_u64;
+    for mode in ["held", "free"] {
+        for (word, task, state) in words {
+            let reference = if state == "paused" {
+                &paused
+            } else {
+                &unpaused
+            };
+            if word == "resume" {
+                let _ = word_on(root, "pause", None);
+            }
+            for tool in ["cp", "tar", "rsync"] {
+                let each = if mode == "held" { shares } else { free_shares };
+                for nth in 0..stops * each {
+                    round += 1;
+                    let share = nth % each;
+                    let delay = from_us + (nth / each) * step;
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+                    command.arg(word).arg(data(root)).stdin(Stdio::null());
+                    if let Some(task) = task {
+                        command.arg(task);
+                    }
+                    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                    for name in NAMES {
+                        command.env_remove(name);
+                    }
+                    if word == "pause" {
+                        let _ = word_on(root, "resume", None);
+                    }
+                    if word == "resume" {
+                        let _ = word_on(root, "pause", None);
+                    }
+                    let mut child = command.spawn().expect("the word runs");
+                    let pid = child.id();
+                    std::thread::sleep(Duration::from_micros(delay));
+                    let _ = support::signal(pid, SUSPEND);
+                    if halted(pid, Duration::from_millis(200)) == 'Z' {
+                        let _ = child.wait();
+                        println!(
+                            "{label}: round={round} mode={mode} word={word} tool={tool} \
+                             delay_us={delay} stood=ended-ahead-of-the-stop"
+                        );
+                        continue;
+                    }
+                    let stood = stands_at(root, pid);
+                    laid(&entry, "file");
+                    fs::rename(data(root), &retired).expect("data is moved away");
+                    let retired_before = stamps(&retired);
+                    let (tree, archive) = (tree_of(state), archive_of(state));
+                    let mut line = lay_by(tool, &tree, &archive, root);
+                    let laying = line.spawn().expect("the laying runs");
+                    let leader = laying.id();
+                    let lay = lay_us.get(tool).copied().unwrap_or(0);
+                    std::thread::sleep(Duration::from_micros(lay * (share + 1) / (each + 2)));
+                    let (laying_stood, present, touched, hung) = if mode == "held" {
+                        group_signal(leader, "-STOP");
+                        let mark = halted(leader, Duration::from_millis(200));
+                        let present = stamps(&data(root));
+                        let _ = support::signal(pid, CONTINUE);
+                        let ended = ends_within(pid, Duration::from_secs(20));
+                        let behind = stamps(&data(root));
+                        group_signal(leader, "-CONT");
+                        let at = if mark == 'Z' { "ended" } else { "stopped" };
+                        let touched = names_changed(&present, &behind);
+                        (at, present, touched, !ended)
+                    } else {
+                        let _ = support::signal(pid, CONTINUE);
+                        let ended = ends_within(pid, Duration::from_secs(20));
+                        ("free", Vec::new(), Vec::new(), !ended)
+                    };
+                    if hung {
+                        let _ = child.kill();
+                    }
+                    let output = child.wait_with_output().expect("the word ends");
+                    let laid_out = laying.wait_with_output().expect("the laying ends");
+                    let full = present.iter().filter(|stamp| {
+                        let whole =
+                            |file: &(String, u64, u64)| file.0 == stamp.0 && file.1 == stamp.1;
+                        reference.iter().any(whole)
+                    });
+                    let full = full.count();
+                    let told = against(reference, &prints(&data(root)));
+                    let retired_same = stamps(&retired) == retired_before;
+                    lifted(&entry);
+                    let behind = start_over(root, &side, &ids);
+                    let err = String::from_utf8_lossy(&output.stderr);
+                    let err = err.trim_end().replace(&shown(root), "<root>");
+                    let lay_err = String::from_utf8_lossy(&laid_out.stderr);
+                    let lay_err = lay_err.lines().next().unwrap_or("");
+                    let lay_err = lay_err.replace(&shown(root), "<root>");
+                    println!(
+                        "{label}: round={round} mode={mode} word={word} tool={tool} delay_us={delay} \
+                         stood={stood} share={share} laying={laying_stood} present={} full={full} \
+                         of={} hung={hung} code={:?} out_lines={} err={err:?} touched={touched:?} \
+                         laying_ok={} laying_err={lay_err:?} differ={:?} absent={:?} extra={:?} \
+                         retired_same={retired_same} {}",
+                        present.len(),
+                        reference.len(),
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stdout).lines().count(),
+                        laid_out.status.success(),
+                        told.differ,
+                        told.absent,
+                        told.extra,
+                        behind.told(ahead)
+                    );
+                    if data(root).exists() {
+                        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+                    }
+                    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+                }
+            }
+        }
+    }
+    let _ = word_on(root, "resume", None);
+    let good = one_arrival(root, &side, "behind-the-walk", &mut ids);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: h: rounds={round}; a last start with one arrival good={good}; rows {}",
+        rows.line()
+    );
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+fn members_of(archive: &Path) -> Vec<(String, u64)> {
+    let listed = said_by(&format!("tar -tvf {}", archive.display()));
+    let mut found = Vec::new();
+    for line in listed.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let (Some(size), Some(name)) = (fields.get(2), fields.get(5)) {
+            found.push(((*name).to_owned(), size.parse().unwrap_or(0)));
+        }
+    }
+    found
+}
+
+fn next_of(seed: &mut u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *seed >> 33
+}
+
+struct Beside<'a> {
+    label: &'a str,
+    root: &'a Path,
+    side: &'a Side,
+    ids: &'a [String],
+    ahead: u64,
+    reference: &'a [(String, u64, u64)],
+}
+
+impl Beside<'_> {
+    fn read(&self, what: &str) {
+        let (root, entry) = (self.root, self.root.join("var/tod/restoring"));
+        let told = against(self.reference, &prints(&data(root)));
+        let with = tried(root, self.side);
+        let refused = with.err.contains("the mark of a root under restore");
+        let with_came = with.up.is_some() && with.end.is_none();
+        with.stop();
+        lifted(&entry);
+        let behind = start_over(root, self.side, self.ids);
+        println!(
+            "{}: {what} laid: differ={:?} absent={:?} extra={:?}; the entry standing: \
+             refused_by_the_entry={refused} came_up={with_came}; the entry away: {}",
+            self.label,
+            told.differ,
+            told.absent,
+            told.extra,
+            behind.told(self.ahead)
+        );
+        if data(root).exists() {
+            fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        }
+        laid(&entry, "file");
+    }
+}
+
+#[test]
+fn a_copy_kept_on_another_file_system_and_a_cut_archive_are_put_back_by_the_six_lines() {
+    let label = "kept";
+    if std::env::var_os("TOD_KEPT_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("kept-root"), Case::new("kept-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let (tod, entry) = (root.join("var/tod"), root.join("var/tod/restoring"));
+    let shown = |path: &Path| path.display().to_string();
+    let (d, t) = (shown(&data(root)), shown(&tod));
+    let before = knob("TOD_KEPT_BEFORE", 400);
+    let rested = two_lives(label, root, &side, before, knob("TOD_KEPT_LAST", 40));
+    let (mut ids, ahead) = (rested.ids, rested.ahead);
+    let reference = prints(&data(root));
+    let shm = PathBuf::from(format!("/dev/shm/tod-walk-{}", std::process::id()));
+    fs::create_dir(&shm).expect("a directory on the other file system");
+    let s = shown(&shm);
+    println!(
+        "{label}: a: file systems: data and the other: {:?}; files of the stopped root={}",
+        said_by(&format!("stat -f -c %T {d} {s}")),
+        reference.len()
+    );
+    let kept_lines = [
+        ("cp", format!("cp -a {d} {s}/tree-cp")),
+        ("rsync", format!("rsync -a {d}/ {s}/tree-rsync/")),
+        ("tar", format!("tar -C {t} -cf {s}/copy.tar data")),
+        ("mv", format!("cp -a {d} {s}/tree-mv")),
+    ];
+    for (tool, line) in &kept_lines {
+        let made = shell(line);
+        let tree = shm.join(format!("tree-{tool}"));
+        let same = (*tool != "tar").then(|| against(&reference, &prints(&tree)));
+        let same = same.map(|told| (told.differ, told.absent, told.extra));
+        println!(
+            "{label}: a: a copy kept on the other file system for {tool}: made={made}; against the \
+             root, differ, absent, extra={same:?}"
+        );
+    }
+    let retired = held.root().join("retired-data");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    laid(&entry, "file");
+    let beside = Beside {
+        label,
+        root,
+        side: &side,
+        ids: &ids,
+        ahead,
+        reference: &reference,
+    };
+    let archive = shm.join("copy.tar");
+    let mut lay_us: BTreeMap<&str, u64> = BTreeMap::new();
+    for (tool, _) in &kept_lines {
+        let tool = *tool;
+        let tree = shm.join(format!("tree-{tool}"));
+        let from = Instant::now();
+        let out = lay_by(tool, &tree, &archive, root).output();
+        let micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+        lay_us.insert(tool, micros);
+        let ok = out.is_ok_and(|out| out.status.success());
+        let modes = format!("find {d} -printf '%m\\n' | sort | uniq -c | tr '\\n' ' '");
+        let modes = said_by(&modes);
+        beside.read(&format!(
+            "b: a put-back from the other file system by {tool}: ok={ok} took {micros} us; \
+             modes={modes:?}; the source stands={};",
+            tree.exists()
+        ));
+    }
+    let kills = knob("TOD_KEPT_KILLS", 20);
+    for kind in ["cp", "mv"] {
+        let lay = lay_us.get(kind).copied().unwrap_or(0);
+        for round in 0..kills {
+            let tree = shm.join(format!("tree-{kind}"));
+            let source = against(&reference, &prints(&tree));
+            let sound = source.differ.is_empty() && source.absent.is_empty();
+            if !sound {
+                if tree.exists() {
+                    fs::remove_dir_all(&tree).expect("the kept copy in part is removed");
+                }
+                assert!(
+                    shell(&format!("cp -a {s}/tree-rsync {}", shown(&tree))),
+                    "{label}: the kept copy is made again"
+                );
+            }
+            let mut line = lay_by(kind, &tree, &archive, root);
+            let laying = line.spawn().expect("the laying runs");
+            let wait = lay * (round % 20 + 1) / 16;
+            std::thread::sleep(Duration::from_micros(wait));
+            let ended_whole = group_killed(laying);
+            let source = against(&reference, &prints(&tree));
+            beside.read(&format!(
+                "c: {kind} from the other file system round={round} killed {wait} us in: \
+                 ended_whole={ended_whole}; the kept copy behind the kill: stands={} differ={:?} \
+                 absent={};",
+                tree.exists(),
+                source.differ,
+                source.absent.len()
+            ));
+        }
+    }
+    let bytes = fs::read(&archive).expect("the archive reads");
+    let members = members_of(&archive);
+    let mut ends = Vec::new();
+    let mut at = 0_u64;
+    for (name, size) in &members {
+        at += 512 + size.div_ceil(512) * 512;
+        ends.push((name.clone(), at));
+    }
+    println!(
+        "{label}: d: the archive: bytes={} members={} the last member ends at {at}; members={:?}",
+        bytes.len(),
+        members.len(),
+        ends
+    );
+    let cut = held.root().join("cut.tar");
+    let length = bytes.len() as u64;
+    let mut seed = knob("TOD_KEPT_SEED", 26);
+    let cuts = knob("TOD_KEPT_CUTS", 24);
+    let mut lengths: Vec<(String, u64)> = vec![
+        ("whole".to_owned(), length),
+        ("empty".to_owned(), 0),
+        ("the-first-header".to_owned(), 512),
+    ];
+    for (name, end) in &ends {
+        lengths.push((format!("member-end:{name}"), *end));
+    }
+    for _ in 0..cuts {
+        let record = next_of(&mut seed) % (length / 10_240).max(1) * 10_240;
+        lengths.push(("record".to_owned(), record));
+        lengths.push(("byte".to_owned(), next_of(&mut seed) % length.max(1)));
+    }
+    for (kind, to) in &lengths {
+        let to = usize::try_from(*to).unwrap_or(0).min(bytes.len());
+        fs::write(&cut, &bytes[..to]).expect("the cut archive is written");
+        let out = lay_by("tar", &cut, &cut, root).output().expect("tar runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().next().unwrap_or("").to_owned();
+        beside.read(&format!(
+            "d: tar -xf of the archive cut at {to} of {length} ({kind}): code={:?} said={said:?};",
+            out.status.code()
+        ));
+    }
+    let zipped = held.root().join("copy.tgz");
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    let made = shell(&format!("tar -C {t} -czf {} data", shown(&zipped)));
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let bytes = fs::read(&zipped).expect("the compressed archive reads");
+    let length = bytes.len() as u64;
+    println!("{label}: e: the compressed archive: made={made} bytes={length}");
+    for nth in 0..=cuts {
+        let to = if nth == cuts {
+            length
+        } else {
+            next_of(&mut seed) % length.max(1)
+        };
+        let to = usize::try_from(to).unwrap_or(0).min(bytes.len());
+        fs::write(&cut, &bytes[..to]).expect("the cut archive is written");
+        let out = lay_by("tar", &cut, &cut, root).output().expect("tar runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().next().unwrap_or("").to_owned();
+        beside.read(&format!(
+            "e: tar -xf of the compressed archive cut at {to} of {length}: code={:?} said={said:?};",
+            out.status.code()
+        ));
+    }
+    lifted(&entry);
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    fs::remove_dir_all(&shm).expect("the copies on the other file system are removed");
+    let good = one_arrival(root, &side, "behind-the-walk", &mut ids);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: h: a last start with one arrival good={good}; rows {}",
+        rows.line()
+    );
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
