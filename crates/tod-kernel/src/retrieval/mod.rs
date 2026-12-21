@@ -416,7 +416,7 @@ impl Retriever {
             Ok(FindAnswer::Rejected) => GapKind::Rejected,
             Err(kind) => kind,
         };
-        out.put(find.sources.iter().chain(sent.then_some(&tod)), kind)
+        out.put(after(), kind)
     }
 
     fn found(
@@ -741,9 +741,11 @@ fn home_identity(
         if !kernel.unchanged(rows)? {
             return Ok(Plan::Retry);
         }
+        let scopes = chain.iter().flatten().map(|(scope, _)| scope);
+        let same = row.is_well_formed() && Identity::of_chain(scopes) == Some(identity);
         let reads = chain.is_some_and(|chain| chain_reads(&chain, home));
         let at = row.compartment == home && reads;
-        Ok(Plan::Done(Some((identity, at))))
+        Ok(Plan::Done(same.then_some((identity, at))))
     })
 }
 

@@ -272,9 +272,11 @@ fn a_claim_that_turns_claimed_inside_the_walk_is_no_candidate() {
         panic!("a claim")
     };
     claim.state = ClaimState::Claimed;
-    let unverified = support::peer_put(&world.rig, Record::Claim(claim));
+    let unverified = world.peer(support::peer_put(&world.rig, Record::Claim(claim)));
     world.store.before_get(kept[1].0.clone(), unverified);
-    let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+    let result = world
+        .call(&tod(&world), &world.about(subject, &[], 8))
+        .result;
     let version = world.rig.row(&kept[1].0).version();
     assert_eq!(version, kept[1].1 + 1, "the hook moved the row once");
     assert_eq!(
@@ -504,8 +506,11 @@ fn a_candidate_rewritten_or_disputed_while_the_bind_is_out_goes_out_as_the_walk_
             claim.statement = Statement::new(&format!("{TOKEN} rewritten-vqzte")).unwrap();
         }
         claim.state = state;
-        let ran = world.on_call("bind", support::peer_put(&world.rig, Record::Claim(claim)));
-        let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+        let put = world.peer(support::peer_put(&world.rig, Record::Claim(claim)));
+        let ran = world.on_call("bind", put);
+        let result = world
+            .call(&tod(&world), &world.about(subject, &[], 8))
+            .result;
         assert_eq!(
             ran.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -560,22 +565,54 @@ fn a_tod_cover_in_a_find_that_carried_no_candidate_leaves_the_fallback_on() {
 
 #[test]
 fn a_binding_that_grants_find_alone_reads_no_durable_hit_and_denies_its_source() {
-    let world = World::new();
-    let _ = world.record("memo", "key-1", TOKEN);
-    world.wrapper.twist(Twist::FindOnly);
-    let before = world.rig.task(world.lease.task);
-    let called = world.call(&world.on(), &world.query(&["memo"]));
-    assert_eq!(world.wrapper.fired(), [Twist::FindOnly]);
-    assert_eq!(
-        called.result,
-        Ok(partial(vec![], false, &[("memo", GapKind::Denied)]))
-    );
-    assert_eq!(world.logged(), ["bind", "find"], "no Read");
-    assert_eq!(
-        world.rig.task(world.lease.task),
-        before,
-        "no task row is put"
-    );
+    let withheld = GapKind::Withheld(Retention::ReferenceOnly);
+    for row in ["memo alone", "memo and refs", "refs alone", "no hit"] {
+        let world = World::new();
+        let task = child(&world, &[world.rig.scope]);
+        let matching = if row == "no hit" {
+            "unmatched zvqxr"
+        } else {
+            TOKEN
+        };
+        let _ = world.record_as(task.identity, "memo", "key-1", matching);
+        let _ = world.record_as(task.identity, "refs", "key-2", TOKEN);
+        let (sources, want): (&[&str], _) = match row {
+            "memo and refs" => (
+                &["memo", "refs"],
+                vec![("memo", GapKind::Denied), ("refs", withheld)],
+            ),
+            "refs alone" => (&["refs"], vec![("refs", withheld)]),
+            "memo alone" => (&["memo"], vec![("memo", GapKind::Denied)]),
+            "no hit" => (&["memo"], vec![]),
+            _ => panic!("a row of the list"),
+        };
+        let twisted = row != "refs alone";
+        if twisted {
+            world.wrapper.twist(Twist::FindOnly);
+        }
+        let before = world.rig.task(task.lease.task);
+        assert!(!before.0.exposed && !before.0.read_private, "{row}");
+        let query = world.query(sources);
+        let called = world.call_as(&world.on(), &task.lease, task.run, &query);
+        let fired = if twisted {
+            vec![Twist::FindOnly]
+        } else {
+            vec![]
+        };
+        assert_eq!(world.wrapper.fired(), fired, "{row}");
+        let result = if want.is_empty() {
+            whole(vec![], false)
+        } else {
+            partial(vec![], false, &want)
+        };
+        assert_eq!(called.result, Ok(result), "{row}");
+        assert_eq!(world.logged(), ["bind", "find"], "no Read: {row}");
+        assert_eq!(
+            world.rig.task(task.lease.task),
+            before,
+            "no task row is put: {row}"
+        );
+    }
 }
 
 #[test]
@@ -596,15 +633,23 @@ fn a_task_away_from_its_home_compartment_sends_tod_s_candidates_and_denies_each_
         "the better match holds the higher key"
     );
     let _ = world.record_as(task.identity, "memo", "key-1", TOKEN);
-    let query = world.about(subject, &["memo"], 1);
+    let query = world.about(subject, &["memo", "temp", "stray"], 1);
     let result = world
         .call_as(&tod(&world), &task.lease, task.run, &query)
         .result;
     let want = vec![record_item(&kept[1], &text[1])];
     assert_eq!(
         result,
-        Ok(partial(want, true, &[("memo", GapKind::Denied)])),
-        "the ranked claim, and Denied on the provider source alone"
+        Ok(partial(
+            want,
+            true,
+            &[
+                ("memo", GapKind::Denied),
+                ("temp", GapKind::Denied),
+                ("stray", GapKind::Denied)
+            ]
+        )),
+        "the ranked claim, and Denied on each provider source ahead of its class and the list"
     );
     let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
         panic!("one Bind and one Find")
@@ -618,6 +663,144 @@ fn a_task_away_from_its_home_compartment_sends_tod_s_candidates_and_denies_each_
         .map(|sent| sent.key.clone())
         .collect();
     assert_eq!(sent, [kept[0].0.clone(), kept[1].0.clone()]);
+}
+
+#[test]
+fn a_watched_row_moved_behind_a_bind_that_names_no_source_is_judged_by_the_identity_alone() {
+    for operation in ["bind", "find"] {
+        let world = World::new();
+        let task = away(&world, &[world.rig.scope]);
+        let (rig, own) = (&world.rig, task.identity.principal().scope());
+        let subject = subject();
+        let text = [
+            format!("{TOKEN} lower-vqzsa"),
+            format!("{TOKEN} {TOKEN} higher-vqzsb"),
+        ];
+        let kept = [
+            world.claim(subject, &text[0], own),
+            world.claim(subject, &text[1], own),
+        ];
+        assert!(
+            kept[0].0 < kept[1].0,
+            "the better match holds the higher key"
+        );
+        let narrowed = rig.scope_record(own, Some(rig.scope), &[own]);
+        let put = world.peer(support::peer_put(rig, Record::Scope(narrowed)));
+        let ran = world.on_call(operation, put);
+        let before = rig.row(&Key::Scope(own)).version();
+        let query = world.about(subject, &[], 1);
+        let called = world.call_as(&tod(&world), &task.lease, task.run, &query);
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{operation}"
+        );
+        assert_eq!(
+            rig.row(&Key::Scope(own)).version(),
+            before + 1,
+            "{operation}"
+        );
+        assert_eq!(world.kernel.identity(task.lease.task), Ok(task.identity));
+        assert_eq!(
+            called.result,
+            Ok(whole(vec![record_item(&kept[1], &text[1])], true)),
+            "the ranked claim and no gap on tod: {operation}"
+        );
+        let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
+            panic!("one Bind and one Find: {operation}")
+        };
+        assert!(bind.sources.is_empty() && find.sources.is_empty());
+        let sent: Vec<_> = find.candidates.iter().map(|sent| &sent.key).collect();
+        assert_eq!(sent, [&kept[0].0, &kept[1].0], "{operation}");
+    }
+    let world = World::new();
+    let subject = subject();
+    let _ = claims(&world, subject, &texts(2));
+    let _ = world.record("memo", "key-1", TOKEN);
+    let rig = &world.rig;
+    let narrowed = rig.scope_record(rig.scope, None, &[]);
+    let ran = world.on_call(
+        "bind",
+        world.peer(support::peer_put(rig, Record::Scope(narrowed))),
+    );
+    let called = world.call(&tod(&world), &world.about(subject, &["memo"], 1));
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let denied = [("memo", GapKind::Denied), ("tod", GapKind::Denied)];
+    assert_eq!(called.result, Ok(partial(vec![], true, &denied)));
+    assert_eq!(
+        world.logged(),
+        ["bind"],
+        "a Bind that names a source takes no Find"
+    );
+}
+
+#[test]
+fn a_chain_moved_between_the_identity_and_the_home_rule_denies_every_asked_source_with_no_bind() {
+    for reroot in [false, true] {
+        let world = World::new();
+        let rig = &world.rig;
+        let subject = subject();
+        let text = texts(1);
+        let kept = claims(&world, subject, &text);
+        let _ = world.record("memo", "key-1", TOKEN);
+        let parent = world.scope_id();
+        if reroot {
+            rig.put(Record::Scope(rig.scope_record(parent, None, &[rig.scope])));
+        }
+        let root = Key::Scope(rig.scope);
+        let Record::Scope(mut moved) = rig.row(&root).into_record() else {
+            panic!("a scope")
+        };
+        moved.parent = Some(parent);
+        let swap = world.peer(support::peer_put(rig, Record::Scope(moved)));
+        let (store, at) = (world.store.clone(), root.clone());
+        let arm = move || {
+            store.after_get(at.clone(), || ());
+            store.after_get(at, swap);
+        };
+        let walked = [Box::new(|| ()) as Box<dyn FnOnce() + Send>, Box::new(|| ())];
+        for hook in walked
+            .into_iter()
+            .chain([Box::new(arm) as Box<dyn FnOnce() + Send>])
+        {
+            world.store.after_get(kept[0].0.clone(), hook);
+        }
+        let before = rig.row(&root).version();
+        let called = world.call(&tod(&world), &world.about(subject, &["memo"], 8));
+        assert_eq!(rig.row(&root).version(), before + 1, "reroot {reroot}");
+        assert_eq!(world.logged(), Vec::<&str>::new(), "reroot {reroot}");
+        let served = if reroot {
+            vec![record_item(&kept[0], &text[0])]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            called.result,
+            Ok(partial(
+                served,
+                false,
+                &[("memo", GapKind::Denied), ("tod", GapKind::Denied)]
+            )),
+            "reroot {reroot}"
+        );
+    }
+}
+
+#[test]
+fn a_store_fault_at_the_reread_returns_the_kernel_s_error_and_no_gap_entry() {
+    let world = World::new();
+    let subject = subject();
+    let kept = claims(&world, subject, &texts(1)).remove(0);
+    let (store, key) = (world.store.clone(), kept.0.clone());
+    let kind = tod_core::port_error::PortErrorKind::Unavailable;
+    let armed = world.on_call("find", move || store.fail_get_of(key, kind));
+    let faults = world.store.ran().read_faults;
+    let called = world.call(&tod(&world), &world.about(subject, &[], 8));
+    assert_eq!(armed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(world.store.ran().read_faults, faults + 1, "the fault fired");
+    assert_eq!(called.result, Err(KernelError::Unavailable));
+    assert!(called.entries.is_empty(), "no gap entry");
+    assert_eq!(world.logged(), ["bind", "find"]);
 }
 
 #[test]
@@ -672,7 +855,8 @@ fn a_candidate_revoked_inside_a_broken_find_stays_out_of_the_fallback() {
     );
     world.on_call("find", narrowed);
     world.wrapper.twist(Twist::Twice);
-    let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+    let (result, entries) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+    assert_eq!(entries, 1, "one gap entry");
     assert_eq!(
         result,
         Ok(partial(
@@ -1007,10 +1191,9 @@ fn a_reply_read_past_the_deadline_allows_no_further_provider_call() {
     for at in [1, 2] {
         let world = World::new();
         let _ = world.record("memo", "key-1", TOKEN);
-        let identity = world.identity;
         let clock = world.rig.worker_store();
         if at == 2 {
-            let provider = world.provider.clone();
+            let (provider, identity) = (world.provider.clone(), world.identity);
             world.provider.on_call(Box::new(move || {
                 let count = provider
                     .requests()
@@ -1024,13 +1207,7 @@ fn a_reply_read_past_the_deadline_allows_no_further_provider_call() {
                 }
             }));
         } else {
-            let provider = world.provider.clone();
-            world.provider.on_call(Box::new(move || {
-                if matches!(provider.requests().last(), Some(Logged::Read(_))) {
-                    drop(provider.record(entry(identity, "key-1", "qzvkt later")));
-                    clock.advance(10_001);
-                }
-            }));
+            changed_at_first_read(&world, move || clock.advance(10_001));
         }
         let called = world.call(&world.on(), &world.query(&["memo"]));
         assert_eq!(
@@ -1065,6 +1242,35 @@ fn a_reply_read_past_the_deadline_allows_no_further_provider_call() {
             "one Read in the log behind {twist:?}"
         );
         assert_eq!(world.wrapper.fired(), Vec::from_iter(twist));
+    }
+}
+
+#[test]
+fn a_reply_judged_inside_or_at_the_deadline_drops_its_source_alone() {
+    let rows = [Twist::ReadVersion, Twist::ReadBinding];
+    for (twist, step) in rows
+        .into_iter()
+        .flat_map(|twist| [(twist.clone(), 0), (twist, 10_000)])
+    {
+        let world = World::new();
+        let _ = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN}"));
+        let notes = world.record("notes", "key-2", TOKEN);
+        let clock = world.rig.worker_store();
+        on_read(&world, 1, move || clock.advance(step));
+        world.wrapper.twist(twist.clone());
+        let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
+        let read = retrieval::memory("notes", &notes.0, &notes.1);
+        assert_eq!(
+            called.result,
+            Ok(partial(vec![read], false, &[("memo", DROPPED)])),
+            "{twist:?} with the clock {step} on"
+        );
+        assert_eq!(
+            world.logged(),
+            ["bind", "find", "read", "read"],
+            "{twist:?} {step}"
+        );
+        assert_eq!(world.wrapper.fired(), [twist]);
     }
 }
 
@@ -1659,6 +1865,18 @@ fn the_turn_returns_model_call_s_error_and_its_faulted_answer_as_they_are() {
     );
     assert_eq!(turn, direct.map(EvidenceTurn::Model), "the error as it is");
     assert!(case.sent().is_empty(), "no model send");
+    let (reads, quoted) = (world.store.clock_reads(), case.quotes.seen().len());
+    world
+        .store
+        .fail_next_clock(tod_core::port_error::PortErrorKind::Unavailable);
+    let clock = case.turn(own, &case.evidence, roomy());
+    assert_eq!(clock, Err(KernelError::Unavailable), "the clock's error");
+    assert_eq!(world.store.clock_reads(), reads + 1, "the fault fired");
+    assert_eq!(case.quotes.seen().len(), quoted, "no quote");
+    assert!(
+        case.sent().is_empty(),
+        "no model send behind the clock's error"
+    );
     let fault = || ModelError::new(ModelFault::Server, "a placed fault");
     world.rig.ports.model_access().fail_next(fault());
     let answer = case.turn(own, &case.evidence, roomy()).unwrap();
@@ -2030,6 +2248,11 @@ fn cross_harness_correction_body(defect: bool, path: bool) {
         None,
     )
     .unwrap();
+    let held = world.rig.task(world.lease.task).0;
+    assert!(
+        held.exposed && !held.read_private,
+        "{CORRECTION}: exposed stands ahead of the gather"
+    );
     let unmoved = support::snapshot(world.rig.observer());
     let result = retriever.gather(&kernel, &world.lease, world.run, &query);
     assert_eq!(
@@ -2072,15 +2295,15 @@ fn cross_harness_correction_body(defect: bool, path: bool) {
     );
     let task = world.rig.task(world.lease.task).0;
     assert!(task.exposed && !task.read_private, "{CORRECTION}");
-    let case = Turned::over(world, items(&result).to_vec());
-    let world = &case.world;
+    let evidence = items(&result);
+    let world = &world;
     let turned = evidence_turn(
         &kernel,
         &world.lease,
         world.run,
         &policy(),
         b"own ",
-        &case.evidence,
+        evidence,
         roomy(),
     );
     assert!(
@@ -2090,7 +2313,7 @@ fn cross_harness_correction_body(defect: bool, path: bool) {
         ),
         "{CORRECTION}"
     );
-    let [sent] = &case.sent()[..] else {
+    let [sent] = &world.rig.ports.model_access().calls()[..] else {
         panic!("{CORRECTION}: one model call")
     };
     let [(_, quoted, _, _)] = quotes.seen()[..] else {
@@ -2106,7 +2329,7 @@ fn cross_harness_correction_body(defect: bool, path: bool) {
         holds(&sent.prompt[at..], &texts[1]) && !holds(&sent.prompt, &texts[0]),
         "{CORRECTION}"
     );
-    let payload = case.evidence[0].bytes().to_vec();
+    let payload = evidence[0].bytes().to_vec();
     let effect = EffectRequest::new(EffectKind::new("document").unwrap(), tracker(), payload);
     let operation = kernel.request_effect(&world.lease, effect).unwrap();
     let _ = kernel.dispatch(&world.lease, operation).unwrap();
@@ -2170,7 +2393,7 @@ fn cross_harness_correction_body(defect: bool, path: bool) {
         .filter(|row| matches!(row.record(), Record::Operation(_)))
         .count();
     assert_eq!(
-        (operations, case.sent().len()),
+        (operations, world.rig.ports.model_access().calls().len()),
         (1, 1),
         "one operation row and one model call"
     );
@@ -2507,13 +2730,9 @@ fn the_call_helper_fails_a_planted_put_of_the_task_row_that_gains_no_fact() {
     let world = World::new();
     let (row, _) = world.rig.task(world.lease.task);
     let _ = world.on_call("find", support::peer_put(&world.rig, Record::Task(row)));
-    let said = panics_with("the task row gains a fact alone", || {
+    let _ = panics_with("the task row gains a fact alone", || {
         let _ = world.call(&world.on(), &world.query(&["memo"]));
     });
-    assert!(
-        said.starts_with("the task row gains a fact alone"),
-        "{said}"
-    );
 }
 
 #[test]
@@ -2964,7 +3183,8 @@ fn a_claim_revoked_after_the_ranking_and_a_memory_changed_twice_are_in_no_prompt
             _ => {}
         }
     }));
-    let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &["memo"], 8));
+    let (result, entries) = hooked(&world, &tod(&world), &world.about(subject, &["memo"], 8));
+    assert_eq!(entries, 1, "one gap entry");
     let result = result.unwrap();
     let want = partial(
         vec![record_item(&kept[1], &text[1])],
@@ -3019,7 +3239,8 @@ fn memory_built_before_a_later_read_s_gap_stays_in_the_result() {
                 let key = MemoryKey::new("key-3").unwrap();
                 provider.delete(identity.workspace(), name("memo"), key);
             }
-            _ => clock.advance(10_001),
+            "late" => clock.advance(10_001),
+            _ => panic!("a row of the list"),
         });
         let called = world.call(&world.on(), &world.query(&["notes", "memo"]));
         let notes = retrieval::memory("notes", &notes.0, &notes.1);
@@ -3027,7 +3248,8 @@ fn memory_built_before_a_later_read_s_gap_stays_in_the_result() {
         let want = match row {
             "denied" => partial(vec![notes], false, &[("memo", GapKind::Denied)]),
             "missing" => partial(vec![notes, first], false, &[("memo", GapKind::Missing)]),
-            _ => partial(vec![notes, first], false, &[("memo", DROPPED)]),
+            "late" => partial(vec![notes, first], false, &[("memo", DROPPED)]),
+            _ => panic!("a row of the list"),
         };
         assert_eq!(called.result, Ok(want), "{row}");
         assert_eq!(reads(&world).len(), 3, "{row}");
@@ -3045,11 +3267,7 @@ fn a_query_with_a_subject_refuses_the_same_source_lists_as_one_without() {
         assert!(build(named(&["memo", "notes"]), about), "{about:?}");
         assert!(!build(named(&["tod"]), about), "{about:?}");
         assert!(!build(named(&["memo", "memo"]), about), "{about:?}");
-        let spaced = SourceName::new("me mo").ok();
-        assert!(
-            spaced.is_none_or(|spaced| !build(vec![spaced], about)),
-            "{about:?}"
-        );
+        assert!(!build(named(&["me mo"]), about), "{about:?}");
     }
 }
 

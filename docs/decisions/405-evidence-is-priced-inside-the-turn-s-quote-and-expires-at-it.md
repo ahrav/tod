@@ -19,7 +19,9 @@ the kept claims are served by the fallback: after the ranked items, in key order
 then holds the gap that names the cause, and each such item is a kept claim of the subject that no Find matched
 to the query's text. A gap `Unavailable`, `Rejected` or `Withheld` on Tod's source tells a caller that the
 records of the result came from the fallback. `Denied` and `Stale` on Tod's source stand both behind a cause of
-the fallback (a denied identity, a Bind refused for scope, a binding without Find, a cover denied or behind) and
+the fallback (a denied identity, an identity that changed at the judgement behind the Bind or the Find, the
+home-compartment rule failing there behind a Bind that names a source, a Bind refused for scope, a binding
+without Find, a cover denied or behind) and
 beside ranked items where the reread drops a ranked key, so these two kinds alone do not tell an item's origin,
 and the result carries no other mark of it. A Tod cover in a Find that carried no candidate is no cover of Tod's
 source. Ranked items stand first, up to the limit, and the fallback's follow, up to the limit, so a caller that
@@ -44,9 +46,9 @@ retrieved bytes share the data role with the caller's bytes, and no marker stand
 specification's plain join (TN-1) sets aside for retrieval evidence the label and the escape that
 `158-a-job-s-output-reaches-a-run-as-a-tool-result.md` gives a job's output, and that decision's own words hold
 here too: a label and an escape are no boundary. The bounds on evidence are the task's fact `exposed` and the
-host's admission of each effect. It
-returns that call's answer as `EvidenceTurn::Model` or its error as it is. The consumer has no other route to the
-model port and makes no reservation of its own.
+host's admission of each effect. The turn returns the answer of `Kernel::model_call` as `EvidenceTurn::Model`, or
+that call's error as it is. The consumer has no other route to the model port and makes no reservation of its
+own.
 
 Inside `model_call` the quote covers the instruction, the run's stored history and the appended part, and it
 stands before the reservation, so evidence is priced before any spend is held. A quote above the limit answers

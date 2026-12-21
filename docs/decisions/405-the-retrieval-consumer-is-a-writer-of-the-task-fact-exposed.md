@@ -37,13 +37,18 @@ nothing more. Facts only rise, and the gate's read is not changed.
   request names it (the companion's step 4.4, limit L7). The rule covers provider sources alone, so Tod's
   candidates still go through the class check of step 4.5: under a `Durable` entry `tod` a Bind that names no
   source and the operation find, and a Find that carries the candidates, rank them. Where a Bind names no source,
-  the judgement behind it and behind its Find compares the identity alone.
+  the judgement behind it and behind its Find compares the identity alone. Where a Bind names a source, that
+  judgement compares the identity and judges the home-compartment rule; where either fails, each source the Bind
+  or the Find reached holds `Denied`, Tod's source among them where it was left for the Bind, and no further
+  request follows.
 - The candidates of a Find are the claims the walk kept, with the statement and the version that the gate served
   in the walk. A claim revoked, rewritten or disputed between its gate read in the walk and the Find, while the
   rest of the walk runs or while the Bind is out, still goes out as a candidate in that Find; the reread after the
   Find keeps it out of the result with `Denied` or `Stale`. The window runs from the claim's gate read in the walk
-  to the provider's receipt of the Find: the walk is bounded by its 64 kept claims and the gate reads they take,
-  and the Bind by the call's deadline, behind which its reply is dropped and no Find follows.
+  to the provider's receipt of the Find. The walk serves each key of the subject's index entry, denied and
+  unverified keys included, until a sixty-fifth claim would be kept, and it runs before the call's deadline is
+  read, so no count of keys and no deadline bounds it (limit L11). The deadline bounds the Bind: a Bind reply
+  read past it is dropped and no Find follows.
 
 ## What a Partial hands on behind a Read
 
@@ -69,7 +74,10 @@ ended, and the evidence built before that Read stays: an ended binding says that
 
 A reading of the clock behind a Read that stands past the call's deadline allows no further provider call,
 whatever `accept` answered: each source that holds a selected key not read holds `Unavailable`, dropped, a source
-already denied at a Read keeps its one gap, and the evidence built before that Read stays in the result.
+already denied at a Read keeps its one gap, and the evidence built before that Read stays in the result. Every
+item of that result, Tod's reread records and the fallback's items among them, carries the call's one deadline,
+which that reading has passed: a turn given one of them answers `Expired` where its own clock reading stands past
+the deadline (limit L14).
 
 A binding that grants Find and not Read serves no memory: each durable source with a usable hit holds `Denied`,
 and no Read is sent. A reference-only source keeps its gap `Withheld` whatever the binding grants.
@@ -91,7 +99,7 @@ reach the copy though the provider hides the entry from its principal (limit L13
 
 ## What this file replaces
 
-This file and `405-evidence-is-priced-inside-the-turn-s-quote-and-expires-at-it.md` replace four sentences of
+This file and `405-evidence-is-priced-inside-the-turn-s-quote-and-expires-at-it.md` replace six sentences of
 ticket 404's decisions, since gather whole gives the query a subject, the result a fallback and the call its
 Reads and rereads. The rest of those files stands.
 
@@ -100,6 +108,14 @@ Reads and rereads. The rest of those files stands.
   provider source.
 - The same file, "`more` is false in a result that used no Find reply": `more` is the Find's own value, and it is
   also true where the fallback ran and more candidates were kept than the limit.
+- The same file, "Loss of the grant or a different identity gives `Denied`": behind a Bind that names no source,
+  and behind its Find, a different identity gives `Denied` and a loss of the home grant alone gives none, as the
+  section above states; behind a Bind that names a source, both still give `Denied`.
+- `404-a-retrieval-gap-is-a-trace-entry-of-the-label-retrieval-gap.md`, the cause "`Kernel::identity` denies the
+  read or the home-compartment rule fails (each asked source)" of `Denied`: a denied identity, or one that the
+  rule's own read of the task row and its chain does not give again, puts `Denied` on each asked source, Tod's
+  included; a task whose identity derives and that fails the home-compartment rule puts `Denied` on each asked
+  provider source, and Tod's source goes on to the class check.
 - `404-a-retrieval-gap-is-a-trace-entry-of-the-label-retrieval-gap.md`, the cause "holds a record hit" of
   `Unavailable(Dropped)`: a record hit drops the reply where its key and version are no candidate of this Find
   or where it repeats one. A hit that matches is used only behind a usable cover of Tod's source and a gated
