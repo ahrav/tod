@@ -13362,10 +13362,11 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
     let watch_to = |until_s: u64| {
         let (mut rows, mut last) = (Vec::<String>::new(), String::new());
         let (mut due, mut alerts) = (0_u64, String::new());
+        let each = knob("TOD_STUCK_WATCH_EACH_S", 10);
         while from.elapsed().as_secs() < until_s {
             let at = from.elapsed().as_secs();
             if at >= due {
-                due = at + 10;
+                due = at + each;
                 let lines = status();
                 let first = lines.iter().find(|line| line.starts_with("alert kind=restarts "));
                 alerts = format!(
@@ -13381,7 +13382,7 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
                 rows.push(format!("{at} s behind the resume: {line}"));
                 last = line;
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(knob("TOD_STUCK_WATCH_LOOK_MS", 2_000)));
         }
         rows
     };
