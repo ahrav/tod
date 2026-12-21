@@ -495,7 +495,11 @@ fn each_end_is_handed_through_and_only_a_complete_answer_is_kept() {
         (Fault::Down, Cover::Unavailable),
     ];
     for (fault, cover) in ends {
-        for declared in [Retention::Durable, Retention::Transient] {
+        for declared in [
+            Retention::Durable,
+            Retention::ReferenceOnly,
+            Retention::Transient,
+        ] {
             let connector = connector(&read, &[(FROM + 100, b"first "), (FROM + 400, CONTENT)]);
             connector.fail(fault);
             let (connectors, owed) = (
@@ -838,7 +842,10 @@ fn a_durable_read_keeps_the_answer_whole() {
         window: None,
     };
     let mut stating = Connectors::default();
-    let registered = Registered::new(Arc::new(Stating), Retention::Durable);
+    let registered = Registered::new(
+        Arc::new(Stating(Some(" st\u{e4}ted\n@9 "))),
+        Retention::Durable,
+    );
     assert!(stating.register(world.connection.clone(), registered));
     assert!(
         world.owed().is_empty(),
@@ -886,6 +893,54 @@ fn a_durable_read_keeps_the_answer_whole() {
         world.rig.observer().get(&third).unwrap().is_none(),
         "position 2 holds no note"
     );
+    let fresh = World::new();
+    let source = crate::connector(&read, &[(FROM + 100, CONTENT), (TO, b"after the window")]);
+    let list = listed(&fresh.connection, &source, Retention::Durable);
+    let first = fresh.read(&list, &fresh.connection, &read);
+    assert_eq!(
+        (first.puts.len(), fresh.owed().len()),
+        (1, 0),
+        "a first read keeps its answer, and the gate owes no fact ahead of the takeover"
+    );
+    let (held, peer) = (fresh.lease.clone(), fresh.rig.other_worker());
+    let (row, version) = fresh.rig.task(held.task);
+    fresh
+        .rig
+        .observer()
+        .set(at(held.expires_at.as_millis() + 1));
+    fresh.store.before_commit(move || {
+        let claimed = peer.claim(held.task);
+        claimed.expect("a second worker's claim behind the expiry");
+    });
+    let others = |world: &World| {
+        let rows = snapshot(world.rig.observer()).into_iter();
+        let others = rows.filter(|row| row.record().key() != Key::Task(held.task));
+        others.collect::<Vec<_>>()
+    };
+    let before = others(&fresh);
+    let lost = fresh.read(&list, &fresh.connection, &read);
+    assert_eq!(
+        lost.reading.as_ref().err(),
+        Some(&KernelError::LeaseLost),
+        "a lease lost ahead of the note's commit ends the read: {:?}",
+        lost.reading
+    );
+    assert_eq!(
+        (lost.puts, lost.applied.len(), source.reads().len()),
+        (vec![(row.compartment, want)], 0, 2),
+        "one request, one blob of the stored form and no commit of the read"
+    );
+    assert_eq!(
+        others(&fresh),
+        before,
+        "no note is written: every row but the task's keeps its version"
+    );
+    let (taken, moved) = fresh.rig.task(held.task);
+    assert_eq!(
+        (taken.fencing_token.get(), moved),
+        (held.token.get() + 1, version + 1),
+        "the second claim moved the task row once"
+    );
 }
 
 #[track_caller]
@@ -896,26 +951,48 @@ fn unavailable(writes: Writes, row: &str) {
     assert_eq!(wrote, (0, 0), "{row} leaves no blob and no note");
 }
 
-struct Stating;
+struct Stating(Option<&'static str>);
 
 impl Connector for Stating {
     fn read(&self, _: &Read) -> Answer {
         let reference = Locator::new("runbooks/stated").unwrap();
-        let revision = Revision::new(" st\u{e4}ted\n@9 ").unwrap();
+        let revision = self.0.map(|text| Revision::new(text).unwrap());
         let (window, content) = (
             Window::new(at(FROM), at(TO)),
             Content::new(CONTENT.to_vec()),
         );
         let fresh = Freshness::Unstated;
-        Answer::whole(
-            reference,
-            at(OBSERVED),
-            fresh,
-            window,
-            Some(revision),
-            content,
-        )
+        Answer::whole(reference, at(OBSERVED), fresh, window, revision, content)
     }
+}
+
+#[test]
+fn an_answer_that_states_no_revision_is_kept_under_the_word_none() {
+    let world = World::new();
+    let asked = Read {
+        resource: Locator::new("runbooks/db").unwrap(),
+        window: None,
+    };
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(Stating(None)), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let owed = world.owed();
+    let writes = world.read(&connectors, &world.connection, &asked);
+    let (_, _, kept, _) = parts(writes.reading);
+    let first = position_id(world.lease.task, &world.connection, "runbooks/db", 0);
+    assert_eq!(kept, Some(first), "the answer is kept at position 0");
+    let head =
+        "tod kept read v1\nanswer\nobserved 2000500\nfreshness unstated\nwindow 2000000 2000600\n";
+    let values = "reference 15 runbooks/stated\nrevision none\n";
+    let stored = [head.as_bytes(), values.as_bytes(), CONTENT].concat();
+    let (task, _) = world.rig.task(world.lease.task);
+    assert_eq!(
+        writes.puts,
+        [(task.compartment, stored.clone())],
+        "the stored form holds the word none where the connector states no revision"
+    );
+    let note = [owed, vec![world.kept(first, &stored)]].concat();
+    assert_eq!(writes.applied, note, "the fact put and one fenced note");
 }
 
 #[test]
