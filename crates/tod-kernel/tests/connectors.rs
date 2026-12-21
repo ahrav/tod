@@ -1160,25 +1160,38 @@ fn a_question_checks_the_connection_before_any_walk() {
         }
     }
     let rig = &world.rig;
+    let key = Key::Connection(world.connection.clone());
+    let Record::Connection(mut row) = rig.row(&key).into_record() else {
+        panic!("a connection row");
+    };
+    row.state = ConnectionState::Admitted;
+    rig.put(Record::Connection(row));
     let (bound, _) = rig.task(world.lease.task);
     let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
     let row = Task::new(id, Serves::Goal, bound.scope, bound.compartment, rig.at());
     rig.put(Record::Task(row));
     let lease = rig.kernel.claim(id).unwrap();
-    let (entries, run) = (
-        reuse_entries(&world),
-        RunId::mint(rig.at(), rig.draw()).unwrap(),
-    );
-    let unexposed = need(&world.connection, &read);
-    let ended = rig
-        .kernel
-        .consult_connector(&connectors, &lease, run, &unexposed, Reuse::Shared);
-    let ended = (ended.err(), connector.reads().len(), reuse_entries(&world));
-    let want = (Some(KernelError::Unavailable), 1, entries);
-    assert_eq!(
-        ended, want,
-        "a task that lacks exposed ends the question with no call and no entry"
-    );
+    let (held, before) = (rig.task(id), snapshot(rig.observer()));
+    let facts = (held.0.exposed, held.0.read_private);
+    assert_eq!(facts, (false, false), "the leased row holds neither fact");
+    for reuse in [Reuse::Fresh, Reuse::Shared] {
+        let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        let entries = reuse_entries(&world);
+        let unexposed = need(&world.connection, &read);
+        let ended = rig
+            .kernel
+            .consult_connector(&connectors, &lease, run, &unexposed, reuse);
+        let ended = (ended.err(), connector.reads().len(), reuse_entries(&world));
+        let want = (Some(KernelError::Unavailable), 1, entries);
+        let what = "a task that lacks exposed ends the question with no call and no entry";
+        assert_eq!(ended, want, "{reuse:?}: {what}");
+        let rows = (rig.task(id), snapshot(rig.observer()));
+        let still = (held.clone(), before.clone());
+        assert_eq!(
+            rows, still,
+            "{reuse:?}: ahead of the gate, every row keeps its version"
+        );
+    }
 }
 
 #[test]

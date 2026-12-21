@@ -98,9 +98,9 @@ state asks with `Reuse::Fresh`; no age bound and no pinned revision stand.
 ## The switch
 
 `Reuse` is an argument of the question, and the two forms of the first case differ in it alone. Under both values the
-lease, the gate, the state and the list entry are checked, every call goes through the source read with its keep, and
-the statement entry is written. Under `Reuse::Fresh` no kept note is read and the source is read for the whole
-question.
+lease, the `exposed` fact, the gate, the state and the list entry are checked, every call goes through the source read
+with its keep, and the statement entry is written. Under `Reuse::Fresh` no kept note is read and the source is read
+for the whole question.
 
 ## The statement entry
 
