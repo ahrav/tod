@@ -4752,8 +4752,8 @@ fn a_take_in_stops_at_64_deliveries_with_nothing_claimable_and_a_claim_follows_i
     let expected_of_the_take_in = std::env::var("TOD_FORM_TAKEIN").unwrap_or_default();
     let (behind, claimable) = match expected_of_the_take_in.as_str() {
         "one" => ((3, 64), (1, 30)),
-        "claim" => ((2, 60), (1, 30)),
-        _ => ((3, 64), (3, 64)),
+        "before" => ((3, 64), (3, 64)),
+        _ => ((2, 60), (1, 30)),
     };
     let scratch = Case::new("take-in-root");
     let (kept, _) = kept_roots(&[0], scratch.root()).remove(0);
