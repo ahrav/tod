@@ -14593,6 +14593,16 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             }
             (good, rested)
         });
+        let third = usize::try_from(knob("TOD_LIVES_THIRD", 1)).unwrap_or(0);
+        let again = (came && std::env::var_os("TOD_LIVES_REPEAT_THIRD").is_some()).then(|| {
+            let keys = &ids[ids.len().saturating_sub(third)..];
+            let answered =
+                |id: &&String| matches!(side.call(&post("/v1/intake", &event(id))), Ok((202, _)));
+            let answered = keys.iter().filter(answered).count();
+            std::thread::sleep(Duration::from_millis(300));
+            let rested = comes_inside(Duration::from_secs(40), || at_rest(&side));
+            (answered, rested)
+        });
         let state = tried
             .process
             .as_ref()
@@ -14619,7 +14629,7 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         println!(
             "{label}: row {nth}: {what}: laid={laying:?}; the reads: {brief}; the start: came={came} \
              accepted={accepted:?} (the root as it stands: {at_3}); one new arrival answered and \
-             rested: {arrival:?}; the service ended {ended}; the three lives' {} keys behind the stop: {named}; the new key: \
+             rested: {arrival:?}; a repeat of the third life's new keys, answered and rested: {again:?}; the service ended {ended}; the three lives' {} keys behind the stop: {named}; the new key: \
              {new}; quick_check of each main file: {checks:?}; the start said: {start}; the pairs: \
              {told:#?}",
             ids.len()
