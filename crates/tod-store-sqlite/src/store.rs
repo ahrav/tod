@@ -113,11 +113,14 @@ const SOURCES: [&str; 2] = [
 ];
 const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1";
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
+const SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
 pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: i64 = 1_000;
 pub(crate) const BOUND: u64 = 256 << 20;
+/// `judge` reuses a passed `layout::holds_kept` result for up to this many later commits with the same pair.
+const PASSES: u16 = 1_023;
 /// `LONG` counts WAL frame bytes at SQLite's default autocheckpoint threshold of 1,000 frames with 512-byte pages.
 /// Each frame includes a `WAL_FRAME_HDRSIZE`-byte header.
 const LONG: u64 = THRESHOLD.unsigned_abs() * (24 + 512);
@@ -488,6 +491,7 @@ impl Inner {
                         puts,
                         self.meta,
                         &self.schema,
+                        &mut self.passed,
                     )
                 })
                 .and_then(|changes| {
@@ -718,13 +722,16 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
 /// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
-/// in this transaction holds the binary's form level.
+/// in this transaction holds the binary's form level. A schema change made through `connection` that leaves
+/// `DATA_VERSION` and `SCHEMA_VERSION` equal to the pair in `passed` reaches `layout::holds_kept` within
+/// `PASSES + 1` later commits.
 fn judge<'a>(
     connection: &Connection,
     guards: &[Guard],
     puts: &'a [Encoded],
     handle: Meta,
     schema: &[layout::SchemaRow],
+    passed: &mut Option<([i64; 2], u16)>,
 ) -> Result<Vec<Change<'a>>, Stop> {
     let meta = |row: &Row<'_>| {
         let mark = matches!(row.get_ref(2)?, ValueRef::Integer(mark) if mark >= 0);
@@ -738,7 +745,25 @@ fn judge<'a>(
     };
     let read = connection.query_row_kept(META, [], meta).optional();
     let read = read.map_err(engine_stop(Phase::Meta))?;
-    let same = layout::holds_kept(connection, schema).map_err(engine_stop(Phase::Meta))?;
+    let value = |sql: &str| {
+        connection
+            .query_row_kept(sql, [], |row| row.get::<_, i64>(0))
+            .map_err(engine_stop(Phase::Meta))
+    };
+    let pair = [value(DATA_VERSION)?, value(SCHEMA_VERSION)?];
+    let same = match passed {
+        Some((held, count)) if *held == pair && *count < PASSES => {
+            *count += 1;
+            true
+        }
+        _ => {
+            let same = layout::holds_kept(connection, schema).map_err(engine_stop(Phase::Meta))?;
+            if same {
+                *passed = Some((pair, 0));
+            }
+            same
+        }
+    };
     let Some((_, mark)) = read.filter(|(meta, _)| *meta == handle && same) else {
         return Err(Stop::Fault(Fault::other(Phase::Meta)));
     };
@@ -901,7 +926,7 @@ impl RecordStore for SqliteStore {
         let mut inner = self.settled();
         let version = inner
             .idle()?
-            .query_row(DATA_VERSION, [], |row| row.get::<_, i64>(0));
+            .query_row_kept(DATA_VERSION, [], |row| row.get::<_, i64>(0));
         let version = version.map_err(|error| inner.read_error(&error))?;
         if inner.stamp != Some(version) {
             inner.counted.clear();

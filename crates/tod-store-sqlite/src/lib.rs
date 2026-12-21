@@ -8,7 +8,8 @@
 //! reads use the index columns, which hold each stored record's `index_entries` after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
 //! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! was, a `meta` row that changed since the handle's checks, a schema change since those checks if the commit
+//! compares the catalog, or damaged stored data; when a read meets
 //! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
 //! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
@@ -136,9 +137,14 @@ struct Inner {
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
+    /// A commit requires the `meta` row to match the handle's checked `meta` value. A commit that compares the
+    /// catalog also requires its rows to equal `schema`.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
+    /// The `DATA_VERSION` and `SCHEMA_VERSION` values that `judge` read ahead of the last `layout::holds_kept`
+    /// call that returned `true`, and the count of later commits that reused that result. `passed` is `None`
+    /// until the first `layout::holds_kept` call that returns `true`.
+    passed: Option<([i64; 2], u16)>,
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
@@ -715,6 +721,7 @@ impl SqliteStore {
             inner: Mutex::new(Inner {
                 connection: Some(connection),
                 schema,
+                passed: None,
                 last: 0,
                 meta,
                 fault: None,
