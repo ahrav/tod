@@ -495,3 +495,61 @@ fn each_store_reads_every_put_where_each_read_of_the_log_header_returns_its_sum_
     let whole = stores.map(|(store, log)| at_every_read(store, log));
     assert_eq!(whole, [true; 3]);
 }
+
+/// One row of a later start over a log whose header's sum fails at the engine's recovery, so that the first-use
+/// step stands at a count of 0. `answer` is the read fault's kind for the step's read of the header, the `nth`
+/// read at offset 0 of the log, or `none`. The row holds whether a read took the fault, whether the later start
+/// emptied the log, the later start's first refusal, and the counts of acknowledged puts absent from the live
+/// files and from the synced image.
+fn at_a_count_of_0(store: &str, log: &str, nth: usize, answer: &str) -> (bool, bool, [String; 3]) {
+    let case = Case::filled(store);
+    case.change_the_live_header();
+    let arm = format!("{log}@0 {answer} {nth} once");
+    let fault = match answer {
+        "none" => Fault::AsWritten,
+        _ => Fault::Once(&arm),
+    };
+    let (events, _) = case.later(store, fault, None);
+    let emptied = events.iter().any(|event| event == "ftruncate db-wal 0 0");
+    let met = fs::read_to_string(case.dir.join("reads/log")).is_ok_and(|text| !text.is_empty());
+    let said = case.refusal();
+    let image = case.image();
+    let durable = case.check(store, &image);
+    let live = case.check(store, &case.dir.join("world"));
+    println!(
+        "ROW|{store}|count-0|byte={}|{answer}|met={met}|emptied={emptied}|said={said}|live={live}|image={durable}",
+        changed_byte()
+    );
+    (met, emptied, [said, live, durable])
+}
+
+const STEP_READS: [(&str, &str, usize); 3] = [
+    ("records", "store.db-wal", 4),
+    ("spool", "spool.db-wal", 4),
+    ("blobs", ".db-wal", 3),
+];
+
+#[test]
+#[ignore = "prints the rows of each store at a count of 0 over a header whose sum fails, byte 24 or the byte HEADER_SUM_BYTE names, where the step's read of the header answers an error, the file's end or a short count, and asserts no outcome"]
+fn rows_of_each_store_at_a_count_of_0_under_a_header_read_that_fails_or_ends_short() {
+    for (store, log, nth) in STEP_READS {
+        for answer in ["none", "eio", "zero", "cut", "short"] {
+            at_a_count_of_0(store, log, nth, answer);
+        }
+    }
+}
+
+#[test]
+#[ignore = "fails on main at f653f19e: the engine's recovery admits no frame of a log whose header reads with its sum changed, the first-use step makes no read of the header at a count of 0 and empties the log, and 40 of 75 acknowledged puts are absent"]
+fn each_store_keeps_its_log_at_a_count_of_0_where_the_header_read_fails_or_ends_short() {
+    for (store, log, nth) in STEP_READS {
+        for answer in ["eio", "zero", "cut"] {
+            let (_, emptied, [said, live, durable]) = at_a_count_of_0(store, log, nth, answer);
+            assert!(!emptied, "{store}, {answer}: the later start keeps the log");
+            assert!(
+                durable.ends_with(" absent=0"),
+                "{store}, {answer}: the synced image holds every acknowledged put: {durable}; {said}; {live}"
+            );
+        }
+    }
+}
