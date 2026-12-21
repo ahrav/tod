@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_tod-syncfault");
+const HOLD: &str = env!("CARGO_BIN_EXE_tod-solehold");
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -68,8 +69,8 @@ impl Case {
         Self { dir }
     }
 
-    fn puts(&self, store: &str, count: &str) -> Command {
-        let mut command = Command::new(EXE);
+    fn under_the_library(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
             if name.starts_with("SYNCFAULT_") || name.starts_with("PASS_") {
@@ -83,12 +84,38 @@ impl Case {
             .env("SYNCFAULT_KERNEL", "skip")
             .env("SYNCFAULT_NAMES", "journal")
             .env("SYNCFAULT_DATA", "drop")
-            .env("SYNCFAULT_FAIL", "0")
+            .env("SYNCFAULT_FAIL", "0");
+        command
+    }
+
+    fn puts(&self, store: &str, count: &str) -> Command {
+        let mut command = self.under_the_library(EXE);
+        command
             .args(["pass", "puts", store])
             .arg(self.dir.join("world"))
             .arg(self.dir.join("log"))
             .arg(count);
         command
+    }
+
+    fn check_live(&self, store: &str) -> String {
+        let world = self.dir.join("world");
+        if std::env::var_os("HEADER_SUM_DROP").is_none() {
+            return self.check(store, &world);
+        }
+        if let Some(log) = log_under(&world) {
+            let mut advise = self.under_the_library(HOLD);
+            advise.arg("advise").arg(log).args(["1", "clean"]);
+            said(&mut advise);
+        }
+        let mut command = self.under_the_library(EXE);
+        command
+            .args(["pass", "check", store])
+            .arg(&world)
+            .arg(self.dir.join("log"));
+        let text = said(&mut command);
+        let line = text.lines().next().unwrap_or_default();
+        line.replace('\t', " ").chars().take(160).collect()
     }
 
     fn filled(store: &str) -> Self {
@@ -134,6 +161,9 @@ impl Case {
             }
         }
         later.wait().expect("wait for the later process");
+        for mark in ["hold.arm", "hold.reached", "hold.release"] {
+            let _ = fs::remove_file(shadow.join(mark));
+        }
         let events = fs::read_to_string(shadow.join("events.log")).unwrap_or_default();
         let fields = |line: &str| {
             let fields: Vec<&str> = line.split('\t').collect();
@@ -290,8 +320,8 @@ fn rows(store: &str, fault: Fault) -> Vec<Row> {
             case.admitted(&case.dir.join("world")),
         );
         let durable = case.check(store, &image);
-        let live = case.check(store, &case.dir.join("world"));
-        let again = case.check(store, &case.dir.join("world"));
+        let live = case.check_live(store);
+        let again = case.check_live(store);
         println!(
             "ROW|{store}|{label}|{at}|{event}|flipped={flipped}|said={said}|live={live}|image={durable}|live-log={cached}|image-log={device}|again={again}"
         );
