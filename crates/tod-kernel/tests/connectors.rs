@@ -312,6 +312,7 @@ fn a_lost_lease_ends_the_read_with_no_call() {
     }
 }
 
+#[test]
 fn a_leased_task_that_lacks_exposed_ends_the_read_with_no_call() {
     for read_private in [false, true] {
         let mut world = World::new();
@@ -361,7 +362,6 @@ fn a_leased_task_that_lacks_exposed_ends_the_read_with_no_call() {
 
 #[test]
 fn a_host_refusal_makes_no_call() {
-    a_leased_task_that_lacks_exposed_ends_the_read_with_no_call();
     let world = World::new();
     let rig = &world.rig;
     let read = windowed(RESOURCE);
@@ -683,7 +683,6 @@ fn the_ninth_answer_of_a_resource_is_returned_and_not_kept() {
 
 #[test]
 fn a_durable_read_keeps_the_answer_whole() {
-    an_answer_that_states_no_revision_is_kept_under_the_word_none();
     let world = World::new();
     world.rig.ports.clock().set(at(START + 7));
     world.rig.observer().set(at(START + 9));
@@ -978,6 +977,7 @@ impl Connector for Stating {
     }
 }
 
+#[test]
 fn an_answer_that_states_no_revision_is_kept_under_the_word_none() {
     let world = World::new();
     let asked = Read {
