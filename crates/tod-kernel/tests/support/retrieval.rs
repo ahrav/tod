@@ -289,6 +289,15 @@ pub struct World {
 
 impl World {
     pub fn new() -> Self {
+        let provider = Arc::new(InMemoryRetrieval::default());
+        let held = Mutex::default();
+        Self::sharing(&Arc::new(Wrapper {
+            inner: provider,
+            held,
+        }))
+    }
+
+    pub fn sharing(wrapper: &Arc<Wrapper>) -> Self {
         let (rig, store) = Rig::over(Hooked::over);
         let mut ports = rig.ports.ports();
         let inner = ports.blob_store.clone();
@@ -313,12 +322,7 @@ impl World {
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
         rig.kernel.begin_run(&lease, run, &[]).unwrap();
         let identity = kernel.identity(lease.task).unwrap();
-        let provider = Arc::new(InMemoryRetrieval::default());
-        let held = Mutex::default();
-        let wrapper = Arc::new(Wrapper {
-            inner: provider.clone(),
-            held,
-        });
+        let (provider, wrapper) = (wrapper.inner.clone(), wrapper.clone());
         let (started, handed) = (Arc::default(), Arc::default());
         let read = kernel.read(lease.task, &Key::Scope(rig.scope));
         Self {
@@ -702,6 +706,14 @@ pub type Hit3 = (&'static str, String, &'static str);
 
 impl World {
     pub fn hits(&self, watched: &[Watch], returned: &[&Gathered]) -> Vec<Hit3> {
+        let made = "made-qzvxk";
+        for form in forms(made) {
+            let planted = [&b"before "[..], &form, b" after"].concat();
+            assert!(
+                holds(&planted, made),
+                "the matcher finds each of the five forms"
+            );
+        }
         let mut hits = Vec::new();
         for (rule, place, at, bytes) in self.places(returned) {
             for watch in watched {
@@ -728,7 +740,7 @@ impl World {
 
     #[track_caller]
     pub fn zeros(&self, watched: &[Watch], returned: &[&Gathered]) {
-        for (rule, text, place) in self.hits(watched, returned) {
+        if let Some((rule, text, place)) = self.hits(watched, returned).first() {
             panic!("{rule}: {text} in {place}");
         }
     }
@@ -815,5 +827,16 @@ pub fn record_item((key, version): &(Key, u64), text: &str) -> Item {
         version: *version,
         statement: Statement::new(text).unwrap(),
         deadline: Timestamp::from_millis(START + 10_000),
+    }
+}
+
+impl World {
+    pub fn writing(&self, step: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+        let (start, hand) = (self.start(), self.hand());
+        move || {
+            start();
+            step();
+            hand();
+        }
     }
 }

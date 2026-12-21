@@ -1095,7 +1095,8 @@ fn no_manifest_enables_the_feature_and_the_module_stands_behind_it() {
         for line in text.lines().filter(|line| line.contains("retrieval")) {
             let defined = line.trim() == "retrieval = []"
                 || line.contains("required-features")
-                || line.trim() == "name = \"retrieval\"";
+                || line.trim() == "name = \"retrieval\""
+                || line.trim() == "name = \"acceptance_retrieval\"";
             assert!(defined, "{}: {line}", path.display());
         }
         for line in text.lines().filter(|line| line.contains("tod-kernel")) {

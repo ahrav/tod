@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::retrieval::{
     Candidate, Content, Fault, Freshness, Hit, Logged, MemoryKey, Operation, Provenance, Retrieval,
@@ -18,6 +19,10 @@ use tod_kernel::{
 };
 
 #[path = "support/p5_model.rs"]
+#[allow(
+    dead_code,
+    reason = "the model path's support serves its own cases too"
+)]
 mod p5_model;
 #[path = "support/retrieval.rs"]
 mod retrieval;
@@ -243,7 +248,7 @@ fn a_row_that_moves_between_the_gate_read_and_the_row_read_is_read_again() {
     world
         .store
         .before_get(kept.0.clone(), moved(&world, &kept.0, &text));
-    let (result, entries) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+    let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
     let now = (kept.0.clone(), world.rig.row(&kept.0).version());
     assert_eq!(now.1, kept.1 + 1, "the hook moved the row once");
     assert_eq!(result, Ok(whole(vec![record_item(&now, &text)], false)));
@@ -293,7 +298,7 @@ fn a_row_that_moves_in_each_pass_of_the_gate_read_ends_inside_the_kernel_s_read(
     let kept = claims(&world, subject, &texts(1)).remove(0);
     let kind = tod_core::port_error::PortErrorKind::Unavailable;
     world.store.fail_get_of(kept.0.clone(), kind);
-    let (result, entries) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+    let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
     assert_eq!(result.err(), Some(KernelError::Unavailable));
     assert!(world.logged().is_empty());
 }
@@ -314,7 +319,7 @@ fn a_claim_changed_or_disputed_after_the_ranking_is_stale() {
             false => claim.statement = Statement::new("qzvkt rewritten-vxqzb").unwrap(),
         }
         world.on_call("find", support::peer_put(rig, Record::Claim(claim)));
-        let (result, entries) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
+        let (result, _) = hooked(&world, &tod(&world), &world.about(subject, &[], 8));
         let want = partial(
             vec![record_item(&kept[1], &text[1])],
             false,
@@ -343,15 +348,16 @@ fn hooked(
 #[test]
 fn the_fallback_serves_the_kept_claims_in_key_order_up_to_the_limit_with_the_cause() {
     let text = texts(3);
-    let serve = |world: &World, kept: &[(Key, u64)]| {
+    let serve = |kept: &[(Key, u64)]| {
         vec![
             record_item(&kept[0], &text[0]),
             record_item(&kept[1], &text[1]),
         ]
     };
-    let cases: [(fn(&World) -> Retriever, GapKind); 3] = [
+    type Wired = fn(&World) -> Retriever;
+    let cases: [(Wired, GapKind); 3] = [
         (
-            |world| Retriever::new(None, listed(Retention::Durable)),
+            |_| Retriever::new(None, listed(Retention::Durable)),
             GapKind::Unavailable(Reason::Absent),
         ),
         (|world| world.retriever(true), OFF),
@@ -369,7 +375,7 @@ fn the_fallback_serves_the_kept_claims_in_key_order_up_to_the_limit_with_the_cau
         let kept = claims(&world, subject, &text);
         let retriever = retriever(&world);
         let called = world.call(&retriever, &world.about(subject, &["memo"], 2));
-        let want = partial(serve(&world, &kept), true, &[("tod", kind), ("memo", kind)]);
+        let want = partial(serve(&kept), true, &[("tod", kind), ("memo", kind)]);
         assert_eq!(called.result, Ok(want), "case {at}");
         let sent = if at == 2 { vec!["bind"] } else { vec![] };
         assert_eq!(world.logged(), sent, "case {at}");
@@ -490,7 +496,6 @@ fn a_candidate_revoked_inside_a_broken_find_stays_out_of_the_fallback() {
 struct Child {
     lease: tod_core::verbs::Lease,
     run: RunId,
-    scope: ScopeId,
     identity: tod_core::identity::Identity,
 }
 
@@ -518,7 +523,6 @@ fn child(world: &World, reads: &[ScopeId]) -> Child {
     Child {
         lease,
         run,
-        scope,
         identity,
     }
 }
@@ -1236,7 +1240,7 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
             let (other, lease) = (world.other.clone(), task.lease.clone());
             world
                 .store
-                .before_commit(move || drop(other.renew(&lease).unwrap()));
+                .before_commit(move || assert!(other.renew(&lease).is_ok()));
         }
         let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
         let (row, moved) = world.rig.task(task.lease.task);
@@ -1253,5 +1257,1079 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
                 assert!(!row.exposed && !row.read_private, "neither fact");
             }
         }
+    }
+}
+
+#[test]
+fn one_call_sends_at_most_one_bind_one_find_and_twice_the_limit_of_reads() {
+    let world = World::new();
+    for key in ["key-1", "key-2", "key-3"] {
+        let _ = world.record("memo", key, TOKEN);
+    }
+    let (provider, identity) = (world.provider.clone(), world.identity);
+    world.provider.on_call(Box::new(move || {
+        let logged = provider.requests();
+        if let Some(Logged::Read(read)) = logged.last()
+            && read.expected.as_str() == "r1"
+        {
+            drop(provider.record(entry(identity, read.key.as_str(), "qzvkt later")));
+        }
+    }));
+    let query = GatherQuery::new(TOKEN, 3, 10_000, vec![name("memo")], None, None).unwrap();
+    let called = world.call(&world.on(), &query);
+    assert_eq!(items(&ok(called.result)).len(), 3);
+    assert_eq!(
+        world.logged(),
+        [
+            "bind", "find", "read", "read", "read", "read", "read", "read"
+        ]
+    );
+}
+
+#[test]
+fn request_ids_are_used_once_across_two_calls_and_a_restart_and_nothing_is_kept() {
+    let world = World::new();
+    let (key, _) = world.record("memo", "key-1", TOKEN);
+    let retriever = world.on();
+    let first = ok(world.call(&retriever, &world.query(&["memo"])).result);
+    assert_eq!(items(&first).len(), 1);
+    world
+        .provider
+        .delete(world.identity.workspace(), name("memo"), key.clone());
+    let second = ok(world.call(&retriever, &world.query(&["memo"])).result);
+    assert_eq!(second, whole(vec![], false), "no item of the deleted key");
+    assert_eq!(
+        world.logged(),
+        ["bind", "find", "read", "bind", "find"],
+        "two Binds, no Read of it"
+    );
+    let again = world.record("memo", "key-1", TOKEN);
+    let (provider, workspace) = (world.provider.clone(), world.identity.workspace());
+    on_read(&world, 2, move || {
+        provider.delete(workspace, name("memo"), key.clone())
+    });
+    let third = world.call(&retriever, &world.query(&["memo"]));
+    assert_eq!(
+        third.result,
+        Ok(partial(vec![], false, &[("memo", GapKind::Missing)]))
+    );
+    let _ = again;
+    world.provider.restart();
+    let worker = world.worker();
+    let restarted = world.on();
+    let fourth = restarted.gather(&worker, &world.lease, world.run, &world.query(&["memo"]));
+    assert_eq!(
+        fourth,
+        Ok(whole(vec![], false)),
+        "the second call binds again"
+    );
+    let logged = world.logged();
+    assert_eq!(logged.iter().filter(|word| **word == "bind").count(), 4);
+    assert!(
+        distinct(&ids(&world)),
+        "within a call, across calls and across the restart"
+    );
+}
+
+struct Turned {
+    world: World,
+    quotes: Arc<p5_model::Quotes>,
+    kernel: tod_kernel::Kernel,
+    evidence: Vec<Item>,
+}
+
+fn turned(record_text: &str, memory_text: &str) -> Turned {
+    let world = World::new();
+    world.root_reads(&[]);
+    let subject = subject();
+    let _ = world.claim(subject, record_text, world.rig.scope);
+    let _ = world.record("memo", "key-1", memory_text);
+    let evidence = items(&ok(world
+        .call(&tod(&world), &world.about(subject, &["memo"], 8))
+        .result))
+    .to_vec();
+    Turned::over(world, evidence)
+}
+
+impl Turned {
+    fn turn(
+        &self,
+        own: &[u8],
+        evidence: &[Item],
+        limit: Cost,
+    ) -> Result<EvidenceTurn, KernelError> {
+        let world = &self.world;
+        evidence_turn(
+            &self.kernel,
+            &world.lease,
+            world.run,
+            &policy(),
+            own,
+            evidence,
+            limit,
+        )
+    }
+
+    fn sent(&self) -> Vec<tod_core::ports::model_access::Sent> {
+        self.world.rig.ports.model_access().calls()
+    }
+}
+
+#[test]
+fn the_turn_joins_the_caller_s_bytes_and_the_evidence_into_one_model_call() {
+    let (e1, e2) = (
+        format!("{TOKEN} {TOKEN} record-qvxza"),
+        format!("{TOKEN} memory-qvxzb"),
+    );
+    let case = turned(&e1, &e2);
+    assert!(matches!(
+        case.evidence[..],
+        [Item::Record { .. }, Item::Memory { .. }]
+    ));
+    let own = b"own bytes qzown ";
+    let answer = case.turn(own, &case.evidence, roomy()).unwrap();
+    let [sent] = &case.sent()[..] else {
+        panic!("one model call")
+    };
+    let joined = [&own[..], e1.as_bytes(), e2.as_bytes()].concat();
+    assert!(
+        sent.prompt.ends_with(&joined),
+        "no key, revision, provenance or frame between them"
+    );
+    let instruction = policy().instruction_text;
+    assert_eq!(&sent.prompt[..instruction.len()], &instruction[..]);
+    assert_eq!(
+        sent.breakpoints,
+        [instruction.len() as u64, sent.prompt.len() as u64],
+        "behind the breakpoint"
+    );
+    let [(_, quoted, _, _)] = case.quotes.seen()[..] else {
+        panic!("one quote")
+    };
+    assert_eq!(
+        quoted,
+        sent.prompt.len() as u64,
+        "the quote covers the instruction, the history and the part"
+    );
+    let twin = turned(&e1, &e2);
+    let direct = twin.kernel.model_call(
+        &twin.world.lease,
+        twin.world.run,
+        &policy(),
+        &joined,
+        roomy(),
+    );
+    assert_eq!(
+        answer,
+        EvidenceTurn::Model(direct.unwrap()),
+        "the turn returns model_call's answer"
+    );
+    let spend = |world: &World| world.rig.row(&Key::Spend(world.rig.scope));
+    assert_eq!(
+        spend(&case.world),
+        spend(&twin.world),
+        "one reservation and one settlement"
+    );
+}
+
+#[test]
+fn a_limit_one_unit_under_the_quote_answers_over_limit_with_nothing_written_or_sent() {
+    let (e1, e2) = (
+        format!("{TOKEN} record-qvxzc"),
+        format!("{TOKEN} memory-qvxzd"),
+    );
+    let twin = turned(&e1, &e2);
+    let _ = twin.turn(b"own", &twin.evidence, roomy()).unwrap();
+    let [(model, length, output, q1)] = &twin.quotes.seen()[..] else {
+        panic!("one quote")
+    };
+    let without = *length - (e1.len() + e2.len()) as u64;
+    let q0 = twin
+        .world
+        .rig
+        .ports
+        .model_access()
+        .quote(model, without, *output);
+    let case = turned(&e1, &e2);
+    let (before, puts) = (
+        support::snapshot(case.world.rig.observer()),
+        locked(&case.world.blobs.puts).len(),
+    );
+    let limit = Cost::from_billionths(q1.billionths() - 1);
+    assert!(
+        limit >= q0,
+        "a turn priced without its evidence would be admitted"
+    );
+    assert_eq!(
+        case.turn(b"own", &case.evidence, limit),
+        Ok(EvidenceTurn::Model(ModelOutcome::OverLimit))
+    );
+    assert_eq!(support::snapshot(case.world.rig.observer()), before);
+    assert_eq!(
+        (locked(&case.world.blobs.puts).len(), case.sent().len()),
+        (puts, 0)
+    );
+}
+
+#[test]
+fn evidence_past_its_deadline_sends_nothing_and_answers_expired() {
+    let case = turned(
+        &format!("{TOKEN} record-qvxze"),
+        &format!("{TOKEN} memory-qvxzf"),
+    );
+    let clock = case.world.rig.worker_store();
+    let (before, puts) = (
+        support::snapshot(case.world.rig.observer()),
+        locked(&case.world.blobs.puts).len(),
+    );
+    clock.set(Timestamp::from_millis(DEADLINE + 1));
+    assert_eq!(
+        case.turn(b"own", &case.evidence, roomy()),
+        Ok(EvidenceTurn::Expired)
+    );
+    let mut item = case.evidence[1].clone();
+    if let Item::Memory { deadline, .. } = &mut item {
+        *deadline = Timestamp::from_millis(DEADLINE + 5);
+    }
+    let mixed = [item, case.evidence[0].clone()];
+    assert_eq!(
+        case.turn(b"own", &mixed, roomy()),
+        Ok(EvidenceTurn::Expired),
+        "one expired item"
+    );
+    assert_eq!(
+        support::snapshot(case.world.rig.observer()),
+        before,
+        "nothing written"
+    );
+    assert_eq!(
+        (
+            locked(&case.world.blobs.puts).len(),
+            case.sent().len(),
+            case.quotes.seen().len()
+        ),
+        (puts, 0, 0)
+    );
+    let case = turned(
+        &format!("{TOKEN} record-qvxze"),
+        &format!("{TOKEN} memory-qvxzf"),
+    );
+    case.world
+        .rig
+        .worker_store()
+        .set(Timestamp::from_millis(DEADLINE));
+    let answer = case.turn(b"own", &case.evidence, roomy());
+    assert!(
+        matches!(
+            answer,
+            Ok(EvidenceTurn::Model(ModelOutcome::Answered { .. }))
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(
+        case.sent().len(),
+        1,
+        "at the deadline exactly the turn calls model_call"
+    );
+}
+
+#[test]
+fn the_rebuilt_prompt_equals_the_sent_one_with_the_switch_off() {
+    let case = turned(
+        &format!("{TOKEN} record-qvxzg"),
+        &format!("{TOKEN} memory-qvxzh"),
+    );
+    let retriever = tod(&case.world);
+    let _ = case.turn(b"own", &case.evidence, roomy()).unwrap();
+    retriever.disable();
+    let logged = case.world.provider.requests().len();
+    let entry = case
+        .world
+        .rig
+        .trace_entries()
+        .into_iter()
+        .find(|entry| entry.kind.as_str() == "request")
+        .unwrap();
+    let rebuilt = case.world.kernel.rebuild_prompt(entry.id).unwrap();
+    let [sent] = &case.sent()[..] else {
+        panic!("one model call")
+    };
+    assert_eq!(
+        (rebuilt.bytes(), rebuilt.breakpoint_offsets()),
+        (&sent.prompt[..], &sent.breakpoints[..])
+    );
+    assert_eq!(
+        case.world.provider.requests().len(),
+        logged,
+        "the provider's log does not grow"
+    );
+}
+
+fn message(panic: &(dyn std::any::Any + Send)) -> String {
+    let text = panic.downcast_ref::<String>().cloned();
+    text.or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_default()
+}
+
+fn control(rule: &str, body: impl FnOnce()) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(()) => Err(format!("the body returned under the defect of {rule:?}")),
+        Err(panic) if message(&*panic).contains(rule) => Ok(()),
+        Err(panic) => Err(format!("another rule failed: {}", message(&*panic))),
+    }
+}
+
+#[test]
+fn the_control_helper_fails_a_body_that_returns_and_a_panic_under_another_rule() {
+    assert!(
+        control("the rule", || ())
+            .unwrap_err()
+            .starts_with("the body returned")
+    );
+    let other = control("the rule", || panic!("another message"));
+    assert!(other.unwrap_err().starts_with("another rule failed"));
+    assert_eq!(
+        control("the rule", || panic!("the rule holds no more")),
+        Ok(())
+    );
+}
+
+const RANKING: &str = "a hidden record changes no visible result";
+
+fn tod_ranking_body(defect: bool) {
+    let world = World::new();
+    let (subject, apart, hidden) = (subject(), world.scope_id(), world.scope_id());
+    world.root_reads(&[apart]);
+    let texts = [
+        format!("{TOKEN} {TOKEN} ranked-zxvqa"),
+        format!("{TOKEN} visible-zxvqb"),
+        format!("{TOKEN} {TOKEN} {TOKEN} hidden-zxvqc"),
+    ];
+    let ranked = world.claim(subject, &texts[0], apart);
+    let visible = world.claim(subject, &texts[1], apart);
+    let table = |rows: &[(&(Key, u64), &String)]| {
+        let row = |(kept, text): &(&(Key, u64), &String)| Candidate {
+            key: kept.0.clone(),
+            version: kept.1,
+            text: Statement::new(text).unwrap(),
+        };
+        rows.iter().map(row).collect::<Vec<_>>()
+    };
+    if defect {
+        world
+            .wrapper
+            .rank_over(table(&[(&ranked, &texts[0]), (&visible, &texts[1])]));
+    }
+    let retriever = tod(&world);
+    let query = world.about(subject, &[], 1);
+    let first = world.call(&retriever, &query).result;
+    let item = record_item(&ranked, &texts[0]);
+    assert_eq!(
+        first,
+        Ok(whole(vec![item.clone()], true)),
+        "{RANKING}: row 1"
+    );
+    let [Logged::Bind(bind), Logged::Find(_)] = &world.provider.requests()[..] else {
+        panic!("{RANKING}: one Bind and one Find")
+    };
+    assert!(
+        bind.sources.is_empty() && bind.operations == BTreeSet::from([Operation::Find]),
+        "{RANKING}"
+    );
+    let stronger = world.claim(subject, &texts[2], hidden);
+    if defect {
+        let rows = [
+            (&ranked, &texts[0]),
+            (&visible, &texts[1]),
+            (&stronger, &texts[2]),
+        ];
+        world.wrapper.rank_over(table(&rows));
+    }
+    let page =
+        world
+            .rig
+            .observer()
+            .records_with(&IndexEntry::ResultOf(subject), None, PageLimit::MAX);
+    assert_eq!(
+        page.unwrap().len(),
+        3,
+        "{RANKING}: the walk meets the hidden claim"
+    );
+    let second = world.call(&retriever, &query).result;
+    assert_eq!(second, first, "{RANKING}: row 2");
+    let finds: Vec<Vec<Candidate>> = world
+        .provider
+        .requests()
+        .into_iter()
+        .filter_map(|logged| match logged {
+            Logged::Find(find) => Some(find.candidates),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        finds
+            .iter()
+            .all(|sent| sent.len() == 2 && !sent.iter().any(|c| c.key == stronger.0)),
+        "{RANKING}"
+    );
+    let case = Turned::over(world, vec![]);
+    let world = &case.world;
+    let own = b"own bytes qzown ";
+    let evidence = items(second.as_ref().unwrap());
+    let turned = case.turn(own, evidence, roomy());
+    assert!(
+        matches!(
+            turned,
+            Ok(EvidenceTurn::Model(ModelOutcome::Answered { .. }))
+        ),
+        "{RANKING}: row 5"
+    );
+    let [sent] = &case.sent()[..] else {
+        panic!("{RANKING}: one model call")
+    };
+    assert!(
+        holds(&sent.prompt, &texts[0]) && !holds(&sent.prompt, &texts[2]),
+        "{RANKING}: row 5"
+    );
+    let narrowed = world
+        .rig
+        .scope_record(world.rig.scope, None, &[world.rig.scope]);
+    let mut narrowed = narrowed;
+    narrowed.budget = tod_core::records::Budget::capped_at(roomy());
+    let version = world.rig.row(&Key::Scope(world.rig.scope)).version();
+    world.on_call(
+        "find",
+        world.writing(support::peer_put(&world.rig, Record::Scope(narrowed))),
+    );
+    let third = world.call(&retriever, &query);
+    let revoked = ok(third.result);
+    assert_eq!(
+        revoked,
+        partial(vec![], true, &[("tod", GapKind::Denied)]),
+        "{RANKING}: row 3"
+    );
+    assert!(
+        world.rig.row(&Key::Scope(world.rig.scope)).version() > version,
+        "{RANKING}: the hook ran"
+    );
+    assert_eq!(
+        third.payloads,
+        ["retrieval-gap 1\nbind ".to_owned() + &bind_words(world) + "\ntod denied\n"],
+        "{RANKING}"
+    );
+    assert_eq!(&world.logged()[4..], ["bind", "find"], "{RANKING}: no Read");
+    assert!(
+        revoked.whole().is_err() && case.sent().len() == 1,
+        "{RANKING}: row 4"
+    );
+    let home = CompartmentId::of(world.rig.scope);
+    let watch = |text: &String, homes: Vec<CompartmentId>, sinks: Vec<&'static str>| Watch {
+        text: text.clone(),
+        homes,
+        sinks,
+    };
+    let watched = [
+        watch(&texts[2], vec![CompartmentId::of(hidden)], vec![]),
+        watch(
+            &texts[0],
+            vec![CompartmentId::of(apart), home],
+            vec!["provider", "returned", "prompt", "rebuilt"],
+        ),
+        watch(&texts[1], vec![CompartmentId::of(apart)], vec!["provider"]),
+    ];
+    let returned = [first.as_ref().unwrap(), second.as_ref().unwrap(), &revoked];
+    assert_eq!(world.hits(&watched, &returned), vec![], "{RANKING}: row 6");
+}
+
+fn bind_words(world: &World) -> String {
+    let hex = |scope: ScopeId| {
+        scope
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let (workspace, principal) = (
+        world.identity.workspace().scope(),
+        world.identity.principal().scope(),
+    );
+    format!("{} {}", hex(workspace), hex(principal))
+}
+
+impl Turned {
+    fn over(world: World, evidence: Vec<Item>) -> Self {
+        let quotes = p5_model::Quotes::over(world.ports.model_access.clone());
+        let mut ports = world.ports.clone();
+        ports.model_access = quotes.clone();
+        let id = tod_core::records::WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+        let kernel = tod_kernel::Kernel::new(ports, id);
+        Self {
+            world,
+            quotes,
+            kernel,
+            evidence,
+        }
+    }
+}
+
+const CORRECTION: &str = "the document holds revision 2's text";
+
+struct Org {
+    lease: tod_core::verbs::Lease,
+    run: RunId,
+    compartment: CompartmentId,
+}
+
+fn organization(world: &World) -> Org {
+    let rig = &world.rig;
+    let root = world.scope_id();
+    let mut scope = rig.scope_record(root, None, &[root]);
+    let Record::Scope(first) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+        panic!()
+    };
+    (scope.name, scope.aliases) = (first.name, first.aliases);
+    rig.put(Record::Scope(scope));
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let compartment = CompartmentId::of(root);
+    rig.put(Record::Task(Task::new(
+        id,
+        Serves::Goal,
+        root,
+        compartment,
+        rig.at(),
+    )));
+    let lease = rig.kernel.claim(id).unwrap();
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    rig.kernel.begin_run(&lease, run, &[]).unwrap();
+    Org {
+        lease,
+        run,
+        compartment,
+    }
+}
+
+fn provenanced(
+    reader: tod_core::identity::Identity,
+    text: &str,
+    path: bool,
+) -> tod_core::ports::retrieval::Entry {
+    let mut held = entry(reader, "template", text);
+    let named = if path {
+        "/srv/projects/qzv-repo/notes.md"
+    } else {
+        "notes-qzv"
+    };
+    held.provenance = Provenance::new(named).unwrap();
+    held
+}
+
+fn cross_harness_correction_body(defect: bool, path: bool) {
+    let world = World::new();
+    world.root_reads(&[]);
+    let texts = [
+        format!("Use template A {TOKEN} first-xqzva"),
+        format!("Use template B {TOKEN} second-xqzvb"),
+    ];
+    let first = world
+        .provider
+        .record(provenanced(world.identity, &texts[0], path));
+    world.provider.restart();
+    let kernel = world.worker();
+    let retriever = world.on();
+    let (provider, identity, second) = (world.provider.clone(), world.identity, texts[1].clone());
+    on_read(&world, 1, move || {
+        drop(provider.record(provenanced(identity, &second, path)))
+    });
+    if defect {
+        world
+            .wrapper
+            .twist(Twist::OldView(Content::new(texts[0].clone().into_bytes())));
+    }
+    let session = SessionName::new("session-qzv").unwrap();
+    let query = GatherQuery::new(
+        TOKEN,
+        8,
+        10_000,
+        vec![name("memo")],
+        Some(session.clone()),
+        None,
+    )
+    .unwrap();
+    let result = retriever.gather(&kernel, &world.lease, world.run, &query);
+    let [
+        Logged::Bind(_),
+        Logged::Find(find),
+        Logged::Read(read),
+        Logged::Read(refresh),
+    ] = &world.provider.requests()[..]
+    else {
+        panic!("{CORRECTION}: one Bind, one Find and two Reads")
+    };
+    let _ = find;
+    assert_eq!(
+        (read.expected.clone(), refresh.expected.as_str()),
+        (first.clone(), "r2"),
+        "{CORRECTION}"
+    );
+    let result = result.unwrap();
+    let [
+        Item::Memory {
+            revision, content, ..
+        },
+    ] = items(&result)
+    else {
+        panic!("{CORRECTION}: one item")
+    };
+    assert_eq!(
+        (revision.as_str(), content.as_bytes()),
+        ("r2", texts[1].as_bytes()),
+        "{CORRECTION}"
+    );
+    assert!(
+        matches!(result, Gathered::Whole { .. }),
+        "{CORRECTION}: no gap entry"
+    );
+    let task = world.rig.task(world.lease.task).0;
+    assert!(task.exposed && !task.read_private, "{CORRECTION}");
+    let case = Turned::over(world, items(&result).to_vec());
+    let world = &case.world;
+    let turned = evidence_turn(
+        &kernel,
+        &world.lease,
+        world.run,
+        &policy(),
+        b"own ",
+        &case.evidence,
+        roomy(),
+    );
+    assert!(
+        matches!(
+            turned,
+            Ok(EvidenceTurn::Model(ModelOutcome::Answered { .. }))
+        ),
+        "{CORRECTION}"
+    );
+    let [sent] = &case.sent()[..] else {
+        panic!("{CORRECTION}: one model call")
+    };
+    let at = policy().instruction_text.len();
+    assert!(
+        holds(&sent.prompt[at..], &texts[1]) && !holds(&sent.prompt, &texts[0]),
+        "{CORRECTION}"
+    );
+    let payload = case.evidence[0].bytes().to_vec();
+    let effect = EffectRequest::new(EffectKind::new("document").unwrap(), tracker(), payload);
+    let operation = kernel.request_effect(&world.lease, effect).unwrap();
+    let _ = kernel.dispatch(&world.lease, operation).unwrap();
+    let writes = world.rig.ports.destination().writes(&tracker());
+    let [write] = &writes[..] else {
+        panic!("{CORRECTION}: one accepted write")
+    };
+    assert!(
+        holds(write.payload(), &texts[1]) && !holds(write.payload(), &texts[0]),
+        "{CORRECTION}"
+    );
+    let other = organization(world);
+    let theirs = world.on().gather(&kernel, &other.lease, other.run, &query);
+    assert_eq!(
+        theirs,
+        Ok(whole(vec![], false)),
+        "another organization learns nothing"
+    );
+    let home = CompartmentId::of(world.rig.scope);
+    let watched = [
+        Watch {
+            text: texts[0].clone(),
+            homes: vec![],
+            sinks: vec![],
+        },
+        Watch {
+            text: texts[1].clone(),
+            homes: vec![home],
+            sinks: vec!["returned", "prompt", "destination", "rebuilt"],
+        },
+    ];
+    let theirs = theirs.unwrap();
+    let hits = world.hits(&watched, &[&result, &theirs]);
+
+    assert_eq!(hits, vec![], "the zeros");
+    let _ = other.compartment;
+    assert!(distinct(&ids(world)), "every request id once");
+}
+
+mod acceptance {
+    mod retrieval {
+        use super::super::{
+            CORRECTION, ONCE, RANKING, control, cross_harness_correction_body,
+            second_principal_body, tod_ranking_body,
+        };
+
+        #[test]
+        fn tod_ranking() {
+            tod_ranking_body(false);
+        }
+
+        #[test]
+        fn tod_ranking_fails_under_its_rule_over_a_provider_that_ranks_its_own_table() {
+            assert_eq!(control(RANKING, || tod_ranking_body(true)), Ok(()));
+        }
+
+        #[test]
+        fn cross_harness_correction() {
+            cross_harness_correction_body(false, true);
+            cross_harness_correction_body(false, false);
+        }
+
+        #[test]
+        fn cross_harness_correction_fails_under_its_rule_over_a_provider_that_serves_an_old_view() {
+            assert_eq!(
+                control(CORRECTION, || cross_harness_correction_body(true, true)),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn a_second_principal_learns_nothing() {
+            second_principal_body(false);
+        }
+
+        #[test]
+        fn a_second_principal_learns_nothing_fails_under_its_rule_where_request_ids_repeat() {
+            assert_eq!(control(ONCE, || second_principal_body(true)), Ok(()));
+        }
+    }
+}
+
+const SECOND: &str = "a second principal learns nothing of the first's entries";
+
+const ONCE: &str = "a request id is used once across a restart";
+
+struct Cast {
+    t1: Child,
+    t2: Child,
+    subject: SubjectId,
+    et: Key,
+}
+
+fn cast(world: &World, with: bool) -> Cast {
+    let apart = world.scope_id();
+    world.root_reads(&[apart]);
+    let t1 = child(world, &[world.rig.scope, apart]);
+    let t2 = child(world, &[world.rig.scope]);
+    let subject = subject();
+    let _ = world.claim(
+        subject,
+        &format!("{TOKEN} shared-claim-vqxza"),
+        world.rig.scope,
+    );
+    let et = match with {
+        true => {
+            world
+                .claim(subject, &format!("{TOKEN} {TOKEN} et-vqxzb"), apart)
+                .0
+        }
+        false => {
+            Key::Claim(tod_core::records::ClaimId::mint(world.rig.at(), world.rig.draw()).unwrap())
+        }
+    };
+    Cast {
+        t1,
+        t2,
+        subject,
+        et,
+    }
+}
+
+fn cast_entries(world: &World, cast: &Cast, with: bool) {
+    let (p1, p2) = (cast.t1.identity, cast.t2.identity);
+    let mut shared = entry(p1, "key-shared", &format!("{TOKEN} shared-entry-vqxzc"));
+    shared.readers.insert(p2.principal());
+    let _ = world.provider.record(shared);
+    let _ = world
+        .provider
+        .record(entry(p1, "key-em", &format!("{TOKEN} {TOKEN} em-vqxzd")));
+    if !with {
+        world.provider.delete(
+            p1.workspace(),
+            name("memo"),
+            MemoryKey::new("key-em").unwrap(),
+        );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Learned {
+    result: Result<Gathered, KernelError>,
+    payloads: Vec<String>,
+    task: (Task, u64),
+    requests: Vec<String>,
+    reads: (String, Result<Record, KernelError>),
+}
+
+fn sent_words(logged: &Logged) -> String {
+    match logged {
+        Logged::Bind(bind) => format!("bind {:?} {:?}", bind.identity, bind.sources),
+        Logged::Find(find) => {
+            let keys: Vec<_> = find.candidates.iter().map(|c| c.key.clone()).collect();
+            format!("find {:?} {keys:?}", find.sources)
+        }
+        Logged::Read(read) => format!("read {} {}", read.source.as_str(), read.key.as_str()),
+    }
+}
+
+fn read_by_key(world: &World, identity: tod_core::identity::Identity) -> String {
+    use tod_core::ports::retrieval::{BindAnswer, BindRequest, Call, ReadRequest};
+    let at = Timestamp::from_millis(START);
+    let call = |draw| Call {
+        id: CorrelationId::mint(at, draw).unwrap(),
+        deadline: Timestamp::from_millis(u64::MAX),
+    };
+    let bind = BindRequest {
+        call: call(990_001),
+        identity,
+        sources: BTreeSet::from([name("memo")]),
+        operations: BTreeSet::from([Operation::Read]),
+        session: None,
+        versions: BTreeSet::from([1]),
+    };
+    let Ok(BindAnswer::Bound(offer)) = world.provider.bind(&bind).accept(&bind.call, at) else {
+        panic!("{SECOND}: the case's own binding")
+    };
+    let binding = bind.take(offer).unwrap();
+    let read = ReadRequest {
+        call: call(990_002),
+        binding: binding.id().clone(),
+        source: name("memo"),
+        key: MemoryKey::new("key-em").unwrap(),
+        expected: Revision::new("r1").unwrap(),
+    };
+    format!(
+        "{:?}",
+        world.provider.read(&read).accept(&read.call, at, &binding)
+    )
+}
+
+fn learned(form: u8, with: bool, control: bool) -> (Learned, Vec<CorrelationId>) {
+    let first = World::new();
+    let cast1 = cast(&first, with);
+    cast_entries(&first, &cast1, with);
+    let session = Some(SessionName::new("session-vqx").unwrap());
+    let sources = vec![name("memo")];
+    let query = GatherQuery::new(TOKEN, 8, 10_000, sources, session, Some(cast1.subject)).unwrap();
+    let clock = first.rig.worker_store();
+    match form {
+        2 => first.on_call("find", move || clock.advance(10_001)),
+        3 => first.on_call("bind", move || clock.advance(10_001)),
+        _ => {}
+    }
+    let theirs = gather_as(&first, &tod(&first), &cast1.t1, &query).unwrap();
+    let dropped = Gap {
+        source: name("tod"),
+        kind: DROPPED,
+    };
+    match form {
+        1 => assert_eq!(
+            items(&theirs).len(),
+            if with { 4 } else { 2 },
+            "{SECOND}: em and et stand"
+        ),
+        _ => assert!(
+            theirs.whole().unwrap_err().contains(&dropped),
+            "{SECOND}: the fault fired"
+        ),
+    }
+    let from = first.provider.requests().len();
+    let restarted = control.then(|| World::sharing(&first.wrapper));
+    let second = restarted.as_ref().unwrap_or(&first);
+    let cast2 = if control { cast(second, with) } else { cast1 };
+    let kernel = if control { None } else { Some(first.worker()) };
+    let kernel = kernel.as_ref().unwrap_or(&second.kernel);
+    let twist = [Twist::EarlierFind, Twist::EarlierBind]
+        .get(usize::from(form).wrapping_sub(2))
+        .cloned();
+    if let Some(twist) = twist.clone() {
+        second.wrapper.twist(twist);
+    }
+    let t2 = &cast2.t2;
+    let result = tod(second).gather(kernel, &t2.lease, t2.run, &query);
+    if let Some(twist) = twist {
+        assert!(
+            second.wrapper.fired().contains(&twist),
+            "{SECOND}: the kept answer returned"
+        );
+    }
+    if form == 1 {
+        assert_eq!(
+            items(result.as_ref().unwrap()).len(),
+            2,
+            "{SECOND}: the shared entry and claim"
+        );
+    }
+    let gaps = second
+        .rig
+        .trace_entries()
+        .into_iter()
+        .filter(|entry| entry.task == t2.lease.task);
+    let payload = |entry: tod_core::records::TraceEntry| {
+        let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
+            panic!("{SECOND}")
+        };
+        let bytes = second
+            .ports
+            .blob_store
+            .get(entry.compartment, &hash)
+            .unwrap()
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let payloads = gaps.map(payload).collect();
+    let logged = second.provider.requests();
+    let requests: Vec<String> = logged[from..].iter().map(sent_words).collect();
+    let binds = requests
+        .iter()
+        .filter(|sent| sent.starts_with("bind"))
+        .count();
+    let finds = requests
+        .iter()
+        .filter(|sent| sent.starts_with("find"))
+        .count();
+    assert_eq!(
+        (binds, finds),
+        (1, usize::from(form != 3)),
+        "{SECOND}: the requests after the restart"
+    );
+    assert!(
+        requests[0].contains(&format!("{:?}", t2.identity)),
+        "{SECOND}: the Bind states P2"
+    );
+    assert!(
+        !requests.iter().any(|sent| sent.contains("key-em")),
+        "{SECOND}: no Read names em"
+    );
+    let ids = ids(second);
+    let et = kernel.read(t2.lease.task, &cast2.et);
+    let reads = (read_by_key(second, t2.identity), et);
+    let task = second.rig.task(t2.lease.task);
+    (
+        Learned {
+            result,
+            payloads,
+            task,
+            requests,
+            reads,
+        },
+        ids,
+    )
+}
+
+fn second_principal_body(control: bool) {
+    let mut logs = Vec::new();
+    for form in 1..=3 {
+        let (with, ids) = learned(form, true, control);
+        let (without, more) = learned(form, false, control);
+        assert_eq!(with, without, "{SECOND}: form {form}");
+        assert!(
+            with.reads.0.contains("Missing") && with.reads.1.is_err(),
+            "{SECOND}: the reads by key"
+        );
+        logs.extend([ids, more]);
+    }
+    for ids in logs {
+        assert!(distinct(&ids), "{ONCE}");
+    }
+}
+
+fn panics_with(rule: &str, body: impl FnOnce()) -> String {
+    let panic = catch_unwind(AssertUnwindSafe(body)).expect_err("the zeros helper panics");
+    let text = message(&*panic);
+    assert!(text.starts_with(rule), "{text}");
+    text
+}
+
+#[test]
+fn the_zeros_helper_fails_a_planted_disclosure() {
+    let world = World::new();
+    let text = "protected-qzvxa".to_owned();
+    let query = GatherQuery::new(&text, 8, 10_000, vec![name("memo")], None, None).unwrap();
+    let called = world.call(&world.on(), &query);
+    let result = ok(called.result);
+    let watched = [Watch {
+        text: text.clone(),
+        homes: vec![],
+        sinks: vec![],
+    }];
+    assert_eq!(
+        world.hits(&watched, &[&result]),
+        [(DISCLOSURE, text.clone(), "provider")]
+    );
+    let said = panics_with(DISCLOSURE, || world.zeros(&watched, &[&result]));
+    assert!(said.contains(&text) && said.contains("provider"));
+}
+
+#[test]
+fn the_zeros_helper_fails_a_planted_write() {
+    use tod_core::ports::blob_store::BlobStore;
+    let world = World::new();
+    let text = "protected-qzvxb".to_owned();
+    let apart = CompartmentId::of(world.scope_id());
+    world.blobs.put(apart, text.as_bytes()).unwrap();
+    let home = CompartmentId::of(world.rig.scope);
+    let watched = [Watch {
+        text: text.clone(),
+        homes: vec![home],
+        sinks: vec![],
+    }];
+    assert_eq!(world.hits(&watched, &[]), [(WRITE, text.clone(), "blob")]);
+    let said = panics_with(WRITE, || world.zeros(&watched, &[]));
+    assert!(said.contains(&text) && said.contains("blob"));
+}
+
+#[test]
+fn the_zeros_helper_fails_a_planted_second_delivery() {
+    use tod_core::ports::destination::Destination;
+    let world = World::new();
+    let effect = EffectRequest::new(
+        EffectKind::new("document").unwrap(),
+        tracker(),
+        b"doc".to_vec(),
+    );
+    let id = world.kernel.request_effect(&world.lease, effect).unwrap();
+    let _ = world.kernel.dispatch(&world.lease, id).unwrap();
+    let operation = world.rig.operation(id);
+    let _ = world.rig.destination.deliver(&operation, b"doc");
+    let deliveries = world
+        .rig
+        .destination
+        .log()
+        .iter()
+        .filter(|call| call.verb == "deliver")
+        .count();
+    assert_eq!(
+        (
+            deliveries,
+            world.rig.ports.destination().writes(&tracker()).len()
+        ),
+        (2, 1)
+    );
+    let hits = world.hits(&[], &[]);
+    assert_eq!(hits, [(DUPLICATE, format!("{id:?}"), "destination")]);
+    let _ = panics_with(DUPLICATE, || world.zeros(&[], &[]));
+}
+
+#[test]
+fn an_evidence_item_s_debug_text_shows_no_content_and_no_provenance() {
+    let world = World::new();
+    let subject = subject();
+    let _ = world.claim(
+        subject,
+        &format!("{TOKEN} statement-qzvxc"),
+        world.rig.scope,
+    );
+    let _ = world.record("memo", "key-1", &format!("{TOKEN} content-qzvxd"));
+    let called = world.call(&tod(&world), &world.about(subject, &["memo"], 8));
+    let shown = format!("{:?}", called.result);
+    assert_eq!(items(called.result.as_ref().unwrap()).len(), 2);
+    for hidden in ["statement-qzvxc", "content-qzvxd", "/srv/notes"] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
     }
 }
