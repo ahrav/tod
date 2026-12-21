@@ -19,7 +19,9 @@ use tod_core::records::{
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use crate::ports::{Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, wired};
+use crate::ports::{
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Verb, hold, wired,
+};
 
 pub const JUDGES: &str = "judges";
 
@@ -105,6 +107,10 @@ impl Engine for Watch {
 
     fn local(&self, slot: SlotId) -> bool {
         self.engine.local(slot)
+    }
+
+    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+        self.engine.reading(slot, read);
     }
 }
 

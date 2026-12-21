@@ -353,6 +353,46 @@ pub trait Engine: Send + Sync {
     fn window(&self, _slot: SlotId) -> Option<Window> {
         None
     }
+
+    /// For a live slot, the wrapper calls `reading` once after each record-store read that returns `Ok`: a key
+    /// read, a page of an index entry, of pending events by correlation or of open waits by task. An engine that
+    /// records the read calls `read()`.
+    fn reading(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Reading) {}
+
+    fn found(&self, _slot: SlotId) -> Option<Option<Found>> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Sent,
+    Stored(WaitState),
+    Settled(OperationState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    Row,
+    Page(IndexEntry, Option<Key>),
+    Pending(CorrelationId, Option<EventId>),
+    Open(TaskId, Option<CorrelationId>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub asked: Asked,
+    pub rows: Vec<(Key, Option<u64>)>,
+}
+
+impl Reading {
+    fn page(asked: Asked, rows: &[Versioned]) -> Self {
+        let pair = |row: &Versioned| (row.record().key(), Some(row.version()));
+        Self {
+            asked,
+            rows: rows.iter().map(pair).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -431,6 +471,12 @@ impl Gate {
         }
     }
 
+    fn reading(&self, mut read: impl FnMut() -> Reading) {
+        if !self.is_dead() {
+            self.engine.reading(self.slot, &mut read);
+        }
+    }
+
     fn pass<T>(
         &self,
         call: &Call,
@@ -491,8 +537,14 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.gate
-            .pass(&Call::plain(Method::Get), |_| self.inner.get(key))
+        let call = Call::plain(Method::Get);
+        let held = self.gate.pass(&call, |_| self.inner.get(key))?;
+        let version = held.as_ref().map(Versioned::version);
+        self.gate.reading(|| Reading {
+            asked: Asked::Row,
+            rows: vec![(key.clone(), version)],
+        });
+        Ok(held)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -523,7 +575,10 @@ impl RecordStore for Wrapper<dyn RecordStore> {
             self.inner
                 .pending_events_by_correlation(correlation, after, limit)
         };
-        self.gate.pass(&call, read)
+        let rows = self.gate.pass(&call, read)?;
+        self.gate
+            .reading(|| Reading::page(Asked::Pending(correlation, after), &rows));
+        Ok(rows)
     }
 
     fn open_waits_of_task(
@@ -533,8 +588,11 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let call = Call::plain(Method::OpenWaitsOfTask);
+        let read = |_| self.inner.open_waits_of_task(task, after, limit);
+        let rows = self.gate.pass(&call, read)?;
         self.gate
-            .pass(&call, |_| self.inner.open_waits_of_task(task, after, limit))
+            .reading(|| Reading::page(Asked::Open(task, after), &rows));
+        Ok(rows)
     }
 
     fn records_with(
@@ -544,8 +602,11 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let call = Call::plain(Method::RecordsWith);
+        let read = |_| self.inner.records_with(entry, after, limit);
+        let rows = self.gate.pass(&call, read)?;
         self.gate
-            .pass(&call, |_| self.inner.records_with(entry, after, limit))
+            .reading(|| Reading::page(Asked::Page(entry.clone(), after.cloned()), &rows));
+        Ok(rows)
     }
 
     fn records_due(
