@@ -201,7 +201,9 @@ no commit.
 No row reads this ticket's base, which holds #364, so no row gives a gain of this change over its base. The
 waits at the 99th hundredth are the independent measurement's figures as the ticket gives them.
 
-The builder read the first row again on this ticket's branch, with the measurement's file
+The builder read the first row again on the pre-review implementation. In that build `take_chunks` also counted
+stored events and `take` selected its mode with a boolean. The reviewed worker drops that count and selects its
+mode with `Ahead`. The figures below describe the measured build. It ran with the measurement's file
 `crates/tod/tests/operator_pace.rs` laid over the branch in a scratch tree and committed nowhere, in a release
 build, alone on its host, with no `TOD_FORM_*` switch set and without the ticket that keeps the record store's
 pending count, which the base does not hold: `TOD_PACE_RATE=600 TOD_PACE_EACH=8 TOD_PACE_SECONDS=1740

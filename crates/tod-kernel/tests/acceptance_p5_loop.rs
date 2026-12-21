@@ -7074,6 +7074,18 @@ mod acceptance {
                 let order = [side.clone(), rig.clone(), rig.clone(), rig];
                 assert_eq!(locked(&intake.from)[from..], order, "{what}");
                 assert_eq!(cursor(&fx, &side), side_at, "{what}");
+
+                fx.rig.ports.intake().push(&side, arrival("side-seen"));
+                assert_eq!(fx.did(), PassKind::Claimed);
+                super::finish(&mut fx, 1);
+                for _ in 0..100 {
+                    fx.rig.ports.intake().push(&side, arrival("side-seen"));
+                }
+                push(&fx, "seen", 100);
+                let side_at = cursor(&fx, &side);
+                let read = seeking_pass(&mut fx, &intake);
+                assert_eq!(read, (6, 64, PassKind::Idle, 3, 3));
+                assert_eq!(cursor(&fx, &side) - side_at, 64);
             }
 
             #[test]
@@ -7191,10 +7203,27 @@ mod acceptance {
                     lost.push(Key::Event(event));
                     waits.push(awaited);
                 }
-                push(&fx, "seen", 40);
+                let lease = fx.rig.leased_task("second");
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                push(&fx, "seen", 30);
+                let done = arrival("done-second").with_correlation_id(awaited);
+                let delivery = DeliveryId::new(fx.rig.source.clone(), done.key().clone());
+                locked(&blobs.missing).push((ContentHash::of(done.payload()), 1));
+                fx.rig.ports.intake().push(&fx.rig.source, done);
+                push(&fx, "seen", 9);
                 let read = seeking_pass(&mut fx, &intake);
-                let what = "40 repeats beside two completions whose payloads are lost";
+                let what = "a lost completion first stored in the second round";
                 assert_eq!(read, (3, 40, PassKind::Idle, 2, 2), "{what}");
+                let event = fx
+                    .rig
+                    .observer()
+                    .event_by_delivery(&delivery)
+                    .unwrap()
+                    .unwrap();
+                lost.push(event.record().key());
                 let mut listed = fx.worker.take_lost();
                 listed.sort();
                 lost.sort();
@@ -7202,12 +7231,13 @@ mod acceptance {
                 let left: Vec<usize> = locked(&blobs.missing).iter().map(|(_, n)| *n).collect();
                 assert_eq!(
                     left,
-                    [usize::MAX - 2, 0],
-                    "{what}: each rest read each payload"
+                    [usize::MAX - 2, 0, 0],
+                    "{what}: the pass encountered all three missing payloads"
                 );
                 let states: Vec<_> = waits.iter().map(|wait| fx.rig.wait(*wait).state).collect();
                 let expected = [WaitState::Open, WaitState::Completed];
                 assert_eq!(states, expected, "{what}: the second rest settles one wait");
+                assert_eq!(fx.rig.wait(awaited).state, WaitState::Open);
             }
 
             #[test]
