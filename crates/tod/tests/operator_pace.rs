@@ -13247,9 +13247,10 @@ fn raise_order(label: &str, root: &Path, side: &Side, limit: Duration) {
         match mistake.as_str() {
             "ended" => {
                 std::thread::sleep(Duration::from_millis(act_ms));
-                let sent = support::signal(child.id(), 2);
+                let number = i32::try_from(knob("TOD_RAISE_ACT_SIGNAL", 15)).unwrap_or(15);
+                let sent = support::signal(child.id(), number);
                 steps.push(format!(
-                    "`tod status <data>` by hand, SIGINT {act_ms} ms in sent={sent}: {}; cached {}; \
+                    "`tod status <data>` by hand, signal {number} {act_ms} ms in sent={sent}: {}; cached {}; \
                      layout {:?}; the files: {:?}",
                     said(child, from),
                     cached(),
