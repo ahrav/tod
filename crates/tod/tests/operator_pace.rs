@@ -13022,7 +13022,12 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
         let mut rows = Vec::new();
         std::thread::sleep(lone_ahead);
         for nth in 0..lone_count {
-            let ends = || side.lives().iter().map(|life| life.ends.len()).sum::<usize>();
+            let ends = || {
+                side.lives()
+                    .iter()
+                    .map(|life| life.ends.len())
+                    .sum::<usize>()
+            };
             let (before, ahead, id) = (ends(), read(), format!("lone-{nth}"));
             let (sent, began) = (now_ms(), Instant::now());
             let answered = side.call(&post("/v1/intake", &event(&id)));
@@ -13165,7 +13170,7 @@ fn big_word(bytes: &[u8], at: usize) -> u32 {
 }
 
 fn sum_over(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32, u32) {
-    for pair in bytes.chunks_exact(8) {
+    for pair in bytes.as_chunks::<8>().0 {
         let read = |at: usize| {
             let four: [u8; 4] = pair[at..at + 4].try_into().expect("four bytes");
             if big {
@@ -13224,7 +13229,11 @@ fn committed(log: &[u8], page: u64) -> (Vec<(u32, usize)>, u64, u64) {
 fn pair_of(main: &Path, under: &Path) -> Pair {
     use std::os::unix::fs::FileExt;
 
-    let name = main.strip_prefix(under).unwrap_or(main).display().to_string();
+    let name = main
+        .strip_prefix(under)
+        .unwrap_or(main)
+        .display()
+        .to_string();
     let beside = |end: &str| fs::read(format!("{}{end}", main.display())).unwrap_or_default();
     let (log, index) = (beside("-wal"), beside("-shm"));
     let mut pair = Pair {
@@ -13264,7 +13273,8 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
     pair.logged = last.len();
     pair.ones = ones.first().copied().zip(ones.last().copied());
     let past = pair.main_pages + 1..=pair.last_pages;
-    let absent = |number: &u64| u32::try_from(*number).is_ok_and(|number| !last.contains_key(&number));
+    let absent =
+        |number: &u64| u32::try_from(*number).is_ok_and(|number| !last.contains_key(&number));
     pair.missing = past.filter(absent).count();
     let mut held = vec![0_u8; size];
     let mut reads = |number: u32| {
@@ -13291,11 +13301,13 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
             floor.insert(*number, nth);
         }
         for (number, from) in &floor {
-            let mut later = order.iter().skip(*from).filter(|(named, _)| named == number);
+            let mut later = order
+                .iter()
+                .skip(*from)
+                .filter(|(named, _)| named == number);
             let laid = reads(*number);
-            let stands = laid.is_some_and(|laid| {
-                later.any(|(_, at)| laid[..] == log[*at..*at + size])
-            });
+            let stands =
+                laid.is_some_and(|laid| later.any(|(_, at)| laid[..] == log[*at..*at + size]));
             pair.unlaid += usize::from(!stands);
         }
     }
@@ -13361,9 +13373,21 @@ impl Pair {
     fn brief(&self) -> String {
         let told = self.verdicts();
         let names = ["size", "cover", "counter", "index"];
-        let said: Vec<&str> = names.iter().zip(told).filter(|(_, said)| *said).map(|(name, _)| *name).collect();
+        let said: Vec<&str> = names
+            .iter()
+            .zip(told)
+            .filter(|(_, said)| *said)
+            .map(|(name, _)| *name)
+            .collect();
         let store = self.name.split('/').next().unwrap_or("");
-        format!("{store}={}", if said.is_empty() { "none".to_owned() } else { said.join("+") })
+        format!(
+            "{store}={}",
+            if said.is_empty() {
+                "none".to_owned()
+            } else {
+                said.join("+")
+            }
+        )
     }
 }
 
@@ -13371,7 +13395,9 @@ fn pairs_under(data: &Path) -> Vec<Pair> {
     let mut found = Vec::new();
     support::files_under(data, &mut found);
     found.sort();
-    let mains = found.iter().filter(|path| path.extension().is_some_and(|end| end == "db"));
+    let mains = found
+        .iter()
+        .filter(|path| path.extension().is_some_and(|end| end == "db"));
     mains.map(|main| pair_of(main, data)).collect()
 }
 
@@ -13515,10 +13541,20 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
     let shown = |path: &Path| path.display().to_string();
     let (d, h) = (shown(&data(root)), shown(held.root()));
     if let Some(kept) = &kept {
-        let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(kept), shown(root));
-        assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+        let by_reference = format!(
+            "cp -a --reflink=always {}/var {}/",
+            shown(kept),
+            shown(root)
+        );
+        assert!(
+            shell(&by_reference),
+            "{label}: the kept root is copied by reference"
+        );
         let read = format!("find {d} -type f -exec cat {{}} + > /dev/null");
-        println!("{label}: a: the kept root copied by reference; each file read once: {:?}", timed_line(&read));
+        println!(
+            "{label}: a: the kept root copied by reference; each file read once: {:?}",
+            timed_line(&read)
+        );
     }
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
@@ -13533,7 +13569,12 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         (brief.join(" "), lines)
     };
     let life = |tag: &str, count: u64, ids: &mut Vec<String>| {
-        let Up { came, told, accepted, tried } = up_over(root, &side);
+        let Up {
+            came,
+            told,
+            accepted,
+            tried,
+        } = up_over(root, &side);
         assert!(came, "{label}: the life {tag} came up: {told}");
         let before = accepted.unwrap_or(0);
         ids.extend(burst_of(&side, tag, count, &taken));
@@ -13575,10 +13616,17 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         "blobs" => format!("cp -a {from}/blobs/*.db {d}/blobs/"),
         _ => format!("cp -a {from}/spool/spool.db {d}/spool/spool.db"),
     };
-    let (r, one, two) = (shown(&retired), format!("{h}/copy-1"), format!("{h}/copy-2"));
+    let (r, one, two) = (
+        shown(&retired),
+        format!("{h}/copy-1"),
+        format!("{h}/copy-2"),
+    );
     let stores = ["records", "blobs", "spool"];
     let mut rows: Vec<(String, Vec<String>)> = vec![
-        ("the root as it stands (control)".to_owned(), vec![stands.clone()]),
+        (
+            "the root as it stands (control)".to_owned(),
+            vec![stands.clone()],
+        ),
         ("copy-1 whole".to_owned(), vec![whole("copy-1")]),
         ("copy-2 whole".to_owned(), vec![whole("copy-2")]),
         (
@@ -13602,11 +13650,19 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
     }
     let mut newer = vec![whole("copy-2")];
     newer.extend(stores.iter().map(|store| over(&r, store)));
-    rows.push(("each store's main file as the root stands beside the logs of copy-2".to_owned(), newer));
+    rows.push((
+        "each store's main file as the root stands beside the logs of copy-2".to_owned(),
+        newer,
+    ));
     let mut newer = vec![whole("copy-1")];
     newer.extend(stores.iter().map(|store| over(&r, store)));
-    rows.push(("each store's main file as the root stands beside the logs of copy-1".to_owned(), newer));
-    let only: Option<usize> = std::env::var("TOD_LIVES_ROW").ok().and_then(|row| row.parse().ok());
+    rows.push((
+        "each store's main file as the root stands beside the logs of copy-1".to_owned(),
+        newer,
+    ));
+    let only: Option<usize> = std::env::var("TOD_LIVES_ROW")
+        .ok()
+        .and_then(|row| row.parse().ok());
     for (nth, (what, lines)) in rows.iter().enumerate() {
         if only.is_some_and(|only| only != nth) {
             continue;
@@ -13616,7 +13672,12 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let laying: Vec<bool> = lines.iter().map(|line| shell(line)).collect();
         let (brief, told) = told_under(&data(root));
         lifted(&entry);
-        let Up { came, told: start, accepted, mut tried } = up_over(root, &side);
+        let Up {
+            came,
+            told: start,
+            accepted,
+            mut tried,
+        } = up_over(root, &side);
         let mut next = Vec::new();
         let arrival = came.then(|| {
             let answered = side.call(&post("/v1/intake", &event(&format!("row-{nth}"))));
@@ -13628,9 +13689,15 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             }
             (good, rested)
         });
-        let state = tried.process.as_ref().map(|process| support::process_state(process.id()));
+        let state = tried
+            .process
+            .as_ref()
+            .map(|process| support::process_state(process.id()));
         let ended = if state == Some('Z') {
-            let status = tried.process.take().and_then(|mut process| process.wait().ok());
+            let status = tried
+                .process
+                .take()
+                .and_then(|mut process| process.wait().ok());
             format!("by itself: {status:?}")
         } else {
             tried.stop();
@@ -13641,7 +13708,9 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let mut found = Vec::new();
         support::files_under(&data(root), &mut found);
         found.sort();
-        let mains = found.iter().filter(|path| path.extension().is_some_and(|end| end == "db"));
+        let mains = found
+            .iter()
+            .filter(|path| path.extension().is_some_and(|end| end == "db"));
         let checks: Vec<String> = mains.map(|main| checked(main)).collect();
         println!(
             "{label}: row {nth}: {what}: laid={laying:?}; the reads: {brief}; the start: came={came} \
