@@ -133,9 +133,9 @@ The emptying close is the drop of the spool's last handle, and the service reach
 returns, at the host's wait that answers `Woke::Done`. No production code builds that answer today, and no handler
 of a signal stands in the service's crate or in the host's, so a stop of the unit by its stop signal is a kill and
 leaves the log as a kill does: the seat read status 143 and a log of 383,192 to 494,432 bytes on this change's
-draft, as on the default branch. The ticket that gives the service a clean stop, a ticket of its own ahead of the
-first deployment, is what brings this change's gain to a deployment. The figures of these two paragraphs are the
-seat's rows as the lead read them; no step of this ticket ran them.
+draft, as on the default branch. The deploying ticket gives the service a clean stop as a line of its own scope,
+ahead of the first deployment, and that stop is what brings this change's gain to a deployment. The figures of
+these two paragraphs are the seat's rows as the lead read them; no step of this ticket ran them.
 
 ## The landed cases that turn
 
@@ -400,6 +400,10 @@ head" of issue 420's entry. The burst bench's `drive` reads the span's clock whi
   step's read of `entry.faulted`. The two reads differ in that window alone, and a case of it needs two threads at
   a lock in real time.
   In that window the step's read alone keeps the truncating checkpoint off a marked file. A row of the outside
-  measurement, pending at this commit, holds it: rounds of a drop beside a thread whose call marks the file, with
-  the count of closes that emptied a marked file's log, on the code as built and on a copy with the step's read
-  left out.
+  measurement holds it, read on this change's production file in one process with two threads, where the other
+  thread's call marks the file by a failed write of a frame; no round of it refuses a sync. With the step's read
+  of the mark taken out, a last drop emptied the log of a marked file in 605 of 820 rounds where the gap between
+  the two reads was held open 0.2 ms, in 621 of 820 where it was held open 2 ms, and in 0 of 20,500 where it was
+  not held; the code as built did so in 0 of 23,780 rounds. Unheld, the gap measured 0.15 microseconds, where the
+  other thread needed at least 20.8 microseconds. No append that answered `Ok` was absent in any judged row. These
+  figures are an outside measurement's rows as the lead read them; no step of this ticket ran them.
