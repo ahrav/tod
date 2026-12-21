@@ -2,16 +2,16 @@
 # Refuses a commit that stages a Python file, by its name or by the interpreter its first line starts.
 export LC_ALL=C
 set -f
-git diff --cached --name-only --diff-filter=d | {
+git -c core.quotePath=false diff --cached --name-only --diff-filter=d | {
   s=0
   while IFS= read -r p; do
-    case $(printf '%s' "$p" | tr A-Z a-z) in *.py | *.pyi | *.pyw | *.ipynb)
+    case $(printf '%s' "${p%\"}" | tr A-Z a-z) in *.py | *.pyi | *.pyw | *.ipynb)
       echo "$p: a Python file by its name" >&2; s=1; continue ;; esac
-    f=$(git cat-file blob ":$p" 2>/dev/null | head -c 256 | head -n 1 | tr A-Z a-z)
+    f=$(git cat-file blob ":0:$p" 2>/dev/null | head -c 256 | head -n 1 | tr A-Z a-z)
     case $f in '#!'*) set -- ${f#??} ;; *) continue ;; esac
+    [ "${1##*/}" = env ] || set -- "$1"
     for a in "$@"; do
       case ${a##*/} in python*) echo "$p: a Python file by its first line" >&2; s=1; break ;; esac
-      [ "${1##*/}" = env ] || break
     done
   done
   exit $s
