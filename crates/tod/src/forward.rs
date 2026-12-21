@@ -35,11 +35,10 @@ pub struct Front {
     pub region: String,
 }
 
-/// `values` supplies `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, in that order. `named` returns a front
-/// only if `stores::resolve` resolves both `TOD_FRONT_FOR` and `root` to the same path.
+/// `values` supplies `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, in that order.
 pub fn named(root: &Path, values: [Option<OsString>; 3]) -> Option<Front> {
     let [served, address, region] = values;
-    let same_root = stores::resolve(Path::new(&served?)).ok()? == stores::resolve(root).ok()?;
+    let same_root = stores::resolved(Path::new(&served?)).ok()? == stores::resolved(root).ok()?;
     let (address, region) = (address?.into_string().ok()?, region?.into_string().ok()?);
     let visible = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic());
     let sound = same_root

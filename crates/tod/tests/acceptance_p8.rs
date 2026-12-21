@@ -1815,8 +1815,12 @@ mod acceptance {
             assert_eq!(err.lines().count(), 1, "one line on standard error");
             let rule = "the line names the command and holds no path";
             assert!(err.starts_with("tod status: "), "{rule}: {err}");
-            let rule = "the line holds the fixed reason and no text of the adapter's error";
-            assert_eq!(err, "tod status: the stores did not open\n", "{rule}");
+            let rule = "the line holds the fixed reason and its cause, and no path";
+            assert_eq!(
+                err,
+                "tod status: the stores did not open: the blob store's adapter refused the store: NotDirectory\n",
+                "{rule}"
+            );
             assert!(!err.contains(empty.to_str().unwrap()), "{rule}: {err}");
             assert!(!err.contains("empty"), "{rule}: {err}");
             let stands = fs::symlink_metadata(&empty).map(|found| found.is_dir());
@@ -2207,10 +2211,10 @@ mod acceptance {
                     "UPDATE meta SET form_level = 2",
                 ),
                 (
-                    "PRAGMA user_version = 4",
+                    "PRAGMA user_version = 5",
                     "layout",
-                    (4, 3),
-                    "PRAGMA user_version = 3",
+                    (5, 4),
+                    "PRAGMA user_version = 4",
                 ),
             ];
             for (plant, number, (new, own), undo) in rows {
@@ -2239,7 +2243,7 @@ mod acceptance {
 
         #[test]
         fn tod_version_prints_the_build_and_the_levels() {
-            let line = "version build=0.1.0 form_level=2 records_layout=3 spool_layout=1\n";
+            let line = "version build=0.1.0 form_level=2 records_layout=4 spool_layout=1\n";
             assert_eq!(
                 tod(words(&["version"])),
                 (0, line.to_owned(), String::new())
