@@ -7381,6 +7381,16 @@ mod acceptance {
                 );
             }
 
+            #[test]
+            fn a_pass_over_an_empty_spool_reads_the_store_s_clock_in_its_first_round_alone() {
+                let (mut fx, intake) = counted();
+                let clocks = fx.store.clock_reads();
+                let read = seeking_pass(&mut fx, &intake);
+                let clocks = fx.store.clock_reads() - clocks;
+                let what = "an empty spool, no task claimable";
+                assert_eq!((read, clocks), ((1, 0, PassKind::Idle, 1, 1), 6), "{what}");
+            }
+
             fn feed(fx: &Fixture, keys: &mut Vec<String>, count: usize) -> u64 {
                 let mut last = 0;
                 for n in 0..count {

@@ -7,8 +7,9 @@ clock at the top of the pass. Its first round stays as entry 418 states it: one 
 rest of the take-in (each source's pending page, the due page and the walk of open calls), and the claim under
 the pass's reading. Each round behind the first runs four steps:
 
-1. *The clock.* The pass reads the store's clock. Where the read fails, or where `SEEK_BOUND_MS` or more have
-   passed since the pass's reading, the pass ends as `Idle` and takes no further chunk. `SEEK_BOUND_MS` is
+1. *The clock.* Where no source is left open, the pass ends as `Idle`. Otherwise the pass reads the store's
+   clock, and where the read fails, or where `SEEK_BOUND_MS` or more have passed since the pass's reading, the
+   pass ends as `Idle` and takes no further chunk. `SEEK_BOUND_MS` is
    `LEASE_TERM_MS / 6`, 5,000 ms, one private constant of `worker/mod.rs` beside `RENEW_AHEAD_MS`.
 2. *The chunks.* One chunk of each open source, as in entry 418. A round whose chunks consumed no delivery
    ends the pass as `Idle`.
@@ -26,6 +27,15 @@ to its chunks' calls, the clock's. `take_chunks` adds the stored events of each 
 pass's `TakeIn::stored`, and `IntakeOutcome` keeps its bytes. No field of the worker says which round runs: the
 argument of `take`, `Ahead`, gains the variant `LaterChunks`, under which `take` runs each source's pending page
 and the due page and no walk.
+
+## The cost this entry takes away
+
+Under entry 418 each later round whose chunks consumed a delivery ran the rest of the take-in (each source's
+pending page, the due page and the walk of open calls) and the claim, whatever it held to act on. Issue #461
+gives the outside measurement that read that cost, one run a cell, on the default branch beside its first parent
+and on a scratch build of this form; its figures are that measurement's and no case of this entry's. The rows
+that "What waits" names are the rows of that measurement. A third of a lease term is the goal that the issue sets
+for its rows 1 and 3, the longest seeking pass; no measurement of this entry ties that goal to a lease's renewal.
 
 ## The lost list as a ground
 
@@ -57,8 +67,9 @@ holds it.
 *What a skipped page or claim leaves.* Nothing is lost, and two end states move. What a skipped page or claim
 would have acted on is stored state, which the next pass's first round reads by the clock. Found a pass later,
 among others: a wait that falls due inside the pass; an event or a task that the clock or another handle made
-ready; and the pages behind the first of more than a page of pending events or of due waits. Where no delivery
-stands unread, the next pass comes with the next arrival or the loop's idle wait of 5 s. The end states: a wait
+ready; and the pages behind the first of more than a page of pending events or of due waits. Behind a pass that
+ends `Idle` with no delivery unread, the next pass comes with the next wake or the loop's idle wait of 5 s. The
+end states: a wait
 that falls due behind a pass's first round, whose completion a later chunk stores ahead of the next due page,
 ends `Completed`, where under entry 418 a round of repeats between the two times timed it out; and the wait of an
 open call whose job is gone can end `TimedOut` ahead of the walk that would cancel it. No case builds either.
@@ -68,8 +79,11 @@ completion is settled by its round's pending page. The skip matters in a later r
 calls: without it such a round probes a page of open calls. The case `a_later_round_runs_no_walk_of_open_calls`
 holds it.
 
-*The clock.* The call of step 1 is the form's cost in record store calls: 64 in a pass of 64 chunks, one in a
-pass over an empty spool. The claim's kept walk judges each kept lease by the round's reading: a kept task whose
+*The clock.* The call of step 1 is the form's cost in record store calls, one for each later round that starts
+with a source open, in a pass whose claims end nothing: 63 in a pass of one source that consumes one delivery in
+each of 64 rounds, and none in a pass over an empty spool, whose first chunk closes its source. The case
+`a_pass_over_an_empty_spool_reads_the_store_s_clock_in_its_first_round_alone` holds the last. The claim's kept
+walk judges each kept lease by the round's reading: a kept task whose
 lease ended inside the pass leaves the kept list with nothing stored; once `Pending` it is listed by the claimable
 index 1 ms past its expiry, and the claim there grants a full term by the store's clock. The case
 `a_later_round_s_claim_judges_a_kept_lease_by_the_round_s_reading` holds it. Its limit: that claim stands behind
@@ -89,7 +103,8 @@ now beside it.
 
 Line 4: "It keeps its first act, `stop`, and its one reading of the store's clock, and then runs rounds of four
 steps:" Now the pass keeps `stop` and its reading at the top, its first round runs steps 1 to 3 of entry 418, and
-each later round reads the store's clock once more ahead of its chunks and runs the steps of this entry.
+each later round that starts with a source open reads the store's clock once more ahead of its chunks and runs the
+steps of this entry.
 
 Line 13: "2. *The rest.* In the first round, and in every later round in which a chunk consumed a delivery, the
 pass runs the rest of the take-in once: for each source the pending summary where the scan holds no counted
@@ -105,9 +120,9 @@ its own reading of the store's clock, and only where its pages bound an event, s
 or where the worker holds a claim cursor.
 
 Line 21: "4. *The next round.* With no end in step 3 the pass goes to step 1." Now, with no end in a round, the
-pass reads the store's clock and ends as `Idle` where the read fails or where `SEEK_BOUND_MS` or more have passed
-since its reading; otherwise it goes to the chunks. A later round that tries no claim also goes on to the next
-round.
+pass ends as `Idle` where no source is left open; otherwise it reads the store's clock and ends as `Idle` where the
+read fails or where `SEEK_BOUND_MS` or more have passed since its reading, and else goes to the chunks. A later
+round that tries no claim also goes on to the next round.
 
 Line 25: "So a pass takes at most one chunk of each source ahead of each claim it tries, where before it took every
 chunk that had arrived, up to 64 deliveries a source, ahead of one claim." Now a pass takes at most one chunk of
@@ -115,8 +130,8 @@ each source a round, and a later round tries the claim only on its grounds, so t
 stand between two claims of one pass.
 
 Line 33: "A pass over an empty spool runs one chunk that finds nothing, the rest and the claim, as before." Now that
-holds, and behind the claim the pass reads the store's clock once more ahead of the second round's chunks, which
-find no open source.
+holds as quoted: the first round's chunks close every source, so the pass ends behind the claim with no further
+reading of the store's clock.
 
 Line 33: "A pass with nothing claimable takes up to 64 deliveries a source, as before." Now that holds where each
 later round starts inside `SEEK_BOUND_MS` of the pass's reading; a pass whose later round starts past it ends as
@@ -125,7 +140,8 @@ later round starts inside `SEEK_BOUND_MS` of the pass's reading; a pass whose la
 Line 34: "A chunk's error ends that source's taking for the pass; the rest and the claim still run behind it in the
 first round, as they did behind a failed take-in, and in a later round where the chunk consumed a delivery ahead
 of its error." Now a chunk's error still ends that source's taking, and the first round runs the rest and the
-claim as quoted. In a later round such a chunk gives the round its pages where it stored an event, a chunk whose
+claim as quoted. In a later round whose chunks, of any source, consumed a delivery, such a chunk gives the round
+its pages where it stored an event, a chunk whose
 commit landed and whose acknowledgement failed among them, or where the lost list holds an event's key, and its
 claim on the grounds of step 4.
 
@@ -138,8 +154,8 @@ Line 42: "On an otherwise empty store a pass over 64 repeats makes three rests a
 of each before: 14 calls of the record store more by reading, seven for each further round as the code counts
 them (the pending summary, the page of pending events, the store's clock and the due page of the rest, the
 store's clock of the walk, and the store's clock and the claimable page of the claim)." Now such a pass makes one
-rest and one claim, and three readings of the store's clock more than the order before entry 418: one ahead of
-each later round's chunks, the third ahead of chunks that find no open source.
+rest and one claim, and two readings of the store's clock more than the order before entry 418, one ahead of
+each later round's chunks.
 
 Line 45: "Each claim starts at the worker's claim cursor and reads up to `SEEK_PAGES` pages, and each walk of the
 kept tasks reads each kept row, so both now run once a round." Now each claim still starts at the cursor and
@@ -222,6 +238,45 @@ Line 181: "What a seeking pass does with pending events that are already bound, 
 reads for each at every rest, now runs once a round." Now it runs in the first round and in each later round that
 runs its pages, where a chunk of the round stored an event or the lost list holds an event's key.
 
+## The sentences of other entries this entry narrows
+
+Each entry named here keeps its bytes. Each sentence below is quoted whole, by its entry and the line it begins
+on, with what holds now beside it. The first round's kept walk still judges by the pass's reading; a later
+round's kept walk judges by the reading of its step 1, which that step already reads for the bound, so the kept
+walk adds no call of the record store.
+
+Entry `272-a-worker-claims-a-task-it-parked-in-the-pass-that-settles-it.md`, line 29: "For each kept task the walk
+reads the task's row through the kernel's own load and judges it by the pass's one reading of the store's
+clock." Now that holds for the first round, and the rows of that entry's table that judge an expiry by the pass's
+reading hold for it too; a later round's walk judges each kept row by that round's reading.
+
+Entry 272, line 63: "An entry leaves the list at the first seeking pass whose walk reads its row in the table's
+third row: another state, another holder or none, or an expiry before the pass's reading, where the expiry is the
+one that row holds." Now an entry also leaves the list in a later round of a pass whose reading of step 1 stands
+past the expiry its row holds.
+
+Entry 272, line 65: "A grant or renewal of the task stores a new expiry, which a park keeps as it read it, so the
+walk judges each entry by the lease its row holds now; until that lease expires the walk calls `claim` for the
+entry only while the pass's reading stands at or before its expiry." Now, in a later round, the walk calls
+`claim` for the entry only while that round's reading stands at or before its expiry.
+
+Entry 272, line 139: "A walk that calls `claim` for every kept task without a read would grant a `Waiting` task,
+and a walk that reads the store's clock once more costs one port call a pass; the walk judges by the pass's
+reading, as the worker's renewal and deadline checks do." Now the first round's walk judges by the pass's
+reading, and a later round's walk judges by the reading of its step 1, a call that the bound already pays for;
+the worker's renewal and deadline checks keep the pass's reading.
+
+Entry `337-the-sentences-that-a-stand-ending-by-time-ends-or-narrows.md`, line 190: "The module line of that
+file, "Each pass judges time by one reading of the store's clock at its top.", narrows to the run's deadline, the
+test of whether a renewal is due and the kept tasks' leases." Now the kept tasks' leases are judged by that
+reading in a pass's first round alone; a later round judges them by its own reading of step 1.
+
+Entry `219-the-loop-takes-no-idle-wait-behind-a-page-of-repeats.md`, line 15: "Each step that takes no wait moved
+the cursor toward the spool's last position, so the loop takes one step a page and waits once the cursor stands
+there; an append that arrives in that time extends the walk as new work does." Now a step whose pass ends at
+`SEEK_BOUND_MS` can move the cursor by part of a page, and the loop steps again at once behind it, so the loop
+takes one step for each pass up to the cursor's last position.
+
 ## The landed cases that move
 
 Three landed cases of `acceptance::p5::claim_behind_each_chunk` in `crates/tod-kernel/tests/acceptance_p5_loop.rs`
@@ -236,14 +291,14 @@ the pass's kind, pending pages, claimable pages). No other landed case of the wo
 | | two sources with deliveries | `(6, 64, Idle, 3, 3)` | `(6, 64, Idle, 1, 1)` |
 | `a_later_round_s_claim_starts_at_the_cursor_the_round_before_it_left` | 40 repeats, a task claimable behind four pages at the restart bound | `(2, 40, Claimed, 2, 5)` | `(2, 40, Claimed, 1, 5)` |
 
-In each of the first four a later round's chunks stored no event and the lost list holds no key, so the later
-rounds run no page and no claim. In the fifth the second round runs no page and runs its claim on the claim
+In each of the first four a later round's chunks stored no event, the lost list holds no key and the worker
+holds no claim cursor, so the later rounds run no page and no claim. In the fifth the second round runs no page and runs its claim on the claim
 cursor that the first round's four full pages left, and the task behind those pages is still claimed in that
 pass.
 
 ## The cases this entry adds
 
-Four cases of the same module, on its fixture, each an exact equality:
+Five cases of the same module, on its fixture, each an exact equality:
 
 - `a_repeat_beside_a_lost_payload_runs_the_pages_and_the_claim_of_its_round`: a parked task's completion is
   stored with its payload armed to read absent twice, and the spool holds 30 repeats of a handled key and a repeat
@@ -261,6 +316,9 @@ Four cases of the same module, on its fixture, each an exact equality:
 - `a_later_round_runs_no_walk_of_open_calls`: the clock stands 29 s past the walk's end, the spool holds 30
   repeats and a new key, and the second read moves the clock by 2 s. The pass reads `(2, 31, Claimed, 2, 2)` and
   reads the index of open waits twice, each round's due page; under entry 418 it reads it three times.
+- `a_pass_over_an_empty_spool_reads_the_store_s_clock_in_its_first_round_alone`: an empty spool and no task
+  claimable. The pass reads `(1, 0, Idle, 1, 1)` and the store's clock six times, at its top and in its first
+  round; a later round that read the clock with every source closed would make it seven.
 
 ## What waits
 

@@ -319,7 +319,8 @@ impl Worker {
             return ended;
         }
         let acts = |done: &TakeIn| done.bound + done.settled + done.retired;
-        while let Ok(at) = self.kernel.now()
+        while open.iter().any(Option::is_some)
+            && let Ok(at) = self.kernel.now()
             && at.as_millis().saturating_sub(now.as_millis()) < SEEK_BOUND_MS
         {
             let (stored, acted) = (done.stored, acts(&done));
