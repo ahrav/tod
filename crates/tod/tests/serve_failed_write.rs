@@ -33,6 +33,7 @@ const MARGIN: u64 = 64 * 1024;
 const INDEX_FILE_LEN: u64 = 32_768;
 const READS: &str = "@reads ";
 const SETTLED: &str = "@settled";
+const LOGGED: &str = "@log ";
 const DISK: &str = "disk";
 const DISK_KIB: u64 = 4096;
 
@@ -124,6 +125,10 @@ fn first_host(
     let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     let line = reads.line();
     println!("{line}");
+    println!(
+        "{LOGGED}{}",
+        spool_log(&Layout::new(root).expect("the root resolves"))
+    );
     (status, line)
 }
 
@@ -362,6 +367,16 @@ fn spool_log(layout: &Layout) -> u64 {
     log.expect("the spool's log stands").len()
 }
 
+fn logged(ran: &Ran) -> u64 {
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let mut found = out.lines().filter_map(|line| {
+        let at = line.find(LOGGED)? + LOGGED.len();
+        line[at..].parse().ok()
+    });
+    let length = found.next();
+    length.unwrap_or_else(|| panic!("no length of the spool's log: {}", text(ran)))
+}
+
 fn files(layout: &Layout) -> Vec<(String, u64)> {
     let mut found = Vec::new();
     support::files_under(layout.data(), &mut found);
@@ -535,11 +550,11 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
     set_up(twin.root(), &clock);
     let unlimited = spool_host(&twin, payload.len(), None);
     assert_eq!(unlimited.status.code(), Some(0), "{}", text(&unlimited));
-    let log = spool_log(&twin.layout());
+    let log = logged(&unlimited);
     twin.finish();
     let script = limited(log - 4_096);
     let ran = spool_host(&case, payload.len(), Some(&script));
-    let cut = spool_log(&layout);
+    let cut = logged(&ran);
     let positions = |spool: &IntakeSpool| {
         let acked = spool.acked(&support::source()).expect("acked");
         (acked, spool.last(&support::source()).expect("last"))

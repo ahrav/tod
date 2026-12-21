@@ -16,7 +16,7 @@ use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN, Position, Timestam
 use super::scratch::Scratch;
 use super::{
     AFTER_METADATA, BASE, NOW, arrival, at, case, hooked, log_length, log_of, other, overwrite,
-    pieces, positioned, pragma, short, source, spool, unlaid_at, watching,
+    positioned, pragma, short, source, spool, unlaid_at, watching,
 };
 use crate::{
     CLOSED, FILE_FULL, FILE_NAME, Fault, HOLD, IntakeSpool, LIVE, LOCK_FILE, LOG_FULL, Lock,
@@ -1558,7 +1558,8 @@ fn kept_log(dir: &Path) -> (Option<Log>, Option<u32>) {
 const EMPTY: (Option<Log>, Option<u32>) = (Some(Log(Vec::new())), Some(0));
 
 #[test]
-fn the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_next_first_open() {
+fn the_last_close_of_a_sole_handle_behind_a_lowered_ack_empties_the_log_and_the_next_first_open_writes_none_of_it()
+ {
     let name = source("producer");
     for row in ["open", "open_sole"] {
         let mut case = case(&format!("sole-last-close-{row}"));
@@ -1574,11 +1575,10 @@ fn the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_ne
         let stood = kept_log(&dir);
         drop(handle);
         assert_eq!(
-            kept_log(&dir),
-            stood,
-            "{row}: the file's last close leaves the log's bytes and the index's count of copied frames"
+            (stood.0.is_some_and(|log| !log.0.is_empty()), kept_log(&dir)),
+            (true, EMPTY),
+            "{row}: the file's last close empties the log that stood with frames"
         );
-        let length = log_length(&dir);
         drop(positioned());
         let opened = match row {
             "open" => IntakeSpool::open(&dir),
@@ -1589,13 +1589,9 @@ fn the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_ne
         let batch = opened.read(&name, Position::START, 8).expect("read");
         assert_eq!(
             (rewritten, emptied, batch.arrivals()),
-            (
-                pieces(length, 4_096),
-                0,
-                [arrival("b"), arrival("c")].as_slice()
-            ),
-            "{row}: the next first open reads and writes the log's header and frames once and empties the log, \
-             and the two arrivals above the acknowledged position read back"
+            (Vec::new(), 0, [arrival("b"), arrival("c")].as_slice()),
+            "{row}: the next first open reads and writes no byte of the log, which stays empty, and the two \
+             arrivals above the acknowledged position read back"
         );
         assert_eq!(
             (opened.last(&name), opened.acked(&name)),
@@ -1608,7 +1604,7 @@ fn the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_ne
 }
 
 #[test]
-fn a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_the_drops() {
+fn the_later_of_two_sole_drops_and_a_sole_owner_with_no_ack_each_empty_the_log() {
     let name = source("producer");
     for row in ["quiet-last", "quiet-first"] {
         let mut case = case(&format!("sole-{row}"));
@@ -1637,8 +1633,9 @@ fn a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_th
         drop(last);
         assert_eq!(
             [between, kept_log(&dir)],
-            [stood.clone(), stood],
-            "{row}: behind each drop the log's bytes and the index's count of copied frames stand"
+            [stood, EMPTY],
+            "{row}: behind the first drop the log's bytes and the index's count of copied frames stand, and the \
+             second drop, the file's last, empties the log"
         );
         case.remove();
     }
@@ -1648,9 +1645,9 @@ fn a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_th
     let stood = kept_log(&dir);
     drop(owner);
     assert_eq!(
-        kept_log(&dir),
-        stood,
-        "a sole owner that made no acknowledgement leaves its log"
+        (stood.0.is_some_and(|log| !log.0.is_empty()), kept_log(&dir)),
+        (true, EMPTY),
+        "a sole owner that made no acknowledgement empties its log at its last close"
     );
     case.remove();
 }
@@ -1707,9 +1704,9 @@ fn a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_besid
     let stood = kept_log(&dir);
     drop(joined);
     assert_eq!(
-        kept_log(&dir),
-        stood,
-        "the joined handle's close, the file's last, leaves the log's bytes and the index's count of copied frames"
+        (stood.0.is_some_and(|log| !log.0.is_empty()), kept_log(&dir)),
+        (true, EMPTY),
+        "the joined handle's close, the file's last, empties the log that stood with frames"
     );
     sole.remove();
     let mut shared = case("sole-beside-shared");

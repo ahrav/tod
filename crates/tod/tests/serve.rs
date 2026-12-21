@@ -5422,14 +5422,6 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
     fn put_back(kept: &Kept) {
         for (at, copy) in kept {
             std::fs::copy(copy, at).expect("the kept file is written back");
-            for engine in ["-wal", "-shm"] {
-                let beside = format!("{}{engine}", at.display());
-                let gone = std::fs::remove_file(&beside).map_err(|error| error.kind());
-                assert!(
-                    matches!(gone, Ok(()) | Err(std::io::ErrorKind::NotFound)),
-                    "{beside}: {gone:?}"
-                );
-            }
         }
     }
 
@@ -5452,9 +5444,8 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
     }
 
     #[test]
-    fn an_older_spool_main_file_laid_beside_the_log_of_a_newer_life_and_then_a_start() {
-        use tod_core::ports::intake::Intake;
-        let (clock, source) = (StoreClock::at(START), support::source());
+    fn an_older_spool_main_file_laid_beside_the_empty_log_of_a_newer_life_refuses_the_start() {
+        let clock = StoreClock::at(START);
         let case = Case::new("serve-older-main-newer-log");
         drop(support::wired(&case, &clock));
         support::append(&case.layout(), &["a", "b"]);
@@ -5476,46 +5467,15 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let logged = std::fs::metadata(&log).map(|log| log.len() > 32);
         assert_eq!(
             (newer != older, logged.ok()),
-            (true, Some(true)),
-            "the kept main file differs from the newer life's, whose log holds frames"
+            (true, Some(false)),
+            "the kept main file differs from the newer life's, whose log stands at 0 bytes"
         );
         std::fs::write(&main, &older).expect("the older main file is laid beside the newer log");
-        assert_eq!(start(&case), 0, "the start's status");
-        assert_eq!(
-            support::status(&case.layout()),
-            support::healthy(),
-            "the health document's word"
+        let (stood, at) = (cursor.get(), cursor.get() - 1);
+        refused_line(
+            &case,
+            &format!("the stored cursor {stood} stands past the last position {at}"),
         );
-        let ran = support::spawn("child", CHILD, case.root(), &LINE);
-        let out = String::from_utf8_lossy(&ran.stdout).into_owned();
-        let lines: Vec<&str> = out
-            .lines()
-            .filter(|line| line.contains("tod serve:"))
-            .collect();
-        let named = lines.first().and_then(|line| support::started(line));
-        assert_eq!(
-            (
-                ran.status.code(),
-                stderr(&ran),
-                lines.len(),
-                named.is_some()
-            ),
-            (Some(0), String::new(), 1, true),
-            "a second start prints the start line alone: {out}"
-        );
-        let handle = spool_handle(&case);
-        let read = handle.read(&source, Position::START, 8);
-        assert_eq!(
-            (
-                handle.last(&source),
-                handle.acked(&source),
-                read.map(|batch| batch.arrivals().len())
-            ),
-            (Ok(cursor), Ok(cursor), Ok(0)),
-            "the spool reads the newer life's positions and no delivery"
-        );
-        drop(handle);
-        support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
         case.finish();
     }
 
