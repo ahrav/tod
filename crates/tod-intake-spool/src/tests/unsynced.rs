@@ -16,7 +16,7 @@ use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN, Position, Timestam
 use super::scratch::Scratch;
 use super::{
     AFTER_METADATA, BASE, NOW, arrival, at, case, hooked, log_length, log_of, other, overwrite,
-    positioned, pragma, short, source, spool, unlaid_at, watching,
+    pieces, positioned, pragma, short, source, spool, unlaid_at, watching,
 };
 use crate::{
     CLOSED, FILE_FULL, FILE_NAME, Fault, HOLD, IntakeSpool, LIVE, LOCK_FILE, LOG_FULL, Lock,
@@ -2077,63 +2077,96 @@ fn another_process_stays_refused_while_a_joined_handle_outlives_the_handle_that_
     case.remove();
 }
 
-type Inside = (
-    Option<Option<std::thread::ThreadId>>,
-    [Result<(), PortError>; 3],
-);
-
 #[test]
 fn a_join_and_its_first_lowered_ack_inside_a_last_close_whose_checkpoint_fails_mark_the_file_and_lose_nothing()
  {
     let name = source("producer");
-    let mut case = case("sole-close-failed");
-    let (dir, mut owner) = owned(&mut case);
-    let seen = Arc::new(Mutex::new(None));
-    let (inside, spool_dir, through) = (Arc::clone(&seen), dir.clone(), name.clone());
-    let close = move |_: &mut rusqlite::functions::Context<'_>| {
-        let share = Share::take(&spool_dir.join(FILE_NAME));
-        let gate = share.map(|share| share.with(|entry| entry.gate));
-        let joined = IntakeSpool::open(&spool_dir).expect("a plain open joins inside the close");
-        let answers: [Result<(), PortError>; 3] = [
-            joined.append(&through, &arrival("a")).map(drop),
-            joined.append(&through, &arrival("b")).map(drop),
-            joined.ack(&through, at(BASE + 1)),
-        ];
-        let read = (gate, answers);
-        *inside.lock().expect("the record's lock") = Some((read, image(&spool_dir), joined));
-        let error = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
-        Err::<i64, _>(rusqlite::Error::SqliteFailure(error, None))
-    };
-    owner
-        .lock()
-        .as_ref()
-        .expect("a live connection")
-        .create_scalar_function("spool_close", 0, FunctionFlags::SQLITE_UTF8, close)
-        .expect("register the function of the close");
-    owner.truncate_sql = "SELECT spool_close()";
-    let me = std::thread::current().id();
-    drop(owner);
-    let found = seen.lock().expect("the record's lock").take();
-    let (read, files, joined) = found.expect("the last close ran its checkpoint's statement");
-    let expected: Inside = (Some(Some(me)), [Ok(()), Ok(()), Ok(())]);
-    assert_eq!(
-        (read, file_faulted(&dir), image(&dir) == files),
-        (expected, true, true),
-        "the statement ran inside the gate that the dropping thread took, the joined handle's two appends and its \
-         lowered acknowledgement passed, the statement's I/O error marked the file, and both files keep the bytes \
-         that the statement read"
-    );
-    drop(joined);
-    let opened = IntakeSpool::open(&dir).expect("the next first open");
-    let batch = opened.read(&name, Position::START, 8).expect("read");
-    assert_eq!(
-        (log_length(&dir), batch.arrivals(), opened.acked(&name)),
-        (0, [arrival("b")].as_slice(), Ok(at(BASE + 1))),
-        "behind the joined handle's drop the next first open empties the log, and the delivery above the \
-         acknowledged position reads back"
-    );
-    drop(opened);
-    case.remove();
+    for (row, refused, reads) in [("restored", false, 0), ("restore-refused", true, 2)] {
+        let mut case = case(&format!("sole-close-failed-{row}"));
+        let (dir, mut owner) = owned(&mut case);
+        let seen = Arc::new(Mutex::new(None));
+        let (inside, spool_dir, through) = (Arc::clone(&seen), dir.clone(), name.clone());
+        let close = move |_: &mut rusqlite::functions::Context<'_>| {
+            let share = Share::take(&spool_dir.join(FILE_NAME));
+            let gate = share.map(|share| share.with(|entry| entry.gate));
+            let joined =
+                IntakeSpool::open(&spool_dir).expect("a plain open joins inside the close");
+            let answers = [
+                joined.append(&through, &arrival("a")).map(drop),
+                joined.append(&through, &arrival("b")).map(drop),
+                joined.ack(&through, at(BASE + 1)),
+            ];
+            let read = (gate, answers);
+            *inside.lock().expect("the record's lock") = Some((read, image(&spool_dir), joined));
+            let error = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
+            Err::<i64, _>(rusqlite::Error::SqliteFailure(error, None))
+        };
+        owner
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .create_scalar_function("spool_close", 0, FunctionFlags::SQLITE_UTF8, close)
+            .expect("register the function of the close");
+        owner.truncate_sql = "SELECT spool_close()";
+        let counted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = Arc::clone(&counted);
+        if refused {
+            owner
+                .lock()
+                .as_mut()
+                .expect("a live connection")
+                .authorizer(Some(
+                    move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                        AuthAction::Pragma { pragma_name, .. }
+                            if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                                && counter.fetch_add(1, Ordering::Relaxed) + 1 == 2 =>
+                        {
+                            Authorization::Deny
+                        }
+                        _ => Authorization::Allow,
+                    },
+                ))
+                .expect("install the authorizer");
+        }
+        let me = std::thread::current().id();
+        drop(owner);
+        let found = seen.lock().expect("the record's lock").take();
+        let (read, files, joined) = found.expect("the last close ran its checkpoint's statement");
+        assert_eq!(
+            (
+                read,
+                file_faulted(&dir),
+                image(&dir) == files,
+                counted.load(Ordering::Relaxed)
+            ),
+            (
+                (Some(Some(me)), [Ok(()), Ok(()), Ok(())]),
+                true,
+                true,
+                reads
+            ),
+            "{row}: the statement ran inside the gate that the dropping thread took, the joined handle's two appends \
+             and its lowered acknowledgement passed, the statement's I/O error marked the file, both files keep the \
+             bytes that the statement read, and the authorizer counted the reads of the busy timeout up to the \
+             denied one of the restore"
+        );
+        drop(joined);
+        assert!(
+            files.1.as_ref().is_some_and(|log| log.len() > 32) && image(&dir) == files,
+            "{row}: the marked joined handle's drop runs no checkpoint: the log that stood with frames and the main \
+             file keep the bytes that the statement read"
+        );
+        let opened = IntakeSpool::open(&dir).expect("the next first open");
+        let batch = opened.read(&name, Position::START, 8).expect("read");
+        assert_eq!(
+            (log_length(&dir), batch.arrivals(), opened.acked(&name)),
+            (0, [arrival("b")].as_slice(), Ok(at(BASE + 1))),
+            "{row}: behind the joined handle's drop the next first open empties the log, and the delivery above \
+             the acknowledged position reads back"
+        );
+        drop(opened);
+        case.remove();
+    }
 }
 
 #[test]
@@ -2217,13 +2250,59 @@ fn a_last_close_whose_checkpoint_a_reader_holds_leaves_the_log_s_bytes_and_loses
     );
     reader.execute_batch("COMMIT").expect("end the read");
     drop(reader);
+    let length = log_length(&dir);
+    drop(positioned());
+    let opened = IntakeSpool::open_sole(&dir).expect("the next first open");
+    let rewritten = positioned();
+    let batch = opened.read(&name, Position::START, 8).expect("read");
+    assert_eq!(
+        (
+            rewritten,
+            batch.arrivals(),
+            opened.acked(&name),
+            log_length(&dir)
+        ),
+        (
+            pieces(length, 4_096),
+            [arrival("b"), arrival("c")].as_slice(),
+            Ok(at(BASE + 1)),
+            0
+        ),
+        "behind the reader's close the next first open, a sole one, reads and writes the log's header and frames \
+         once and empties the log, and the deliveries above the acknowledged position read back"
+    );
+    drop(opened);
+    case.remove();
+}
+
+#[test]
+fn a_last_close_that_finds_the_gate_held_by_another_thread_runs_no_checkpoint() {
+    let name = source("producer");
+    let mut case = case("sole-close-gate-held");
+    let (dir, owner) = owned(&mut case);
+    owner.append(&name, &arrival("a")).expect("append");
+    let other = std::thread::spawn(|| std::thread::current().id());
+    let other = other.join().expect("the other thread's id");
+    let planted = Share::take(&dir.join(FILE_NAME)).expect("a share of the owner's entry");
+    planted.with(|entry| entry.gate = Some(other));
+    drop(planted);
+    let stood = kept_log(&dir);
+    drop(owner);
+    assert_eq!(
+        (
+            stood.0.as_ref().is_some_and(|log| !log.0.is_empty()),
+            kept_log(&dir)
+        ),
+        (true, stood),
+        "the last close that finds another thread's id in the gate leaves the log that stood with frames and the \
+         index's count of copied frames"
+    );
     let opened = IntakeSpool::open(&dir).expect("the next first open");
     let batch = opened.read(&name, Position::START, 8).expect("read");
     assert_eq!(
-        (batch.arrivals(), opened.acked(&name), log_length(&dir)),
-        ([arrival("b"), arrival("c")].as_slice(), Ok(at(BASE + 1)), 0),
-        "behind the reader's close the next first open empties the log, and the deliveries above the acknowledged \
-         position read back"
+        (batch.arrivals(), log_length(&dir)),
+        ([arrival("a")].as_slice(), 0),
+        "the next first open empties the log, and the delivery reads back"
     );
     drop(opened);
     case.remove();

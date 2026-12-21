@@ -370,11 +370,19 @@ fn spool_log(layout: &Layout) -> u64 {
 fn logged(ran: &Ran) -> u64 {
     let out = String::from_utf8_lossy(&ran.stdout);
     let mut found = out.lines().filter_map(|line| {
-        let at = line.find(LOGGED)? + LOGGED.len();
-        line[at..].parse().ok()
+        line.find(LOGGED)
+            .map(|at| line[at + LOGGED.len()..].to_owned())
     });
     let length = found.next();
-    length.unwrap_or_else(|| panic!("no length of the spool's log: {}", text(ran)))
+    let length = length.unwrap_or_else(|| panic!("no length of the spool's log: {}", text(ran)));
+    assert!(
+        found.next().is_none(),
+        "one length of the spool's log: {}",
+        text(ran)
+    );
+    length
+        .parse()
+        .unwrap_or_else(|_| panic!("the length of the spool's log parses: {}", text(ran)))
 }
 
 fn files(layout: &Layout) -> Vec<(String, u64)> {

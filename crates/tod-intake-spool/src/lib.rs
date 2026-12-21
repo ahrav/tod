@@ -190,6 +190,8 @@ struct Indexed {
     faulted: bool,
     gate: Option<std::thread::ThreadId>,
     sole: Option<File>,
+    /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
+    /// `Share::drop` releases them.
     closing: usize,
 }
 
@@ -204,6 +206,7 @@ impl Indexed {
     }
 }
 
+/// The file's key and whether `IntakeSpool::drop` counted this share into `entry.closing`.
 struct Share((u64, u64), bool);
 
 impl Share {
@@ -319,6 +322,7 @@ impl Drop for IntakeSpool {
         if !last {
             return;
         }
+        // `_gate` releases the gate when this function returns, before the fields drop and the connection closes.
         let _gate = Gate(Some(file));
         let answer = checkpoint(connection, self.truncate_sql, false);
         if let Ok(Checkpoint::Failed(error)) | Err(error) = answer {
