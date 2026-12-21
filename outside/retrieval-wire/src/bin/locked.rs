@@ -23,6 +23,8 @@ use tod_store_sqlite::FILE_NAME;
 mod crew;
 #[path = "locked/crowd.rs"]
 mod crowd;
+#[path = "locked/inside.rs"]
+mod inside;
 
 const EDGES: [u64; 11] = [
     2_500, 3_000, 4_000, 6_000, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
@@ -377,6 +379,23 @@ fn main() {
         crew::child(role, Path::new(dir), parsed, &ports);
         return;
     }
+    if let [mode, root, writers, verb, place, seconds] = all.as_slice()
+        && mode == "inside"
+    {
+        let index = |names: &[&str], value: &str| {
+            let found = names.iter().position(|name| *name == value);
+            found.unwrap_or(0) as u64
+        };
+        let lay = inside::Lay {
+            writers: writers.parse().unwrap_or(0),
+            kind: index(&inside::KINDS, verb),
+            place: index(&inside::PLACES, place),
+            seconds: seconds.parse().unwrap_or(120),
+        };
+        println!("{}", inside::HEAD);
+        println!("{}", inside::inside(Path::new(root), &lay, &ports));
+        return;
+    }
     if let [mode, root, writers, seeker, pause, seconds, more @ ..] = all.as_slice()
         && mode == "crew"
     {
@@ -441,7 +460,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply> <the longest stall, seconds>"
         ),
     }
 }

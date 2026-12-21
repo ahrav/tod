@@ -170,6 +170,11 @@ impl Shelf {
         self.ports_over(self.open())
     }
 
+    /// The in-memory adapters that `ports` and `ports_over` hand out beside the record store.
+    pub fn memory(&self) -> &InMemoryPorts {
+        &self.memory
+    }
+
     pub fn clock(&self) -> StoreClock {
         match &self.disk {
             None => StoreClock::Memory(Arc::new(self.memory.record_store().worker())),

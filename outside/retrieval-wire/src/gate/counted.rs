@@ -110,6 +110,9 @@ pub type Refusal = Box<dyn Fn(&Transaction) -> Option<CommitError> + Send>;
 #[derive(Default)]
 pub struct Hooks {
     pub at_get: Option<(RowKey, GetHook)>,
+    /// For a matching key, `after_get` runs after `self.inner.get(key)` returns and before the caller receives
+    /// the result.
+    pub after_get: Option<(RowKey, GetHook)>,
     pub failing_get: Option<RowKey>,
     pub before_commit: Option<CommitHook>,
     pub refusing: Option<Refusal>,
@@ -158,6 +161,14 @@ impl Counted {
             self.hooks().at_get = Some((key, hook));
         }
     }
+
+    fn run_after_get(&self, key: &RowKey) {
+        let taken = self.hooks().after_get.take_if(|hook| hook.0 == *key);
+        if let Some((key, mut hook)) = taken {
+            hook();
+            self.hooks().after_get = Some((key, hook));
+        }
+    }
 }
 
 impl RecordStore for Counted {
@@ -175,7 +186,9 @@ impl RecordStore for Counted {
         if self.hooks().failing_get.as_ref() == Some(key) {
             return Err(PortError::new(PortErrorKind::Unavailable, "a laid fault"));
         }
-        self.timed(|span, took| span.gets += took, || self.inner.get(key))
+        let read = self.timed(|span, took| span.gets += took, || self.inner.get(key));
+        self.run_after_get(key);
+        read
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {

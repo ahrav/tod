@@ -26,16 +26,16 @@ use super::crowd::touch;
 use super::{LAY, cursor_on, micros, second_lease};
 
 const AHEAD: u64 = LEASE_TERM_MS + 1_000;
-const SET_UP: Duration = Duration::from_secs(60);
+pub(super) const SET_UP: Duration = Duration::from_secs(60);
 
-fn wall_micros() -> u64 {
+pub(super) fn wall_micros() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| {
         u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
     })
 }
 
-fn seat(dir: &Path, epoch: u64, ports: &Ports) -> (Set, Arc<AtomicBool>) {
+pub(super) fn seat(dir: &Path, epoch: u64, ports: &Ports) -> (Set, Arc<AtomicBool>) {
     let made = set(LAY, &Store::Kept(dir.to_path_buf()), ports);
     let backed = made.gate.backed().expect("a gate over the kernel");
     let clock = backed.world().shelf.clock();
@@ -55,7 +55,7 @@ fn seat(dir: &Path, epoch: u64, ports: &Ports) -> (Set, Arc<AtomicBool>) {
     (made, stop)
 }
 
-fn begin(stop: &Arc<AtomicBool>) {
+pub(super) fn begin(stop: &Arc<AtomicBool>) {
     println!("ready");
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
@@ -67,7 +67,7 @@ fn begin(stop: &Arc<AtomicBool>) {
     });
 }
 
-fn rest(pause: u64, stop: &AtomicBool) {
+pub(super) fn rest(pause: u64, stop: &AtomicBool) {
     let due = Instant::now() + Duration::from_micros(pause);
     while Instant::now() < due && !stop.load(Ordering::SeqCst) {
         let left = due.saturating_duration_since(Instant::now());
@@ -112,7 +112,7 @@ impl ScriptedPeer for Asks {
     }
 }
 
-fn policy() -> ModelPolicy {
+pub(super) fn policy() -> ModelPolicy {
     let model = ModelVersion::new("model-1").expect("a model name inside its bound");
     let rules = InstructionVersion::new("rules-1").expect("a rules name inside its bound");
     ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 16)
@@ -171,6 +171,7 @@ fn works(
     let mut worker = worker(&made, seed, asks, kind);
     begin(&stop);
     let began = Instant::now();
+    println!("wall\t{}", wall_micros().saturating_sub(epoch) / 1_000);
     let millis = || micros(began) / 1_000;
     let (mut passes, mut asked, mut granted, mut longest) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut own = None;
@@ -252,6 +253,7 @@ fn writes(dir: &Path, epoch: u64, seed: u64, ports: &Ports) {
 pub fn child(role: &str, dir: &Path, numbers: [u64; 7], ports: &Ports) {
     match role {
         "worker" => works(dir, numbers, ports),
+        "inside" => super::inside::acts(dir, numbers, ports),
         _ => writes(dir, numbers[0], numbers[2], ports),
     }
 }
@@ -267,15 +269,15 @@ pub struct Lay {
     pub seekers: usize,
 }
 
-struct Seat {
+pub(super) struct Seat {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
-    kept: Vec<String>,
+    pub(super) kept: Vec<String>,
 }
 
 impl Seat {
-    fn spawn(role: &str, dir: &Path, numbers: [u64; 7]) -> Self {
+    pub(super) fn spawn(role: &str, dir: &Path, numbers: [u64; 7]) -> Self {
         let program = std::env::current_exe().expect("the program's own path");
         let mut command = Command::new(program);
         command.args(["crew-child", role]).arg(dir);
@@ -304,13 +306,13 @@ impl Seat {
         seat
     }
 
-    fn tell(&mut self, word: &str) {
+    pub(super) fn tell(&mut self, word: &str) {
         let _ = writeln!(self.stdin, "{word}");
         let _ = self.stdin.flush();
     }
 
     /// `until` keeps each earlier line in `kept` and returns `None` at the bound or at the pipe's end.
-    fn until(&mut self, first: &str, bound: Duration) -> Option<String> {
+    pub(super) fn until(&mut self, first: &str, bound: Duration) -> Option<String> {
         let due = Instant::now() + bound;
         loop {
             let left = due.saturating_duration_since(Instant::now());
@@ -326,7 +328,7 @@ impl Seat {
         }
     }
 
-    fn end(mut self) -> (Option<String>, Vec<String>) {
+    pub(super) fn end(mut self) -> (Option<String>, Vec<String>) {
         self.tell("stop");
         let done = self.until("done", SET_UP);
         let _ = self.child.wait();
@@ -336,21 +338,21 @@ impl Seat {
 
 pub const HEAD: &str = "crew\twriting processes beside the holder\tthe seeking worker's pause, microseconds\tthe holding worker's pause, microseconds\tseconds\tthe run started at, milliseconds\tthe run's end\tthe run ended at, milliseconds behind its start\trenewals asked\trenewals granted\tthe longest renewing pass, microseconds\tpasses of the holding worker\tthe first seeking worker claimed at, milliseconds behind the run's start\tpasses of each seeking worker\twrites of each writer\twrites with another answer than Ok\tthe longest write, microseconds\trequests relayed for the holder's run\tof them behind the seeking worker's claim\tof those served\tseeking workers\tthe request's kind\tthe stall: the run's age and the length, milliseconds\tthe holder resumed at, milliseconds behind the run's start\trequests relayed while the task row held another token\tof those with no refusal of a verb\tthe holder's last reading: the token, the row's version, the settled spend, the holds, the trace entries";
 
-fn field(line: &str, at: usize) -> String {
+pub(super) fn field(line: &str, at: usize) -> String {
     line.split('\t').nth(at).unwrap_or("").to_owned()
 }
 
-fn number(line: &str, at: usize) -> u64 {
+pub(super) fn number(line: &str, at: usize) -> u64 {
     field(line, at).parse().unwrap_or(0)
 }
 
-fn trace(name: &str, kept: &[String]) {
+pub(super) fn trace(name: &str, kept: &[String]) {
     for line in kept {
         eprintln!("{name}\t{line}");
     }
 }
 
-fn roomy(made: &Set) {
+pub(super) fn roomy(made: &Set) {
     let backed = made.gate.backed().expect("a gate over the kernel");
     let world = backed.world();
     let row = world.observer.get(&RowKey::Scope(world.scopes[ANA]));

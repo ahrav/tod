@@ -29,6 +29,7 @@ pub mod sides;
 pub mod smallest;
 pub mod start;
 pub mod step;
+pub mod taps;
 pub mod tell;
 pub mod twins;
 pub mod wire;
