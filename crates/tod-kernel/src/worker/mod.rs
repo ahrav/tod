@@ -25,6 +25,9 @@ const SEEK_PAGES: usize = 4;
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
+/// `seek` starts a later round while the store's clock stands less than `SEEK_BOUND_MS` past the pass's reading.
+const SEEK_BOUND_MS: u64 = LEASE_TERM_MS / 6;
+
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
 
@@ -310,12 +313,25 @@ impl Worker {
         let mut open = Vec::new();
         open.resize_with(self.sources.len(), || Some(Taking::new(page)));
         let mut done = TakeIn::default();
-        for round in 0_usize.. {
-            if self.take_chunks(&mut open) == 0 && round > 0 {
+        self.take_chunks(&mut open, &mut done);
+        self.take(Ahead::Chunks, &mut done);
+        if let Some(ended) = self.claim(now) {
+            return ended;
+        }
+        let acts = |done: &TakeIn| done.bound + done.settled + done.retired;
+        while let Ok(at) = self.kernel.now()
+            && at.as_millis().saturating_sub(now.as_millis()) < SEEK_BOUND_MS
+        {
+            let (stored, acted) = (done.stored, acts(&done));
+            if self.take_chunks(&mut open, &mut done) == 0 {
                 break;
             }
-            self.take(Ahead::Chunks, &mut done);
-            if let Some(ended) = self.claim(now) {
+            if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
+                self.take(Ahead::LaterChunks, &mut done);
+            }
+            if (acts(&done) > acted || self.claim_after.is_some())
+                && let Some(ended) = self.claim(at)
+            {
                 return ended;
             }
         }

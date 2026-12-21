@@ -7270,6 +7270,117 @@ mod acceptance {
                 assert_eq!(created, dated, "{what}: the new key keeps the prefix date");
             }
 
+            #[test]
+            fn a_repeat_beside_a_lost_payload_runs_the_pages_and_the_claim_of_its_round() {
+                let (mut fx, intake, blobs) = counted_missing(&[]);
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("parked");
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                let done = arrival("done").with_correlation_id(awaited);
+                let event = fx.rig.take_in(done.clone());
+                let hash = fx.rig.event(event).payload_hash;
+                locked(&blobs.missing).push((hash, 2));
+                push(&fx, "seen", 30);
+                fx.rig.ports.intake().push(&fx.rig.source, done);
+                let read = seeking_pass(&mut fx, &intake);
+                let what =
+                    "30 repeats and a repeat of a completion whose payload reads absent twice";
+                let state = fx.rig.wait(awaited).state;
+                let expected = ((3, 31, PassKind::Idle, 2, 2), WaitState::Completed);
+                assert_eq!((read, state), expected, "{what}");
+                let left: Vec<usize> = locked(&blobs.missing).iter().map(|(_, n)| *n).collect();
+                assert_eq!(left, [0], "{what}: the pass met both armed reads");
+            }
+
+            #[test]
+            fn a_later_round_ends_the_pass_once_a_sixth_of_a_lease_term_has_passed() {
+                use PassKind::{Claimed, Idle};
+                let bound = LEASE_TERM_MS / 6;
+                let new = DeliveryKey::new("new").unwrap();
+                for (moved, expected) in [
+                    (bound, (1, 1, Idle, 1, 1)),
+                    (bound - 1, (2, 2, Claimed, 2, 2)),
+                ] {
+                    let (mut fx, intake) = counted();
+                    handled(&mut fx, "seen");
+                    push(&fx, "seen", 1);
+                    push(&fx, "new", 1);
+                    short_read(&fx, &intake, 1, moved);
+                    let read = seeking_pass(&mut fx, &intake);
+                    let what = format!(
+                        "a repeat and a new key, the clock moved by {moved} ms at the first read"
+                    );
+                    assert_eq!(read, expected, "{what}");
+                    if moved < bound {
+                        continue;
+                    }
+                    let delivery = DeliveryId::new(fx.rig.source.clone(), new.clone());
+                    let events = |fx: &Fixture| {
+                        let rows = fx.rig.observer().scan(RecordKind::Event).unwrap();
+                        let of_key = |row: &&Versioned| matches!(row.record(), Record::Event(event) if event.delivery_id == delivery);
+                        rows.iter().filter(of_key).count()
+                    };
+                    assert_eq!(events(&fx), 0, "{what}: the new key holds no event");
+                    let read = seeking_pass(&mut fx, &intake);
+                    assert_eq!(read, (1, 1, Claimed, 1, 1), "{what}: the next pass");
+                    assert_eq!(
+                        events(&fx),
+                        1,
+                        "{what}: the next pass stores the new key's event"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_later_round_s_claim_judges_a_kept_lease_by_the_round_s_reading() {
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                super::parks_first(&fx, tod_seed(), 1);
+                let kept = fx.task("kept");
+                let (parked, waits) = super::to_park(&mut fx, 1, 1);
+                assert_eq!(parked, kept, "the worker runs the task it keeps");
+                let parks = PassKind::Ended(EndCause::Parked);
+                assert_eq!(super::stepped(&mut fx, 1), parks, "the run parks");
+                let expiry = fx.rig.task(kept).0.lease_expires_at.unwrap().as_millis();
+                fx.at(expiry - START - 10);
+                push(&fx, "seen", 1);
+                super::arrive(&fx, "done", waits[0]);
+                short_read(&fx, &intake, 1, 20);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a repeat and a kept task's completion, the clock moved past its lease's expiry";
+                assert_eq!(read, (2, 2, PassKind::Claimed, 2, 2), "{what}");
+                let (task, now) = (fx.rig.task(kept).0, fx.now());
+                assert_eq!(task.state, TaskState::Running, "{what}");
+                let term = Some(Timestamp::from_millis(now + LEASE_TERM_MS));
+                assert_eq!(
+                    task.lease_expires_at, term,
+                    "{what}: a full term by the store's clock"
+                );
+            }
+
+            #[test]
+            fn a_later_round_runs_no_walk_of_open_calls() {
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                fx.at(29_000);
+                push(&fx, "seen", 30);
+                push(&fx, "new", 1);
+                short_read(&fx, &intake, 2, 2_000);
+                let open = DueIndex::OpenWaitDeadline;
+                let walks = fx.store.due_reads(open);
+                let read = seeking_pass(&mut fx, &intake);
+                let walks = fx.store.due_reads(open) - walks;
+                let what = "30 repeats and a new key, the clock moved past the walk's period at the second read";
+                assert_eq!(
+                    (read, walks),
+                    ((2, 31, PassKind::Claimed, 2, 2), 2),
+                    "{what}"
+                );
+            }
+
             fn feed(fx: &Fixture, keys: &mut Vec<String>, count: usize) -> u64 {
                 let mut last = 0;
                 for n in 0..count {
