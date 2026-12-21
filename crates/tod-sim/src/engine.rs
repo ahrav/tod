@@ -42,8 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, found, protected,
-    registration, woke,
+    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished, found,
+    protected, registration, woke,
 };
 use crate::world::World;
 
@@ -1227,7 +1227,7 @@ impl Run {
         }
         let after = Arc::new(self.world.snapshot());
         let version = self.world.host().record_store().max_version();
-        let (before, ordinal, paths) = {
+        let (before, ordinal, paths, passed) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
@@ -1242,7 +1242,9 @@ impl Run {
                     window.refused = true;
                 }
             }
-            (before, core.snapshots, core.paths.clone())
+            let window = |mark: &Mark| core.windows.get(&mark.slot).map(|(_, window)| *window);
+            let passed = rules.finished.as_ref().and_then(window);
+            (before, core.snapshots, core.paths.clone(), passed)
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
@@ -1272,6 +1274,9 @@ impl Run {
         }
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
+        }
+        if let Some(mark) = &rules.finished {
+            tally = tally.join(finished(mark, passed));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1428,6 +1433,7 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
+    finished: Option<Mark>,
 }
 
 impl Engine for Run {
@@ -1880,6 +1886,7 @@ impl Engine for Run {
                     let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
                     let done = task.is_some_and(|task| puts.contains(&task));
                     if done && self.world.judged().is_some() {
+                        rules.finished = Some(mark.clone());
                         let entries = call.fences.len() + call.checks.len() + puts.len();
                         let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));
                         if call.checks.iter().any(counted) {
