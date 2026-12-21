@@ -241,6 +241,125 @@ mod conformance {
         }
     }
 
+    mod connector {
+        use tod_core::ports::connector::{
+            Connector, Fault, InMemoryConnector, Read, Stage, Window, conformance,
+        };
+        use tod_core::records::{ConnectorName, Locator, Timestamp};
+
+        const fn at(millis: u64) -> Timestamp {
+            Timestamp::from_millis(millis)
+        }
+
+        fn scripted() -> InMemoryConnector {
+            InMemoryConnector::new(ConnectorName::new("scripted").expect("a label"))
+        }
+
+        fn stage(connector: &InMemoryConnector) -> impl Fn(Stage) + '_ {
+            move |stage| match stage {
+                Stage::Point {
+                    resource,
+                    at,
+                    bytes,
+                } => connector.hold(resource, at, bytes),
+                Stage::Clock(at) => connector.set_clock(at),
+                Stage::Fault(fault) => connector.fail(fault),
+            }
+        }
+
+        fn locator(text: &str) -> Locator {
+            Locator::new(text).expect("a short locator")
+        }
+
+        fn read(resource: &str, window: Option<(u64, u64)>) -> Read {
+            let window = window.map(|(from, to)| Window::new(at(from), at(to)).expect("from < to"));
+            let resource = locator(resource);
+            Read { resource, window }
+        }
+
+        #[test]
+        fn in_memory() {
+            for run in [1, 2] {
+                let connector = scripted();
+                conformance(&connector, &stage(&connector), run);
+            }
+            let faults = [Fault::Denied, Fault::Down, Fault::InPart, Fault::Lag];
+            for fault in [None].into_iter().chain(faults.map(Some)) {
+                let connector = scripted();
+                connector.set_clock(at(1_000));
+                connector.hold(locator("r"), at(400), b"a".to_vec());
+                if let Some(fault) = fault {
+                    connector.fail(fault);
+                }
+                let (windowed, plain) = (read("r", Some((10, 500))), read("s", None));
+                let first = connector.read(&windowed);
+                connector.set_clock(at(2_000));
+                let second = connector.read(&plain);
+                let third = connector.read(&plain);
+                let stated =
+                    [&first, &second].map(|answer| (answer.reference(), answer.observed()));
+                let message = format!(
+                    "each answer states the reference asked and the time set, under {fault:?}"
+                );
+                assert_eq!(
+                    stated,
+                    [(&locator("r"), at(1_000)), (&locator("s"), at(2_000))],
+                    "{message}"
+                );
+                let message = format!("a read with no window states none, under {fault:?}");
+                assert_eq!(second.window(), None, "{message}");
+                let message = format!("an equal read returns an equal answer, under {fault:?}");
+                assert_eq!(second, third, "{message}");
+                let message = format!("the log holds every read in call order, under {fault:?}");
+                assert_eq!(
+                    connector.reads(),
+                    [windowed, plain.clone(), plain],
+                    "{message}"
+                );
+            }
+            let connector = scripted();
+            let revision = |connector: &InMemoryConnector| {
+                let answer = connector.read(&read("r", None));
+                answer
+                    .revision()
+                    .map(|revision| revision.as_str().to_owned())
+            };
+            connector.hold(locator("r"), at(10), b"a".to_vec());
+            let once = revision(&connector);
+            assert_eq!(
+                once.as_deref(),
+                Some("scripted@1"),
+                "the revision holds the count of holds"
+            );
+            assert_eq!(revision(&connector), once, "a read moves no revision");
+            connector.hold(locator("s"), at(10), b"b".to_vec());
+            let message = "a hold for another resource moves no revision";
+            assert_eq!(revision(&connector), once, "{message}");
+            connector.hold(locator("r"), at(5), b"c".to_vec());
+            let message = "one more hold states another revision";
+            assert_eq!(
+                revision(&connector).as_deref(),
+                Some("scripted@2"),
+                "{message}"
+            );
+            let (one, other) = (scripted(), scripted());
+            assert!(other.reads().is_empty(), "a new connector's log is empty");
+            other.hold(locator("r"), at(10), b"a".to_vec());
+            let before = other.read(&read("r", None));
+            one.hold(locator("r"), at(20), b"z".to_vec());
+            one.set_clock(at(9_000));
+            one.fail(Fault::Denied);
+            let message = "a control call on one connector changes no answer of another";
+            assert_eq!(other.read(&read("r", None)), before, "{message}");
+            let message = "a control call on one connector changes no log of another";
+            assert_eq!(
+                other.reads(),
+                [read("r", None), read("r", None)],
+                "{message}"
+            );
+        }
+    }
+
     mod destination {
         use std::sync::Mutex;
 

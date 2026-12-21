@@ -139,6 +139,145 @@ mod conformance {
         }
     }
 
+    mod connector {
+        use super::refuses;
+        use tod_core::ports::connector::{
+            Answer, Connector, Cover, Freshness, InMemoryConnector, Read, Stage, conformance,
+        };
+        use tod_core::records::ConnectorName;
+        use tod_core::retention::Content;
+
+        struct Wrong<F> {
+            inner: InMemoryConnector,
+            wrong: F,
+        }
+
+        impl<F: Fn(&InMemoryConnector, &Read) -> Answer + Send + Sync> Connector for Wrong<F> {
+            fn read(&self, read: &Read) -> Answer {
+                (self.wrong)(&self.inner, read)
+            }
+        }
+
+        fn suite_over(
+            rule: &str,
+            wrong: impl Fn(&InMemoryConnector, &Read) -> Answer + Send + Sync,
+        ) {
+            let inner = InMemoryConnector::new(ConnectorName::new("wrong").expect("a label"));
+            let connector = Wrong { inner, wrong };
+            let stage = |stage| match stage {
+                Stage::Point {
+                    resource,
+                    at,
+                    bytes,
+                } => connector.inner.hold(resource, at, bytes),
+                Stage::Clock(at) => connector.inner.set_clock(at),
+                Stage::Fault(fault) => connector.inner.fail(fault),
+            };
+            refuses(rule, || conformance(&connector, &stage, 1));
+        }
+
+        fn restated(answer: &Answer, freshness: Freshness) -> Answer {
+            let (reference, observed) = (answer.reference().clone(), answer.observed());
+            let (window, revision) = (answer.window(), answer.revision().cloned());
+            let content = answer
+                .content()
+                .cloned()
+                .expect("a whole or a part holds a content");
+            Answer::whole(reference, observed, freshness, window, revision, content)
+        }
+
+        fn empty(answer: &Answer, read: &Read) -> Answer {
+            let (reference, observed) = (answer.reference().clone(), answer.observed());
+            let content = Content::new(Vec::new());
+            Answer::whole(
+                reference,
+                observed,
+                Freshness::Unstated,
+                read.window,
+                None,
+                content,
+            )
+        }
+
+        #[test]
+        fn suite_refuses_an_empty_result_given_as_an_outage() {
+            let rule = "a window that holds nothing reads whole with content of no byte";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let nothing = answer.content().is_some_and(Content::is_empty);
+                let (reference, observed) = (answer.reference().clone(), answer.observed());
+                if nothing {
+                    Answer::unavailable(reference, observed)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_window_ignored() {
+            let rule = "a read of a window states the window asked";
+            suite_over(rule, |inner, read| {
+                inner.read(&Read {
+                    resource: read.resource.clone(),
+                    window: None,
+                })
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_given_as_whole() {
+            let rule = "a source in part answers part with a stated window inside the one asked";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Part(freshness) => restated(&answer, freshness),
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_lag_left_unstated() {
+            let rule = "a stated lag answers whole and behind";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let behind = answer.cover() == Cover::Whole(Freshness::Behind);
+                if behind {
+                    restated(&answer, Freshness::Unstated)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_denial_given_as_empty() {
+            let rule = "a denied read answers denied with no window, revision or content";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if answer.cover() == Cover::Denied {
+                    empty(&answer, read)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_an_outage_given_as_empty() {
+            let rule = "an outage answers unavailable with no window, revision or content";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if answer.cover() == Cover::Unavailable {
+                    empty(&answer, read)
+                } else {
+                    answer
+                }
+            });
+        }
+    }
+
     mod entropy {
         use std::sync::{Mutex, PoisonError};
 
