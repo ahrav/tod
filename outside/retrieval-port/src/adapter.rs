@@ -86,10 +86,17 @@ impl<T: Transport> Wired<T> {
                     identity.workspace().scope().to_bytes(),
                     identity.principal().scope().to_bytes(),
                 ];
-                let own = self.is(Flaw::AnAdapterTakesABindingOfAnotherParty)
+                let whole = self.is(Flaw::AnAdapterTakesABindingOfAnotherParty)
                     || self.is(Flaw::AnAdapterKeepsABindingForTheNextBind);
+                let party_checked = !whole && !self.is(Flaw::AnAdapterStatesItsOwnParty);
+                let checked = [
+                    !whole && !self.is(Flaw::AnAdapterStatesItsOwnRequestId),
+                    party_checked,
+                    party_checked,
+                ];
+                let differs = (0..3).any(|at| checked[at] && party[at] != asked[at]);
                 let rejected = Some(BindAnswer::Refused(Refusal::Rejected));
-                if party != asked && !own {
+                if differs {
                     return rejected;
                 }
                 let made = Offer::new(request, id.clone(), version, &sources, &operations, ends);

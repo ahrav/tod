@@ -48,6 +48,8 @@ impl Provider {
     }
 
     pub fn clear_faults(&mut self) {
+        self.earlier = false;
+        self.party = None;
         self.faults.clear();
         if self.is(Flaw::ClearLiftsTheTakenSources) {
             self.taken.clear();

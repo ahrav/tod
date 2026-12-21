@@ -49,6 +49,10 @@ pub struct Provider {
     pub(crate) faults: BTreeMap<(Id, String), u8>,
     pub term: u64,
     pub needs_session: bool,
+    pub earlier: bool,
+    pub speaks: Option<u32>,
+    pub party: Option<(Id, Id)>,
+    pub(crate) asked: BTreeMap<(Id, Id), Id>,
     pub flaw: Flaw,
 }
 
@@ -68,6 +72,10 @@ impl Provider {
             faults: BTreeMap::new(),
             term: 600_000,
             needs_session: false,
+            earlier: false,
+            speaks: None,
+            party: None,
+            asked: BTreeMap::new(),
             flaw,
         }
     }

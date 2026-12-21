@@ -76,6 +76,8 @@ flaws! {
     AnAdapterReadsMissingAsDenied => "C10",
     AnAdapterSendsEachSourceOnce => "rule rejected-request",
     AnAdapterSpeaksItsOwnVersion => "C19",
+    AnAdapterStatesItsOwnParty => "C2",
+    AnAdapterStatesItsOwnRequestId => "accepting a reply: a binding of an earlier Bind",
     AnAdapterTakesABindingOfAnotherParty => "C2",
     AnAdapterTakesTheFirstFrame => "accepting a reply: a transport of messages",
     AnEmptyFindStatesMore => "the suite's rule on more",

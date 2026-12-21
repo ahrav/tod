@@ -115,13 +115,17 @@ impl Provider {
         };
         let ops = [("find", find), ("read", read)];
         let ops = ops.iter().filter(|(_, held)| *held).map(|(word, _)| *word);
+        let made_by = match self.asked.insert((workspace, principal), id) {
+            Some(earlier) if std::mem::take(&mut self.earlier) => earlier,
+            Some(_) | None => id,
+        };
         let out = out
             .byte(0)
             .text(&name)
-            .id(id)
-            .id(workspace)
-            .id(stated)
-            .word(VERSION);
+            .id(made_by)
+            .id(self.party.map_or(workspace, |party| party.0))
+            .id(self.party.map_or(stated, |party| party.1))
+            .word(self.speaks.unwrap_or(VERSION));
         let out = out.texts(granted.iter().map(|source| source.as_str()));
         let out = out
             .texts(ops.collect::<Vec<_>>().into_iter())
