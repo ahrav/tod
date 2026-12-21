@@ -218,8 +218,27 @@ impl RecordStore for Sited<dyn RecordStore> {
                 _ => None,
             })
             .collect();
+        let leased: Vec<String> = puts
+            .iter()
+            .filter_map(|put| match put.record() {
+                Record::Task(task) if std::env::var_os("TOD_WHOLE_LEASE_LOG").is_some() => {
+                    let expiry = task.lease_expires_at.map_or(0, |at| at.as_millis());
+                    Some(format!(
+                        "task={} state={:?} lease_expires_at={expiry} token={} grants={}",
+                        task.id,
+                        task.state,
+                        task.fencing_token.get(),
+                        task.grants_since_step
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
         let answer = self.commit_inner(transaction);
         if answer.is_ok() {
+            for line in leased {
+                eprintln!("host: stored {line} at_ms={}", crate::feed::unix_ms());
+            }
             if let Some(position) = moved {
                 self.sites.cursor.store(position, Ordering::Relaxed);
             }
@@ -308,6 +327,14 @@ impl BlobStore for Sited<dyn BlobStore> {
 
 impl Intake for Sited<dyn Intake> {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+        static WAIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let wait = WAIT.get_or_init(|| {
+            let set = std::env::var("TOD_WHOLE_READ_US").ok();
+            set.and_then(|text| text.parse().ok())
+        });
+        if let Some(micros) = wait {
+            std::thread::sleep(std::time::Duration::from_micros(*micros));
+        }
         let max = if std::env::var_os(ONE_A_READ).is_some() {
             max.min(1)
         } else {
