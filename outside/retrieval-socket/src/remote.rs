@@ -9,7 +9,8 @@ use retrieval_port::provider::{DOWN, Id, LAG, PART};
 use tod_core::ports::retrieval::{Fault, Revision, Staging};
 
 use crate::control::{
-    ARM, CLEAR, DELETE, FAULT, HIDE, LOG, QUIT, RECORD, RESET, RESTART, SKEW, TAKE, TERM, UP,
+    ARM, CLEAR, DELETE, EARLIER, FAULT, HIDE, LOG, QUIT, RECORD, RESET, RESTART, SKEW, TAKE, TERM,
+    UP,
 };
 use crate::link::write_frame;
 use crate::served::read_frame;
@@ -83,6 +84,11 @@ impl Remote {
             _ => Out::tag(tag).long(value),
         };
         self.ask(out).expect("the provider takes a control");
+    }
+
+    pub fn earlier(&self) {
+        let taken = self.ask(Out::tag(EARLIER));
+        taken.expect("the provider takes a control");
     }
 
     pub fn log(&self) -> Vec<(u8, Id)> {

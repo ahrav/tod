@@ -23,6 +23,7 @@ pub const LOG: u8 = 0x31;
 pub const TERM: u8 = 0x32;
 pub const SKEW: u8 = 0x33;
 pub const RESET: u8 = 0x34;
+pub const EARLIER: u8 = 0x35;
 pub const QUIT: u8 = 0x3f;
 
 fn apply(shared: &Shared, frame: &[u8]) -> Option<Out> {
@@ -77,6 +78,7 @@ fn apply(shared: &Shared, frame: &[u8]) -> Option<Out> {
         }
         TERM => served.provider.term = frame.long()?,
         SKEW => served.skew = frame.long()?.cast_signed(),
+        EARLIER => served.provider.earlier = true,
         RESET => {
             served.provider = Provider::new(Flaw::None);
             served.armed.clear();
