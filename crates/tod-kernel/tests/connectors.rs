@@ -20,7 +20,7 @@ use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CompartmentId, ConnectionId, ConnectionState, ConnectorName, ContentHash, Key, Locator, Note,
-    NoteId, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
+    NoteId, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::retention::{Content, Registered, Retention, Use, Withheld};
 use tod_core::verbs::{Lease, Step, StepEnd};
@@ -293,6 +293,56 @@ fn a_lost_lease_ends_the_read_with_no_call() {
             "{what}: the task row lacks read_private"
         );
     }
+}
+
+#[test]
+fn a_leased_task_that_lacks_exposed_ends_the_read_with_no_call() {
+    let mut world = World::new();
+    let rig = &world.rig;
+    let (bound, _) = rig.task(world.lease.task);
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let row = Task::new(id, Serves::Goal, bound.scope, bound.compartment, rig.at());
+    rig.put(Record::Task(row));
+    world.lease = rig.kernel.claim(id).unwrap();
+    let read = windowed(RESOURCE);
+    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
+    let connectors = listed(&world.connection, &connector, Retention::Durable);
+    let held = rig.task(id);
+    let facts = (held.0.exposed, held.0.read_private);
+    assert_eq!(facts, (false, false), "the leased row holds neither fact");
+    assert_ne!(
+        held.0.compartment,
+        CompartmentId::of(world.apart),
+        "the connection stands in another compartment"
+    );
+    assert_eq!(
+        world.owed().len(),
+        1,
+        "the gate's read would put read_private"
+    );
+    let before = snapshot(rig.observer());
+    let writes = world.read(&connectors, &world.connection, &read);
+    let ended = (
+        writes.reading.as_ref().err(),
+        connector.reads().len(),
+        writes.puts.len(),
+        writes.applied.len(),
+    );
+    assert_eq!(
+        ended,
+        (Some(&KernelError::Unavailable), 0, 0, 0),
+        "the read ends ahead of the gate: no request, no blob put and no commit applied"
+    );
+    assert_eq!(
+        snapshot(rig.observer()),
+        before,
+        "every row keeps its version"
+    );
+    assert_eq!(
+        rig.task(id),
+        held,
+        "the task row and its facts stand as before"
+    );
 }
 
 #[test]

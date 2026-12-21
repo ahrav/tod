@@ -65,6 +65,7 @@ impl Kernel {
     ///
     /// # Errors
     ///
+    /// If `task.exposed` is false, `read_connector` returns `Err(KernelError::Unavailable)` before `admitted_entry`.
     /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`.
     pub fn read_connector(
         &self,
@@ -74,6 +75,9 @@ impl Kernel {
         read: &Read,
     ) -> Result<Reading, KernelError> {
         let (task, _) = self.running(lease)?;
+        if !task.exposed {
+            return Err(KernelError::Unavailable);
+        }
         let registered = match self.admitted_entry(connectors, task.id, connection)? {
             Ok(registered) => registered,
             Err(refusal) => return Ok(Reading::Refused(refusal)),
