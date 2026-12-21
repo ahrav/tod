@@ -5749,7 +5749,7 @@ mod first_use {
     }
 
     #[test]
-    fn a_changed_stored_checksum_of_the_log_header_is_written_anew_ahead_of_the_sync() {
+    fn a_changed_stored_checksum_of_the_log_header_refuses_the_first_use() {
         thread_local! {
             static HEADS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5768,24 +5768,62 @@ mod first_use {
         let mut changed = admitted.clone();
         changed[24] ^= 1;
         changed[31] ^= 1;
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
         File::options()
             .write(true)
             .open(&log)
-            .and_then(|file| file.write_all_at(&changed, 0))
-            .expect("change the stored checksum behind the admission");
+            .and_then(|file| {
+                file.write_all_at(&changed, 0)?;
+                file.set_modified(past)
+            })
+            .expect("change the stored checksum behind the admission and set the log's time");
+        let error = store
+            .get(peer.at, &ContentHash::of(B))
+            .expect_err("the first use refuses");
         assert_eq!(
-            store.get(peer.at, &ContentHash::of(B)),
-            Ok(Some(B.to_vec())),
-            "the first use passes"
+            (error.kind(), error.detail()),
+            (PortErrorKind::Unavailable, REFUSED),
+            "the first use answers the comparison's refusal"
         );
-        assert_eq!(store.fault(), None, "the first use quarantines nothing");
+        let fault = crate::Fault {
+            step: "compare the log with the engine's index",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        assert_eq!(
+            store.fault(),
+            Some(fault),
+            "the refusal quarantines the handle"
+        );
         assert_eq!(
             HEADS.take(),
-            [admitted, Vec::new()],
-            "the sync behind the comparison meets the header with the checksum of its first 24 bytes, and the \
-             sync behind the pass an empty log"
+            Vec::<Vec<u8>>::new(),
+            "the refused first use syncs nothing"
         );
-        drop((store, peer.connection));
+        let time = fs::metadata(&log).and_then(|found| found.modified());
+        assert_eq!(
+            (
+                fs::read(&log).expect("read the log")[..32].to_vec(),
+                time.ok()
+            ),
+            (changed, Some(past)),
+            "the log's header holds the changed bytes, and the log's time has not moved"
+        );
+        drop(store);
+        File::options()
+            .write(true)
+            .open(&log)
+            .and_then(|file| file.write_all_at(&admitted, 0))
+            .expect("write the header back as it stood");
+        let later = open(&peer.root);
+        for payload in [A, B] {
+            assert_eq!(
+                later.get(peer.at, &ContentHash::of(payload)),
+                Ok(Some(payload.to_vec())),
+                "a later handle beside the peer's connection reads the peer's payloads"
+            );
+        }
+        drop((later, peer.connection));
         peer.dir.finish();
     }
 

@@ -10834,9 +10834,17 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
         let leg = format!("shared {shared}, a log of {length} bytes");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take(), positioned()),
-            (1, vec![("directory", length), ("log", 0)], vec![]),
-            "{leg}: the checkpoint statement, the directory's sync and the emptied log's, and no positioned call of \
-             the log"
+            (
+                1,
+                vec![("directory", length), ("log", 0)],
+                if length < 32 {
+                    vec![]
+                } else {
+                    vec![("read", 0, 32)]
+                }
+            ),
+            "{leg}: the checkpoint statement, the directory's sync and the emptied log's, and of the log the header's \
+             read alone where the log holds 32 bytes"
         );
         assert_eq!(log_length(&dir), 0, "{leg}: the open emptied the log");
         assert_eq!(
@@ -12690,7 +12698,8 @@ fn a_first_open_refuses_an_index_whose_name_is_gone_at_the_step_and_the_next_ope
 }
 
 #[test]
-fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_count_of_0() {
+fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_alone_at_a_count_of_0()
+ {
     let mut case = case("index-copies");
     let file = case.database(case.path().join("made.db"));
     std::fs::write(&file, b"made").expect("write the made file");
@@ -12792,6 +12801,11 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
         header[96..100].copy_from_slice(&copied.to_ne_bytes());
         std::fs::write(&index, &header).expect("write the made index");
         drop(positioned());
+        let read = if answer.is_ok() {
+            vec![("read", 0, 32)]
+        } else {
+            vec![]
+        };
         assert_eq!(
             (
                 super::compare(Some(&share), &file, &descriptor, 4_120, &sync),
@@ -12799,8 +12813,9 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
                 positioned(),
                 std::fs::read(&log).expect("read the log")
             ),
-            (answer, 0, vec![], planted.clone()),
-            "{leg}: the answer, with no sync, no positioned call of the log and the log's bytes unchanged"
+            (answer, 0, read, planted.clone()),
+            "{leg}: the answer, with no sync, the header's read alone of the log where the comparison passes and the \
+             log's bytes unchanged"
         );
     }
     let equal = [made(0), made(0), vec![0; 40]].concat();
@@ -12826,7 +12841,7 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
             syncs.replace(0),
             positioned()
         ),
-        (Ok(()), 0, vec![]),
+        (Ok(()), 0, vec![("read", 0, 32)]),
         "a new file at the index's name answers by its own header, where the held descriptor reads copies that differ"
     );
     drop((descriptor, share));
@@ -12914,8 +12929,7 @@ fn a_first_open_refuses_a_copied_count_above_the_admitted_count() {
 }
 
 #[test]
-fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_nothing_of_the_log()
-{
+fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_reads_the_header_alone() {
     use std::os::unix::fs::FileExt;
     use std::sync::Mutex;
     let mut case = case("restarted-index");
@@ -12958,9 +12972,9 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_
         (
             vec![("BEGIN", 0), ("ROLLBACK", 0), ("checkpoint", 0), ("log", 0)],
             0,
-            vec![]
+            vec![("read", 0, 32)]
         ),
-        "no sync of the log under the write lock and no positioned call of the log; the checkpoint empties the log"
+        "no sync of the log under the write lock and the header's read alone of the log; the checkpoint empties the log"
     );
     let read = [arrival("first"), arrival("a"), arrival("b")];
     assert_eq!(producer_reads(&handle), read, "the handle's deliveries");
