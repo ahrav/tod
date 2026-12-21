@@ -1,0 +1,130 @@
+use tod_core::records::{CancelRule, FencingToken, Key, TaskId, Timestamp, Trigger};
+use tod_core::verbs::{LEASE_TERM_MS, Settlement, Step, StepEnd, WaitRequest};
+use tod_kernel::{Kernel, PassKind, WorkerPass};
+
+use super::{
+    CASE, Did, FailureId, Oracle, Verb, correlation, execute, hold, one_arrival, run_handle,
+    scenario, script, source, witness,
+};
+use crate::engine::{RENEW_BY_MS, RENEW_FROM_MS};
+use crate::report::Report;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leg {
+    Unrenewed,
+    Renewed,
+    RenewedEarly,
+    Unresumed,
+    Resumed,
+}
+
+const QUIET: WorkerPass = WorkerPass {
+    renewed: false,
+    did: PassKind::Quiet,
+};
+
+fn marked(leg: Leg) -> Report {
+    let (hooks, cell) = run_handle();
+    let mut done = false;
+    let role = script(move |ctx| {
+        if std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        run.core().plan.stop();
+        let later = |ms: u64| {
+            let at = run.world.store_time().as_millis() + ms;
+            run.move_store(Timestamp::from_millis(at));
+        };
+        let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let task = bound.expect("a bind").expect("a new task");
+        let claimed = ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        let lease = claimed.expect("a claim");
+        let held: (TaskId, FencingToken) = (task, lease.token);
+        let unmarked = Kernel::new(ctx.ports(), ctx.worker());
+        let finish = |handled, lease: &tod_core::verbs::Lease| {
+            let step = Step::new(handled, Vec::new(), Vec::new(), StepEnd::Finish);
+            unmarked.commit_step(lease, step).expect("the finish");
+        };
+        match leg {
+            Leg::Unrenewed => {
+                later(LEASE_TERM_MS - RENEW_BY_MS);
+                ctx.marked(Vec::new(), Some(held), Vec::new(), |_| QUIET);
+            }
+            Leg::Renewed | Leg::RenewedEarly => {
+                let early = LEASE_TERM_MS - RENEW_FROM_MS - 1;
+                later(if leg == Leg::Renewed {
+                    LEASE_TERM_MS - RENEW_BY_MS
+                } else {
+                    early
+                });
+                let mut renewed = lease.clone();
+                ctx.marked(Vec::new(), Some(held), Vec::new(), |_| {
+                    renewed = unmarked.renew(&lease).expect("a renewal");
+                    QUIET
+                });
+                finish(vec![event], &renewed);
+            }
+            Leg::Unresumed | Leg::Resumed => {
+                let deadline = Timestamp::from_millis(run.world.store_time().as_millis() + 1);
+                let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+                let wait = WaitRequest::new(correlation(), trigger, deadline, rule);
+                let park = Step::new(vec![event], vec![wait], Vec::new(), StepEnd::Park);
+                unmarked.commit_step(&lease, park).expect("the park");
+                later(1);
+                let settled = unmarked.settle_wait(correlation(), Settlement::Timeout);
+                settled.expect("the timeout");
+                let mut again = None;
+                ctx.marked(Vec::new(), None, vec![held], |_| {
+                    if leg == Leg::Resumed {
+                        again = Some(unmarked.claim(task).expect("the worker's own claim"));
+                    }
+                    QUIET
+                });
+                if let Some(lease) = again {
+                    finish(Vec::new(), &lease);
+                }
+            }
+        }
+        assert!(run.world.read(&Key::Task(task)).is_some());
+        Ok(Did::Acted)
+    });
+    let scenario = scenario(vec![vec![role]], one_arrival());
+    execute(scenario, CASE, 0, Oracle::On, hooks).0
+}
+
+fn clause(report: &Report) -> Option<String> {
+    match &report.failure.as_ref()?.id {
+        FailureId::Clause(clause) => Some(clause.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+#[test]
+fn a_pass_in_the_last_half_of_its_lease_s_term_owes_a_renewal() {
+    let unrenewed = marked(Leg::Unrenewed);
+    assert_eq!(clause(&unrenewed).as_deref(), Some("renewal.late"));
+    let renewed = marked(Leg::Renewed);
+    assert_eq!(clause(&renewed), None, "{:?}", renewed.failure);
+    assert_eq!(renewed.witnesses.get(witness::RENEWAL), Some(&1));
+    assert_eq!(renewed.witnesses.get(witness::SPARED), None);
+}
+
+#[test]
+fn a_pass_in_the_first_quarter_of_its_lease_s_term_keeps_the_expiry() {
+    let early = marked(Leg::RenewedEarly);
+    assert_eq!(clause(&early).as_deref(), Some("renewal.early"));
+}
+
+#[test]
+fn a_seeking_pass_owes_the_claim_of_a_woken_task_its_worker_parked() {
+    let unresumed = marked(Leg::Unresumed);
+    assert_eq!(clause(&unresumed).as_deref(), Some("resume.late"));
+    let resumed = marked(Leg::Resumed);
+    assert_eq!(clause(&resumed), None, "{:?}", resumed.failure);
+    assert_eq!(resumed.witnesses.get(witness::RESUME), Some(&1));
+}
