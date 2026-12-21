@@ -1000,10 +1000,16 @@ mod conformance {
                 let answer = reply.accept(&wide.call, wide.call.deadline, binding);
                 answer.expect("the provider answers the wider Find in time")
             };
-            let rows: [(&str, &str, &str, FindRule); 9] = [
+            let rows: [(&str, &str, &str, FindRule); 10] = [
                 (
                     "a Find holds at most its limit of hits",
                     "find-hits f1",
+                    "/find/limit=1",
+                    unlimited,
+                ),
+                (
+                    "a Find holds at most its limit of hits",
+                    "find-hits f2",
                     "/find/limit=1",
                     unlimited,
                 ),
@@ -1154,6 +1160,7 @@ mod conformance {
                     "/expect/refused_version/accepts=[2]",
                 ),
                 ("bind-gives-a-binding b1", r#"/expect="refused_scope""#),
+                ("find-hits f3", r#"/expect={"dropped":"late"}"#),
             ];
             for (place, plant) in rows {
                 let set = planted(place, plant);
