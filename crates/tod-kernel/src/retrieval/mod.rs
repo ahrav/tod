@@ -206,6 +206,7 @@ struct Out {
     hits: Vec<Hit>,
     tod: bool,
     generation: u64,
+    walk_rows: Vec<(Key, Option<u64>)>,
 }
 
 enum Halt {
@@ -256,13 +257,22 @@ impl Retriever {
         run: RunId,
         query: &GatherQuery,
     ) -> Result<Gathered, KernelError> {
-        let (task, _) = kernel.running(lease)?;
+        let (task, version) = kernel.running(lease)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let begun = kernel.run_entry(id, &task, run, TraceLabel::Checkpoint)?;
         begun.ok_or(KernelError::NotFound(Key::TraceEntry(id)))?;
         let mut out = Out::default();
         let kept = match query.subject {
-            Some(subject) => candidates(kernel, task.id, subject, &mut out)?,
+            Some(subject) => {
+                if self.provider.is_some()
+                    && self.list.get(&SourceName::tod()) == Some(&Retention::Durable)
+                    && self.generation.load(SeqCst) & 1 != 0
+                {
+                    out.walk_rows.push((Key::Task(task.id), Some(version)));
+                    kernel.scope_chain(task.scope, &mut out.walk_rows)?;
+                }
+                candidates(kernel, task.id, subject, &mut out)?
+            }
             None => Vec::new(),
         };
         let deadline = kernel.now()?.as_millis().checked_add(query.deadline_ms);
@@ -277,8 +287,16 @@ impl Retriever {
         let limit = query.limit.get();
         let fallback = kept.iter().take(if out.tod { 0 } else { limit });
         for (at, candidate) in ranked.chain(fallback.map(|candidate| (usize::MAX, candidate))) {
-            match reread(kernel, task.id, candidate, deadline)? {
-                Ok(item) => items.push((at, item)),
+            match reread(kernel, task.id, candidate)? {
+                Ok(statement) => items.push((
+                    at,
+                    Item::Record {
+                        key: candidate.key.clone(),
+                        version: candidate.version,
+                        statement,
+                        deadline,
+                    },
+                )),
                 Err(kind) => out.put([&SourceName::tod()], kind)?,
             }
         }
@@ -363,7 +381,7 @@ impl Retriever {
             versions: BTreeSet::from([VERSION]),
         };
         out.bound = Some(identity);
-        let mut judged = || -> Result<Result<Timestamp, GapKind>, KernelError> {
+        let judged = |rows: &mut Vec<(Key, Option<u64>)>| -> Result<Result<Timestamp, GapKind>, KernelError> {
             let (_, version) = kernel.running(lease)?;
             if !enabled() {
                 return Ok(Err(GapKind::Unavailable(Reason::SwitchedOff)));
@@ -372,14 +390,16 @@ impl Retriever {
             let changed = rows[0].1 != Some(version) || !kernel.unchanged(&rows[1..])?;
             let again =
                 |(i, at): (Identity, bool)| i == identity && (at || bind.sources.is_empty());
-            if changed && !home_identity(kernel, lease.task, &mut rows)?.is_some_and(again) {
+            if changed && !home_identity(kernel, lease.task, rows)?.is_some_and(again) {
                 return Ok(Err(GapKind::Denied));
             }
             Ok(Ok(now))
         };
         let dropped = |_| GapKind::Unavailable(Reason::Dropped);
         let reply = provider.bind(&bind);
-        let offer = match judged()?.and_then(|now| reply.accept(&bind.call, now).map_err(dropped)) {
+        let offer = match judged(&mut rows)?
+            .and_then(|now| reply.accept(&bind.call, now).map_err(dropped))
+        {
             Ok(BindAnswer::Bound(offer)) => offer,
             Ok(BindAnswer::Refused(refusal)) => {
                 return out.put(&reach, refused(&refusal));
@@ -398,16 +418,53 @@ impl Retriever {
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
             return out.put(after(), GapKind::Rejected);
         };
+        let versions = |c: &Candidate| (c.key.clone(), Expect::Version(c.version));
+        let candidates = if !sent {
+            Vec::new()
+        } else if !out.walk_rows.is_empty()
+            && kernel.unchanged(&out.walk_rows)?
+            && kernel.hold(kept.iter().map(versions))?
+        {
+            kept.to_vec()
+        } else {
+            let mut candidates = Vec::new();
+            for candidate in kept {
+                match reread(kernel, lease.task, candidate)? {
+                    Ok(text) => candidates.push(Candidate {
+                        key: candidate.key.clone(),
+                        version: candidate.version,
+                        text,
+                    }),
+                    Err(kind) => out.put([&tod], kind)?,
+                }
+            }
+            if candidates.is_empty() && granted.is_empty() {
+                return Ok(());
+            }
+            if !kernel.unchanged(&rows)? || !kernel.hold(candidates.iter().map(versions))? {
+                return Err(KernelError::Contended);
+            }
+            candidates
+        };
+        if sent {
+            kernel.running(lease)?;
+            if !enabled() {
+                return out.put(after(), OFF);
+            }
+            if kernel.now()? > deadline {
+                return out.put(after(), DROPPED);
+            }
+        }
         let find = FindRequest {
             call: Call { id, deadline },
             binding: binding.id().clone(),
             query: query.text.clone(),
             sources: granted.iter().cloned().collect(),
-            candidates: kept.iter().filter(|_| sent).cloned().collect(),
+            candidates,
             limit: query.limit,
         };
         let reply = provider.find(&find);
-        let kind = match judged()?
+        let kind = match judged(&mut rows)?
             .and_then(|now| reply.accept(&find.call, now, &binding).map_err(dropped))
         {
             Ok(FindAnswer::Found(found)) => return self.found(&find, found, binding, out),
@@ -519,6 +576,7 @@ impl Retriever {
                 }
             };
             if kind == GapKind::Denied {
+                out.gaps.retain(|gap| gap.source != source);
                 items.retain(
                     |(_, it)| !matches!(it, Item::Memory { source: s, .. } if *s == source),
                 );
@@ -613,7 +671,9 @@ fn candidates(
     let keys = kernel.holding_as(&entry, |(claim, _): (Claim, u64)| Key::Claim(claim.id))?;
     let mut kept = Vec::new();
     for key in keys {
-        let verified = |(claim, _): &(Claim, u64)| claim.state == ClaimState::Verified;
+        let verified = |(claim, _): &(Claim, u64)| {
+            claim.subject == subject && claim.state == ClaimState::Verified
+        };
         let Some((claim, version)) = served(kernel, task, &key)?.filter(verified) else {
             continue;
         };
@@ -645,16 +705,10 @@ fn reread(
     kernel: &Kernel,
     task: TaskId,
     candidate: &Candidate,
-    deadline: Timestamp,
-) -> Result<Result<Item, GapKind>, KernelError> {
+) -> Result<Result<Statement, GapKind>, KernelError> {
     Ok(match served(kernel, task, &candidate.key)? {
         None => Err(GapKind::Denied),
-        Some((claim, version)) if version == candidate.version => Ok(Item::Record {
-            key: candidate.key.clone(),
-            version,
-            statement: claim.statement,
-            deadline,
-        }),
+        Some((claim, version)) if version == candidate.version => Ok(claim.statement),
         Some(_) => Err(GapKind::Stale),
     })
 }

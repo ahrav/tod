@@ -41,11 +41,13 @@ nothing more. Facts only rise, and the gate's read is not changed.
   judgement compares the identity and judges the home-compartment rule; where either fails, each source the Bind
   or the Find reached holds `Denied`, Tod's source among them where it was left for the Bind, and no further
   request follows.
-- The candidates of a Find are the claims the walk kept, with the statement and the version that the gate served
-  in the walk. A claim revoked, rewritten or disputed between its gate read in the walk and the Find, while the
-  rest of the walk runs or while the Bind is out, still goes out as a candidate in that Find; the reread after the
-  Find keeps it out of the result with `Denied` or `Stale`. The window runs from the claim's gate read in the walk
-  to the provider's receipt of the Find. The walk serves each key of the subject's index entry, denied and
+- The walk keeps a verified claim only if the version served by the gate still belongs to the requested subject.
+  Before Find, the consumer checks the versions of the task, its scope chain and the kept claims. If they still
+  match, the gate's decisions and the statements still apply. Otherwise the consumer rereads the kept claims
+  through the gate. A revoked claim gives `Denied`; a changed version gives `Stale`. Neither goes to the provider.
+  If the authority or a retained claim changes during this second pass, the call returns `Contended`. These
+  checks establish a snapshot before the send; they do not lock the store while the provider runs. The final
+  reread still checks each selected key before use. The walk serves each key of the subject's index entry, denied and
   unverified keys included, until a sixty-fifth claim would be kept, and it runs before the call's deadline is
   read, so no count of keys and no deadline bounds it (limit L11). The deadline bounds the Bind: a Bind reply
   read past it is dropped and no Find follows.
@@ -122,7 +124,8 @@ Reads and rereads. The rest of those files stands.
   reread.
 - The same file, "A gap other than `Part` ends the source's way": a source holds a set of distinct gaps. Tod's
   source can hold the gap of its cover beside `Denied` or `Stale` from a reread, and a provider source the gap of
-  its cover beside the gaps its Reads give. A `Denied` Read still ends further requests for that source.
+  its cover beside the gaps its Reads give until a Read answers `Denied`. That denial replaces the source's
+  earlier gaps and ends further requests for it.
 
 The 404 table has no row for a Read or a reread. A Read gives `Missing`, `Denied`, `Unavailable(Unavailable)` or
 `Rejected` as its answer says, `Stale` for a view that is behind or a second `Changed`, `Unavailable(Dropped)` for

@@ -201,7 +201,7 @@ fn authority_is_current_after_each_provider_call() {
         let world = World::new();
         let rig = &world.rig;
         let denied = rig.scope_record(rig.scope, None, &[]);
-        let revoke = support::peer_put(rig, Record::Scope(denied));
+        let revoke = world.peer_put(Record::Scope(denied));
         world.on_call(operation, world.peer(revoke));
         let called = world.call(&world.on(), &world.query(&["memo"]));
         assert_eq!(called.result, Ok(lacking(&[("memo", GapKind::Denied)])));
@@ -381,7 +381,7 @@ fn before_the_bind_an_unresolved_chain_or_a_task_away_from_home_is_denied_with_n
     let rig = &world.rig;
     let mut root = rig.scope_record(rig.scope, None, &[]);
     root.parent = Some(tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap());
-    rig.put(Record::Scope(root));
+    world.put(Record::Scope(root));
     let gaps = partial(&world, &world.on(), &world.query(&["memo", "unlisted"]));
     let denied = [("memo", GapKind::Denied), ("unlisted", GapKind::Denied)];
     assert_eq!(
@@ -398,7 +398,7 @@ fn before_the_bind_an_unresolved_chain_or_a_task_away_from_home_is_denied_with_n
     );
     let world = World::new();
     let rig = &world.rig;
-    rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+    world.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
     assert!(
         world.kernel.identity(world.lease.task).is_ok(),
         "the identity stands"
@@ -422,7 +422,7 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
     let world = World::new();
     let rig = &world.rig;
     let child = tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap();
-    rig.put(Record::Scope(rig.scope_record(
+    world.put(Record::Scope(rig.scope_record(
         child,
         Some(rig.scope),
         &[child, rig.scope],
@@ -430,8 +430,8 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
     let mut task = rig.task(world.lease.task).0;
     task.scope = child;
     task.compartment = tod_core::records::CompartmentId::of(child);
-    rig.put(Record::Task(task));
-    rig.put(Record::Scope(rig.scope_record(
+    world.put(Record::Task(task));
+    world.put(Record::Scope(rig.scope_record(
         rig.scope,
         None,
         &[rig.scope, child],
@@ -455,7 +455,7 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
 #[test]
 fn a_gap_entry_stands_in_the_task_s_compartment_with_the_task_s_scope() {
     let world = World::new();
-    let (lease, child) = world.rig.leased_apart();
+    let (lease, child) = world.leased_apart();
     let run = tod_core::records::RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
     world.rig.kernel.begin_run(&lease, run, &[]).unwrap();
     let task = world.rig.task(lease.task).0;
@@ -874,7 +874,7 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
         let rig = &world.rig;
         let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
         scope.budget = Budget::capped_at(cap);
-        rig.put(Record::Scope(scope));
+        world.put(Record::Scope(scope));
         world.record("memo", "key-1", TOKEN);
         world.record("memo", "key-2", TOKEN);
         if part {
@@ -1120,7 +1120,7 @@ fn an_asked_source_left_unreported_is_unavailable_while_the_other_keys_are_used(
 fn two_principals_of_one_workspace_get_their_own_keys() {
     let world = World::new();
     let rig = &world.rig;
-    let (second, child) = rig.leased_apart();
+    let (second, child) = world.leased_apart();
     let id = second.task;
     let run = tod_core::records::RunId::mint(rig.at(), rig.draw()).unwrap();
     rig.kernel.begin_run(&second, run, &[]).unwrap();
@@ -1391,15 +1391,15 @@ fn a_failed_read_of_the_identity_returns_the_stores_error_and_sends_nothing() {
 fn the_home_rule_reads_its_rows_again_when_a_peer_commits_between_them() {
     let world = World::new();
     let rig = &world.rig;
-    let (second, child) = rig.leased_apart();
+    let (second, child) = world.leased_apart();
     let run = tod_core::records::RunId::mint(rig.at(), rig.draw()).unwrap();
     rig.kernel.begin_run(&second, run, &[]).unwrap();
-    rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+    world.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
     let denying = rig.scope_record(child, Some(rig.scope), &[]);
     let reading = rig.scope_record(rig.scope, None, &[rig.scope]);
     let (child_put, root_put) = (
-        support::peer_put(rig, Record::Scope(denying)),
-        support::peer_put(rig, Record::Scope(reading)),
+        world.peer_put(Record::Scope(denying)),
+        world.peer_put(Record::Scope(reading)),
     );
     let swap = world.peer(move || {
         child_put();
@@ -1437,7 +1437,7 @@ fn a_wired_switch_left_off_stands_ahead_of_the_class_and_the_chain() {
     let rig = &world.rig;
     let mut root = rig.scope_record(rig.scope, None, &[]);
     root.parent = Some(tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap());
-    rig.put(Record::Scope(root));
+    world.put(Record::Scope(root));
     let called = world.call(&retriever, &world.query(&["memo"]));
     assert_eq!(called.result, Ok(lacking(&[("memo", OFF)])), "not Denied");
     assert_eq!(

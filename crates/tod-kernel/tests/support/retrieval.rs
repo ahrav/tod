@@ -11,7 +11,9 @@ use tod_core::identity::Identity;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::ports::record_store::{
+    Expect, InMemoryRecordStore, Record, RecordStore, Transaction, Versioned,
+};
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, Binding, BindingId, Candidate, Content, Cover, Entry, FindAnswer,
     FindRequest, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey, Offer, Operation,
@@ -21,7 +23,7 @@ use tod_core::ports::retrieval::{
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, Key, PayloadRef, RunId,
-    ScopeId, Statement, SubjectId, Timestamp, TraceEntry, WorkerId,
+    ScopeId, Serves, Statement, SubjectId, Task, TaskId, Timestamp, TraceEntry, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::{GatherQuery, Gathered, Item, Kernel, KernelError, Retention, Retriever};
@@ -322,6 +324,7 @@ pub struct Called {
 pub struct World {
     pub rig: Rig,
     pub store: Arc<Hooked>,
+    fixture_store: Arc<Hooked>,
     pub blobs: Arc<Blobs>,
     pub kernel: Kernel,
     pub clock: Arc<InMemoryClock>,
@@ -338,6 +341,25 @@ pub struct World {
     pub commits: Arc<Mutex<Vec<Record>>>,
 }
 
+fn logged_store(records: InMemoryRecordStore, commits: &Arc<Mutex<Vec<Record>>>) -> Arc<Hooked> {
+    let store = Hooked::over(records);
+    let log = commits.clone();
+    store.record_commits(move |commit| {
+        let puts = commit.puts().iter().map(|put| put.record().clone());
+        locked(&log).extend(puts);
+    });
+    store
+}
+
+fn logged_worker(rig: &Rig, shared: &Ports, commits: &Arc<Mutex<Vec<Record>>>) -> Kernel {
+    let mut ports = rig.ports.worker().ports();
+    ports.record_store = logged_store(rig.worker_store(), commits);
+    ports.blob_store = rig.blobs.clone();
+    ports.destination = shared.destination.clone();
+    ports.model_access = shared.model_access.clone();
+    Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
+}
+
 impl World {
     pub fn new() -> Self {
         let provider = Arc::new(InMemoryRetrieval::default());
@@ -349,7 +371,9 @@ impl World {
     }
 
     pub fn sharing(wrapper: &Arc<Wrapper>) -> Self {
-        let (rig, store) = Rig::over(Hooked::over);
+        let commits = Arc::default();
+        let (rig, store) = Rig::over(|records| logged_store(records, &commits));
+        let fixture_store = logged_store(rig.worker_store(), &commits);
         let mut ports = rig.ports.ports();
         let inner = ports.blob_store.clone();
         let (puts, refusing) = (Mutex::default(), AtomicBool::new(false));
@@ -361,16 +385,10 @@ impl World {
         ports.record_store = store.clone();
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
-        let commits = Arc::<Mutex<Vec<Record>>>::default();
-        let log = commits.clone();
-        store.record_commits(move |commit| {
-            let puts = commit.puts().iter().map(|put| put.record().clone());
-            locked(&log).extend(puts);
-        });
         let clock = Arc::new(InMemoryClock::new(rig.at()));
         ports.clock = clock.clone();
         let kernel = Kernel::new(ports.clone(), WorkerId::mint(rig.at(), rig.draw()).unwrap());
-        let other = Arc::new(rig.other_worker());
+        let other = Arc::new(logged_worker(&rig, &ports, &commits));
         let lease = rig.leased_task("task-1");
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
         rig.kernel.begin_run(&lease, run, &[]).unwrap();
@@ -381,6 +399,7 @@ impl World {
         Self {
             rig,
             store,
+            fixture_store,
             blobs,
             kernel,
             clock,
@@ -872,15 +891,43 @@ impl World {
     }
 
     pub fn worker(&self) -> Kernel {
-        let mut ports = self.rig.ports.worker().ports();
-        ports.record_store = self.store.clone();
-        ports.blob_store = self.blobs.clone();
-        ports.destination = self.rig.destination.clone();
-        ports.model_access = self.ports.model_access.clone();
-        Kernel::new(
-            ports,
-            WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap(),
-        )
+        logged_worker(&self.rig, &self.ports, &self.commits)
+    }
+
+    pub fn peer_put(&self, record: Record) -> impl FnOnce() + Send + 'static {
+        let store = self.fixture_store.clone();
+        move || {
+            let expect = store
+                .get(&record.key())
+                .unwrap()
+                .map_or(Expect::Absent, |row| Expect::Version(row.version()));
+            store
+                .commit(Transaction::new().put(record, expect))
+                .unwrap();
+        }
+    }
+
+    pub fn put(&self, record: Record) {
+        self.peer_put(record)();
+    }
+
+    pub fn leased_apart(&self) -> (Lease, ScopeId) {
+        let rig = &self.rig;
+        let child = self.scope_id();
+        self.put(Record::Scope(rig.scope_record(
+            child,
+            Some(rig.scope),
+            &[rig.scope],
+        )));
+        let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        self.put(Record::Task(Task::new(
+            id,
+            Serves::Goal,
+            child,
+            CompartmentId::of(rig.scope),
+            rig.at(),
+        )));
+        (rig.kernel.claim(id).unwrap(), child)
     }
 
     pub fn scope_id(&self) -> ScopeId {
@@ -894,7 +941,7 @@ impl World {
             .collect();
         let mut root = self.rig.scope_record(self.rig.scope, None, &all);
         root.budget = Budget::capped_at(Cost::from_billionths(1 << 50));
-        self.rig.put(Record::Scope(root));
+        self.put(Record::Scope(root));
     }
 
     pub fn claim(&self, subject: SubjectId, text: &str, home: ScopeId) -> (Key, u64) {
@@ -922,7 +969,7 @@ impl World {
             self.rig.at(),
         );
         claim.state = state;
-        self.rig.put(Record::Claim(claim));
+        self.put(Record::Claim(claim));
         let key = Key::Claim(id);
         let version = self.rig.row(&key).version();
         (key, version)
