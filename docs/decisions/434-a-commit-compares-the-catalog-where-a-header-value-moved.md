@@ -125,21 +125,20 @@ This entry completes two sentences of `415-the-record-store-keeps-the-pending-fi
 - "It reads the data version: one statement that reads no row of a table, compiled at each use as
   `408-the-three-stores-keep-their-statements-compiled.md` rules for a pragma." (lines 28 to 29): the summary
   reads it through `query_row_kept`, as a commit does, so a connection holds one compiled statement of the text
-  `DATA_VERSION`, and the first commit or summary on the connection compiles it. A later summary compiles
-  nothing. A quarantined handle keeps no statement, so its summary compiles the read at each use, as each of its
+  `DATA_VERSION`. The first commit or summary prepares the statement. Later calls reuse it while it remains
+  cached and valid. A quarantined handle keeps no statement, so its summary compiles the read at each use, as each of its
   reads does.
 - "No function of the handle but the summary reads the data version." (line 41): a commit reads it too, inside
   its transaction and behind the `meta` row. Each of the two reads takes the engine's value at its own moment.
 
 The summary's four steps, their order and their answers stand as #415 has them. One thing moves with the kept
-statement: an error that rises where the engine compiles the read, an authorizer's `Deny` among them, can rise
-only at the statement's first use on the connection. Two landed cases held the compile at each summary:
+statement: the engine asks the authorizer when it prepares the read, including when it recompiles an expired
+statement. Reuse without recompilation does not call the authorizer. Two landed cases held the compile at each summary:
 
 - `a_denied_read_of_the_data_version_answers_unavailable_and_the_next_summary_counts` of
   `tests/pending_figures.rs` failed the read at the handle's second summary through an authorizer that answered
   `Deny` for the pragma, and the engine asks an authorizer where it compiles a statement. Its set-up now fails
-  the read where it runs: a progress handler of the case's connection interrupts the statement while the case's
-  flag is set. Every line and expectation behind the set-up stands: the summary of a handle that keeps figures
+  the read where it runs: the progress handler consumes one interrupt, so a later query can run. The summary of a handle that keeps figures
   answers `Unavailable`, the handle holds no fault, and the next summary counts the peer's commit.
 - `each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use` of `tests/kept_statements.rs` moves
   by an exact equality: it reads the run counters of the data version's statement as 1 to 12, the ten commits
@@ -191,7 +190,13 @@ changes.
 
 ## The builder's rows
 
-- A commit of one put on a memory file system, read at 8ac38ade, the lane's tree ahead of the take of the
+- On the production code of `476345e9`, a one-put commit on tmpfs took 16.5085 microseconds with the
+  optimization and 23.1190 without it (medians of twelve round means, a difference of 6.6105 microseconds).
+  The control compared the catalog on every commit and retained the summary's kept statement. Each round
+  used a fresh store for each build, 200 warm-up transactions and 2,000 timed transactions that each put one
+  new task. Both builds used the same release driver; their order alternated by round. The mean paired saving
+  was 6.63325 microseconds, with a standard error of 0.01703 within this host session.
+- An earlier measurement on a memory file system, read at 8ac38ade, the lane's tree ahead of the take of the
   default branch, against 3dd7a708, the lane's base then, which is that tree without the form: twelve rounds,
   the order of the two alternating by round, by a program outside the repository built in the release profile,
   on the aarch64 host, in one session. A round is one run of the program on a new store: 200 commits of
@@ -200,16 +205,16 @@ changes.
   differences have a mean of 6.20 microseconds with a standard error of 0.041, which covers the spread between
   the rounds of that one session, and no run of one build against itself stands beside it. A commit of 30
   puts, twelve rounds of 500 timed commits in the same form: medians 119.90 and 126.46 microseconds, 6.56 less,
-  mean paired difference 6.64 with a standard error of 0.151. The rows are not read again on the merged tree,
-  whose record store adds the fourth layout step and its column (#419). A memory file system holds no time of
+  mean paired difference 6.64 with a standard error of 0.151. The 30-put row predates the fourth layout step
+  and its column (#419). A memory file system holds no time of
   the commit's sync: on a volume the ticket's independent measurement read a commit of one put at 1,228.3
   microseconds at its base and 1,224.1 with its form, 0.34 percent apart and inside its noise.
-- A peer killed inside its commit, run once in a scratch copy of 8ac38ade by the unit module's landed child
+- A peer killed inside its commit, run in a scratch copy of the production code of `476345e9` by the unit module's landed child
   pattern, with no file of it in the repository: a child of the test binary opens the store file, edits the
   stored text of `record_delivery` under `writable_schema` at the same schema version, and exits from its
   commit hook, ahead of its commit, or from its log hook, behind it. Behind the first the handle's data version
-  and schema version read as before and its next commit answers `Ok`; behind the second its data version moved
-  from 2 to 3 and its next commit answers `Unavailable` with the fault `(Phase::Meta, ErrorClass::Other, 0)`.
+  and schema version stay at `[2, 39]` and its next commit answers `Ok`; behind the second the pair moves to
+  `[3, 39]` and its next commit answers `Unavailable` with the fault `(Phase::Meta, ErrorClass::Other, 0)`.
 - A later layout step at an open. No open takes a pair, so the opening handle's first commit compares against
   the rows its checks found behind the step: `a_handle_opened_across_a_layout_step_commits` of `src/tests.rs` and
   `a_store_of_layout_2_reads_equal_behind_the_third_step` of `tests/indexed.rs` open across a step and then
