@@ -389,8 +389,7 @@ impl Retriever {
         };
         let granted = binding.sources();
         out.put(bind.sources.difference(granted), GapKind::Denied)?;
-        let finds = binding.operations().contains(&Operation::Find);
-        if (granted.is_empty() && !sent) || !finds {
+        if (granted.is_empty() && !sent) || !binding.operations().contains(&Operation::Find) {
             return out.put(granted.iter().chain(sent.then_some(&tod)), GapKind::Denied);
         }
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
@@ -430,11 +429,8 @@ impl Retriever {
         let (tod, mut seen) = (SourceName::tod(), BTreeSet::new());
         let sent = !request.candidates.is_empty();
         let reach = || request.sources.iter().chain(sent.then_some(&tod));
-        let mut open: BTreeSet<_> = request
-            .candidates
-            .iter()
-            .map(|c| (&c.key, c.version))
-            .collect();
+        let open = request.candidates.iter().map(|c| (&c.key, c.version));
+        let mut open: BTreeSet<_> = open.collect();
         let kept = found.hits.len() <= request.limit.get()
             && found.hits.iter().all(|hit| match hit {
                 Hit::Memory(source, key, _) => {
@@ -522,7 +518,7 @@ impl Retriever {
             };
             if kind == GapKind::Denied {
                 items.retain(
-                    |(_, item)| !matches!(item, Item::Memory { source: of, .. } if *of == source),
+                    |(_, it)| !matches!(it, Item::Memory { source: s, .. } if *s == source),
                 );
                 denied.insert(source.clone());
             }
@@ -650,16 +646,12 @@ fn reread(
 ) -> Result<Result<Item, GapKind>, KernelError> {
     Ok(match served(kernel, task, &candidate.key)? {
         None => Err(GapKind::Denied),
-        Some((claim, version))
-            if version == candidate.version && claim.state == ClaimState::Verified =>
-        {
-            Ok(Item::Record {
-                key: candidate.key.clone(),
-                version,
-                statement: claim.statement,
-                deadline,
-            })
-        }
+        Some((claim, version)) if version == candidate.version => Ok(Item::Record {
+            key: candidate.key.clone(),
+            version,
+            statement: claim.statement,
+            deadline,
+        }),
         Some(_) => Err(GapKind::Stale),
     })
 }
@@ -706,9 +698,8 @@ pub fn evidence_turn(
     evidence
         .iter()
         .for_each(|item| append.extend_from_slice(item.bytes()));
-    kernel
-        .model_call(lease, run, policy, &append, limit)
-        .map(EvidenceTurn::Model)
+    let outcome = kernel.model_call(lease, run, policy, &append, limit)?;
+    Ok(EvidenceTurn::Model(outcome))
 }
 const fn covered(cover: Option<&Cover>) -> (bool, Option<GapKind>) {
     use Freshness::{Behind, Current, Unstated};
