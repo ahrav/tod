@@ -109,7 +109,7 @@ pub const POINTS: [Point; 13] = [
         connection: TELEMETRY,
         resource: SERVICE,
         at: hm(9, 58),
-        held: hm(10, 3),
+        held: hm(10, 1),
         bytes: b"a late 503 burst tel-late; ",
     },
     Point {

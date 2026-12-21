@@ -260,7 +260,7 @@ impl Kernel {
                 Err(KernelError::Denied(DenialKind::Read)) => break,
                 Err(error) => return Err(error),
             };
-            let blob = self.verified_blob(task.compartment, usize::from(position), note.body);
+            let blob = self.verified_blob(note.compartment, usize::from(position), note.body);
             walked.push(kept_answer(id, &blob.map_err(kind_only)?));
         }
         Ok(walked)
@@ -403,7 +403,7 @@ fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
 
 type Taken = (Vec<Vec<Option<Window>>>, Vec<Option<Window>>);
 
-fn cover(asked: Option<Window>, allowance: u64, walked: &[Option<Kept>]) -> Taken {
+fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Option<Kept>]) -> Taken {
     let mut taken = vec![Vec::new(); walked.len()];
     let Some(asked) = asked else {
         let unwindowed =
@@ -420,7 +420,7 @@ fn cover(asked: Option<Window>, allowance: u64, walked: &[Option<Kept>]) -> Take
         Some((position, kept.window?, kept.observed))
     });
     for (position, window, observed) in stated.rev() {
-        let cut = observed.as_millis().saturating_sub(allowance);
+        let cut = observed.as_millis().saturating_sub(allowance_ms);
         let usable = (window.from().as_millis(), cut.min(window.to().as_millis()));
         let mut left = Vec::new();
         for (from, to) in free {
@@ -503,6 +503,7 @@ impl<'a> Blob<'a> {
         line.strip_prefix(word)
     }
 
+    /// `sized` returns `Some(None)` for an absent value and `None` when it cannot parse the field.
     fn sized(&mut self, word: &str) -> Option<Option<&'a str>> {
         let rest = self.0.strip_prefix(word.as_bytes())?;
         if let Some(rest) = rest.strip_prefix(b"none\n") {
