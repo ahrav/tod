@@ -298,8 +298,8 @@ mod conformance {
             Bindings, FILES, Scripted, Staged, lay, load, only, parse, texts,
         };
 
-        struct Inner {
-            provider: Arc<InMemoryRetrieval>,
+        pub(super) struct Inner {
+            pub(super) provider: Arc<InMemoryRetrieval>,
             staged: Staged,
             bindings: Bindings,
         }
@@ -358,7 +358,7 @@ mod conformance {
             }
         }
 
-        type FindRule = fn(&Inner, &Binding, &FindRequest, FindAnswer) -> FindAnswer;
+        pub(super) type FindRule = fn(&Inner, &Binding, &FindRequest, FindAnswer) -> FindAnswer;
 
         type ReadRule = fn(&Inner, &Binding, &ReadRequest, ReadAnswer) -> ReadAnswer;
 
@@ -408,7 +408,7 @@ mod conformance {
             }
         }
 
-        fn wrong(find: FindRule, read: ReadRule) -> Scripted {
+        pub(super) fn wrong(find: FindRule, read: ReadRule) -> Scripted {
             Scripted::wrapped(|provider, staged| {
                 Arc::new(Wrong {
                     inner: Inner::new(provider, staged),
@@ -418,15 +418,25 @@ mod conformance {
             })
         }
 
-        fn finds(_: &Inner, _: &Binding, _: &FindRequest, answer: FindAnswer) -> FindAnswer {
+        pub(super) fn finds(
+            _: &Inner,
+            _: &Binding,
+            _: &FindRequest,
+            answer: FindAnswer,
+        ) -> FindAnswer {
             answer
         }
 
-        fn reads(_: &Inner, _: &Binding, _: &ReadRequest, answer: ReadAnswer) -> ReadAnswer {
+        pub(super) fn reads(
+            _: &Inner,
+            _: &Binding,
+            _: &ReadRequest,
+            answer: ReadAnswer,
+        ) -> ReadAnswer {
             answer
         }
 
-        fn row(rule: Rule, row: &str) -> String {
+        pub(super) fn row(rule: Rule, row: &str) -> String {
             format!("{}: {row}", rule.sentence())
         }
 
@@ -755,16 +765,20 @@ mod conformance {
             );
         }
 
-        #[test]
-        fn suite_refuses_a_binding_scope_keyed_by_the_session_name() {
-            let set = only(FILES[1], Some("two-principals-under-one-session"));
-            let factory = Scripted::wrapped(|provider, staged| {
+        pub(super) fn session_keyed() -> Scripted {
+            Scripted::wrapped(|provider, staged| {
                 let scopes = Mutex::default();
                 Arc::new(SessionKeyed {
                     inner: Inner::new(provider, staged),
                     scopes,
                 })
-            });
+            })
+        }
+
+        #[test]
+        fn suite_refuses_a_binding_scope_keyed_by_the_session_name() {
+            let set = only(FILES[1], Some("two-principals-under-one-session"));
+            let factory = session_keyed();
             refuses(
                 &row(
                     Rule::ScopeOfItsOwn,
@@ -959,6 +973,430 @@ mod conformance {
             refuses("the fixture's contract version is 1", || {
                 drop(conformance(&Scripted::new(), &set))
             });
+        }
+    }
+
+    mod retrieval_controls {
+        use std::sync::Arc;
+
+        use super::refuses;
+        use super::retrieval::{FindRule, finds, reads, row, session_keyed, wrong};
+        use crate::retrieval_set::{FILES, Scripted, only, parse, texts};
+        use tod_core::ports::record_store::PageLimit;
+        use tod_core::ports::retrieval::fixture::Set;
+        use tod_core::ports::retrieval::{
+            BindAnswer, BindRequest, Cover, Declined, Factory, FindAnswer, FindRequest, Found, Hit,
+            InMemoryRetrieval, Logged, MemoryKey, Offer, ReadAnswer, ReadRequest, Refusal, Reply,
+            Retrieval, Revision, Rule, SourceName, Staging, VERSION, conformance,
+        };
+        use tod_core::records::Timestamp;
+
+        /// `planted` returns a `Set` containing only the selected case from `cases/outcomes.json` after replacing
+        /// the selected step member. `place` holds the case's id, a space and the step's id. `plant` holds a
+        /// JSON pointer under the step, `=`, and the JSON value that replaces the member.
+        fn planted(place: &str, plant: &str) -> Set {
+            let (case, at) = place.split_once(' ').expect("a case and a step");
+            let (member, value) = plant.split_once('=').expect("a member and its value");
+            let mut copy = texts();
+            let mut file: serde_json::Value =
+                serde_json::from_str(&copy[1].1).expect("a committed file reads");
+            let cases = file["cases"].as_array_mut().into_iter().flatten();
+            let mut steps = cases
+                .filter(|played| played["id"] == case)
+                .flat_map(|played| played["steps"].as_array_mut())
+                .flatten();
+            let step = steps.find(|step| step["id"] == at);
+            let member = step.and_then(|step| step.pointer_mut(member));
+            *member.expect("the step holds the member") =
+                serde_json::from_str(value).expect("a planted value reads");
+            copy[1].1 = file.to_string();
+            let mut set = parse(&copy).unwrap_or_else(|refusal| panic!("{refusal}"));
+            set.files.truncate(1);
+            set.files[0].1.cases.retain(|played| played.id == case);
+            set
+        }
+
+        fn altered(mut answer: FindAnswer, alter: impl FnOnce(&mut Found)) -> FindAnswer {
+            if let FindAnswer::Found(found) = &mut answer {
+                alter(found);
+            }
+            answer
+        }
+
+        #[test]
+        fn suite_refuses_an_answer_outside_a_general_rule() {
+            let unlimited: FindRule = |inner, binding, request, _| {
+                let mut wide = request.clone();
+                wide.limit = PageLimit::MAX;
+                let reply = inner.provider.find(&wide);
+                let answer = reply.accept(&wide.call, wide.call.deadline, binding);
+                answer.expect("the provider answers the wider Find in time")
+            };
+            let rows: [(&str, &str, &str, FindRule); 10] = [
+                (
+                    "a Find holds at most its limit of hits",
+                    "find-hits f1",
+                    "/find/limit=1",
+                    unlimited,
+                ),
+                (
+                    "a Find holds at most its limit of hits",
+                    "find-hits f2",
+                    "/find/limit=1",
+                    unlimited,
+                ),
+                (
+                    "the hits of a Find are distinct",
+                    "find-hits f1",
+                    "/expect/found/count=3",
+                    |_, _, _, answer| altered(answer, |found| found.hits.extend_from_within(..1)),
+                ),
+                (
+                    "a Find with no hit under whole covers states more false",
+                    "find-empty-is-a-value f1",
+                    "/expect/found/more=true",
+                    |_, _, _, answer| altered(answer, |found| found.more = true),
+                ),
+                (
+                    "every asked source has one cover",
+                    "two-principals-under-one-session f1",
+                    r#"/expect/found/covers={"notes":"whole"}"#,
+                    |_, _, _, answer| altered(answer, |found| drop(found.covers.pop_first())),
+                ),
+                (
+                    "every record hit is a candidate at the version sent",
+                    "bind-for-find-and-no-source f1",
+                    r#"/expect/found/among/1/record/claim="c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1""#,
+                    |_, _, request, answer| {
+                        let stale = Hit::Record(request.candidates[0].key.clone(), 1);
+                        altered(answer, |found| found.hits[1..].fill(stale))
+                    },
+                ),
+                (
+                    "every memory hit is of an asked source",
+                    "bind-for-find-and-no-source f1",
+                    r#"/expect/found/among/1={"memory":{"source":"tod","key":"k","revision":"1"}}"#,
+                    |_, _, _, answer| {
+                        let (key, label) = (MemoryKey::new("k"), Revision::new("1"));
+                        let (key, label) = (key.expect("a key"), label.expect("a revision"));
+                        let hit = Hit::Memory(SourceName::tod(), key, label);
+                        altered(answer, |found| found.hits[1..].fill(hit))
+                    },
+                ),
+                (
+                    "no hit is of a source that is denied or unavailable",
+                    "find-hits f1",
+                    r#"/expect/found/covers/notes="denied""#,
+                    |_, _, request, answer| {
+                        let asked = request.sources[0].clone();
+                        altered(answer, |found| {
+                            drop(found.covers.insert(asked, Cover::Denied))
+                        })
+                    },
+                ),
+                (
+                    "no key, revision, view, source name or binding id holds a fixture's token",
+                    "find-hits f1",
+                    "/expect/found/more=false",
+                    |_, _, request, answer| {
+                        let token = SourceName::new(request.query.as_str()).expect("a name");
+                        altered(answer, |found| {
+                            drop(found.covers.insert(token, Cover::Denied))
+                        })
+                    },
+                ),
+                (
+                    "a reply names its call, its binding and its version, and is read by its deadline",
+                    "find-held-reply f2",
+                    r#"/expect="ended""#,
+                    finds,
+                ),
+            ];
+            for (rule, place, plant, find) in rows {
+                let set = planted(place, plant);
+                let factory = wrong(find, reads);
+                refuses(&format!("{rule}: {} {place}", FILES[1]), || {
+                    drop(conformance(&factory, &set))
+                });
+            }
+        }
+
+        type BindRule = fn(&InMemoryRetrieval, &BindRequest) -> Reply<BindAnswer>;
+
+        struct Binds(Arc<InMemoryRetrieval>, BindRule);
+
+        impl Retrieval for Binds {
+            fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+                (self.1)(&self.0, request)
+            }
+
+            fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+                self.0.find(request)
+            }
+
+            fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+                self.0.read(request)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_bind_answer_outside_a_general_rule() {
+            let rows: [(&str, &str, BindRule); 3] = [
+                (
+                    Rule::BindingStatesTheRequest.sentence(),
+                    "bind-gives-a-binding b1",
+                    |_, request| {
+                        Reply::bind(request.call.id, BindAnswer::Refused(Refusal::Session))
+                    },
+                ),
+                (
+                    "a binding stands within the Bind that asked for it",
+                    "bind-refused-for-the-version b1",
+                    |provider, request| {
+                        let mut offered = request.clone();
+                        offered.versions = [VERSION].into();
+                        provider.bind(&offered)
+                    },
+                ),
+                (
+                    Rule::ScopeOfItsOwn.sentence(),
+                    "bind-after-an-earlier-bind b2",
+                    |_, request| InMemoryRetrieval::default().bind(request),
+                ),
+            ];
+            for (rule, place, bind) in rows {
+                let set = only(FILES[1], place.split(' ').next());
+                let factory = Scripted::wrapped(|provider, _| Arc::new(Binds(provider, bind)));
+                refuses(&format!("{rule}: {} {place}", FILES[1]), || {
+                    drop(conformance(&factory, &set))
+                });
+            }
+        }
+
+        #[test]
+        fn suite_refuses_an_answer_apart_from_a_planted_row() {
+            let rows = [
+                ("find-hits f1", "/expect/found/count=3"),
+                ("find-hits f1", "/expect/found/among=[]"),
+                (
+                    "find-source-in-part f2",
+                    r#"/expect/found/holds/0/memory/key="tone""#,
+                ),
+                ("find-hits f1", "/expect/found/more=true"),
+                ("find-stated-lag f2", "/expect/found/behind=[]"),
+                ("read-content r1", r#"/expect/content/text="x""#),
+                ("read-content r1", r#"/expect/content/revision="2""#),
+                ("read-content r1", r#"/expect/content/provenance="x""#),
+                ("read-content-behind r1", "/expect/content/behind=false"),
+                ("read-changed r2", r#"/expect/changed="1""#),
+                ("read-content r1", r#"/expect="denied""#),
+                ("read-changed r2", r#"/expect={"same_as":"r1"}"#),
+                ("find-hits f1", r#"/expect="ended""#),
+                ("bind-gives-a-binding b1", "/expect/bound/version=2"),
+                ("bind-refused-for-scope b3", r#"/expect={"same_as":"b0"}"#),
+                (
+                    "bind-refused-for-the-version b1",
+                    "/expect/refused_version/accepts=[2]",
+                ),
+                ("bind-gives-a-binding b1", r#"/expect="refused_scope""#),
+                ("find-hits f3", r#"/expect={"dropped":"late"}"#),
+                ("find-hits b2", r#"/bind/operations=["find"]"#),
+                (
+                    "bind-without-an-operation b2",
+                    r#"/expect={"same_as":"b1"}"#,
+                ),
+                ("bind-refused-for-scope b1", r#"/expect="rejected""#),
+                ("bind-unavailable b1", r#"/expect="rejected""#),
+                ("bind-without-an-operation b1", r#"/expect="unavailable""#),
+                ("find-unavailable f2", r#"/expect="ended""#),
+                ("find-ended f2", r#"/expect="rejected""#),
+                (
+                    "find-rejected-with-nothing-to-search f1",
+                    r#"/expect="unavailable""#,
+                ),
+                ("read-unavailable r2", r#"/expect="missing""#),
+                ("read-ended r2", r#"/expect="missing""#),
+                (
+                    "read-rejected-for-an-operation-never-held r1",
+                    r#"/expect="denied""#,
+                ),
+            ];
+            for (place, plant) in rows {
+                let set = planted(place, plant);
+                let at = place.rsplit(' ').next();
+                let step = set.steps().find(|step| Some(step.id.as_str()) == at);
+                let rule = step
+                    .and_then(|step| step.rule)
+                    .expect("a call step names its rule");
+                refuses(&row(rule, &format!("{} {place}", FILES[1])), || {
+                    drop(conformance(&Scripted::new(), &set))
+                });
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_same_as_bind_at_another_version() {
+            let mut set = planted("find-hits b2", "/bind/versions=[1,2]");
+            set.files[0].1.cases[0].steps.truncate(4);
+            let newest: BindRule = |provider, request| {
+                let reply = provider.bind(request);
+                let answer = reply.clone().accept(&request.call, request.call.deadline);
+                let Ok(BindAnswer::Bound(offer)) = answer else {
+                    return reply;
+                };
+                let held = request.take(offer).expect("a binding within its request");
+                let version = request.versions.last().copied().unwrap_or(VERSION);
+                let (id, ends) = (held.id().clone(), held.ends());
+                let (sources, grants) = (held.sources(), held.operations());
+                let again = Offer::new(request, id, version, sources, grants, ends);
+                Reply::bind(
+                    request.call.id,
+                    BindAnswer::Bound(again.expect("an offered version")),
+                )
+            };
+            let factory = Scripted::wrapped(|provider, _| Arc::new(Binds(provider, newest)));
+            refuses(
+                &row(
+                    Rule::AnswerFollowsTheRequest,
+                    "cases/outcomes.json find-hits b2",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
+        }
+
+        #[test]
+        fn suite_refuses_a_session_keyed_scope_that_serves_a_source_never_held() {
+            let mut set = only(FILES[1], Some("two-principals-under-one-session"));
+            set.files[0].1.cases[0].steps.retain(|step| step.id != "f2");
+            let factory = session_keyed();
+            refuses(
+                &row(
+                    Rule::ScopeOfItsOwn,
+                    "cases/outcomes.json two-principals-under-one-session f3",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
+        }
+
+        struct Declines(Scripted, fn(&Staging) -> bool);
+
+        impl Factory for Declines {
+            fn port(&self) -> &dyn Retrieval {
+                self.0.port()
+            }
+
+            fn now(&self) -> Timestamp {
+                self.0.now()
+            }
+
+            fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined> {
+                if (self.1)(staging) {
+                    return Err(Declined);
+                }
+                self.0.stage(staging)
+            }
+
+            fn reset_after_decline(&self) {
+                self.0.reset_after_decline();
+            }
+        }
+
+        #[test]
+        fn suite_names_the_steps_behind_a_declined_fault_and_refuses_a_declined_state() {
+            let set = only(FILES[1], Some("find-source-down"));
+            let factory = Declines(Scripted::new(), |staging| {
+                matches!(staging, Staging::Fault(..))
+            });
+            let unplayed = ["s1", "f2", "s2", "f3"];
+            let unplayed = unplayed.map(|step| format!("{} find-source-down {step}", FILES[1]));
+            assert_eq!(
+                conformance(&factory, &set).not_played,
+                unplayed,
+                "SP-7 row 2: a declined fault leaves its step and the case's later steps unplayed"
+            );
+            let set = only(FILES[1], Some("bind-refused-for-scope"));
+            let factory = Declines(Scripted::new(), |staging| *staging == Staging::Restart);
+            refuses(
+                "cases/outcomes.json bind-refused-for-scope s3: the factory declines a state",
+                || drop(conformance(&factory, &set)),
+            );
+        }
+
+        #[test]
+        fn a_declined_clear_leaves_the_next_case_ready() {
+            use tod_core::ports::retrieval::fixture::Stage;
+
+            for case in ["find-held-reply", "find-unavailable"] {
+                let mut set = only(FILES[1], None);
+                let cases = &mut set.files[0].1.cases;
+                cases.retain(|c| c.id == case || c.id == "read-content");
+                let mut clear = cases[0].steps[2].clone();
+                clear.id = "clear".into();
+                clear.stage = Some(Stage::Clear);
+                cases[0].steps.insert(3, clear);
+                let factory = Declines(Scripted::new(), |s| *s == Staging::ClearFaults);
+                let played = conformance(&factory, &set);
+                assert_eq!(
+                    played.not_played,
+                    ["clear", "f2", "s2", "f3"].map(|id| format!("{} {case} {id}", FILES[1]))
+                );
+                assert!(
+                    played
+                        .calls
+                        .contains(&format!("{} read-content r1", FILES[1]))
+                );
+            }
+        }
+
+        #[test]
+        fn a_declined_clear_lifts_a_source_fault() {
+            use tod_core::ports::retrieval::fixture::Stage;
+
+            let mut set = only(FILES[1], Some("find-source-down"));
+            let steps = &mut set.files[0].1.cases[0].steps;
+            let mut clear = steps[2].clone();
+            (clear.id, clear.stage) = ("clear".into(), Some(Stage::Clear));
+            steps.insert(3, clear);
+            let factory = Declines(Scripted::new(), |s| *s == Staging::ClearFaults);
+            let played = conformance(&factory, &set);
+            assert_eq!(played.not_played.len(), 4, "{:?}", played.not_played);
+            let provider = &factory.0.provider;
+            let log = provider.requests();
+            let (Logged::Bind(bind), Logged::Find(find)) = (&log[0], &log[1]) else {
+                panic!("find-source-down opens with a Bind and a Find")
+            };
+            let offered = provider.bind(bind).accept(&bind.call, bind.call.deadline);
+            let Ok(BindAnswer::Bound(offer)) = offered else {
+                panic!("the provider binds again: {offered:?}")
+            };
+            let binding = bind.take(offer).expect("a binding within its request");
+            let again = FindRequest {
+                binding: binding.id().clone(),
+                ..find.clone()
+            };
+            let reply = provider.find(&again);
+            let answer = reply.accept(&again.call, again.call.deadline, &binding);
+            let whole = matches!(&answer, Ok(FindAnswer::Found(found))
+                if found.covers.values().all(|cover| matches!(cover, Cover::Whole(_))));
+            assert!(whole, "a declined clear leaves no source fault: {answer:?}");
+        }
+
+        #[test]
+        fn suite_reads_a_label_recorded_twice_as_its_newest_revision() {
+            let mut set = planted(
+                "lag-beside-a-hidden-write s1",
+                r#"/stage/record/revision="1""#,
+            );
+            set.files[0].1.cases[0]
+                .steps
+                .retain(|step| matches!(step.id.as_str(), "b1" | "s1" | "s2" | "f1"));
+            refuses(
+                &row(
+                    Rule::LagIsStated,
+                    "cases/outcomes.json lag-beside-a-hidden-write f1",
+                ),
+                || drop(conformance(&Scripted::new(), &set)),
+            );
         }
     }
 

@@ -57,9 +57,14 @@ test needs a provider that can be put into each state a real provider can be in.
 `InMemoryRetrieval` keys every entry by workspace first and judges its access rule by principal. It makes its own
 revisions as a count for each key, so a revision of one key does not move with a write to another key; a provider
 that numbered every write of a store from one count differed from a second world by a revision number alone in 10
-of 12,000 steps of an outside measure, and 0 with a count for each key. It names binding ids from a count over its
-life, states each binding's end as the Bind's deadline plus `InMemoryRetrieval::BINDING_LENGTH_MS`, and ends bindings at `restart`
-alone. Under the stated lag a source answers from its state before the last write that changes what the binding's
+of 12,000 steps of an outside measure, and 0 with a count for each key. A revision text names one content of a key
+for the key's whole life, a delete included: `record` counts every revision the key ever held, so a key recorded
+again behind its `delete` answers `Changed` to a Read that expects the revision from before the delete (the row
+`read-missing-deleted` r5 of `cases/outcomes.json`). This is the reading of RC-12 row 1 that makes a Read under an
+expected revision safe. It names binding ids from a count over its
+life and ends bindings at `restart` alone. Each successful Bind sets its end to the later of the previous binding's
+end and the new deadline plus `InMemoryRetrieval::BINDING_LENGTH_MS`. A shorter request deadline therefore cannot
+move the end backward. Under the stated lag a source answers from its state before the last write that changes what the binding's
 principal reads, and names the view from a count of those writes. The lag serves an earlier revision of a key the
 principal still reads, marked behind, and never serves a key that the principal's current view hides: `State::visible`
 also checks the readers of the key's newest record, so a key that a delete or a record the principal does not read
@@ -80,16 +85,23 @@ sources as asked) and then by key bytes. Under `Part` a source searches the firs
 rounded down, in key order for a memory source and in the order the candidates were sent for `tod`; a part's hits
 are the plain Find's hits at the same limit, with the hits of the other half dropped.
 
+Read still checks the current readers of the key. If a lagged view predates the expected revision and that revision
+is current, Read serves the current content without labeling it as coming from the older view.
+
 ## The suite and its eight wrong adapters
 
 The suite stands in the port's file so that another repository calls the same function. Each case of the set stands
 in workspaces of its own, made from the fixture's ids and the case's place in the set, so one provider serves the
 whole set and the factory seeds each case's records under that case's ids. A factory that cannot lay a fault returns
-`Declined`, and the suite returns the declined step and that case's later steps in `Played::not_played`; no case of this ticket plays a
-declining factory, so a reader of the suite function holds that branch.
+`Declined`, and the suite returns the declined step and that case's later steps in `Played::not_played`; the control
+`suite_names_the_steps_behind_a_declined_fault_and_refuses_a_declined_state` of the controls file plays a declining
+factory. When a decline skips the rest of a case, the factory restores shared availability, faults and held replies
+so the next case starts with a working provider. The suite keeps the binding IDs it has seen across that boundary.
 
-Eight wrong adapters in `crates/tod-core/tests/conformance_controls.rs` each break one rule of the scripted
-provider, and each case passes only where the suite panics with that rule's sentence: a part handed on as the whole;
+`crates/tod-core/tests/conformance_controls.rs` keeps the checks of the suite itself outside the public conformance
+filter. That filter selects `in_memory`, `fixture_refuses_format`, and eight wrong adapters that each
+break one rule of the scripted provider, each of the eight passing only where the suite panics with that rule's
+sentence: a part handed on as the whole;
 a hidden entry that is ranked and displaces a visible one; a hidden key answered `Denied`; the expected revision
 served in place of `Changed`; an outage answered as an empty result; entries keyed without the workspace; a binding's
 scope keyed by the workspace and the session name, so a second Bind replaces the scope that an earlier binding id
