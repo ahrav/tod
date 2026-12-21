@@ -17,8 +17,8 @@ use super::{
     pragma, short, source, spool, unlaid_at, watching,
 };
 use crate::{
-    CLOSED, FILE_FULL, FILE_NAME, HOLD, IntakeSpool, LOG_FULL, MARKED, MAX_FRAMES, OpenError,
-    Share, connect, sidecar,
+    CLOSED, FILE_FULL, FILE_NAME, HOLD, IntakeSpool, LOG_FULL, Lock, MARKED, MAX_FRAMES, OpenError,
+    Owed, Share, connect, sidecar,
 };
 
 const LOWER: &str = "synchronous NORMAL";
@@ -55,6 +55,12 @@ fn level(handle: &IntakeSpool) -> u64 {
     pragma(handle, "synchronous")
 }
 
+fn owned(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
+    let dir = case.spool("spool");
+    let owner = IntakeSpool::create_sole(&dir, Timestamp::from_millis(NOW)).expect("create");
+    (dir, owner)
+}
+
 fn kept(handle: &IntakeSpool) -> Option<u64> {
     let slot = handle
         .connection
@@ -68,10 +74,14 @@ fn kept(handle: &IntakeSpool) -> Option<u64> {
     })
 }
 
-/// `levels` adopts a connection whose authorizer records into the returned `Levels`. After `adopt` returns,
-/// `levels` clears the record and stores `armed`. The authorizer returns the stored answer for the statement that
+/// `recorded` admits a connection whose authorizer records into the returned `Levels`. After `admit_as` returns,
+/// `recorded` clears the record and stores `armed`. The authorizer returns the stored answer for the statement that
 /// `armed` names and `Authorization::Allow` for every other statement.
-fn levels(dir: &Path, armed: Option<(&'static str, Authorization)>) -> (IntakeSpool, Arc<Levels>) {
+fn recorded(
+    dir: &Path,
+    armed: Option<(&'static str, Authorization)>,
+    lock: Lock,
+) -> (IntakeSpool, Arc<Levels>) {
     let levels = Arc::new(Levels::default());
     let seen = Arc::clone(&levels);
     let path = dir.join(FILE_NAME);
@@ -109,18 +119,32 @@ fn levels(dir: &Path, armed: Option<(&'static str, Authorization)>) -> (IntakeSp
         answer
     })
     .expect("connect");
-    let handle = IntakeSpool::adopt(connection, &path, None, None, &File::sync_all)
-        .expect("adopt the connection");
+    let live = File::open(dir).expect("open the spool directory");
+    let mut held = live.try_lock().ok().map(|()| live);
+    let sync = &File::sync_all;
+    let handle = IntakeSpool::admit_as(
+        connection,
+        &path,
+        &mut held,
+        None,
+        sync,
+        lock,
+        Owed::Nothing,
+    )
+    .expect("admit the connection");
     levels.take();
     *levels.armed.lock().expect("the arming's lock") = armed;
     (handle, levels)
 }
 
+fn levels(dir: &Path, armed: Option<(&'static str, Authorization)>) -> (IntakeSpool, Arc<Levels>) {
+    recorded(dir, armed, Lock::Sole)
+}
+
 #[test]
 fn an_ack_that_keeps_its_handle_leaves_the_level_at_full() {
     let mut case = case("kept-level");
-    let (dir, created) = spool(&mut case);
-    drop(created);
+    let (dir, owner) = owned(&mut case);
     let mut handle = short(&dir);
     let name = source("producer");
     for key in ["a", "b"] {
@@ -158,7 +182,7 @@ fn an_ack_that_keeps_its_handle_leaves_the_level_at_full() {
         (Err(full), 2),
         "an acknowledgement that found no room behind the truncating checkpoint leaves the level at FULL"
     );
-    drop(handle);
+    drop((handle, owner));
     case.remove();
 }
 
@@ -278,7 +302,7 @@ fn an_advancing_ack_lowers_the_level_around_its_write_and_sets_full_before_a_che
 #[test]
 fn a_handle_that_a_call_left_lowered_closes_at_its_next_call() {
     let mut case = case("left-lowered");
-    let (_, handle) = spool(&mut case);
+    let (_, handle) = owned(&mut case);
     handle.lowered.store(true, Ordering::Relaxed);
     let name = source("producer");
     let closed = Err(PortError::new(
@@ -310,7 +334,7 @@ fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_st
         let (dir, created) = spool(&mut case);
         created.append(&name, &arrival("a")).expect("append");
         drop(created);
-        let handle = IntakeSpool::open(&dir).expect("open");
+        let handle = IntakeSpool::open_sole(&dir).expect("open");
         handle.lowered.store(true, Ordering::Relaxed);
         let first = match row {
             "append-first" => handle.append(&name, &arrival("b")).map(drop),
@@ -338,7 +362,7 @@ fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_st
 fn a_call_that_unwinds_inside_its_lowered_section_closes_its_handle_at_the_next_call() {
     const CUT: &str = "planted inside the lowered section";
     let mut case = case("unwound-lowered");
-    let (dir, handle) = spool(&mut case);
+    let (dir, handle) = owned(&mut case);
     let name = source("producer");
     let end = handle.append(&name, &arrival("a")).expect("append");
     let log = sidecar(&handle.path, "-wal");
@@ -569,7 +593,7 @@ fn an_ack_found_old_under_the_write_lock_on_a_synced_handle_sets_full_back_or_cl
         let mut case = case(row);
         let (dir, created) = spool(&mut case);
         drop(created);
-        let peer = Arc::new(IntakeSpool::open(&dir).expect("a peer opens"));
+        let peer = Arc::new(IntakeSpool::open_sole(&dir).expect("a peer opens"));
         let (handle, levels) = levels(&dir, armed);
         for key in ["a", "b"] {
             handle.append(&name, &arrival(key)).expect("append");
@@ -617,8 +641,8 @@ fn closed<T>() -> Result<T, PortError> {
 fn pair(case: &mut Scratch) -> (PathBuf, IntakeSpool, IntakeSpool) {
     let (dir, created) = spool(case);
     drop(created);
-    let first = IntakeSpool::open(&dir).expect("the first handle opens");
-    let second = IntakeSpool::open(&dir).expect("the second handle joins");
+    let first = IntakeSpool::open_sole(&dir).expect("the first handle opens");
+    let second = IntakeSpool::open_sole(&dir).expect("the second handle joins");
     (dir, first, second)
 }
 
@@ -801,8 +825,7 @@ fn a_failed_commit_behind_a_lowered_ack_closes_every_handle_of_the_file() {
 #[test]
 fn a_commit_asked_while_another_handle_is_inside_its_failing_checkpoint_answers_behind_the_mark() {
     let mut case = case("marked-gate");
-    let (dir, created) = spool(&mut case);
-    drop(created);
+    let (dir, owner) = owned(&mut case);
     let (start, asked) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (armed, waits) = (Arc::new(AtomicBool::new(false)), Arc::clone(&asked));
     let begun = Arc::clone(&start);
@@ -851,14 +874,14 @@ fn a_commit_asked_while_another_handle_is_inside_its_failing_checkpoint_answers_
         "the lowered acknowledgement answers its committed value, and the append asked inside its section \
          answers behind the mark"
     );
-    drop((first, second));
+    drop((first, second, owner));
     case.remove();
 }
 
 fn denied(case: &mut Scratch, statement: &'static str) -> (IntakeSpool, IntakeSpool, Arc<Levels>) {
     let (dir, created) = spool(case);
     drop(created);
-    let second = IntakeSpool::open(&dir).expect("the second handle opens");
+    let second = IntakeSpool::open_sole(&dir).expect("the second handle opens");
     let (first, levels) = levels(&dir, None);
     lower(&first);
     levels.take();
@@ -1167,7 +1190,7 @@ fn a_refused_write_whose_rollback_fails_beside_the_mark_closes_with_its_checkpoi
             rusqlite::params![ceiling, b"full".as_slice()],
         )
         .expect("raise the source to its ceiling");
-    let mut peer = IntakeSpool::open(&dir).expect("a peer opens");
+    let mut peer = IntakeSpool::open_sole(&dir).expect("a peer opens");
     let name = source("producer");
     for key in ["a", "b"] {
         peer.append(&name, &arrival(key)).expect("append");
@@ -1362,7 +1385,7 @@ fn the_file_s_lowered_is_set_by_a_lowered_commit_alone_and_kept_behind_a_passed_
 fn alone(case: &mut Scratch) -> (PathBuf, IntakeSpool, Vec<u8>) {
     let (dir, created) = spool(case);
     drop(created);
-    let handle = IntakeSpool::open(&dir).expect("the one handle opens");
+    let handle = IntakeSpool::open_sole(&dir).expect("the one handle opens");
     let name = source("producer");
     for key in ["a", "b"] {
         handle.append(&name, &arrival(key)).expect("append");
