@@ -9164,5 +9164,73 @@ mod acceptance {
             let rule = "the answer is charged once";
             assert_eq!(spend_row(observer, other), charged, "{rule}");
         }
+
+        #[test]
+        fn a_left_hold_is_settled_ahead_of_a_gone_call() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "a_left_hold_is_settled_ahead_of_a_gone_call");
+            let policy = priced(&mut draws);
+            let calls = [drawn_bytes(&mut draws, 1, 40)];
+            let input = tool_input(&mut draws);
+            let mut world = World::new();
+            world.set_cap(ROOMY);
+            let task = world.task("gone");
+            let (observer, scope) = (world.rig.observer(), world.rig.scope);
+            let mut first = calling_hand(&world, seed, &policy, &calls);
+            first.start();
+            assert_eq!(turn(first.did(), RequestKind::WakeContext).refused, None);
+            killed_call(&mut first, REQUEST_COMMIT);
+            let (holds, settled) = spend_row(observer, scope);
+            let [hold] = holds[..] else {
+                panic!("the dead turn left one hold: {holds:?}");
+            };
+            assert_eq!(settled, 0, "the dead turn posted nothing");
+            let run = entries_of(&world, task, TraceLabel::Checkpoint)[0].run;
+            let anchor = run_entry_id(run, TraceLabel::Checkpoint, 0).to_bytes();
+            assert_eq!(hold_ids(&world), [anchor], "the dead turn's hold");
+            world.at(world.expiry(task) + 1);
+            let (holder, store, _) = world.second();
+            let lease = holder.claim(task).unwrap();
+            let records = store.records();
+            records.kill_after(records.commits() + 1);
+            let sandbox = world.rig.ports.sandbox();
+            sandbox.fail_next_submit(PortErrorKind::Unavailable);
+            let called = holder.run_tool(&lease, input);
+            let rule = "the call's submit failed";
+            assert_eq!(called, Err(KernelError::Unavailable), "{rule}");
+            assert!(records.killed(), "the kill refused the cancel's commit");
+            let waits = world.waits_of(task);
+            let [wait] = &waits[..] else {
+                panic!("the call's commit stored one wait: {waits:?}");
+            };
+            let job = wait.correlation_id;
+            let live = world.live();
+            let [(_, held)] = &live[..] else {
+                panic!("the task holds one instance: {live:?}");
+            };
+            world.at(lease.expires_at.as_millis() + 1);
+            let rule = "the hold stands behind the gone call";
+            assert_eq!(spend_row(observer, scope), (vec![hold], 0), "{rule}");
+            let compute = HeldFails::over(world.rig.ports.ports().compute);
+            world.compute = Some(compute.clone());
+            let mut fresh = calling_hand(&world, seed, &policy, &[]);
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            let rule = "a failed read of the instances ends the wake";
+            assert_eq!(fresh.did(), PassKind::Ended(EndCause::NotStarted), "{rule}");
+            let rule = "the waking pass read the instances once";
+            assert_eq!(compute.helds(), 1, "{rule}");
+            assert_eq!(world.submitted().len(), 1, "no submit");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
+            assert_eq!(fresh.runner.runs().len(), 0, "no run");
+            let rule = "the ended pass settled the dead turn's request at the hold's amount";
+            assert_eq!(spend_row(observer, scope), (vec![], hold), "{rule}");
+            world.at(world.expiry(task) + 1);
+            fresh.start();
+            let served = shape(&world.submitted()[1..]);
+            let want = [(held.instance, job, Ok(Submitted::New))];
+            assert_eq!(served, want, "the next wake serves the call");
+            let rule = "the next wake charges the hold no second time";
+            assert_eq!(spend_row(observer, scope), (vec![], hold), "{rule}");
+        }
     }
 }
