@@ -5867,6 +5867,62 @@ mod first_use {
     }
 
     #[test]
+    fn a_rollback_mode_file_beside_a_log_whose_header_fails_its_checksum_refuses_each_first_use() {
+        let at = compartment(476);
+        let dir = fresh("a_rollback_mode_file_beside_a_changed_log");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let store = created(&dir, &root, Durability::Full);
+        assert_eq!(store.put(at, STORED), Ok(ContentHash::of(STORED)));
+        drop(store);
+        let path = root.join(crate::hex(at) + ".db");
+        let plain = Connection::open(&path).expect("open the closed file");
+        let mode: String = plain
+            .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("leave the write-ahead log");
+        assert_eq!(mode, "delete", "the file leaves the write-ahead log");
+        plain.close().expect("close the plain connection");
+        let log = sidecar(&path, "-wal");
+        fs::write(&log, [7; 4096]).expect("make a log of 4,096 bytes of 7");
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        let kept = snapshot(&path);
+        assert_eq!(
+            (
+                kept[0].as_ref().map(|file| file[18..20].to_vec()),
+                kept[1].as_deref()
+            ),
+            (Some(vec![1, 1]), Some(&[7; 4096][..])),
+            "a rollback-mode header beside the made log"
+        );
+        let fault = crate::Fault {
+            step: "compare the log with the engine's index",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        for handle in ["the first handle", "the second handle"] {
+            let store = open(&root);
+            let error = store
+                .get(at, &ContentHash::of(STORED))
+                .expect_err("the comparison refuses");
+            assert_eq!(
+                (error.kind(), error.detail(), store.fault()),
+                (PortErrorKind::Unavailable, REFUSED, Some(fault)),
+                "{handle}: the first use answers the comparison's refusal and quarantines the handle"
+            );
+            assert!(
+                snapshot(&path) == kept,
+                "{handle}: the refused first use keeps the file's and the log's bytes"
+            );
+            drop(store);
+            assert!(
+                snapshot(&path) == kept,
+                "{handle}: the handle's drop keeps the file's and the log's bytes"
+            );
+        }
+        dir.finish();
+    }
+
+    #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
         let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
         let mut store = adopted(&peer, |connection| {
@@ -6688,20 +6744,37 @@ mod first_use {
                 "behind the failed read of 64 bytes and the whole header's pass: no sync, the log's time not moved \
                  and its bytes kept"
             );
-            let mut changed = live[..64].to_vec();
-            changed[24] ^= 1;
-            fs::write(&long, &changed).expect("change byte 24 of the log header");
-            writes.set_modified(past).expect("set the log's time");
+            let turned = |at: usize| {
+                let mut head = live[..64].to_vec();
+                head[at] ^= 1;
+                head
+            };
+            let mut zeroed = live[..64].to_vec();
+            zeroed[24..32].fill(0);
+            let changed = turned(24);
             let refusal = (
                 "compare the log with the engine's index",
                 crate::ErrorClass::Other,
                 0,
             );
-            assert_eq!(
-                (outcome(&reads), time(&writes), fs::read(&long).ok()),
-                (Err(Some(refusal)), Some(past), Some(changed.clone())),
-                "a readable descriptor over a changed header: the refusal, the log's time not moved and its bytes kept"
-            );
+            for (leg, header) in [
+                ("a stored checksum of zeros", &zeroed),
+                (
+                    "byte 0 changed, another magic than the engine's",
+                    &turned(0),
+                ),
+                ("byte 16 changed, other salts than the index's", &turned(16)),
+                ("byte 24 changed", &changed),
+            ] {
+                fs::write(&long, header).expect("change the log header");
+                writes.set_modified(past).expect("set the log's time");
+                assert_eq!(
+                    (outcome(&reads), time(&writes), fs::read(&long).ok()),
+                    (Err(Some(refusal)), Some(past), Some(header.clone())),
+                    "a readable descriptor over a changed header, {leg}: the refusal, the log's time not moved and \
+                     its bytes kept"
+                );
+            }
             for (length, answer) in [(32, unread), (31, Ok(()))] {
                 writes.set_len(length).expect("cut the log");
                 writes.set_modified(past).expect("set the log's time");

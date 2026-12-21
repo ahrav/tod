@@ -10373,23 +10373,31 @@ mod directory_sync {
                 (Ok(()), 0),
                 "a readable descriptor over the whole header: a pass, and no sync"
             );
+            let mut zeroed = made;
+            zeroed[24..].fill(0);
             let mut changed = made;
             changed[24] ^= 1;
-            fs::write(log(&dir), changed).expect("change byte 24 of the log header");
             let refusal = Err(OpenError::Failed {
                 step: COMPARE,
                 class: ErrorClass::Other,
                 code: 0,
             });
-            assert_eq!(
-                (
-                    crate::compare(&main, &reads, 4_120, &sync),
-                    syncs.get(),
-                    fs::read(log(&dir)).ok()
-                ),
-                (refusal, 0, Some(changed.to_vec())),
-                "a readable descriptor over a changed header: the refusal, no sync, and the log's bytes kept"
-            );
+            for (leg, header) in [
+                ("a stored checksum of zeros", zeroed),
+                ("byte 24 changed", changed),
+            ] {
+                fs::write(log(&dir), header).expect("change the log header");
+                assert_eq!(
+                    (
+                        crate::compare(&main, &reads, 4_120, &sync),
+                        syncs.get(),
+                        fs::read(log(&dir)).ok()
+                    ),
+                    (refusal.clone(), 0, Some(header.to_vec())),
+                    "a readable descriptor over a changed header, {leg}: the refusal, no sync, and the log's bytes \
+                     kept"
+                );
+            }
             let failed = Err(OpenError::Failed { step, class, code });
             for (length, answer) in [(32, failed), (31, Ok(()))] {
                 file.set_len(length).expect("cut the log");

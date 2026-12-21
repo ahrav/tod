@@ -10498,6 +10498,42 @@ fn a_first_open_of_a_file_in_the_rollback_journal_mode_runs_no_step() {
 }
 
 #[test]
+fn a_first_open_of_a_rollback_mode_file_beside_a_log_whose_header_fails_its_checksum_is_refused_each_time()
+ {
+    let mut case = case("rollback-changed-log");
+    let (dir, created) = spool(&mut case);
+    created
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    drop(created);
+    let switched = other(&dir, Duration::ZERO);
+    let mode: String = switched
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("leave the log's mode");
+    assert_eq!(mode, "delete", "the file takes the rollback journal mode");
+    drop(switched);
+    let log = log_of(&dir);
+    assert!(super::absent(&log), "no log stands");
+    std::fs::write(&log, [7; 4096]).expect("make a log of 4,096 bytes of 7");
+    std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("set 0600");
+    let before = files(&dir);
+    assert_eq!(
+        (&before.0[18..20], &before.1[..]),
+        (&[1, 1][..], &[7; 4096][..]),
+        "a rollback-mode header beside the made log"
+    );
+    for open in ["the first open", "the second open"] {
+        assert_eq!(
+            (IntakeSpool::open(&dir).map(drop), files(&dir)),
+            (Err(REFUSAL), before.clone()),
+            "{open}: the refusal at the comparison, and the spool file and the log keep their bytes"
+        );
+    }
+    case.remove();
+}
+
+#[test]
 fn an_open_under_the_shared_lock_syncs_no_log_that_its_step_finds_empty() {
     let mut case = case("shared-emptied");
     let (dir, _) = two_commits(&mut case, false);
@@ -12866,6 +12902,8 @@ fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_i
     planted[28..32].fill(0x64);
     let mut changed = planted.clone();
     changed[24] ^= 1;
+    let mut zeroed = planted.clone();
+    zeroed[24..32].fill(0);
     std::fs::write(&log, &planted).expect("write a log of one frame");
     let share = super::Share::take(&file).expect("a share of the made file");
     let descriptor = File::options().read(true).write(true).open(&log);
@@ -12911,6 +12949,7 @@ fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_i
     for (bytes, answer, leg) in [
         (planted, Ok(()), "a whole header"),
         (changed, Err(REFUSAL), "byte 24 changed"),
+        (zeroed, Err(REFUSAL), "a stored checksum of zeros"),
     ] {
         std::fs::write(&log, &bytes).expect("write the log");
         drop(positioned());

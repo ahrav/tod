@@ -3088,6 +3088,38 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
 }
 
 #[test]
+fn a_rollback_mode_store_beside_a_log_whose_header_fails_its_checksum_is_refused_at_each_open() {
+    let parent = fresh("rollback-beside-changed-log");
+    let base_dir = parent.join("base");
+    drop(SqliteStore::create(&base_dir, clock()).expect("create"));
+    Connection::open(base_dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA journal_mode = DELETE")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("switch the copy to rollback mode");
+    let base = fs::read(base_dir.join(FILE_NAME)).expect("read the rollback-mode store");
+    assert_eq!(&base[18..20], &[1, 1], "a rollback-mode header");
+    let dir = parent.join("store");
+    let made = vec![7_u8; 4096];
+    store_beside_log(&dir, &base, 0, &made);
+    for open in ["the first open", "the second open"] {
+        assert_eq!(
+            (
+                SqliteStore::open(&dir, clock()).map(drop),
+                store_and_log(&dir)
+            ),
+            (
+                Err(failed("compare the log with the engine's index")),
+                (Some(base.clone()), Some(made.clone()))
+            ),
+            "{open}: the refusal at the comparison, and the store file and the log keep their bytes"
+        );
+    }
+    remove(&parent);
+}
+
+#[test]
 fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call() {
     let mut case = scratch::Scratch::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
