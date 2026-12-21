@@ -14,6 +14,7 @@ use tod_store_sqlite::SqliteStore;
 use crate::desk::{Desk, list, wall, words};
 use crate::link::{Mend, Reading, Socket, Wait};
 use crate::remote::Remote;
+use crate::routed::Routed;
 
 pub struct Scene {
     pub remote: Remote,
@@ -69,12 +70,30 @@ impl Scene {
         wait: Wait,
         mend: Mend,
     ) -> Self {
+        let socket = Socket::new(dir.join("data.sock"), clock, wait, mend);
+        Self::over(
+            program,
+            dir,
+            people,
+            Arc::new(Wired::new(socket, Flaw::None)),
+        )
+    }
+
+    pub fn routed(program: &Path, dir: &Path, people: &[Identity]) -> Self {
+        let routed = Routed::new(dir.join("data.sock"), Arc::new(wall));
+        Self::over(
+            program,
+            dir,
+            people,
+            Arc::new(Wired::new(routed, Flaw::None)),
+        )
+    }
+
+    fn over(program: &Path, dir: &Path, people: &[Identity], port: Arc<dyn Retrieval>) -> Self {
         let remote = Remote::start(program, dir);
         let store = SqliteStore::create(&dir.join("store"), Arc::new(wall));
         let store = Arc::new(store.expect("the directory takes a store"));
         let desk = Desk::new(Some(store), people, 7);
-        let socket = Socket::new(remote.data(), clock, wait, mend);
-        let port: Arc<dyn Retrieval> = Arc::new(Wired::new(socket, Flaw::None));
         let retriever = Retriever::new(Some(port), list());
         retriever.enable();
         Self {
