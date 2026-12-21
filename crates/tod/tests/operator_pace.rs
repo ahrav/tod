@@ -12837,6 +12837,14 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
         "{label}: arm={arm}: the record store's cached bytes ahead: {:?}",
         cached().trim()
     );
+    if arm == "unit" {
+        if manager() {
+            raise_unit(label, root, &side, limit);
+        }
+        case.finish();
+        held.finish();
+        return;
+    }
     if arm == "status" {
         let first = timed_word(root, "status");
         let second = timed_word(root, "status");
@@ -12882,6 +12890,141 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
     );
     case.finish();
     held.finish();
+}
+
+fn raise_unit(label: &str, root: &Path, side: &Side, limit: Duration) {
+    let form = std::env::var("TOD_RAISE_UNIT_FORM").unwrap_or_else(|_| "setting".to_owned());
+    let kill_ms = u128::from(knob("TOD_RAISE_KILL_MS", 0));
+    let kill_by = std::env::var("TOD_RAISE_KILL_BY").unwrap_or_else(|_| "KILL".to_owned());
+    let watch = Duration::from_secs(knob("TOD_START_LIMIT_S", 300));
+    let after = Duration::from_secs(knob("TOD_RAISE_AFTER_S", 8));
+    let health = root.join("var/tod/health.json");
+    let store = data(root).join("records/store.db");
+    let cached = || {
+        let said = said_by(&format!("fincore --noheadings -o RES {}", store.display()));
+        said.trim().to_owned()
+    };
+    let layout = || {
+        let mut head = [0_u8; 64];
+        let read = File::open(&store).and_then(|mut file| file.read_exact(&mut head));
+        read.map(|()| big_word(&head, 60)).ok()
+    };
+    let mut settings: Vec<String> = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .iter()
+    .map(|setting| (*setting).to_owned())
+    .collect();
+    settings.push(format!("TimeoutStartSec={}s", limit.as_secs()));
+    if form == "post" {
+        let script = side.dir.join("wait-healthy");
+        let text = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$MAINPID\" >> '{dir}/post-pids'\nwhile :; do\n  \
+             if grep -q '\"status\":\"healthy\"' '{file}' 2>/dev/null && \
+             grep -q \"\\\"pid\\\":$MAINPID[,}}]\" '{file}' 2>/dev/null; then exit 0; fi\n  \
+             sleep 0.1\ndone\n",
+            dir = side.dir.display(),
+            file = health.display()
+        );
+        fs::write(&script, text).expect("the wait's script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("the script runs");
+        settings.push(format!("ExecStartPost={}", script.display()));
+    }
+    if form == "notify" {
+        settings.push("Type=notify".to_owned());
+    }
+    let read_health = || {
+        let text = fs::read_to_string(&health).unwrap_or_default();
+        let line: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let word = |name: &str| line[name].as_str().unwrap_or("-").to_owned();
+        let pid = line["pid"].as_u64().unwrap_or(0);
+        (format!("{}/{}", word("status"), word("reason")), pid)
+    };
+    let (ahead, layout_ahead, began_ms) = (cached(), layout(), now_ms());
+    let unit = Unit::service("raise", &settings, root, side);
+    let from = Instant::now();
+    let mut seen = Vec::<(u128, String)>::new();
+    let mut mains = Vec::<(u128, String)>::new();
+    let (mut killed, mut checks) = (None::<String>, Vec::<String>::new());
+    let (mut judged, mut since) = (String::new(), Instant::now());
+    let mut up = None::<(u128, Instant)>;
+    while from.elapsed() < watch {
+        let at = from.elapsed().as_millis();
+        let shown = unit.show();
+        let main = shown.get("MainPID").cloned().unwrap_or_default();
+        let runs = !main.is_empty() && main != "0";
+        let (word, pid) = read_health();
+        let ours = runs && pid.to_string() == main;
+        let whose = if ours { "" } else { " of another process" };
+        let line = format!("unit={} health={word}{whose}", state_of(&shown));
+        if seen.last().is_none_or(|last| last.1 != line) {
+            seen.push((at, line));
+        }
+        if runs && mains.last().is_none_or(|last| last.1 != main) {
+            mains.push((at, main.clone()));
+            since = Instant::now();
+        }
+        if kill_ms > 0 && killed.is_none() && at >= kill_ms {
+            let held = cached();
+            let signal = format!("--signal={kill_by}");
+            let (sent, _) = ctl(&["kill", &signal, "--kill-whom=main", &unit.name]);
+            killed = Some(format!(
+                "SIG{kill_by} to the main process {main} at {at} ms sent={sent}; the health file: \
+                 {word}{whose}; cached: {held}"
+            ));
+        }
+        let good = ours && word.starts_with("healthy/");
+        if form == "check" && runs && judged != main && since.elapsed() >= limit {
+            judged.clone_from(&main);
+            if good {
+                checks.push(format!("at {at} ms the check read {word}"));
+            } else {
+                let held = cached();
+                let (sent, _) = ctl(&["restart", "--no-block", &unit.name]);
+                checks.push(format!(
+                    "at {at} ms the check read {word}{whose} for {main} and restarted the unit \
+                     sent={sent}; cached: {held}"
+                ));
+            }
+        }
+        if good {
+            up = up.or(Some((at, Instant::now())));
+        } else {
+            up = None;
+        }
+        if up.is_some_and(|(_, since)| since.elapsed() >= after) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let document = health_through(side).map_or_else(|error| error, |read| read.line());
+    let journal: Vec<String> = unit
+        .journal()
+        .into_iter()
+        .map(|(at, said)| format!("{}: {said}", i128::from(at) - i128::from(began_ms)))
+        .collect();
+    let (state, behind) = (state_of(&unit.show()), cached());
+    println!(
+        "{label}: unit form={form} TimeoutStartSec={limit:?}: cached ahead: {ahead}; layout ahead: \
+         {layout_ahead:?}; healthy at {:?} ms; the main processes by ms: {mains:?}; the unit and the \
+         health file by ms: {seen:#?}; the kill: {killed:?}; the check: {checks:#?}; the journal by \
+         ms: {journal:#?}; the unit at the end: {state}; cached: {behind}; the document: {document}; \
+         the wait's main process ids: {:?}",
+        up.map(|(at, _)| at),
+        side.text("post-pids").split_whitespace().collect::<Vec<_>>()
+    );
+    let stop_ms = unit.stop();
+    drop(unit);
+    println!(
+        "{label}: unit: stopped in {stop_ms} ms; the status on the stopped root: {}; layout behind: \
+         {:?}; the files under data: {:?}",
+        binary(root, &["status"]),
+        layout(),
+        sizes_under(&data(root))
+    );
 }
 
 #[test]
@@ -13018,17 +13161,17 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
     let lone_ahead = Duration::from_secs(knob("TOD_STUCK_LONE_AHEAD_S", 0));
     let lone_limit = Duration::from_secs(knob("TOD_STUCK_LONE_LIMIT_S", 70));
     let lone_gap = Duration::from_secs(knob("TOD_STUCK_LONE_GAP_S", 5));
-    let lone_rows = || {
+    let lone_of = |count: u64, tag: &str| {
         let mut rows = Vec::new();
         std::thread::sleep(lone_ahead);
-        for nth in 0..lone_count {
+        for nth in 0..count {
             let ends = || {
                 side.lives()
                     .iter()
                     .map(|life| life.ends.len())
                     .sum::<usize>()
             };
-            let (before, ahead, id) = (ends(), read(), format!("lone-{nth}"));
+            let (before, ahead, id) = (ends(), read(), format!("{tag}-{nth}"));
             let (sent, began) = (now_ms(), Instant::now());
             let answered = side.call(&post("/v1/intake", &event(&id)));
             let (code, answered_ms) = (answered.map(|(code, _)| code), began.elapsed().as_millis());
@@ -13050,6 +13193,87 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
         }
         rows
     };
+    let lone_rows = || lone_of(lone_count, "lone");
+    let feed_of = |seconds: u64, tag: &str| {
+        let rate = knob("TOD_STUCK_FEED_RATE", 30);
+        let ends_all = || {
+            let lives = side.lives();
+            let mut all: Vec<u64> = lives.iter().flat_map(|life| life.ends.clone()).collect();
+            all.sort_unstable();
+            all
+        };
+        let (began, halt, ahead) = (now_ms(), AtomicBool::new(false), read());
+        let (fed, looks) = std::thread::scope(|scope| {
+            let feeding = scope.spawn(|| feed_tagged(&side, tag, rate, seconds, &halt));
+            let mut looks = Vec::new();
+            while !feeding.is_finished() {
+                let look = health_through(&side).ok();
+                let look = look.map(|read| (read.accepted, read.pending, read.oldest_ms));
+                looks.push(((now_ms() - began) / 1_000, look));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            (feeding.join().expect("the feed ends"), looks)
+        });
+        let count = fed.ids.len();
+        let since = |all: Vec<u64>| -> Vec<u64> {
+            let behind = all.into_iter().filter(|at| *at >= began);
+            behind.collect()
+        };
+        let limit = Duration::from_secs(knob("TOD_STUCK_DRAIN_S", 120));
+        let drained = comes_inside(limit, || since(ends_all()).len() >= count);
+        let drained_ms = now_ms() - began;
+        let (mut taken, ends) = (fed.taken.clone(), since(ends_all()));
+        taken.sort_unstable();
+        let pairs = taken.iter().zip(&ends);
+        let mut waits: Vec<u64> = pairs.map(|(sent, end)| end.saturating_sub(*sent)).collect();
+        let inside = |notes: &Vec<u64>| {
+            let feed = began..=began + seconds * 1_000;
+            notes.iter().filter(|at| feed.contains(at)).count()
+        };
+        let lives = side.lives();
+        let idle: usize = lives.iter().map(|life| inside(&life.waits)).sum();
+        let claims: usize = lives.iter().map(|life| inside(&life.claims)).sum();
+        format!(
+            "{tag}: {rate} new keys a second for {seconds} s: taken={count} refused={} slowest_202_ms={} \
+             gave_up={}; ends behind its start: {}; drained={drained} {drained_ms} ms behind its start; \
+             ms from each 202 to the end of the same rank: {}; inside the feed the loop's waits: {idle}, \
+             its claims: {claims}; the document ahead: {ahead}; (accepted, pending, oldest ms) by s: \
+             {looks:?}; behind: {}",
+            fed.refused.len(),
+            fed.slowest,
+            fed.gave_up,
+            ends.len(),
+            spread(&mut waits),
+            read()
+        )
+    };
+    let watch_to = |until_s: u64| {
+        let (mut rows, mut last) = (Vec::<String>::new(), String::new());
+        let (mut due, mut alerts) = (0_u64, String::new());
+        while from.elapsed().as_secs() < until_s {
+            let at = from.elapsed().as_secs();
+            if at >= due {
+                due = at + 10;
+                let lines = status();
+                let first = lines.iter().find(|line| line.starts_with("alert kind=restarts "));
+                alerts = format!(
+                    "restart_alerts={} first={:?}",
+                    ids_of(&lines).len(),
+                    first.map(|line| line.chars().take(160).collect::<String>())
+                );
+            }
+            let lives = side.lives();
+            let claims: usize = lives.iter().map(|life| life.claims.len()).sum();
+            let line = format!("{} claims={claims} {alerts}", read());
+            if line != last {
+                rows.push(format!("{at} s behind the resume: {line}"));
+                last = line;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        rows
+    };
+    let plan = std::env::var("TOD_STUCK_PLAN").unwrap_or_default();
     let mut early = String::new();
     let lone = if std::env::var_os("TOD_STUCK_REPEAT_FIRST").is_some() {
         let all: Vec<&String> = first.iter().chain(&held_ids).collect();
@@ -13073,6 +13297,26 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
              and the count of restart alerts by s behind it: {seen:?};",
             all.len()
         );
+        rows
+    } else if !plan.is_empty() {
+        let mut rows = Vec::new();
+        for (nth, phase) in plan.split(',').enumerate() {
+            let (kind, size) = phase.split_once(':').unwrap_or((phase, "0"));
+            let size: u64 = size.parse().unwrap_or(0);
+            let at = from.elapsed().as_secs();
+            match kind {
+                "lone" => {
+                    let lone = lone_of(size, &format!("lone{nth}")).into_iter();
+                    rows.extend(lone.map(|row| format!("from {at} s behind the resume: {row}")));
+                }
+                "feed" => {
+                    let fed = feed_of(size, &format!("feed{nth}"));
+                    rows.push(format!("from {at} s behind the resume: {fed}"));
+                }
+                "watch" => rows.extend(watch_to(size)),
+                _ => rows.push(format!("an unknown phase {phase}")),
+            }
+        }
         rows
     } else {
         lone_rows()
