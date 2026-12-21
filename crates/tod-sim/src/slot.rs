@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventId, EventStatus, EvidenceRef, FencingToken, Key,
@@ -13,9 +14,9 @@ use tod_core::records::{
     TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{Kernel, KernelError, PassKind, Worker, WorkerPass};
 
-use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -113,12 +114,29 @@ impl SlotContext {
         self.filled.worker
     }
 
+    pub fn ports(&self) -> Ports {
+        self.filled.ports.clone()
+    }
+
+    pub fn pass(&mut self, due: Vec<CorrelationId>, worker: &mut Worker) -> WorkerPass {
+        let engine = &self.shared.engine;
+        engine.pass(self.slot, PassMark::Start(due));
+        let pass = worker.pass();
+        let started = pass.did == PassKind::Started;
+        engine.pass(self.slot, PassMark::End { started });
+        pass
+    }
+
     pub fn is_dead(&self) -> bool {
         self.filled.gate.is_dead()
     }
 
     pub fn world(&self) -> &World {
         &self.shared.world
+    }
+
+    pub fn shared_world(&self) -> Arc<World> {
+        Arc::clone(&self.shared.world)
     }
 
     pub fn clock(&self) -> Timestamp {

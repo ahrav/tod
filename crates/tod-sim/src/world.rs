@@ -53,6 +53,8 @@ pub struct Judged {
 
 pub struct Filled {
     pub kernel: Kernel,
+    /// `ports` exposes the handles the slot's kernel uses.
+    pub ports: Ports,
     /// The slot's wrapped record store, the one its kernel commits through, for a host's own commit.
     pub store: Arc<dyn RecordStore>,
     pub gate: Arc<Gate>,
@@ -454,9 +456,10 @@ impl World {
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let (ports, gate, worker) = self.wire(slot, offset, engine);
         let store = Arc::clone(&ports.record_store);
-        let kernel = Kernel::new(ports, worker);
+        let kernel = Kernel::new(ports.clone(), worker);
         Filled {
             kernel,
+            ports,
             store,
             gate,
             worker,

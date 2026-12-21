@@ -23,8 +23,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
-    TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
+    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
@@ -33,8 +33,8 @@ use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
-    Reading, SlotId, Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, PassMark,
+    Port, Probe, Reading, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -187,6 +187,14 @@ struct Seat {
     next: usize,
 }
 
+/// `Passing` tracks a slot's kernel worker pass from its start mark to its end mark.
+#[derive(Default)]
+struct Passing {
+    due: Vec<CorrelationId>,
+    timed: Vec<CorrelationId>,
+    failed_read: bool,
+}
+
 /// The engine's state behind its lock.
 struct Core {
     plan: FaultPlan,
@@ -244,6 +252,8 @@ struct Core {
     round: (bool, Option<bool>),
     /// `probed_failures` counts `IntakeHealth` completions whose source cursor still holds a `last_failure` at completion.
     probed_failures: u64,
+    passes: BTreeMap<SlotId, Passing>,
+    pass_calls: [u32; 2],
 }
 
 impl Core {
@@ -519,6 +529,8 @@ fn launch(
         changes: 0,
         round: (false, None),
         probed_failures: 0,
+        passes: BTreeMap::new(),
+        pass_calls: [0; 2],
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -594,7 +606,8 @@ impl Run {
 
     fn phase_bound(&self, core: &Core) -> u32 {
         let tasked = !self.expected.tasks.is_empty();
-        core.intake_cost.bound(self.planned_bound, tasked)
+        let planned = core.intake_cost.bound(self.planned_bound, tasked);
+        planned.saturating_add(core.pass_calls[1])
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -630,13 +643,21 @@ impl Run {
         if core.report.failure.is_some() {
             return true;
         }
-        let detail = if core.spent[0].saturating_add(core.spent[1]) >= RUN_BOUND {
-            format!("the run reached its cap of {RUN_BOUND} port calls across both phases")
+        let passes = core.pass_calls[0].saturating_add(core.pass_calls[1]);
+        let cap = RUN_BOUND.saturating_add(passes);
+        let detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
+            format!("the run reached its cap of {cap} port calls across both phases")
         } else if core.phase == Phase::Liveness
             && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
-            let terms = if self.expected.tasks.is_empty() || intake == 0 {
+            let passes = core.pass_calls[1];
+            let terms = if passes > 0 {
+                let planned = self.planned_bound;
+                format!(
+                    " {planned} planned, {intake} for the intake of its arrivals and {passes} for the seeking rounds and the run starts of its worker's passes,"
+                )
+            } else if self.expected.tasks.is_empty() || intake == 0 {
                 String::new()
             } else {
                 let planned = self.planned_bound;
@@ -1206,7 +1227,7 @@ impl Run {
     }
 
     /// Builds the snapshot of a change, takes it as the run's last, and judges it through `evaluate`.
-    fn judge(&self, fence: Option<Lease>, rules: Rules) {
+    fn judge(&self, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         #[cfg(test)]
         if let Some(judged) = &self.hooks.judged {
             judged.fetch_add(1, Ordering::Relaxed);
@@ -1249,7 +1270,6 @@ impl Run {
                     .any(|&id| absent(id) && after.wait(id).is_some()),
                 _ => false,
             });
-        let fence = fence.map(|lease| (lease.task, lease.token));
         let point = Point::Change {
             before: before.as_deref(),
             after: &after,
@@ -1514,6 +1534,45 @@ impl Engine for Run {
         self.core().sought.get(&slot).map(|sought| sought.fresh)
     }
 
+    fn pass(&self, slot: SlotId, mark: PassMark) {
+        let started = match mark {
+            PassMark::Start(due) => {
+                let pass = Passing {
+                    due,
+                    ..Passing::default()
+                };
+                self.core().passes.insert(slot, pass);
+                return;
+            }
+            PassMark::End { started } => started,
+        };
+        let Some(pass) = self.core().passes.remove(&slot) else {
+            return;
+        };
+        let sources = &self.world.fixture().sources;
+        let refused_head = sources.iter().any(|held| {
+            crate::roles::intake::cursor(&self.world, &held.source)
+                .is_some_and(|cursor| cursor.last_failure.is_some())
+        });
+        let mut core = self.core();
+        if started {
+            let at = core.phase_index();
+            core.pass_calls[at] = core.pass_calls[at].saturating_add(crate::liveness::PER_WAKE);
+        }
+        for id in &pass.due {
+            core.count(witness::DUE);
+            if pass.timed.contains(id) {
+                core.count(if pass.failed_read {
+                    witness::DUE_FAILED_READ
+                } else if refused_head {
+                    witness::DUE_REFUSED_HEAD
+                } else {
+                    witness::DUE_TIMED_OUT
+                });
+            }
+        }
+    }
+
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
         if self.fail_at_bound() {
             return Grant::Crash;
@@ -1670,6 +1729,13 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        if call.method == Method::Read
+            && let Some(pass) = core.passes.get_mut(&slot)
+        {
+            pass.failed_read |= answer.grant != Grant::Proceed;
+            let at = core.phase_index();
+            core.pass_calls[at] = core.pass_calls[at].saturating_add(crate::liveness::PER_SEEK);
+        }
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
         }
@@ -1855,8 +1921,13 @@ impl Engine for Run {
             }
             Self::watch_stale(&mut core, slot, call, outcome);
             let Some(flight) = core.flights.get_mut(&slot) else {
+                let passing = core.passes.contains_key(&slot) && applied;
+                let fence = call.fences.first().copied().filter(|_| passing);
+                if passing {
+                    self.passed(&mut core, slot, call, puts);
+                }
                 drop(core);
-                self.judged(changed, None, Rules::default());
+                self.judged(changed, fence, Rules::default());
                 return;
             };
             flight.has_applied |= applied;
@@ -1960,7 +2031,7 @@ impl Engine for Run {
                 }
                 _ => {}
             }
-            (mark.lease, rules)
+            (mark.lease.map(|lease| (lease.task, lease.token)), rules)
         };
         self.judged(changed, fence, rules);
     }
@@ -2114,9 +2185,32 @@ impl Engine for Run {
 }
 
 impl Run {
-    fn judged(&self, changed: bool, fence: Option<Lease>, rules: Rules) {
+    fn judged(&self, changed: bool, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         if changed && self.oracle == Oracle::On {
             self.judge(fence, rules);
+        }
+    }
+
+    /// For a task in `call.tasks`, an applied pass commit records a start only if exactly one event in `puts`
+    /// names the task and `core.paths.starts` has no entry for it.
+    fn passed(&self, core: &mut Core, slot: SlotId, call: &Call, puts: &[Key]) {
+        let bound = |key: &Key| match self.world.read(key) {
+            Some(Record::Event(event)) => event.task.map(|task| (task, event.id)),
+            _ => None,
+        };
+        let bound: Vec<(TaskId, EventId)> = puts.iter().filter_map(bound).collect();
+        for put in &call.tasks {
+            let mut events = bound.iter().filter(|(task, _)| *task == put.id);
+            if let (Some((_, event)), None) = (events.next(), events.next()) {
+                core.paths.starts.entry(put.id).or_insert(*event);
+            }
+        }
+        let timed = call
+            .waits
+            .iter()
+            .filter(|put| put.state == WaitState::TimedOut);
+        if let Some(pass) = core.passes.get_mut(&slot) {
+            pass.timed.extend(timed.map(|put| put.id));
         }
     }
 
