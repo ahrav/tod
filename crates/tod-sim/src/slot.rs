@@ -9,7 +9,7 @@ use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Vers
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventId, EventStatus, EvidenceRef, Key, Link, Origin,
-    Scope, ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -735,6 +735,75 @@ pub fn admitted(mark: &Mark, after: &Snapshot) -> Tally {
         }
         _ => rule(NAME, false),
     }
+}
+
+/// `wakes` returns the expected task row after one of its waits settles.
+#[must_use]
+pub fn wakes(task: &Task) -> Task {
+    let mut woke = task.clone();
+    match task.state {
+        TaskState::Waiting => woke.state = TaskState::Pending,
+        TaskState::Running => woke.woken = true,
+        _ => {}
+    }
+    woke
+}
+
+/// Each wait that moves from `Open` in `before` to `Completed` or `TimedOut` in `after` counts one `woke`
+/// premise. Clause `woke.task` fails at the wait's task where its row in `after` differs from `wakes` of its row
+/// in `before`. Clause `woke.put` fails at each task row whose store version differs between the two, unless
+/// that row is the wait's task and `wakes` changes it.
+#[must_use]
+pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
+    const NAME: &str = "woke";
+    let settled = |id| {
+        let state = after.wait(id).map(|wait| wait.state);
+        matches!(state, Some(WaitState::Completed | WaitState::TimedOut))
+    };
+    let tasks: Vec<TaskId> = before
+        .waits()
+        .filter(|wait| wait.state == WaitState::Open && settled(wait.correlation_id))
+        .map(|wait| wait.task)
+        .collect();
+    let count = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
+    let premises = BTreeMap::from([(NAME, count)]);
+    let mut tally = Tally::new(Vec::new(), premises, BTreeMap::new());
+    if tasks.is_empty() {
+        return tally;
+    }
+    let version = |at: &Snapshot, key: &Key| at.records().get(key).map(Versioned::version);
+    let keys = before.records().keys().chain(after.records().keys());
+    let moved: BTreeSet<TaskId> = keys
+        .filter_map(|key| match key {
+            Key::Task(id) if version(before, key) != version(after, key) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    for task in tasks {
+        let row = before.task(task);
+        if row.map(wakes).as_ref() != after.task(task) {
+            fail(&mut tally, NAME, "woke.task", Key::Task(task));
+        }
+        for &id in &moved {
+            let wakes_it = id == task && row.is_some_and(|row| wakes(row) != *row);
+            if !wakes_it {
+                fail(&mut tally, NAME, "woke.put", Key::Task(id));
+            }
+        }
+    }
+    tally
+}
+
+#[must_use]
+pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
+    const NAME: &str = "finished";
+    let mut tally = rule(NAME, true);
+    if let Some(lease) = &mark.lease
+        && window.is_some_and(|window| !window.passed)
+    {
+        fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
+    }
+    tally
 }
 
 fn settles(
@@ -2480,6 +2549,125 @@ mod tests {
                 };
                 let tally = registration(&other, &start, &open);
                 assert_eq!(tally.premise_count("registration"), 0);
+            }
+        }
+
+        #[test]
+        fn woke_fails_a_task_that_a_settlement_leaves_asleep_and_a_put_that_wakes_no_task() {
+            use tod_core::records::TaskState::{Done, Pending, Running, Waiting};
+
+            use super::super::woke;
+            let other = TaskId::mint(START, 30).expect("a time inside the id range");
+            let row = |id, state, woken| {
+                let mut held = Task::new(id, Serves::Goal, scope(), home(), START);
+                (held.state, held.woken) = (state, woken);
+                held
+            };
+            let at = |state: WaitState, rows: [(&Task, u64); 2], version: u64| {
+                let rows = rows.map(|(held, at)| Versioned::new(Record::Task(held.clone()), at));
+                let stored = Versioned::new(Record::Wait(wait(state)), version);
+                Snapshot::new(
+                    START,
+                    rows.into_iter().chain([stored]),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+            let bystander = row(other, Pending, false);
+            let before = |held: &Task| at(WaitState::Open, [(held, 1), (&bystander, 1)], 1);
+            let woken = [
+                (row(task(), Waiting, false), row(task(), Pending, false)),
+                (row(task(), Running, false), row(task(), Running, true)),
+            ];
+            let (judged, moved) = (
+                Concern::Key(Key::Task(task())),
+                Concern::Key(Key::Task(other)),
+            );
+            for (asleep, awake) in woken {
+                for settled in [WaitState::Completed, WaitState::TimedOut] {
+                    let tally = woke(
+                        &before(&asleep),
+                        &at(settled, [(&awake, 2), (&bystander, 1)], 2),
+                    );
+                    assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 1));
+                    let left = woke(
+                        &before(&asleep),
+                        &at(settled, [(&asleep, 1), (&bystander, 1)], 2),
+                    );
+                    assert_eq!(concerns(&left), [("woke.task", judged.clone())]);
+                    let wide = woke(
+                        &before(&asleep),
+                        &at(settled, [(&awake, 2), (&bystander, 2)], 2),
+                    );
+                    assert_eq!(concerns(&wide), [("woke.put", moved.clone())]);
+                }
+            }
+            for held in [
+                row(task(), Pending, false),
+                row(task(), Running, true),
+                row(task(), Done, false),
+            ] {
+                let settled = WaitState::Completed;
+                let unmoved = woke(
+                    &before(&held),
+                    &at(settled, [(&held, 1), (&bystander, 1)], 2),
+                );
+                assert_eq!((concerns(&unmoved), unmoved.premises["woke"]), (vec![], 1));
+                let put = woke(
+                    &before(&held),
+                    &at(settled, [(&held, 2), (&bystander, 1)], 2),
+                );
+                assert_eq!(concerns(&put), [("woke.put", judged.clone())]);
+            }
+            let asleep = row(task(), Waiting, false);
+            let stored = at(WaitState::Completed, [(&asleep, 1), (&bystander, 1)], 1);
+            for (from, to) in [
+                (
+                    before(&asleep),
+                    at(WaitState::Open, [(&asleep, 2), (&bystander, 2)], 1),
+                ),
+                (
+                    before(&asleep),
+                    at(WaitState::Cancelled, [(&asleep, 2), (&bystander, 1)], 2),
+                ),
+                (
+                    stored,
+                    at(WaitState::Completed, [(&asleep, 1), (&bystander, 1)], 2),
+                ),
+            ] {
+                let tally = woke(&from, &to);
+                assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 0));
+            }
+        }
+
+        #[test]
+        fn finished_fails_a_finishing_commit_whose_window_never_passed() {
+            use super::super::finished;
+            use crate::ports::Window;
+            let verb = Verb::CommitStep {
+                then: super::StepEnd::Finish,
+                handled: Vec::new(),
+                waits: Vec::new(),
+                destinations: Vec::new(),
+            };
+            let lease = Some(Lease::new(task(), FencingToken::INITIAL, START));
+            let mark = Mark {
+                slot: SlotId(0),
+                verb,
+                lease,
+            };
+            let refused = Some(Window {
+                passed: false,
+                refused: true,
+            });
+            let passed = Some(Window {
+                passed: true,
+                refused: true,
+            });
+            let unproven = ("admitted.finish", Concern::Key(Key::Task(task())));
+            for (window, failed) in [(passed, vec![]), (refused, vec![unproven]), (None, vec![])] {
+                let tally = finished(&mark, window);
+                assert_eq!((concerns(&tally), tally.premises["finished"]), (failed, 1));
             }
         }
     }

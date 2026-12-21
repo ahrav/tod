@@ -2,7 +2,8 @@
 //! the oracle after each change and the fault phase.
 //!
 //! One thread runs a run. The engine holds its lock for one decision or one record, and releases it before a
-//! role step, an adapter call, a snapshot or a predicate. A slot on the stack stands outside the slot table, and
+//! role step, an adapter call, a snapshot or a predicate of the oracle. A slot on the stack stands outside the
+//! slot table, and
 //! only table entries take a step or a refill. The engine reads a stacked slot's verb and lease from its own
 //! state, recorded at the verb's start mark and cleared at its end mark.
 
@@ -42,8 +43,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, grounds,
-    opens, registration,
+    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
+    grounds, opens, registration, woke,
 };
 use crate::world::World;
 
@@ -262,6 +263,12 @@ impl Core {
 
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
+    }
+
+    fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+        let held = self.windows.get(&slot)?;
+        let held = held.iter().find(|held| held.ground.stage() == stage)?;
+        Some(held.window)
     }
 }
 
@@ -1188,19 +1195,17 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
-        let (before, ordinal, paths, mut open) = {
+        let (before, ordinal, paths, window) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            let open = std::mem::take(&mut core.windows);
-            (before, core.snapshots, core.paths.clone(), open)
+            for held in core.windows.values_mut().flatten() {
+                held.take(&after);
+            }
+            let finishing = rules.finished.as_ref();
+            let window = finishing.and_then(|mark| core.window(mark.slot, Stage::Protected));
+            (before, core.snapshots, core.paths.clone(), window)
         };
-        for held in open.values_mut().flatten() {
-            held.take(&after);
-        }
-        if !open.is_empty() {
-            self.core().windows = open;
-        }
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
         let registration = rules
@@ -1226,6 +1231,12 @@ impl Run {
         let (_, mut tally) = point_tally(&point);
         if let Some(mark) = &rules.admitted {
             tally = tally.join(admitted(mark, &after));
+        }
+        if let Some(before) = before.as_deref() {
+            tally = tally.join(woke(before, &after));
+        }
+        if let Some(mark) = &rules.finished {
+            tally = tally.join(finished(mark, window));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1377,11 +1388,13 @@ impl Run {
 /// applies to the commit that creates such a wait.
 /// `admitted` holds a `Dispatch(id)` mark whose applied call puts operation `id` with state `Dispatched`, or a
 /// `Bind` mark whose applied call puts a task.
+/// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
+    finished: Option<Mark>,
 }
 
 #[derive(Debug)]
@@ -1411,10 +1424,7 @@ impl Held {
 
 impl Engine for Run {
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
-        let core = self.core();
-        let held = core.windows.get(&slot)?;
-        let held = held.iter().find(|held| held.ground.stage() == stage)?;
-        Some(held.window)
+        self.core().window(slot, stage)
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
@@ -1844,6 +1854,7 @@ impl Engine for Run {
                     let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
                     let done = task.is_some_and(|task| puts.contains(&task));
                     if done && self.world.judged().is_some() {
+                        rules.finished = Some(mark.clone());
                         let entries = call.fences.len() + call.checks.len() + puts.len();
                         let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));
                         if call.checks.iter().any(counted) {
