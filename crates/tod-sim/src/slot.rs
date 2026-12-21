@@ -1740,8 +1740,14 @@ mod tests {
                 },
                 ..step_mark(&[])
             };
-            let unchained = of(&finish(Vec::new(), Vec::new()));
-            assert_eq!(unchained[0], Ground::Unproven(task()));
+            let unchained = [
+                Ground::Unproven(task()),
+                Ground::TooLarge {
+                    scope: None,
+                    least: 63,
+                },
+            ];
+            assert_eq!(of(&finish(Vec::new(), Vec::new())), unchained);
             assert_eq!(unchained[1].stage(), crate::ports::Stage::Size);
             assert!(!unchained[1].holds(&held));
             let marks = [mark.clone(), bind.clone(), step_mark(&[])];
@@ -1869,6 +1875,112 @@ mod tests {
             assert!(
                 !size[0].holds(&snapshot(rows)),
                 "64 when the first completion is listed"
+            );
+        }
+
+        #[test]
+        fn the_ground_of_a_finish_that_names_waits_counts_the_rows_its_commit_puts_in_each_state() {
+            let other = TaskId::mint(START, 26).expect("a time inside the id range");
+            let events: Vec<_> = (0..63).map(|n| event(n, &format!("e{n}"))).collect();
+            let rows = |serves: Serves, extra: Vec<Record>| {
+                let held = Task::new(task(), serves, scope(), home(), START);
+                let scopes = [granting(scope()), granting(root())].map(Record::Scope);
+                let stored = events.iter().cloned().map(Record::Event);
+                let rows = [Record::Task(held)].into_iter().chain(scopes);
+                snapshot(rows.chain(stored).chain(extra).collect())
+            };
+            let chained = |extra| rows(Serves::Finding(finding()), extra);
+            let lease = step_mark(&[]).lease;
+            let ground = |handled: usize| {
+                let verb = Verb::CommitStep {
+                    then: super::StepEnd::Finish,
+                    handled: events[..handled].iter().map(|event| event.id).collect(),
+                    waits: vec![correlation()],
+                    destinations: Vec::new(),
+                };
+                let [size] = <[Ground; 1]>::try_from(grounds(
+                    &verb,
+                    lease.as_ref(),
+                    &chained(Vec::new()),
+                    false,
+                ))
+                .expect("one ground of a finish that names a wait");
+                assert_eq!(size.stage(), crate::ports::Stage::Size);
+                size
+            };
+            let stored = |state, owner| {
+                let mut wait = wait(state);
+                wait.task = owner;
+                vec![Record::Wait(wait)]
+            };
+            let settled = || stored(WaitState::Completed, task());
+            assert!(
+                ground(61).holds(&chained(settled())),
+                "63 entries and 2 scopes"
+            );
+            assert!(
+                !ground(60).holds(&chained(settled())),
+                "62 entries and 2 scopes"
+            );
+            let open = chained(stored(WaitState::Open, task()));
+            assert!(!ground(61).holds(&open), "an open wait of the task");
+            let foreign = chained(stored(WaitState::Open, other));
+            assert!(ground(61).holds(&foreign), "an open wait of another task");
+            let completion = |edit: fn(&mut Event)| {
+                let mut event = event(100, "completion");
+                event.task = None;
+                event.correlation_id = Some(correlation());
+                edit(&mut event);
+                vec![Record::Event(event)]
+            };
+            let unlisted = || chained(completion(|_| ()));
+            assert!(
+                ground(59).holds(&unlisted()),
+                "a new wait and its completion"
+            );
+            assert!(!ground(58).holds(&unlisted()), "one entry under the bound");
+            let own = chained(completion(|event| event.task = Some(task())));
+            assert!(ground(59).holds(&own), "a completion bound to the task");
+            assert!(!ground(59).holds(&chained(Vec::new())), "no completion");
+            let apart = |event: &mut Event| event.compartment = CompartmentId::of(root());
+            assert!(
+                !ground(59).holds(&chained(completion(apart))),
+                "a completion of another compartment"
+            );
+            let bound: fn(&mut Event) = |event| {
+                event.task = Some(TaskId::mint(START, 26).expect("a time inside the id range"));
+            };
+            assert!(
+                !ground(59).holds(&chained(completion(bound))),
+                "a completion bound to another task"
+            );
+            let handled = |event: &mut Event| event.status = EventStatus::Handled;
+            assert!(
+                !ground(59).holds(&chained(completion(handled))),
+                "a handled event of the correlation"
+            );
+            assert!(ground(63).holds(&unlisted()), "67 entries");
+            let serving_a_goal = |extra| rows(Serves::Goal, extra);
+            assert!(
+                !ground(62).holds(&serving_a_goal(settled())),
+                "64 entries of a task that serves no finding"
+            );
+            assert!(
+                ground(63).holds(&serving_a_goal(settled())),
+                "65 entries of a task that serves no finding"
+            );
+            let absent = {
+                let held = chained(settled());
+                let rows = held.records().values().map(Versioned::record);
+                snapshot(
+                    rows.filter(|row| row.key() != Key::Task(task()))
+                        .cloned()
+                        .collect(),
+                )
+            };
+            assert!(
+                !ground(63).holds(&absent),
+                "a state that holds no row of the task"
             );
         }
 
