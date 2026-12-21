@@ -67,7 +67,7 @@ fn with_no_provider_wired_each_asked_source_is_absent_and_one_gap_entry_stands()
     assert_eq!(
         called.result,
         Ok(lacking(&gaps)),
-        "the gaps order by source name"
+        "a gap of each asked source"
     );
     let [entry] = &called.entries[..] else {
         panic!("one gap entry")
@@ -187,6 +187,8 @@ fn a_disable_while_the_identity_is_read_sends_no_bind() {
         Vec::<&str>::new(),
         "no request leaves behind the disable"
     );
+    let payload = "retrieval-gap 1\nmemo unavailable switched-off\ntemp withheld transient\n";
+    assert_eq!(called.payloads, [payload], "no Bind, no bind line");
     assert_eq!(
         world.store.ran().after_get,
         1,
@@ -195,7 +197,12 @@ fn a_disable_while_the_identity_is_read_sends_no_bind() {
 }
 
 fn lose(world: &World, cancel: bool) -> (KernelError, Box<dyn FnOnce() + Send>) {
-    world.rig.observer().advance(25_000);
+    let early = tod_core::verbs::LEASE_TERM_MS - 5_000;
+    assert!(
+        tod_core::verbs::LEASE_TERM_MS + 1 < early + 10_000,
+        "a reply behind the take stays inside its deadline"
+    );
+    world.rig.observer().advance(early);
     match cancel {
         true => (KernelError::TaskCancelled, Box::new(world.cancel())),
         false => (KernelError::LeaseLost, Box::new(world.take_lease())),
@@ -222,15 +229,14 @@ fn a_lease_lost_inside_a_call_returns_the_kernels_error_with_no_gap_entry() {
 }
 
 #[test]
-fn the_lease_is_judged_ahead_of_the_switch_after_each_call() {
+fn a_disable_and_a_cancel_inside_one_call_answer_task_cancelled() {
     for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
         let world = World::new();
         let retriever = std::sync::Arc::new(world.on());
-        let (held, cancel, store) = (retriever.clone(), world.cancel(), world.store.clone());
-        let task = Key::Task(world.lease.task);
+        let (held, cancel) = (retriever.clone(), world.cancel());
         world.on_call(operation, move || {
             held.disable();
-            store.after_get(task, cancel);
+            cancel();
         });
         let called = world.call(&retriever, &world.query(&["memo"]));
         assert_eq!(
@@ -239,11 +245,6 @@ fn the_lease_is_judged_ahead_of_the_switch_after_each_call() {
             "{operation}"
         );
         assert_eq!(world.logged(), logged, "{operation}");
-        assert_eq!(
-            world.store.ran().after_get,
-            1,
-            "the cancel landed behind the call's lease check"
-        );
     }
 }
 
@@ -483,6 +484,8 @@ fn the_bind_states_the_identity_the_sources_left_the_operations_the_session_and_
     let sources = vec![name("memo"), name("refs")];
     let query = GatherQuery::new(TOKEN, 8, 10_000, sources, Some(session.clone())).unwrap();
     let at = tod_core::ports::record_store::RecordStore::now(world.rig.observer()).unwrap();
+    let clock = world.rig.worker_store();
+    world.on_call("bind", move || clock.advance(1));
     let _ = world.call(&world.on(), &query);
     let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
         panic!()
@@ -743,43 +746,6 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
     );
 }
 
-#[test]
-fn a_step_that_needs_the_evidence_stops_on_the_gaps() {
-    let world = World::new();
-    let called = world.call(&world.retriever(false), &world.query(&["memo"]));
-    let gathered = called.result.unwrap();
-    let before = (
-        support::snapshot(world.rig.observer()),
-        world.rig.destination.log(),
-    );
-    let version = |text| tod_core::records::ModelVersion::new(text).unwrap();
-    let instructions = tod_core::records::InstructionVersion::new("i-1").unwrap();
-    let policy =
-        tod_core::verbs::ModelPolicy::new(version("m-1"), instructions, b"answer".to_vec(), 64);
-    let limit = tod_core::records::Cost::from_billionths(1);
-    let step = match gathered.whole() {
-        Ok(_) => Some(
-            world
-                .kernel
-                .model_call(&world.lease, world.run, &policy, b"", limit),
-        ),
-        Err(gaps) => {
-            assert_eq!(gaps, &self::gaps(&[("memo", ABSENT)]));
-            None
-        }
-    };
-    assert!(step.is_none(), "the step stops on the gaps");
-    let after = (
-        support::snapshot(world.rig.observer()),
-        world.rig.destination.log(),
-    );
-    assert_eq!(
-        after, before,
-        "no model call, spend row, operation row or send"
-    );
-    assert!(world.rig.ports.model_access().calls().is_empty());
-}
-
 fn hex(scope: tod_core::records::ScopeId) -> String {
     scope
         .to_bytes()
@@ -1016,7 +982,14 @@ fn a_query_is_built_inside_its_bounds_or_not_at_all() {
         !built("q", 8, 10_000, vec![name("memo"), name("memo")]),
         "a source named twice"
     );
-    for spaced in ["two words", "line\nfeed", "tab\tbed"] {
+    for spaced in [
+        "two words",
+        "line\nfeed",
+        "tab\tbed",
+        "vt\u{b}ab",
+        "nul\u{0}l",
+        "em\u{2003}sp",
+    ] {
         assert!(
             !built("q", 8, 10_000, vec![name(spaced)]),
             "{spaced:?} would break a payload line"

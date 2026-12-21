@@ -40,6 +40,12 @@ answer (`LeaseLost` or `TaskCancelled`), no result and no gap entry. Each check 
 the Find carry no fencing token, so a lease lost after the last check and before a request still sends that
 request, and the kernel's fence stands at the caller's later model call.
 
+The companion's step 4.7 orders the judgments behind a provider call: "After the call returns, in this order: the
+lease (its error is returned), the switch (off drops the reply with the reason switched off), `accept` (a drop
+gives the reason dropped)". The code judges them in that order. Once the lease is judged ahead of every result, a
+disable and a cancel that both land inside one provider call answer `TaskCancelled` whichever of the two is
+judged first, so that call's answer does not show the order; CN-4 row 5 holds that answer.
+
 ## The query and the result
 
 `GatherQuery::new` gives a query only for a text of 1 to 4,096 bytes, a limit of 1 to 64, a deadline length of 1

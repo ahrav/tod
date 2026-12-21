@@ -86,7 +86,7 @@ pub struct GatherQuery {
 impl GatherQuery {
     /// `new` returns `Some` when `Query::new` accepts `text`, `PageLimit::new` accepts `limit`, `deadline_ms`
     /// lies in `1..=LEASE_TERM_MS / 3`, and `sources` is nonempty with each name once, none `tod` and none
-    /// holding ASCII whitespace.
+    /// holding a whitespace or control character.
     #[must_use]
     pub fn new(
         text: &str,
@@ -96,12 +96,9 @@ impl GatherQuery {
         session: Option<SessionName>,
     ) -> Option<Self> {
         let mut names = BTreeSet::from([SourceName::tod()]);
-        let plain =
-            |name: &SourceName| !name.as_str().bytes().any(|byte| byte.is_ascii_whitespace());
-        let named = !sources.is_empty()
-            && sources
-                .iter()
-                .all(|name| plain(name) && names.insert(name.clone()));
+        let fits =
+            |name: &SourceName| !name.as_str().contains(spaced) && names.insert(name.clone());
+        let named = !sources.is_empty() && sources.iter().all(fits);
         let timed = (1..=LEASE_TERM_MS / 3).contains(&deadline_ms);
         let (text, limit) = (Query::new(text).ok()?, PageLimit::new(limit)?);
         (named && timed).then_some(Self {
@@ -112,6 +109,10 @@ impl GatherQuery {
             session,
         })
     }
+}
+
+const fn spaced(c: char) -> bool {
+    c.is_whitespace() || c.is_control()
 }
 
 #[must_use]
@@ -152,7 +153,7 @@ struct Out {
 }
 
 impl Out {
-    fn stop<'a>(
+    fn put<'a>(
         &mut self,
         sources: impl IntoIterator<Item = &'a SourceName>,
         kind: GapKind,
@@ -230,12 +231,12 @@ impl Retriever {
     ) -> Result<(), KernelError> {
         let asked = &query.sources;
         let provider = match (&self.provider, self.on()) {
-            (None, _) => return out.stop(asked, GapKind::Unavailable(Reason::Absent)),
-            (Some(_), false) => return out.stop(asked, GapKind::Unavailable(Reason::SwitchedOff)),
+            (None, _) => return out.put(asked, GapKind::Unavailable(Reason::Absent)),
+            (Some(_), false) => return out.put(asked, GapKind::Unavailable(Reason::SwitchedOff)),
             (Some(provider), true) => provider,
         };
         let Some(identity) = home_identity(kernel, lease.task)? else {
-            return out.stop(asked, GapKind::Denied);
+            return out.put(asked, GapKind::Denied);
         };
         let mut left = BTreeSet::new();
         for source in asked {
@@ -247,21 +248,21 @@ impl Retriever {
                     continue;
                 }
             };
-            out.stop([source], kind)?;
+            out.put([source], kind)?;
         }
         if left.is_empty() {
             return Ok(());
         }
         kernel.running(lease)?;
         if !self.on() {
-            return out.stop(&left, GapKind::Unavailable(Reason::SwitchedOff));
+            return out.put(&left, GapKind::Unavailable(Reason::SwitchedOff));
         }
         let durable = left
             .iter()
             .any(|source| self.list[source] == Retention::Durable);
         let read = durable.then_some(Operation::Read);
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
-            return out.stop(&left, GapKind::Rejected);
+            return out.put(&left, GapKind::Rejected);
         };
         let request = BindRequest {
             call: Call { id, deadline },
@@ -277,20 +278,20 @@ impl Retriever {
         let offer = match self.judged(kernel, lease, accept)? {
             Ok(BindAnswer::Bound(offer)) => offer,
             Ok(BindAnswer::Refused(refusal)) => {
-                return out.stop(&request.sources, refused(&refusal));
+                return out.put(&request.sources, refused(&refusal));
             }
-            Err(reason) => return out.stop(&request.sources, GapKind::Unavailable(reason)),
+            Err(reason) => return out.put(&request.sources, GapKind::Unavailable(reason)),
         };
         let Some(binding) = request.take(offer) else {
-            return out.stop(&request.sources, GapKind::Unavailable(Reason::Dropped));
+            return out.put(&request.sources, GapKind::Unavailable(Reason::Dropped));
         };
         let granted = binding.sources();
-        out.stop(request.sources.difference(granted), GapKind::Denied)?;
+        out.put(request.sources.difference(granted), GapKind::Denied)?;
         if granted.is_empty() {
             return Ok(());
         }
         let Ok(id) = kernel.mint(CorrelationId::mint) else {
-            return out.stop(granted, GapKind::Rejected);
+            return out.put(granted, GapKind::Rejected);
         };
         let request = FindRequest {
             call: Call { id, deadline },
@@ -309,7 +310,7 @@ impl Retriever {
             Ok(FindAnswer::Rejected) => GapKind::Rejected,
             Err(reason) => GapKind::Unavailable(reason),
         };
-        out.stop(&request.sources, kind)
+        out.put(&request.sources, kind)
     }
 
     fn judged<T>(
@@ -336,7 +337,7 @@ impl Retriever {
                 Hit::Record(..) => false,
             });
         if !kept {
-            return out.stop(&request.sources, GapKind::Unavailable(Reason::Dropped));
+            return out.put(&request.sources, GapKind::Unavailable(Reason::Dropped));
         }
         let mut usable = BTreeSet::new();
         for source in &request.sources {
@@ -345,7 +346,7 @@ impl Retriever {
                 usable.insert(source);
             }
             if let Some(kind) = lack {
-                out.stop([source], kind)?;
+                out.put([source], kind)?;
             }
         }
         for hit in found.hits {
@@ -358,7 +359,7 @@ impl Retriever {
                         key,
                         revision,
                     }),
-                    class => out.stop([&source], GapKind::Withheld(class))?,
+                    class => out.put([&source], GapKind::Withheld(class))?,
                 }
             }
         }
