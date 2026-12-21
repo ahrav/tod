@@ -476,7 +476,8 @@ impl Retriever {
         deadline: Timestamp,
         out: &mut Out,
     ) -> Result<Vec<(usize, Item)>, KernelError> {
-        let (mut items, mut denied, mut late) = (Vec::new(), BTreeSet::new(), false);
+        let (mut items, mut denied, mut late, mut gave) =
+            (Vec::new(), BTreeSet::new(), false, false);
         let (Some(provider), Some(binding)) = (&self.provider, out.binding.take()) else {
             return Ok(items);
         };
@@ -504,6 +505,7 @@ impl Retriever {
             };
             let kind = match self.read(provider.as_ref(), kernel, lease, &binding, request)? {
                 Ok(item) => {
+                    gave = true;
                     items.push((at, item));
                     continue;
                 }
@@ -528,7 +530,7 @@ impl Retriever {
             }
             out.put([&source], kind)?;
         }
-        if !items.is_empty() && home_identity(kernel, lease.task)? != Some(binding.identity()) {
+        if gave && home_identity(kernel, lease.task)? != Some(binding.identity()) {
             items.clear();
             out.put(binding.sources(), GapKind::Denied)?;
         }

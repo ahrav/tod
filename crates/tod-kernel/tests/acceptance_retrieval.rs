@@ -1616,8 +1616,11 @@ fn tod_ranking_body(defect: bool) {
         1,
         "{RANKING}: a step that requires the evidence makes no model call"
     );
-    let operations = world.rig.ports.destination().writes(&tracker()).len();
-    assert_eq!(operations, 0, "{RANKING}: retrieval creates no effect");
+    let spend = match world.rig.row(&Key::Spend(world.rig.scope)).into_record() {
+        Record::Spend(spend) => spend,
+        _ => unreachable!(),
+    };
+    assert!(spend.holds.is_empty(), "{RANKING}: no hold stands");
     let home = CompartmentId::of(world.rig.scope);
     let watch = |text: &String, homes: Vec<CompartmentId>, sinks: Vec<&'static str>| Watch {
         text: text.clone(),
@@ -2343,6 +2346,11 @@ fn evidence_past_its_deadline_sends_nothing_and_answers_expired() {
         &world.about(subject, &["memo"], 8),
     );
     let fresh = items(&again.unwrap()).to_vec();
+    let later = |item: &Item| item.deadline() > Timestamp::from_millis(DEADLINE + 1);
+    assert!(
+        fresh.len() == 2 && fresh.iter().all(later),
+        "a new gather gives fresh evidence"
+    );
     let answer = case.turn(b"own", &fresh, roomy());
     assert!(
         matches!(
@@ -2390,6 +2398,13 @@ fn the_rebuilt_prompt_equals_the_sent_one_with_the_switch_off() {
     );
     let evidence = items(&gathered.unwrap()).to_vec();
     let case = Turned::over(world, evidence);
+    assert_eq!(case.evidence.len(), 2, "a record and a memory");
+    let joined = [
+        &b"own"[..],
+        case.evidence[0].bytes(),
+        case.evidence[1].bytes(),
+    ]
+    .concat();
     let _ = case.turn(b"own", &case.evidence, roomy()).unwrap();
     retriever.disable();
     let logged = case.world.provider.requests().len();
@@ -2405,6 +2420,10 @@ fn the_rebuilt_prompt_equals_the_sent_one_with_the_switch_off() {
     let [sent] = &case.sent()[..] else {
         panic!("one model call")
     };
+    assert!(
+        sent.prompt.ends_with(&joined),
+        "the sent prompt holds the evidence"
+    );
     assert_eq!(
         (rebuilt.bytes(), rebuilt.breakpoint_offsets()),
         (&sent.prompt[..], &sent.breakpoints[..])
@@ -2442,10 +2461,28 @@ fn a_read_that_gives_no_evidence_commits_nothing() {
             provider.fault(workspace, name("memo"), Fault::Lag)
         });
     };
+    let twice: Lay = |world, task| {
+        let (provider, identity) = (world.provider.clone(), task.identity);
+        world.provider.on_call(Box::new(move || {
+            if matches!(provider.requests().last(), Some(Logged::Read(_))) {
+                drop(provider.record(entry(identity, "key-1", "qzvkt again-vzqxe")));
+            }
+        }));
+    };
+    let late: Lay = |world, task| {
+        let (provider, identity) = (world.provider.clone(), task.identity);
+        let clock = world.rig.worker_store();
+        on_read(world, 1, move || {
+            drop(provider.record(entry(identity, "key-1", "qzvkt later-vzqxf")));
+            clock.advance(10_001);
+        });
+    };
     for (at, (lay, kind)) in [
         (take, GapKind::Denied),
         (other, DROPPED),
         (lag, GapKind::Stale),
+        (twice, GapKind::Stale),
+        (late, DROPPED),
     ]
     .into_iter()
     .enumerate()
@@ -2607,4 +2644,60 @@ fn a_candidate_that_gather_dropped_is_in_no_prompt_and_no_quote() {
         sent.prompt.len() as u64,
         "the quote counts the kept item alone"
     );
+}
+
+#[test]
+fn a_source_denied_at_a_read_keeps_its_one_gap_behind_a_late_reply() {
+    let world = World::new();
+    let _ = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN} {TOKEN} {TOKEN}"));
+    let _ = world.record("notes", "key-3", &format!("{TOKEN} {TOKEN} {TOKEN}"));
+    let _ = world.record("memo", "key-2", &format!("{TOKEN} {TOKEN}"));
+    let (provider, identity) = (world.provider.clone(), world.identity);
+    let clock = world.rig.worker_store();
+    world.provider.on_call(Box::new(move || {
+        let reads = provider
+            .requests()
+            .iter()
+            .filter(|sent| matches!(sent, Logged::Read(_)))
+            .count();
+        match (reads, provider.requests().last()) {
+            (1, Some(Logged::Read(_))) => provider.take_source(identity, name("memo")),
+            (2, Some(Logged::Read(_))) => clock.advance(10_001),
+            _ => {}
+        }
+    }));
+    let called = world.call(&world.on(), &world.query(&["memo", "notes"]));
+    let want = partial(
+        vec![],
+        false,
+        &[("memo", GapKind::Denied), ("notes", DROPPED)],
+    );
+    assert_eq!(
+        called.result,
+        Ok(want),
+        "the denied source gains no dropped gap"
+    );
+    assert_eq!(reads(&world).len(), 2, "no Read follows the late reply");
+}
+
+#[test]
+fn the_check_ahead_of_the_result_runs_where_a_read_gave_content_that_a_later_denial_dropped() {
+    let world = World::new();
+    let task = child(&world, &[world.rig.scope]);
+    let _ = world.record_as(task.identity, "memo", "key-1", &format!("{TOKEN} {TOKEN}"));
+    let _ = world.record_as(task.identity, "memo", "key-2", TOKEN);
+    let (provider, identity) = (world.provider.clone(), task.identity);
+    let moved = sibling(&world, &task, &[world.rig.scope]);
+    on_read(&world, 2, move || {
+        provider.take_source(identity, name("memo"));
+        moved();
+    });
+    let result = gather_as(&world, &world.on(), &task, &world.query(&["memo", "notes"]));
+    let want = partial(
+        vec![],
+        false,
+        &[("memo", GapKind::Denied), ("notes", GapKind::Denied)],
+    );
+    assert_eq!(result, Ok(want), "each source the Find asked holds Denied");
+    assert_eq!(reads(&world).len(), 2);
 }
