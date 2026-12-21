@@ -2233,9 +2233,14 @@ fn a_join_inside_the_close_of_a_sole_owner_s_one_handle_closes_last_and_empties_
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (inside, spool_dir, appended) = (Arc::clone(&seen), dir.clone(), name.clone());
     let close = super::AtClose(move || {
+        let share = Share::take(&spool_dir.join(FILE_NAME));
+        let gate = share.map(|share| share.with(|entry| entry.gate));
         let joined = IntakeSpool::open(&spool_dir);
         let answer = joined.map(|joined| joined.append(&appended, &arrival("a")));
-        inside.lock().expect("the record's lock").push(answer);
+        inside
+            .lock()
+            .expect("the record's lock")
+            .push((gate, answer));
     });
     owner
         .lock()
@@ -2255,8 +2260,9 @@ fn a_join_inside_the_close_of_a_sole_owner_s_one_handle_closes_last_and_empties_
     let answers = std::mem::take(&mut *seen.lock().expect("the record's lock"));
     assert_eq!(
         (answers, kept_log(&dir)),
-        (vec![Ok(Ok(at(BASE + 1)))], EMPTY),
-        "inside the owner's close a plain open joins and appends, and its drop, the file's last, empties the log"
+        (vec![(Some(None), Ok(Ok(at(BASE + 1))))], EMPTY),
+        "inside the owner's close the gate that its step took stands released, a plain open joins and appends, \
+         and its drop, the file's last, empties the log"
     );
     let opened = IntakeSpool::open(&dir).expect("the next first open");
     let batch = opened.read(&name, Position::START, 8).expect("read");
@@ -2288,6 +2294,27 @@ fn a_last_close_whose_checkpoint_a_reader_holds_leaves_the_log_s_bytes_and_loses
         .expect("a live connection")
         .busy_timeout(Duration::from_secs(3_600))
         .expect("set a long busy timeout");
+    let seen = Arc::new(Mutex::new(None));
+    let (inside, file) = (Arc::clone(&seen), dir.join(FILE_NAME));
+    let close = super::AtClose(move || {
+        let share = Share::take(&file);
+        let read = share.map(|share| share.with(|entry| (entry.gate, entry.faulted)));
+        *inside.lock().expect("the record's lock") = read;
+    });
+    owner
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .create_scalar_function(
+            "spool_test_close",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                let _ = &close;
+                Ok(0_i64)
+            },
+        )
+        .expect("make the function that the close frees");
     let reader = other(&dir, Duration::from_secs(5));
     reader
         .set_db_config(HOLD, true)
@@ -2302,11 +2329,13 @@ fn a_last_close_whose_checkpoint_a_reader_holds_leaves_the_log_s_bytes_and_loses
         .expect("the log stands past its header");
     let frames = u32::try_from(past / (24 + 4_096)).expect("a count of frames");
     drop(owner);
+    let within = seen.lock().expect("the record's lock").take();
     assert_eq!(
-        (read, kept_log(&dir)),
-        (2, (Some(Log(stood)), Some(frames))),
-        "a reader at the log's end holds the last close's checkpoint back: the log keeps its bytes, and the index \
-         counts each of its frames copied"
+        (read, kept_log(&dir), within),
+        (2, (Some(Log(stood)), Some(frames)), Some((None, false))),
+        "a reader at the log's end holds the last close's checkpoint back: the log keeps its bytes, the index \
+         counts each of its frames copied, and inside the connection's close the gate stands released and the \
+         file unmarked"
     );
     reader.execute_batch("COMMIT").expect("end the read");
     drop(reader);
@@ -2369,4 +2398,54 @@ fn a_last_close_that_finds_the_gate_held_by_another_thread_or_its_own_runs_no_ch
         drop(opened);
         case.remove();
     }
+}
+
+#[test]
+fn the_last_close_of_a_handle_that_a_call_left_lowered_runs_no_checkpoint_and_loses_nothing() {
+    let name = source("producer");
+    let mut case = case("sole-close-left-lowered");
+    let (dir, owner) = owned(&mut case);
+    owner.append(&name, &arrival("a")).expect("append");
+    owner.lowered.store(true, Ordering::Relaxed);
+    let stood = kept_log(&dir);
+    drop(owner);
+    assert_eq!(
+        (
+            stood.0.as_ref().is_some_and(|log| log.0.len() > 32),
+            kept_log(&dir)
+        ),
+        (true, stood),
+        "the last close of a handle whose lowered flag a call left set leaves the log that stood with frames and \
+         the index's count of copied frames"
+    );
+    let opened = IntakeSpool::open(&dir).expect("the next first open");
+    let batch = opened.read(&name, Position::START, 8).expect("read");
+    assert_eq!(
+        (batch.arrivals(), log_length(&dir)),
+        ([arrival("a")].as_slice(), 0),
+        "the next first open empties the log, and the delivery reads back"
+    );
+    drop(opened);
+    case.remove();
+}
+
+#[test]
+fn the_last_close_of_a_shared_handle_prepares_no_checkpoint_statement() {
+    let mut case = case("shared-close-statements");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (handle, levels) = recorded(&dir, None, Lock::Shared);
+    handle
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    levels.take();
+    let stood = kept_log(&dir).0.is_some_and(|log| log.0.len() > 32);
+    drop(handle);
+    assert_eq!(
+        (stood, levels.take(), kept_log(&dir)),
+        (true, Vec::new(), (None, None)),
+        "a shared handle's close, the file's last, prepares no statement on the level, of a transaction or of a \
+         checkpoint, and the engine's close removes the log that stood with frames and its index"
+    );
+    case.remove();
 }
