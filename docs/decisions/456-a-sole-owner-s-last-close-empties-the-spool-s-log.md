@@ -1,0 +1,314 @@
+# A sole owner's last close empties the spool's log
+Area: Intake spool
+
+This entry builds ticket 456, an addition under the specification of durable intake (issue 53, package 2) behind
+issue 420, on the ruling that the decision panel gave on 21 December, two votes of three, and that point 4 of "What
+the mode costs at rest, as measured" of `420-the-spool-s-acknowledgement-commits-with-no-sync-of-its-own.md` holds:
+that pull request landed as built, and a ticket of its own builds a sole owner's clean last close that empties the
+log. This entry narrows that file, which keeps its bytes; the sentences it narrows stand below, each quoted whole
+with what holds now. The clean close of this entry is the clean close of the last live handle of a sole entry, as
+the table of close paths below has it.
+
+The last live handle of a sole entry, dropped with a live connection, runs the crate's own truncating checkpoint
+once, inside the file's gate and with no wait, and gives its error to the file's mark. Its connection then closes
+with `HOLD` set, so the engine's own close checkpoint runs on no path. No public item, port, error value, error text
+or statement changes, and the lowered acknowledgement of issue 420 keeps its form.
+
+## The form
+
+All of it stands in `crates/tod-intake-spool/src/lib.rs`: one `impl Drop for IntakeSpool`, one count `closing` in
+`Indexed`, and one flag, behind the key, in `Share`.
+
+- The drop takes the handle's lock through `lock`, which empties the slot of a handle that a call left lowered or
+  whose file is marked. With an empty slot the drop ends.
+- Otherwise the connection's `Share` takes one step under one lock of the `INDEXES` mutex. In an entry that holds
+  no sole owner's handle nothing moves. In a sole entry `closing` gains one; the handle is the last where `closing`
+  then equals `shares`, the entry carries no mark and no thread holds the gate, and the step then takes the gate for
+  the calling thread. Behind the step the share's flag records whether the step counted it.
+- `Drop for Share` takes a flagged share off `closing` beside its count of `shares`. Its removal of the entry is as
+  before, so the entry, its index descriptor and its directory lock stand until every connection of the file has
+  closed.
+- The last handle runs `checkpoint(connection, self.truncate_sql, false)` inside the gate: the statement
+  `PRAGMA main.wal_checkpoint(TRUNCATE)`, not patient, which syncs the log, copies every frame, syncs the main file
+  and truncates the log to 0 bytes. `Checkpoint::Failed` and every `Err` of `checkpoint` go to `Indexed::meets`, as
+  `run` gives them; `Held` and `Complete` are dropped. A `Gate` value, built only where the step took the gate,
+  releases it at the end of the drop's body. Then the fields drop: the connection closes with `HOLD` set, and the
+  `Share` behind it.
+- The drop takes both locks through `PoisonError::into_inner`, waits on no lock of another thread, and holds the
+  `INDEXES` mutex across no statement and no drop of a `Share`. `HOLD` stays set on every connection of a sole
+  entry for its life, as issue 420 set it.
+
+The production change is 40 lines added and 2 removed, rustdoc among them; the bound of the ticket is 80.
+
+## What the close reads
+
+The entry of issue 420 has "No close path reads the entry to decide a hold, and none sets one" and "The drop reads no
+state". The first stands whole. This entry takes the second back for the drop of a live handle, which reads three
+things in the one step of the form, each safe beside a peer's lowered acknowledgement:
+
+- `sole`: set at the entry's first sole open and kept until the entry leaves.
+- `faulted`: read in the step that takes the gate, as `begin` reads it. Only the gate's holder sets the mark, so it
+  cannot move between that read and the checkpoint's end.
+- `shares` against `closing`: each handle counts itself into `closing` in the step that compares the two, so the
+  last handle is the one whose step finds every live share of the file counted, in any order, also where drops
+  overlap or a handle joins behind the step. The count is not read in place as `shares == 1`: a share is released
+  behind `fn drop`, so two drops that overlap would each read 2.
+
+The verifiers of issue 420's second review round bound a close that reads state: "A second mark read or a snapshot
+of the current share count leaves another race", and "Drop must not wait on the file's gate, or it can stall behind
+a holder for the busy timeout". The step reads each once, in the lock that takes the gate; the earlier read of the
+mark in `lock` can only end the drop with no checkpoint. The step takes a free gate or none, and leaves a gate that
+its own thread holds.
+
+A handle that opens behind that step joins through the entry, which the dropping handle's share keeps. Its commits
+wait in `begin` for the gate, and its own drop behind the gate's release is then the last; dropped sooner, it has
+committed nothing and runs nothing. A handle that joins inside the last handle's connection close counts the closing
+handle's flagged share beside its own, so its drop is the last. Lock order, as in `run`: the handle's lock, the
+`INDEXES` mutex for single steps, then the engine's locks inside the gate.
+
+## Every close path, and what it leaves
+
+| Close path | What it leaves |
+|---|---|
+| The drop of the last live handle of a sole entry, its checkpoint complete | an empty log, the index, every page in the main file |
+| The same where a reader holds the checkpoint back, a thread holds the gate, an open in flight holds a share, or the checkpoint fails | the log's bytes; with the engine's I/O error and a lowered commit on the file, also the mark, while the entry lives |
+| The drop of a handle that is not the last | the log as it stands |
+| The error arm of `run` (`settle`, a failed `copy`, an open transaction) and `lock` where it empties the slot | the connection closes held inside the call and the later drop finds an empty slot; a file's last connection so leaves the log's frames |
+| An exit that drops no handle: a kill, `process::exit`, an abort, a leak | the log's frames, as before |
+
+The fourth row is a third state beside a stop inside or ahead of the close. Behind each row that leaves frames the
+next first open writes the log again and empties it by the step of issue 349. A held checkpoint can have copied every
+frame and synced the main file; only the log's bytes are sure to stand.
+
+## The wait
+
+The drop waits for no lock and runs at most one checkpoint, which answers `Held` at the engine's first busy call. Its
+time is the copy of the frames in the log at the close, a count with no bound short of `MAX_FRAMES`: the log stands
+near the threshold of 1,000 frames while threshold checkpoints pass and grows while one is held. A close that the
+service unit's kill cuts, by its manager's default of 90 s behind the stop signal, is the table's last row: the log's
+frames stand for the next first open and nothing is lost. The time of the close at a log of 1,000 frames and at one
+of 100,000 is a row of the outside measurement on this change's head.
+
+## What stands at rest
+
+Behind a clean stop of the service an empty `spool.db-wal` and `spool.db-shm` stand beside `spool.db` and
+`spool.lock`, since `HOLD` stays set: the state that issue 420's head leaves behind a sole open that wrote nothing.
+The landed readers of those two names take it: the spool's first open reads the main file alone, syncs the empty log
+and writes nothing again (`empty_log`); the service's set-up finds the index a regular file, and `drop_logs` of
+`crates/tod/src/stores.rs` skips a log of 0 bytes. The two expectations "a closed spool" of
+`crates/tod/tests/serve_parts.rs` and the three `remove_file` lines that issue 420 added there hold with no line
+changed, since the index stands.
+
+## The landed cases that turn
+
+Six landed places move, each to an exact equality. `EMPTY` is `(Some(Log(Vec::new())), Some(0))`, the reading of
+`kept_log` for a log of 0 bytes and a copied count of 0 in the index.
+
+- L1, `crates/tod-intake-spool/src/tests/unsynced.rs`, named
+  `the_last_close_of_a_sole_handle_behind_a_lowered_ack_empties_the_log_and_the_next_first_open_writes_none_of_it`:
+  behind the drop of a log that stood with frames `kept_log(&dir) == EMPTY`, where it held those bytes; the next first open's
+  `(rewritten, emptied, arrivals)` reads `(Vec::new(), 0, [b, c])`, where it read the log's pieces once.
+- L2, named `the_later_of_two_sole_drops_and_a_sole_owner_with_no_ack_each_empty_the_log`: `[stood, EMPTY]` in
+  both orders of the drops, where it held `[stood, stood]`, and `EMPTY` behind an owner that made no
+  acknowledgement, where it held the log's bytes.
+- L3,
+  `a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused`:
+  `EMPTY` behind the joined handle's drop, the file's last.
+- L4, `crates/tod/tests/serve.rs`, named
+  `an_older_spool_main_file_laid_beside_the_empty_log_of_a_newer_life_refuses_the_start`: the newer life's log
+  stands at 0 bytes, and the start ends with status 1 and the line "the stored cursor N stands past the last
+  position M", M one below N, as before the sole mode. Its reads of a start that came up `healthy` leave; the case
+  `an_older_spool_put_back_and_appended_past_the_cursor_ends_the_start_unhealthy_with_spool` holds the refusal's
+  health word once L6 lands.
+- L5, `crates/tod/tests/serve_failed_write.rs`,
+  `a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_each_delivery_once`: the twin's log
+  and the limited host's cut are the lengths that each host prints while its handles live, on a line `@log N` of
+  `first_host` that the readers of `@reads ` and `@settled` pass over; every expectation keeps its bytes.
+- L6, the helper `put_back` of `serve.rs`: its removal of the `-wal` and `-shm` beside each file it writes back
+  leaves, and it reads as before the sole mode, since behind a clean stop no frame stands.
+
+## The new cases
+
+In `crates/tod-intake-spool/src/tests/unsynced.rs`:
+
+- `a_join_and_its_first_lowered_ack_inside_a_last_close_whose_checkpoint_fails_mark_the_file_and_lose_nothing`.
+  The last handle of a sole entry is dropped with a `truncate_sql` whose function records the entry's gate, opens
+  the spool by `open`, appends twice and makes the file's first lowered acknowledgement through that joined handle,
+  reads both files and answers the engine's I/O error of a refused sync. The gate is the dropping thread, the joined
+  handle's three answers are `Ok`, the mark stands, both files keep the bytes the function read, and behind the
+  joined handle's drop the next first open empties the log and reads the delivery and the acknowledged position.
+- `a_join_inside_the_close_of_a_sole_owner_s_one_handle_closes_last_and_empties_the_log`. A function's destructor,
+  the landed `AtClose`, runs inside the owner's connection close, behind its step and ahead of the release of its
+  `Share`: a plain `open` joins, appends and is dropped. Behind the outer drop `kept_log(&dir) == EMPTY`, and the
+  next first open reads the arrival.
+- `a_last_close_whose_checkpoint_a_reader_holds_leaves_the_log_s_bytes_and_loses_nothing`. A connection of the test,
+  its own close held, stands in a read transaction at the log's end, and the handle's busy timeout is 3,600 s. The
+  log keeps its bytes and the index counts each of its frames copied; behind the reader's close the next first open
+  empties the log and reads every delivery and the acknowledged position.
+- The case `a_lowered_ack_whose_commit_meets_an_io_error_and_whose_set_back_fails_marks_the_file` gains a row,
+  `wrapped-truncation`: `run` meets the truncating checkpoint's I/O error wrapped in a failed set-back and marks the
+  file by the arm that marks a wrapped commit. The road through `ack` hands `run` a wrapped full log alone, since
+  `run` runs its truncating checkpoint on an unwrapped full log, so the row hands `run` the wrapped fault itself.
+
+## What a caller sees
+
+- Behind the drop of the last live handle of a file opened through `open_sole`, with no reader holding the
+  checkpoint back, no write, checkpoint or open of the file in flight and no mark, `spool.db-wal` stands at 0 bytes
+  beside `spool.db-shm`, and every page stands in `spool.db`. The next first open reads and writes no byte of the
+  log.
+- That drop takes the time of one truncating checkpoint over the frames in the log.
+- A drop whose checkpoint fails with the engine's I/O error beside a lowered commit on the file marks the file while
+  its entry lives: a handle that joined through the entry answers the closed handle's text at its next call, and an
+  open answers `Failed` at "find the spool's log clear of a failed sync" until the entry leaves.
+- A handle of the shared mode, and every handle beside a live peer, closes as before.
+
+## The sentences of entry 420 that this entry narrows
+
+Each sentence below is quoted whole from `420-the-spool-s-acknowledgement-commits-with-no-sync-of-its-own.md`, by
+its lines in that file, which keeps its bytes, with what holds now.
+
+Lines 189 to 191, under "The eighth condition":
+
+> *A drop.* A handle dropped while the mark stands, a peer that gets no further call, closes as every connection
+> of the sole mode does, with no checkpoint of the engine. The drop reads no state, and the handle's share is
+> released behind the close as before.
+
+Now the first sentence stands, and such a handle runs no checkpoint of the crate either: `lock` empties its slot.
+The second holds for that handle alone. The drop of a live handle reads the entry's `sole`, `faulted`, `gate`,
+`shares` and `closing` in its one step, and the handle's share is released behind the close as before.
+
+Lines 320 to 322, point 5 of "The sole owner's mode":
+
+> No close path reads the entry to decide a hold, and none sets one: `shut` and the drop of `IntakeSpool` that the
+> eighth condition added are gone, and the four places that called `shut` empty the slot as the default branch
+> does.
+
+Now the first clause stands whole: the drop reads the entry to decide its checkpoint, and no close path reads it to
+decide a hold or sets one. A drop of `IntakeSpool` stands again, this entry's; `shut` stays gone, and the four places
+that called it still empty the slot.
+
+Lines 324 to 326, the same point:
+
+> The log and its index stand behind the last close of every sole owner, also one that made no acknowledgement, and
+> the next first open, of either mode, writes the log again and empties it by the step of issue 349.
+
+Now behind the clean close of the last live handle of a sole entry the log stands at 0 bytes beside its index, also
+for an owner that made no acknowledgement, and the next first open writes no byte of the log. A log with frames
+stands behind the other close paths of the table above, and the next first open writes it again and empties it by
+that step. The sentence ahead of it, "The crate's own checkpoints, the threshold's and the truncating one, stay
+inside the gate, where the crate reads their errors and sets the mark.", holds for the drop's checkpoint too.
+
+Lines 359 to 361, the first of the mode's costs:
+
+> Behind every stop of the service the spool's log and its index stand beside its main file, and each start writes
+> the log again and empties it. A handle runs its threshold checkpoint once the log holds 1,000 frames, which bounds
+> the frames a start writes again as far as that checkpoint completes.
+
+Now behind a clean stop the log stands at 0 bytes beside its index, and the start writes no frame again. Behind a
+kill, and behind each other row of the table above that leaves frames, the two sentences hold as written.
+
+Lines 364 to 371, the third of the mode's costs:
+
+> A put-back lays the whole spool directory and never a main file beside a standing log. The engine judges a log's
+> frames by the log's own header and checksums, so an older main file under a newer log reads as a mix of the two.
+> The case `an_older_spool_main_file_laid_beside_the_log_of_a_newer_life_and_then_a_start` of
+> `crates/tod/tests/serve.rs` lays that shape on a spool whose three changed pages all stand in the log: the start
+> comes up `healthy`, the spool reads the newer life's positions and each delivery has one event. Here nothing is
+> lost. No case builds a spool whose tables span more pages than the log's frames hold; there the start either
+> refuses by its read of the positions or passes over a mix of two lives.
+
+Now the first two sentences stand for a log that holds frames, which stands behind a kill and the other rows of the
+table that leave frames. Behind a clean stop the newer life's log stands at 0 bytes, so an older main file laid
+beside it is the older spool whole. The case, renamed
+`an_older_spool_main_file_laid_beside_the_empty_log_of_a_newer_life_refuses_the_start`, lays the same main file:
+the start ends with status 1 and the line "the stored cursor N stands past the last position M", M one below N.
+The last sentence holds for a log with frames.
+
+Lines 381, 382 and 384, rows of the table of landed cases under "The sole owner's mode":
+
+> `the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_next_first_open`: the last close
+> leaves the log's bytes and the index's count of copied frames; the next first open, by `open` and by
+> `open_sole`, reads and writes the log's header and frames once and empties the log, and reads the last position,
+> the acknowledged position and the two deliveries above it
+
+> `a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_the_drops`: of two sole handles the
+> one that made no acknowledgement closes with the log kept, in both orders of the drops, with the peer's first
+> lowered acknowledgement behind its last call; a sole owner that made none leaves its log
+
+> `a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused`: a
+> handle that `open` returns beside a sole entry lowers its acknowledgement and its close, the file's last, leaves
+> the log; the sole open's road with its retry declined answers the held live lock beside a shared handle of the
+> process; on a spool without its lock file a second open of either mode answers it too
+
+Now the first case, renamed as L1 names it, reads `EMPTY` behind the last close, and the next first open, by either
+road, reads and writes no byte of the log and reads the same positions and deliveries. The second, renamed as L2
+names it, reads the log as it stood behind the first drop and `EMPTY` behind the second, in both orders, and
+`EMPTY` behind a sole owner that made no acknowledgement. The third reads `EMPTY` behind the joined handle's close,
+the file's last, and its other two reads stand.
+
+Lines 582 to 583, under "What no case observes":
+
+> No case of this entry observes a sync call or its absence; a power loss behind an unsynced acknowledgement; a
+> failed sync of the log that the kernel reports, since the eighth condition's cases have the engine answer its I/O
+> error at the statement and leave no block off the device; the mark under the running service, which the outside
+> store seat's row over the service measures; a lowering that fails with the engine's busy code, whose handle is
+> kept; the set-back behind a refused commit, whose handle closes; a producer of a second process beside a shared
+> handle under a refused sync, where no acknowledgement is lowered; a power loss behind a stop of the service whose
+> kept log holds lowered frames; a spool whose tables span more pages than a log's frames hold, under an older main
+> file laid beside that log; and the gain.
+
+Now behind a clean stop the kept log holds no frame, so the power loss of lines 582 to 583 is one behind a stop of
+another row of the table above, or one inside the drop's checkpoint, whose truncation the drop does not sync. The
+older main file of line 583 stands beside a log with frames behind those rows alone. No case of the repository cuts
+power; the outside rows do. The rest of the sentence stands.
+
+Lines 719 to 725, point 4 of "What the mode costs at rest, as measured":
+
+> *The ruling.* This pull request lands as built with both costs stated. A ticket of its own builds a sole owner's
+> clean last close that empties the log, with its own review rounds and the seat's rows on its head. In a scratch
+> form of 19 lines that close read the default branch's cells: 0 of 1,188 rows under both faults, 0 of 10,655 rows
+> of the crash judge, and the lay of point 3 as the default branch reads it. The first deployment waits on that
+> ticket. Where that ticket fails its own review, or its rows hold a loss word with no fault, the service's three
+> sole sites go back to the plain open by a change of their own ahead of the first deployment.
+
+Now ticket 456 is that ticket, and this entry is its form; its review rounds and the seat's rows on its head follow
+its pull request. The scratch form's figures stand as quoted. The first deployment waits on this ticket. The way
+back stands as written: where this ticket reaches its third review round with a finding at critical open, or a row
+of the seat on its head holds a lost accepted delivery with no fault, it is held, and the service's three sole
+sites (the set-up's open, the producer's open, the burst measure's create) go back to the plain open by a change of
+their own ahead of the first deployment.
+
+## The rows and the trace
+
+The rows that issue 420's entry reports for the scratch form of this close stand as point 4 above quotes them: 0 of
+1,188 rows under both header faults, 0 of 10,655 rows of the crash judge, and the lay of point 3 as the default
+branch reads it. That scratch form read `shares == 1` in place and lands in no file. The outside store seat runs the
+rows again on this change's head: the scratch form's rows, with its crash judge and the lay of L4; the rows the
+scratch form left unrun (a reader at the close; a refused sync of the main file, and of the log beside a joined
+handle, inside the close; two sole handles dropped at once from two threads; a last connection closed on an error
+arm; the service's stop; the time of the close at a log of 1,000 and of 100,000 frames); and its unrun cells (with
+no fault, a stop inside the close and then one inside the next first open). Those rows, and one system-call trace of
+the burst bench at the base and at the head by the method of "The span's syncs at the base and at the head" of
+issue 420's entry, stand in the pull request's description. The burst bench's `drive` reads the span's clock while
+`on_disk` holds the handle that it made by `create_sole`, so the span holds no drop.
+
+## Resolved
+
+- *Where the choice to empty is taken.* A question that the decision panel's seats put to this ticket named
+  `Drop for Share`; the ruling's text, as issue 420's entry holds it, names no place. That destructor runs behind
+  the connection's close, with no connection left to run the statement, and under the `INDEXES` mutex. So the
+  drop's step takes the choice.
+- *No sync of the truncated log.* A power cut behind the truncation can leave the log with frames that the
+  checkpoint had synced, beside a main file that holds their pages; the next first open copies them again.
+
+## Stated limits
+
+- The second row of the table of close paths: a reader at the log's end, a write or checkpoint of another thread,
+  an open in flight whose share stands, or a failed checkpoint leaves the log's bytes to the next first open. The
+  shares of an open in flight are those that an open, a join through the entry and a replacement take ahead of a
+  handle. It is the state of issue 420's head, in which nothing is lost with no fault.
+- The drop's time is the copy of the log's frames, unbounded short of `MAX_FRAMES`; a kill behind the stop signal
+  leaves the frames for the next first open.
+- No case of the repository reads a drop under a poisoned lock, inside an unwind, or while a thread holds the
+  gate; the pre-PR gate reads those from the code. The spool's enrollment in a formal lane is recorded as later,
+  behind the first milestone's gate.
