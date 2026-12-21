@@ -553,3 +553,39 @@ fn each_store_keeps_its_log_at_a_count_of_0_where_the_header_read_fails_or_ends_
         }
     }
 }
+
+/// The engine's own read of the log's header during its recovery: the 1st read at offset 0 of the record
+/// store's and a compartment's log, the 2nd of the spool's.
+const ENGINE_READS: [(&str, &str, usize); 3] = [
+    ("records", "store.db-wal", 1),
+    ("spool", "spool.db-wal", 2),
+    ("blobs", ".db-wal", 1),
+];
+
+fn at_the_engine_s_read(store: &str, log: &str, nth: usize) -> bool {
+    let case = Case::filled(store);
+    let arm = format!("{log}@0 flip:{} {nth} once", changed_byte());
+    let (events, flipped) = case.later(store, Fault::Once(&arm), None);
+    let events = events.len();
+    let image = case.image();
+    let durable = case.check(store, &image);
+    let live = case.check(store, &case.dir.join("world"));
+    println!(
+        "ROW|{store}|changed-at-the-engine-s-read|byte={}|{events} events|flipped={flipped}|live={live}|image={durable}",
+        changed_byte()
+    );
+    assert!(
+        flipped,
+        "the engine's 32-byte read at the log's start takes the changed byte"
+    );
+    [&live, &durable]
+        .iter()
+        .all(|sum| sum.ends_with(" absent=0"))
+}
+
+#[test]
+#[ignore = "fails on main at f653f19e: the engine's recovery admits no frame where its one read of the log's header returns a byte changed, the first-use step empties the log at that count of 0, and 40 of 75 acknowledged puts are absent"]
+fn each_store_reads_every_put_where_the_engine_s_read_of_the_log_header_returns_one_byte_changed() {
+    let whole = ENGINE_READS.map(|(store, log, nth)| at_the_engine_s_read(store, log, nth));
+    assert_eq!(whole, [true; 3]);
+}
