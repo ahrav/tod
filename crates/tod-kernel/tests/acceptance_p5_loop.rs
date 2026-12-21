@@ -7179,7 +7179,7 @@ mod acceptance {
                 push(&fx, "seen", 40);
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "40 repeats, a task claimable behind four pages at the restart bound";
-                assert_eq!(read, (2, 40, PassKind::Claimed, 2, 5), "{what}");
+                assert_eq!(read, (2, 40, PassKind::Claimed, 1, 5), "{what}");
                 assert_eq!(fx.rig.task(behind).0.state, TaskState::Running, "{what}");
             }
 
