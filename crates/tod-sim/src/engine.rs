@@ -202,6 +202,8 @@ struct Passing {
     owed: Option<(TaskId, FencingToken, Timestamp)>,
     /// The lease's task, token and stored expiry where more than `RENEW_FROM_MS` of the term remains at the start.
     spared: Option<(TaskId, FencingToken, Timestamp)>,
+    kept: Vec<(TaskId, FencingToken)>,
+    woken: Vec<(TaskId, FencingToken, Timestamp)>,
 }
 
 /// The engine's state behind its lock.
@@ -1558,8 +1560,15 @@ impl Engine for Run {
 
     fn pass(&self, slot: SlotId, mark: PassMark) {
         let (started, slack) = match mark {
-            PassMark::Start(due, lease) => {
+            PassMark::Start(due, lease, kept) => {
                 let at = self.world.store_time().as_millis();
+                let woken = kept.iter().filter_map(|&(task, token)| {
+                    let held = self.world.task(task)?;
+                    let woken = held.state == TaskState::Pending && held.fencing_token == token;
+                    let expiry = held.lease_expires_at.filter(|_| woken)?;
+                    (at <= expiry.as_millis()).then_some((task, token, expiry))
+                });
+                let woken = woken.collect();
                 let held = lease.and_then(|(task, token)| {
                     let held = self.world.task(task)?;
                     let live = held.state == TaskState::Running && held.fencing_token == token;
@@ -1577,6 +1586,8 @@ impl Engine for Run {
                     due,
                     owed,
                     spared,
+                    kept,
+                    woken,
                     fresh: core.rested.get(&slot) != Some(&(outside, core.phase)),
                     ..Passing::default()
                 };
@@ -1603,6 +1614,24 @@ impl Engine for Run {
         let spared = spared
             .and_then(|(task, token, expiry)| Some((task, stored(task, token)?, expiry)))
             .map(|(task, moved, expiry)| (task, moved, expiry, moved != Some(expiry)));
+        let state = |task, token: FencingToken| {
+            let held = self.world.task(task)?;
+            Some((held.state, held.fencing_token == token))
+        };
+        let live = |held: &&(TaskId, FencingToken, Timestamp)| at <= held.2.as_millis();
+        let waits = |&&(task, token, _): &&(TaskId, FencingToken, Timestamp)| {
+            state(task, token) == Some((TaskState::Pending, true))
+        };
+        let resumed = |&(task, token): &(TaskId, FencingToken)| {
+            state(task, token) == Some((TaskState::Running, false))
+        };
+        let resumed = pass.kept.iter().any(resumed);
+        let waiting = pass.woken.iter().filter(live).find(waits);
+        let woken = pass.woken.iter().find(live).filter(|_| resumed);
+        let resume = waiting
+            .or(woken)
+            .filter(|_| !pass.faulted)
+            .map(|held| (held.0, resumed));
         let sources = &self.world.fixture().sources;
         let refused_head = sources.iter().any(|held| {
             crate::roles::intake::cursor(&self.world, &held.source)
@@ -1637,9 +1666,19 @@ impl Engine for Run {
         if spared.is_some() {
             core.count(witness::SPARED);
         }
+        if resume.is_some() {
+            core.count(witness::RESUME);
+        }
         drop(core);
         if self.oracle == Oracle::Off {
             return;
+        }
+        if let Some((task, false)) = resume {
+            let id = FailureId::Clause("resume.late".to_owned());
+            let detail = format!(
+                "a seeking pass that no fault met claimed no task its worker parked, where {task:?} stands Pending under that worker's live lease"
+            );
+            self.fail(Failure { id, detail });
         }
         if let Some((task, expiry, least, true)) = renewal {
             let id = FailureId::Clause("renewal.late".to_owned());

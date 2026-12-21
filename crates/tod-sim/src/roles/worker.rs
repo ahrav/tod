@@ -12,7 +12,7 @@ use tod_core::records::{
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
-use tod_kernel::{PassKind, RunLimits, Worker};
+use tod_kernel::{EndCause, PassKind, RunLimits, Worker};
 
 use crate::plan_tasks::{RowPlan, TaskPlan, delivery, request, source};
 use crate::plan_waits::completion;
@@ -111,6 +111,9 @@ pub struct Stepper {
     seen: BTreeMap<CorrelationId, Timestamp>,
     /// On `PassKind::Claimed`, `Stepper` records the first `(TaskId, FencingToken)` pair newly held by the worker.
     lease: Option<(TaskId, FencingToken)>,
+    parked: Vec<(TaskId, FencingToken)>,
+    seeking: bool,
+    blind: bool,
 }
 
 impl Stepper {
@@ -122,6 +125,9 @@ impl Stepper {
             rested: None,
             seen: BTreeMap::new(),
             lease: None,
+            parked: Vec::new(),
+            seeking: true,
+            blind: false,
         }
     }
 
@@ -204,6 +210,8 @@ impl Role for Stepper {
             ctx.count(witness::MADE);
             self.worker = Some((seat, made));
             self.lease = None;
+            self.parked.clear();
+            (self.seeking, self.blind) = (true, false);
         }
         let before = ctx.stamp();
         if self.rested == Some(before) {
@@ -217,16 +225,34 @@ impl Role for Stepper {
         let due = self.due(ctx);
         let ahead = self.leases(ctx);
         let lease = self.lease;
+        let kept = if self.seeking && !self.blind {
+            self.parked.clone()
+        } else {
+            Vec::new()
+        };
         let Some((_, worker)) = self.worker.as_mut() else {
             return Ok(Did::Idle);
         };
-        let pass = ctx.pass(due, lease, worker);
+        let pass = ctx.pass(due, lease, kept, worker);
+        self.seeking = match pass.did {
+            PassKind::Idle | PassKind::Ended(_) => true,
+            PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) => false,
+            PassKind::Quiet => self.seeking,
+        };
+        if let (PassKind::Ended(EndCause::Parked), Some(held)) = (&pass.did, lease) {
+            if self.parked.len() == PAGE {
+                self.parked.remove(0);
+            }
+            self.parked.push(held);
+        }
         self.lease = match pass.did {
             PassKind::Idle | PassKind::Ended(_) => None,
             PassKind::Claimed => {
                 let granted = self.leases(ctx);
                 let mut granted = granted.into_iter().filter(|held| !ahead.contains(held));
-                granted.next().filter(|_| granted.next().is_none())
+                let granted = granted.next().filter(|_| granted.next().is_none());
+                self.blind |= granted.is_none();
+                granted
             }
             PassKind::Started | PassKind::Quiet | PassKind::Relayed(_) => lease,
         };
