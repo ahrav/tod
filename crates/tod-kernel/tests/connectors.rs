@@ -1635,34 +1635,25 @@ fn each_end_of_a_read_has_its_statement() {
 #[test]
 fn a_kept_answer_of_another_reference_is_not_reused() {
     let world = World::new();
-    let mut stating = Connectors::default();
-    let registered = Registered::new(
-        Arc::new(Stating(Some(" st\u{e4}ted\n@9 "))),
-        Retention::Durable,
-    );
-    assert!(stating.register(world.connection.clone(), registered));
+    let stating = |revision| {
+        let mut stating = Connectors::default();
+        let registered = Registered::new(Arc::new(Stating(Some(revision))), Retention::Durable);
+        assert!(stating.register(world.connection.clone(), registered));
+        stating
+    };
     let asked = Read {
         resource: Locator::new("runbooks/db").unwrap(),
         window: Window::new(at(FROM), at(OBSERVED)),
     };
     let position = |at| position_id(world.lease.task, &world.connection, "runbooks/db", at);
-    let first = ask(
-        &world,
-        &stating,
-        &need(&world.connection, &asked),
-        Reuse::Shared,
-    );
-    let [Reading::Answered { kept, .. }] = &first.readings[..] else {
-        panic!("one answered reading: {:?}", first.readings);
-    };
     assert_eq!(
-        *kept,
-        Some(position(0)),
+        kept_once(&world, &stating(" st\u{e4}ted\n@9 "), &asked),
+        position(0),
         "the keep of an answer that states runbooks/stated"
     );
     let again = ask(
         &world,
-        &stating,
+        &stating("st\u{e4}ted@10"),
         &need(&world.connection, &asked),
         Reuse::Shared,
     );
@@ -1673,12 +1664,34 @@ fn a_kept_answer_of_another_reference_is_not_reused() {
     let want = format!("tod reuse v1\nread {name} {note} {FROM} {OBSERVED}\n");
     assert_eq!(
         payload, want,
-        "a read line, and no reused and no changed line"
+        "another revision: a read line, and no reused and no changed line"
     );
+    let conforming = connector(&asked, &[(FROM + 100, CONTENT)]);
+    let matching = listed(&world.connection, &conforming, Retention::Durable);
+    assert_eq!(
+        kept_once(&world, &matching, &asked),
+        position(2),
+        "an answer of the asked reference is kept behind both"
+    );
+    let calls = conforming.reads().len();
+    let reused = ask(
+        &world,
+        &matching,
+        &need(&world.connection, &asked),
+        Reuse::Shared,
+    );
+    let walked =
+        matches!(&reused.readings[..], [Reading::Reused(kept)] if kept.note == position(2));
+    assert!(
+        walked,
+        "the walk goes on to position 2: {:?}",
+        reused.readings
+    );
+    assert_eq!(conforming.reads().len(), calls, "the reuse makes no call");
 }
 
 #[test]
-fn a_served_note_that_cites_no_connection_ends_the_question() {
+fn a_served_note_out_of_place_ends_the_question() {
     let world = World::new();
     let read = windowed(RESOURCE);
     let connector = connector(&read, &[(FROM + 100, CONTENT)]);
@@ -1686,26 +1699,58 @@ fn a_served_note_that_cites_no_connection_ends_the_question() {
     let connectors = listed(&world.connection, &connector, Retention::Durable);
     let kept = Key::Note(kept_once(&world, &connectors, &read));
     covered(&world, &connectors, &connector, &read, &kept);
-    let Record::Note(mut note) = world.rig.row(&kept).into_record() else {
+    let Record::Note(note) = world.rig.row(&kept).into_record() else {
         panic!("a note row");
     };
-    note.sources = Vec::new();
-    world.rig.put(Record::Note(note));
+    let (apart, blobs) = (
+        CompartmentId::of(world.apart),
+        world.rig.ports.ports().blob_store,
+    );
+    let stored = blobs.get(note.compartment, &note.body).unwrap();
+    let copied = blobs.put(apart, &stored.expect("the kept blob")).unwrap();
+    assert_eq!(copied, note.body, "the kept blob stands apart as well");
+    let other = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+    let (other, asked) = (
+        Key::Connection(other),
+        Key::Connection(world.connection.clone()),
+    );
+    let (mut ports, _) = world.rig.worker_ports();
+    let counted = Blobs::over(ports.blob_store.clone());
+    ports.blob_store = counted.clone();
+    let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let kernel = Kernel::new(ports, worker);
+    let home = note.compartment;
+    let legs = [
+        (Vec::new(), home),
+        (vec![other.clone()], home),
+        (vec![asked.clone(), other], home),
+        (vec![asked], apart),
+    ];
     let entries = reuse_entries(&world);
-    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
-    let asked = (world.rig.kernel).consult_connector(
-        &connectors,
-        &world.lease,
-        run,
-        &need(&world.connection, &read),
-        Reuse::Shared,
-    );
-    let ended = (asked.err(), connector.reads().len(), reuse_entries(&world));
-    assert_eq!(
-        ended,
-        (Some(KernelError::Unavailable), 1, entries),
-        "a note at a kept-read id that cites no connection ends the question with no call"
-    );
+    for (sources, compartment) in legs {
+        let mut moved = note.clone();
+        (moved.sources, moved.compartment) = (sources, compartment);
+        world.rig.put(Record::Note(moved.clone()));
+        let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+        let asked = kernel.consult_connector(
+            &connectors,
+            &world.lease,
+            run,
+            &need(&world.connection, &read),
+            Reuse::Shared,
+        );
+        let ended = (
+            asked.err(),
+            counted.gets(),
+            connector.reads().len(),
+            reuse_entries(&world),
+        );
+        assert_eq!(
+            ended,
+            (Some(KernelError::Unavailable), 0, 1, entries),
+            "{moved:?}: a served note out of place ends the question with no get and no call"
+        );
+    }
 }
 
 #[test]
@@ -1750,15 +1795,14 @@ fn kept_windows_are_reused_up_to_their_own_ends_in_window_order() {
         payload, want,
         "the reused lines in window order, then the read"
     );
-    let order: Vec<_> = consulted.readings.iter().map(Reading::resource).collect();
-    assert_eq!(order.len(), 3, "two kept readings and the new answer");
-    let kept: Vec<NoteId> = consulted
-        .readings
-        .iter()
-        .filter_map(|reading| match reading {
-            Reading::Reused(kept) => Some(kept.note),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(kept, [earlier, later], "the kept readings in window order");
+    let ordered = matches!(
+        &consulted.readings[..],
+        [Reading::Reused(first), Reading::Reused(second), Reading::Answered { .. }]
+            if [first.note, second.note] == [earlier, later]
+    );
+    assert!(
+        ordered,
+        "the kept readings in window order, then the new answer: {:?}",
+        consulted.readings
+    );
 }

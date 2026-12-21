@@ -38,18 +38,25 @@ the lease, the run, the need and the switch: five arguments beside the receiver,
    each position from 0 upward through `Kernel::read`. The gate serves a note only where the task's chain reads the
    note's compartment and the cited connection's compartment at that moment. Its one denial value, which it also
    returns for an absent row, reads as an absent note and ends the walk: positions hold no gap. A served note whose
-   sources are other than the one key of the asked connection ends the question in `KernelError::Unavailable`, as a
-   record of another kind at a note's key does, so every handed note is one whose citation the gate judged. Every
-   other error of the gate's read ends the question with that error.
+   sources are other than the one key of the asked connection, or whose compartment is other than the task's own
+   compartment, where the keep writes it, ends the question in `KernelError::Unavailable` ahead of any blob get, as a
+   record of another kind at a note's key does, so every handed note is one whose citation the gate judged and whose
+   bytes come from the task's compartment. Every other error of the gate's read ends the question with that error.
 4. For each served note the reader takes the blob through the kernel's `verified_blob` with the note's position as the
    index. An absent blob ends the question in `KernelError::Trace(TraceError::MissingPart(position))`, a blob that
    fails its hash in `PartMismatch(position)`, and a failed get in the port's error with its kind alone and an empty
-   detail, as the model path returns it. The question then makes no call and writes no statement entry.
+   detail, as the model path returns it. The question then makes no call and writes no statement entry. The reader
+   takes the fetched blob by value and drains its head in place: that spares a second buffer, and the content's bytes
+   still move once within the blob's buffer.
 5. The reader reuses a blob only under the version line `tod kept read v1` and the form word `answer`, with every
    field of version 1 read by its rule, and only where the stored reference equals the resource asked, byte for byte.
    A kept notice, a blob of another version or form word, a blob whose fields do not read and a blob whose stored
    reference differs from the resource asked are not reused: the question reads the source for that part as though no
-   note stood there, and such a blob takes no part in `changed`.
+   note stood there, and such a blob takes no part in `changed`. Such a blob still holds its position: the keep frees
+   and replaces no position, so each later shared walk that the gate serves loads it. Port rule 2 binds an adapter to
+   state the reference asked; under an adapter that states another reference, each keep takes one more position
+   until the bound, and from there no answer of that task, connection and resource is kept, also once the adapter is
+   corrected.
    The reader reads each decimal field by the standard parse of an unsigned integer, which also takes a leading `+`
    or leading zeros that the keep never writes; a blob reaches the reader only by the hash of a note at a kept-read
    id, and the keep is the one writer of such a note.
@@ -209,25 +216,29 @@ the expected table.
   the play did.
 - **L16.** Each control of the case plants its defect at a place the test owns. The row
   `a_grant_that_leaves_before_the_walk_hands_nothing` of the `connectors` target reads a break inside the host's
-  access check at the walk. The companion's smallest wrong build for RU-2 passes the row `a_kept_notice_is_not_walked`
-  under the built order, where the walk runs only under a `Durable` entry, and the planted change M13, a walk under
-  every declaration, turns it red.
+  access check at the walk. The row `a_kept_notice_is_not_walked` reads the walk's declaration guard alone: a reader
+  that reuses a kept blob whatever its form word passes the row, since the walk runs only under a `Durable` entry,
+  and a walk under every declaration turns it red.
 - **L18.** A denial by the source is seen only at a call: while Tod's grant stands and the connection is `Admitted`, a
   kept answer whose cover holds the question is reused with no call.
-- **L19.** A question that a kernel error ends (a lost lease between two calls, a damaged kept blob, a failed store, a
-  statement write that fails) returns that error and writes no statement entry. Calls it made stand in the connector's
-  log and notes it kept stand, with no `read` line that names them.
+- **L19.** A question that a kernel error ends (a lost lease between two calls, a damaged kept blob, a served note out
+  of place, a failed store, a statement write that fails) returns that error. An error ahead of the statement's write
+  leaves no statement entry, and a write that `Kernel::record_trace` ends in `OutcomeUnknown` may have applied. Calls
+  it made stand in the connector's log and notes it kept stand, with no `read` line that names them.
 - **L20.** Access is judged at the gate's read. Where a later call of one question is refused or denied, the kept
   parts the walk already served are still handed, and the statement shows `reused` lines beside the `unchecked` word.
 - **L21.** The kept set of one resource in one task is bounded at eight positions. At the bound each later question
   reads its missing part again, a newer read is returned and not kept, and `changed` compares with the kept answer at
-  the highest position that the reader accepts. A kept note whose blob is lost ends every later question with
-  `Reuse::Shared` for that task, connection and resource; a question with `Reuse::Fresh` still works. A shared
+  the highest position that the reader accepts. A kept note whose blob is lost, and a served note out of place at a
+  kept-read id, end every later question with `Reuse::Shared` for that task, connection and resource while the gate
+  serves the note; a question with `Reuse::Fresh` skips the walk and reads the source. A shared
   question at the bound walks and loads the blob of every kept note whether or not one takes a part, so a window past
   the kept cover pays the walk beside the same call a fresh question makes. A shared question makes one call for each
   maximal missing part: where a kept window stands strictly inside the asked window, it makes two calls where a fresh
   question makes one, and keeps a note for each while a position stands free. The shared form makes fewer calls only
-  where the kept cover holds a prefix or a suffix of the question, as in the first case's script.
+  where the accepted kept answers cover the whole question; where they cover a prefix or a suffix, it makes the same
+  one call over a shorter window. In the first case's script the shared form makes 14 source calls against 18 and
+  asks 85 telemetry minutes against 141.
 - **The run.** The question takes its run from the caller and checks no checkpoint of it, as `Kernel::record_trace`
   copies a context as given; a statement names the run the caller named.
 
@@ -238,3 +249,15 @@ the expected table.
 method for a model turn to this ticket. `Reading` gains the arm `Reused(Kept)` and the methods `turn_bytes` and
 `resource`, for a new answer and a kept one alike, so a caller does not branch on where an answer came from. The
 question reads `Registered::retention` ahead of its walk, as that entry provides, and changes no core file.
+
+## Doc comments that stand here
+
+The worker's comment check judges each doc comment, and these sentences stand here in place of the ones it refused:
+
+- `Need::allowance_ms`, two wordings refused, so it keeps the cut's formula: "A question with no window takes no cut."
+- `Reuse::Shared`, two wordings refused, so it keeps its first sentence: "Under another declaration the question
+  reads the source as `Reuse::Fresh` does: the lease, `exposed`, list and state checks and the statement entry run,
+  and the walk alone is skipped."
+- The `# Errors` section of `Kernel::consult_connector`, two wordings refused, so it keeps the two checks of the walk:
+  "A failed blob get returns the port's error kind with an empty detail", which step 4 above states; what an error
+  leaves behind stands in L19.

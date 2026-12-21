@@ -116,15 +116,15 @@ impl fmt::Debug for Kept {
 pub struct Need {
     pub connection: ConnectionId,
     pub read: Read,
-    /// The usable window of a kept answer ends at the earlier of its end time and
-    /// `observed.as_millis().saturating_sub(allowance_ms)` milliseconds.
+    /// The usable window of a kept answer `kept` ends at the earlier of `kept.window`'s end and
+    /// `kept.observed.as_millis().saturating_sub(allowance_ms)`.
     pub allowance_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reuse {
     Fresh,
-    /// `Reuse::Shared` enables sharing only when `registered.retention() == Retention::Durable`.
+    /// `Reuse::Shared` enables sharing only when `Registered::retention` returns `Retention::Durable`.
     Shared,
 }
 
@@ -223,7 +223,9 @@ impl Kernel {
     ///
     /// If `task.exposed` is false, `consult_connector` returns `Err(KernelError::Unavailable)` before
     /// `admitted_entry`. Blob validation reports `TraceError::MissingPart(index)` for an absent blob and
-    /// `TraceError::PartMismatch(index)` for a hash mismatch.
+    /// `TraceError::PartMismatch(index)` for a hash mismatch. `walk_kept` returns `Err(KernelError::Unavailable)`
+    /// for a served note whose `sources` differ from `cited` or whose `compartment` differs from
+    /// `task.compartment`.
     pub fn consult_connector(
         &self,
         connectors: &Connectors,
@@ -269,7 +271,7 @@ impl Kernel {
         for position in 0..POSITIONS {
             let id = kept_note_id(task.id, &need.connection, &need.read.resource, position);
             let note = match self.read(task.id, &Key::Note(id)) {
-                Ok(Record::Note(note)) if note.sources == cited => note,
+                Ok(Record::Note(n)) if n.sources == cited && n.compartment == task.compartment => n,
                 Ok(_) => return Err(KernelError::Unavailable),
                 Err(KernelError::Denied(DenialKind::Read)) => break,
                 Err(error) => return Err(error),
@@ -420,7 +422,8 @@ fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
     [head.as_bytes(), content.unwrap_or_default()].concat()
 }
 
-/// The first vector groups covered parts by index in `walked`.
+/// The first vector groups covered parts by index in `walked`. Each group and the second vector hold their parts in
+/// ascending order of start, and a part is `None` only where the question has no window.
 type Taken = (Vec<Vec<Option<Window>>>, Vec<Option<Window>>);
 
 fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Kept]) -> Taken {
@@ -433,7 +436,7 @@ fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Kept]) -> Taken {
         return (taken, Vec::new());
     };
     let mut free = vec![(asked.from().as_millis(), asked.to().as_millis())];
-    for (position, kept) in walked.iter().enumerate().rev() {
+    for (index, kept) in walked.iter().enumerate().rev() {
         let Some(window) = kept.window else {
             continue;
         };
@@ -443,7 +446,7 @@ fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Kept]) -> Taken {
         for (from, to) in free {
             let (cut_from, cut_to) = (from.max(usable.0), to.min(usable.1));
             if let Some(part) = span(cut_from, cut_to) {
-                taken[position].push(Some(part));
+                taken[index].push(Some(part));
                 let sides = [(from, cut_from), (cut_to, to)].into_iter();
                 left.extend(sides.filter(|(from, to)| from < to));
             } else {

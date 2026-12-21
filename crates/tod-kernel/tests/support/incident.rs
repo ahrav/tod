@@ -81,14 +81,14 @@ pub const POINTS: [Point; 13] = [
         connection: DEPLOYS,
         resource: SERVICE,
         at: hm(9, 45),
-        held: hm(9, 46),
+        held: hm(9, 45),
         bytes: b"deploy dep-d41 of checkout at 09:45; ",
     },
     Point {
         connection: DEPLOYS,
         resource: SERVICE,
         at: hm(10, 20),
-        held: hm(10, 21),
+        held: hm(10, 20),
         bytes: b"deploy dep-d52 of checkout at 10:20; ",
     },
     Point {
@@ -130,7 +130,7 @@ pub const POINTS: [Point; 13] = [
         connection: TRAFFIC,
         resource: SERVICE,
         at: hm(9, 20),
-        held: hm(9, 21),
+        held: hm(9, 20),
         bytes: b"traffic moves to iad traffic-jump; ",
     },
     Point {

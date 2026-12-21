@@ -267,7 +267,6 @@ fn fenced_by(guards: &[Guard], task: TaskId) -> bool {
     guards.iter().any(fence)
 }
 
-/// The kept notes in the order of their commits, each with its task, connection and resource.
 struct Place {
     task: TaskId,
     connection: &'static str,
@@ -275,6 +274,7 @@ struct Place {
     note: NoteId,
 }
 
+/// The kept notes in the order of their commits, each with its task, connection and resource.
 fn places(outcome: &Outcome) -> Vec<Place> {
     let commits = outcome.world.commits();
     let mut places = Vec::new();
@@ -294,15 +294,42 @@ fn places(outcome: &Outcome) -> Vec<Place> {
     places
 }
 
-fn kept_deploys(outcome: &Outcome) -> Note {
-    let place = places(outcome)
-        .into_iter()
-        .find(|place| place.connection == DEPLOYS);
-    let id = place.expect("a kept deploys note").note;
+fn note_at(outcome: &Outcome, id: NoteId) -> Note {
     let Record::Note(note) = outcome.world.rig.row(&Key::Note(id)).into_record() else {
         panic!("a note under {id:?}");
     };
     note
+}
+
+fn kept_deploys(outcome: &Outcome) -> Note {
+    let place = places(outcome)
+        .into_iter()
+        .find(|place| place.connection == DEPLOYS);
+    note_at(outcome, place.expect("a kept deploys note").note)
+}
+
+fn telemetry_notes_stand_ahead_of_their_observation(shared: &Outcome) {
+    let notes: Vec<Note> = places(shared)
+        .into_iter()
+        .filter(|place| place.connection == TELEMETRY)
+        .map(|place| note_at(shared, place.note))
+        .collect();
+    assert!(!notes.is_empty(), "the shared play keeps telemetry notes");
+    for note in notes {
+        let blob = shared.world.blob(note.compartment, &note.body);
+        let text = String::from_utf8_lossy(&blob);
+        let observed = text.lines().find_map(|line| line.strip_prefix("observed "));
+        let observed: u64 = observed.expect("an observed line").parse().unwrap();
+        assert!(
+            ARRIVALS.iter().any(|arrival| arrival.at == observed),
+            "the stored observation is an arrival's time on the connectors' clock"
+        );
+        let created = note.created_at.as_millis();
+        assert!(
+            created > observed && created - observed == STORE_AHEAD,
+            "the note's creation time stands above its observation: {created}, {observed}"
+        );
+    }
 }
 
 /// The defect of the control: the first task's kept `deploys` note and blob, read through the observer.
@@ -909,27 +936,23 @@ mod acceptance {
                     }
                 }
             }
-            let telemetry = shared.played[2]
-                .asked
-                .iter()
-                .find(|asked| ARRIVALS[2].needs[asked.need].connection == TELEMETRY);
-            let order = &telemetry.expect("a telemetry need").reused;
+            let reused = |index: usize| {
+                let mut asked = shared.played[index].asked.iter();
+                let need =
+                    |asked: &&Asked| ARRIVALS[index].needs[asked.need].connection == TELEMETRY;
+                asked.find(need).expect("a telemetry need").reused.clone()
+            };
             let kept = places(&shared).into_iter().filter(|place| {
                 (place.task, place.connection) == (shared.played[0].task, TELEMETRY)
             });
             let kept: Vec<NoteId> = kept.map(|place| place.note).collect();
             assert_eq!(
-                order[..],
+                reused(2)[..],
                 [None, Some(kept[0]), Some(kept[1])],
                 "the new read of 09:15, then the first and the second kept answer"
             );
-            let second = shared.played[1]
-                .asked
-                .iter()
-                .find(|asked| ARRIVALS[1].needs[asked.need].connection == TELEMETRY);
-            let order = &second.expect("a telemetry need").reused;
             assert_eq!(
-                order[..],
+                reused(1)[..],
                 [Some(kept[0]), None],
                 "the first kept answer of 09:30, then the new read of 09:56"
             );
@@ -940,31 +963,7 @@ mod acceptance {
                 (true, false),
                 "the shared prompt of the third run holds tel-ext and the fresh one lacks it"
             );
-            let notes: Vec<NoteId> = places(&shared)
-                .into_iter()
-                .filter(|place| place.connection == TELEMETRY)
-                .map(|place| place.note)
-                .collect();
-            assert!(!notes.is_empty(), "the shared play keeps telemetry notes");
-            for id in notes {
-                let row = shared.world.rig.row(&Key::Note(id)).into_record();
-                let Record::Note(note) = row else {
-                    panic!("a note under {id:?}");
-                };
-                let blob = shared.world.blob(note.compartment, &note.body);
-                let text = String::from_utf8_lossy(&blob);
-                let observed = text.lines().find_map(|line| line.strip_prefix("observed "));
-                let observed: u64 = observed.expect("an observed line").parse().unwrap();
-                assert!(
-                    ARRIVALS.iter().any(|arrival| arrival.at == observed),
-                    "the stored observation is an arrival's time on the connectors' clock"
-                );
-                let created = note.created_at.as_millis();
-                assert!(
-                    created > observed && created - observed == STORE_AHEAD,
-                    "the note's creation time stands above its observation: {created}, {observed}"
-                );
-            }
+            telemetry_notes_stand_ahead_of_their_observation(&shared);
         }
 
         #[test]
