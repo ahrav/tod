@@ -2730,6 +2730,63 @@ mod adapter {
     }
 
     #[test]
+    fn an_open_waits_a_reader_out_at_the_pass_ahead_of_a_pending_step() {
+        use rusqlite::config::DbConfig;
+        use rusqlite::{MAIN_DB, TransactionState};
+
+        const HELD: std::time::Duration = std::time::Duration::from_millis(100);
+        let dir = layout_2_subjects("step-beside-a-reader", 200);
+        let writer = connect(&dir);
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        let second = "UPDATE record SET version = 2 WHERE key = ?1";
+        let changed = writer.execute(second, [subject(7).key().to_bytes()]);
+        assert_eq!(changed.expect("commit a second version"), 1);
+        drop(writer);
+        assert!(log_bytes(&dir) > 32, "the log holds the commit");
+        let reader = connect(&dir);
+        reader.execute_batch("BEGIN").expect("begin the reader");
+        reader
+            .query_row("SELECT count(*) FROM record", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("the reader's first read");
+        assert_eq!(
+            reader.transaction_state(Some(MAIN_DB)),
+            Ok(TransactionState::Read),
+            "the reader holds a read of the log"
+        );
+        let taken = std::time::Instant::now();
+        let reading = std::thread::spawn(move || {
+            std::thread::sleep(HELD);
+            reader.execute_batch("COMMIT").expect("end the reader");
+        });
+        let answer = SqliteStore::open(&dir, clock());
+        let waited = taken.elapsed();
+        reading.join().expect("the reader ends");
+        let store = answer.expect("the pass ahead of the pending step waits the reader out");
+        assert!(
+            waited >= HELD,
+            "the open answers behind the reader's end, {HELD:?} behind its read: {waited:?}"
+        );
+        assert_eq!(log_bytes(&dir), 0, "the open emptied the log");
+        let layout = super::state(&connect(&dir));
+        assert_eq!(
+            (layout.1, (layout.2).1),
+            (4, 4),
+            "the open ran the pending steps"
+        );
+        assert_eq!(
+            store.raw().wait,
+            Some(std::time::Duration::from_millis(5_000)),
+            "the handle's wait"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
     fn the_third_step_s_log_stands_under_its_budget_where_the_fill_and_the_index_builds_write() {
         use rusqlite::params;
         use tod_core::records::{SubjectId, encode};
