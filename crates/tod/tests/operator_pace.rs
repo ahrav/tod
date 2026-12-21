@@ -14263,7 +14263,7 @@ fn stepped(main: &Path, page: u64, scratch: &Path) -> Option<Step> {
     };
     let laid = copy(&alone) && copy(&with);
     let laid = laid && fs::write(scratch.join("with.db-wal"), &log[..end]).is_ok();
-    let read = || -> rusqlite::Result<(u64, u64)> {
+    let read = || -> rusqlite::Result<(i64, i64)> {
         let db = rusqlite::Connection::open(&with)?;
         db.execute("ATTACH DATABASE ?1 AS alone", [alone.display().to_string()])?;
         db.query_row(
@@ -14278,7 +14278,9 @@ fn stepped(main: &Path, page: u64, scratch: &Path) -> Option<Step> {
     let mut step = Step::default();
     if laid {
         match read() {
-            Ok((changed, odd)) => (step.changed, step.odd) = (changed, odd),
+            Ok((changed, odd)) => {
+                (step.changed, step.odd) = (changed.unsigned_abs(), odd.unsigned_abs());
+            }
             Err(error) => step.ended = Some(error.to_string()),
         }
     } else {
