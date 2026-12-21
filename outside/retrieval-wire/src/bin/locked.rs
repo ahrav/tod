@@ -366,24 +366,47 @@ fn main() {
     let number =
         |text: Option<String>, or: u64| text.and_then(|text| text.parse().ok()).unwrap_or(or);
     let all: Vec<String> = std::env::args().skip(1).collect();
-    if let [mode, role, dir, epoch, pause, seed, asks] = all.as_slice()
+    if let [mode, role, dir, numbers @ ..] = all.as_slice()
         && mode == "crew-child"
+        && numbers.len() == 7
     {
-        let numbers = [epoch, pause, seed, asks].map(|text| text.parse().unwrap_or(0));
-        crew::child(role, Path::new(dir), numbers, &ports);
+        let mut parsed = [0_u64; 7];
+        for (slot, text) in parsed.iter_mut().zip(numbers) {
+            *slot = text.parse().unwrap_or(0);
+        }
+        crew::child(role, Path::new(dir), parsed, &ports);
         return;
     }
-    if let [mode, root, writers, seeker, pause, seconds, asks @ ..] = all.as_slice()
+    if let [mode, root, writers, seeker, pause, seconds, more @ ..] = all.as_slice()
         && mode == "crew"
-        && asks.len() < 2
     {
-        let lay = crew::Lay {
+        let mut lay = crew::Lay {
             writers: writers.parse().unwrap_or(1),
             seeker: seeker.parse().ok(),
             pause: pause.parse().unwrap_or(5_000_000),
             seconds: seconds.parse().unwrap_or(150),
-            asks: asks.first().and_then(|text| text.parse().ok()).unwrap_or(0),
+            asks: 0,
+            kind: 0,
+            stall: (0, 0),
+            seekers: 1,
         };
+        for word in more {
+            let (name, value) = word.split_once('=').unwrap_or(("asks", word.as_str()));
+            let mut numbers = value.split(',').map(|text| text.parse().unwrap_or(0));
+            let mut next = || numbers.next().unwrap_or(0);
+            match name {
+                "asks" => lay.asks = next(),
+                "kind" => {
+                    lay.kind = ["wake", "step", "model"]
+                        .iter()
+                        .position(|kind| *kind == value)
+                        .unwrap_or(0) as u64
+                }
+                "stall" => lay.stall = (next(), next()),
+                "seekers" => lay.seekers = usize::try_from(next()).unwrap_or(1),
+                _ => {}
+            }
+        }
         println!("{}", crew::HEAD);
         println!("{}", crew::crew(Path::new(root), &lay, &ports));
         return;
@@ -418,7 +441,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [milliseconds between two requests of the holder's run]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>]"
         ),
     }
 }
