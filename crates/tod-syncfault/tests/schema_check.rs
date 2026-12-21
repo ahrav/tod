@@ -1581,3 +1581,117 @@ fn a_read_between_a_peers_edit_at_the_same_cookie_and_the_commit_leaves_the_comm
     );
     stopped(row, &records, &store);
 }
+
+fn asked() -> tod_core::records::SourceId {
+    tod_core::records::SourceId::new("asked").expect("a source")
+}
+
+fn pending(draw: u128) -> Transaction {
+    use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind};
+    let at = Timestamp::from_millis(AT);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let id = EventId::mint(at, draw).expect("an id time inside the id range");
+    let key = DeliveryKey::new(&format!("key-{draw}")).expect("a delivery key");
+    let kind = EventKind::new("report").expect("a valid label");
+    let hash = ContentHash::of(&draw.to_le_bytes());
+    let delivery = DeliveryId::new(asked(), key);
+    let event = Event::new(id, delivery, kind, hash, scope, CompartmentId::of(scope), at);
+    Transaction::new().put(Record::Event(event), Expect::Absent)
+}
+
+fn figures(store: &SqliteStore) -> (usize, usize) {
+    use tod_core::ports::record_store::{IndexEntry, PageLimit};
+    let summary = store.pending_event_summary(&asked());
+    let summary = summary.expect("the summary answers").count();
+    let entry = IndexEntry::PendingSource(asked());
+    let page = PageLimit::new(3).expect("a page limit");
+    let (mut after, mut count) = (None, 0);
+    loop {
+        let rows = store.records_with(&entry, after.as_ref(), page);
+        let rows = rows.expect("a page of pending events");
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.record().key());
+        count += rows.len();
+    }
+    (summary, count)
+}
+
+fn second_handle(records: &Path) -> SqliteStore {
+    SqliteStore::open(records, clock()).expect("open a second handle")
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_between_a_summary_and_a_commit_quarantines_that_commit() {
+    let (records, store, row) = store_of("summary-trigger");
+    assert_eq!(figures(&store), (0, 0), "the summary ahead of the change");
+    let other = peer(&records);
+    other.execute_batch(TRIGGER).expect(TRIGGER);
+    drop(other);
+    assert_eq!(figures(&store), (0, 0), "the summary behind the change");
+    stopped(row, &records, &store);
+}
+
+#[test]
+fn a_summary_counts_a_peers_pending_event_ahead_of_and_behind_the_handles_commits() {
+    let mut row = Row::new("summary-data");
+    let records = scratch("summary-data");
+    let store = SqliteStore::create(&records, clock()).expect("create the record store");
+    assert_eq!(row.commit(&store, pending(1)), Ok(()), "the first commit");
+    assert_eq!(row.commit(&store, pending(2)), Ok(()), "the second commit");
+    assert_eq!(figures(&store), (2, 2), "behind the handle's two commits");
+    let second = second_handle(&records);
+    assert_eq!(second.commit(pending(3)), Ok(()), "the peer's commit");
+    assert_eq!(figures(&store), (3, 3), "behind the peer's commit");
+    assert_eq!(row.commit(&store, pending(4)), Ok(()), "the third commit");
+    assert_eq!(figures(&store), (4, 4), "behind the handle's third commit");
+    assert_eq!(second.commit(pending(5)), Ok(()), "the peer's second commit");
+    assert_eq!(
+        figures(&store),
+        (5, 5),
+        "behind a peer's commit that follows a commit that compared"
+    );
+    assert_eq!(row.commit(&store, pending(6)), Ok(()), "the fourth commit");
+    assert_eq!(figures(&store), (6, 6), "behind the handle's fourth commit");
+    assert!(store.fault().is_none(), "no fault");
+    row.expect(&[1, 1, 1, 1], &[1, 0, 1, 1]);
+}
+
+fn compared_then_asked(name: &str) -> (PathBuf, SqliteStore, Row, SqliteStore) {
+    let (records, store, mut row) = store_of(name);
+    let second = second_handle(&records);
+    assert_eq!(second.commit(pending(10)), Ok(()), "{name}: the peer's commit");
+    assert_eq!(
+        row.commit(&store, pending(11)),
+        Ok(()),
+        "{name}: the commit that compares"
+    );
+    assert_eq!(figures(&store), (2, 2), "{name}: the summary behind it");
+    (records, store, row, second)
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_behind_a_summary_that_follows_a_comparison_quarantines_the_next_commit()
+ {
+    let (records, store, mut row, second) = compared_then_asked("summary-behind-trigger");
+    drop(second);
+    let other = peer(&records);
+    other.execute_batch(TRIGGER).expect(TRIGGER);
+    drop(other);
+    assert_eq!(figures(&store), (2, 2), "the summary behind the change");
+    refused(&mut row, &records, &store);
+    row.expect(&[1, 1, 1, 1, 0], &[1, 0, 1, 1, 0]);
+}
+
+#[test]
+fn a_summary_that_follows_a_comparison_counts_a_peers_pending_event_and_the_next_commit_passes() {
+    let (records, store, mut row, second) = compared_then_asked("summary-behind-data");
+    assert_eq!(second.commit(pending(12)), Ok(()), "the peer's second commit");
+    assert_eq!(figures(&store), (3, 3), "the summary behind the peer's commit");
+    assert_eq!(row.commit(&store, put(3)), Ok(()), "the commit behind it");
+    assert!(store.fault().is_none(), "no fault");
+    assert!(held(&records, 3), "the put stands");
+    assert_eq!(figures(&store), (3, 3), "the summary behind the handle's commit");
+    row.expect(&[1, 1, 1, 1], &[1, 0, 1, 1]);
+}
