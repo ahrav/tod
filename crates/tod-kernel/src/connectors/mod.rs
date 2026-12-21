@@ -1,17 +1,24 @@
 //! `docs/decisions/449-the-host-s-list-holds-each-connector-s-declaration-and-one-h.md` specifies the source read
 //! and its checks. `docs/decisions/449-a-kept-read-is-a-note-that-cites-its-connection-over-a-store.md` specifies the
 //! kept note, its id and its stored form.
+//! `docs/decisions/450-a-question-answers-from-a-task-s-kept-reads-under-current-ac.md` specifies the question, the
+//! reuse rule and the statement entry.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::fmt;
 
+use tod_core::ports::connector::Window;
 use tod_core::ports::connector::{Cover, Freshness, Read, Revision};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{ConnectionId, ConnectionState, Key, Locator, Note, NoteId, Task, TaskId};
+use tod_core::records::{Cost, RunId, Timestamp, TraceId, TraceKind};
 use tod_core::retention::{HeldAnswer, Registered, Retention, Use, Withheld};
+use tod_core::trace::{TraceContext, TracePayload};
 use tod_core::verbs::Lease;
 
 use crate::entries::derive;
+use crate::trace::kind_only;
 use crate::{DenialKind, Kernel, KernelError, commit_error, unavailable};
 
 const KEPT_READ: &str = "kept-read";
@@ -19,6 +26,10 @@ const KEPT_READ: &str = "kept-read";
 const POSITIONS: u8 = 8;
 
 const VERSION_LINE: &str = "tod kept read v1";
+
+const REUSE: &str = "reuse";
+
+const STATEMENT_LINE: &str = "tod reuse v1";
 
 #[derive(Debug, Default)]
 pub struct Connectors(BTreeMap<ConnectionId, Registered>);
@@ -55,9 +66,209 @@ pub enum Reading {
         /// For `Whole(Unstated)`, `withheld` holds the error from `held.bytes(Use::Keep)`.
         withheld: Option<Withheld>,
     },
+    Reused(Kept),
+}
+
+impl Reading {
+    /// A reused answer supplies the bytes from the task's blob.
+    #[must_use]
+    pub fn turn_bytes(&self) -> Option<Result<&[u8], Withheld>> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Answered { held, .. } => held.bytes(Use::Turn),
+            Self::Reused(kept) => Some(Ok(&kept.bytes)),
+        }
+    }
+
+    #[must_use]
+    pub const fn resource(&self) -> Option<&Locator> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Answered { held, .. } => Some(held.reference()),
+            Self::Reused(kept) => Some(&kept.reference),
+        }
+    }
+}
+
+/// `Kept` represents `bytes` in debug output by their length alone.
+pub struct Kept {
+    pub note: NoteId,
+    pub reference: Locator,
+    pub observed: Timestamp,
+    pub window: Option<Window>,
+    pub revision: Option<Revision>,
+    bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = f.debug_struct("Kept");
+        let length = self.bytes.len();
+        text.field("note", &self.note).field("length", &length);
+        text.finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub connection: ConnectionId,
+    pub read: Read,
+    pub allowance: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reuse {
+    Fresh,
+    Shared,
+}
+
+#[derive(Debug)]
+pub struct Consulted {
+    pub readings: Vec<Reading>,
+    pub statement: TraceId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Unchecked {
+    Part,
+    Stale,
+    Denied,
+    Unavailable,
+    Refused,
+    Withheld,
+}
+
+impl Unchecked {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Stale => "stale",
+            Self::Denied => "denied",
+            Self::Unavailable => "unavailable",
+            Self::Refused => "refused",
+            Self::Withheld => "withheld",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Consult {
+    readings: Vec<(Option<Timestamp>, Reading)>,
+    newest: Option<(NoteId, Revision)>,
+    reused: Vec<(Option<Timestamp>, NoteId, Option<Window>)>,
+    read: Vec<(Option<NoteId>, Option<Window>)>,
+    changed: Option<NoteId>,
+    unchecked: Vec<Unchecked>,
+}
+
+impl Consult {
+    fn reuse(&mut self, walked: Vec<Option<Kept>>, need: &Need) -> Vec<Option<Window>> {
+        let newest = walked.iter().rev().flatten().next();
+        self.newest = newest.and_then(|kept| Some((kept.note, kept.revision.clone()?)));
+        let (taken, missing) = cover(need.read.window, need.allowance, &walked);
+        for (parts, kept) in taken.into_iter().zip(walked) {
+            let (Some(first), Some(kept)) = (parts.first(), kept) else {
+                continue;
+            };
+            let note = kept.note;
+            (self.reused).extend(parts.iter().map(|part| (start(*part), note, *part)));
+            self.readings.push((start(*first), Reading::Reused(kept)));
+        }
+        self.reused.sort_by_key(|(from, _, _)| *from);
+        missing
+    }
+
+    fn call(&mut self, reading: Reading, part: Option<Window>) {
+        if let Reading::Answered { held, kept, .. } = &reading {
+            let words = words(held);
+            if let Some((note, revision)) = &self.newest
+                && !words.contains(&Unchecked::Stale)
+                && held.revision().is_some_and(|stated| stated != revision)
+            {
+                self.changed = Some(*note);
+            }
+            self.read.push((*kept, part));
+            self.unchecked.extend(words);
+        } else {
+            self.unchecked.push(Unchecked::Refused);
+        }
+        self.readings.push((start(part), reading));
+    }
+
+    fn finish(mut self, connection: &ConnectionId) -> (Vec<Reading>, Vec<u8>) {
+        let name = connection.as_str();
+        let mut text = format!("{STATEMENT_LINE}\n");
+        for (_, note, part) in self.reused {
+            text += &format!("reused {name} {note} {}\n", bounds(part));
+        }
+        for (kept, part) in self.read {
+            let note = kept.map_or_else(|| String::from("-"), |note| note.to_string());
+            text += &format!("read {name} {note} {}\n", bounds(part));
+        }
+        if let Some(note) = self.changed {
+            text += &format!("changed {name} {note}\n");
+        }
+        for word in self.unchecked {
+            text += &format!("unchecked {name} {}\n", word.word());
+        }
+        self.readings.sort_by_key(|(from, _)| *from);
+        let readings = self.readings.into_iter().map(|(_, reading)| reading);
+        (readings.collect(), text.into_bytes())
+    }
 }
 
 impl Kernel {
+    pub fn consult_connector(
+        &self,
+        connectors: &Connectors,
+        lease: &Lease,
+        run: RunId,
+        need: &Need,
+        reuse: Reuse,
+    ) -> Result<Consulted, KernelError> {
+        let (task, _) = self.running(lease)?;
+        let mut consult = Consult::default();
+        match self.admitted_entry(connectors, task.id, &need.connection)? {
+            Err(refusal) => consult.call(Reading::Refused(refusal), None),
+            Ok(registered) => {
+                let shared = reuse == Reuse::Shared && registered.retention() == Retention::Durable;
+                let walked = shared.then(|| self.walk_kept(&task, need));
+                for part in consult.reuse(walked.transpose()?.unwrap_or_default(), need) {
+                    let mut read = need.read.clone();
+                    read.window = part;
+                    let reading =
+                        self.read_connector(connectors, lease, &need.connection, &read)?;
+                    consult.call(reading, part);
+                }
+            }
+        }
+        let (readings, payload) = consult.finish(&need.connection);
+        let zero = Cost::from_billionths(0);
+        let context = TraceContext::new(task.id, run, zero, task.scope, task.compartment);
+        let kind = TraceKind::new(REUSE).expect("`reuse` is a valid kind label");
+        let statement = self.record_trace(&context, kind, TracePayload::Bytes(payload))?;
+        Ok(Consulted {
+            readings,
+            statement,
+        })
+    }
+
+    fn walk_kept(&self, task: &Task, need: &Need) -> Result<Vec<Option<Kept>>, KernelError> {
+        let mut walked = Vec::new();
+        for position in 0..POSITIONS {
+            let id = kept_note_id(task.id, &need.connection, &need.read.resource, position);
+            let note = match self.read(task.id, &Key::Note(id)) {
+                Ok(Record::Note(note)) => note,
+                Ok(_) => return Err(KernelError::Unavailable),
+                Err(KernelError::Denied(DenialKind::Read)) => break,
+                Err(error) => return Err(error),
+            };
+            let blob = self.verified_blob(task.compartment, usize::from(position), note.body);
+            walked.push(kept_answer(id, &blob.map_err(kind_only)?));
+        }
+        Ok(walked)
+    }
+
     /// If `admitted_entry` returns a refusal, `read_connector` returns `Ok(Reading::Refused(refusal))` before
     /// calling the connector.
     ///
@@ -191,6 +402,122 @@ fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
          reference {reference}\nrevision {revision}\n"
     );
     [head.as_bytes(), content.unwrap_or_default()].concat()
+}
+
+type Taken = (Vec<Vec<Option<Window>>>, Vec<Option<Window>>);
+
+fn cover(asked: Option<Window>, allowance: u64, walked: &[Option<Kept>]) -> Taken {
+    let mut taken = vec![Vec::new(); walked.len()];
+    let Some(asked) = asked else {
+        let unwindowed =
+            |kept: &Option<Kept>| kept.as_ref().is_some_and(|kept| kept.window.is_none());
+        let Some(newest) = walked.iter().rposition(unwindowed) else {
+            return (taken, vec![None]);
+        };
+        taken[newest].push(None);
+        return (taken, Vec::new());
+    };
+    let mut free = vec![(asked.from().as_millis(), asked.to().as_millis())];
+    let stated = walked.iter().enumerate().filter_map(|(position, kept)| {
+        let kept = kept.as_ref()?;
+        Some((position, kept.window?, kept.observed))
+    });
+    for (position, window, observed) in stated.rev() {
+        let cut = observed.as_millis().saturating_sub(allowance);
+        let usable = (window.from().as_millis(), cut.min(window.to().as_millis()));
+        let mut left = Vec::new();
+        for (from, to) in free {
+            let (cut_from, cut_to) = (from.max(usable.0), to.min(usable.1));
+            if cut_from < cut_to {
+                taken[position].push(span(cut_from, cut_to));
+                let sides = [(from, cut_from), (cut_to, to)].into_iter();
+                left.extend(sides.filter(|(from, to)| from < to));
+            } else {
+                left.push((from, to));
+            }
+        }
+        free = left;
+    }
+    let missing = free.into_iter().map(|(from, to)| span(from, to));
+    (taken, missing.collect())
+}
+
+fn span(from: u64, to: u64) -> Option<Window> {
+    Window::new(Timestamp::from_millis(from), Timestamp::from_millis(to))
+}
+
+fn start(part: Option<Window>) -> Option<Timestamp> {
+    part.map(|part| part.from())
+}
+
+fn bounds(part: Option<Window>) -> String {
+    let millis = |part: Window| format!("{} {}", part.from().as_millis(), part.to().as_millis());
+    part.map_or_else(|| String::from("- -"), millis)
+}
+
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+fn words(held: &HeldAnswer) -> Vec<Unchecked> {
+    let mut words = match held.cover() {
+        Cover::Whole(Freshness::Unstated) => vec![],
+        Cover::Whole(Freshness::Behind) => vec![Unchecked::Stale],
+        Cover::Part(Freshness::Unstated) => vec![Unchecked::Part],
+        Cover::Part(Freshness::Behind) => vec![Unchecked::Part, Unchecked::Stale],
+        Cover::Denied => vec![Unchecked::Denied],
+        Cover::Unavailable => vec![Unchecked::Unavailable],
+    };
+    if matches!(held.bytes(Use::Turn), Some(Err(_))) {
+        words.push(Unchecked::Withheld);
+    }
+    words
+}
+
+fn kept_answer(note: NoteId, blob: &[u8]) -> Option<Kept> {
+    let mut blob = Blob(blob);
+    (blob.line("")? == VERSION_LINE && blob.line("")? == "answer").then_some(())?;
+    let observed = Timestamp::from_millis(blob.line("observed ")?.parse().ok()?);
+    (blob.line("")? == "freshness unstated").then_some(())?;
+    let window = blob.line("window ")?;
+    let window = match window.split_once(' ') {
+        Some((from, to)) => Some(span(from.parse().ok()?, to.parse().ok()?)?),
+        None => (window == "none").then_some(None)?,
+    };
+    let reference = Locator::new(blob.sized("reference ")??).ok()?;
+    let revision = blob.sized("revision ")?.map(Revision::new);
+    Some(Kept {
+        note,
+        reference,
+        observed,
+        window,
+        revision: revision.transpose().ok()?,
+        bytes: blob.0.to_vec(),
+    })
+}
+
+struct Blob<'a>(&'a [u8]);
+
+impl<'a> Blob<'a> {
+    fn line(&mut self, word: &str) -> Option<&'a str> {
+        let end = self.0.iter().position(|byte| *byte == b'\n')?;
+        let line = std::str::from_utf8(&self.0[..end]).ok()?;
+        self.0 = &self.0[end + 1..];
+        line.strip_prefix(word)
+    }
+
+    fn sized(&mut self, word: &str) -> Option<Option<&'a str>> {
+        let rest = self.0.strip_prefix(word.as_bytes())?;
+        if let Some(rest) = rest.strip_prefix(b"none\n") {
+            self.0 = rest;
+            return Some(None);
+        }
+        let space = rest.iter().position(|byte| *byte == b' ')?;
+        let len: usize = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
+        let text = rest.get(space + 1..)?.get(..len)?;
+        self.0 = rest.get(space + 1 + len..)?.strip_prefix(b"\n")?;
+        Some(Some(std::str::from_utf8(text).ok()?))
+    }
 }
 
 #[cfg(test)]
