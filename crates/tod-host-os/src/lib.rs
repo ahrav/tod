@@ -5,6 +5,8 @@
 
 #[allow(unsafe_code)]
 pub mod cache;
+#[allow(unsafe_code)]
+pub mod nowait;
 
 use std::fmt;
 use std::fs::File;

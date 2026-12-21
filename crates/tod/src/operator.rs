@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::Write;
 use std::sync::Arc;
 
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -35,6 +35,8 @@ pub enum Exit {
 
 /// `Failure` messages use fixed text, plus the task id where `cancel` fails at its task: an absent or `Done`
 /// task, a failed walk, or the read of the task after it.
+/// `pause` and `resume` add `: ` and the `PortError`'s text where the record store's `now` fails, and `pause`
+/// also where the blob store's `put` fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure(Cow<'static, str>);
 
@@ -48,6 +50,10 @@ impl std::error::Error for Failure {}
 
 fn failure(reason: &'static str) -> Failure {
     Failure(Cow::Borrowed(reason))
+}
+
+fn unavailable(error: PortError) -> Failure {
+    Failure(format!("{UNAVAILABLE}: {error}").into())
 }
 
 const UNAVAILABLE: &str = "a store is unavailable";
@@ -261,7 +267,7 @@ fn set_paused(ports: &Ports, paused: bool) -> Result<Header, Failure> {
     let (kernel, records) = (kernel(ports), &*ports.record_store);
     for _ in 0..ATTEMPTS {
         let held = kernel.store_scope_row().map_err(|_| failure(UNAVAILABLE))?;
-        let at = records.now().map_err(|_| failure(UNAVAILABLE))?;
+        let at = records.now().map_err(unavailable)?;
         let paused_at = held.as_ref().and_then(|(scope, _)| scope.paused_at);
         if paused_at.is_some() == paused {
             return Ok(Header { at, paused_at });
@@ -287,7 +293,7 @@ fn set_paused(ports: &Ports, paused: bool) -> Result<Header, Failure> {
             ports
                 .blob_store
                 .put(scope.compartment, alert.text().as_bytes())
-                .map_err(|_| failure(UNAVAILABLE))?;
+                .map_err(unavailable)?;
             Some(note)
         } else {
             None
