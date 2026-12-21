@@ -1127,6 +1127,38 @@ mod conformance {
                 });
             }
         }
+
+        #[test]
+        fn suite_refuses_an_answer_apart_from_a_planted_row() {
+            let rows = [
+                ("find-hits f1", "/expect/found/count=3"),
+                ("find-hits f1", "/expect/found/among=[]"),
+                (
+                    "find-source-in-part f2",
+                    r#"/expect/found/holds/0/memory/key="tone""#,
+                ),
+                ("find-hits f1", "/expect/found/more=true"),
+                ("find-stated-lag f2", "/expect/found/behind=[]"),
+                ("read-content r1", r#"/expect/content/text="x""#),
+                ("read-content r1", r#"/expect/content/revision="2""#),
+                ("read-content r1", r#"/expect/content/provenance="x""#),
+                ("read-content-behind r1", "/expect/content/behind=false"),
+                ("read-changed r2", r#"/expect/changed="1""#),
+                ("read-content r1", r#"/expect="denied""#),
+                ("read-changed r2", r#"/expect={"same_as":"r1"}"#),
+            ];
+            for (place, plant) in rows {
+                let set = planted(place, plant);
+                let at = place.rsplit(' ').next();
+                let step = set.steps().find(|step| Some(step.id.as_str()) == at);
+                let rule = step
+                    .and_then(|step| step.rule)
+                    .expect("a call step names its rule");
+                refuses(&row(rule, &format!("{} {place}", FILES[1])), || {
+                    drop(conformance(&Scripted::new(), &set))
+                });
+            }
+        }
     }
 
     mod router {
