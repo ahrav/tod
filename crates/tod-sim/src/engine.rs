@@ -208,6 +208,7 @@ struct Passing {
     /// are both `None` at pass start.
     unbound: Vec<EventId>,
     pending: usize,
+    position: u64,
 }
 
 /// The engine's state behind its lock.
@@ -273,7 +274,7 @@ struct Core {
     /// `rested` stores `(outside(slot), phase)` from the latest pass for `slot` that ended with `slack == true`.
     rested: BTreeMap<SlotId, (u64, Phase)>,
     scans: BTreeMap<SlotId, (SourceId, usize)>,
-    late: BTreeMap<(SlotId, EventId), (u32, usize)>,
+    late: BTreeMap<(SlotId, EventId), (u32, usize, u64)>,
 }
 
 impl Core {
@@ -1588,6 +1589,7 @@ impl Engine for Run {
                 let owed = left(RENEW_BY_MS).map(|(task, token, _)| (task, token, least));
                 let spared = held.filter(|_| left(RENEW_FROM_MS).is_none());
                 let scan = self.core().scans.get(&slot).cloned();
+                let position = scan.as_ref().map(|scan| self.stored_position(&scan.0));
                 let pending = scan.map(|(source, _)| self.world.pending_events(&source));
                 let pending = pending.unwrap_or_default();
                 let free = pending
@@ -1605,6 +1607,7 @@ impl Engine for Run {
                     woken,
                     unbound,
                     pending: pending.len(),
+                    position: position.unwrap_or(0),
                     fresh: core.rested.get(&slot) != Some(&(outside, core.phase)),
                     ..Passing::default()
                 };
@@ -1655,8 +1658,15 @@ impl Engine for Run {
             }
             _ => false,
         };
-        let sought = pass.rounds > 0 && !pass.faulted;
+        let read = pass.rounds > 0 && !pass.faulted;
         let left: Vec<EventId> = pass.unbound.iter().copied().filter(free).collect();
+        let scan = self.core().scans.get(&slot).cloned();
+        let scanned = scan.filter(|_| read && !pass.unbound.is_empty());
+        let (page, position, pending) = scanned.map_or((1, 0, 0), |(source, page)| {
+            let pending = self.world.pending_events(&source).len();
+            (page.max(1), self.stored_position(&source), pending)
+        });
+        let quiet = read && position == pass.position;
         let sources = &self.world.fixture().sources;
         let refused_head = sources.iter().any(|held| {
             crate::roles::intake::cursor(&self.world, &held.source)
@@ -1694,21 +1704,28 @@ impl Engine for Run {
         if resume.is_some() {
             core.count(witness::RESUME);
         }
-        let page = core.scans.get(&slot).map_or(1, |scan| scan.1.max(1));
         let mut late = None;
-        for id in pass.unbound.iter().filter(|_| sought) {
+        for id in &pass.unbound {
             if !left.contains(id) {
                 core.late.remove(&(slot, *id));
                 continue;
             }
-            let held = core.late.entry((slot, *id)).or_insert((0, 0));
-            *held = (held.0 + 1, held.1.max(pass.pending));
+            if !read {
+                continue;
+            }
+            let held = core.late.entry((slot, *id));
+            let held = held.or_insert((0, pass.pending, pass.position));
+            if !quiet || held.2 != position {
+                *held = (0, pending, position);
+                continue;
+            }
+            held.0 += 1;
             let sweeps = u32::try_from(held.1.div_ceil(page)).unwrap_or(u32::MAX);
             if held.0 >= sweeps.saturating_mul(2) {
                 late = Some((*id, held.0, held.1));
             }
         }
-        if sought && !pass.unbound.is_empty() {
+        if quiet && !pass.unbound.is_empty() {
             core.count(witness::BIND);
         }
         drop(core);
@@ -1718,7 +1735,7 @@ impl Engine for Run {
         if let Some((event, passes, pending)) = late {
             let id = FailureId::Clause("bind.late".to_owned());
             let detail = format!(
-                "{passes} seeking passes that no fault met left {event:?} with no task, beside at most {pending} pending events of its source in pages of {page}"
+                "{passes} seeking passes that no fault met and that stored no event left {event:?} with no task, beside {pending} pending events of its source in pages of {page}"
             );
             self.fail(Failure { id, detail });
         }
@@ -1746,7 +1763,9 @@ impl Engine for Run {
     }
 
     fn scans(&self, slot: SlotId, source: SourceId, page: usize) {
-        self.core().scans.insert(slot, (source, page));
+        let mut core = self.core();
+        core.late.retain(|held, _| held.0 != slot);
+        core.scans.insert(slot, (source, page));
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
