@@ -22,8 +22,9 @@ dev-dependency (`62-serde-json-is-a-dev-dependency-of-tod-and-tod-destination-fi
 The eval rig's case reader of `228-the-eval-rig-s-home-and-its-serde-json-dependency.md` was weighed and left, since
 an adapter crate of a later provider would then depend on the simulation rig. A derived reader takes a JSON array in
 an object's place; that is a stated limit at `format: 1`, and no case plays it. While `format` stays 1 one kind of
-change is read: a further element of a list. A new, dropped or renamed key, a new word, a further file or a changed
-written form takes `format: 2`.
+change is read: a further element of a list, as a row that asserts only what contract version 1 states and changes no
+standing row's expectation. A new, dropped or renamed key, a new word, a further file, a changed written form or a
+changed meaning of a key or a word takes `format: 2`.
 
 **Ids and places.** An id is 32 lowercase hex digits, chosen by hand so that no twelve places in a row are decimal
 digits, and the suite builds each identity through `Identity::of_chain` from scope values made of those ids. Each

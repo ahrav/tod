@@ -14,8 +14,6 @@ use crate::records::{
 
 pub const VERSION: u32 = 1;
 
-pub const BINDING_LENGTH_MS: u64 = 600_000;
-
 bounded_text! {
     SourceName, at most 64 bytes;
     MemoryKey, at most 512 bytes;
@@ -388,6 +386,8 @@ struct State {
 }
 
 impl InMemoryRetrieval {
+    pub const BINDING_LENGTH_MS: u64 = 600_000;
+
     pub fn record(&self, entry: Entry) -> Revision {
         let mut state = self.lock();
         state.written += 1;
@@ -549,7 +549,8 @@ impl State {
         };
         let granted = request.sources.iter().filter(open).cloned().collect();
         let deadline = request.call.deadline.as_millis();
-        let ends = Timestamp::from_millis(deadline.saturating_add(BINDING_LENGTH_MS));
+        let ends =
+            Timestamp::from_millis(deadline.saturating_add(InMemoryRetrieval::BINDING_LENGTH_MS));
         let id = BindingId(format!("b-{}", self.made + 1));
         match Offer::new(request, id, VERSION, &granted, &request.operations, ends) {
             None => BindAnswer::Refused(Refusal::Version(BTreeSet::from([VERSION]))),
@@ -582,22 +583,26 @@ impl State {
             return FindAnswer::Rejected;
         }
         let tod = (!keys.is_empty()).then(SourceName::tod);
-        let (mut covers, mut ranked) = (BTreeMap::new(), Vec::new());
+        let (mut covers, mut ranked, mut unsearched) = (BTreeMap::new(), Vec::new(), Vec::new());
         for source in tod.iter().chain(&request.sources) {
             let cover = self.cover(binding.identity, source);
             let mut matched = self.matches(binding.identity, source, request);
             match &cover {
                 Cover::Whole(_) => {}
-                Cover::Part(_) => matched.truncate(matched.len() / 2),
+                Cover::Part(_) => unsearched.extend_from_slice(&matched[matched.len() / 2..]),
                 Cover::Denied | Cover::Unavailable => matched.clear(),
             }
             ranked.append(&mut matched);
             covers.insert(source.clone(), cover);
         }
         ranked.sort();
-        let limit = request.limit.get();
-        let more = ranked.len() > limit;
-        let hits = ranked.into_iter().take(limit).map(|(.., h)| h).collect();
+        let searched = ranked.iter().filter(|r| !unsearched.contains(r)).count();
+        let limited = ranked.iter().take(request.limit.get());
+        let hits: Vec<Hit> = limited
+            .filter(|r| !unsearched.contains(r))
+            .map(|(.., h)| h.clone())
+            .collect();
+        let more = searched > hits.len();
         FindAnswer::Found(Found { hits, more, covers })
     }
 
@@ -723,7 +728,10 @@ const CANDIDATES: &str = "every record hit is a candidate at the version sent";
 const ASKED: &str = "every memory hit is of an asked source";
 const COVERED: &str = "no hit is of a source that is denied or unavailable";
 const REPORTED: &str = "every asked source has one cover";
-const TOKENS: &str = "no key, revision, view or binding id holds a fixture's token";
+const TOKENS: &str = "no key, revision, view, source name or binding id holds a fixture's token";
+const PLACES: &str = "a set holds at most 65,535 cases";
+const STEP_IDS: &str = "the steps of a case have distinct ids";
+const SCOPES: &str = "the workspaces and the principals of a set have distinct names and scope ids";
 
 pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
     let numbers = set
@@ -738,15 +746,18 @@ pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
     let (mut played, mut bindings, mut place) = (Played::default(), BTreeSet::new(), 0);
     for (file, cases) in &set.files {
         for case in &cases.cases {
-            place += 1;
             let at = format!("{file} {}", case.id);
+            place = u16::checked_add(place, 1).unwrap_or_else(|| panic!("{at}: {PLACES}"));
+            let ids: BTreeSet<&str> = case.steps.iter().map(|step| step.id.as_str()).collect();
+            assert_eq!(ids.len(), case.steps.len(), "{at}: {STEP_IDS}");
             let mut play = Play::new(factory, set, &tokens, bindings, place, &at);
             for step in &case.steps {
                 let at = format!("{at} {}", step.id);
+                if !play.declined {
+                    play.step(step, &at, &mut played);
+                }
                 if play.declined {
                     played.not_played.push(at);
-                } else {
-                    play.step(step, &at, &mut played);
                 }
             }
             bindings = play.bindings;
@@ -823,6 +834,13 @@ impl<'a> Play<'a> {
                 .insert(principal.workspace.as_str(), identity.workspace());
             play.principals.insert(principal.name.as_str(), identity);
         }
+        let root_ids: BTreeSet<ScopeId> = roots.values().map(|root| root.id).collect();
+        let identities: BTreeSet<&Identity> = play.principals.values().collect();
+        assert!(
+            root_ids.len() == set.records.workspaces.len()
+                && identities.len() == set.records.principals.len(),
+            "{at}: {SCOPES}"
+        );
         for entry in &set.records.entries {
             play.stage(&fixture::Stage::Record(entry.clone()), at);
         }
@@ -1068,7 +1086,14 @@ impl<'a> Play<'a> {
                 self.bound.insert(step.id.as_str(), taken.clone());
                 Some(taken)
             }
-            Some(BindAnswer::Refused(_)) | None => None,
+            Some(BindAnswer::Refused(
+                Refusal::Version(_)
+                | Refusal::Scope
+                | Refusal::Session
+                | Refusal::Unavailable
+                | Refusal::Rejected,
+            ))
+            | None => None,
         };
         if let Some(answer) = &body {
             let fits = self.bind_fits(step.expect.as_ref(), answer, taken.as_ref(), at);
@@ -1159,7 +1184,10 @@ impl<'a> Play<'a> {
                     self.general(&request, found, at);
                     self.find_fits(expect, answer, at)
                 }
-                (expect, answer) => self.find_fits(expect, answer, at),
+                (
+                    expect,
+                    answer @ (FindAnswer::Unavailable | FindAnswer::Ended | FindAnswer::Rejected),
+                ) => self.find_fits(expect, answer, at),
             };
             assert!(fits, "{}: {at}", rule(step, at));
         }
@@ -1260,7 +1288,8 @@ impl<'a> Play<'a> {
             });
             assert!(open, "{COVERED}: {at}");
         }
-        for cover in found.covers.values() {
+        for (source, cover) in &found.covers {
+            self.clean(source.as_str(), at);
             if let Some(view) = cover_view(cover) {
                 self.clean(view.as_str(), at);
             }
@@ -1289,7 +1318,7 @@ impl<'a> Play<'a> {
             .filter(|(source, cover)| covers.contains_key(*source) && cover_behind(cover))
             .map(|(source, _)| source)
             .collect();
-        found.hits.len() == expected.count
+        expected.count.is_none_or(|count| found.hits.len() == count)
             && found.hits.iter().all(|hit| among.contains(hit))
             && holds.iter().all(|hit| found.hits.contains(hit))
             && found.more == expected.more
@@ -1697,7 +1726,8 @@ pub mod fixture {
     #[serde(deny_unknown_fields)]
     pub struct Found {
         pub among: Vec<Hit>,
-        pub count: usize,
+        #[serde(default)]
+        pub count: Option<usize>,
         pub more: bool,
         pub covers: BTreeMap<SourceName, CoverWord>,
         #[serde(default)]
@@ -2126,8 +2156,9 @@ mod tests {
             MemoryKey::new(marker).unwrap(),
             Revision::new("r1").unwrap(),
         );
+        let claim = ClaimId::mint(Timestamp::from_millis(1), 0x7a_7a7a).unwrap();
         let found = Found {
-            hits: vec![hit],
+            hits: vec![hit, Hit::Record(Key::Claim(claim), 3)],
             more: false,
             covers: BTreeMap::from([(source("notes"), Cover::Part(Freshness::Unstated))]),
         };
@@ -2152,8 +2183,12 @@ mod tests {
             ),
         ];
         for text in &texts {
-            for held in [marker.to_owned(), hex.clone(), hex.to_uppercase()] {
-                assert!(!text.contains(&held), "RC-9 row 1: {text}");
+            let claims = [claim.to_string(), format!("{claim:?}")];
+            for held in [marker.to_owned(), hex.clone(), hex.to_uppercase()]
+                .iter()
+                .chain(&claims)
+            {
+                assert!(!text.contains(held.as_str()), "RC-9 row 1: {text}");
             }
         }
         let other = ReadAnswer::Content(served("another text"));

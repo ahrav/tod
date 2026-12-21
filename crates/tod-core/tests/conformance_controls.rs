@@ -853,6 +853,46 @@ mod conformance {
                 "a file that states its format twice is refused"
             );
             assert!(parse(&committed).is_ok(), "the committed set loads");
+            let mut copy = committed.clone();
+            let mut value: serde_json::Value =
+                serde_json::from_str(&copy[3].1).expect("a committed file reads");
+            value["format"] = 2.into();
+            let _contract = value
+                .as_object_mut()
+                .and_then(|file| file.remove("contract"));
+            copy[3].1 = value.to_string();
+            let refused = parse(&copy).expect_err(FILES[3]);
+            assert!(refused.contains("the fixture's format is 1"), "{refused}");
+            let mut set = load();
+            set.files[0].1.cases[1].steps[1].id = set.files[0].1.cases[1].steps[0].id.clone();
+            refuses(
+                "cases/outcomes.json bind-over-two-sources: the steps of a case have distinct ids",
+                || drop(conformance(&Scripted::new(), &set)),
+            );
+            let mut set = load();
+            let first = set.records.workspaces[0].id.clone();
+            set.records.workspaces[1].id = format!("ffff{}", &first[4..]);
+            refuses(
+                "the workspaces and the principals of a set have distinct names",
+                || drop(conformance(&Scripted::new(), &set)),
+            );
+            for plant in ["under", "expect", "rule"] {
+                let mut set = load();
+                let steps = &mut set.files[0].1.cases[4].steps;
+                let (bind, stage) = (steps[0].clone(), &mut steps[1]);
+                match plant {
+                    "under" => steps[0].under = Some(bind.id),
+                    "expect" => stage.expect = bind.expect,
+                    _ => stage.rule = bind.rule,
+                }
+                let at = if plant == "under" { "b0" } else { "s1" };
+                refuses(
+                    &format!(
+                        "bind-refused-for-scope {at}: a step holds one of stage, bind, find and read"
+                    ),
+                    || drop(conformance(&Scripted::new(), &set)),
+                );
+            }
             let mut set = load();
             set.files[0].1.format = 2;
             refuses("the fixture's format is 1", || {

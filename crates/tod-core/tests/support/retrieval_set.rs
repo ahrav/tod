@@ -21,6 +21,27 @@ pub fn directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/retrieval/v1")
 }
 
+pub fn layout(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![(root.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        for entry in std::fs::read_dir(folder).expect("the fixture directory reads") {
+            let entry = entry.expect("an entry reads");
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            let kind = entry.file_type().expect("an entry's type reads");
+            if kind.is_dir() {
+                folders.push((entry.path(), format!("{name}/")));
+            } else if !kind.is_file() {
+                found.push(format!("{name} is no regular file"));
+            } else if name.ends_with(".json") {
+                found.push(name);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 pub fn texts() -> Vec<(&'static str, String)> {
     let read = |name: &'static str| {
         let text = std::fs::read_to_string(directory().join(name));
@@ -35,7 +56,9 @@ pub fn load() -> Set {
 
 #[derive(serde::Deserialize)]
 struct Header {
+    #[serde(default)]
     format: serde_json::Value,
+    #[serde(default)]
     contract: serde_json::Value,
 }
 

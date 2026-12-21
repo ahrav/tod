@@ -110,16 +110,16 @@ Three sentences bind any provider and show to no consumer at run time: C16 (no c
 revision, a view or a binding id; a revision of one key unchanged by a write to another key), C18 (a binding id of
 its own for each Bind) and C20 (a Read at or after its Find's view). Beside them stands the end at the stated time of
 C23: the scripted provider holds no clock and ends bindings at its restart, so no case of this set plays a binding's
-end at its stated time. The scripted provider keeps the four, and the ruling that pins a real provider reads them
-against that provider. The suite holds C16 and C20 where one play can show them: no answer's names hold a fixture
+end at its stated time. The scripted provider keeps C16, C18 and C20 and ends no binding at its stated time, and the
+ruling that pins a real provider reads all four against that provider. The suite holds C16 and C20 where one play can show them: no answer's names hold a fixture
 token, a key with equal histories in two workspaces reads equal there also after a hidden write beside it in one of
 them, and a Read after its Find gives content at the Find's revision. The suite cannot tell an opaque text from a
 digest of content.
 
 ### Two choices that stay open
 
-1. A cover for a source that the Find did not ask is ignored by Tod and by the suite, and a hit of such a source
-   breaks the request. This is the default until the two teams' joint test rules on it.
+1. A cover for a source that the Find did not ask is ignored by Tod and by the suite, which still reads its source
+   name and its view under the token rule, and a hit of such a source breaks the request. This is the default until the two teams' joint test rules on it.
 2. Where a denied source and an outage, or an outage and a missing or changed key, hold at one Read, the contract
    fixes no order between them, and no row of `cases/outcomes.json` lays such a pair at one Read. The orders the rows
    fix: `Unavailable` of a provider that is not available ahead of `Ended`, of a refusal for the version, of `Found`
@@ -146,15 +146,15 @@ too.
 | `available` | state | `false`: every call answers `Unavailable`, never an empty result; `true` lifts it |
 | `restart` | state | every binding ends: a request under an earlier binding answers `Ended` |
 | `source_down` | fault | the source's cover is `Unavailable` beside the other sources' hits, and a Read of it is `Unavailable` |
-| `source_part` | fault | the source's cover is `Part`, and it searches the first half of its plain matches in key order, rounded down, so its hits are hits of the plain Find |
-| `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that changes what the principal reads, with the freshness `Behind(view)`; a write that changes nothing the principal reads, and a `hide`, move neither the state nor the view |
+| `source_part` | fault | the source's cover is `Part`, and its hits are hits of the plain Find at the same limit: the scripted provider searches the first half of the source's plain matches in key order, rounded down, and drops the plain Find's hits of the other half |
+| `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that changes what the principal reads, with the freshness `Behind(view)`, so a key that a `delete` or a record the principal does not read took from it answers at its earlier revision until `clear`; a write that changes nothing the principal reads, and a `hide`, move neither the state nor the view |
 | `hold_reply` | the factory's hook | the factory moves its reading of the clock past the call's deadline inside the next call, so `accept` gives `Late` |
 | `clear` | the end of faults | lifts every fault and the held reply; lifts no state |
 
 The controls name a workspace and a source, and a source control takes the candidates' source `tod` as any other.
 A factory that cannot lay a state panics, and the suite names the step. A factory that cannot lay a fault, a held
-reply or `clear` answers `Declined`; the suite then plays nothing more of that case and returns every later step of
-it by file, case and step in `Played::not_played`, which the caller asserts. An unplayed row is never counted as
+reply or `clear` answers `Declined`; the suite then plays nothing more of that case and returns the declined step and
+every later step of it by file, case and step in `Played::not_played`, which the caller asserts. An unplayed row is never counted as
 passed.
 
 ## The files
@@ -162,7 +162,7 @@ passed.
 | File | Holds |
 |---|---|
 | `records.json` | three workspaces of two organizations, `a1` and `a2` of `org-a` and `b1` of `org-b`; the principals `a-user-1` and `a-harness-2` of `a1`, `a-user-2` of `a2` and `b-user-1` of `b1`; the sources `notes`, `decisions` and `handoffs`; the seeded entries; the named candidates |
-| `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended` and of a refusal for the version; a stated lag beside a hidden write and beside a `hide`; the scene of two principals bound at once under one session name; and a Bind that follows an earlier Bind of the same principal |
+| `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended` and of a refusal for the version; a stated lag beside a hidden write and beside a `hide`, and after a `delete` and a record the principal does not read; the scene of two principals bound at once under one session name; a Bind that follows an earlier Bind of the same principal; a Find under a binding for `read` alone; and the candidates' source `tod` down |
 | `cases/hidden-match.json` | the provider's side of shared case 1, the row of a second principal over an entry hidden from it, and the row of a revision beside a hidden write |
 | `cases/changed-revision.json` | the provider's side of shared case 2, with and without a project path in the provenance; the row of a Read after its Find; the row of one key in two organizations |
 | `cases/replay-and-fresh.json` | the provider's side of shared case 3 |
@@ -177,17 +177,26 @@ The form of every file:
 - Every object refuses a key it does not name. While `format` stays 1 one kind of change is read: a further element
   of a list (an entry, a case, a step). A further case stands after the last case of the last file and a further step
   after the last step of its case, so each standing case keeps its place; a further entry's token stands in no
-  standing query, and no standing row names its workspace, source and key. A new, dropped or renamed key, a new word,
-  a further file and a changed written form of a file's values take `format: 2`; a changed written form of the two
+  standing query, and no standing row names its workspace, source and key. A further row asserts only what contract
+  version 1 states and changes no standing row's expectation. A new, dropped or renamed key, a new word,
+  a further file, a changed written form of a file's values and a changed meaning of a key or a word take `format: 2`; a changed written form of the two
   ids takes a new contract version. A reader built on derived JSON types takes an array in an object's place, a
   `null` in an absent key's place, and the last of two equal keys of a map such as `covers`.
+- `records.json` holds `format`, `contract`, `workspaces` (each `name`, `organization` and `id`), `principals` (each
+  `name`, `workspace` and an optional `id`; a principal with no `id` is the user at its workspace's root scope, and one
+  with an `id` is a child scope of that root), `sources`, `entries` (each with the keys of the stage word `record`) and
+  `candidates` (each `name`, `record` with `claim` and `version`, and `text`). A case file holds `format`, `contract`
+  and `cases`. Every file states `sources` and `organization`, which describe the set and which no rule of the suite
+  reads. A key that the step list below marks may be left out, and every other key is required.
 - A name is 1 to 64 of `a` to `z`, `0` to `9` and `-`. An id is 32 lowercase hex digits. A workspace id and a
   principal id are two kinds; a user at a root scope holds the same 16 bytes in both, and `a-harness-2` is a child
   scope of `a1` with an id of its own. A key left out means absent; the files hold no `null`.
 - Each case stands in workspaces of its own. Its place is its position in the set, counted from 1 over the case
   files in the order above and the cases in each file's order. The scope id of a fixture id in the case at place `p`
   is the fixture id with its first four hex digits replaced by `p` as four lowercase hex digits. Before each case
-  the suite stages every entry of `records.json` under that case's ids.
+  the suite stages every entry of `records.json` under that case's ids. Two workspace ids, or two principal ids, of one set differ
+  after their first four hex digits; the workspaces and the principals have distinct names; the steps of a case have
+  distinct ids; a set holds at most 65,535 cases; and each case ends with the provider available and no fault laid.
 - A revision in a file is a label. A `record` step returns the revision the provider made, and the suite sends and
   compares that revision wherever a row names the label under the same workspace, source and key; the newest
   revision of a label stands. A label that no `record` gave is sent as its own text.
@@ -213,9 +222,12 @@ step: the suite requires that reply and that binding dropped for this Bind, a ch
 - `bind`: `principal`, `sources`, `operations` (`find`, `read`), `session`, `versions`.
 - `find`: `query`, `sources`, `candidates` (names of `records.json`), `limit`.
 - `read`: `source`, `key`, `expected` (a label).
+- Keys that may be left out: `session` of a `bind`, which then names no session; `candidates` of a `find`, `holds` and
+  `behind` of a `found`, each then an empty list; `count` of a `found` as stated below; `behind` of a `content`, then
+  false; and `under`, `deadline` and `earlier` where a step carries none.
 - `expect` words of a Bind: `bound` (`sources`, `operations`, `version`), `refused_version` (`accepts`, the versions
   the answer must hold), `refused_scope`, `unavailable`, `rejected`.
-- `expect` words of a Find: `found` (`among`, the hits any returned hit is one of; `count`; `more`; `covers`, a word
+- `expect` words of a Find: `found` (`among`, the hits any returned hit is one of; `count`, which a row with a `part` cover may leave out and every other row states; `more`; `covers`, a word
   for each asked source out of `whole`, `part`, `denied` and `unavailable`; `holds`, the hits the answer must hold;
   `behind`, the sources whose freshness is behind, every other source's freshness being not behind), `unavailable`,
   `ended`, `rejected`.
@@ -263,8 +275,8 @@ reply passes `accept` for its call and, at a Find and a Read, for the step's bin
 `BindRequest::take` and has an id that no earlier binding of the play holds; a `Found` holds at most `limit` hits,
 all distinct; a `Found` with no hit under whole covers states `more` false; every record hit is a candidate at the
 version sent; every memory hit is of an asked source; no hit is of a source whose cover is `Denied` or
-`Unavailable`; every asked source has one cover, and a cover of a source not asked is ignored; and no key, revision,
-view or binding id holds a fixture token. The suite also refuses a set whose files state another `format` or
+`Unavailable`; every asked source has one cover, and a cover of a source not asked is ignored by every rule but the
+last; and no key, revision, view, source name of a cover or binding id holds a fixture token. The suite also refuses a set whose files state another `format` or
 `contract` than 1.
 
 ## Versions
@@ -280,7 +292,9 @@ contract versions held at one commit stand under two paths.
 
 A reader of the six files that judges `format` first and then `contract`, and a factory over its own provider that
 implements `Factory`: `port` gives the provider, `now` gives the reader's clock, and `stage` lays each stage word or
-answers `Declined` for a fault it cannot lay. The cases of this repository show both: the loader in
+answers `Declined` for a fault it cannot lay. The suite sets each call's deadline 1,000 milliseconds (`DEADLINE_MS`)
+past the factory's clock reading at the call, and a `"deadline": "past"` step sets it one millisecond before that
+reading; `Reply::accept` judges the deadline on the factory's clock. The cases of this repository show both: the loader in
 `crates/tod-core/tests/support/retrieval_set.rs` and the factory over the scripted provider beside it.
 
 ## What the set does not hold

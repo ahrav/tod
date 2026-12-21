@@ -5,7 +5,7 @@ Ticket 403 is the second pull request of the first retrieval contract. It adds t
 `crates/tod-core/src/ports/retrieval.rs`, beside the nineteen ports of "Six ports are called at M0 and thirteen are
 provisional", with its values, its in-memory adapter `InMemoryRetrieval` (the scripted provider), and its suite
 `conformance(factory, set)`, which is also the consumer test that another repository runs against its own
-provider. The port is provisional as the thirteen are: no verb of a default build calls it, `Ports` holds no field
+provider. The port is provisional as the ten ports outside `Ports` are: no verb of a default build calls it, `Ports` holds no field
 for it, and no binary wires it.
 
 ## The port's header, stated here
@@ -33,13 +33,14 @@ synchronous and object-safe", which say that every fallible port method but the 
 other way was kinds added to the `PortErrorKind` that every port shares, where the answers of the contract (a part,
 a denial, an ended binding, a changed revision) mean nothing to any other port; and a `PortError` carries a detail
 for a person, which a provider could fill with a hidden key. The enums carry no `#[non_exhaustive]`, and the port's
-file denies `clippy::wildcard_enum_match_arm`, so a value added later fails the build at every match and takes a new
-contract version.
+file denies `clippy::wildcard_enum_match_arm`; the suite holds for each answer enum a match that names every value, so
+a value added later fails the build there and takes a new contract version.
 
 Each reply is a `Reply<T>` with private fields: the request id it answers and, for a Find and a Read, the binding id
 and the version it was served under. `Reply::accept` gives the body or `Dropped` as `Mismatched`, `Version` or
 `Late`, judged in that order. A provider's Bind answers `BindAnswer::Bound(Offer)`, and `BindRequest::take` is the
-one way from an `Offer` to a `Binding`, the value that a Find, a Read and `accept` take: it keeps a binding made for
+one way from an `Offer` to a `Binding`, the value that `accept` takes at a Find and a Read, whose requests name the
+binding by its id: it keeps a binding made for
 that request's id and identity at an offered version and within what was asked. A binding states the request id of
 the Bind that asked for it. An independent consumer that took a binding without a request id that the binding names
 ran 1,944 of 48,000 seeded steps under an earlier binding; the suite holds a case of a later Bind offered an earlier
@@ -47,7 +48,7 @@ Bind's reply.
 
 ## Where it departs from the provisional ports' rule
 
-The provisional ports have one or two methods and an in-memory adapter with no controls. `Retrieval` has three,
+The provisional ports have one or two methods. `Retrieval` has three,
 since the contract's three operations are one port, and its in-memory adapter carries controls, since the consumer
 test needs a provider that can be put into each state a real provider can be in.
 
@@ -57,10 +58,11 @@ test needs a provider that can be put into each state a real provider can be in.
 revisions as a count for each key, so a revision of one key does not move with a write to another key; a provider
 that numbered every write of a store from one count differed from a second world by a revision number alone in 10
 of 12,000 steps of an outside measure, and 0 with a count for each key. It names binding ids from a count over its
-life, states each binding's end as the Bind's deadline plus `BINDING_LENGTH_MS`, and ends bindings at `restart`
+life, states each binding's end as the Bind's deadline plus `InMemoryRetrieval::BINDING_LENGTH_MS`, and ends bindings at `restart`
 alone. Under the stated lag a source answers from its state before the last write that changes what the binding's
-principal reads, and names the view from a count of those writes; a write that changes nothing the principal reads
-moves neither the answer nor the view, and a `hide` keeps the writes of the key it hides that came before it.
+principal reads, and names the view from a count of those writes, so a key that a delete or a record the principal
+does not read took from it answers at its earlier revision, marked behind; a write that changes nothing the principal
+reads moves neither the answer nor the view, and a `hide` keeps the writes of the key it hides that came before it.
 
 Its nine controls are six states (`record`, `delete`, `hide`, `take_source`, `set_available`, `restart`) and three
 faults laid by `fault` (`Down`, `Part`, `Lag`), with `clear_faults`, which lifts the faults alone. A fault acts until
@@ -78,7 +80,7 @@ key order.
 The suite stands in the port's file so that another repository calls the same function. Each case of the set stands
 in workspaces of its own, made from the fixture's ids and the case's place in the set, so one provider serves the
 whole set and the factory seeds each case's records under that case's ids. A factory that cannot lay a fault returns
-`Declined`, and the suite returns that case's later steps in `Played::not_played`; no case of this ticket plays a
+`Declined`, and the suite returns the declined step and that case's later steps in `Played::not_played`; no case of this ticket plays a
 declining factory, so a reader of the suite function holds that branch.
 
 Eight wrong adapters in `crates/tod-core/tests/conformance_controls.rs` each break one rule of the scripted

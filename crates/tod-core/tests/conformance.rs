@@ -2331,9 +2331,9 @@ mod conformance {
 
         use tod_core::identity::Identity;
         use tod_core::ports::record_store::PageLimit;
-        use tod_core::ports::retrieval::fixture::{Expect, Set, Stage};
+        use tod_core::ports::retrieval::fixture::{CoverWord, Expect, Set, Stage};
         use tod_core::ports::retrieval::{
-            BindAnswer, BindRequest, Binding, Call, Candidate, Content, Entry, FindAnswer,
+            BindAnswer, BindRequest, Binding, Call, Candidate, Content, Entry, Fault, FindAnswer,
             FindRequest, Hit, InMemoryRetrieval, Logged, MemoryKey, Operation, Provenance, Query,
             ReadAnswer, ReadRequest, Retrieval, Revision, SourceName, conformance,
         };
@@ -2342,7 +2342,7 @@ mod conformance {
             Statement, Timestamp,
         };
 
-        use crate::retrieval_set::{FILES, Scripted, directory, load};
+        use crate::retrieval_set::{FILES, Scripted, directory, layout, load};
 
         #[test]
         fn in_memory() {
@@ -2359,6 +2359,10 @@ mod conformance {
                 "SP-7 row 1: every row is played"
             );
             let calls = set.steps().filter(|step| step.is_call()).count();
+            assert!(
+                played.accepted.len() > 1,
+                "RC-3 row 4: the play takes bindings"
+            );
             assert_eq!(
                 played.calls.len(),
                 calls,
@@ -2409,24 +2413,11 @@ mod conformance {
         }
 
         fn the_set_keeps_its_form(set: &Set) {
-            let mut found: Vec<String> = Vec::new();
-            for (folder, prefix) in [(directory(), ""), (directory().join("cases"), "cases/")] {
-                for entry in std::fs::read_dir(folder).expect("the fixture directory reads") {
-                    let name = entry
-                        .expect("an entry reads")
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned();
-                    if name.ends_with(".json") {
-                        found.push(format!("{prefix}{name}"));
-                    }
-                }
-            }
-            found.sort();
             let mut files = FILES.map(str::to_owned).to_vec();
             files.sort();
             assert_eq!(
-                found, files,
+                layout(&directory()),
+                files,
                 "SP-11 row 1: the directory holds the six files"
             );
             assert_eq!(
@@ -2436,6 +2427,43 @@ mod conformance {
             );
             for (name, file) in &set.files {
                 assert_eq!((file.format, file.contract), (1, 1), "SP-11 row 2: {name}");
+            }
+            the_layout_refuses_strays(&files);
+            for step in set.steps() {
+                if let Some(Expect::Found(found)) = &step.expect {
+                    let part = found.covers.values().any(|cover| *cover == CoverWord::Part);
+                    assert!(
+                        part || found.count.is_some(),
+                        "a found row states its count: {}",
+                        step.id
+                    );
+                }
+            }
+            for (name, file) in &set.files {
+                for case in &file.cases {
+                    for (at, step) in case.steps.iter().enumerate() {
+                        let fault = matches!(
+                            step.stage,
+                            Some(
+                                Stage::SourceDown(_)
+                                    | Stage::SourcePart(_)
+                                    | Stage::LagStated(_)
+                                    | Stage::HoldReply
+                            )
+                        );
+                        let call = case.steps.get(at + 1).is_some_and(|next| next.is_call());
+                        let clear = case
+                            .steps
+                            .get(at + 2)
+                            .is_some_and(|last| last.stage == Some(Stage::Clear));
+                        assert!(
+                            !fault || (call && clear),
+                            "one call and then clear follow a fault: {name} {} {}",
+                            case.id,
+                            step.id
+                        );
+                    }
+                }
             }
             let texts: Vec<&str> = set.texts().collect();
             let tokens = set.tokens();
@@ -2477,6 +2505,37 @@ mod conformance {
                 }
                 assert!(!text.contains('@'), "SP-11 row 6: {name} holds an address");
             }
+        }
+
+        fn the_layout_refuses_strays(files: &[String]) {
+            let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("retrieval-layout-{}", std::process::id()));
+            let _fresh = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("cases/more")).expect("the copy's folders make");
+            for name in files.iter().map(String::as_str).chain(["README.md"]) {
+                std::fs::write(root.join(name), "{}").expect("the copy's file writes");
+            }
+            assert_eq!(
+                layout(&root),
+                files,
+                "SP-11 row 1: the copy holds the six files"
+            );
+            let nested = root.join("cases/more/outcomes.json");
+            std::fs::write(&nested, "{}").expect("the nested file writes");
+            assert_ne!(layout(&root), files, "SP-11 row 1: a nested file counts");
+            std::fs::remove_file(&nested).expect("the nested file goes");
+            #[cfg(unix)]
+            {
+                let linked = root.join(FILES[0]);
+                std::fs::remove_file(&linked).expect("the records file goes");
+                std::os::unix::fs::symlink(root.join(FILES[1]), &linked).expect("the link makes");
+                assert_ne!(
+                    layout(&root),
+                    files,
+                    "SP-11 row 1: a link is no file of the set"
+                );
+            }
+            std::fs::remove_dir_all(&root).expect("the copy goes");
         }
 
         fn every_word_is_used(set: &Set) {
@@ -2699,6 +2758,60 @@ mod conformance {
                 provider.requests(),
                 sent,
                 "SP-4 row 1: the log holds each request in call order"
+            );
+            let mut limited = |fault: Option<Fault>| {
+                if let Some(fault) = fault {
+                    provider.fault(who.workspace(), name("notes"), fault);
+                }
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: vec![name("notes"), name("decisions")],
+                    candidates: Vec::new(),
+                    limit: PageLimit::new(2).expect("a limit"),
+                };
+                let answer = provider.find(&request).accept(&request.call, now, &binding);
+                provider.clear_faults();
+                match answer {
+                    Ok(FindAnswer::Found(found)) => (found.hits, found.more),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let (plain, part) = (limited(None), limited(Some(Fault::Part)));
+            assert_eq!(
+                (plain, part),
+                (
+                    (
+                        vec![memory("notes", "a-three"), memory("notes", "b-one")],
+                        true
+                    ),
+                    (vec![memory("notes", "a-three")], true)
+                ),
+                "RC-14 row 2: at a binding limit a part's hits are hits of the plain Find"
+            );
+            let mut bounded = |count: u128| {
+                let candidates = (0..count).map(|n| Candidate {
+                    key: Key::Claim(
+                        ClaimId::mint(Timestamp::from_millis(1), 100 + n).expect("an id"),
+                    ),
+                    version: 1,
+                    text: Statement::new("qq bulk").expect("a text"),
+                });
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: Vec::new(),
+                    candidates: candidates.collect(),
+                    limit: PageLimit::new(1).expect("a limit"),
+                };
+                provider.find(&request).accept(&request.call, now, &binding)
+            };
+            assert!(
+                matches!(bounded(64), Ok(FindAnswer::Found(_)))
+                    && bounded(65) == Ok(FindAnswer::Rejected),
+                "RC-7 row 3: a Find takes at most 64 candidates"
             );
 
             let runs = Arc::new(AtomicUsize::new(0));
