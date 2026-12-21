@@ -22,6 +22,10 @@ pub const PER_EFFECT_ROW: u32 = 20;
 /// The liveness bound's port calls for each arrival, where the scenario plans no task.
 pub const PER_ARRIVAL: u32 = 6;
 pub const PER_FLOOR_ARRIVAL: u32 = 7;
+/// Each empty seeking round adds 16 port calls to the worker's liveness budget.
+pub const PER_SEEK: u32 = 1 + 6 + 2 + 2 + 3 + 2;
+/// Each wake adds 26 port calls to the worker's liveness budget.
+pub const PER_WAKE: u32 = 1 + 25;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
 /// arrival floor.
 pub const MIN_ARRIVALS: usize = 2;

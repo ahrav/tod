@@ -362,6 +362,16 @@ pub trait Engine: Send + Sync {
     fn found(&self, _slot: SlotId) -> Option<Option<Found>> {
         None
     }
+
+    /// Between `PassMark::Start` and `PassMark::End` the port calls of `slot` belong to one pass of a kernel
+    /// worker.
+    fn pass(&self, _slot: SlotId, _mark: PassMark) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassMark {
+    Start(Vec<CorrelationId>),
+    End { started: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
