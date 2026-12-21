@@ -403,7 +403,7 @@ mod workloads {
         let clock = Arc::new(OsClock::system());
         let ports = wire::service_ports(opened, &fixed, clock, entropy.clone());
         drive_with(opened, ports, fixed.runner, |stepper| {
-            // A seeking step takes one page of admissible arrivals and binds one page of
+            // A seeking step takes at most one page of admissible arrivals and binds one page of
             // events. Each transaction has eight attempts, each with one id per item.
             // A waking step needs two ids; the fixed peer consumes zero entropy draws while running.
             let bound = 2 * crate::serve::run::PAGE.get() * 8;

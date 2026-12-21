@@ -80,6 +80,13 @@ one entry for each other file with its path, its language, the reason it is the 
 decision panel rules on each new entry. The local gate and the pre-push check fail a file outside
 `languages.toml` by its extension or its shebang, and an sh file over the bound.
 
+Python stands in no file of this repository: no file whose name ends in `.py`, `.pyi`, `.pyw` or `.ipynb`, in
+upper or lower case, no file whose first line starts a Python interpreter, and no kind, extension, shebang or
+entry of `languages.toml`. The rule has no exception; a later need comes by the owner's own word. The test
+`no_python` of the package `tod` fails on such a file or line and names each, and the hook
+`.githooks/pre-commit` refuses a commit that stages such a file. A clone with no hooks path of its own turns the
+hook on with `git config core.hooksPath .githooks`.
+
 ## Ownership and autonomy
 
 You own this project and are its long-term maintainer. Its design, structure,

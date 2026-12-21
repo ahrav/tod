@@ -591,17 +591,10 @@ fn a_denied_read_of_the_data_version_answers_unavailable_and_the_next_summary_co
     assert_eq!(put(&peer, &event(1, &a, AT + 10), Expect::Absent), Ok(()));
     let armed = Arc::new(AtomicBool::new(false));
     let gate = Arc::clone(&armed);
-    let deny = move |context: AuthContext<'_>| match context.action {
-        AuthAction::Pragma {
-            pragma_name: "data_version",
-            ..
-        } if gate.load(Ordering::SeqCst) => Authorization::Deny,
-        _ => Authorization::Allow,
-    };
     let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
     connection
-        .authorizer(Some(deny))
-        .expect("install the authorizer");
+        .progress_handler(1, Some(move || gate.swap(false, Ordering::SeqCst)))
+        .expect("install the progress handler");
     let store = SqliteStore::from_connection(connection, fixed()).expect("adopt the connection");
     assert_eq!(
         summary(&store, &a),
@@ -612,7 +605,10 @@ fn a_denied_read_of_the_data_version_answers_unavailable_and_the_next_summary_co
     let count = counted(&peer, &a);
     armed.store(true, Ordering::SeqCst);
     let denied = store.pending_event_summary(&a).map(|found| found.count());
-    armed.store(false, Ordering::SeqCst);
+    assert!(
+        !armed.load(Ordering::SeqCst),
+        "the read consumed the interrupt"
+    );
     let kind = denied.map_err(|error| error.kind());
     assert_eq!(kind, Err(PortErrorKind::Unavailable), "the denied summary");
     assert!(
