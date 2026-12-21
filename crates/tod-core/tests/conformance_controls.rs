@@ -286,23 +286,20 @@ mod conformance {
         use std::sync::{Arc, Mutex, PoisonError};
 
         use tod_core::identity::WorkspaceId;
-        use tod_core::ports::record_store::PageLimit;
-        use tod_core::ports::retrieval::fixture::{Case, Deadline, Expect, Set, Step};
+        use tod_core::ports::retrieval::fixture::{Case, Deadline, Expect, Step};
         use tod_core::ports::retrieval::{
-            BindAnswer, BindRequest, Binding, BindingId, Cover, Declined, Entry, Factory,
-            FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, MemoryKey, Offer,
-            ReadAnswer, ReadRequest, Reply, Retrieval, Revision, Rule, Served, SourceName, Staging,
-            VERSION, conformance,
+            BindAnswer, BindRequest, Binding, BindingId, Cover, Entry, FindAnswer, FindRequest,
+            Found, Freshness, InMemoryRetrieval, MemoryKey, Offer, ReadAnswer, ReadRequest, Reply,
+            Retrieval, Revision, Rule, Served, SourceName, Staging, VERSION, conformance,
         };
-        use tod_core::records::Timestamp;
 
         use super::refuses;
         use crate::retrieval_set::{
             Bindings, FILES, Scripted, Staged, lay, load, only, parse, texts,
         };
 
-        struct Inner {
-            provider: Arc<InMemoryRetrieval>,
+        pub(super) struct Inner {
+            pub(super) provider: Arc<InMemoryRetrieval>,
             staged: Staged,
             bindings: Bindings,
         }
@@ -361,7 +358,7 @@ mod conformance {
             }
         }
 
-        type FindRule = fn(&Inner, &Binding, &FindRequest, FindAnswer) -> FindAnswer;
+        pub(super) type FindRule = fn(&Inner, &Binding, &FindRequest, FindAnswer) -> FindAnswer;
 
         type ReadRule = fn(&Inner, &Binding, &ReadRequest, ReadAnswer) -> ReadAnswer;
 
@@ -411,7 +408,7 @@ mod conformance {
             }
         }
 
-        fn wrong(find: FindRule, read: ReadRule) -> Scripted {
+        pub(super) fn wrong(find: FindRule, read: ReadRule) -> Scripted {
             Scripted::wrapped(|provider, staged| {
                 Arc::new(Wrong {
                     inner: Inner::new(provider, staged),
@@ -421,15 +418,25 @@ mod conformance {
             })
         }
 
-        fn finds(_: &Inner, _: &Binding, _: &FindRequest, answer: FindAnswer) -> FindAnswer {
+        pub(super) fn finds(
+            _: &Inner,
+            _: &Binding,
+            _: &FindRequest,
+            answer: FindAnswer,
+        ) -> FindAnswer {
             answer
         }
 
-        fn reads(_: &Inner, _: &Binding, _: &ReadRequest, answer: ReadAnswer) -> ReadAnswer {
+        pub(super) fn reads(
+            _: &Inner,
+            _: &Binding,
+            _: &ReadRequest,
+            answer: ReadAnswer,
+        ) -> ReadAnswer {
             answer
         }
 
-        fn row(rule: Rule, row: &str) -> String {
+        pub(super) fn row(rule: Rule, row: &str) -> String {
             format!("{}: {row}", rule.sentence())
         }
 
@@ -758,16 +765,20 @@ mod conformance {
             );
         }
 
-        #[test]
-        fn suite_refuses_a_binding_scope_keyed_by_the_session_name() {
-            let set = only(FILES[1], Some("two-principals-under-one-session"));
-            let factory = Scripted::wrapped(|provider, staged| {
+        pub(super) fn session_keyed() -> Scripted {
+            Scripted::wrapped(|provider, staged| {
                 let scopes = Mutex::default();
                 Arc::new(SessionKeyed {
                     inner: Inner::new(provider, staged),
                     scopes,
                 })
-            });
+            })
+        }
+
+        #[test]
+        fn suite_refuses_a_binding_scope_keyed_by_the_session_name() {
+            let set = only(FILES[1], Some("two-principals-under-one-session"));
+            let factory = session_keyed();
             refuses(
                 &row(
                     Rule::ScopeOfItsOwn,
@@ -963,6 +974,22 @@ mod conformance {
                 drop(conformance(&Scripted::new(), &set))
             });
         }
+    }
+
+    mod retrieval_controls {
+        use std::sync::Arc;
+
+        use super::refuses;
+        use super::retrieval::{FindRule, finds, reads, row, session_keyed, wrong};
+        use crate::retrieval_set::{FILES, Scripted, only, parse, texts};
+        use tod_core::ports::record_store::PageLimit;
+        use tod_core::ports::retrieval::fixture::Set;
+        use tod_core::ports::retrieval::{
+            BindAnswer, BindRequest, Cover, Declined, Factory, FindAnswer, FindRequest, Found, Hit,
+            InMemoryRetrieval, MemoryKey, ReadAnswer, ReadRequest, Reply, Retrieval, Revision,
+            Rule, SourceName, Staging, VERSION, conformance,
+        };
+        use tod_core::records::Timestamp;
 
         /// `planted` returns a `Set` containing only the selected case from `cases/outcomes.json` after replacing
         /// the selected step member. `place` holds the case's id, a space and the step's id. `plant` holds a
@@ -1184,13 +1211,7 @@ mod conformance {
         fn suite_refuses_a_session_keyed_scope_that_serves_a_source_never_held() {
             let mut set = only(FILES[1], Some("two-principals-under-one-session"));
             set.files[0].1.cases[0].steps.retain(|step| step.id != "f2");
-            let factory = Scripted::wrapped(|provider, staged| {
-                let scopes = Mutex::default();
-                Arc::new(SessionKeyed {
-                    inner: Inner::new(provider, staged),
-                    scopes,
-                })
-            });
+            let factory = session_keyed();
             refuses(
                 &row(
                     Rule::ScopeOfItsOwn,
@@ -1217,6 +1238,10 @@ mod conformance {
                 }
                 self.0.stage(staging)
             }
+
+            fn reset_after_decline(&self) {
+                self.0.reset_after_decline();
+            }
         }
 
         #[test]
@@ -1241,11 +1266,40 @@ mod conformance {
         }
 
         #[test]
+        fn a_declined_clear_leaves_the_next_case_ready() {
+            use tod_core::ports::retrieval::fixture::Stage;
+
+            for case in ["find-held-reply", "find-unavailable"] {
+                let mut set = only(FILES[1], None);
+                let cases = &mut set.files[0].1.cases;
+                cases.retain(|c| c.id == case || c.id == "read-content");
+                let mut clear = cases[0].steps[2].clone();
+                clear.id = "clear".into();
+                clear.stage = Some(Stage::Clear);
+                cases[0].steps.insert(3, clear);
+                let factory = Declines(Scripted::new(), |s| *s == Staging::ClearFaults);
+                let played = conformance(&factory, &set);
+                assert_eq!(
+                    played.not_played,
+                    ["clear", "f2", "s2", "f3"].map(|id| format!("{} {case} {id}", FILES[1]))
+                );
+                assert!(
+                    played
+                        .calls
+                        .contains(&format!("{} read-content r1", FILES[1]))
+                );
+            }
+        }
+
+        #[test]
         fn suite_reads_a_label_recorded_twice_as_its_newest_revision() {
-            let set = planted(
+            let mut set = planted(
                 "lag-beside-a-hidden-write s1",
                 r#"/stage/record/revision="1""#,
             );
+            set.files[0].1.cases[0]
+                .steps
+                .retain(|step| matches!(step.id.as_str(), "b1" | "s1" | "s2" | "f1"));
             refuses(
                 &row(
                     Rule::LagIsStated,

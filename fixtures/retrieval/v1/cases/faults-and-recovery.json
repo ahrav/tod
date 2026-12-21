@@ -6,6 +6,7 @@
       {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
       {"id": "r1", "under": "b1", "deadline": "past", "read": {"source": "notes", "key": "style", "expected": "1"}, "expect": {"dropped": "late"}, "rule": "late-reply-is-dropped"},
       {"id": "b2", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [0]}, "expect": {"refused_version": {"accepts": [1]}}, "rule": "refusal-states-its-cause"},
+      {"id": "f0", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "style", "revision": "1"}}, {"memory": {"source": "notes", "key": "tone", "revision": "1"}}], "count": 2, "more": false, "covers": {"notes": "whole"}}}, "rule": "answer-follows-the-request"},
       {"id": "s1", "stage": "hold_reply"},
       {"id": "f1", "under": "b1", "find": {"query": "vexaqu7z", "sources": ["notes"], "limit": 4}, "expect": {"dropped": "late"}, "rule": "late-reply-is-dropped"},
       {"id": "s2", "stage": "clear"},

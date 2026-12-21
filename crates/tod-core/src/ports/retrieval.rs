@@ -37,9 +37,8 @@ pub struct Call {
     pub deadline: Timestamp,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Operation {
     Find,
     Read,
@@ -165,8 +164,7 @@ impl Binding {
 
 impl BindRequest {
     #[must_use = "a binding stands only where take gives it"]
-    pub fn take(&self, offer: Offer) -> Option<Binding> {
-        let Offer(binding) = offer;
+    pub fn take(&self, Offer(binding): Offer) -> Option<Binding> {
         let within = binding.request == self.call.id
             && binding.identity == self.identity
             && self.versions.contains(&binding.version)
@@ -257,12 +255,7 @@ pub struct Served {
 
 impl fmt::Debug for Served {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            content,
-            revision,
-            freshness,
-            ..
-        } = self;
+        let (content, revision, freshness) = (&self.content, &self.revision, &self.freshness);
         write!(f, "Served({content:?}, {revision:?}, {freshness:?}, ..)")
     }
 }
@@ -369,8 +362,6 @@ type Kept = Vec<(u64, Option<(Revision, Entry)>)>;
 
 type Ranked = (Reverse<usize>, usize, Hit);
 
-type Held<'a> = (&'a MemoryKey, &'a Revision, &'a Entry);
-
 #[derive(Default)]
 struct State {
     entries: BTreeMap<(WorkspaceId, SourceName, MemoryKey), Kept>,
@@ -380,6 +371,7 @@ struct State {
     faults: BTreeMap<(WorkspaceId, SourceName), Fault>,
     bindings: BTreeMap<BindingId, Binding>,
     made: u64,
+    last_end_ms: u64,
     unavailable: bool,
     log: Vec<Logged>,
     hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -411,10 +403,8 @@ impl InMemoryRetrieval {
     pub fn hide(&self, identity: Identity, source: SourceName, key: MemoryKey) {
         let mut state = self.lock();
         let written = state.written;
-        state
-            .hidden
-            .entry((identity, source, key))
-            .or_insert(written);
+        let key = (identity, source, key);
+        state.hidden.entry(key).or_insert(written);
     }
 
     pub fn take_source(&self, identity: Identity, source: SourceName) {
@@ -450,15 +440,14 @@ impl InMemoryRetrieval {
     }
 
     fn enter(&self, request: Logged) -> MutexGuard<'_, State> {
-        let hook = {
-            let mut state = self.lock();
-            state.log.push(request);
-            state.hook.clone()
-        };
-        if let Some(hook) = hook {
+        let mut state = self.lock();
+        state.log.push(request);
+        if let Some(hook) = state.hook.clone() {
+            drop(state);
             hook();
+            state = self.lock();
         }
-        self.lock()
+        state
     }
 }
 
@@ -480,63 +469,59 @@ impl Retrieval for InMemoryRetrieval {
 }
 
 impl State {
-    fn view(&self, who: Identity, source: &SourceName) -> (u64, Freshness) {
-        if self.faults.get(&(who.workspace(), source.clone())) != Some(&Fault::Lag) {
-            return (u64::MAX, Freshness::Unstated);
+    fn cover(&self, who: Identity, source: &SourceName) -> (u64, Cover) {
+        if self.taken.contains(&(who, source.clone())) {
+            return (0, Cover::Denied);
         }
-        let reads = |held: &Option<(Revision, Entry)>| {
-            held.as_ref()
-                .is_some_and(|(_, entry)| entry.readers.contains(&who.principal()))
-        };
-        let mut seen = Vec::new();
-        for ((workspace, held_in, key), kept) in &self.entries {
-            let hidden = self.hidden.get(&(who, source.clone(), key.clone()));
-            let until = hidden.copied().unwrap_or(u64::MAX);
-            if *workspace == who.workspace() && held_in == source {
-                let shown = |at: usize| {
-                    kept[at].0 <= until
-                        && (reads(&kept[at].1) || (at > 0 && reads(&kept[at - 1].1)))
-                };
-                seen.extend((0..kept.len()).filter(|at| shown(*at)).map(|at| kept[at].0));
+        match self.faults.get(&(who.workspace(), source.clone())) {
+            Some(Fault::Down) => return (0, Cover::Unavailable),
+            Some(Fault::Part) => return (u64::MAX, Cover::Part(Freshness::Unstated)),
+            None => return (u64::MAX, Cover::Whole(Freshness::Unstated)),
+            Some(Fault::Lag) => {}
+        }
+        let (mut last, mut count) = (0, 0usize);
+        let principal = who.principal();
+        for (key, kept) in self.in_source(who, source) {
+            let until = self.hidden.get(&(who, source.clone(), key.clone()));
+            let mut prior = false;
+            for (write, held) in kept {
+                if until.is_some_and(|end| write > end) {
+                    break;
+                }
+                let readable = held
+                    .as_ref()
+                    .is_some_and(|(_, e)| e.readers.contains(&principal));
+                if prior || readable {
+                    last = last.max(*write);
+                    count += 1;
+                }
+                prior = readable;
             }
         }
-        let horizon = seen.iter().max().map_or(u64::MAX, |last| last - 1);
-        let view = View(format!("v{}", seen.len().saturating_sub(1)));
-        (horizon, Freshness::Behind(view))
+        let view = View(format!("v{}", count.saturating_sub(1)));
+        let cover = Cover::Whole(Freshness::Behind(view));
+        (last.saturating_sub(1), cover)
     }
 
-    fn cover(&self, identity: Identity, source: &SourceName) -> Cover {
-        let freshness = self.view(identity, source).1;
-        if self.taken.contains(&(identity, source.clone())) {
-            return Cover::Denied;
-        }
-        match self.faults.get(&(identity.workspace(), source.clone())) {
-            Some(Fault::Down) => Cover::Unavailable,
-            Some(Fault::Part) => Cover::Part(freshness),
-            Some(Fault::Lag) | None => Cover::Whole(freshness),
-        }
-    }
-
-    fn visible<'a>(
-        &'a self,
+    fn in_source(
+        &self,
         who: Identity,
-        source: &'a SourceName,
-    ) -> impl Iterator<Item = Held<'a>> {
-        let horizon = self.view(who, source).0;
-        self.entries
-            .iter()
-            .filter_map(move |((workspace, held_in, key), kept)| {
-                let (_, held) = kept.iter().rev().find(|(write, _)| *write <= horizon)?;
-                let (revision, entry) = held.as_ref()?;
-                let (_, newest) = kept.last()?;
-                let reads = |entry: &Entry| entry.readers.contains(&who.principal());
-                let current = newest.as_ref().is_some_and(|(_, newest)| reads(newest));
-                let hidden = self
-                    .hidden
-                    .contains_key(&(who, source.clone(), key.clone()));
-                let seen = *workspace == who.workspace() && held_in == source && !hidden;
-                (seen && current && reads(entry)).then_some((key, revision, entry))
-            })
+        source: &SourceName,
+    ) -> impl Iterator<Item = (&MemoryKey, &Kept)> {
+        self.entries.iter().filter_map(move |((w, s, key), kept)| {
+            (*w == who.workspace() && s == source).then_some((key, kept))
+        })
+    }
+
+    fn visible<'a>(&self, who: Identity, kept: &'a Kept, at: u64) -> Option<&'a (Revision, Entry)> {
+        let (_, newest) = kept.last()?.1.as_ref()?;
+        let key = (who, newest.source.clone(), newest.key.clone());
+        let reads = |e: &Entry| e.readers.contains(&who.principal());
+        if !reads(newest) || self.hidden.contains_key(&key) {
+            return None;
+        }
+        let (_, held) = kept.iter().rfind(|(w, _)| *w <= at)?;
+        held.as_ref().filter(|(_, e)| reads(e))
     }
 
     fn bind(&mut self, request: &BindRequest) -> BindAnswer {
@@ -552,8 +537,8 @@ impl State {
         };
         let granted = request.sources.iter().filter(open).cloned().collect();
         let deadline = request.call.deadline.as_millis();
-        let ends =
-            Timestamp::from_millis(deadline.saturating_add(InMemoryRetrieval::BINDING_LENGTH_MS));
+        let end_ms = deadline.saturating_add(InMemoryRetrieval::BINDING_LENGTH_MS);
+        let ends = Timestamp::from_millis(self.last_end_ms.max(end_ms));
         let id = BindingId(format!("b-{}", self.made + 1));
         match Offer::new(request, id, VERSION, &granted, &request.operations, ends) {
             None => BindAnswer::Refused(Refusal::Version(BTreeSet::from([VERSION]))),
@@ -562,6 +547,7 @@ impl State {
             }
             Some(Offer(bound)) => {
                 self.made += 1;
+                self.last_end_ms = ends.as_millis();
                 self.bindings.insert(bound.id.clone(), bound.clone());
                 BindAnswer::Bound(Offer(bound))
             }
@@ -587,19 +573,18 @@ impl State {
         }
         let tod = (!keys.is_empty()).then(SourceName::tod);
         let (mut covers, mut ranked) = (BTreeMap::new(), Vec::new());
-        for source in tod.iter().chain(&request.sources) {
-            let cover = self.cover(binding.identity, source);
-            let matched = match &cover {
-                Cover::Whole(_) | Cover::Part(_) => self.matches(binding.identity, source, request),
-                Cover::Denied | Cover::Unavailable => Vec::new(),
+        let who = binding.identity;
+        for (index, source) in tod.iter().chain(&request.sources).enumerate() {
+            let (at, cover) = self.cover(who, source);
+            let divisor = match covers.entry(source.clone()).or_insert(cover) {
+                Cover::Part(_) => 2,
+                Cover::Whole(_) => 1,
+                Cover::Denied | Cover::Unavailable => continue,
             };
-            let searched = match &cover {
-                Cover::Part(_) => matched.len() / 2,
-                Cover::Whole(_) | Cover::Denied | Cover::Unavailable => matched.len(),
-            };
+            let matched = self.matches(who, source, request, at, request.candidates.len() + index);
+            let searched = matched.len() / divisor;
             let flagged = matched.into_iter().enumerate();
             ranked.extend(flagged.map(|(at, matched)| (matched, at < searched)));
-            covers.insert(source.clone(), cover);
         }
         ranked.sort();
         let searched = ranked.iter().filter(|(_, searched)| *searched).count();
@@ -611,32 +596,37 @@ impl State {
         FindAnswer::Found(Found { hits, more, covers })
     }
 
-    fn matches(&self, who: Identity, source: &SourceName, find: &FindRequest) -> Vec<Ranked> {
+    fn matches(
+        &self,
+        who: Identity,
+        source: &SourceName,
+        find: &FindRequest,
+        at: u64,
+        place: usize,
+    ) -> Vec<Ranked> {
         let query = find.query.as_str().as_bytes();
         let rank = |place: usize, text: &[u8], hit: Hit| {
             let count = text.windows(query.len()).filter(|w| *w == query).count();
             (count > 0).then_some((Reverse(count), place, hit))
         };
         if *source == SourceName::tod() {
-            let records = find
+            return find
                 .candidates
                 .iter()
                 .enumerate()
                 .filter_map(|(place, record)| {
                     let hit = Hit::Record(record.key.clone(), record.version);
                     rank(place, record.text.as_str().as_bytes(), hit)
-                });
-            return records.collect();
+                })
+                .collect();
         }
-        let index = find.sources.iter().position(|asked| asked == source);
-        let place = find.candidates.len() + index.unwrap_or_default();
-        let memories = self
-            .visible(who, source)
-            .filter_map(|(key, revision, entry)| {
+        self.in_source(who, source)
+            .filter_map(|(key, kept)| {
+                let (revision, entry) = self.visible(who, kept, at)?;
                 let hit = Hit::Memory(source.clone(), key.clone(), revision.clone());
                 rank(place, entry.content.as_bytes(), hit)
-            });
-        memories.collect()
+            })
+            .collect()
     }
 
     fn read(&self, request: &ReadRequest) -> ReadAnswer {
@@ -646,23 +636,34 @@ impl State {
         let Some(binding) = self.bindings.get(&request.binding) else {
             return ReadAnswer::Ended;
         };
-        if !binding.operations.contains(&Operation::Read)
-            || !binding.sources.contains(&request.source)
-        {
+        let (who, source, key) = (binding.identity, &request.source, &request.key);
+        if !binding.operations.contains(&Operation::Read) || !binding.sources.contains(source) {
             return ReadAnswer::Rejected;
         }
-        let freshness = match self.cover(binding.identity, &request.source) {
+        let (mut horizon, cover) = self.cover(who, source);
+        let mut freshness = match cover {
             Cover::Denied => return ReadAnswer::Denied,
             Cover::Unavailable => return ReadAnswer::Unavailable,
             Cover::Whole(freshness) | Cover::Part(freshness) => freshness,
         };
-        let mut visible = self.visible(binding.identity, &request.source);
-        match visible.find(|(key, ..)| **key == request.key) {
+        let located = (who.workspace(), source.clone(), key.clone());
+        let Some(kept) = self.entries.get(&located) else {
+            return ReadAnswer::Missing;
+        };
+        // Lag omits one visible write. A Find may have named that write before lag began.
+        if let Some((write, Some((revision, _)))) = kept.last()
+            && *write > horizon
+            && *revision == request.expected
+        {
+            horizon = *write;
+            freshness = Freshness::Unstated;
+        }
+        match self.visible(who, kept, horizon) {
             None => ReadAnswer::Missing,
-            Some((_, revision, _)) if *revision != request.expected => {
+            Some((revision, _)) if *revision != request.expected => {
                 ReadAnswer::Changed(revision.clone())
             }
-            Some((_, revision, entry)) => ReadAnswer::Content(Served {
+            Some((revision, entry)) => ReadAnswer::Content(Served {
                 content: entry.content.clone(),
                 revision: revision.clone(),
                 provenance: entry.provenance.clone(),
@@ -704,6 +705,9 @@ pub trait Factory {
     fn now(&self) -> Timestamp;
 
     fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined>;
+
+    /// Restore availability and release faults and held replies when a decline skips the rest of a case.
+    fn reset_after_decline(&self);
 }
 
 #[must_use = "not_played names the rows that the factory declined"]
@@ -767,13 +771,14 @@ pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
                 }
             }
             let mut play = Play::new(factory, set, &tokens, bindings, place, &at);
-            for step in &case.steps {
-                let at = format!("{at} {}", step.id);
-                if !play.declined {
-                    play.step(step, &at, &mut played);
-                }
+            for (index, step) in case.steps.iter().enumerate() {
+                play.step(step, &format!("{at} {}", step.id), &mut played);
                 if play.declined {
-                    played.not_played.push(at);
+                    played
+                        .not_played
+                        .extend(case.steps[index..].iter().map(|s| format!("{at} {}", s.id)));
+                    factory.reset_after_decline();
+                    break;
                 }
             }
             bindings = play.bindings;
@@ -788,7 +793,7 @@ enum Done {
     Read(Option<ReadAnswer>),
 }
 
-type Labels = BTreeMap<(WorkspaceId, SourceName, MemoryKey, String), Revision>;
+type Labels = BTreeMap<(WorkspaceId, SourceName, MemoryKey, String), (Revision, Vec<Revision>)>;
 
 struct Play<'a> {
     factory: &'a dyn Factory,
@@ -915,11 +920,25 @@ impl<'a> Play<'a> {
         key: &MemoryKey,
         label: &str,
     ) -> Revision {
-        let located = (workspace, source.clone(), key.clone(), label.to_owned());
-        let made = self.labels.get(&located).cloned();
-        made.unwrap_or_else(|| {
-            Revision::new(label).unwrap_or_else(|_| self.unknown(label, "revision"))
-        })
+        let mut located = (workspace, source.clone(), key.clone(), label.to_owned());
+        if let Some((made, _)) = self.labels.get(&located) {
+            return made.clone();
+        }
+        let literal = Revision::new(label).unwrap_or_else(|_| self.unknown(label, "revision"));
+        located.3.clear();
+        let recorded = self
+            .labels
+            .range(located..)
+            .take_while(|((w, s, k, _), _)| (*w, s, k) == (workspace, source, key))
+            .flat_map(|(_, (latest, prior))| std::iter::once(latest).chain(prior));
+        if !recorded.clone().any(|r| r == &literal) {
+            return literal;
+        }
+        let used: BTreeSet<&Revision> = recorded.collect();
+        (0..=used.len())
+            .map(|n| Revision::new(&n.to_string()).expect("a decimal index fits a revision"))
+            .find(|r| !used.contains(r))
+            .expect("more distinct candidates than recorded revisions")
     }
 
     fn entry(&self, entry: &fixture::Entry, at: &str) -> Entry {
@@ -977,7 +996,16 @@ impl<'a> Play<'a> {
                     made.key.clone(),
                     entry.revision.clone(),
                 );
-                self.labels.insert(label, revision);
+                use std::collections::btree_map::Entry;
+                match self.labels.entry(label) {
+                    Entry::Vacant(slot) => {
+                        slot.insert((revision, Vec::new()));
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let (latest, prior) = slot.get_mut();
+                        prior.push(std::mem::replace(latest, revision));
+                    }
+                }
             }
             (Ok(None), Staging::Record(_), _) => {
                 panic!("{at}: a factory gives the revision that a record made")
@@ -1116,12 +1144,12 @@ impl<'a> Play<'a> {
                 self.bound.insert(step.id.as_str(), taken.clone());
                 Some(taken)
             }
+            Some(BindAnswer::Refused(Refusal::Version(accepts))) => {
+                assert!(request.versions.is_disjoint(accepts), "{sentence}: {at}");
+                None
+            }
             Some(BindAnswer::Refused(
-                Refusal::Version(_)
-                | Refusal::Scope
-                | Refusal::Session
-                | Refusal::Unavailable
-                | Refusal::Rejected,
+                Refusal::Scope | Refusal::Session | Refusal::Unavailable | Refusal::Rejected,
             ))
             | None => None,
         };
@@ -1141,45 +1169,51 @@ impl<'a> Play<'a> {
         at: &str,
     ) -> bool {
         use fixture::Expect as E;
-        let grants = |binding: &Binding| {
-            (
-                binding.version,
-                binding.sources.clone(),
-                binding.operations.clone(),
-            )
-        };
-        match (expect, answer) {
-            (Some(E::Bound(bound)), BindAnswer::Bound(_)) => {
-                let asked = (
-                    bound.version,
-                    bound.sources.iter().cloned().collect(),
-                    bound.operations.iter().copied().collect(),
-                );
-                taken.map(grants) == Some(asked)
-            }
-            (Some(E::SameAs(earlier)), answer) => match (
-                self.done.get(earlier.as_str()),
-                self.bound.get(earlier.as_str()),
-            ) {
-                (Some(Done::Bind(Some(BindAnswer::Bound(_)))), Some(first)) => {
-                    taken.map(grants) == Some(grants(first))
+        match expect {
+            Some(E::SameAs(earlier)) => match self.done.get(earlier.as_str()) {
+                Some(Done::Bind(Some(BindAnswer::Bound(_)))) => {
+                    let first = &self.bound[earlier.as_str()];
+                    taken.is_some_and(|now| {
+                        now.version == first.version
+                            && now.sources == first.sources
+                            && now.operations == first.operations
+                    })
                 }
-                (Some(Done::Bind(Some(first))), _) => first == answer,
-                (Some(Done::Bind(None) | Done::Find(_) | Done::Read(_)) | None, _) => {
+                Some(Done::Bind(Some(first @ BindAnswer::Refused(_)))) => first == answer,
+                Some(Done::Bind(None) | Done::Find(_) | Done::Read(_)) | None => {
                     self.unknown(at, earlier)
                 }
             },
-            (Some(E::RefusedVersion(list)), BindAnswer::Refused(Refusal::Version(accepts))) => {
-                list.accepts.iter().all(|version| accepts.contains(version))
-            }
-            (Some(E::RefusedScope), answer) => *answer == BindAnswer::Refused(Refusal::Scope),
-            (Some(E::Unavailable), answer) => *answer == BindAnswer::Refused(Refusal::Unavailable),
-            (Some(E::Rejected), answer) => *answer == BindAnswer::Refused(Refusal::Rejected),
-            (Some(E::Bound(_) | E::RefusedVersion(_)), _) => false,
-            (Some(E::Found(_) | E::Content(_) | E::Changed(_) | E::Missing | E::Denied), _)
-            | (Some(E::Ended | E::Dropped(_)) | None, _) => {
-                self.unknown(at, "expectation of a Bind")
-            }
+            Some(
+                E::Bound(_) | E::RefusedVersion(_) | E::RefusedScope | E::Unavailable | E::Rejected,
+            ) => match answer {
+                BindAnswer::Bound(_) => {
+                    matches!(expect, Some(E::Bound(bound)) if taken.is_some_and(|binding| {
+                        binding.version == bound.version
+                            && binding.sources == bound.sources.iter().cloned().collect()
+                            && binding.operations == bound.operations.iter().copied().collect()
+                    }))
+                }
+                BindAnswer::Refused(reason) => match reason {
+                    Refusal::Version(accepts) => {
+                        matches!(expect, Some(E::RefusedVersion(list)) if list.accepts.iter().all(|version| accepts.contains(version)))
+                    }
+                    Refusal::Scope => matches!(expect, Some(E::RefusedScope)),
+                    Refusal::Unavailable => matches!(expect, Some(E::Unavailable)),
+                    Refusal::Rejected => matches!(expect, Some(E::Rejected)),
+                    Refusal::Session => false,
+                },
+            },
+            Some(
+                E::Found(_)
+                | E::Content(_)
+                | E::Changed(_)
+                | E::Missing
+                | E::Denied
+                | E::Ended
+                | E::Dropped(_),
+            )
+            | None => self.unknown(at, "expectation of a Bind"),
         }
     }
 }
@@ -1202,22 +1236,25 @@ impl<'a> Play<'a> {
             limit: PageLimit::new(find.limit).unwrap_or_else(|| self.unknown(at, "limit")),
         };
         let reply = self.factory.port().find(&request);
-        let body = self.opened(step, at, reply.accept(&call, self.factory.now(), &binding));
-        if let Some(answer) = &body {
+        let mut body = self.opened(step, at, reply.accept(&call, self.factory.now(), &binding));
+        if let Some(answer) = &mut body {
             use fixture::Expect as E;
-            let fits = match (step.expect.as_ref(), answer) {
-                (Some(E::Found(expected)), FindAnswer::Found(found)) => {
+            let expect = step.expect.as_ref();
+            let fits = match answer {
+                FindAnswer::Found(found) => {
                     let covers = self.general(&request, found, at);
-                    self.found(expected, found, &covers, binding.identity().workspace(), at)
+                    if covers.len() != found.covers.len() {
+                        found.covers.retain(|source, _| covers.contains_key(source));
+                    }
+                    if let Some(E::Found(expected)) = expect {
+                        self.found(expected, found, &covers, binding.identity().workspace(), at)
+                    } else {
+                        self.find_fits(expect, answer, at)
+                    }
                 }
-                (expect, FindAnswer::Found(found)) => {
-                    self.general(&request, found, at);
+                FindAnswer::Unavailable | FindAnswer::Ended | FindAnswer::Rejected => {
                     self.find_fits(expect, answer, at)
                 }
-                (
-                    expect,
-                    answer @ (FindAnswer::Unavailable | FindAnswer::Ended | FindAnswer::Rejected),
-                ) => self.find_fits(expect, answer, at),
             };
             assert!(fits, "{}: {at}", rule(step, at));
         }
@@ -1227,10 +1264,12 @@ impl<'a> Play<'a> {
     fn find_fits(&self, expect: Option<&fixture::Expect>, answer: &FindAnswer, at: &str) -> bool {
         use fixture::Expect as E;
         match expect {
-            Some(E::Found(_)) => false,
-            Some(E::Unavailable) => *answer == FindAnswer::Unavailable,
-            Some(E::Ended) => *answer == FindAnswer::Ended,
-            Some(E::Rejected) => *answer == FindAnswer::Rejected,
+            Some(E::Found(_) | E::Unavailable | E::Ended | E::Rejected) => match answer {
+                FindAnswer::Found(_) => false,
+                FindAnswer::Unavailable => matches!(expect, Some(E::Unavailable)),
+                FindAnswer::Ended => matches!(expect, Some(E::Ended)),
+                FindAnswer::Rejected => matches!(expect, Some(E::Rejected)),
+            },
             Some(E::SameAs(earlier)) => match self.done.get(earlier.as_str()) {
                 Some(Done::Find(Some(earlier))) => earlier == answer,
                 Some(Done::Find(None) | Done::Bind(_) | Done::Read(_)) | None => {
@@ -1396,37 +1435,46 @@ impl<'a> Play<'a> {
                 ReadAnswer::Missing | ReadAnswer::Denied | ReadAnswer::Unavailable => {}
                 ReadAnswer::Ended | ReadAnswer::Rejected => {}
             }
-            let fits = match (step.expect.as_ref(), answer) {
-                (Some(E::Content(expected)), ReadAnswer::Content(served)) => {
-                    served.content.as_bytes() == expected.text.as_bytes()
+            let expect = step.expect.as_ref();
+            let fits = match expect {
+                Some(
+                    E::Content(_)
+                    | E::Changed(_)
+                    | E::Missing
+                    | E::Denied
+                    | E::Unavailable
+                    | E::Ended
+                    | E::Rejected,
+                ) => match answer {
+                    ReadAnswer::Content(served) => {
+                        matches!(expect, Some(E::Content(expected)) if served.content.as_bytes() == expected.text.as_bytes()
                         && served.revision == revision(&expected.revision)
                         && served.provenance == expected.provenance
-                        && behind(&served.freshness) == expected.behind
-                }
-                (Some(E::Changed(label)), ReadAnswer::Changed(now)) => *now == revision(label),
-                (Some(E::Content(_) | E::Changed(_)), _) => false,
-                (Some(E::Missing), answer) => *answer == ReadAnswer::Missing,
-                (Some(E::Denied), answer) => *answer == ReadAnswer::Denied,
-                (Some(E::Unavailable), answer) => *answer == ReadAnswer::Unavailable,
-                (Some(E::Ended), answer) => *answer == ReadAnswer::Ended,
-                (Some(E::Rejected), answer) => *answer == ReadAnswer::Rejected,
-                (Some(E::SameAs(earlier)), answer) => match self.done.get(earlier.as_str()) {
+                        && behind(&served.freshness) == expected.behind)
+                    }
+                    ReadAnswer::Changed(now) => {
+                        matches!(expect, Some(E::Changed(label)) if *now == revision(label))
+                    }
+                    ReadAnswer::Missing => matches!(expect, Some(E::Missing)),
+                    ReadAnswer::Denied => matches!(expect, Some(E::Denied)),
+                    ReadAnswer::Unavailable => matches!(expect, Some(E::Unavailable)),
+                    ReadAnswer::Ended => matches!(expect, Some(E::Ended)),
+                    ReadAnswer::Rejected => matches!(expect, Some(E::Rejected)),
+                },
+                Some(E::SameAs(earlier)) => match self.done.get(earlier.as_str()) {
                     Some(Done::Read(Some(earlier))) => earlier == answer,
                     Some(Done::Read(None) | Done::Bind(_) | Done::Find(_)) | None => {
                         self.unknown(at, earlier)
                     }
                 },
-                (
-                    Some(
-                        E::Bound(_)
-                        | E::RefusedVersion(_)
-                        | E::RefusedScope
-                        | E::Found(_)
-                        | E::Dropped(_),
-                    )
-                    | None,
-                    _,
-                ) => self.unknown(at, "expectation of a Read"),
+                Some(
+                    E::Bound(_)
+                    | E::RefusedVersion(_)
+                    | E::RefusedScope
+                    | E::Found(_)
+                    | E::Dropped(_),
+                )
+                | None => self.unknown(at, "expectation of a Read"),
             };
             assert!(fits, "{}: {at}", rule(step, at));
         }
@@ -1958,6 +2006,82 @@ mod tests {
     }
 
     #[test]
+    fn binding_ends_do_not_regress_with_decreasing_deadlines() {
+        let port = InMemoryRetrieval::default();
+        let mut bind = request(identities()[0], &[1], &["notes"], &[Operation::Read]);
+        let ends = [(1, 100, 10), (2, 50, 20)].map(|(id, deadline, now)| {
+            bind.call = call(id, deadline);
+            let BindAnswer::Bound(offer) = port
+                .bind(&bind)
+                .accept(&bind.call, Timestamp::from_millis(now))
+                .unwrap()
+            else {
+                panic!("expected a binding")
+            };
+            bind.take(offer).unwrap().ends()
+        });
+        assert!(ends[1] >= ends[0], "{ends:?}");
+    }
+
+    #[test]
+    fn read_does_not_regress_when_lag_follows_find() {
+        let port = InMemoryRetrieval::default();
+        let who = identities()[0];
+        let bind = request(who, &[1], &["notes"], &[Operation::Find, Operation::Read]);
+        let BindAnswer::Bound(offer) = port.bind(&bind).2 else {
+            panic!("expected a binding")
+        };
+        let bound = bind.take(offer).unwrap();
+        let mut entry = super::Entry {
+            workspace: who.workspace(),
+            source: source("notes"),
+            key: MemoryKey::new("key").unwrap(),
+            content: Content::new(b"old".to_vec()),
+            readers: [who.principal()].into(),
+            provenance: Provenance::new("notes").unwrap(),
+        };
+        port.record(entry.clone());
+        entry.content = Content::new(b"new".to_vec());
+        let revision = port.record(entry.clone());
+        let find = FindRequest {
+            call: call(2, 100),
+            binding: bound.id().clone(),
+            query: Query::new("new").unwrap(),
+            sources: vec![entry.source.clone()],
+            candidates: vec![],
+            limit: PageLimit::new(1).unwrap(),
+        };
+        let FindAnswer::Found(found) = port.find(&find).2 else {
+            panic!("expected hits")
+        };
+        assert_eq!(
+            found.hits,
+            [Hit::Memory(
+                entry.source.clone(),
+                entry.key.clone(),
+                revision.clone()
+            )]
+        );
+        port.fault(who.workspace(), entry.source.clone(), super::Fault::Lag);
+        let read = ReadRequest {
+            call: call(3, 100),
+            binding: bound.id().clone(),
+            source: entry.source,
+            key: entry.key,
+            expected: revision.clone(),
+        };
+        assert_eq!(
+            port.read(&read).2,
+            ReadAnswer::Content(Served {
+                content: entry.content,
+                revision,
+                provenance: entry.provenance,
+                freshness: Freshness::Unstated
+            })
+        );
+    }
+
+    #[test]
     fn accept_names_the_call_and_the_binding_then_the_version_then_the_deadline() {
         let [identity, ..] = identities();
         let asked = request(identity, &[1, 2], &["notes"], &[Operation::Find]);
@@ -2289,5 +2413,139 @@ mod tests {
         );
         let _ = port.bind(&bind);
         let _ = port.read(&read);
+    }
+
+    struct PlaybackPort;
+
+    impl super::Factory for PlaybackPort {
+        fn port(&self) -> &dyn Retrieval {
+            self
+        }
+
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(1)
+        }
+
+        fn stage(&self, staging: &super::Staging) -> Result<Option<Revision>, super::Declined> {
+            let super::Staging::Record(entry) = staging else {
+                unreachable!()
+            };
+            let opaque = if entry.content.as_bytes() == b"replacement" {
+                "0"
+            } else {
+                "unrecorded"
+            };
+            Ok(Some(Revision::new(opaque).unwrap()))
+        }
+
+        fn reset_after_decline(&self) {
+            unreachable!()
+        }
+    }
+
+    impl Retrieval for PlaybackPort {
+        fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+            let answer = if let Some(offer) = offer(request, "bound", 1) {
+                BindAnswer::Bound(offer)
+            } else {
+                BindAnswer::Refused(super::Refusal::Version([0, 1].into()))
+            };
+            Reply::bind(request.call.id, answer)
+        }
+
+        fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+            let mut covers = BTreeMap::from([(source("notes"), Cover::Whole(Freshness::Unstated))]);
+            if request.query.as_str() == "second" {
+                covers.insert(source("extra"), Cover::Denied);
+            }
+            Reply::served(
+                request.call.id,
+                request.binding.clone(),
+                1,
+                FindAnswer::Found(Found {
+                    hits: Vec::new(),
+                    more: false,
+                    covers,
+                }),
+            )
+        }
+
+        fn read(&self, _: &ReadRequest) -> Reply<ReadAnswer> {
+            unreachable!()
+        }
+    }
+
+    fn playback_set(steps: serde_json::Value) -> super::fixture::Set {
+        let records = serde_json::from_str(include_str!(
+            "../../../../fixtures/retrieval/v1/records.json"
+        ))
+        .unwrap();
+        let file = serde_json::from_value(
+            serde_json::json!({"format":1,"contract":1,"cases":[{"id":"case","steps":steps}]}),
+        )
+        .unwrap();
+        super::fixture::Set {
+            records,
+            files: vec![("fixture".into(), file)],
+        }
+    }
+
+    #[test]
+    fn playback_unrecorded_revision_differs_from_opaque_recorded_value() {
+        let set = playback_set(serde_json::json!([]));
+        let tokens = set.tokens();
+        let play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        let entry = &set.records.entries[0];
+        let lookup = |label| {
+            play.revision(
+                play.workspace(&entry.workspace, "case"),
+                &entry.source,
+                &entry.key,
+                label,
+            )
+        };
+        assert_eq!(lookup(&entry.revision).as_str(), "unrecorded");
+        assert_ne!(lookup("unrecorded"), lookup(&entry.revision));
+        assert_eq!(lookup("unused").as_str(), "unused");
+    }
+
+    #[test]
+    fn playback_unrecorded_revision_differs_from_a_replaced_labels_old_value() {
+        let set = playback_set(serde_json::json!([]));
+        let tokens = set.tokens();
+        let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        let mut entry = set.records.entries[0].clone();
+        entry.text = "replacement".into();
+        play.stage(&super::fixture::Stage::Record(entry.clone()), "case");
+        let lookup = |label| {
+            play.revision(
+                play.workspace(&entry.workspace, "case"),
+                &entry.source,
+                &entry.key,
+                label,
+            )
+        };
+        assert_eq!(lookup(&entry.revision).as_str(), "0");
+        assert!(!["unrecorded", "0"].contains(&lookup("unrecorded").as_str()));
+    }
+
+    #[test]
+    fn playback_same_as_ignores_unasked_covers() {
+        let set = playback_set(serde_json::json!([
+            {"id":"b","bind":{"principal":"a-user-1","sources":["notes"],"operations":["find"],"versions":[1]},"expect":{"bound":{"sources":["notes"],"operations":["find"],"version":1}},"rule":"binding-states-the-request"},
+            {"id":"f","under":"b","find":{"query":"first","sources":["notes"],"limit":1},"expect":{"found":{"among":[],"count":0,"more":false,"covers":{"notes":"whole"}}},"rule":"answer-follows-the-request"},
+            {"id":"g","under":"b","find":{"query":"second","sources":["notes"],"limit":1},"expect":{"same_as":"f"},"rule":"answer-follows-the-request"},
+            {"id":"h","under":"b","find":{"query":"first","sources":["notes"],"limit":1},"expect":{"same_as":"g"},"rule":"answer-follows-the-request"}
+        ]));
+        assert_eq!(super::conformance(&PlaybackPort, &set).calls.len(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture case b")]
+    fn playback_version_refusal_rejects_overlap_with_offered_versions() {
+        let set = playback_set(serde_json::json!([
+            {"id":"b","bind":{"principal":"a-user-1","sources":[],"operations":["find"],"versions":[0]},"expect":{"refused_version":{"accepts":[1]}},"rule":"refusal-states-its-cause"}
+        ]));
+        let _ = super::conformance(&PlaybackPort, &set);
     }
 }

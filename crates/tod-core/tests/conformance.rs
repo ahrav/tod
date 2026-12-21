@@ -2331,7 +2331,7 @@ mod conformance {
 
         use tod_core::identity::{Identity, WorkspaceId};
         use tod_core::ports::record_store::PageLimit;
-        use tod_core::ports::retrieval::fixture::{Expect, Set, Stage};
+        use tod_core::ports::retrieval::fixture::{Expect, Set, Stage, Step};
         use tod_core::ports::retrieval::{
             BindAnswer, BindRequest, Binding, Call, Candidate, Content, Cover, Entry, Fault,
             FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey,
@@ -2496,8 +2496,11 @@ mod conformance {
                 assert_eq!((file.format, file.contract), (1, 1), "SP-11 row 2: {name}");
             }
             the_layout_refuses_strays(&files);
+            let mut missing = Vec::new();
             for (name, file) in &set.files {
                 for case in &file.cases {
+                    let mut plain: Vec<&Step> = Vec::new();
+                    let mut faulted = false;
                     for (at, step) in case.steps.iter().enumerate() {
                         let fault = matches!(
                             step.stage,
@@ -2519,9 +2522,32 @@ mod conformance {
                             case.id,
                             step.id
                         );
+                        if fault {
+                            let next = &case.steps[at + 1];
+                            if !plain.iter().any(|prior| {
+                                prior.bind == next.bind
+                                    && prior.find == next.find
+                                    && prior.read == next.read
+                                    && prior.under == next.under
+                                    && prior.deadline == next.deadline
+                            }) {
+                                missing.push(format!("{name} {} {}", case.id, step.id));
+                            }
+                            faulted = true;
+                        } else if step.stage == Some(Stage::Clear) {
+                            faulted = false;
+                        } else if step.stage.is_some() {
+                            plain.clear();
+                        } else if !faulted {
+                            plain.push(step);
+                        }
                     }
                 }
             }
+            assert!(
+                missing.is_empty(),
+                "faults without a prior matching plain call in the same state: {missing:?}"
+            );
             let texts: Vec<&str> = set.texts().collect();
             let tokens = set.tokens();
             for token in &tokens {
