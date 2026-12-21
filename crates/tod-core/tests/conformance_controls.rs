@@ -986,8 +986,8 @@ mod conformance {
         use tod_core::ports::retrieval::fixture::Set;
         use tod_core::ports::retrieval::{
             BindAnswer, BindRequest, Cover, Declined, Factory, FindAnswer, FindRequest, Found, Hit,
-            InMemoryRetrieval, MemoryKey, ReadAnswer, ReadRequest, Reply, Retrieval, Revision,
-            Rule, SourceName, Staging, VERSION, conformance,
+            InMemoryRetrieval, Logged, MemoryKey, Offer, ReadAnswer, ReadRequest, Refusal, Reply,
+            Retrieval, Revision, Rule, SourceName, Staging, VERSION, conformance,
         };
         use tod_core::records::Timestamp;
 
@@ -1141,7 +1141,14 @@ mod conformance {
 
         #[test]
         fn suite_refuses_a_bind_answer_outside_a_general_rule() {
-            let rows: [(&str, &str, BindRule); 2] = [
+            let rows: [(&str, &str, BindRule); 3] = [
+                (
+                    Rule::BindingStatesTheRequest.sentence(),
+                    "bind-gives-a-binding b1",
+                    |_, request| {
+                        Reply::bind(request.call.id, BindAnswer::Refused(Refusal::Session))
+                    },
+                ),
                 (
                     "a binding stands within the Bind that asked for it",
                     "bind-refused-for-the-version b1",
@@ -1193,6 +1200,26 @@ mod conformance {
                 ),
                 ("bind-gives-a-binding b1", r#"/expect="refused_scope""#),
                 ("find-hits f3", r#"/expect={"dropped":"late"}"#),
+                ("find-hits b2", r#"/bind/operations=["find"]"#),
+                (
+                    "bind-without-an-operation b2",
+                    r#"/expect={"same_as":"b1"}"#,
+                ),
+                ("bind-refused-for-scope b1", r#"/expect="rejected""#),
+                ("bind-unavailable b1", r#"/expect="rejected""#),
+                ("bind-without-an-operation b1", r#"/expect="unavailable""#),
+                ("find-unavailable f2", r#"/expect="ended""#),
+                ("find-ended f2", r#"/expect="rejected""#),
+                (
+                    "find-rejected-with-nothing-to-search f1",
+                    r#"/expect="unavailable""#,
+                ),
+                ("read-unavailable r2", r#"/expect="missing""#),
+                ("read-ended r2", r#"/expect="missing""#),
+                (
+                    "read-rejected-for-an-operation-never-held r1",
+                    r#"/expect="denied""#,
+                ),
             ];
             for (place, plant) in rows {
                 let set = planted(place, plant);
@@ -1205,6 +1232,36 @@ mod conformance {
                     drop(conformance(&Scripted::new(), &set))
                 });
             }
+        }
+
+        #[test]
+        fn suite_refuses_a_same_as_bind_at_another_version() {
+            let mut set = planted("find-hits b2", "/bind/versions=[1,2]");
+            set.files[0].1.cases[0].steps.truncate(4);
+            let newest: BindRule = |provider, request| {
+                let reply = provider.bind(request);
+                let answer = reply.clone().accept(&request.call, request.call.deadline);
+                let Ok(BindAnswer::Bound(offer)) = answer else {
+                    return reply;
+                };
+                let held = request.take(offer).expect("a binding within its request");
+                let version = request.versions.last().copied().unwrap_or(VERSION);
+                let (id, ends) = (held.id().clone(), held.ends());
+                let (sources, grants) = (held.sources(), held.operations());
+                let again = Offer::new(request, id, version, sources, grants, ends);
+                Reply::bind(
+                    request.call.id,
+                    BindAnswer::Bound(again.expect("an offered version")),
+                )
+            };
+            let factory = Scripted::wrapped(|provider, _| Arc::new(Binds(provider, newest)));
+            refuses(
+                &row(
+                    Rule::AnswerFollowsTheRequest,
+                    "cases/outcomes.json find-hits b2",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
@@ -1289,6 +1346,39 @@ mod conformance {
                         .contains(&format!("{} read-content r1", FILES[1]))
                 );
             }
+        }
+
+        #[test]
+        fn a_declined_clear_lifts_a_source_fault() {
+            use tod_core::ports::retrieval::fixture::Stage;
+
+            let mut set = only(FILES[1], Some("find-source-down"));
+            let steps = &mut set.files[0].1.cases[0].steps;
+            let mut clear = steps[2].clone();
+            (clear.id, clear.stage) = ("clear".into(), Some(Stage::Clear));
+            steps.insert(3, clear);
+            let factory = Declines(Scripted::new(), |s| *s == Staging::ClearFaults);
+            let played = conformance(&factory, &set);
+            assert_eq!(played.not_played.len(), 4, "{:?}", played.not_played);
+            let provider = &factory.0.provider;
+            let log = provider.requests();
+            let (Logged::Bind(bind), Logged::Find(find)) = (&log[0], &log[1]) else {
+                panic!("find-source-down opens with a Bind and a Find")
+            };
+            let offered = provider.bind(bind).accept(&bind.call, bind.call.deadline);
+            let Ok(BindAnswer::Bound(offer)) = offered else {
+                panic!("the provider binds again: {offered:?}")
+            };
+            let binding = bind.take(offer).expect("a binding within its request");
+            let again = FindRequest {
+                binding: binding.id().clone(),
+                ..find.clone()
+            };
+            let reply = provider.find(&again);
+            let answer = reply.accept(&again.call, again.call.deadline, &binding);
+            let whole = matches!(&answer, Ok(FindAnswer::Found(found))
+                if found.covers.values().all(|cover| matches!(cover, Cover::Whole(_))));
+            assert!(whole, "a declined clear leaves no source fault: {answer:?}");
         }
 
         #[test]

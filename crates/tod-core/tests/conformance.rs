@@ -2845,6 +2845,17 @@ mod conformance {
                 two,
                 "SP-5 row 2: candidates as sent, then sources as asked"
             );
+            let third = Key::Claim(ClaimId::mint(Timestamp::from_millis(1), 5).expect("an id"));
+            let sent_three = vec![
+                candidate(&claim, 4),
+                candidate(&lesser, 2),
+                candidate(&third, 1),
+            ];
+            assert_eq!(
+                find(&["notes", "decisions"], sent_three),
+                [&two[..3], &[Hit::Record(third, 1)], &two[3..]].concat(),
+                "SP-5 row 2: every candidate stands ahead of the sources at equal counts"
+            );
             let three = vec![
                 memory("notes", "a-three"),
                 memory("decisions", "a-one"),

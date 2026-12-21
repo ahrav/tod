@@ -2024,6 +2024,20 @@ mod tests {
     }
 
     #[test]
+    fn a_third_binding_ends_no_earlier_than_the_first() {
+        let port = InMemoryRetrieval::default();
+        let mut bind = request(identities()[0], &[1], &["notes"], &[Operation::Read]);
+        let ends = [(1, 100), (2, 50), (3, 60)].map(|(id, deadline)| {
+            bind.call = call(id, deadline);
+            let BindAnswer::Bound(offer) = port.bind(&bind).2 else {
+                panic!("expected a binding")
+            };
+            bind.take(offer).unwrap().ends()
+        });
+        assert!(ends[2] >= ends[0], "{ends:?}");
+    }
+
+    #[test]
     fn read_does_not_regress_when_lag_follows_find() {
         let port = InMemoryRetrieval::default();
         let who = identities()[0];
@@ -2527,6 +2541,23 @@ mod tests {
         };
         assert_eq!(lookup(&entry.revision).as_str(), "0");
         assert!(!["unrecorded", "0"].contains(&lookup("unrecorded").as_str()));
+    }
+
+    #[test]
+    fn playback_literal_revision_reads_its_own_key_and_takes_a_free_decimal() {
+        let set = playback_set(serde_json::json!([]));
+        let tokens = set.tokens();
+        let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        let mut entry = set.records.entries[0].clone();
+        let workspace = play.workspace(&entry.workspace, "case");
+        let fresh = MemoryKey::new("a-fresh-key").unwrap();
+        let literal = play.revision(workspace, &entry.source, &fresh, "unrecorded");
+        assert_eq!(literal.as_str(), "unrecorded");
+        entry.key = fresh.clone();
+        entry.text = "replacement".into();
+        play.stage(&super::fixture::Stage::Record(entry.clone()), "case");
+        let free = play.revision(workspace, &entry.source, &fresh, "0");
+        assert_eq!(free.as_str(), "1");
     }
 
     #[test]
