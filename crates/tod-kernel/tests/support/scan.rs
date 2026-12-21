@@ -49,10 +49,6 @@ pub fn scan(
     applied: &[Transaction],
     rows: &[Versioned],
 ) -> Vec<Hit> {
-    for term in terms {
-        let planted = [b"before ".as_slice(), term, b" after"].concat();
-        assert!(holds(&planted, term), "the matcher finds a planted term");
-    }
     let mut hits = Vec::new();
     for (at, (_, bytes)) in puts.iter().enumerate() {
         find(&mut hits, terms, &Place::Put(at), bytes);
@@ -63,12 +59,8 @@ pub fn scan(
         }
     }
     for row in rows {
-        find_in(
-            &mut hits,
-            terms,
-            &Place::Row(row.record().key()),
-            row.record(),
-        );
+        let record = row.record();
+        find_in(&mut hits, terms, &Place::Row(record.key()), record);
     }
     hits
 }

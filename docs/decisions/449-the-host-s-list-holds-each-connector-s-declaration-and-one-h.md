@@ -20,7 +20,7 @@ form of version 1" (`449-a-kept-read-is-a-note-that-cites-its-connection-over-a-
 | `Use` | where host code takes a content's bytes: `Keep`, the keep of a complete answer, and `Turn`, a model turn |
 | `Withheld` | what the one function returns in place of bytes, with the public fields `declaration` and `asked` |
 | `Registered` | the value made at registration: an `Arc<dyn Connector>` with its declaration, which `retention()` reads and no method changes |
-| `HeldAnswer` | the answer that `Registered::read` returns, with the declaration in a private field |
+| `HeldAnswer` | the answer that `Registered::read` returns, with the declaration in a private field; its readings are the answer's reference, observation time, cover, window and revision and the content's length, and it hands out no `Answer` and no `Content` |
 | `HeldAnswer::bytes` | the one function |
 | `Connectors` | the host's list: an ordered map from a `ConnectionId` to a `Registered` |
 | `Kernel::read_connector` | the source read; "source" in the kernel's public names already means an intake source |
@@ -41,7 +41,17 @@ declaration and a content from a caller. Two doc tests of the file show the two 
 literal of `HeldAnswer` (E0451) and a read of `Content.0` (E0616). Each fence names its code, as the failing blocks of
 the core's identity file do. The pinned toolchain's rustdoc runs a `compile_fail` block without comparing the code on
 its fence, so the two codes were read from the compiler: each program, built as a binary against the core, fails with
-that one error alone.
+that one error alone. For the same reason each block stands beside a twin that compiles and differs in the one
+forbidden line, in the form of the identity file's doc tests and of RT-5: a change elsewhere in the program that broke
+its compile would turn the twin red. The ticket took the code alone; the twins are this change's addition.
+
+`HeldAnswer` hands out no `Answer`. `Answer` and `Content` derive `Clone` and `Connector` is a public trait, so a
+reading of the whole answer would let code that holds a restricted reading clone its answer, return the clone from an
+adapter of its own and register that adapter as `Durable`, which pairs a declaration with a restricted content outside
+the retention file. The held answer's readings are the answer's values but its content, and the content's length,
+which a case reads and which tells an empty answer from one with bytes. A content's bytes leave the held answer
+through `bytes` alone. Host code that registers an adapter still states that adapter's declaration, and the control
+`a_transient_connector_registered_as_durable_turns_the_scan_red` plants a wrong declaration there.
 
 `Registered` and `HeldAnswer` write `Debug` by hand. A port's trait has no `Debug` bound, so `Registered` shows its
 adapter as the fixed text `dyn Connector`; `HeldAnswer` shows the answer, whose content shows its length alone, and the
@@ -66,7 +76,8 @@ list nothing is called, and no Cargo feature surrounds the module.
 
 `Connectors::register(id, registered)` returns whether it took the entry. A second entry under an id that the list
 holds is refused where the list is built: the first entry stays, and the refusal is the return value, with no error
-type.
+type. `register` is `#[must_use]`, so a caller that drops the refusal, and with it a second declaration it meant to
+hold, meets the compiler's warning.
 
 ## The source read
 
@@ -88,8 +99,11 @@ Steps 2 to 4 stand as one private function of the module, `admitted_entry`, whic
 A read that one of the three checks ends makes no call and returns no `Answer`. `HostRefusal` is a closed enum with no
 field, so a refusal holds no reference, time, window, revision or content of a source. An `Answer` stands only where a
 connector returned one, and `Denied` and `Unavailable` stay ends that a connector states. A kernel error behind the call
-(a failed blob put, a fence that refuses the note's commit) returns no reading: the connector's reply is dropped, and
-its log holds a request that no reading names.
+returns no reading: the connector's reply is dropped, and its log holds a request that no reading names. That error is
+`LeaseLost` where the fence refuses the note's commit, `Contended` where the note's key holds a row by the commit (a
+second keep of the same task, connection and resource under one lease took the position, and the read makes no second
+attempt), and `Unavailable` for a failed blob put, store clock read or commit; after an `Unavailable` commit the note
+may stand at its derived id, where a later probe finds it.
 
 `Reading::Answered` holds the held answer, the kept note's id where a note was written, and the `Withheld` that the keep
 met. Under `ReferenceOnly` a complete answer's reading holds both, the notice's note id and `Withheld`. Its debug text
@@ -150,6 +164,8 @@ The worker's comment check judges each doc comment, and these sentences stand he
   answer with its registration's `Retention`, and `HeldAnswer::bytes` hands a content's bytes on under
   `Retention::Durable` alone."
 - `HostRefusal::Gate`: the clause "or the row is absent", which step 2 above states, after two refused wordings.
+- The `# Errors` section of `Kernel::read_connector`, two wordings refused, so it keeps the check's own suggestion,
+  the mapping of `commit_error`; the section "The source read" above states every error behind the call.
 - The doc line of `derive` in the kernel's `entries` module that names its third field, three wordings refused, so it
   keeps its base wording: "`role.as_bytes()`, `task.to_bytes()` and `operation`, the caller's bytes". The third field is
   an operation id's bytes or an empty field for the verbs' entries, and the framed connection, resource and position

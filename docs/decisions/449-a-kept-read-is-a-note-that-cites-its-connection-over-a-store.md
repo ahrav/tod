@@ -23,7 +23,8 @@ the keep writes no second note for one call and updates no note.
   task, connection and resource is the module's constant `POSITIONS`. At the bound the answer is returned and not kept,
   and nothing is put.
 - **The blob** is put with the blob store's `put` in the task's compartment. It precedes the note's commit, so a failure
-  between the two leaves a blob that no record names, as the trace write does.
+  between the two leaves a blob that no record names, as the trace write does. The keep reads the record store's clock
+  for the note's creation time after the probe and before the put, so a failed clock read leaves no blob.
 - **The note** is put alone in one commit under the guard `Fence(task, token)` of the read's lease and under
   `Expect::Absent`, as the standing note writers put. A lease lost ahead of that commit writes no note. A commit that
   meets a moved key ends the read in the kernel's error, with no second attempt.
@@ -44,6 +45,13 @@ visible in the crate. The role text `kept-read` stands beside `host-run` and the
 the field is the caller's bytes: the connection id's text, the resource's text as the read asked it, and the position
 as one byte, each as its length in 8 little-endian bytes and its bytes. The id's time part is the task id's. A later
 run of the task therefore finds a kept note with no index, from the task, the connection, the resource and a position.
+The case `the_ninth_answer_of_a_resource_is_returned_and_not_kept` derives the ids of positions 0 to 7 by this framing
+through the core's `ContentHasher` and reads that the keep takes them in that order.
+
+The alert id's and the call note id's digest inputs open with `01` and a first field of one byte, a kind code, so their
+bytes 1 to 8 are `01 00 00 00 00 00 00 00`. Every input of `derive` opens with `01` and its role text of two bytes or
+more, `kept-read` among them, so no input of one framing equals an input of the other. Each role text of `derive` names
+one kind of id.
 
 The known answer, the unit case `connectors::tests::a_kept_note_id_has_a_known_answer`: for the task id
 `TaskId::mint(1_800_000_000_000 ms, 0x7a5c)` (`01a3185c500000000000000000007a5c`), the connection `tracker`, the
@@ -113,7 +121,11 @@ revision 10 scripted@1
 Two reads that differ in content alone store byte-equal notices. The cases `a_durable_read_keeps_the_answer_whole` and
 `a_reference_only_read_keeps_the_notice_alone` of the kernel's `connectors` target hold these two examples as literals.
 The version line and the form word are a reader's keys: a blob is a kept answer under `tod kept read v1` and `answer`
-alone.
+alone. The form words of version 1 are `answer` and `notice`. Version 1's bytes stay fixed for every blob written
+under it, since no port deletes a blob: a change of a line, a word, their order or an alphabet is a form of a new
+number, and a reader of a later version reads version 1 too. The case
+`each_end_is_handed_through_and_only_a_complete_answer_is_kept` holds a third literal, an answer of no byte with
+`window none` over a resource with a character of two bytes, whose length line counts bytes.
 
 ## The class of the change, and what three standing decisions gain
 

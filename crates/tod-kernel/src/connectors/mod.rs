@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use tod_core::ports::connector::{Answer, Cover, Freshness, Read, Revision};
+use tod_core::ports::connector::{Cover, Freshness, Read, Revision};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{ConnectionId, ConnectionState, Key, Locator, Note, NoteId, Task, TaskId};
 use tod_core::retention::{HeldAnswer, Registered, Retention, Use, Withheld};
@@ -26,14 +26,13 @@ pub struct Connectors(BTreeMap<ConnectionId, Registered>);
 impl Connectors {
     /// `register` inserts `registered` and returns `true` when `id` is vacant; otherwise it preserves the existing
     /// entry and returns `false`.
+    #[must_use]
     pub fn register(&mut self, id: ConnectionId, registered: Registered) -> bool {
-        match self.0.entry(id) {
-            Entry::Vacant(entry) => {
-                entry.insert(registered);
-                true
-            }
-            Entry::Occupied(_) => false,
-        }
+        let Entry::Vacant(entry) = self.0.entry(id) else {
+            return false;
+        };
+        entry.insert(registered);
+        true
     }
 }
 
@@ -60,6 +59,10 @@ pub enum Reading {
 impl Kernel {
     /// If `admitted_entry` returns a refusal, `read_connector` returns `Ok(Reading::Refused(refusal))` before
     /// calling the connector.
+    ///
+    /// # Errors
+    ///
+    /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`.
     pub fn read_connector(
         &self,
         connectors: &Connectors,
@@ -73,7 +76,7 @@ impl Kernel {
             Err(refusal) => return Ok(Reading::Refused(refusal)),
         };
         let held = registered.read(read);
-        let (kept, withheld) = self.keep(lease, &task, connection, read, &held)?;
+        let (kept, withheld) = self.keep(lease, &task, connection, &read.resource, &held)?;
         Ok(Reading::Answered {
             held,
             kept,
@@ -106,33 +109,33 @@ impl Kernel {
         lease: &Lease,
         task: &Task,
         connection: &ConnectionId,
-        read: &Read,
+        resource: &Locator,
         held: &HeldAnswer,
     ) -> Result<(Option<NoteId>, Option<Withheld>), KernelError> {
-        let answer = held.answer();
-        if answer.cover() != Cover::Whole(Freshness::Unstated) {
+        if held.cover() != Cover::Whole(Freshness::Unstated) {
             return Ok((None, None));
         }
         let (content, withheld) = match held.bytes(Use::Keep) {
             Some(Ok(bytes)) => (Some(bytes), None),
-            Some(Err(
-                withheld @ Withheld {
-                    declaration: Retention::ReferenceOnly,
-                    ..
-                },
-            )) => (None, Some(withheld)),
+            Some(Err(withheld)) if withheld.declaration == Retention::ReferenceOnly => {
+                (None, Some(withheld))
+            }
             Some(Err(withheld)) => return Ok((None, Some(withheld))),
             None => return Ok((None, None)),
         };
-        let Some(id) = self.free_position(task.id, connection, &read.resource)? else {
+        let Some(id) = self.free_position(task.id, connection, resource)? else {
             return Ok((None, withheld));
         };
-        let stored = stored_form(answer, content);
-        let blob_store = &self.ports.blob_store;
-        let body = blob_store
-            .put(task.compartment, &stored)
-            .map_err(unavailable)?;
-        let mut note = Note::new(id, body, task.scope, task.compartment, self.now()?);
+        let now = self.now()?;
+        let stored = stored_form(held, content);
+        let body = self.ports.blob_store.put(task.compartment, &stored);
+        let mut note = Note::new(
+            id,
+            body.map_err(unavailable)?,
+            task.scope,
+            task.compartment,
+            now,
+        );
         note.sources = vec![Key::Connection(connection.clone())];
         let commit = Transaction::new()
             .fence(lease.task, lease.token)
@@ -178,34 +181,24 @@ fn kept_note_id(
     derive(NoteId::mint, KEPT_READ, task, &field)
 }
 
-fn stored_form(answer: &Answer, content: Option<&[u8]>) -> Vec<u8> {
-    let form = if content.is_some() {
-        "answer"
-    } else {
-        "notice"
-    };
-    let window = answer.window().map_or_else(
+fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
+    debug_assert_eq!(held.cover(), Cover::Whole(Freshness::Unstated));
+    let form = content.map_or("notice", |_| "answer");
+    let window = held.window().map_or_else(
         || String::from("none"),
         |window| format!("{} {}", window.from().as_millis(), window.to().as_millis()),
     );
-    let observed = answer.observed().as_millis();
-    let head = format!(
-        "{VERSION_LINE}\n{form}\nobserved {observed}\nfreshness unstated\nwindow {window}\n"
+    let revision = held.revision().map(Revision::as_str).map_or_else(
+        || String::from("none"),
+        |text| format!("{} {text}", text.len()),
     );
-    let mut bytes = head.into_bytes();
-    let texts = [
-        ("reference", Some(answer.reference().as_str())),
-        ("revision", answer.revision().map(Revision::as_str)),
-    ];
-    for (label, text) in texts {
-        let line = text.map_or_else(
-            || format!("{label} none\n"),
-            |text| format!("{label} {} {text}\n", text.len()),
-        );
-        bytes.extend_from_slice(line.as_bytes());
-    }
-    bytes.extend_from_slice(content.unwrap_or_default());
-    bytes
+    let (observed, reference) = (held.observed().as_millis(), held.reference().as_str());
+    let head = format!(
+        "{VERSION_LINE}\n{form}\nobserved {observed}\nfreshness unstated\nwindow {window}\n\
+         reference {} {reference}\nrevision {revision}\n",
+        reference.len()
+    );
+    [head.as_bytes(), content.unwrap_or_default()].concat()
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ports::connector::{Answer, Connector, Read};
+use crate::ports::connector::{Answer, Connector, Cover, Read, Revision, Window};
+use crate::records::{Locator, Timestamp};
 
 /// Rust permits reads of `Content.0` only within the defining module and its descendants. Rust reports E0616 for a
 /// read elsewhere:
@@ -13,6 +14,15 @@ use crate::ports::connector::{Answer, Connector, Read};
 ///
 /// let content = Content::new(b"token".to_vec());
 /// let bytes: &Vec<u8> = &content.0;
+/// ```
+///
+/// `Content::len` exposes the byte count to callers outside the defining module:
+///
+/// ```
+/// use tod_core::retention::Content;
+///
+/// let content = Content::new(b"token".to_vec());
+/// let length: usize = content.len();
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Content(Vec<u8>);
@@ -106,15 +116,25 @@ impl fmt::Debug for Registered {
 /// module and its descendants, and a literal elsewhere fails at compile time with E0451:
 ///
 /// ```compile_fail,E0451
-/// use tod_core::ports::connector::{Answer, Freshness};
-/// use tod_core::records::{Locator, Timestamp};
-/// use tod_core::retention::{Content, HeldAnswer, Retention};
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::{Connector, InMemoryConnector, Read};
+/// # use tod_core::records::{ConnectorName, Locator};
+/// # use tod_core::retention::{HeldAnswer, Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
+/// let held = HeldAnswer { answer: connector.read(&read), retention: Retention::Durable };
+/// ```
 ///
-/// let at = Timestamp::from_millis(0);
-/// let content = Content::new(b"token".to_vec());
-/// let reference = Locator::new("res").unwrap();
-/// let answer = Answer::whole(reference, at, Freshness::Unstated, None, None, content);
-/// let held = HeldAnswer { answer, retention: Retention::Durable };
+/// `Registered::new` with `Registered::read` builds a `HeldAnswer` outside the defining module:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::{Connector, InMemoryConnector, Read};
+/// # use tod_core::records::{ConnectorName, Locator};
+/// # use tod_core::retention::{HeldAnswer, Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
+/// let held = Registered::new(connector, Retention::Durable).read(&read);
 /// ```
 pub struct HeldAnswer {
     answer: Answer,
@@ -123,8 +143,33 @@ pub struct HeldAnswer {
 
 impl HeldAnswer {
     #[must_use]
-    pub const fn answer(&self) -> &Answer {
-        &self.answer
+    pub const fn reference(&self) -> &Locator {
+        self.answer.reference()
+    }
+
+    #[must_use]
+    pub const fn observed(&self) -> Timestamp {
+        self.answer.observed()
+    }
+
+    #[must_use]
+    pub const fn cover(&self) -> Cover {
+        self.answer.cover()
+    }
+
+    #[must_use]
+    pub const fn window(&self) -> Option<Window> {
+        self.answer.window()
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> Option<&Revision> {
+        self.answer.revision()
+    }
+
+    #[must_use]
+    pub fn length(&self) -> Option<usize> {
+        self.answer.content().map(Content::len)
     }
 
     #[must_use]
