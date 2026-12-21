@@ -9234,6 +9234,10 @@ impl Tried {
 }
 
 fn tried(root: &Path, side: &Side) -> Tried {
+    tried_within(root, side, 60_000)
+}
+
+fn tried_within(root: &Path, side: &Side, limit_ms: u128) -> Tried {
     let shown = root.display().to_string();
     let (lines, said) = (side.lines(), side.text("err").len());
     let from = Instant::now();
@@ -9241,7 +9245,7 @@ fn tried(root: &Path, side: &Side) -> Tried {
     let (mut up, mut end) = (None, None);
     while up.is_none() && end.is_none() {
         let at = from.elapsed().as_millis();
-        assert!(at < 60_000, "the start came up or ended");
+        assert!(at < limit_ms, "the start came up or ended");
         if side.lines() > lines {
             up = Some(at);
         } else if support::process_state(process.id()) == 'Z' {
@@ -11619,6 +11623,1104 @@ fn a_copy_kept_on_another_file_system_and_a_cut_archive_are_put_back_by_the_six_
         rows.line()
     );
     assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+fn timed_line(line: &str) -> (Option<i32>, u128, String) {
+    let from = Instant::now();
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(line).stdin(Stdio::null());
+    let output = command.output().expect("the shell runs");
+    let took = from.elapsed().as_millis();
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let first: Vec<&str> = text.lines().take(3).collect();
+    (output.status.code(), took, first.join(" | "))
+}
+
+fn out_of_cache(places: &[&Path]) {
+    for place in places {
+        let line = format!(
+            "find {} -type f -size +0 -exec sh -c 'for f; do dd of=\"$f\" oflag=nocache \
+             conv=notrunc,fdatasync count=0 status=none; done' sh {{}} +",
+            place.display()
+        );
+        let _ = shell(&line);
+    }
+}
+
+fn file_ending(dir: &Path, end: &str) -> PathBuf {
+    let mut found = Vec::new();
+    support::files_under(dir, &mut found);
+    found.sort();
+    let ends = |path: &&PathBuf| path.to_str().is_some_and(|name| name.ends_with(end));
+    let file = found.iter().find(ends);
+    file.cloned()
+        .unwrap_or_else(|| panic!("a file that ends in {end} under {}", dir.display()))
+}
+
+fn cut_to(file: &Path, length: u64) {
+    let open = fs::OpenOptions::new().write(true).open(file);
+    let open = open.expect("the file opens for the cut");
+    open.set_len(length).expect("the file is cut");
+}
+
+fn one_byte_changed(file: &Path) {
+    use std::os::unix::fs::FileExt;
+
+    let open = fs::OpenOptions::new().read(true).write(true).open(file);
+    let open = open.expect("the file opens for the change");
+    let at = open.metadata().expect("the file's length").len() / 2;
+    let mut byte = [0_u8; 1];
+    open.read_exact_at(&mut byte, at).expect("one byte reads");
+    byte[0] = !byte[0];
+    open.write_all_at(&byte, at).expect("one byte is written");
+}
+
+fn named_events(root: &Path, named: &[String]) -> Option<[usize; 4]> {
+    let read = || {
+        let opened = stores::open_on(&data(root), tod::load::host_clock()).ok()?;
+        let wanted: HashSet<&str> = named.iter().map(String::as_str).collect();
+        let events = support::events(&opened.records);
+        let (mut found, mut handled, mut held) = (0, 0, 0);
+        for event in &events {
+            if wanted.contains(event.delivery_id.key().as_str()) {
+                found += 1;
+                handled += usize::from(event.status == EventStatus::Handled);
+                let stored = opened.blobs.get(event.compartment, &event.payload_hash);
+                held += usize::from(matches!(stored, Ok(Some(_))));
+            }
+        }
+        Some([events.len(), found, handled, held])
+    };
+    std::panic::catch_unwind(read).ok().flatten()
+}
+
+fn last_life(root: &Path, named: &[String]) -> String {
+    match named_events(root, named) {
+        Some([events, found, handled, held]) => format!(
+            "events={events} of_the_named_{}: found={found} handled={handled} payload_held={held}",
+            named.len()
+        ),
+        None => "the stores did not open".to_owned(),
+    }
+}
+
+struct Up {
+    came: bool,
+    told: String,
+    accepted: Option<u64>,
+    tried: Tried,
+}
+
+fn up_over(root: &Path, side: &Side) -> Up {
+    let limit = u128::from(knob("TOD_START_LIMIT_S", 60)) * 1_000;
+    let halt = AtomicBool::new(false);
+    let (tried, reasons) = std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let (from, mut seen) = (Instant::now(), Vec::<(u128, String)>::new());
+            while !halt.load(Ordering::SeqCst) && from.elapsed().as_millis() < limit + 5_000 {
+                let read = health_of(root);
+                if seen.last().is_none_or(|last| last.1 != read) {
+                    seen.push((from.elapsed().as_millis(), read));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            seen
+        });
+        let tried = tried_within(root, side, limit);
+        halt.store(true, Ordering::SeqCst);
+        let seen = watch.join().expect("the watch of the health file ends");
+        (tried, seen)
+    });
+    let came = tried.up.is_some() && tried.end.is_none();
+    let read = if came {
+        let _ = comes_inside(Duration::from_secs(5), || health_through(side).is_ok());
+        health_through(side).ok()
+    } else {
+        None
+    };
+    let told = match &read {
+        Some(read) => format!(
+            "up in {:?} ms; the health file by ms: {reasons:?}; the document: {}",
+            tried.up,
+            read.line()
+        ),
+        None => format!(
+            "ended: {}; the health file by ms: {reasons:?}",
+            tried.line()
+        ),
+    };
+    Up {
+        came,
+        told,
+        accepted: read.and_then(|read| read.accepted),
+        tried,
+    }
+}
+
+fn document_text(side: &Side) -> String {
+    match side.call(&get("/v1/health")) {
+        Ok((code, body)) => format!("{code} {}", String::from_utf8_lossy(&body)),
+        Err(error) => format!("no answer: {error}"),
+    }
+}
+
+#[test]
+fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_of_a_kept_root() {
+    let label = "proof";
+    let Some(kept) = std::env::var_os("TOD_PROOF_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let (case, held) = (Case::new("proof-root"), Case::new("proof-side"));
+    let root = case.root();
+    let shown = |path: &Path| path.display().to_string();
+    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
+    let copied = timed_line(&by_reference);
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let (tod, entry) = (root.join("var/tod"), root.join("var/tod/restoring"));
+    let (d, t, h) = (shown(&data(root)), shown(&tod), shown(held.root()));
+    println!(
+        "{label}: a: the kept root copied by reference: code, ms, said={copied:?}; files={}",
+        stamps(&data(root)).len()
+    );
+    let last = knob("TOD_PROOF_LAST", 40);
+    let Up {
+        came,
+        told,
+        accepted,
+        tried: life,
+    } = up_over(root, &side);
+    println!("{label}: a: the start over the kept root: {told}");
+    assert!(came, "{label}: the start over the kept root came up");
+    let before = accepted.unwrap_or(0);
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let ids = burst_of(&side, "last-life", last, &taken);
+    let rests_at = |count: u64, pending: u64| {
+        let read = health_through(&side).ok();
+        read.is_some_and(|read| {
+            read.accepted == Some(count) && read.pending == Some(pending) && read.leases == 0
+        })
+    };
+    until("the last life's arrivals end", Duration::from_secs(120), || {
+        rests_at(before + last, 0)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let ahead = health_through(&side).ok().and_then(|read| read.accepted);
+    let ahead = ahead.unwrap_or(0);
+    life.stop();
+    let files = stamps(&data(root));
+    println!(
+        "{label}: a: the last life: answered_202={} accepted at rest={ahead} (before it {before}); \
+         stopped by SIGTERM; files under data={} bytes={} logs={:?}",
+        ids.len(),
+        files.len(),
+        files.iter().map(|file| file.1).sum::<u64>(),
+        log_bytes(root)
+    );
+    for file in &files {
+        println!("{label}: a: file {} {}", file.0, file.1);
+    }
+    let (tree, archive) = (held.root().join("tree"), held.root().join("copy.tar"));
+    let (lists, ordered) = (held.root().join("lists"), held.root().join("blobs-last.tar"));
+    fs::create_dir(&lists).expect("the lists' directory");
+    let (c, a, l, o) = (shown(&tree), shown(&archive), shown(&lists), shown(&ordered));
+    let makes = [
+        ("rsync -a", format!("rsync -a {d}/ {c}/")),
+        ("tar -cf", format!("tar -C {t} -cf {a} data")),
+        (
+            "tar -cf with the blob store last",
+            format!(
+                "tar -C {t} -cf {o} --no-recursion data --recursion data/sink.jsonl data/records \
+                 data/spool data/blobs"
+            ),
+        ),
+        (
+            "the list of names",
+            format!("(cd {c} && find . -type f | sort) > {l}/copy.names; wc -l < {l}/copy.names"),
+        ),
+        (
+            "the list of names and sizes",
+            format!("(cd {c} && find . -type f -printf '%p %s\\n' | sort) > {l}/copy.sizes"),
+        ),
+        (
+            "the list of sums",
+            format!("(cd {c} && find . -type f -exec sha256sum {{}} + | sort -k 2) > {l}/copy.sums"),
+        ),
+        ("the archive's sum", format!("sha256sum {a} > {l}/archive.sum")),
+        (
+            "the archive's count of members",
+            format!("tar -tf {a} | wc -l > {l}/archive.members; cat {l}/archive.members"),
+        ),
+    ];
+    for (name, line) in &makes {
+        println!("{label}: b: made: {name}: code, ms, said={:?}", timed_line(line));
+    }
+    let mut cut_at = 0_u64;
+    let mut at = 0_u64;
+    for (name, size) in &members_of(&ordered) {
+        at += 512 + size.div_ceil(512) * 512;
+        if name.contains("/blobs/") && name.ends_with(".db") {
+            cut_at = at;
+        }
+    }
+    let cut = held.root().join("cut.tar");
+    let made = shell(&format!("head -c {cut_at} {o} > {}", shown(&cut)));
+    println!("{label}: b: the archive with the blob store last cut behind the compartment's file at {cut_at} of {at}: made={made}");
+    let forms = [
+        (
+            "count-and-names",
+            format!("(cd {d} && find . -type f | sort) | diff - {l}/copy.names"),
+        ),
+        (
+            "names-and-sizes",
+            format!("(cd {d} && find . -type f -printf '%p %s\\n' | sort) | diff - {l}/copy.sizes"),
+        ),
+        ("sums", format!("cd {d} && sha256sum --quiet -c {l}/copy.sums")),
+        ("diff-r", format!("diff -r {c} {d}")),
+        ("tar-d", format!("tar -C {t} -df {a}")),
+    ];
+    let proofs = [
+        ("archive-sum", format!("sha256sum --quiet -c {l}/archive.sum")),
+        (
+            "archive-members",
+            format!("test \"$(tar -tf {a} | wc -l)\" = \"$(cat {l}/archive.members)\""),
+        ),
+    ];
+    let retired = held.root().join("retired-data");
+    laid(&entry, "file");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let whole = timed_line(&format!("cp -a {c} {d}"));
+    println!("{label}: c: the whole laying by cp -a: code, ms, said={whole:?}");
+    let times = knob("TOD_PROOF_TIMES", 3);
+    for state in ["out-of-cache", "in-cache"] {
+        if state == "in-cache" {
+            let read = format!("cat {a} > /dev/null; find {d} {c} -type f -exec cat {{}} + > /dev/null");
+            println!("{label}: c: each file read once: {:?}", timed_line(&read));
+        }
+        for (name, line) in forms.iter().chain(&proofs) {
+            let mut took = Vec::new();
+            let mut codes = Vec::new();
+            for _ in 0..times {
+                if state == "out-of-cache" {
+                    out_of_cache(&[&data(root), &tree, &archive]);
+                }
+                let (code, ms, _) = timed_line(line);
+                took.push(ms);
+                codes.push(code);
+            }
+            println!("{label}: c: the compare {name} {state}: ms={took:?} codes={codes:?}");
+        }
+    }
+    out_of_cache(&[&data(root)]);
+    println!(
+        "{label}: c: the record store's file behind a drop of its cached pages: {:?}",
+        said_by(&format!("fincore {d}/records/store.db"))
+    );
+    fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+    let blobs = data(root).join("blobs");
+    let half = |file: &Path| cut_to(file, fs::metadata(file).map_or(0, |meta| meta.len()) / 2);
+    let kinds = [
+        "whole",
+        "no-blob-log",
+        "no-record-log",
+        "no-spool-log",
+        "empty-blob-log",
+        "blob-log-in-part",
+        "record-main-in-part",
+        "one-byte-changed",
+        "status-over-it",
+        "tar-cut-blobs-last",
+        "tar-whole",
+    ];
+    for kind in kinds {
+        let laying = match kind {
+            "tar-whole" => timed_line(&format!("tar -C {t} -xf {a}")),
+            "tar-cut-blobs-last" => timed_line(&format!("tar -C {t} -xf {}", shown(&cut))),
+            _ => timed_line(&format!("cp -a {c} {d}")),
+        };
+        match kind {
+            "no-blob-log" => {
+                fs::remove_file(file_ending(&blobs, ".db-wal")).expect("the log leaves");
+            }
+            "no-record-log" => {
+                fs::remove_file(data(root).join("records/store.db-wal")).expect("the log leaves");
+            }
+            "no-spool-log" => {
+                fs::remove_file(data(root).join("spool/spool.db-wal")).expect("the log leaves");
+            }
+            "empty-blob-log" => cut_to(&file_ending(&blobs, ".db-wal"), 0),
+            "blob-log-in-part" => half(&file_ending(&blobs, ".db-wal")),
+            "record-main-in-part" => half(&data(root).join("records/store.db")),
+            "one-byte-changed" => one_byte_changed(&file_ending(&blobs, ".db")),
+            "status-over-it" => {
+                lifted(&entry);
+                let said = word_on(root, "status", None);
+                laid(&entry, "file");
+                println!("{label}: d: a status over the laid copy: {said}");
+            }
+            _ => {}
+        }
+        let mut answers = Vec::new();
+        for (name, line) in &forms {
+            let (code, ms, said) = timed_line(line);
+            answers.push(format!("{name}: code={code:?} ms={ms} said={said:?}"));
+        }
+        lifted(&entry);
+        let Up {
+            came,
+            told,
+            accepted,
+            tried,
+        } = up_over(root, &side);
+        tried.stop();
+        let scan = if came {
+            last_life(root, &ids)
+        } else {
+            "-".to_owned()
+        };
+        println!(
+            "{label}: d: the laying {kind}: laid={laying:?}; the compares: {}; the entry away: {told}; \
+             accepted equal to the count ahead={}; the last life: {scan}",
+            answers.join("; "),
+            accepted == Some(ahead)
+        );
+        if data(root).exists() {
+            fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        }
+        laid(&entry, "file");
+    }
+    for road in ["no-blob-log", "tar-cut-blobs-last"] {
+        let laying = if road == "no-blob-log" {
+            let laying = timed_line(&format!("cp -a {c} {d}"));
+            fs::remove_file(file_ending(&blobs, ".db-wal")).expect("the log leaves");
+            laying
+        } else {
+            timed_line(&format!("tar -C {t} -xf {}", shown(&cut)))
+        };
+        lifted(&entry);
+        let Up {
+            came, told, tried, ..
+        } = up_over(root, &side);
+        let (mut new_ids, mut drained) = (Vec::new(), false);
+        if came {
+            new_ids = burst_of(&side, &format!("behind-{road}"), 20, &taken);
+            drained = comes_inside(Duration::from_secs(30), || rests_at(ahead + 20, 0));
+        }
+        let document = document_text(&side);
+        tried.stop();
+        println!(
+            "{label}: e: handled events without their payloads by the road {road}: laid={laying:?}; a \
+             start: {told}; 20 new keys: answered_202={} drained={drained}; the document: {document}; \
+             the last life: {}; the new keys: {}; the words on the stopped root: {}; the status: {}",
+            new_ids.len(),
+            last_life(root, &ids),
+            last_life(root, &new_ids),
+            four_words(root),
+            binary(root, &["status"])
+        );
+        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        laid(&entry, "file");
+    }
+    lifted(&entry);
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    let Up {
+        came,
+        told,
+        tried: life,
+        ..
+    } = up_over(root, &side);
+    assert!(came, "{label}: the life under a pause came up: {told}");
+    let paused = word_through(&side, "pause", None).map(|said| (said.exit, said.out));
+    let held_ids = burst_of(&side, "paused-life", last, &taken);
+    let stood = comes_inside(Duration::from_secs(60), || rests_at(ahead + last, last));
+    let document = document_text(&side);
+    life.stop();
+    println!(
+        "{label}: f: a life under a pause: paused={paused:?} answered_202={} stood pending={stood}; the \
+         document: {document}; logs={:?}",
+        held_ids.len(),
+        log_bytes(root)
+    );
+    let c2 = format!("{h}/tree-paused");
+    let copy = timed_line(&format!("rsync -a {d}/ {c2}/"));
+    println!("{label}: f: the copy of the paused root by rsync -a: {copy:?}");
+    laid(&entry, "file");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let brief = |read: &Document| {
+        format!(
+            "status={} paused={:?} state={} accepted={:?} pending={:?} leases_held={}",
+            read.status, read.paused, read.state, read.accepted, read.pending, read.leases
+        )
+    };
+    for road in ["whole", "no-blob-log"] {
+        let laying = timed_line(&format!("cp -a {c2} {d}"));
+        if road == "no-blob-log" {
+            fs::remove_file(file_ending(&blobs, ".db-wal")).expect("the log leaves");
+        }
+        lifted(&entry);
+        let said = side.text("err").len();
+        let Up {
+            told, mut tried, ..
+        } = up_over(root, &side);
+        let resumed = word_through(&side, "resume", None).map(|said| (said.exit, said.out, said.err));
+        let (from, mut seen) = (Instant::now(), Vec::<(u128, String)>::new());
+        while from.elapsed() < Duration::from_secs(knob("TOD_PROOF_DRAIN_S", 15)) {
+            let line = health_through(&side).map_or_else(|error| error, |read| brief(&read));
+            if seen.last().is_none_or(|last| last.1 != line) {
+                seen.push((from.elapsed().as_millis(), line));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let through = word_through(&side, "status", None).map(|said| (said.exit, said.out, said.err));
+        let new_ids = burst_of(&side, &format!("behind-pending-{road}"), 20, &taken);
+        let _ = comes_inside(Duration::from_secs(10), || at_rest(&side));
+        let behind = health_through(&side).map_or_else(|error| error, |read| brief(&read));
+        let answered =
+            |id: &&String| matches!(side.call(&post("/v1/intake", &event(id))), Ok((202, _)));
+        let repeats = held_ids.iter().filter(answered).count();
+        let rested = comes_inside(Duration::from_secs(30), || at_rest(&side));
+        let document = document_text(&side);
+        let state = |process: &std::process::Child| support::process_state(process.id());
+        let ended = if tried.process.as_ref().map(state) == Some('Z') {
+            let status = tried.process.take().and_then(|mut process| process.wait().ok());
+            format!("by itself: {status:?}")
+        } else {
+            tried.stop();
+            "by SIGTERM".to_owned()
+        };
+        let err = side.text("err");
+        let err = err.get(said..).unwrap_or("").replace(&shown(root), "<root>");
+        println!(
+            "{label}: g: pending events without their payloads, the laying {road}: laid={laying:?}; a \
+             start: {told}; resume through the endpoint: {resumed:?}; the document by ms: {seen:?}; the \
+             status through the endpoint: {through:?}; 20 new keys behind it: answered_202={} and the \
+             document up to 10 s on: {behind}; a repeat of each key: answered_202={repeats} \
+             rested={rested}; the document: {document}; the service ended {ended}; its standard \
+             error: {err:?}; the paused life: {}; the new keys: {}; the status on the stopped root: {}",
+            new_ids.len(),
+            last_life(root, &held_ids),
+            last_life(root, &new_ids),
+            binary(root, &["status"])
+        );
+        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        laid(&entry, "file");
+    }
+    lifted(&entry);
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    println!("{label}: h: the root behind the walk: {}", last_life(root, &ids));
+    case.finish();
+    held.finish();
+}
+
+fn one_more_life(label: &str, root: &Path, side: &Side, tag: &str, last: u64) -> (Vec<String>, u64) {
+    let Up {
+        came,
+        told,
+        accepted,
+        tried: life,
+    } = up_over(root, side);
+    assert!(came, "{label}: the start over the kept root came up: {told}");
+    let before = accepted.unwrap_or(0);
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let ids = burst_of(side, tag, last, &taken);
+    until("the life's arrivals end", Duration::from_secs(120), || {
+        let read = health_through(side).ok();
+        read.is_some_and(|read| {
+            read.accepted == Some(before + last) && read.pending == Some(0) && read.leases == 0
+        })
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let ahead = health_through(side).ok().and_then(|read| read.accepted);
+    let ahead = ahead.unwrap_or(0);
+    life.stop();
+    println!(
+        "{label}: a: one more life: {told}; answered_202={} accepted at rest={ahead}; stopped by \
+         SIGTERM; logs={:?}",
+        ids.len(),
+        log_bytes(root)
+    );
+    (ids, ahead)
+}
+
+fn status_until(root: &Path, gap: Duration, halt: &AtomicBool, tally: &Mutex<BTreeMap<String, u64>>) {
+    let shown = root.display().to_string();
+    while !halt.load(Ordering::SeqCst) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("status").arg(data(root)).stdin(Stdio::null());
+        for name in NAMES {
+            command.env_remove(name);
+        }
+        let Ok(output) = command.output() else {
+            continue;
+        };
+        let err = String::from_utf8_lossy(&output.stderr);
+        let first = err.lines().next().unwrap_or("").replace(&shown, "<root>");
+        let key = format!("code={:?} err={first:?}", output.status.code());
+        *tally.lock().expect("the tally").entry(key).or_default() += 1;
+        if !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
+    }
+}
+
+#[test]
+fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_with_a_start() {
+    let label = "loop";
+    let Some(kept) = std::env::var_os("TOD_LOOP_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let (case, held) = (Case::new("loop-root"), Case::new("loop-side"));
+    let root = case.root();
+    let shown = |path: &Path| path.display().to_string();
+    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
+    assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let (tod, entry) = (root.join("var/tod"), root.join("var/tod/restoring"));
+    let (d, t) = (shown(&data(root)), shown(&tod));
+    let last = knob("TOD_LOOP_LAST", 40);
+    let (ids, ahead) = one_more_life(label, root, &side, "last-life", last);
+    let (tree, archive) = (held.root().join("tree"), held.root().join("copy.tar"));
+    let (c, a) = (shown(&tree), shown(&archive));
+    let copies = [
+        timed_line(&format!("rsync -a {d}/ {c}/")),
+        timed_line(&format!("tar -C {t} -cf {a} data")),
+    ];
+    let reference = prints(&data(root));
+    println!(
+        "{label}: a: the copies by rsync -a and tar -cf: {copies:?}; files of the stopped root={} bytes={}",
+        reference.len(),
+        reference.iter().map(|file| file.1).sum::<u64>()
+    );
+    let line_of = |tool: &str| match tool {
+        "cp" => format!("cp -a {c} {d}"),
+        "tar" => format!("tar -C {t} -xf {a}"),
+        _ => format!("rsync -a {c}/ {d}/"),
+    };
+    let retired = held.root().join("retired-data");
+    let tools = std::env::var("TOD_LOOP_TOOLS").unwrap_or_else(|_| "cp,tar,rsync".to_owned());
+    let arms = std::env::var("TOD_LOOP_ARMS").unwrap_or_else(|_| "entry,entry-lsof,bare".to_owned());
+    fs::rename(data(root), &retired).expect("data is moved away");
+    for tool in tools.split(',') {
+        let mut took = Vec::new();
+        for _ in 0..3 {
+            took.push(timed_line(&line_of(tool)).1);
+            fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        }
+        println!("{label}: a: a whole laying by {tool} with nothing beside it: ms={took:?}");
+    }
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    let (words, gap) = (knob("TOD_LOOP_WORDS", 1), knob("TOD_LOOP_GAP_MS", 0));
+    let gap = Duration::from_millis(gap);
+    let mut seed = knob("TOD_LOOP_SEED", 27);
+    let full = usize::try_from(last).unwrap_or(0);
+    for arm in arms.split(',') {
+        let rounds = if arm == "bare" {
+            knob("TOD_LOOP_BARE", 30)
+        } else {
+            knob("TOD_LOOP_ROUNDS", 40)
+        };
+        for tool in tools.split(',') {
+            let tally = Mutex::new(BTreeMap::new());
+            let (mut same, mut whole, mut lost, mut ended) = (0_u64, 0_u64, 0_u64, 0_u64);
+            let mut lay_ms = Vec::new();
+            for round in 0..rounds {
+                let halt = AtomicBool::new(false);
+                let ahead_of_it = next_of(&mut seed) % 8_000;
+                let wait = Duration::from_millis(30) + Duration::from_micros(ahead_of_it);
+                let laying = std::thread::scope(|scope| {
+                    let loops: Vec<_> = (0..words)
+                        .map(|_| scope.spawn(|| status_until(root, gap, &halt, &tally)))
+                        .collect();
+                    std::thread::sleep(wait);
+                    if arm != "bare" {
+                        laid(&entry, "file");
+                    }
+                    if arm == "entry-lsof" {
+                        let _ = said_by(&format!("lsof +D {t}"));
+                    }
+                    fs::rename(data(root), &retired).expect("data is moved away");
+                    let laying = timed_line(&line_of(tool));
+                    halt.store(true, Ordering::SeqCst);
+                    for one in loops {
+                        one.join().expect("a loop ends");
+                    }
+                    laying
+                });
+                lay_ms.push(laying.1);
+                let told = against(&reference, &prints(&data(root)));
+                let equal =
+                    told.differ.is_empty() && told.absent.is_empty() && told.extra.is_empty();
+                if entry.exists() {
+                    lifted(&entry);
+                }
+                same += u64::from(equal);
+                if !equal || arm == "bare" {
+                    let Up {
+                        came,
+                        told: start,
+                        accepted,
+                        tried,
+                    } = up_over(root, &side);
+                    tried.stop();
+                    let scan = if came {
+                        named_events(root, &ids)
+                    } else {
+                        None
+                    };
+                    let held = |[_, found, handled, held]: [usize; 4]| {
+                        found == full && handled == full && held == full
+                    };
+                    let sound = came && accepted == Some(ahead) && scan.is_some_and(held);
+                    match (sound, came) {
+                        (true, _) => whole += 1,
+                        (false, true) => lost += 1,
+                        (false, false) => ended += 1,
+                    }
+                    println!(
+                        "{label}: b: arm={arm} tool={tool} round={round}: laid={laying:?}; against the \
+                         copy: differ={:?} absent={:?} extra={:?}; a start: {start}; accepted equal to \
+                         the count ahead={}; events, and of the last life found, handled, held={scan:?}; \
+                         sound={sound}",
+                        told.differ,
+                        told.absent,
+                        told.extra,
+                        accepted == Some(ahead)
+                    );
+                }
+                if data(root).exists() {
+                    fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+                }
+                fs::rename(&retired, data(root)).expect("the retired data is laid back");
+            }
+            lay_ms.sort_unstable();
+            println!(
+                "{label}: c: arm={arm} tool={tool}: rounds={rounds} loops={words} gap={gap:?}; the laying \
+                 ms min, median, max={:?}; the statuses by code and line={:?}; layings whose files \
+                 equal the copy's={same}; judged by a start: whole={whole} came up with a loss={lost} \
+                 ended={ended}",
+                (
+                    lay_ms.first(),
+                    lay_ms.get(lay_ms.len() / 2),
+                    lay_ms.last()
+                ),
+                tally.lock().expect("the tally")
+            );
+        }
+    }
+    println!("{label}: d: the root behind the walk: {}", last_life(root, &ids));
+    case.finish();
+    held.finish();
+}
+
+#[test]
+fn a_start_over_a_kept_root_is_timed_with_its_files_out_of_the_page_cache_and_in_it() {
+    let label = "cold";
+    let Some(kept) = std::env::var_os("TOD_COLD_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let (case, held) = (Case::new("cold-root"), Case::new("cold-side"));
+    let root = case.root();
+    let shown = |path: &Path| path.display().to_string();
+    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
+    assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let sizes: Vec<(String, u64)> = stamps(&data(root))
+        .into_iter()
+        .map(|file| (file.0, file.1))
+        .collect();
+    println!("{label}: the files under data: {sizes:?}");
+    let states = std::env::var("TOD_COLD_STATES");
+    let states = states.unwrap_or_else(|_| "as-copied,in-cache,out-of-cache,in-cache".to_owned());
+    for state in states.split(',') {
+        if state == "out-of-cache" {
+            out_of_cache(&[&data(root)]);
+        }
+        let store = format!("{}/records/store.db", shown(&data(root)));
+        let cached = said_by(&format!("fincore --noheadings -o RES {store}"));
+        let io = |pid: u32| {
+            let text = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+            text.replace('\n', " ")
+        };
+        let Up {
+            came, told, tried, ..
+        } = up_over(root, &side);
+        let read = tried.process.as_ref().map(|process| io(process.id()));
+        tried.stop();
+        println!(
+            "{label}: a start {state}: the record store's cached bytes ahead of it={:?}; came={came}; \
+             {told}; the process's io at its start line={read:?}; logs={:?}",
+            cached.trim(),
+            log_bytes(root)
+        );
+    }
+    case.finish();
+    held.finish();
+}
+
+const TRACED: &str = "trace=open,openat,unlink,unlinkat,rename,renameat,renameat2,ftruncate,flock,fcntl,\
+pwrite64,write,fsync,fdatasync";
+
+fn traced_word(root: &Path, word: &str, trace: &Path) -> String {
+    let shown = data(root).display().to_string();
+    let mut command = Command::new("strace");
+    command.args(["-f", "-y", "-e", TRACED]).arg("-o").arg(trace);
+    command
+        .arg(env!("CARGO_BIN_EXE_tod"))
+        .arg(word)
+        .arg(data(root));
+    if word == "cancel" {
+        command.arg(NO_TASK);
+    }
+    for name in NAMES {
+        command.env_remove(name);
+    }
+    let from = Instant::now();
+    let output = command.stdin(Stdio::null()).output();
+    let output = output.expect("the trace runs");
+    let ms = from.elapsed().as_millis();
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    let err = err.trim_end().replace(&shown, "<data>");
+    let text = fs::read_to_string(trace).unwrap_or_default();
+    let mut calls: BTreeMap<String, u64> = BTreeMap::new();
+    for line in text.lines() {
+        let Some(at) = line.find(&shown) else {
+            continue;
+        };
+        let name = line[at + shown.len()..].split(['"', '>']).next();
+        let name = name.unwrap_or("").trim_start_matches('/');
+        let call = line.split('(').next().unwrap_or("");
+        let call = call.split_whitespace().last().unwrap_or("");
+        let flags = ["O_RDWR", "O_WRONLY", "O_CREAT", "LOCK_EX", "LOCK_SH", "F_SETLK", "F_OFD_SETLK"];
+        let flags: Vec<&str> = flags.into_iter().filter(|flag| line.contains(flag)).collect();
+        let result = line.rsplit(" = ").next().unwrap_or("");
+        let result = if result.starts_with("-1") {
+            result.split_whitespace().nth(1).unwrap_or("failed")
+        } else {
+            "ok"
+        };
+        let key = format!("{call} {name:?} {} {result}", flags.join("+"));
+        *calls.entry(key).or_default() += 1;
+    }
+    format!(
+        "{word}: code={:?} lines={} err={err:?} ms_under_the_trace={ms} calls_on_names_under_data={calls:?}",
+        output.status.code(),
+        out.lines().count()
+    )
+}
+
+fn timed_word(root: &Path, word: &str) -> String {
+    let from = Instant::now();
+    let said = word_on(root, word, (word == "cancel").then_some(NO_TASK));
+    format!("{said} us={}", from.elapsed().as_micros())
+}
+
+fn sizes_under(dir: &Path) -> Vec<(String, u64)> {
+    let files = stamps(dir).into_iter();
+    files.map(|file| (file.0, file.1)).collect()
+}
+
+#[test]
+fn the_four_words_and_a_put_back_of_the_spool_are_read_beside_a_service_and_on_a_stopped_root() {
+    let label = "owner";
+    if std::env::var_os("TOD_OWNER_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("owner-root"), Case::new("owner-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let shown = |path: &Path| path.display().to_string();
+    let (d, h) = (shown(&data(root)), shown(held.root()));
+    let (entry, spool) = (root.join("var/tod/restoring"), data(root).join("spool"));
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let accepted = || health_through(&side).ok().and_then(|read| read.accepted);
+    let rests_at = |count: u64| {
+        let _ = comes_inside(Duration::from_secs(120), || {
+            accepted() == Some(count) && at_rest(&side)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        accepted().unwrap_or(0)
+    };
+    let process = start(root, &side);
+    let mut ids = burst_of(&side, "first-life", knob("TOD_OWNER_BEFORE", 300), &taken);
+    let ahead_1 = rests_at(ids.len() as u64);
+    println!(
+        "{label}: a: the first life at rest: answered_202={} accepted={ahead_1}; the document: {}; the \
+         spool's files beside the running service: {:?}",
+        ids.len(),
+        document_text(&side),
+        sizes_under(&spool)
+    );
+    ended_by_term(process);
+    let copy_1 = timed_line(&format!("rsync -a {d}/ {h}/copy-1/"));
+    println!(
+        "{label}: a: behind the stop by SIGTERM: the files under data: {:?}; the copy copy-1 by rsync \
+         -a: {copy_1:?}",
+        sizes_under(&data(root))
+    );
+    let ids_1 = ids.clone();
+    let process = start(root, &side);
+    let ahead_of_the_words = document_text(&side);
+    println!(
+        "{label}: b: the second start: the spool's files: {:?}; the document: {ahead_of_the_words}",
+        sizes_under(&spool)
+    );
+    for word in ["status", "pause", "resume", "cancel"] {
+        let before = stamps(&spool);
+        let plain = timed_word(root, word);
+        let trace = held.root().join(format!("trace-held-{word}"));
+        let traced = traced_word(root, word, &trace);
+        let changed = names_changed(&before, &stamps(&spool));
+        println!(
+            "{label}: b: beside the running service, no front named: {plain}; under a trace: {traced}; \
+             the spool's files that changed across both={changed:?}"
+        );
+    }
+    println!(
+        "{label}: b: the document behind the four words: {}",
+        document_text(&side)
+    );
+    ids.extend(burst_of(&side, "second-life", knob("TOD_OWNER_LAST", 200), &taken));
+    let ahead_2 = rests_at(ids.len() as u64);
+    let live_rest = timed_line(&format!("rsync -a {d}/ {h}/live-rest/"));
+    let ids_2 = ids.clone();
+    println!(
+        "{label}: c: a copy of the running service's root at rest, accepted={ahead_2}: {live_rest:?}; \
+         its files: {:?}",
+        sizes_under(&held.root().join("live-rest"))
+    );
+    let fed = knob("TOD_OWNER_FED", 1_500);
+    let (fed_ids, live_fed, at_copy) = std::thread::scope(|scope| {
+        let feed = scope.spawn(|| burst_of(&side, "fed-life", fed, &taken));
+        let from = ids_2.len() as u64 + fed / 5;
+        let _ = comes_inside(Duration::from_secs(60), || {
+            taken.load(Ordering::SeqCst) >= from
+        });
+        let at_copy = (taken.load(Ordering::SeqCst), accepted());
+        let live_fed = timed_line(&format!("rsync -a {d}/ {h}/live-fed/"));
+        (feed.join().expect("the feed ends"), live_fed, at_copy)
+    });
+    ids.extend(fed_ids);
+    let ahead_3 = rests_at(ids.len() as u64);
+    println!(
+        "{label}: c: a copy of the running service's root under a feed: answered and accepted as the \
+         copy began={at_copy:?}; the copy: {live_fed:?}; its files: {:?}; accepted at rest behind the \
+         feed={ahead_3}; the spool's files: {:?}",
+        sizes_under(&held.root().join("live-fed")),
+        sizes_under(&spool)
+    );
+    ended_by_term(process);
+    let copy_2 = timed_line(&format!("rsync -a {d}/ {h}/copy-2/"));
+    println!(
+        "{label}: c: behind the second stop by SIGTERM: the files under data: {:?}; the copy copy-2: \
+         {copy_2:?}",
+        sizes_under(&data(root))
+    );
+    let ids_3 = ids.clone();
+    for word in ["status", "pause", "status", "resume", "cancel"] {
+        let before = stamps(&data(root));
+        let trace = held.root().join(format!("trace-stopped-{word}"));
+        let traced = traced_word(root, word, &trace);
+        let changed = names_changed(&before, &stamps(&data(root)));
+        println!(
+            "{label}: d: on the stopped root: {traced}; the files under data that changed={changed:?}; \
+             the spool's files behind it: {:?}",
+            sizes_under(&spool)
+        );
+    }
+    let good = one_arrival(root, &side, "behind-the-words", &mut ids);
+    println!(
+        "{label}: d: a start behind the words with one arrival: good={good}; the files under data \
+         behind its stop: {:?}",
+        sizes_under(&data(root))
+    );
+    let ahead_4 = ahead_3 + 1;
+    let retired = held.root().join("retired-data");
+    let put_back = |what: &str, lines: &[String], known: &[String], count: u64| {
+        laid(&entry, "file");
+        fs::rename(data(root), &retired).expect("data is moved away");
+        let laying: Vec<bool> = lines.iter().map(|line| shell(line)).collect();
+        let files = sizes_under(&data(root));
+        lifted(&entry);
+        let behind = start_over(root, &side, known);
+        let scan = std::panic::catch_unwind(|| rows(root, known).line());
+        let scan = scan.unwrap_or_else(|panic| {
+            let text = panic.downcast_ref::<String>().cloned();
+            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+            format!("the scan ended: {}", text.unwrap_or_default())
+        });
+        let mut more = Vec::new();
+        let next = behind.came && one_arrival(root, &side, &format!("behind-{}", what.len()), &mut more);
+        println!(
+            "{label}: e: {what}: laid={laying:?}; {}; the scan again: {scan}; one new arrival behind \
+             it: good={next}; the status on the stopped root: {}; the files laid: {files:?}",
+            behind.told(count),
+            binary(root, &["status"])
+        );
+        if data(root).exists() {
+            fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        }
+        fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    };
+    let copy = |name: &str| format!("cp -a {h}/{name} {d}");
+    let at_the_copy = at_copy.1.unwrap_or(0);
+    put_back(
+        "the copy made behind the first stop, whole",
+        &[copy("copy-1")],
+        &ids_1,
+        ahead_1,
+    );
+    put_back(
+        "the copy made of the running service at rest, whole",
+        &[copy("live-rest")],
+        &ids_2,
+        ahead_2,
+    );
+    put_back(
+        "the copy made of the running service under a feed, whole",
+        &[copy("live-fed")],
+        &ids_2,
+        at_the_copy,
+    );
+    put_back(
+        "the copy made behind the second stop, whole",
+        &[copy("copy-2")],
+        &ids_3,
+        ahead_3,
+    );
+    let stands = format!("cp -a {} {d}", shown(&retired));
+    put_back(
+        "the root as it stands, laid again whole",
+        std::slice::from_ref(&stands),
+        &ids,
+        ahead_4,
+    );
+    let spool_of_1 = [
+        stands.clone(),
+        format!("mv {d}/spool {h}/spool-moved-away"),
+        format!("cp -a {h}/copy-1/spool {d}/spool"),
+    ];
+    put_back(
+        "the root as it stands with the whole spool directory of copy-1",
+        &spool_of_1,
+        &ids,
+        ahead_4,
+    );
+    for from in ["copy-1", "copy-2"] {
+        let main_alone = [
+            stands.clone(),
+            format!("cp -a {h}/{from}/spool/spool.db {d}/spool/spool.db"),
+        ];
+        put_back(
+            &format!("the root as it stands with spool.db alone of {from} beside the standing log"),
+            &main_alone,
+            &ids,
+            ahead_4,
+        );
+    }
+    let mains = [
+        stands.clone(),
+        format!("cp -a {h}/copy-2/records/store.db {d}/records/store.db"),
+        format!("cp -a {h}/copy-2/blobs/*.db {d}/blobs/"),
+        format!("cp -a {h}/copy-2/spool/spool.db {d}/spool/spool.db"),
+    ];
+    put_back(
+        "the root as it stands with each store's main file of copy-2 beside the standing logs",
+        &mains,
+        &ids,
+        ahead_4,
+    );
+    let good = one_arrival(root, &side, "behind-the-walk", &mut ids);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: f: a last start with one arrival good={good}; rows {}",
+        rows.line()
+    );
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+#[test]
+fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again_under_a_timeout() {
+    let label = "raise";
+    let Some(kept) = std::env::var_os("TOD_RAISE_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let arm = std::env::var("TOD_RAISE_ARM").unwrap_or_else(|_| "timeout".to_owned());
+    let limit = Duration::from_secs(knob("TOD_RAISE_TIMEOUT_S", 16));
+    let (case, held) = (Case::new("raise-root"), Case::new("raise-side"));
+    let root = case.root();
+    let shown = |path: &Path| path.display().to_string();
+    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
+    assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let d = shown(&data(root));
+    if arm == "read-once" {
+        let read = format!("find {d} -type f -exec cat {{}} + > /dev/null");
+        println!("{label}: each file under data read once: {:?}", timed_line(&read));
+    }
+    let store = format!("{d}/records/store.db");
+    let cached = || said_by(&format!("fincore --noheadings -o RES {store}"));
+    println!(
+        "{label}: arm={arm}: the record store's cached bytes ahead: {:?}",
+        cached().trim()
+    );
+    if arm == "status" {
+        let first = timed_word(root, "status");
+        let second = timed_word(root, "status");
+        println!(
+            "{label}: the first status of this build on the stopped root: {first}; the second: \
+             {second}; the files under data behind them: {:?}",
+            sizes_under(&data(root))
+        );
+    }
+    if arm == "timeout" {
+        let (began, mut tries) = (Instant::now(), Vec::new());
+        loop {
+            let (lines, from) = (side.lines(), Instant::now());
+            let process = plain(root, &side);
+            let up = comes_inside(limit, || side.lines() > lines);
+            let at = from.elapsed().as_millis();
+            let health = health_of(root);
+            let held_bytes = cached();
+            ended_by_term(process);
+            if up {
+                tries.push(format!("up at {at} ms"));
+                break;
+            }
+            tries.push(format!(
+                "ended by SIGTERM at {at} ms; the health file: {health}; cached: {}",
+                held_bytes.trim()
+            ));
+            assert!(tries.len() < 60, "{label}: a start comes up: {tries:?}");
+        }
+        println!(
+            "{label}: a start ended by SIGTERM at {limit:?} and tried again at once: tries={tries:?}; \
+             in all {} ms",
+            began.elapsed().as_millis()
+        );
+    }
+    let Up {
+        came, told, tried, ..
+    } = up_over(root, &side);
+    tried.stop();
+    println!(
+        "{label}: a start behind it: came={came}; {told}; the status on the stopped root: {}",
+        binary(root, &["status"])
+    );
     case.finish();
     held.finish();
 }
