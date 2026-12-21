@@ -666,7 +666,7 @@ impl Run {
                 kernel.dispatch(lease, operation)
             });
             hold(&self.sending, SENDING).remove(&operation);
-            settled(ctx, sent.as_ref())?;
+            settled(ctx, operation, sent.as_ref())?;
             let error = sent.and_then(Result::err);
             if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
                 ctx.count(witness::SEND_DENIED);
