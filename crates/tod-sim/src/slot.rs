@@ -787,6 +787,17 @@ fn fenced(held: &Task, token: FencingToken) -> bool {
     held.fencing_token == token && granted && held.lease_holder.is_some() && held.is_well_formed()
 }
 
+pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
+    const NAME: &str = "finished";
+    let mut tally = rule(NAME, true);
+    if let Some(lease) = &mark.lease
+        && window.is_some_and(|window| !window.passed)
+    {
+        fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
+    }
+    tally
+}
+
 /// `found` reports the outcome that `view` records for `verb` when `task` passes the fence check for `token`.
 #[must_use]
 pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Found> {
@@ -2704,6 +2715,39 @@ mod tests {
             released.fencing_token = token;
             let unheld = vec![Record::Task(released), sent(OperationState::Confirmed)];
             assert_eq!(asked(&snapshot(unheld), &request), None, "no lease holder");
+        }
+
+        #[test]
+        fn finished_fails_a_finishing_commit_whose_window_never_passed() {
+            use super::super::finished;
+            use crate::ports::Window;
+
+            let verb = Verb::CommitStep {
+                then: super::StepEnd::Finish,
+                handled: Vec::new(),
+                waits: Vec::new(),
+                destinations: Vec::new(),
+            };
+            let mark = Mark {
+                slot: SlotId(0),
+                verb,
+                lease: Some(Lease::new(task(), FencingToken::INITIAL, START)),
+            };
+            let window = |passed: bool| {
+                Some(Window {
+                    passed,
+                    refused: !passed,
+                })
+            };
+            let passing = finished(&mark, window(true));
+            assert_eq!(
+                (concerns(&passing), passing.premise_count("finished")),
+                (vec![], 1)
+            );
+            let failed = concerns(&finished(&mark, window(false)));
+            let task = Concern::Key(Key::Task(task()));
+            assert_eq!(failed, [("admitted.finish", task)]);
+            assert_eq!(concerns(&finished(&mark, None)), []);
         }
     }
 }
