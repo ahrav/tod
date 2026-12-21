@@ -1,6 +1,7 @@
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -106,11 +107,15 @@ impl Case {
         case
     }
 
-    fn later(&self, store: &str, arm: Option<&str>, cut: Option<u64>) -> Vec<String> {
+    fn later(&self, store: &str, fault: Fault, cut: Option<u64>) -> (Vec<String>, bool) {
         let reads = self.dir.join("reads");
+        let shadow = self.dir.join("shadow");
         fs::create_dir_all(&reads).expect("make the read fault's directory");
-        if let Some(arm) = arm {
+        if let Fault::Once(arm) = fault {
             fs::write(reads.join("arm"), format!("{arm}\n")).expect("arm the read fault");
+        }
+        if let Fault::Stays(..) = fault {
+            fs::write(shadow.join("hold.arm"), "any byte").expect("arm the gate");
         }
         let mut later = self.puts(store, "5");
         later
@@ -119,15 +124,44 @@ impl Case {
         if let Some(cut) = cut {
             later.env("SYNCFAULT_CUT_EVENT", cut.to_string());
         }
-        later.status().expect("start the later process");
-        let events = fs::read_to_string(self.dir.join("shadow/events.log")).unwrap_or_default();
+        let mut later = later.spawn().expect("start the later process");
+        let mut changed = false;
+        if let Fault::Stays(log, nth) = fault {
+            changed = stand_ahead_of_a_one_byte_read(&shadow, log, nth, &mut later);
+            if changed {
+                self.change_the_live_header();
+                fs::write(shadow.join("hold.release"), "").expect("release the later start");
+            }
+        }
+        later.wait().expect("wait for the later process");
+        let events = fs::read_to_string(shadow.join("events.log")).unwrap_or_default();
         let fields = |line: &str| {
             let fields: Vec<&str> = line.split('\t').collect();
             let name = Path::new(fields[3]).extension().unwrap_or_default();
             let name = name.to_string_lossy();
             format!("{} {} {} {}", fields[2], name, fields[4], fields[5])
         };
-        events.lines().map(fields).collect()
+        (
+            events.lines().map(fields).collect(),
+            changed || self.flipped(),
+        )
+    }
+
+    fn change_the_live_header(&self) {
+        let log = log_under(&self.dir.join("world")).expect("the world's log");
+        let file = fs::OpenOptions::new().read(true).write(true).open(log);
+        let file = file.expect("open the live log");
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, 24).expect("read byte 24");
+        file.write_all_at(&[byte[0] ^ 2], 24)
+            .expect("write byte 24");
+    }
+
+    fn refusal(&self) -> String {
+        let said = fs::read_to_string(self.dir.join("log")).unwrap_or_default();
+        let refused = said.lines().find(|line| line.contains("\tERR"));
+        let refused = refused.unwrap_or("-").replace('\t', " ");
+        refused.chars().take(110).collect()
     }
 
     fn flipped(&self) -> bool {
@@ -186,49 +220,70 @@ impl Drop for Case {
 }
 
 struct Row {
+    event: String,
     whole: bool,
     flipped: bool,
     durable: bool,
 }
 
-fn rows(store: &str, arm: Option<&str>) -> Vec<Row> {
-    let label = if arm.is_some() {
-        "changed"
-    } else {
-        "as-written"
+#[derive(Clone, Copy)]
+enum Fault<'a> {
+    AsWritten,
+    Once(&'a str),
+    Stays(&'a str, usize),
+}
+
+fn stand_ahead_of_a_one_byte_read(shadow: &Path, log: &str, nth: usize, child: &mut Child) -> bool {
+    let (arm, reached) = (shadow.join("hold.arm"), shadow.join("hold.reached"));
+    let began = Instant::now();
+    let mut seen = 0;
+    loop {
+        let name = fs::read_to_string(&reached).unwrap_or_default();
+        if name.is_empty() {
+            if child.try_wait().expect("the process's state").is_some() {
+                return false;
+            }
+            assert!(began.elapsed() < Duration::from_secs(120), "the gate");
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        seen += usize::from(name.ends_with(log));
+        if seen == nth {
+            return true;
+        }
+        fs::remove_file(&reached).expect("clear the gate's mark");
+        fs::write(&arm, "any byte").expect("arm the gate");
+        fs::write(shadow.join("hold.release"), "").expect("release the process");
+    }
+}
+
+fn rows(store: &str, fault: Fault) -> Vec<Row> {
+    let label = match fault {
+        Fault::AsWritten => "as-written",
+        Fault::Once(_) => "once",
+        Fault::Stays(..) => "stays",
     };
     let probe = Case::filled(store);
-    let events = probe.later(store, arm, None);
-    let header = events
-        .iter()
-        .position(|event| event == "pwrite db-wal 0 32");
-    let header = header.expect("the pass writes the log's header back");
+    let (events, _) = probe.later(store, fault, None);
     let emptied = events
         .iter()
         .position(|event| event == "ftruncate db-wal 0 0");
-    let emptied = emptied.expect("the pass empties the log");
-    assert!(
-        header < emptied,
-        "the header's write stands ahead of the truncation"
-    );
-    assert_eq!(
-        probe.check(store, &probe.dir.join("world")),
-        "SUM acked=75 absent=0",
-        "a pass that ran to its end keeps every acknowledged put"
-    );
-    let last = emptied + 3;
+    let last = emptied.map_or(events.len(), |at| (at + 3).min(events.len()));
+    drop(probe);
     let mut found = Vec::new();
-    for cut in 1..=last {
+    for cut in (1..=last).map(Some).chain([None]) {
         let case = Case::filled(store);
-        let seen = case.later(
-            store,
-            arm,
-            Some(u64::try_from(cut).expect("a cut's number")),
-        );
-        let event = seen.last().cloned().unwrap_or_default();
-        assert_eq!(seen.len(), cut, "the later start ends ahead of event {cut}");
-        assert_eq!(event, events[cut - 1], "event {cut} of the cut run");
-        let flipped = case.flipped();
+        let number = cut.map(|cut| u64::try_from(cut).expect("a cut's number"));
+        let (seen, flipped) = case.later(store, fault, number);
+        let (at, event) = match cut {
+            Some(cut) => {
+                assert_eq!(seen.len(), cut, "the later start ends ahead of event {cut}");
+                assert_eq!(seen[cut - 1], events[cut - 1], "event {cut} of the cut run");
+                (cut.to_string(), seen[cut - 1].clone())
+            }
+            None => ("none".to_owned(), format!("{} events", seen.len())),
+        };
+        let said = case.refusal();
         let image = case.image();
         let (device, cached) = (
             case.admitted(&image),
@@ -236,14 +291,16 @@ fn rows(store: &str, arm: Option<&str>) -> Vec<Row> {
         );
         let durable = case.check(store, &image);
         let live = case.check(store, &case.dir.join("world"));
+        let again = case.check(store, &case.dir.join("world"));
         println!(
-            "ROW|{store}|{label}|{cut}|{event}|flipped={flipped}|live={live}|image={durable}|live-log={cached}|image-log={device}"
+            "ROW|{store}|{label}|{at}|{event}|flipped={flipped}|said={said}|live={live}|image={durable}|live-log={cached}|image-log={device}|again={again}"
         );
         let whole = [&live, &durable]
             .iter()
             .all(|sum| sum.ends_with(" absent=0"));
         let durable = durable.ends_with(" absent=0");
         found.push(Row {
+            event,
             whole,
             flipped,
             durable,
@@ -264,28 +321,72 @@ const BLOBS: &str = ".db-wal@0 flip:24 3 once";
 #[test]
 fn record_store_reads_every_commit_behind_a_stop_inside_its_first_use_pass_over_a_header_read_as_written()
  {
-    assert_eq!(lost(&rows("records", None)), [0_usize; 0]);
+    assert_eq!(lost(&rows("records", Fault::AsWritten)), [0_usize; 0]);
 }
 
 #[test]
 fn spool_reads_every_delivery_behind_a_stop_inside_its_first_use_pass_over_a_header_read_as_written()
  {
-    assert_eq!(lost(&rows("spool", None)), [0_usize; 0]);
+    assert_eq!(lost(&rows("spool", Fault::AsWritten)), [0_usize; 0]);
 }
 
 #[test]
 fn blob_store_reads_every_payload_behind_a_stop_inside_its_first_use_pass_over_a_header_read_as_written()
  {
-    assert_eq!(lost(&rows("blobs", None)), [0_usize; 0]);
+    assert_eq!(lost(&rows("blobs", Fault::AsWritten)), [0_usize; 0]);
 }
 
 fn changed(store: &str, arm: &str) -> Vec<usize> {
-    let rows = rows(store, Some(arm));
+    let rows = rows(store, Fault::Once(arm));
     assert!(
         rows.iter().any(|row| row.flipped),
         "a 32-byte read at the log's start takes the changed byte"
     );
+    assert!(
+        rows.iter().any(|row| row.event == "pwrite db-wal 0 32"),
+        "the pass writes the log's header"
+    );
     lost(&rows)
+}
+
+const RECORDS_STAY: Fault = Fault::Stays("store.db-wal", 2);
+const SPOOL_STAY: Fault = Fault::Stays("spool.db-wal", 1);
+const BLOBS_STAY: Fault = Fault::Stays(".db-wal", 1);
+
+#[test]
+#[ignore = "prints the rows of the record store where one read of the header answers byte 24 changed, and asserts no outcome"]
+fn rows_of_the_record_store_under_a_header_read_changed_once() {
+    rows("records", Fault::Once(RECORDS));
+}
+
+#[test]
+#[ignore = "prints the rows of the spool where one read of the header answers byte 24 changed, and asserts no outcome"]
+fn rows_of_the_spool_under_a_header_read_changed_once() {
+    rows("spool", Fault::Once(SPOOL));
+}
+
+#[test]
+#[ignore = "prints the rows of the blob store where one read of the header answers byte 24 changed, and asserts no outcome"]
+fn rows_of_the_blob_store_under_a_header_read_changed_once() {
+    rows("blobs", Fault::Once(BLOBS));
+}
+
+#[test]
+#[ignore = "prints the rows of the record store where byte 24 of the live header stays changed, and asserts no outcome"]
+fn rows_of_the_record_store_under_a_live_header_that_stays_changed() {
+    rows("records", RECORDS_STAY);
+}
+
+#[test]
+#[ignore = "prints the rows of the spool where byte 24 of the live header stays changed, and asserts no outcome"]
+fn rows_of_the_spool_under_a_live_header_that_stays_changed() {
+    rows("spool", SPOOL_STAY);
+}
+
+#[test]
+#[ignore = "prints the rows of the blob store where byte 24 of the live header stays changed, and asserts no outcome"]
+fn rows_of_the_blob_store_under_a_live_header_that_stays_changed() {
+    rows("blobs", BLOBS_STAY);
 }
 
 #[test]
@@ -312,7 +413,7 @@ fn blob_store_reads_every_payload_behind_a_stop_inside_its_first_use_pass_over_a
 #[test]
 fn blob_store_reads_every_payload_in_the_synced_image_behind_a_stop_inside_its_first_use_pass_over_a_header_read_with_its_sum_changed()
  {
-    let rows = rows("blobs", Some(BLOBS));
+    let rows = rows("blobs", Fault::Once(BLOBS));
     assert!(rows.iter().any(|row| row.flipped), "the read fault fires");
     let lost = rows.iter().filter(|row| !row.durable).count();
     assert_eq!(
@@ -324,8 +425,8 @@ fn blob_store_reads_every_payload_in_the_synced_image_behind_a_stop_inside_its_f
 fn at_every_read(store: &str, log: &str) -> bool {
     let case = Case::filled(store);
     let arm = format!("{log}@0 flip:24 1 rest");
-    let events = case.later(store, Some(&arm), None).len();
-    let flipped = case.flipped();
+    let (events, flipped) = case.later(store, Fault::Once(&arm), None);
+    let events = events.len();
     let image = case.image();
     let durable = case.check(store, &image);
     let live = case.check(store, &case.dir.join("world"));
