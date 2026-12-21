@@ -180,15 +180,14 @@ fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
         || String::from("none"),
         |window| format!("{} {}", window.from().as_millis(), window.to().as_millis()),
     );
-    let revision = held.revision().map(Revision::as_str).map_or_else(
-        || String::from("none"),
-        |text| format!("{} {text}", text.len()),
-    );
-    let (observed, reference) = (held.observed().as_millis(), held.reference().as_str());
+    let sized = |text: &str| format!("{} {text}", text.len());
+    let revision = held.revision().map(Revision::as_str);
+    let revision = revision.map_or_else(|| String::from("none"), sized);
+    let observed = held.observed().as_millis();
+    let reference = sized(held.reference().as_str());
     let head = format!(
         "{VERSION_LINE}\n{form}\nobserved {observed}\nfreshness unstated\nwindow {window}\n\
-         reference {} {reference}\nrevision {revision}\n",
-        reference.len()
+         reference {reference}\nrevision {revision}\n"
     );
     [head.as_bytes(), content.unwrap_or_default()].concat()
 }

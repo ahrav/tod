@@ -46,7 +46,7 @@ the field is the caller's bytes: the connection id's text, the resource's text a
 as one byte, each as its length in 8 little-endian bytes and its bytes. The id's time part is the task id's. A later
 run of the task therefore finds a kept note with no index, from the task, the connection, the resource and a position.
 The case `the_ninth_answer_of_a_resource_is_returned_and_not_kept` derives the ids of positions 0 to 7 by this framing
-through the core's `ContentHasher` and reads that the keep takes them in that order.
+through the core's `ContentHash::of` over the joined input and reads that the keep takes them in that order.
 
 The alert id's and the call note id's digest inputs open with `01` and a first field of one byte, a kind code, so their
 bytes 1 to 8 are `01 00 00 00 00 00 00 00`. Every input of `derive` opens with `01` and its role text of two bytes or

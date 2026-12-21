@@ -102,8 +102,8 @@ connector returned one, and `Denied` and `Unavailable` stay ends that a connecto
 returns no reading: the connector's reply is dropped, and its log holds a request that no reading names. That error is
 `LeaseLost` where the fence refuses the note's commit, `Contended` where the note's key holds a row by the commit (a
 second keep of the same task, connection and resource under one lease took the position, and the read makes no second
-attempt), and `Unavailable` for a failed blob put, store clock read or commit; after an `Unavailable` commit the note
-may stand at its derived id, where a later probe finds it.
+attempt), and `Unavailable` for a failed probe read, blob put, store clock read or commit; after an `Unavailable`
+commit the note may stand at its derived id, where a later probe finds it.
 
 `Reading::Answered` holds the held answer, the kept note's id where a note was written, and the `Withheld` that the keep
 met. Under `ReferenceOnly` a complete answer's reading holds both, the notice's note id and `Withheld`. Its debug text
@@ -143,8 +143,8 @@ L1 to L9 are the places where a restriction cannot be held in this increment, an
 | L2 | a model turn over restricted content | a manifest part that states a length and no bytes, and a new manifest format |
 | L3 | intake of a provider's event stores the payload whole, and an arrival names no connection | the declaration known at the producer and a step that reduces the body to the notice ahead of the append |
 | L4 | a read made as a tool job | L1 and L3 together; the read stays a port call of host code |
-| L5 | a scan finds copies and exact digests, and no encoding, paraphrase, compressed form or split; a reference or revision that is itself a digest of content is not knowable to the host | nothing a scan can add; the restricted cases assert the exact set of writes, and an adapter states no reference or revision derived from content |
-| L6 | the standing verbs stay open to raw bytes, and an answer's reference, revision and window are plain readings that a caller could store | typed inputs on six verbs |
+| L5 | a scan finds copies and exact digests, and no encoding, paraphrase, compressed form or split; a revision that is itself a digest of content is not knowable to the host. The reference is the resource asked (port rule 2, which the suite's row S1 reads): the keep names the note by the resource asked and stores the reference the connector stated, and the next ticket's reader compares the two before it reuses a kept answer | nothing a scan can add; the restricted cases assert the exact set of writes, and an adapter states no revision derived from content |
+| L6 | the standing verbs stay open to raw bytes, and an answer's reference, revision and window, and its content's length, are plain readings that a caller could store | typed inputs on six verbs |
 | L7 | the on-disk adapters are not scanned; the cases run over the in-memory ports | a byte scan of the store files in a case of the package `tod` |
 | L8 | bytes outside Tod's stores cannot be called back | nothing |
 | L9 | the list and its declarations are one process's state: a second process with another list reads under another declaration | a declaration in a stored record that every worker reads |

@@ -13,7 +13,7 @@ use crate::records::{Locator, Timestamp};
 /// use tod_core::retention::Content;
 ///
 /// let content = Content::new(b"token".to_vec());
-/// let bytes: &Vec<u8> = &content.0;
+/// let bytes = &content.0;
 /// ```
 ///
 /// `Content::len` exposes the byte count to callers outside the defining module:
@@ -122,7 +122,8 @@ impl fmt::Debug for Registered {
 /// # use tod_core::retention::{HeldAnswer, Registered, Retention};
 /// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
 /// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
-/// let held = HeldAnswer { answer: connector.read(&read), retention: Retention::Durable };
+/// # let answer = connector.read(&read);
+/// let held = HeldAnswer { answer, retention: Retention::Durable };
 /// ```
 ///
 /// `Registered::new` with `Registered::read` builds a `HeldAnswer` outside the defining module:
@@ -134,6 +135,7 @@ impl fmt::Debug for Registered {
 /// # use tod_core::retention::{HeldAnswer, Registered, Retention};
 /// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
 /// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
+/// # let answer = connector.read(&read);
 /// let held = Registered::new(connector, Retention::Durable).read(&read);
 /// ```
 pub struct HeldAnswer {
@@ -243,9 +245,9 @@ mod tests {
         connector.fail(Fault::Denied);
         let denied = Registered::new(connector, Retention::Transient).read(&read);
         assert_eq!(
-            denied.bytes(Use::Turn),
-            None,
-            "a denied answer gives no bytes and no Withheld"
+            (denied.bytes(Use::Turn), denied.length()),
+            (None, None),
+            "a denied answer gives no bytes, no Withheld and no length"
         );
     }
 
