@@ -118,6 +118,7 @@ mod sim {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
         graded!(a_step_over_the_bound_is_refused_under_its_lease);
+        graded!(a_worker_runs_the_plan_s_rows);
     }
     mod i11 {
         graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);

@@ -73,6 +73,7 @@ pub struct TaskPlan {
     pub expected: ExpectedWork,
     pub ahead: bool,
     pub bulk: bool,
+    pub worker: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -199,6 +200,7 @@ impl TaskPlan {
             closing,
             ahead: shape.waits.ahead,
             bulk: false,
+            worker: false,
         }
     }
 

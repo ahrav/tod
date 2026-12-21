@@ -409,6 +409,12 @@ impl World {
             .map_or(0, Vec::len)
     }
 
+    pub(crate) fn pushed_key(&self, id: &DeliveryId) -> bool {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        let log = pushes.get(id.source());
+        log.is_some_and(|log| log.contains(id.key()))
+    }
+
     pub(crate) fn needs_pump(&self, source: &SourceId) -> bool {
         let position = match self.read(&Key::SourceCursor(source.clone())) {
             Some(Record::SourceCursor(cursor)) if cursor.last_failure.is_some() => return true,
