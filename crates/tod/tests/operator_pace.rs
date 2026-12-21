@@ -7733,7 +7733,7 @@ struct Terms {
     over: u64,
 }
 
-const RULES: [&str; 37] = [
+const RULES: [&str; 39] = [
     "document-no-answer-twice",
     "document-status",
     "document-state",
@@ -7771,6 +7771,8 @@ const RULES: [&str; 37] = [
     "observe:document-unread-above-0-until-a-read-of-0",
     "one-look:document-unread-above-0",
     "one-look:document-unread-differs-from-the-status",
+    "observe:document-unread-above-0-at-two-reads-passes-slow",
+    "accepted-rose-pending-not-rising-passes-slow",
 ];
 
 fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
@@ -7975,6 +7977,23 @@ fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
         && by_status != by_document
     {
         on.push("one-look:document-unread-differs-from-the-status");
+    }
+    if let Some(apart) = back(10_000).filter(|apart| apart.process() == look.process()) {
+        let passes = look.passes().unwrap_or(0);
+        let passes = passes.saturating_sub(apart.passes().unwrap_or(0));
+        if counted(look) && counted(apart) && passes * 1_000 < look.at - apart.at {
+            on.push("observe:document-unread-above-0-at-two-reads-passes-slow");
+        }
+    }
+    if let Some(apart) = back(terms.held_ms).filter(|apart| apart.process() == look.process()) {
+        let took = look.accepted().is_some() && look.accepted() > apart.accepted();
+        let level = apart.pending().is_some() && look.pending().is_some();
+        let level = level && look.pending() <= apart.pending();
+        let passes = look.passes().unwrap_or(0);
+        let passes = passes.saturating_sub(apart.passes().unwrap_or(0));
+        if took && level && passes * 1_000 < look.at - apart.at {
+            on.push("accepted-rose-pending-not-rising-passes-slow");
+        }
     }
     debug_assert!(on.iter().all(|rule| RULES.contains(rule)));
     on
@@ -11776,7 +11795,11 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
     let (case, held) = (Case::new("proof-root"), Case::new("proof-side"));
     let root = case.root();
     let shown = |path: &Path| path.display().to_string();
-    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
+    let by_reference = format!(
+        "cp -a --reflink=always {}/var {}/",
+        shown(&kept),
+        shown(root)
+    );
     let copied = timed_line(&by_reference);
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
@@ -11805,9 +11828,11 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
             read.accepted == Some(count) && read.pending == Some(pending) && read.leases == 0
         })
     };
-    until("the last life's arrivals end", Duration::from_secs(120), || {
-        rests_at(before + last, 0)
-    });
+    until(
+        "the last life's arrivals end",
+        Duration::from_secs(120),
+        || rests_at(before + last, 0),
+    );
     std::thread::sleep(Duration::from_millis(300));
     let ahead = health_through(&side).ok().and_then(|read| read.accepted);
     let ahead = ahead.unwrap_or(0);
@@ -11825,9 +11850,17 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
         println!("{label}: a: file {} {}", file.0, file.1);
     }
     let (tree, archive) = (held.root().join("tree"), held.root().join("copy.tar"));
-    let (lists, ordered) = (held.root().join("lists"), held.root().join("blobs-last.tar"));
+    let (lists, ordered) = (
+        held.root().join("lists"),
+        held.root().join("blobs-last.tar"),
+    );
     fs::create_dir(&lists).expect("the lists' directory");
-    let (c, a, l, o) = (shown(&tree), shown(&archive), shown(&lists), shown(&ordered));
+    let (c, a, l, o) = (
+        shown(&tree),
+        shown(&archive),
+        shown(&lists),
+        shown(&ordered),
+    );
     let makes = [
         ("rsync -a", format!("rsync -a {d}/ {c}/")),
         ("tar -cf", format!("tar -C {t} -cf {a} data")),
@@ -11848,16 +11881,24 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
         ),
         (
             "the list of sums",
-            format!("(cd {c} && find . -type f -exec sha256sum {{}} + | sort -k 2) > {l}/copy.sums"),
+            format!(
+                "(cd {c} && find . -type f -exec sha256sum {{}} + | sort -k 2) > {l}/copy.sums"
+            ),
         ),
-        ("the archive's sum", format!("sha256sum {a} > {l}/archive.sum")),
+        (
+            "the archive's sum",
+            format!("sha256sum {a} > {l}/archive.sum"),
+        ),
         (
             "the archive's count of members",
             format!("tar -tf {a} | wc -l > {l}/archive.members; cat {l}/archive.members"),
         ),
     ];
     for (name, line) in &makes {
-        println!("{label}: b: made: {name}: code, ms, said={:?}", timed_line(line));
+        println!(
+            "{label}: b: made: {name}: code, ms, said={:?}",
+            timed_line(line)
+        );
     }
     let mut cut_at = 0_u64;
     let mut at = 0_u64;
@@ -11869,7 +11910,9 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
     }
     let cut = held.root().join("cut.tar");
     let made = shell(&format!("head -c {cut_at} {o} > {}", shown(&cut)));
-    println!("{label}: b: the archive with the blob store last cut behind the compartment's file at {cut_at} of {at}: made={made}");
+    println!(
+        "{label}: b: the archive with the blob store last cut behind the compartment's file at {cut_at} of {at}: made={made}"
+    );
     let forms = [
         (
             "count-and-names",
@@ -11879,12 +11922,18 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
             "names-and-sizes",
             format!("(cd {d} && find . -type f -printf '%p %s\\n' | sort) | diff - {l}/copy.sizes"),
         ),
-        ("sums", format!("cd {d} && sha256sum --quiet -c {l}/copy.sums")),
+        (
+            "sums",
+            format!("cd {d} && sha256sum --quiet -c {l}/copy.sums"),
+        ),
         ("diff-r", format!("diff -r {c} {d}")),
         ("tar-d", format!("tar -C {t} -df {a}")),
     ];
     let proofs = [
-        ("archive-sum", format!("sha256sum --quiet -c {l}/archive.sum")),
+        (
+            "archive-sum",
+            format!("sha256sum --quiet -c {l}/archive.sum"),
+        ),
         (
             "archive-members",
             format!("test \"$(tar -tf {a} | wc -l)\" = \"$(cat {l}/archive.members)\""),
@@ -11898,7 +11947,8 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
     let times = knob("TOD_PROOF_TIMES", 3);
     for state in ["out-of-cache", "in-cache"] {
         if state == "in-cache" {
-            let read = format!("cat {a} > /dev/null; find {d} {c} -type f -exec cat {{}} + > /dev/null");
+            let read =
+                format!("cat {a} > /dev/null; find {d} {c} -type f -exec cat {{}} + > /dev/null");
             println!("{label}: c: each file read once: {:?}", timed_line(&read));
         }
         for (name, line) in forms.iter().chain(&proofs) {
@@ -12066,7 +12116,8 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
         let Up {
             told, mut tried, ..
         } = up_over(root, &side);
-        let resumed = word_through(&side, "resume", None).map(|said| (said.exit, said.out, said.err));
+        let resumed =
+            word_through(&side, "resume", None).map(|said| (said.exit, said.out, said.err));
         let (from, mut seen) = (Instant::now(), Vec::<(u128, String)>::new());
         while from.elapsed() < Duration::from_secs(knob("TOD_PROOF_DRAIN_S", 15)) {
             let line = health_through(&side).map_or_else(|error| error, |read| brief(&read));
@@ -12075,7 +12126,8 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let through = word_through(&side, "status", None).map(|said| (said.exit, said.out, said.err));
+        let through =
+            word_through(&side, "status", None).map(|said| (said.exit, said.out, said.err));
         let new_ids = burst_of(&side, &format!("behind-pending-{road}"), 20, &taken);
         let _ = comes_inside(Duration::from_secs(10), || at_rest(&side));
         let behind = health_through(&side).map_or_else(|error| error, |read| brief(&read));
@@ -12086,14 +12138,20 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
         let document = document_text(&side);
         let state = |process: &std::process::Child| support::process_state(process.id());
         let ended = if tried.process.as_ref().map(state) == Some('Z') {
-            let status = tried.process.take().and_then(|mut process| process.wait().ok());
+            let status = tried
+                .process
+                .take()
+                .and_then(|mut process| process.wait().ok());
             format!("by itself: {status:?}")
         } else {
             tried.stop();
             "by SIGTERM".to_owned()
         };
         let err = side.text("err");
-        let err = err.get(said..).unwrap_or("").replace(&shown(root), "<root>");
+        let err = err
+            .get(said..)
+            .unwrap_or("")
+            .replace(&shown(root), "<root>");
         println!(
             "{label}: g: pending events without their payloads, the laying {road}: laid={laying:?}; a \
              start: {told}; resume through the endpoint: {resumed:?}; the document by ms: {seen:?}; the \
@@ -12111,19 +12169,31 @@ fn the_compare_of_the_laid_files_with_the_copys_list_tells_each_damaged_laying_o
     }
     lifted(&entry);
     fs::rename(&retired, data(root)).expect("the retired data is laid back");
-    println!("{label}: h: the root behind the walk: {}", last_life(root, &ids));
+    println!(
+        "{label}: h: the root behind the walk: {}",
+        last_life(root, &ids)
+    );
     case.finish();
     held.finish();
 }
 
-fn one_more_life(label: &str, root: &Path, side: &Side, tag: &str, last: u64) -> (Vec<String>, u64) {
+fn one_more_life(
+    label: &str,
+    root: &Path,
+    side: &Side,
+    tag: &str,
+    last: u64,
+) -> (Vec<String>, u64) {
     let Up {
         came,
         told,
         accepted,
         tried: life,
     } = up_over(root, side);
-    assert!(came, "{label}: the start over the kept root came up: {told}");
+    assert!(
+        came,
+        "{label}: the start over the kept root came up: {told}"
+    );
     let before = accepted.unwrap_or(0);
     let taken = std::sync::atomic::AtomicU64::new(0);
     let ids = burst_of(side, tag, last, &taken);
@@ -12146,7 +12216,12 @@ fn one_more_life(label: &str, root: &Path, side: &Side, tag: &str, last: u64) ->
     (ids, ahead)
 }
 
-fn status_until(root: &Path, gap: Duration, halt: &AtomicBool, tally: &Mutex<BTreeMap<String, u64>>) {
+fn status_until(
+    root: &Path,
+    gap: Duration,
+    halt: &AtomicBool,
+    tally: &Mutex<BTreeMap<String, u64>>,
+) {
     let shown = root.display().to_string();
     while !halt.load(Ordering::SeqCst) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
@@ -12176,8 +12251,15 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     let (case, held) = (Case::new("loop-root"), Case::new("loop-side"));
     let root = case.root();
     let shown = |path: &Path| path.display().to_string();
-    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
-    assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+    let by_reference = format!(
+        "cp -a --reflink=always {}/var {}/",
+        shown(&kept),
+        shown(root)
+    );
+    assert!(
+        shell(&by_reference),
+        "{label}: the kept root is copied by reference"
+    );
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
@@ -12204,7 +12286,8 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     };
     let retired = held.root().join("retired-data");
     let tools = std::env::var("TOD_LOOP_TOOLS").unwrap_or_else(|_| "cp,tar,rsync".to_owned());
-    let arms = std::env::var("TOD_LOOP_ARMS").unwrap_or_else(|_| "entry,entry-lsof,bare".to_owned());
+    let arms =
+        std::env::var("TOD_LOOP_ARMS").unwrap_or_else(|_| "entry,entry-lsof,bare".to_owned());
     fs::rename(data(root), &retired).expect("data is moved away");
     for tool in tools.split(',') {
         let mut took = Vec::new();
@@ -12268,11 +12351,7 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                         tried,
                     } = up_over(root, &side);
                     tried.stop();
-                    let scan = if came {
-                        named_events(root, &ids)
-                    } else {
-                        None
-                    };
+                    let scan = if came { named_events(root, &ids) } else { None };
                     let held = |[_, found, handled, held]: [usize; 4]| {
                         found == full && handled == full && held == full
                     };
@@ -12304,16 +12383,15 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                  ms min, median, max={:?}; the statuses by code and line={:?}; layings whose files \
                  equal the copy's={same}; judged by a start: whole={whole} came up with a loss={lost} \
                  ended={ended}",
-                (
-                    lay_ms.first(),
-                    lay_ms.get(lay_ms.len() / 2),
-                    lay_ms.last()
-                ),
+                (lay_ms.first(), lay_ms.get(lay_ms.len() / 2), lay_ms.last()),
                 tally.lock().expect("the tally")
             );
         }
     }
-    println!("{label}: d: the root behind the walk: {}", last_life(root, &ids));
+    println!(
+        "{label}: d: the root behind the walk: {}",
+        last_life(root, &ids)
+    );
     case.finish();
     held.finish();
 }
@@ -12327,8 +12405,15 @@ fn a_start_over_a_kept_root_is_timed_with_its_files_out_of_the_page_cache_and_in
     let (case, held) = (Case::new("cold-root"), Case::new("cold-side"));
     let root = case.root();
     let shown = |path: &Path| path.display().to_string();
-    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
-    assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+    let by_reference = format!(
+        "cp -a --reflink=always {}/var {}/",
+        shown(&kept),
+        shown(root)
+    );
+    assert!(
+        shell(&by_reference),
+        "{label}: the kept root is copied by reference"
+    );
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
@@ -12371,7 +12456,10 @@ pwrite64,write,fsync,fdatasync";
 fn traced_word(root: &Path, word: &str, trace: &Path) -> String {
     let shown = data(root).display().to_string();
     let mut command = Command::new("strace");
-    command.args(["-f", "-y", "-e", TRACED]).arg("-o").arg(trace);
+    command
+        .args(["-f", "-y", "-e", TRACED])
+        .arg("-o")
+        .arg(trace);
     command
         .arg(env!("CARGO_BIN_EXE_tod"))
         .arg(word)
@@ -12399,8 +12487,19 @@ fn traced_word(root: &Path, word: &str, trace: &Path) -> String {
         let name = name.unwrap_or("").trim_start_matches('/');
         let call = line.split('(').next().unwrap_or("");
         let call = call.split_whitespace().last().unwrap_or("");
-        let flags = ["O_RDWR", "O_WRONLY", "O_CREAT", "LOCK_EX", "LOCK_SH", "F_SETLK", "F_OFD_SETLK"];
-        let flags: Vec<&str> = flags.into_iter().filter(|flag| line.contains(flag)).collect();
+        let flags = [
+            "O_RDWR",
+            "O_WRONLY",
+            "O_CREAT",
+            "LOCK_EX",
+            "LOCK_SH",
+            "F_SETLK",
+            "F_OFD_SETLK",
+        ];
+        let flags: Vec<&str> = flags
+            .into_iter()
+            .filter(|flag| line.contains(flag))
+            .collect();
         let result = line.rsplit(" = ").next().unwrap_or("");
         let result = if result.starts_with("-1") {
             result.split_whitespace().nth(1).unwrap_or("failed")
@@ -12490,7 +12589,12 @@ fn the_four_words_and_a_put_back_of_the_spool_are_read_beside_a_service_and_on_a
         "{label}: b: the document behind the four words: {}",
         document_text(&side)
     );
-    ids.extend(burst_of(&side, "second-life", knob("TOD_OWNER_LAST", 200), &taken));
+    ids.extend(burst_of(
+        &side,
+        "second-life",
+        knob("TOD_OWNER_LAST", 200),
+        &taken,
+    ));
     let ahead_2 = rests_at(ids.len() as u64);
     let live_rest = timed_line(&format!("rsync -a {d}/ {h}/live-rest/"));
     let ids_2 = ids.clone();
@@ -12560,7 +12664,8 @@ fn the_four_words_and_a_put_back_of_the_spool_are_read_beside_a_service_and_on_a
             format!("the scan ended: {}", text.unwrap_or_default())
         });
         let mut more = Vec::new();
-        let next = behind.came && one_arrival(root, &side, &format!("behind-{}", what.len()), &mut more);
+        let next =
+            behind.came && one_arrival(root, &side, &format!("behind-{}", what.len()), &mut more);
         println!(
             "{label}: e: {what}: laid={laying:?}; {}; the scan again: {scan}; one new arrival behind \
              it: good={next}; the status on the stopped root: {}; the files laid: {files:?}",
@@ -12662,15 +12767,25 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
     let (case, held) = (Case::new("raise-root"), Case::new("raise-side"));
     let root = case.root();
     let shown = |path: &Path| path.display().to_string();
-    let by_reference = format!("cp -a --reflink=always {}/var {}/", shown(&kept), shown(root));
-    assert!(shell(&by_reference), "{label}: the kept root is copied by reference");
+    let by_reference = format!(
+        "cp -a --reflink=always {}/var {}/",
+        shown(&kept),
+        shown(root)
+    );
+    assert!(
+        shell(&by_reference),
+        "{label}: the kept root is copied by reference"
+    );
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
     let d = shown(&data(root));
     if arm == "read-once" {
         let read = format!("find {d} -type f -exec cat {{}} + > /dev/null");
-        println!("{label}: each file under data read once: {:?}", timed_line(&read));
+        println!(
+            "{label}: each file under data read once: {:?}",
+            timed_line(&read)
+        );
     }
     let store = format!("{d}/records/store.db");
     let cached = || said_by(&format!("fincore --noheadings -o RES {store}"));
