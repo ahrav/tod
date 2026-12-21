@@ -14,3 +14,10 @@ tod-core = { path = "../tod-core" }
 [dev-dependencies]
 # `tests/verbs.rs` plants a version through `InMemoryRecordStore::set_version`, which `fixtures` compiles.
 tod-core = { path = "../tod-core", features = ["fixtures"] }
+
+[features]
+retrieval = []
+
+[[test]]
+name = "retrieval"
+required-features = ["retrieval"]

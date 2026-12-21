@@ -1,0 +1,58 @@
+# The retrieval consumer stands beside the kernel behind the feature retrieval
+Area: Kernel verbs
+
+Ticket 404 is the third pull request of the first retrieval contract. It adds the consumer of the port
+`Retrieval` in `crates/tod-kernel/src/retrieval/mod.rs`, compiled only where the kernel's Cargo feature
+`retrieval` is on. The feature is `retrieval = []` in the kernel's manifest; a command line and the
+`required-features` line of the test target `retrieval` enable it, and no `default` list, dependency line or
+dev-dependency line of any manifest names it. Every default build, every bench and the workspace run compile no
+line of the module.
+
+## What the consumer holds
+
+`Retriever` holds the provider as an optional `Arc<dyn Retrieval>`, the host's list of sources with a retention
+class for each (`Durable`, `ReferenceOnly`, `Transient`), and a switch. `Retriever::new` builds the switch off,
+`enable` turns it on and `disable` turns it off, both through `&self`, so a provider's hook can turn it off while a
+call is out. No code under `crates/` outside the tests calls `enable`. A restart builds a new `Retriever`, which
+starts off whatever the old one was.
+
+The switch and the host's list are one process's state (limit L9). A second process that lists a source under
+another class asks that source under that class, and one list for every worker is the wiring's duty; no binary
+wires the port in this increment.
+
+## The first form of `gather`
+
+`Retriever::gather(kernel, lease, run, query)` judges the lease by `Kernel::running` and the run as
+`Kernel::model_call` judges it, by the run's checkpoint entry. It sets the call's one deadline from one reading of
+the store's clock. It then judges, in this order, the provider, the switch, `Kernel::identity` for the lease's
+task, the home-compartment rule, and the host's list with its class, and sends at most one Bind and one Find,
+each under a request id minted as the kernel mints its ids. After each provider call returns it reads the store's
+clock once and judges the lease, the switch, `accept` and then the outcome. A binding is taken only through
+`BindRequest::take`. In this form an item is a ranked hit of a durable provider source (its source, key and
+revision); the Find carries no candidate, and Tod's own records, the Reads and the content come with ticket 405.
+
+The lease is judged twice more by one get of the task row each: ahead of the Bind, so a lease lost while the call
+reads the identity's rows sends no request, and ahead of the result, so a call that sent no request, and a call
+whose Find gave the last reply, end with the kernel's answer (`LeaseLost` or `TaskCancelled`), no result and no
+gap entry.
+
+## The query and the result
+
+`GatherQuery::new` gives a query only for a text of 1 to 4,096 bytes, a limit of 1 to 64, a deadline length of 1
+to 10,000 ms (a third of `LEASE_TERM_MS`), at least one asked source and no source named twice, and it refuses the
+reserved name `tod` as an asked source. `Gathered` is `Whole` (the items and `more`) or `Partial` (the items that
+may be used, `more` and a set of gaps), is `#[must_use]`, and `Whole` is built by one expression of the module,
+where the gap set is empty. `Gathered::whole` gives the items of a `Whole` or the gaps of a `Partial`. `more` is
+false in a result that used no Find reply.
+
+A reply to a Find that holds one hit twice, the same source and key, is dropped whole with `Unavailable`,
+dropped, on each asked source, beside the three ways of breaking a request that the contract names (a hit past
+the limit, a hit of a source not asked, a record hit outside the candidates).
+
+## The limit on request ids
+
+Under a clock that reads in seconds and an entropy source that gives each draw twice, request ids can repeat
+inside one call's binding. This is a limit that this ticket states: an independent consumer's seeded run under
+that pair differed from its second world in 704 of 120,000 steps, one port of the pair is red in the entropy
+port's own suite, and the rule that a consumer sends no request id twice under one binding is a condition of the
+later form (OQ14).
