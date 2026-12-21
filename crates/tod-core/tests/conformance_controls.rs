@@ -374,6 +374,54 @@ mod conformance {
                 }
             });
         }
+
+        #[test]
+        fn suite_refuses_a_held_resource_read_as_empty() {
+            let rule = "a held resource reads back whole with its content under the reference asked and the time staged";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if read.window.is_none() {
+                    empty(&answer, read)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_lag_that_ignores_the_window() {
+            let rule = "a stated lag holds the state before the last hold";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if answer.cover() == Cover::Whole(Freshness::Behind) {
+                    let resource = read.resource.clone();
+                    inner.read(&Read {
+                        resource,
+                        window: None,
+                    })
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_stated_at_time_0() {
+            let rule = "every answer states the reference asked and the time staged";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Part(freshness) => {
+                        let (reference, observed) =
+                            (answer.reference().clone(), Timestamp::from_millis(0));
+                        let (window, revision) = (answer.window(), answer.revision().cloned());
+                        let content = answer.content().cloned().expect("a part holds a content");
+                        Answer::part(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
     }
 
     mod entropy {
