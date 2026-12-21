@@ -5,7 +5,7 @@ use tod_core::predicates::Tally;
 
 use super::{
     CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, RecordStore, SlotId, arrival, execute,
-    hold, one_arrival, run_handle, scenario, script, source, violation, wrappers,
+    hold, one_arrival, run, run_handle, scenario, script, source, violation, wrappers,
 };
 use crate::liveness::{LOCAL_BOUND, RUN_BOUND};
 use crate::ports::Verb;
@@ -398,5 +398,44 @@ fn a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied() {
                 "seed {seed}, {oracle:?}"
             );
         }
+    }
+}
+
+/// Reporting `Did::Acted` after every idle pass still leads to `FailureId::LivenessBound`.
+#[test]
+fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_a_bound() {
+    use tod_core::ports::record_store::PageLimit;
+    use tod_core::ports::runner::{InMemoryRunner, Runner};
+    use tod_kernel::{RunLimits, Worker};
+
+    for seed in 0..8 {
+        let mut held = None;
+        let role = script(move |ctx| {
+            let seat = ctx.worker();
+            if held.as_ref().is_none_or(|(of, _)| *of != seat) {
+                let runner: Arc<dyn Runner> = Arc::new(InMemoryRunner::default());
+                let page = PageLimit::new(4).expect("a page inside the store's limit");
+                let limits = RunLimits::new(1, 1, page);
+                let made = Worker::new(ctx.ports(), runner, vec![source(0)], limits);
+                held = Some((seat, made.expect("a worker id inside its range")));
+            }
+            if let Some((_, worker)) = held.as_mut() {
+                ctx.pass(Vec::new(), worker);
+            }
+            Ok(Did::Acted)
+        });
+        let report = run(
+            scenario(vec![vec![role]], Vec::new()),
+            CASE,
+            seed,
+            Oracle::On,
+        );
+        let failure = report.failure.as_ref().expect("a bound ends the run");
+        assert_eq!(
+            failure.id,
+            FailureId::LivenessBound,
+            "seed {seed}: {}",
+            failure.detail
+        );
     }
 }

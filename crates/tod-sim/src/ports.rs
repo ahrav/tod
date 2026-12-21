@@ -371,7 +371,7 @@ pub trait Engine: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassMark {
     Start(Vec<CorrelationId>),
-    End { started: bool },
+    End { started: bool, slack: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
