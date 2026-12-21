@@ -144,7 +144,9 @@ impl Kept for Connection {}
 /// for the handle.
 /// On drop, a handle claims `entry.gate` when `entry.owned()` is true, `entry.closing` equals `entry.shares`,
 /// `entry.faulted` is false and `entry.gate` is `None`, and then runs `checkpoint` with `truncate_sql`,
-/// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes.
+/// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes. Where `checkpoint` answers
+/// `Ok(Checkpoint::Complete)`, `IntakeSpool::drop` opens the log by path and calls `sync_all`; either failure
+/// sets `entry.faulted` where `entry.lowered` is set.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -326,6 +328,11 @@ impl Drop for IntakeSpool {
         // `_gate` releases the gate when this function returns, before the fields drop and the connection closes.
         let _gate = Gate(Some(file));
         let answer = checkpoint(connection, self.truncate_sql, false);
+        if let Ok(Checkpoint::Complete) = answer
+            && let Err(_) = File::open(sidecar(&self.path, "-wal")).and_then(|log| log.sync_all())
+        {
+            connection.file(|entry| entry.faulted = entry.faulted || entry.lowered);
+        }
         if let Ok(Checkpoint::Failed(error)) | Err(error) = answer {
             connection.file(|entry| entry.meets(&error));
         }

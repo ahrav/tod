@@ -2449,3 +2449,111 @@ fn the_last_close_of_a_shared_handle_prepares_no_checkpoint_statement() {
     );
     case.remove();
 }
+
+#[test]
+fn a_sole_owner_s_last_close_opens_the_log_by_its_name_behind_a_complete_truncation_alone() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let name = source("producer");
+    let rows = [
+        (
+            "lowered",
+            true,
+            false,
+            true,
+            closed(),
+            ["b", "c"].as_slice(),
+        ),
+        (
+            "unlowered",
+            false,
+            false,
+            false,
+            Ok(at(BASE + 4)),
+            &["a", "b", "c", "d"],
+        ),
+        (
+            "held",
+            true,
+            true,
+            false,
+            Ok(at(BASE + 4)),
+            &["b", "c", "d"],
+        ),
+    ];
+    for (row, acks, held, marked, appended, kept) in rows {
+        let mut case = case(&format!("sole-close-log-sync-{row}"));
+        let (dir, owner) = owned(&mut case);
+        for key in ["a", "b", "c"] {
+            owner.append(&name, &arrival(key)).expect("append");
+        }
+        if acks {
+            assert_eq!(owner.ack(&name, at(BASE + 1)), Ok(()), "{row}: the ack");
+        }
+        let reader = held.then(|| {
+            let reader = other(&dir, Duration::from_secs(5));
+            reader
+                .set_db_config(HOLD, true)
+                .expect("hold the reader's close checkpoint");
+            reader.execute_batch("BEGIN").expect("begin the read");
+            let count = "SELECT count(*) FROM delivery";
+            let read = reader.query_row(count, [], |row| row.get::<_, i64>(0));
+            assert_eq!(
+                read,
+                Ok(2),
+                "{row}: the reader stands at the log's end, behind the ack"
+            );
+            reader
+        });
+        let seen = Arc::new(Mutex::new(None));
+        let (inside, spool_dir, truncate) = (Arc::clone(&seen), dir.clone(), owner.truncate_sql);
+        let away = dir.join("spool.db-wal.away");
+        let taken = away.clone();
+        let trace = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(statement, _) = event
+                && statement.sql() == truncate
+            {
+                let joined = IntakeSpool::open(&spool_dir);
+                let length = std::fs::metadata(log_of(&spool_dir)).map(|log| log.len());
+                let moved = std::fs::rename(log_of(&spool_dir), &taken);
+                *inside.lock().expect("the record's lock") = Some((joined, length, moved));
+            }
+        };
+        owner
+            .lock()
+            .as_mut()
+            .expect("a live connection")
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace))
+            .expect("install the trace");
+        let stood = log_length(&dir);
+        drop(owner);
+        let found = seen.lock().expect("the record's lock").take();
+        let (joined, length, moved) = found.expect("the last close ran its checkpoint");
+        std::fs::rename(&away, log_of(&dir)).expect("give the log its name back");
+        let joined = joined.expect("a plain open joins inside the close");
+        assert_eq!(
+            (
+                length.ok(),
+                moved.is_ok(),
+                file_faulted(&dir),
+                joined.append(&name, &arrival("d")),
+            ),
+            (Some(if held { stood } else { 0 }), true, marked, appended),
+            "{row}: at the end of the checkpoint's statement the log stands at 0 bytes behind a complete \
+             truncation and at its length behind a held one, and with the log's name taken away there the close \
+             opens the log by its name behind a complete truncation alone: the failed open marks the file where a \
+             lowered ack stands, and a joined handle's next append answers by the mark"
+        );
+        drop(reader);
+        drop(joined);
+        let opened = IntakeSpool::open(&dir).expect("the next first open");
+        let batch = opened.read(&name, Position::START, 8).expect("read");
+        let kept: Vec<_> = kept.iter().map(|key| arrival(key)).collect();
+        assert_eq!(
+            (batch.arrivals(), log_length(&dir)),
+            (kept.as_slice(), 0),
+            "{row}: the next first open reads every append that answered Ok, and the log stands at 0 bytes"
+        );
+        drop(opened);
+        case.remove();
+    }
+}
