@@ -3,21 +3,23 @@ Area: Intake spool
 
 This entry builds ruling 5 of the specification of the six measures against derived limits (issue 213), "The
 spool's acknowledgement commits with no sync of its own", with its seven conditions, as ticket 420 gives it. An
-advancing acknowledgement on a handle that has synced a commit of its own lowers its connection's level to
-`NORMAL` for its one write transaction, inside the handle's lock, and sets `FULL` and reads it back before any
-checkpoint statement and before the lock is released. A handle whose level does not read back as `FULL` is closed
+advancing acknowledgement on a handle of the sole mode that has synced a commit of its own lowers its connection's
+level to `NORMAL` for its one write transaction, inside the handle's lock, and sets `FULL` and reads it back before
+any checkpoint statement and before the lock is released. A handle whose level does not read back as `FULL` is closed
 inside the lock, and a handle that a call left lowered is closed at its next call or at `is_dead`. Every `append`
 commits at `FULL` on every path, and so does the first advancing acknowledgement of a handle that has synced no
-commit of its own. No port's sentence or signature, no stored form, no statement of
+commit of its own, and every acknowledgement of a handle of the shared mode. No port's sentence or signature, no
+stored form, no statement of
 `append`, no statement of the acknowledgement's transaction and no line of the kernel changes. The decision panel
 added an eighth condition, the remedy of review round 1's finding C1: a mark for the spool's log that every handle
-of the process reads (section "The eighth condition").
+of the process reads (section "The eighth condition"). On round 2's findings C1, C2 and C3 it ruled the lowered
+acknowledgement a mode of a sole owner of the spool (section "The sole owner's mode").
 
 ## What it replaces and narrows
 
 | Entry | Lines | Words | What this entry does |
 |---|---|---|---|
-| `67-the-spool-takes-six-file-rules.md` | 57 to 58 | "Durability rests on the engine's write-ahead log at `synchronous=FULL`, which `create` sets and no call of the crate changes" | Replaces it: an accepted delivery's durability rests on the log at `FULL`, which every connection sets and reads back at its open and which stands at every `append`'s commit and at every checkpoint statement; one call lowers the level for its own write transaction, an advancing acknowledgement of a handle that has synced. |
+| `67-the-spool-takes-six-file-rules.md` | 57 to 58 | "Durability rests on the engine's write-ahead log at `synchronous=FULL`, which `create` sets and no call of the crate changes" | Replaces it: an accepted delivery's durability rests on the log at `FULL`, which every connection sets and reads back at its open and which stands at every `append`'s commit and at every checkpoint statement; one call lowers the level for its own write transaction, an advancing acknowledgement of a handle of the sole mode that has synced. |
 | the same | 14 to 15, rule 4 | "Every connection the crate opens sets a busy timeout of 5,000 ms and `synchronous=FULL` and reads the setting back" | Narrows it: the rule stands word for word and states the level at a connection's open. |
 | `161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md` | 89 | "**What it rests on.** `synchronous=FULL`" | From here it reads as `FULL` at every checkpoint statement a handle runs, which condition 3 keeps. |
 | the same | 58 to 60 | "At the threshold the call answers what its commit earned, the position or `Ok`, whatever the reading or the checkpoint answered, and the handle goes on; a failed sync of the main file therefore stays unseen until the log is full" | Narrows this one sentence, by condition 8: the call answers what its commit earned in every case, and the handle goes on in every case but one, where a lowered commit has run on the file and the checkpoint's error has the engine's I/O error as its primary code; there the file is marked and every handle of that file in the process closes. No line of that file changes. |
@@ -25,7 +27,10 @@ of the process reads (section "The eighth condition").
 | the same | 110 to 111 | "its dropped answer at the threshold is the only report of it before the log is full" | Narrows it the same way: behind a lowered commit on the file, that I/O error marks the file. |
 | `162-replace-a-spool-through-one-checked-call-on-its-handle.md` | 7 to 8 | "and otherwise runs `create(dir, now)` and returns its answer" | Narrows it: behind the two time checks, `replacement` answers `Failed` at the step `MARKED` while its own file's mark stands, ahead of `create`. |
 | `306-a-dead-spool-handle-ends-the-host-as-a-store-s-fault-does.md` | 5 to 6 | "It reads the connection slot that the handle already keeps, under the handle's own lock, and changes nothing" | Narrows it: `is_dead` takes `lock`, which closes a connection whose file is marked or whose lowered section is open, so such a poll closes the connection. |
-| `67-the-spool-takes-six-file-rules.md` | 18 to 19, rule 6 | "no other handle or process is stopped" | Narrows it: behind the mark every handle of that file in the process closes; a handle of another process goes on. |
+| `67-the-spool-takes-six-file-rules.md` | 18 to 19, rule 6 | "no other handle or process is stopped" | Narrows it: behind the mark every handle of that file in the process closes. The mark is set in the sole mode alone, where no other process holds a handle of the file. |
+| `216-shadow-start-checks-producer-access-and-publish-grants.md` | 7 to 9 | "When the reader holds the spool directory exclusively, a separate descriptor cannot take a shared lock. The service checks once at startup and reports `unhealthy/spool` if it cannot obtain that lock." | Narrows it: the service's reader holds the spool directory exclusively by its sole open, and the start takes no shared lock on a separate descriptor. The producer's handle joins through the reader's entry where the spool's lock file stands; on a spool without that file its open is refused by the process's own lock behind the busy timeout, and the start reports `unhealthy` with `spool` as before. |
+| `219-the-handlers-handles-are-fields-of-the-wired-value.md` | 12 to 14 | "The start takes and releases a shared lock on the spool's directory after `data` opens, as `216-shadow-start-checks-producer-access-and-publish-grants.md` states, and a refused lock ends the start `unhealthy` with the reason `spool` at once." | Narrows it the same way: the start takes no such lock, and the refusal it stood for comes from the producer's sole open, behind the wait of the busy timeout. |
+| `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` | 56 and 97 | "the spool's directory, its shared lock, the producer's handle, the spool's open" and "the open and the shared lock of the spool's directory and the producer's handle" | Narrows both: the start has no step of a shared lock; the other three steps keep their line. |
 | `224-the-burst-pair-s-derived-limit-is-18-synced-commits.md` | 54 to 55 | "that step is ruled as ruling 5 of the specification #213, given there with seven conditions, and its ticket follows PR2 of the specification" | This entry's ticket builds that step. |
 | `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` | 374 | "ruling 5, given with seven conditions; its ticket follows this one" | Term B4 reads removed, by the count of the trace below. |
 
@@ -61,15 +66,16 @@ read-back are pragmas and stay compiled at each use, the first two through `exec
 `query_row`, by the rule of `408-the-three-stores-keep-their-statements-compiled.md`; the default branch at
 `9a3d1ce3` gave none of the three the kept form, so each keeps the form it had ahead of the merge.
 
-- *Two marks.* `IntakeSpool` holds two `AtomicBool` fields, each `false` from `admit`, the one constructor, also for
+- *Two marks.* `IntakeSpool` holds two `AtomicBool` fields, each `false` from `admit_as`, the one constructor, also for
   the handle that `create` returns. `synced` says that a commit of this handle at `FULL` has passed: `append` and
   `ack` set it behind their passed commit, and `ack` reads it. `lowered` says that a lowered section is open: `ack`
   sets it ahead of the lowering and clears it behind a read-back of `FULL`. Each read and write of either stands
   inside the handle's lock. The mark of a lowered section is a field of the handle beside its lock; the lock's
   poisoned state is not taken as the mark.
-- *The lowering.* In `ack`'s body, between the return for a repeat and `begin`, a handle that has synced runs the
-  lowering. Its failure is `Fault::Engine` at the step "lower the sync level". A handle that has not synced runs no
-  statement there, and its acknowledgement commits at `FULL`. A repeat runs no statement on the level.
+- *The lowering.* In `ack`'s body, between the return for a repeat and `begin`, a handle of the sole mode that has
+  synced runs the lowering. Its failure is `Fault::Engine` at the step "lower the sync level". A handle that has not
+  synced, and every handle of the shared mode, run no statement there, and their acknowledgements commit at `FULL`.
+  A repeat runs no statement on the level.
 - *The set-back.* The body that `ack` gives to `run` is a closure that calls the acknowledgement's body and then,
   where `lowered` stands, runs the set-back: behind every lowering that was tried (a commit, a refusal behind its
   rollback, a busy `BEGIN IMMEDIATE`, a full log, any engine error, the lowering's own error), behind the
@@ -129,7 +135,7 @@ a new handle.
 | 5. The kernel still acknowledges after every committed chunk | no line of the kernel changes | landed: `second_chunk_with_a_peer_present` and `unregistered_source_and_empty_read_answer_as_today` of the kernel's crate; `kill_at_each_cut_of_the_hand_over` of the package `tod`, on a spool |
 | 6. The trace reads one sync an `append` and none an advancing acknowledgement | the level at each commit | C, by the statements' order; the system-call trace below |
 | 7. A handle's acknowledgement commits at `NORMAL` only after a commit of that handle has synced the log (an `append`'s, or an earlier acknowledgement's at `FULL`) | the mark `synced` | C, its first two lists; B, whose rows are reached only where an `append` marks the handle; E and H, behind calls that committed nothing |
-| 8. A failed sync of the log behind a lowered commit marks the file for every handle of the process, and nothing clears the mark while one of them stands | the state in the file's `INDEXES` entry, the gate in `begin`, the mark at three places, `shut`, `clear` (section "The eighth condition") | the eleven cases of that section |
+| 8. A failed sync of the log behind a lowered commit marks the file for every handle of the process, and nothing clears the mark while one of them stands | the state in the file's `INDEXES` entry, the gate in `begin`, the mark at three places, the hold that stands from the open of a connection of the sole mode, `clear` (sections "The eighth condition" and "The sole owner's mode") | the eleven cases of that section |
 
 ## The eighth condition
 
@@ -144,8 +150,8 @@ device's log, and a power loss then loses an accepted delivery.
   of the commit of an acknowledgement whose level is lowered; `faulted`, the mark; and `gate`, the thread that
   holds the file's gate. The entry leaves when the file's last `Share` drops, and the three leave with it; while
   it stands nothing clears `lowered` or `faulted`. The handle's own field `lowered`, the mark of an open lowered
-  section of condition 1, is another field. `ack` lowers only on a connection that holds a share, so a handle with
-  no share lowers no acknowledgement.
+  section of condition 1, is another field. `ack` lowers only on a connection whose entry holds the sole owner's
+  directory handle (section "The sole owner's mode"), so no handle of the shared mode sets either flag.
 - *Why nothing clears it.* A sync that passes behind a failed one is no evidence that the blocks the failed one
   dropped reached the device: the kernel reported that failure once and left those pages clean. The one act that
   makes the log whole again is the open's step of issue 349 under no live connection, which writes the log again
@@ -173,26 +179,28 @@ device's log, and a power loss then loses an accepted delivery.
   the engine syncs a restarted log's header alone and restarts only a log that a checkpoint copied whole.
 - *What a handle does that reads the mark.* `lock`, which every call and `is_dead` take, reads the mark at the
   call's entry, and a write reads it again inside the gate ahead of its transaction, where `begin` answers
-  `Fault::Closed`. Either road reaches `shut`: it sets `HOLD` (the setting of step "hold the close checkpoint")
-  on the connection and drops it, so the engine runs no close checkpoint; where `HOLD` cannot be set it leaves the
-  connection, its share and its directory lock unclosed and unused for the life of the process, and the entry with
-  its mark stays. The call answers `Unavailable`, "the spool handle closed after an engine error", as a closed
-  handle does, and `is_dead` reads `true`. The handle that met the failure closes through `shut` too, inside the
+  `Fault::Closed`. Either road empties the handle's slot. The connection is one of the sole mode, whose `HOLD` (the
+  setting of step "hold the close checkpoint") stands from its open, so the engine runs no close checkpoint. The
+  call answers `Unavailable`, "the spool handle closed after an engine error", as a closed
+  handle does, and `is_dead` reads `true`. The handle that met the failure closes the same way, inside the
   gate, and so does `run`'s close of a connection that a failed rollback left inside its transaction.
-- *A drop.* The drop of `IntakeSpool` takes `lock`, so a handle dropped while the mark stands, a peer that gets
-  no further call, holds its close checkpoint too, and its share is released behind the close as before.
-- *An open.* `admit`, the road of `open`, of a join beside a live connection and of `create`, refuses the file at
+- *A drop.* A handle dropped while the mark stands, a peer that gets no further call, closes as every connection
+  of the sole mode does, with no checkpoint of the engine. The drop reads no state, and the handle's share is
+  released behind the close as before.
+- *An open.* `admit_as`, the road of `open`, of a join beside a live connection and of `create`, refuses the file at
   its share's `clear` while the mark stands: `Failed` at "find the spool's log clear of a failed sync" with code
   0, the step `MARKED` beside `LIVE`. `replacement` reads the mark of its own file by that file's path ahead of
   `create`. The refusal is the quick answer, and safety does not rest on it: a handle that joined ahead of the mark
   meets it at its next call or its drop. `create` makes a new file, whose entry holds no mark of another file.
-- *The residual.* A producer in a second process shares no state with this one: its handles neither read nor set
-  this process's mark, and its joins beside a marked file run no open's step. The landed case
+- *A second process.* The state of this condition lives in one process. Round 2 of the review panel confirmed
+  that a producer of a second process stood outside it, and the outside seat's rows lost an accepted arrival
+  there under one refused sync in 5 of 665 rows of the form of this section and in none of the default branch's.
+  The decision panel ruled the remedy on 21 December: the lowered acknowledgement, and with it the mark, is a mode
+  of a sole owner, beside whom no other process opens the spool (section "The sole owner's mode"). The landed case
   `producers_in_several_processes_lose_nothing` of `crates/tod-intake-spool/tests/acceptance.rs` runs several
-  producer processes on one spool, and the outside seat's rows lose an accepted arrival there under one refused
-  sync in 5 of 665 rows of the built form and in none of the default branch's. The form for a second process is
-  before the decision panel since 23:13 UTC on 20 December.
-- *The service.* No file of `crates/tod` changes. The road behind the mark has two halves, each with its cases.
+  producer processes on one spool in the shared mode, where no acknowledgement is lowered, and keeps its bytes.
+- *The service.* Three files of `crates/tod` change, by point 6 of the sole owner's mode. The road behind the
+  mark has two halves, each with its cases.
   The spool crate's cases `a_failed_threshold_checkpoint_behind_a_lowered_ack_closes_every_handle_of_the_file`
   and `handles_that_joined_ahead_of_the_mark_close_at_their_next_call` hold that a handle which reads the mark
   closes, answers `Unavailable` and reads `is_dead` as `true`. The service's loop reads `is_dead` of both handles
@@ -212,7 +220,7 @@ device's log, and a power loss then loses an accepted delivery.
   running service; the lead ruled that a run closes that limit (answer to request `420-log-mark-service`): the
   outside store seat's rows on this pull request's built head include one over the service.
 - *The seam.* The statements at the three places are fields of the handle, as `frames`, `budget` and `threshold`
-  are: `threshold_sql`, `truncate_sql` and `commit_sql`, each its production statement from `admit`. A unit test
+  are: `threshold_sql`, `truncate_sql` and `commit_sql`, each its production statement from `admit_as`. A unit test
   sets one to `SELECT spool_fail()`, a function it registers on the handle's connection that answers
   `SQLITE_IOERR_FSYNC` (1034), so the engine answers that error at the named place. Each field costs one load on a
   path that already runs its statement; `append` runs its `COMMIT` through `execute_batch`, as
@@ -254,7 +262,7 @@ loses in 55, 45 and 200; a mark that every handle reads loses in none of 4,676; 
 Each count is of the seat's runs on the head `602632df` and on two scratch forms over it, each image a power cut
 ahead of a repairing checkpoint behind a refused sync whose pages the kernel left clean; none is a reading of the
 code of `76d4ff00` or later. The seat's rows on this step's head, at the three places, with a reader that holds the checkpoint back, with a
-dropped peer and on two threads, are the lead's to add behind this step. The form changes 186 lines of
+dropped peer and on two threads, are the lead's to add behind this step. That form changed 186 lines of
 `crates/tod-intake-spool/src/lib.rs` against the default branch: 168 through `e89aebd4`, 108 of them this
 condition's, under the stop of 170 that the decision panel set, and 18 of round 2's fixes, under the stop of 200
 that the lead set for them on 20 December.
@@ -275,7 +283,132 @@ answers `Unavailable`; the image case cuts its copy while both handles stand; `m
 acknowledgement; the denied threshold row and the case of an I/O error with no lowered commit show that their
 checkpoint ran; the held-gate case reads the gate behind a timed-out write and a read.
 
-## The answers of an advancing acknowledgement on a handle that has synced
+The red runs of both tables are of the heads of their steps. The sole owner's mode took out `shut` and the drop's
+`lock`, which four of those runs planted out, and the cases that held them now hold the mode's hold: the cases of
+a dropped peer, of a refused write whose rollback fails and of a handle that meets the failure alone pass because
+the connection's `HOLD` stands from its open. Each case of both tables opens its handles through the sole
+constructors, with its assertions kept (section "The sole owner's mode").
+
+## The sole owner's mode
+
+The decision panel ruled it on 21 December in two askings (`ask:spool-lowered-ack-is-a-sole-owner-mode`, then
+`ask:spool-sole-owner-the-hold-is-the-modes-second`), on three findings that round 2 of the review panel confirmed
+at critical. C1: the state of the eighth condition lives in one process, so a producer of another process stood
+outside it. C2: the last close of a handle that had read no mark ran the engine's close checkpoint over lowered
+frames, and the engine discards that checkpoint's error. C3: a close read the mark and closed in a later step. The
+lowered acknowledgement is a mode of a sole owner of the spool, in six points.
+
+1. *Two modes of an open.* `IntakeSpool::open` and `IntakeSpool::create` keep their signatures and are the shared
+   mode. Two added constructors of the adapter, `open_sole` and `create_sole`, enter the sole mode. No port changes.
+2. *The sole owner's lock.* The first sole open of a process takes the spool directory's lock exclusively, by
+   `try_lock` alone, and `admit_as` gives the locked directory handle to the file's `INDEXES` entry, in its field
+   `sole`. The entry keeps it until its last `Share` drops. A sole open beside a live shared handle of any process,
+   and an open of either mode by another process beside a sole owner, find the lock held, try again until the busy
+   timeout and answer `Failed` at "hold the live spool" with code 0, the landed answer of a held live lock.
+3. *The mode is the entry's.* While the entry holds that handle and the spool's lock file stands, every open of
+   the file in the process, by `open` or by `open_sole`, joins through the entry. It takes no directory lock of
+   its own, opens its connection as a join beside a live log does, and is a handle of the sole mode: its
+   acknowledgements lower, its commits and checkpoints run inside the gate, and its close holds.
+4. *Lowering in the sole mode alone.* `ack` lowers only on a connection whose entry holds the sole owner's
+   directory handle. A handle of the shared mode commits every acknowledgement at `FULL`, as on the default
+   branch, so its entry's `lowered` and `faulted` stay unset and its closes are the landed ones.
+5. *The hold is the mode's.* `admit_as` sets `HOLD` ahead of the connection's first read and releases it at its
+   end only where the entry holds no sole owner's handle. Every connection of the sole mode therefore closes with
+   no checkpoint of the engine, on every close path: the drop, the error arm of `run`, the settlement of a fault
+   and the read of the mark in `lock`. No close path reads the entry to decide a hold, and none sets one: `shut`
+   and the drop of `IntakeSpool` that the eighth condition added are gone, and the four places that called `shut`
+   empty the slot as the default branch does. `admit_as` keeps one more release of the hold, on a failed directory
+   sync beside an empty log, which covers no frame. The crate's own checkpoints, the threshold's and the
+   truncating one, stay inside the gate, where the crate reads their errors and sets the mark. The log and its
+   index stand behind the last close of every sole owner, also one that made no acknowledgement, and the next
+   first open, of either mode, writes the log again and empties it by the step of issue 349.
+6. *The service's three sites.* The set-up's open (`crates/tod/src/serve/setup.rs`), the producer's open
+   (`crates/tod/src/serve/wire.rs`) and the burst measure's create (`crates/tod/src/burst.rs`) call the sole
+   constructors. The set-up's create of the staged spool stays `create`: that handle makes no acknowledgement and
+   closes with the engine's checkpoint, so the staged directory holds no engine file at the set-up's check
+   `unclosed`, and the open that follows the rename is the process's first sole open.
+
+`create_sole` runs `create`, drops that handle and runs `open_sole`, as the set-up does with its staged spool.
+Between the two calls the directory's lock is free, and an opener that takes it there makes `create_sole` answer
+the held live lock with the new spool in place. `replacement` returns `create`'s handle, of the shared mode.
+
+*What stays of the eighth condition.* The entry's `lowered`, `faulted` and gate, which leave only with the entry;
+the mark set where `lowered` stands and a commit or one of the two checkpoints answers the engine's I/O error; a
+handle that reads the mark answers `Unavailable`; `open`, `create` and `replacement` refused at the step `MARKED`;
+the three statement texts as fields of the handle. The gate orders the writes of every handle that holds a share,
+of either mode. In the shared mode no flag is set, so the gate there orders writes that the engine's write lock
+orders too.
+
+*The producer's probe.* Ahead of this mode the service's start took and released a shared lock on the spool's
+directory on a new descriptor, ahead of the producer's open
+(`216-shadow-start-checks-producer-access-and-publish-grants.md`). Beside the process's own exclusive lock that
+probe would refuse itself, so it is gone, and each state it refused is refused by the producer's sole open. A
+spool directory that cannot be opened answers `NoSpoolFile` or `Failed` at "open the spool directory". A spool
+without its lock file, whose first handle holds the directory exclusively and admits no second one: the
+producer's open joins through the entry only where the lock file stands, so there it tries the directory's lock
+itself and answers `Failed` at "hold the live spool" behind the busy timeout, where the probe answered at once. A
+lock call that fails with a system error answers `Failed` at "hold the live spool" with the error's number. The
+landed case
+`shadow_reopen_refuses_a_missing_producer_lock` of `crates/tod/tests/serve.rs` holds the second state and keeps
+its bytes.
+
+*The costs.*
+
+- Behind every stop of the service the spool's log and its index stand beside its main file, and each start
+  writes the log again and empties it. A handle runs its threshold checkpoint once the log holds 1,000 frames,
+  which bounds the frames a start writes again as far as that checkpoint completes.
+- While a service runs, no process but the service opens its spool, in either mode, the repository's own tests
+  among them. A start beside a live handle of another process is refused.
+- A put-back lays the whole spool directory and never a main file beside a standing log. The engine judges a
+  log's frames by the log's own header and checksums, so an older main file under a newer log reads as a mix of
+  the two. The case
+  `an_older_spool_main_file_laid_beside_the_log_of_a_newer_life_and_then_a_start` of `crates/tod/tests/serve.rs`
+  lays that shape on a spool whose three changed pages all stand in the log: the start comes up `healthy`, the
+  spool reads the newer life's positions and each delivery has one event.
+- A deployment with a producer in a process of its own opens every handle in the shared mode and pays the sync
+  of each acknowledgement. It gets a ticket of its own when it enters the design.
+
+*The cases.* Five more of `crates/tod-intake-spool/src/tests/unsynced.rs`, which now holds thirty-two. Three were
+shown red once by a plant that puts the earlier behaviour back.
+
+| Case | What it holds | Its red run |
+|---|---|---|
+| `an_open_by_another_process_beside_a_sole_owner_is_refused_in_both_modes` | beside a sole owner's two handles a child process's `open` and its `open_sole` answer the held live lock; behind the drop of those handles the child opens in each mode. The test starts the child, writes its id and reads it back | `admit_as` turns the sole open's lock shared: the child's `open` answers `Ok` |
+| `the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_next_first_open` | the last close leaves the log's bytes and the index's count of copied frames; the next first open, by `open` and by `open_sole`, reads and writes the log's header and frames once and empties the log, and reads the last position, the acknowledged position and the two deliveries above it | `admit_as` releases `HOLD` in the sole mode: the log and the index are gone behind the close |
+| `a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_the_drops` | of two sole handles the one that made no acknowledgement closes with the log kept, in both orders of the drops, with the peer's first lowered acknowledgement behind its last call; a sole owner that made none leaves its log | the close decides its hold from the entry's mark, as `shut` did: behind the second drop the log and the index are gone |
+| `a_shared_handle_s_ack_commits_at_full_and_its_last_close_removes_the_log` | a shared handle's advancing acknowledgements run `BEGIN` and `COMMIT` and no statement on the level, leave the file's `lowered` unset, and its last close removes the log and its index | none shown |
+| `a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused` | a handle that `open` returns beside a sole entry lowers its acknowledgement and its close, the file's last, leaves the log; the sole open's road with its retry declined answers the held live lock beside a shared handle of the process; on a spool without its lock file a second open of either mode answers it too | none shown |
+
+Of the twenty-seven earlier cases, each that reads a lowered acknowledgement opens its handles through the sole
+constructors, with every assertion kept: twenty turned red at the commit of point 4 and passed again with that
+move. None asserted that the last close removes the log behind a lowered acknowledgement, so no expectation
+moved.
+
+*The landed cases of the package `tod`.* With the service's three sites in the sole mode, nineteen landed cases
+turned red, each by point 2 or point 5. The lead ruled that they move, as a closed list, and said that the
+panel's seats had not seen them by name. Seven cases of `endpoints.rs` read what they need through the health
+document's count of accepted deliveries, open their handle behind the service's end, or open it inside the
+service's process, where it joins the entry. Six cases of
+`serve_parts.rs` expect the index kept behind a closed set-up and plant their directory, link or pipe in its
+place. Five cases of `serve.rs` put a spool back through a helper that removes the log and the index beside the
+files it writes. The case of a spool write past a file size limit held a handle of a second process beside the
+host; it now takes its limit from a first run on a twin root, and the limit bites at the acknowledgement's
+commit. The description lists each case with its old and its new lines.
+
+*The rustdoc.* The comment check refused three wordings of `open_sole`'s rustdoc and three of a comment on the
+enum `Lock`, so both are left out. Their sentences: where the file's entry holds no directory handle, `open_sole`
+takes the directory's lock exclusively and tries a held lock again until the busy timeout; the entry keeps the
+locked handle until its last `Share` drops; while it does and the lock file stands, `open` and `open_sole` of the
+file in the process join through the entry; each connection of such an entry keeps `HOLD` set, and `ack` on it
+lowers behind a synced commit of its handle. `Lock` says what `admit_as` does with the directory handle it is
+given: `Shared` turns its lock shared and the connection keeps it, `Kept` leaves the lock as taken with the
+connection, and `Sole` gives the handle to the entry.
+
+*Lines.* The mode changes 103 lines of `crates/tod-intake-spool/src/lib.rs` and 14 lines of the three files of
+`crates/tod`, 117 under the stop of 220 that the lead set. Against the default branch at `9a3d1ce3` `lib.rs` reads
+226 added and 25 removed.
+
+## The answers of an advancing acknowledgement on a handle of the sole mode that has synced
 
 "Kept" means usable with `FULL` read back; "closed" means the connection is dropped inside the lock, and every
 later call answers `Unavailable`.
@@ -302,9 +435,9 @@ answer stands and the set-back's error is dropped, as the crate does for a rollb
 answers `OutcomeUnknown` where its set-back failed: `Ok` with the handle closed would hide the engine's code, and
 `Unavailable` says by its kind that the call took no effect. An acknowledgement that finds its position old under
 the write lock rolls back and answers as a write that passed: where its set-back fails, it answers
-`OutcomeUnknown` too. Where a connection that closes at `NORMAL`, behind `Fault::Lowered` or at `run`'s entry, is
-the last connection on the file, the engine's close checkpoint runs at that level, and it syncs the log and the
-main file as at `FULL`. A connection of a marked file closes with `HOLD` set and runs no close checkpoint.
+`OutcomeUnknown` too. A connection that closes at `NORMAL`, behind `Fault::Lowered` or at `run`'s entry, is a
+connection of the sole mode: it closes with `HOLD` set from its open and runs no close checkpoint, and the next
+first open writes the log again and empties it.
 
 ## Why the step is admitted
 
@@ -338,7 +471,7 @@ loss before the spool's next synced commit loses the commit. Condition 7 keeps t
 one sync of the log covers every frame the file held, so behind a handle's first synced commit every delivery that
 handle can read stands in a synced commit. Its cost is one synced acknowledgement in the life of a handle that
 never appends. `synced` is `false` from the one constructor for every handle, also where `create`'s layout commit
-ran on the same connection ahead of `admit`: one rule, at the cost of one sync in a created handle's life.
+ran on the same connection ahead of `admit_as`: one rule, at the cost of one sync in a created handle's life.
 
 Its residual: two kills with no write between, the second inside a restarted log's index header write, let a
 recovery index a producer's unsynced commit until the next synced commit or checkpoint; no row of the independent
@@ -364,7 +497,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the twenty-seven cases passing and the trace below repeated.
+A change of the engine's version lands only with the thirty-two cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
@@ -382,7 +515,10 @@ failed sync of the log that the kernel reports, since the eighth condition's cas
 error at the statement and leave no block off the device; the mark under the running service, which the outside
 store seat's row over the service measures; a lowering that fails with the engine's busy code, whose
 handle is kept; the set-back
-behind a refused commit, whose handle closes; a second process on the spool; and the gain. The trace below, the
+behind a refused commit, whose handle closes; a producer of a second process beside a shared handle under a
+refused sync, where no acknowledgement is lowered; a power loss behind a stop of the service whose kept log holds
+lowered frames; a spool whose tables span more pages than a log's frames hold, under an older main file laid
+beside that log; and the gain. The trace below, the
 independent measurement and the measure gate carry the first three and the last. Of the three, the trace ran this
 change's code; the independent measurement's rows ran on the scratch form that its section names, and its rows
 over this branch, like the gate's readings, are pending. No measure times a producer's `append` beside a running
@@ -409,7 +545,8 @@ write lock, with the handle closed where that set-back is denied.
 ## The span's syncs at the base and at the head
 
 Every figure of this section is of the binary of `500e5e9d`. `a6767e78`, `76d4ff00`, `8b85a878` and `5552b6db`
-change `src/lib.rs` behind it, and a trace of the head's binary by the same command is pending.
+change `src/lib.rs` behind it, and so do the commits of the sole owner's mode, from which the burst measure makes
+its spool through `create_sole`; a trace of the head's binary by the same command is pending.
 
 A system-call trace of one run of the burst bench at the base `96019fd0` and one at `500e5e9d`, the
 commit of this change's code, by the method of
