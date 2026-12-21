@@ -176,6 +176,8 @@ struct Core {
     evidence: Vec<Arc<Mutex<Evidence>>>,
     phase: Phase,
     intake_cost: crate::liveness::IntakeCost,
+    behind: Vec<bool>,
+    probe_cost: u32,
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
     /// Per phase, the port calls, and the role steps that acted with no port call.
@@ -466,6 +468,8 @@ fn launch(
         evidence: Vec::with_capacity(n),
         phase: Phase::Fault,
         intake_cost: crate::liveness::IntakeCost::default(),
+        behind: vec![false; n],
+        probe_cost: 0,
         calls: vec![0; n],
         spent: [0; 2],
         silent: [0; 2],
@@ -566,9 +570,15 @@ impl Run {
         self.phase_bound(&self.core())
     }
 
+    #[cfg(test)]
+    pub(crate) fn probe_cost(&self) -> u32 {
+        self.core().probe_cost
+    }
+
     fn phase_bound(&self, core: &Core) -> u32 {
         let tasked = !self.expected.tasks.is_empty();
-        core.intake_cost.bound(self.planned_bound, tasked)
+        let planned = core.intake_cost.bound(self.planned_bound, tasked);
+        planned.saturating_add(core.probe_cost)
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -610,11 +620,15 @@ impl Run {
             && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
+            let probes = match core.probe_cost {
+                0 => String::new(),
+                cost => format!(" {cost} for the probes behind another role of their slot,"),
+            };
             let terms = if self.expected.tasks.is_empty() || intake == 0 {
-                String::new()
+                probes
             } else {
                 let planned = self.planned_bound;
-                format!(" {planned} planned and {intake} for the intake of its arrivals,")
+                format!(" {planned} planned and {intake} for the intake of its arrivals,{probes}")
             };
             format!(
                 "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one"
@@ -736,6 +750,8 @@ impl Run {
         let mut did = Did::Idle;
         for turn in 0..count {
             let role = (seat.next + turn) % count;
+            let last = seat.next.checked_sub(1);
+            self.core().behind[at] = last.is_some_and(|last| last != role);
             let stepped = seat.roles[role].step(&mut seat.ctx);
             if seat.ctx.is_dead() || self.failed() {
                 break;
@@ -1876,6 +1892,10 @@ impl Engine for Run {
         core.windows.remove(&slot);
         if let Some(window) = window {
             core.windows.insert(slot, window);
+        }
+        let probes = matches!(verb, Verb::IntakeHealth(_)) && core.phase == Phase::Liveness;
+        if probes && core.behind[slot_index(slot)] {
+            core.probe_cost = core.probe_cost.saturating_add(crate::liveness::PER_PROBE);
         }
         let flight = Flight {
             mark: Mark {

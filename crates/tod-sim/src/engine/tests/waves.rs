@@ -278,3 +278,50 @@ fn a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound() {
         assert_eq!(ends, oracle == Oracle::On, "{}", failure.detail);
     }
 }
+
+#[test]
+fn a_probe_behind_a_step_of_another_role_of_its_slot_adds_its_calls_to_the_liveness_bound() {
+    use crate::liveness::PER_PROBE;
+    use crate::roles::intake::{PROBE, Probe};
+
+    let measured = |shared: bool, waves: u64| {
+        let (hooks, cell) = run_handle();
+        let seen = Arc::new(Mutex::new(0));
+        let last = Arc::clone(&seen);
+        let observe = script(move |ctx| {
+            if ctx.phase() == Phase::Liveness {
+                *hold(&last, "seen") = hold(&cell, "run").upgrade().unwrap().probe_cost();
+            }
+            Ok(Did::Idle)
+        });
+        let mut slots = vec![vec![held_pump(2..=2)]];
+        if shared {
+            slots[0].push(Box::new(Probe::new(vec![0])));
+        } else {
+            let idles = script(|_| Ok(Did::Idle));
+            slots.push(vec![idles, Box::new(Probe::new(vec![0]))]);
+        }
+        slots.push(vec![observe]);
+        let scenario = scenario(slots, singleton_waves(waves));
+        let (report, _) = execute(scenario, CASE, 0, Oracle::On, hooks);
+        passed(&report);
+        let records = report.trace.records();
+        let stop = records.iter().position(|d| d.kind == KIND_STOP);
+        let behind = &records[stop.expect("the fault phase's end")..];
+        let probes = behind.iter().filter(|d| d.kind == PROBE).count();
+        let probes = u32::try_from(probes).expect("a count of steps");
+        (probes, *hold(&seen, "seen"), report.liveness_calls)
+    };
+    let (probes, cost, spent) = measured(true, 4);
+    assert_eq!(probes, 4, "one probe behind each wave's pump step");
+    assert_eq!(cost, PER_PROBE * probes);
+    assert_eq!(
+        spent,
+        14 * 4 + PER_PROBE * probes,
+        "one probe step makes five port calls: the cursor, the store's clock, the pending summary, the \
+         clock again and the cursor again"
+    );
+    let (probes, cost, _) = measured(false, 1);
+    assert!(probes > 0, "the probe follows the other slot's commit");
+    assert_eq!(cost, 0, "no other role of the probe's slot acted");
+}

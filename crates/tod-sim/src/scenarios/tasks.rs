@@ -16,6 +16,7 @@ use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
 
 pub const I2: &str = "sim::i2::one_action_one_write_across_workers";
+pub const I5_STEPS: &str = "sim::i5::a_slot_that_steps_asks_its_source_s_health";
 
 /// Effect rows at two destinations, the pair of goal-serving tasks, a cancel set of one, receipts late and
 /// twice, a request repeated with new bytes, and episodes 1, 3 and 4.
@@ -108,14 +109,32 @@ fn i2(seed: u64, oracle: Oracle) -> Report {
     run_shape(&I2_SHAPE, I2, seed, oracle)
 }
 
+fn i5_steps(seed: u64, oracle: Oracle) -> Report {
+    captured(I5_STEPS, seed, || {
+        let plan = TaskPlan::new(&I2_SHAPE, I5_STEPS, seed);
+        let mut scenario = scenario(&plan, &I2_SHAPE);
+        for slot in &mut scenario.slots {
+            slot.push(Box::new(Probe::new(vec![0])));
+        }
+        run(scenario, I5_STEPS, seed, oracle)
+    })
+}
+
 /// The cases of the `tasks` scenario.
 #[must_use]
 pub fn cases() -> Vec<Case> {
-    vec![Case {
-        name: I2,
-        invariant: 2,
-        run: i2,
-    }]
+    vec![
+        Case {
+            name: I2,
+            invariant: 2,
+            run: i2,
+        },
+        Case {
+            name: I5_STEPS,
+            invariant: 5,
+            run: i5_steps,
+        },
+    ]
 }
 
 #[cfg(test)]

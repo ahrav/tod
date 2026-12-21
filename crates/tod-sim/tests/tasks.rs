@@ -110,6 +110,9 @@ mod sim {
             tod_sim::cases::all()
         );
     }
+    mod i5 {
+        graded!(a_slot_that_steps_asks_its_source_s_health);
+    }
     mod i6 {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
