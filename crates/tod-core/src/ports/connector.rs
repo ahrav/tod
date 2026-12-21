@@ -352,9 +352,9 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         at(run.saturating_add(1_000)),
     );
     stage(Stage::Clock(clock));
-    point("held", 20, "b");
-    point("held", 10, "a");
-    point("held", 30, "c");
+    point("held", 20, "a");
+    point("held", 10, "c");
+    point("held", 30, "b");
     let held = ask("held", None);
     assert_eq!(
         (
@@ -367,7 +367,7 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
             &resource("held"),
             clock,
             whole,
-            Some(&content(&["a", "b", "c"]))
+            Some(&content(&["c", "a", "b"]))
         ),
         "a held resource reads back whole with its content under the reference asked and the time staged"
     );
@@ -389,6 +389,8 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         (whole, Some(&Content::new(Vec::new()))),
         "a window that holds nothing reads whole with content of no byte"
     );
+    let later = at(run.saturating_add(2_000));
+    stage(Stage::Clock(later));
     stage(Stage::Fault(Fault::InPart));
     let part = ask("edges", Some(asked));
     let parts = [
@@ -416,8 +418,6 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
     let message = "a stated lag holds the state before the last hold";
     let before = content(&["first", "second"]);
     assert_eq!(lagged.content(), Some(&before), "{message}");
-    let later = at(run.saturating_add(2_000));
-    stage(Stage::Clock(later));
     for (fault, cover, message) in [
         (
             Fault::Denied,
@@ -443,11 +443,17 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         let expected = (&resource("edges"), later, cover, None, None, None);
         assert_eq!(readings, expected, "{message}");
     }
-    let named = ["held", "edges", "edges", "edges", "lagged"];
-    for (answer, name) in [held, edges, empty, part, lagged].into_iter().zip(named) {
+    let asked_at = [
+        ("held", clock),
+        ("edges", clock),
+        ("edges", clock),
+        ("edges", later),
+        ("lagged", later),
+    ];
+    for (answer, (name, time)) in [held, edges, empty, part, lagged].into_iter().zip(asked_at) {
         let stated = (answer.reference(), answer.observed());
         let message = "every answer states the reference asked and the time staged";
-        assert_eq!(stated, (&resource(name), clock), "{message}");
+        assert_eq!(stated, (&resource(name), time), "{message}");
         let revision = answer.revision().map_or("", Revision::as_str);
         let named = answer.reference().as_str().contains(&token) || revision.contains(&token);
         assert!(

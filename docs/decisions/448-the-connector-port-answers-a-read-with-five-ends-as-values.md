@@ -131,17 +131,18 @@ choices that section 2.4 of the companion leaves to this ticket:
 
 `conformance(connector, stage, run)` stands in the port's file with no `cfg`. `stage` takes one `Stage`: a point (a
 resource, a time and bytes), a clock time, or a fault. `run` varies the suite's resource texts and its token. The
-suite stages a clock time above 0 first and a later one ahead of S6, and every answer it takes is read against them:
-S1, S6 and S7 state the reference asked and the time staged in their own assertions, and S8's pass over the answers
-of S1 to S5 reads both again, as rule 2 asks of every adapter under every cover. The rows run in the order S1, S3,
-S2, S4 to S8 over one connector value, since a later fault replaces the one held, and S3 runs ahead of S2 so that
-the adapter that ignores the window meets its own sentence first. S1 holds three points in an order that is neither
-time order nor its reverse, so a connector that joins points in hold order or in reverse hold order fails
-it; S3 stages its points out of time order; and S5's last hold is neither its earliest nor its latest point,
-so a lag that drops the earliest or the latest point in time in place of the last hold fails it. Each assertion's
-rule is one constant sentence that stands whole in its message. S3, S4 and S5 hold two assertions, and the wrong
-adapters for them meet the first; S4's second reads rule 5 for every adapter: a part holds the points inside its
-stated window alone.
+suite stages a clock time above 0 first and a later one ahead of S4, and every answer it takes is read against the
+time staged before it: S1, S6 and S7 state the reference asked and the time in their own assertions, and S8's pass
+reads the reference and the time of the answers of S1 to S5, as rule 2 asks of every adapter under every cover. The
+rows run in the order S1, S3, S2, S4 to S8 over one connector value, since a later fault replaces the one held, and
+S3 runs ahead of S2 so that the adapter that ignores the window meets its own sentence first. S1 holds three points
+whose hold order, reverse hold order and byte order each differ from their time order, so a connector that joins
+points by any of those fails it; S3 stages its points out of time order; and S5's last hold is neither its earliest
+nor its latest point, so a lag that drops the earliest or the latest point in time in place of the last hold fails
+it. S5's two kept points stand in one order by hold and by time, so the lag's order rests on S1 and on the shared
+filter of the scripted connector. Each assertion's rule is one constant sentence that stands whole in its message.
+S3, S4 and S5 hold two assertions, and the wrong adapters for them meet the first; S4's second reads rule 5 for
+every adapter: a part holds the points inside its stated window alone.
 
 This entry adds to "A wrong adapter controls each of fourteen port suites"
 (`117-a-wrong-adapter-controls-each-of-fourteen-port-suites.md`): fifteen port suites now hold a control. That entry
