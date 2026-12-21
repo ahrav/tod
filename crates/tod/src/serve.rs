@@ -134,7 +134,8 @@ fn said(line: impl Display) -> u8 {
     let descriptor = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
-        .map(std::fs::File::from);
+        .map(std::fs::File::from)
+        .map(Arc::new);
     let until = std::time::Instant::now() + run::IDLE;
     let retry = || {
         let left = until.saturating_duration_since(std::time::Instant::now());
@@ -144,40 +145,56 @@ fn said(line: impl Display) -> u8 {
         std::time::Instant::now() < until
     };
     #[cfg(target_os = "linux")]
+    let mut regular = None;
+    #[cfg(target_os = "linux")]
     {
         use std::os::{
             fd::AsRawFd,
             unix::fs::{FileTypeExt, OpenOptionsExt},
         };
-        const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
-            [b'm', b'i', b'p', b's', ..] => 0x0080,
-            b"sparc" | b"sparc64" => 0x4000,
-            _ => 0o4000,
-        };
-        if let Ok(mut file) = descriptor.as_ref()
-            && file.metadata().is_ok_and(|meta| meta.file_type().is_fifo())
-            && file.write(&[]).is_ok()
-            && let Ok(mut pipe) = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(NONBLOCK)
-                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        if let Ok(mut file) = descriptor.as_deref()
+            && let Ok(meta) = file.metadata()
         {
-            let mut bytes = line.as_bytes();
-            while !bytes.is_empty() {
-                match pipe.write(bytes) {
-                    Ok(0) => break,
-                    Ok(n) => bytes = &bytes[n..],
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::Interrupted
-                            && std::time::Instant::now() < until =>
-                    {
-                        continue;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retry() => continue,
-                    Err(_) => break,
-                }
+            let kind = meta.file_type();
+            if kind.is_file() {
+                regular = descriptor
+                    .as_ref()
+                    .ok()
+                    .map(|file| (Arc::clone(file), line.clone()));
             }
-            return 1;
+            let mut pipe = None;
+            if kind.is_fifo()
+                && let Some(flag) = tod_host_os::nowait::open_flag()
+                && file.write(&[]).is_ok()
+            {
+                pipe = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(flag)
+                    .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                    .ok();
+            }
+            if pipe.is_some() || kind.is_socket() {
+                let mut bytes = line.as_bytes();
+                while !bytes.is_empty() {
+                    let put = match pipe.as_mut() {
+                        Some(pipe) => pipe.write(bytes),
+                        None => tod_host_os::nowait::send(file.as_fd(), bytes),
+                    };
+                    match put {
+                        Ok(0) => break,
+                        Ok(n) => bytes = &bytes[n..],
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::Interrupted
+                                && std::time::Instant::now() < until =>
+                        {
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retry() => continue,
+                        Err(_) => break,
+                    }
+                }
+                return 1;
+            }
         }
     }
     static WRITING: AtomicBool = AtomicBool::new(false);
@@ -203,6 +220,12 @@ fn said(line: impl Display) -> u8 {
             acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
     } else {
         WRITING.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some((mut file, line)) = regular
+            && host::file_limit() == Some(host::UNLIMITED)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
     }
     1
 }
