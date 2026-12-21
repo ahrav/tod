@@ -104,6 +104,59 @@ fn clause(report: &Report) -> Option<String> {
     }
 }
 
+fn scanned(binds: bool) -> Report {
+    let (hooks, cell) = run_handle();
+    let mut done = false;
+    let role = script(move |ctx| {
+        if std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        run.core().plan.stop();
+        ctx.scans(source(0), 1);
+        let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let unmarked = Kernel::new(ctx.ports(), ctx.worker());
+        for pass in 0..2 {
+            ctx.marked(Vec::new(), None, Vec::new(), |_| {
+                unmarked.intake(&source(0), 1).expect("an empty chunk");
+                if binds && pass == 1 {
+                    unmarked.bind(event).expect("a bind");
+                }
+                QUIET
+            });
+        }
+        if binds {
+            let task = run
+                .world
+                .read(&Key::Event(event))
+                .and_then(|row| match row {
+                    tod_core::ports::record_store::Record::Event(event) => event.task,
+                    _ => None,
+                });
+            let lease = unmarked
+                .claim(task.expect("a bound event"))
+                .expect("a claim");
+            let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+            unmarked.commit_step(&lease, step).expect("the finish");
+        }
+        Ok(Did::Acted)
+    });
+    let scenario = scenario(vec![vec![role]], one_arrival());
+    execute(scenario, CASE, 0, Oracle::On, hooks).0
+}
+
+#[test]
+fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
+    let unbound = scanned(false);
+    assert_eq!(clause(&unbound).as_deref(), Some("bind.late"));
+    let bound = scanned(true);
+    assert_eq!(clause(&bound), None, "{:?}", bound.failure);
+    assert_eq!(bound.witnesses.get(witness::BIND), Some(&2));
+}
+
 #[test]
 fn a_pass_in_the_last_half_of_its_lease_s_term_owes_a_renewal() {
     let unrenewed = marked(Leg::Unrenewed);
