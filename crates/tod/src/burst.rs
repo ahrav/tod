@@ -582,7 +582,7 @@ mod disk {
         let dir = scratch.path();
         stores::check_private_root(dir).map_err(|error| Error::Run(error.kind()))?;
         let now = system_clock();
-        let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
+        let spool = IntakeSpool::create_sole(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
         let made = stores::create(&dir.join(STORES)).map_err(Error::Stores)?;
         let compute = Arc::new(InMemoryCompute::default());

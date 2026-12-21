@@ -533,7 +533,7 @@ fn child() {
     let late = START + tod_core::verbs::LEASE_TERM_MS + 1;
     let clock = StoreClock::at(if role == "late" { late } else { START });
     let (wait, wake, lines) = waking(&clock);
-    let woken = !matches!(role.as_str(), "appended" | "spooled");
+    let woken = !matches!(role.as_str(), "appended" | "spooled" | "late");
     let stops = support::stops(move |stop| match (role.as_str(), stop) {
         ("appended", Stop::Appended) => park("appended"),
         ("claimed", Stop::Stepped(stepped)) if claimed(stepped) => park("claimed"),
@@ -650,6 +650,21 @@ fn listening(pid: u32) -> SocketAddr {
 
 fn health(up: &Up, client: &Arc<rustls::ClientConfig>) -> serde_json::Value {
     support::document(&up.exchange(client, &get("/v1/health")))
+}
+
+fn accepted(up: &Up, client: &Arc<rustls::ClientConfig>) -> Option<u64> {
+    health(up, client)["sources"][0]["accepted"].as_u64()
+}
+
+fn spool_of(answer: &[u8]) -> String {
+    let ran = support::document(answer);
+    let out = ran["out"].as_array().expect("the lines");
+    let spool = out.iter().filter_map(serde_json::Value::as_str);
+    let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
+    let [line] = found[..] else {
+        panic!("one spool line: {ran}")
+    };
+    line.to_owned()
 }
 
 fn intake(document: &serde_json::Value) -> &serde_json::Value {
@@ -867,16 +882,15 @@ mod ep_3_intake_durable_before_202 {
         let layout = case.layout();
         let woken = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&woken);
-        let reader = Arc::new(spool(&layout));
-        let read = Arc::clone(&reader);
+        let read = layout.clone();
         let wake: Wake = Arc::new(move || {
-            let last = read.last(&support::source()).expect("last");
+            let last = spool(&read).last(&support::source()).expect("last");
             seen.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(last);
         });
         let served = Served::new(&case, &clock, wake);
-        let start = reader.last(&support::source()).expect("last");
+        let start = last(&layout);
         let mut answers = Vec::new();
         for id in ["a", "b"] {
             let answer = served.exchange(&post("/v1/intake", &event("mail", id, "x")));
@@ -2179,12 +2193,11 @@ mod the_posts_wait_for_the_settled_write {
         let file = support::health(&layout);
         assert_eq!(file["status"], "starting", "the file before its rename");
         let records = support::open_records(&layout, &clock);
-        let (rows, position) = (support::versioned(&records), last(&layout));
+        let rows = support::versioned(&records);
         for request in &posts {
             let answer = support::exchange(address, &client, request);
             assert_eq!(answer, support::UNAVAILABLE, "ahead of the settled write");
         }
-        assert_eq!(last(&layout), position, "no append");
         assert_eq!(support::versioned(&records), rows, "no command ran");
         let read = support::exchange(address, &client, &get("/v1/health"));
         assert_eq!(support::document(&read)["status"], "starting");
@@ -2196,11 +2209,14 @@ mod the_posts_wait_for_the_settled_write {
         child.feed(b"pass\n");
         let line = line_of(&mut child, tod::serve::STARTED);
         assert_eq!(support::started(&line), Some(address));
-        let up = Up { child, address };
+        let mut up = Up { child, address };
+        up.idle();
+        assert_eq!(accepted(&up, &client), Some(0), "no append");
         assert_eq!(up.exchange(&client, &posts[0]), ACCEPTED);
         let ran = support::document(&up.exchange(&client, &posts[1]));
         assert_eq!(ran["exit"], 0, "the pause ran: {ran}");
-        assert_eq!(last(&layout).get(), position.get() + 1, "one append");
+        up.idle();
+        assert_eq!(accepted(&up, &client), Some(1), "one append");
         let notes = support::rows(&records, RecordKind::Note);
         assert_eq!(notes.len(), 1, "the pause's alert note: {notes:?}");
         drop(records);
@@ -2227,12 +2243,13 @@ mod sv_30_kills_behind_a_202 {
         match point {
             "appended" => {
                 up.idle();
-                let start = last(&layout);
                 let (address, posting) = (up.address, Arc::clone(&client));
                 let request = post("/v1/intake", &first);
                 let poster =
                     std::thread::spawn(move || support::ended_by(address, &posting, &request));
                 up.line("@at appended");
+                up.kill();
+                let start = tod_core::records::Position::START;
                 let read = spool(&layout)
                     .read(&support::source(), start, 2)
                     .expect("a read");
@@ -2247,7 +2264,6 @@ mod sv_30_kills_behind_a_202 {
                     "a second handle reads the delivery ahead of the answer"
                 );
                 assert_eq!(read.arrivals()[0].payload(), first.as_slice());
-                up.kill();
                 let (answer, ended) = poster.join().expect("the poster ends");
                 assert!(
                     answer.is_empty(),
@@ -2280,18 +2296,26 @@ mod sv_30_kills_behind_a_202 {
         let mut after = Up::start(case.root(), "late", &stand_in);
         after.idle();
         let events = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
-        let before = last(&layout);
+        let before = accepted(&after, &client);
+        let before = before.expect("the count of accepted deliveries");
+        let status = operator("status", None);
+        let unread_is = |up: &Up, field: &str| {
+            let line = spool_of(&up.exchange(&client, &status));
+            assert!(line.split_whitespace().any(|word| word == field), "{line}");
+        };
+        unread_is(&after, "unread=0");
         assert_eq!(
             after.exchange(&client, &post("/v1/intake", &second)),
             ACCEPTED,
             "the repeat"
         );
+        unread_is(&after, "unread=1");
+        after.pass();
         assert_eq!(
-            last(&layout).get(),
-            before.get() + 1,
+            accepted(&after, &client),
+            Some(before + 1),
             "the repeat's position"
         );
-        after.idle();
         let again = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
         assert_eq!(
             (again[0].id, again[0].task),
@@ -2497,16 +2521,6 @@ mod ep_14_no_clear_payload {
         ]
         .concat();
         let connection = orphan(&layout);
-        let fault = spool(&layout)
-            .last(&support::source())
-            .expect_err("the damage");
-        let texts = [format!("{fault}"), format!("{fault:?}")];
-        assert!(
-            texts
-                .iter()
-                .all(|text| !support::found(text.as_bytes(), &all))
-        );
-        let all = [all, texts.map(String::into_bytes).to_vec()].concat();
         let accepted = event("mail", PAYLOAD, PAYLOAD);
         let answer = up.exchange(&client, &marked(TEXT, "/v1/intake", &accepted));
         assert_eq!(answer, support::UNAVAILABLE, "the append meets the damage");
@@ -2522,6 +2536,18 @@ mod ep_14_no_clear_payload {
             "the dead producer ends the host"
         );
         assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        drop(orphan(&layout));
+        let fault = spool(&layout)
+            .last(&support::source())
+            .expect_err("the damage");
+        support::repaired(&layout);
+        let texts = [format!("{fault}"), format!("{fault:?}")];
+        assert!(
+            texts
+                .iter()
+                .all(|text| !support::found(text.as_bytes(), &all))
+        );
+        let all = [all, texts.map(String::into_bytes).to_vec()].concat();
         streams(&ran, &all);
         assert_eq!(everywhere(case.root(), &all), Vec::<PathBuf>::new());
         let records = support::open_records(&layout, &clock);
@@ -2777,17 +2803,6 @@ mod figures_of_a_pass {
 
     fn spool_line(served: &Served) -> String {
         spool_of(&served.exchange(&operator("status", None)))
-    }
-
-    fn spool_of(answer: &[u8]) -> String {
-        let ran = support::document(answer);
-        let out = ran["out"].as_array().expect("the lines");
-        let spool = out.iter().filter_map(serde_json::Value::as_str);
-        let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
-        let [line] = found[..] else {
-            panic!("one spool line: {ran}")
-        };
-        line.to_owned()
     }
 
     fn posted(served: &Served) -> [serde_json::Value; 3] {
