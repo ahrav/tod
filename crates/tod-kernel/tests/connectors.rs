@@ -3,21 +3,31 @@ mod support;
 #[path = "support/scan.rs"]
 mod scan;
 
+#[path = "support/p5_model.rs"]
+#[allow(
+    dead_code,
+    reason = "the model path's support serves its own cases too"
+)]
+mod p5_model;
+
 use std::sync::{Arc, Mutex};
 
-use tod_core::port_error::PortErrorKind;
-use tod_core::ports::connector::{Cover, Fault, Freshness, InMemoryConnector, Read, Window};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::connector::{
+    Answer, Connector, Cover, Fault, Freshness, InMemoryConnector, Read, Revision, Window,
+};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     CompartmentId, ConnectionId, ConnectionState, ConnectorName, ContentHash, Key, Locator, Note,
-    NoteId, ScopeId, SourceCursor, SourceId, TaskId, Timestamp,
+    NoteId, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
 };
-use tod_core::retention::{Registered, Retention, Use, Withheld};
-use tod_core::verbs::Lease;
-use tod_kernel::{Connectors, HostRefusal, KernelError, Reading};
+use tod_core::retention::{Content, Registered, Retention, Use, Withheld};
+use tod_core::verbs::{Lease, Step, StepEnd};
+use tod_kernel::{Connectors, HostRefusal, Kernel, KernelError, Reading};
 
+use p5_model::Blobs;
 use scan::{Hit, Place, assert_none, hex, holds, terms};
-use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, peer_put, snapshot};
+use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, peer_put, snapshot, wait_on};
 
 const TOKEN: &str = "tok-5e1f";
 const CONTENT: &[u8] = b"api 503 since deploy d41 tok-5e1f";
@@ -27,6 +37,8 @@ const FROM: u64 = 2_000_000;
 const TO: u64 = 2_000_600;
 
 type Puts = Vec<(CompartmentId, Vec<u8>)>;
+
+type End<'a> = (&'a dyn Fn(&World), KernelError, &'a str);
 
 struct Writes {
     reading: Result<Reading, KernelError>,
@@ -234,27 +246,52 @@ fn position_id(task: TaskId, connection: &ConnectionId, resource: &str, position
 
 #[test]
 fn a_lost_lease_ends_the_read_with_no_call() {
-    let world = World::new();
     let read = windowed(RESOURCE);
-    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
-    let connectors = listed(&world.connection, &connector, Retention::Durable);
-    world.rig.kernel.claim(world.lease.task).unwrap();
-    let before = snapshot(world.rig.observer());
-    let writes = world.read(&connectors, &world.connection, &read);
-    let lost = matches!(writes.reading, Err(KernelError::LeaseLost));
-    assert!(lost, "a stale token ends the read: {:?}", writes.reading);
-    assert!(connector.reads().is_empty(), "a lost lease makes no call");
-    let counts = (writes.puts.len(), writes.applied.len());
-    assert_eq!(counts, (0, 0), "no blob is put and no commit applies");
-    assert_eq!(
-        snapshot(world.rig.observer()),
-        before,
-        "every row keeps its version"
-    );
-    assert!(
-        !world.rig.task(world.lease.task).0.read_private,
-        "the task row lacks read_private"
-    );
+    let claim = |world: &World| {
+        world.rig.kernel.claim(world.lease.task).unwrap();
+    };
+    let park = |world: &World| {
+        let wait = wait_on(world.rig.correlation(), START + 3_600_000);
+        let park = Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+        world.rig.kernel.commit_step(&world.lease, park).unwrap();
+    };
+    let cancel = |world: &World| world.rig.kernel.cancel_task(world.lease.task).unwrap();
+    let ends: [End; 3] = [
+        (&claim, KernelError::LeaseLost, "a stale token"),
+        (&park, KernelError::IllegalTransition, "a parked task"),
+        (&cancel, KernelError::TaskCancelled, "a cancelled task"),
+    ];
+    for (end, want, what) in ends {
+        let world = World::new();
+        let connector = connector(&read, &[(FROM + 100, CONTENT)]);
+        let connectors = listed(&world.connection, &connector, Retention::Durable);
+        end(&world);
+        let before = snapshot(world.rig.observer());
+        let writes = world.read(&connectors, &world.connection, &read);
+        let ended = writes.reading.as_ref().err();
+        assert_eq!(
+            ended,
+            Some(&want),
+            "{what} ends the read: {:?}",
+            writes.reading
+        );
+        assert!(connector.reads().is_empty(), "{what}: no call");
+        let counts = (writes.puts.len(), writes.applied.len());
+        assert_eq!(
+            counts,
+            (0, 0),
+            "{what}: no blob is put and no commit applies"
+        );
+        assert_eq!(
+            snapshot(world.rig.observer()),
+            before,
+            "{what}: every row keeps its version"
+        );
+        assert!(
+            !world.rig.task(world.lease.task).0.read_private,
+            "{what}: the task row lacks read_private"
+        );
+    }
 }
 
 #[test]
@@ -416,51 +453,89 @@ fn each_end_is_handed_through_and_only_a_complete_answer_is_kept() {
 
 #[test]
 fn the_ninth_answer_of_a_resource_is_returned_and_not_kept() {
-    let world = World::new();
-    let read = windowed(RESOURCE);
-    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
-    let connectors = listed(&world.connection, &connector, Retention::Durable);
-    let mut ids = Vec::new();
-    for count in 1..=8 {
+    let lines: &[u8] = b"line one\r\nbyte \xff tok-5e1f\n";
+    let values = "observed 2000500\nfreshness unstated\nwindow 2000000 2000600\n\
+                  reference 12 runbooks/api\nrevision 10 scripted@1\n";
+    let answer = [b"tod kept read v1\nanswer\n", values.as_bytes(), lines].concat();
+    let notice = [b"tod kept read v1\nnotice\n", values.as_bytes()].concat();
+    let restricted = Withheld {
+        declaration: Retention::ReferenceOnly,
+        asked: Use::Keep,
+    };
+    let declared = [
+        (Retention::Durable, answer, None),
+        (Retention::ReferenceOnly, notice, Some(restricted)),
+    ];
+    for (declaration, first, withheld_at_ninth) in declared {
+        let world = World::new();
+        let read = windowed(RESOURCE);
+        let connector = connector(&read, &[(FROM + 100, lines)]);
+        let connectors = listed(&world.connection, &connector, declaration);
+        let mut ids = Vec::new();
+        for count in 1..=8 {
+            let writes = world.read(&connectors, &world.connection, &read);
+            if count == 1 {
+                let (task, _) = world.rig.task(world.lease.task);
+                let stored = [(task.compartment, first.clone())];
+                assert_eq!(
+                    writes.puts, stored,
+                    "{declaration:?}: read 1 stores its form"
+                );
+            }
+            let (cover, _, kept, _) = parts(writes.reading);
+            let shown = Cover::Whole(Freshness::Unstated);
+            assert_eq!(cover, shown, "{declaration:?}: read {count}");
+            let notes = writes.applied.iter().flat_map(Transaction::puts);
+            let notes = notes.filter_map(|put| match put.record() {
+                Record::Note(note) => Some((note.id, put.expect())),
+                _ => None,
+            });
+            let kept = kept.expect("a free position keeps the answer");
+            let once = [(kept, Expect::Absent)];
+            assert_eq!(
+                notes.collect::<Vec<_>>(),
+                once,
+                "{declaration:?}: read {count} puts its note once"
+            );
+            ids.push(kept);
+        }
+        assert!(
+            world.owed().is_empty(),
+            "the gate owes no fact ahead of the ninth read"
+        );
         let writes = world.read(&connectors, &world.connection, &read);
-        let (cover, _, kept, _) = parts(writes.reading);
-        assert_eq!(cover, Cover::Whole(Freshness::Unstated), "read {count}");
-        let notes = writes.applied.iter().flat_map(Transaction::puts);
-        let notes = notes.filter_map(|put| match put.record() {
-            Record::Note(note) => Some((note.id, put.expect())),
-            _ => None,
-        });
-        let kept = kept.expect("a free position keeps the answer");
-        let once = [(kept, Expect::Absent)];
-        assert_eq!(
-            notes.collect::<Vec<_>>(),
-            once,
-            "read {count} puts its note once"
+        let (puts, applied) = (writes.puts.len(), writes.applied.len());
+        let (cover, _, kept, withheld) = parts(writes.reading);
+        let ninth = (cover, kept, withheld, puts, applied);
+        let returned = (
+            Cover::Whole(Freshness::Unstated),
+            None,
+            withheld_at_ninth,
+            0,
+            0,
         );
-        ids.push(kept);
-    }
-    let writes = world.read(&connectors, &world.connection, &read);
-    let (puts, applied) = (writes.puts.len(), writes.applied.len());
-    let (cover, _, kept, _) = parts(writes.reading);
-    let ninth = (cover, kept, puts, applied);
-    let returned = (Cover::Whole(Freshness::Unstated), None, 0, 0);
-    assert_eq!(ninth, returned, "the ninth answer is returned and not kept");
-    let positions = (0..8).map(|at| position_id(world.lease.task, &world.connection, RESOURCE, at));
-    assert_eq!(
-        ids,
-        positions.collect::<Vec<_>>(),
-        "the keep takes positions 0 to 7 in order"
-    );
-    let mut distinct = ids.clone();
-    distinct.sort();
-    distinct.dedup();
-    assert_eq!(distinct.len(), 8, "eight ids that differ");
-    for id in ids {
         assert_eq!(
-            world.rig.row(&Key::Note(id)).version(),
-            1,
-            "{id:?} stands at version 1"
+            ninth, returned,
+            "{declaration:?}: the ninth answer is returned and not kept"
         );
+        let positions =
+            (0..8).map(|at| position_id(world.lease.task, &world.connection, RESOURCE, at));
+        assert_eq!(
+            ids,
+            positions.collect::<Vec<_>>(),
+            "{declaration:?}: the keep takes positions 0 to 7 in order"
+        );
+        let mut distinct = ids.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 8, "eight ids that differ");
+        for id in ids {
+            assert_eq!(
+                world.rig.row(&Key::Note(id)).version(),
+                1,
+                "{id:?} stands at version 1"
+            );
+        }
     }
 }
 
@@ -535,6 +610,18 @@ fn a_durable_read_keeps_the_answer_whole() {
         "the token in the blob, its hash in the note"
     );
     world.store.fail_next_clock(PortErrorKind::Unavailable);
+    let free = Key::Note(position_id(
+        world.lease.task,
+        &world.connection,
+        RESOURCE,
+        1,
+    ));
+    let vacant = |world: &World| world.rig.observer().get(&free).unwrap().is_none();
+    assert!(
+        world.owed().is_empty(),
+        "the gate owes no fact ahead of the fault rows"
+    );
+    assert!(vacant(&world), "position 1 is free ahead of the fault rows");
     let clockless = world.read(&connectors, &world.connection, &read);
     let ended = matches!(clockless.reading, Err(KernelError::Unavailable));
     assert!(
@@ -548,6 +635,49 @@ fn a_durable_read_keeps_the_answer_whole() {
         (0, 0),
         "a failed clock read leaves no blob and no note"
     );
+    world
+        .store
+        .fail_get_of(free.clone(), PortErrorKind::Unavailable);
+    let probed = world.read(&connectors, &world.connection, &read);
+    let ended = matches!(probed.reading, Err(KernelError::Unavailable));
+    assert!(
+        ended,
+        "a failed probe read ends the read: {:?}",
+        probed.reading
+    );
+    let wrote = (probed.puts.len(), probed.applied.len());
+    assert_eq!(
+        wrote,
+        (0, 0),
+        "a failed probe read leaves no blob and no note"
+    );
+    let (mut ports, _) = world.rig.worker_ports();
+    let refusing = Blobs::over(ports.blob_store.clone());
+    ports.blob_store = refusing.clone();
+    let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let other = Kernel::new(ports, worker);
+    let error = PortError::new(PortErrorKind::Unavailable, "a refused put");
+    refusing.fail_put_of(&want, error);
+    let before = snapshot(world.rig.observer());
+    let refused = other.read_connector(&connectors, &world.lease, &world.connection, &read);
+    let ended = matches!(refused, Err(KernelError::Unavailable));
+    assert!(ended, "a refused blob put ends the read: {refused:?}");
+    assert_eq!(
+        refusing.puts(),
+        std::slice::from_ref(&want),
+        "one put of the stored form"
+    );
+    assert_eq!(
+        snapshot(world.rig.observer()),
+        before,
+        "a refused blob put leaves every row at its version"
+    );
+    assert_eq!(
+        connector.reads().len(),
+        4,
+        "one request for each read so far"
+    );
+    assert!(vacant(&world), "position 1 is free ahead of the peer's put");
     let peer = Note::new(
         position_id(world.lease.task, &world.connection, RESOURCE, 1),
         ContentHash::of(b"a peer's note"),
@@ -577,6 +707,55 @@ fn a_durable_read_keeps_the_answer_whole() {
         world.rig.observer().get(&third).unwrap().is_none(),
         "no second attempt"
     );
+    let asked = Read {
+        resource: Locator::new("runbooks/db").unwrap(),
+        window: None,
+    };
+    let mut stating = Connectors::default();
+    let registered = Registered::new(Arc::new(Stating), Retention::Durable);
+    assert!(stating.register(world.connection.clone(), registered));
+    let writes = world.read(&stating, &world.connection, &asked);
+    let (_, _, kept, _) = parts(writes.reading);
+    let first = position_id(world.lease.task, &world.connection, "runbooks/db", 0);
+    assert_eq!(
+        kept,
+        Some(first),
+        "the note's id follows the resource asked"
+    );
+    let values = "reference 15 runbooks/stated\nrevision 8 stated@9\n";
+    let stated = [head.as_bytes(), values.as_bytes(), CONTENT].concat();
+    assert_eq!(
+        writes.puts,
+        [(task.compartment, stated.clone())],
+        "the stored form holds the window and reference the connector stated"
+    );
+    assert_eq!(
+        writes.applied,
+        [world.kept(first, &stated)],
+        "one fenced note"
+    );
+}
+
+struct Stating;
+
+impl Connector for Stating {
+    fn read(&self, _: &Read) -> Answer {
+        let reference = Locator::new("runbooks/stated").unwrap();
+        let revision = Revision::new("stated@9").unwrap();
+        let (window, content) = (
+            Window::new(at(FROM), at(TO)),
+            Content::new(CONTENT.to_vec()),
+        );
+        let fresh = Freshness::Unstated;
+        Answer::whole(
+            reference,
+            at(OBSERVED),
+            fresh,
+            window,
+            Some(revision),
+            content,
+        )
+    }
 }
 
 #[test]
@@ -595,7 +774,8 @@ fn a_reference_only_read_keeps_the_notice_alone() {
     };
     let (task, _) = world.rig.task(world.lease.task);
     let mut kept = Vec::new();
-    for (connector, length) in [(&inside, CONTENT.len()), (&outside, 0)] {
+    let reads = [(0, &inside, CONTENT.len()), (1, &outside, 0)];
+    for (position, connector, length) in reads {
         let connectors = listed(&world.connection, connector, Retention::ReferenceOnly);
         let owed = world.owed();
         let writes = world.read(&connectors, &world.connection, &read);
@@ -613,12 +793,15 @@ fn a_reference_only_read_keeps_the_notice_alone() {
         let stored = [(task.compartment, notice.clone())];
         assert_eq!(writes.puts, stored, "the notice alone, byte for byte");
         let id = id.expect("the notice is kept");
-        let note = [owed, vec![world.kept(id, &notice)]].concat();
+        let asked = "runbooks/api\nprod";
+        let expected = position_id(world.lease.task, &world.connection, asked, position);
+        assert_eq!(id, expected, "the notice stands at position {position}");
+        let note = [owed, vec![world.kept(expected, &notice)]].concat();
         assert_eq!(
             writes.applied, note,
             "the fact put where it is owed and one fenced note"
         );
-        kept.push(id);
+        kept.push(expected);
         kept.sort();
         assert_eq!(
             world.citing(),

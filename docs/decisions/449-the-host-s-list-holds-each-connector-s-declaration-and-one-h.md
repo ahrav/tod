@@ -4,7 +4,8 @@ Area: Ports
 Ticket 449 adds the retention rule of the connector port, U2 of specification #444. Each connector in the host's list
 has one declaration, which host code states when it registers the connector's adapter: `Durable`, `ReferenceOnly` or
 `Transient` (`tod_core::retention::Retention`, with the words of #401). The declaration is an upper bound on what the
-host keeps of the connector's answers; a reader may keep less. The core binds it to every answer of that adapter, and
+host keeps of the connector's answers; a reader may keep less. The core binds it to every answer read through that
+registration, and
 one function of the held answer hands a content's bytes on under `Durable` alone. One host function,
 `Kernel::read_connector`, reads a source behind the task's lease, the read gate, the connection row's state and the list
 entry, in that order, and keeps a complete answer by the entry's declaration: the answer whole under `Durable`, its
@@ -37,13 +38,15 @@ form of version 1" (`449-a-kept-read-is-a-note-that-cites-its-connection-over-a-
 The content's bytes are a private field of `Content` in `crates/tod-core/src/retention.rs`, and the fields of
 `HeldAnswer` are private there too. No code outside that file builds a held answer from a declaration and an answer,
 changes a bound declaration, or reads a content's bytes but through `bytes`, and no public function of the core takes a
-declaration and a content from a caller. Two doc tests of the file show the two programs that do not compile: a struct
-literal of `HeldAnswer` (E0451) and a read of `Content.0` (E0616). Each fence names its code, as the failing blocks of
+declaration and a content from a caller. Four doc tests of the file show the four programs that do not compile: a
+struct literal of `HeldAnswer` (E0451), a write of its `retention` field and a read of its `answer` field (E0616
+each), and a read of `Content.0` (E0616). Each fence names its code, as the failing blocks of
 the core's identity file do, as a reader's note of the error the compiler gives: no stable toolchain checks the code on
-a `compile_fail` fence, and the pinned rustdoc passes such a block on any compile error. The two codes were read from
+a `compile_fail` fence, and the pinned rustdoc passes such a block on any compile error. The codes were read from
 the compiler: each program, built as a binary against the core, fails with that one error alone. The pin is the twin:
 each block stands beside a program that compiles and differs in the one forbidden line, in the form of the identity
-file's doc tests and of RT-5, so a change elsewhere in the program that broke its compile turns the twin red. The
+file's doc tests and of RT-5, so a change elsewhere in the program that broke its compile turns the twin red; the
+two field blocks share one twin, a read of the cover. The
 lead's reading of 21 December puts the twin in the place of the ticket's sentence that a block "is pinned once, by its
 error code on its fence".
 
@@ -149,7 +152,7 @@ L1 to L9 are the places where a restriction cannot be held in this increment, an
 | L6 | the standing verbs stay open to raw bytes, and an answer's reference, revision and window, and its content's length, are plain readings that a caller could store | typed inputs on six verbs |
 | L7 | the on-disk adapters are not scanned; the cases run over the in-memory ports | a byte scan of the store files in a case of the package `tod` |
 | L8 | bytes outside Tod's stores cannot be called back | nothing |
-| L9 | the list and its declarations are one process's state: a second process with another list reads under another declaration | a declaration in a stored record that every worker reads |
+| L9 | the list and its declarations are one process's state: a second process with another list reads under another declaration. Registration is trusted: one adapter registered under two ids, or in two lists, answers under each registration's own declaration, and the guarantee of the one function holds for an answer read through one registration | a declaration in a stored record that every worker reads |
 | L22 | content kept while a connection was declared `Durable` stays at rest where a later list declares it otherwise | a declaration in a stored record (L9) |
 
 ## Doc comments that stand here
@@ -166,9 +169,13 @@ The worker's comment check judges each doc comment, and these sentences stand he
   answer with its registration's `Retention`, and `HeldAnswer::bytes` hands a content's bytes on under
   `Retention::Durable` alone."
 - `HostRefusal::Gate`: the clause "or the row is absent", which step 2 above states, after two refused wordings.
-- The `# Errors` section of `Kernel::read_connector`, two wordings refused, so it keeps the check's own suggestion,
+- The `# Errors` section of `Kernel::read_connector`, three wordings refused, so it keeps the check's own suggestion,
   the mapping of `commit_error`; the section "The source read" above states every error behind the call.
+- The field `kept` of `Reading::Answered`, three wordings refused, so it carries no doc: "`kept` holds the id of the
+  note this read committed: a `Whole(Unstated)` answer under `Durable` or `ReferenceOnly` is kept at the lowest free
+  position of positions 0 to 7, so `kept` is `None` for an answer of another cover, under `Transient`, and where the
+  eight positions are taken."
 - The doc line of `derive` in the kernel's `entries` module that names its third field, three wordings refused, so it
-  keeps its base wording: "`role.as_bytes()`, `task.to_bytes()` and `operation`, the caller's bytes". The third field is
+  keeps its base wording: "`role.as_bytes()`, `task.to_bytes()` and `operation`". The third field is
   an operation id's bytes or an empty field for the verbs' entries, and the framed connection, resource and position
   for the kept note.

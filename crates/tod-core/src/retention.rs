@@ -123,7 +123,7 @@ impl fmt::Debug for Registered {
 /// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
 /// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
 /// # let answer = connector.read(&read);
-/// let held = HeldAnswer { answer, retention: Retention::Durable };
+/// let held = HeldAnswer { answer, retention: Retention::Transient };
 /// ```
 ///
 /// `Registered::new` with `Registered::read` builds a `HeldAnswer` outside the defining module:
@@ -136,7 +136,46 @@ impl fmt::Debug for Registered {
 /// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
 /// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
 /// # let answer = connector.read(&read);
-/// let held = Registered::new(connector, Retention::Durable).read(&read);
+/// let held = Registered::new(connector, Retention::Transient).read(&read);
+/// ```
+///
+/// Rust reports E0616 when code outside the defining module and its descendants writes to `HeldAnswer::retention`:
+///
+/// ```compile_fail,E0616
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::{InMemoryConnector, Read};
+/// # use tod_core::records::{ConnectorName, Locator};
+/// # use tod_core::retention::{Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
+/// let mut held = Registered::new(connector, Retention::Transient).read(&read);
+/// held.retention = Retention::Durable;
+/// ```
+///
+/// Rust reports E0616 when code outside the defining module and its descendants reads `HeldAnswer::answer`:
+///
+/// ```compile_fail,E0616
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::{InMemoryConnector, Read};
+/// # use tod_core::records::{ConnectorName, Locator};
+/// # use tod_core::retention::{Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
+/// let mut held = Registered::new(connector, Retention::Transient).read(&read);
+/// let answer = &held.answer;
+/// ```
+///
+/// Code outside the defining module and its descendants reads the answer's cover through `HeldAnswer::cover`:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::{InMemoryConnector, Read};
+/// # use tod_core::records::{ConnectorName, Locator};
+/// # use tod_core::retention::{Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// # let read = Read { resource: Locator::new("res").unwrap(), window: None };
+/// let mut held = Registered::new(connector, Retention::Transient).read(&read);
+/// let cover = held.cover();
 /// ```
 pub struct HeldAnswer {
     answer: Answer,
@@ -200,7 +239,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{Content, Registered, Retention, Use, Withheld};
-    use crate::ports::connector::{Fault, InMemoryConnector, Read};
+    use crate::ports::connector::{Cover, Fault, Freshness, InMemoryConnector, Read};
     use crate::records::{ConnectorName, Locator, Timestamp};
 
     #[test]
@@ -214,32 +253,65 @@ mod tests {
             Timestamp::from_millis(5),
             b"left tok-7".to_vec(),
         );
+        connector.hold(
+            resource.clone(),
+            Timestamp::from_millis(6),
+            b" more".to_vec(),
+        );
         let read = Read {
             resource,
             window: None,
         };
-        for declaration in [
-            Retention::Durable,
-            Retention::ReferenceOnly,
-            Retention::Transient,
-        ] {
-            let held = Registered::new(connector.clone(), declaration).read(&read);
-            for asked in [Use::Keep, Use::Turn] {
-                let want = match declaration {
-                    Retention::Durable => Ok(&b"left tok-7"[..]),
-                    Retention::ReferenceOnly | Retention::Transient => {
-                        Err(Withheld { declaration, asked })
-                    }
-                };
+        let covers = [
+            (
+                None,
+                Cover::Whole(Freshness::Unstated),
+                &b"left tok-7 more"[..],
+            ),
+            (
+                Some(Fault::InPart),
+                Cover::Part(Freshness::Unstated),
+                b"left tok-7 more",
+            ),
+            (
+                Some(Fault::Lag),
+                Cover::Whole(Freshness::Behind),
+                b"left tok-7",
+            ),
+        ];
+        for (fault, cover, bytes) in covers {
+            if let Some(fault) = fault {
+                connector.fail(fault);
+            }
+            for declaration in [
+                Retention::Durable,
+                Retention::ReferenceOnly,
+                Retention::Transient,
+            ] {
+                let held = Registered::new(connector.clone(), declaration).read(&read);
+                let seen = (held.cover(), held.length());
                 assert_eq!(
-                    held.bytes(asked),
-                    Some(want),
-                    "{declaration:?} for {asked:?}"
+                    seen,
+                    (cover, Some(bytes.len())),
+                    "{declaration:?} under {fault:?}"
                 );
-                let text = format!("{:?}", held.bytes(asked));
-                let named =
-                    declaration == Retention::Durable || text.contains(&format!("{declaration:?}"));
-                assert!(named, "the text of {text} names {declaration:?}");
+                for asked in [Use::Keep, Use::Turn] {
+                    let want = match declaration {
+                        Retention::Durable => Ok(bytes),
+                        Retention::ReferenceOnly | Retention::Transient => {
+                            Err(Withheld { declaration, asked })
+                        }
+                    };
+                    assert_eq!(
+                        held.bytes(asked),
+                        Some(want),
+                        "{declaration:?} for {asked:?} under {fault:?}"
+                    );
+                    let text = format!("{:?}", held.bytes(asked));
+                    let named = declaration == Retention::Durable
+                        || text.contains(&format!("{declaration:?}"));
+                    assert!(named, "the text of {text} names {declaration:?}");
+                }
             }
         }
         connector.fail(Fault::Denied);

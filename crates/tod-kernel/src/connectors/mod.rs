@@ -52,6 +52,7 @@ pub enum Reading {
     Answered {
         held: HeldAnswer,
         kept: Option<NoteId>,
+        /// For `Whole(Unstated)`, `withheld` holds the error from `held.bytes(Use::Keep)`.
         withheld: Option<Withheld>,
     },
 }
