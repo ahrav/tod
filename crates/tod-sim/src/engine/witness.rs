@@ -48,6 +48,7 @@ pub const DUE_FAILED_READ: &str = "due.timed_out_behind_a_failed_read";
 pub const DUE_REFUSED_HEAD: &str = "due.timed_out_behind_a_refused_head";
 pub const RENEWAL: &str = "renewal.owed";
 pub const SPARED: &str = "renewal.spared";
+pub const RESUME: &str = "resume.owed";
 pub const EPISODE_3: &str = "episode3";
 /// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
 /// destination.
