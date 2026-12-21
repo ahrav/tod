@@ -26,6 +26,7 @@ tod-host-os = { path = "../../crates/tod-host-os", optional = true }
 [dev-dependencies]
 # The self-dependency exposes the wrong variants to the crate's tests.
 retrieval-wire = { path = ".", features = ["mutants"] }
+tod-destination-file = { path = "../../crates/tod-destination-file" }
 
 [profile.dev]
 opt-level = 1
