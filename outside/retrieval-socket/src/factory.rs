@@ -9,11 +9,12 @@ use tod_core::records::Timestamp;
 use crate::desk::wall;
 use crate::link::{Mend, Reading, Socket, Wait};
 use crate::remote::Remote;
+use crate::routed::Routed;
 use crate::served::SILENT;
 
 pub struct Socketed {
     pub remote: Remote,
-    pub port: Wired<Socket>,
+    pub port: Box<dyn Retrieval>,
 }
 
 impl Socketed {
@@ -25,7 +26,16 @@ impl Socketed {
         let remote = Remote::start(program, dir);
         let socket = Socket::new(remote.data(), clock, Wait::Clock, Mend::Fresh);
         Self {
-            port: Wired::new(socket, Flaw::None),
+            port: Box::new(Wired::new(socket, Flaw::None)),
+            remote,
+        }
+    }
+
+    pub fn routed(program: &Path, dir: &Path) -> Self {
+        let remote = Remote::start(program, dir);
+        let routed = Routed::new(remote.data(), Arc::new(wall));
+        Self {
+            port: Box::new(Wired::new(routed, Flaw::None)),
             remote,
         }
     }
@@ -33,7 +43,7 @@ impl Socketed {
 
 impl Factory for Socketed {
     fn port(&self) -> &dyn Retrieval {
-        &self.port
+        self.port.as_ref()
     }
 
     fn now(&self) -> Timestamp {

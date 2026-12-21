@@ -72,7 +72,7 @@ impl Scene {
         let remote = Remote::start(program, dir);
         let store = SqliteStore::create(&dir.join("store"), Arc::new(wall));
         let store = Arc::new(store.expect("the directory takes a store"));
-        let desk = Desk::new(Some(store), people);
+        let desk = Desk::new(Some(store), people, 7);
         let socket = Socket::new(remote.data(), clock, wait, mend);
         let port: Arc<dyn Retrieval> = Arc::new(Wired::new(socket, Flaw::None));
         let retriever = Retriever::new(Some(port), list());

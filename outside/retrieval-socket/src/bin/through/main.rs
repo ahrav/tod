@@ -55,7 +55,7 @@ fn main() {
         Wait::Clock,
         Mend::Fresh,
     );
-    let mut second = Desk::new(None, &people);
+    let mut second = Desk::new(None, &people, 8);
     let mut classes: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let (mut calls, mut own, mut other, mut longest) = (0_u64, 0_u128, 0_u128, 0_u128);
     for sequence in 0..sequences {

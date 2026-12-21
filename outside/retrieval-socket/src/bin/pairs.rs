@@ -10,8 +10,10 @@ use retrieval_port::seeded::principals;
 use retrieval_socket::desk::{Desk, list, wall};
 use retrieval_socket::link::{Mend, Socket, Wait};
 use retrieval_socket::remote::Remote;
+use retrieval_socket::routed::Routed;
 use retrieval_socket::scene::{entry, query, told};
 use retrieval_socket::served::SILENT;
+use retrieval_socket::spy::Spy;
 use retrieval_socket::turn::Turns;
 use tod_core::ports::record_store::RecordStore;
 use tod_core::ports::retrieval::{Retrieval, Staging};
@@ -28,10 +30,17 @@ fn main() {
     let program = std::env::current_exe().expect("the program's path");
     let remote = Remote::start(&program.with_file_name("provider"), &dir);
     let socket = Socket::new(remote.data(), Arc::new(wall), Wait::Clock, Mend::Fresh);
-    let wired = Wired::new(socket, Flaw::None);
     let port: Arc<dyn Retrieval> = match mode.as_str() {
-        "turns" => Arc::new(Turns::new(wired)),
-        _ => Arc::new(wired),
+        "turns" => Arc::new(Turns::new(Wired::new(socket, Flaw::None))),
+        "routed" => {
+            let routed = Routed::new(remote.data(), Arc::new(wall));
+            Arc::new(Wired::new(routed, Flaw::None))
+        }
+        "spied" => {
+            let routed = Routed::new(remote.data(), Arc::new(wall));
+            Arc::new(Spy(Wired::new(routed, Flaw::None)))
+        }
+        _ => Arc::new(Wired::new(socket, Flaw::None)),
     };
     let people = [(principals()[0], "a"), (principals()[2], "b")];
     let mut desks = Vec::new();
@@ -49,7 +58,10 @@ fn main() {
         let store: Arc<dyn RecordStore> = Arc::new(store.expect("the directory takes a store"));
         let retriever = Retriever::new(Some(port.clone()), list());
         retriever.enable();
-        desks.push((Desk::new(Some(store), &[*identity]), retriever));
+        desks.push((
+            Desk::new(Some(store), &[*identity], 7 + place as u64),
+            retriever,
+        ));
     }
     let asked = query("qzvkt", 8, deadline, &["notes"]);
     for (desk, retriever) in &mut desks {
@@ -97,6 +109,15 @@ fn main() {
         for (text, count) in counts {
             println!("\t{count}\t{text}");
         }
+        let odd = row
+            .iter()
+            .enumerate()
+            .filter(|(_, (text, _))| !text.starts_with("whole"));
+        let odd: Vec<String> = odd
+            .take(12)
+            .map(|(call, (_, micros))| format!("call {call} at {micros} us"))
+            .collect();
+        println!("\tnot whole: {}", odd.join(", "));
     }
     let requests = remote.log().len();
     println!(

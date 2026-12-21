@@ -40,8 +40,8 @@ pub fn list() -> BTreeMap<SourceName, Retention> {
 }
 
 impl Desk {
-    pub fn new(store: Option<Arc<dyn RecordStore>>, people: &[Identity]) -> Self {
-        let mut ports = InMemoryPorts::new(7).ports();
+    pub fn new(store: Option<Arc<dyn RecordStore>>, people: &[Identity], seed: u64) -> Self {
+        let mut ports = InMemoryPorts::new(seed).ports();
         let store = store.unwrap_or_else(|| ports.record_store.clone());
         ports.record_store = store.clone();
         let at = store.now().expect("the store reads its clock");
