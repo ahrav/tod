@@ -59,13 +59,13 @@ the store refused adds one more. A completion or a due deadline of a wait is set
 cursor's last good check can be older than that, since the passes between two take-ins also count the waking pass;
 the next section gives its bound.
 
-A pass at the bound costs the take-in's port calls beside the relay's. Over one source with in-memory adapters, the
-ticket's trial counted for the stores' ports 7 calls for a relayed read below the bound, as before, and for a pass
-at the bound 10 more for the first source and 8 for each further one where nothing is new (one of them the cursor's
-commit), 2 more for each bound event that is pending in the page, and about 13 more for an arrival that it stores
-and binds; the second reading of the clock adds one call to each such pass. So a held run adds at most one take-in
-for each 1,000 ms of store time, whatever the caller's step. Taking in at every pass of a held run would add those
-calls to every pass.
+A pass at the bound costs the take-in's port calls beside the relay's. Counted for the record store's port over
+in-memory adapters, with a page of 16 rows and the held run's own trigger pending in the source's page: a relayed
+read below the bound makes 7 calls, as before; a relayed read at the bound over one source where nothing is new
+makes 19, the cursor's commit and the second clock reading among them; each further source where nothing is new
+adds 6, and an arrival that the take-in stores and binds adds 10. So a held run adds at most one take-in for each
+1,000 ms of store time, whatever the caller's step. Taking in at every pass of a held run would add those calls to
+every pass.
 
 ## The rule that ties a cursor's staleness bound to the take-in
 
@@ -106,6 +106,9 @@ take-in.
   of the run's set ends the run's read-and-plan state during the run (#72's decision 15), where before it took a
   park or a caller's take-in.
 - New arrivals are stored and bound to new tasks, which this worker claims only after its run ends.
+- The take-in beside a run replaces the list that `Worker::take_lost` returns, as each take-in does: the list then
+  holds the keys of the last take-in beside the run in place of those of the claiming pass's take-in. A caller that
+  calls `take_lost` behind every pass reads every key.
 
 ## The sentences this entry narrows
 
@@ -133,7 +136,7 @@ beside it.
 
 The sentence that the worker "does one bounded piece of work in a pass" (#72's decision 4 and
 `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`) stands: a pass at the bound makes one take-in
-of at most one page a source and one relay, as a seeking pass makes one take-in and one claim.
+of at most one page a source and one relay, as a seeking pass makes its bounded rounds of intake and claims (#418).
 
 ## The forms weighed
 
@@ -159,9 +162,11 @@ call.
 2. A pass that blocks inside one port call, a model call or a dispatch among them, holds the take-in for that call's
    length; a second thread or a second worker covers it. The take-in's own time lies between the pass's judgments
    and its relay, under the run's lease, where before this entry the worker held no run while it took in; one
-   take-in is at most one page a source.
+   take-in is at most one page a source. `taken_at` takes the pass's top reading, so a take-in that lasts 1,000 ms
+   of store time or more is followed by a take-in in each later pass, one a pass.
 3. One take-in stores at most one page of arrivals a source, so a burst behind a held run drains at one page for
-   each bound.
+   each bound. The due waits and the walk of open calls drain at one page a take-in too, and a completion search
+   that resumes leaves the rest of the due page to a later take-in.
 4. A park behind a take-in that settled the run's last open wait is refused, as the section above states. A rule
    that would let such a park store `Pending` changes a landed decision of #174 and is no part of this entry.
 5. A cursor whose staleness bound lies under the time between two take-ins still reads stale for a live host, and
