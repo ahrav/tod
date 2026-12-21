@@ -776,3 +776,32 @@ fn an_outcome_commit_with_no_answer_leaves_a_dispatched_row_that_the_next_holder
     );
     assert_eq!(verbs.tracker_holds(), (1, 1), "the reconcile sends nothing");
 }
+
+impl Verbs {
+    /// The live instances of the in-memory compute backend.
+    fn instances(&self) -> usize {
+        let backed = self.made.gate.backed().expect("a gate over the kernel");
+        let world = backed.world();
+        world.shelf.memory().compute().live().len()
+    }
+}
+
+/// The old holder's provision left under the taken lease. The next holder's first tool call reads that instance
+/// through `Compute::held` and runs its job on it, so the backend holds one instance for the task.
+#[test]
+fn the_next_holders_tool_call_runs_on_the_instance_that_the_old_holder_provisioned_behind_the_taking()
+ {
+    let verbs = verbs();
+    verbs.take_behind_the_next_read_of_the_task_row();
+    assert_eq!(verbs.tool(), Err(KernelError::LeaseLost));
+    assert_eq!(verbs.instances(), 1, "the old holder's provision stands");
+    let Hands { peer, task, .. } = hands(&verbs.made.gate);
+    let row = verbs.task();
+    let expiry = row.lease_expires_at;
+    let expiry = expiry.expect("the next holder's lease has a term");
+    let lease = Lease::new(task, row.fencing_token, expiry);
+    let call = peer.run_tool(&lease, ToolRequest::new(vec![COMMAND_V1, 7]));
+    assert!(call.is_ok(), "the next holder's call is stored: {call:?}");
+    assert_eq!(verbs.instances(), 1, "the next holder provisions nothing");
+    assert_eq!(verbs.waits(), [WaitState::Open]);
+}
