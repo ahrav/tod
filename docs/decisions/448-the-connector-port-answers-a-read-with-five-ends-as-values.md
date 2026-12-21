@@ -127,15 +127,17 @@ choices that section 2.4 of the companion leaves to this ticket:
 - Under `Denied` and `Down` every read answers `Denied` and `Unavailable`, with the reference and the time.
 - Every read enters the log in call order, with its resource and its window, under each fault too.
 
-## The suite and its six controls
+## The suite and its seven controls
 
 `conformance(connector, stage, run)` stands in the port's file with no `cfg`. `stage` takes one `Stage`: a point (a
-resource, a time and bytes), a clock time, or a fault. `run` varies the suite's resource texts and its token. The
-suite stages a clock time above 0 first and a later one ahead of S4, and every answer it takes is read against the
-time staged before it: S1, S6 and S7 state the reference asked and the time in their own assertions, and S8's pass
-reads the reference and the time of the answers of S1 to S5, as rule 2 asks of every adapter under every cover. The
-rows run in the order S1, S3, S2, S4 to S8 over one connector value, since a later fault replaces the one held, and
-S3 runs ahead of S2 so that the adapter that ignores the window meets its own sentence first. S1 holds three points
+resource, a time and bytes), a clock time, or a fault. `run` varies the suite's resource texts and its token.
+The suite appends its token to each content it stages, and S8 reads that no reference and no stated revision of the
+answers of S1 to S5 holds it. The suite stages a clock time above 0 first and a later one ahead of S4, and every
+answer it takes is read against the time staged before it: S1, S6 and S7 state the reference asked and the time in
+their own assertions, and S8's pass reads the reference and the time of the answers of S1 to S5, as rule 2 asks of
+every adapter under every cover. The rows run in the order S1, S3, S2, S4 to S8 over one connector value, since a
+later fault replaces the one held, and S3 runs ahead of S2 so that the adapter that ignores the window meets its
+own sentence first. S1 holds three points
 whose hold order, reverse hold order and byte order each differ from their time order, so a connector that joins
 points by any of those fails it; S3 stages its points out of time order; and S5's last hold is neither its earliest
 nor its latest point, so a lag that drops the earliest or the latest point in time in place of the last hold fails
@@ -147,11 +149,14 @@ every adapter: a part holds the points inside its stated window alone.
 This entry adds to "A wrong adapter controls each of fourteen port suites"
 (`117-a-wrong-adapter-controls-each-of-fourteen-port-suites.md`): fifteen port suites now hold a control. That entry
 leaves a control for each further rule of a suite as later work, and this suite is the first to hold one for each
-end. Six wrong adapters stand in `crates/tod-core/tests/conformance_controls.rs` under
+end. Seven wrong adapters stand in `crates/tod-core/tests/conformance_controls.rs` under
 `conformance::connector::suite_refuses_`, each the scripted connector behind one wrapper whose `read` rewrites the
 inner answer through the public constructors, and each a plain test through `refuses`: an empty result given as an
-outage (S2), the window ignored (S3, the stated window), a part given as whole (S4), a lag left unstated (S5), a
-denial given as empty (S6) and an outage given as empty (S7). No wrong adapter turns S8 red, and S1 holds none.
+outage (S2), the window ignored (S3, the stated window), a part given as whole (S4), a part that holds points
+outside its window (S4's second assertion, through the inner connector's content for the whole resource), a lag
+left unstated (S5), a denial given as empty (S6) and an outage given as empty (S7). The seventh stands by the
+lead's ruling that an assertion which no wrong adapter fails judges nothing in this suite. No wrong adapter turns
+S8 red, and S1 holds none.
 
 ## The count of ports
 

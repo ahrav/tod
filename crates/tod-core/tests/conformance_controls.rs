@@ -238,6 +238,26 @@ mod conformance {
         }
 
         #[test]
+        fn suite_refuses_a_part_that_holds_points_outside_its_window() {
+            let rule = "a part holds the points inside its stated window alone";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let freshness = match answer.cover() {
+                    Cover::Part(freshness) => freshness,
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => return answer,
+                };
+                let every = inner.read(&Read {
+                    resource: read.resource.clone(),
+                    window: None,
+                });
+                let content = every.content().cloned().expect("a part holds a content");
+                let (reference, observed) = (answer.reference().clone(), answer.observed());
+                let (window, revision) = (answer.window(), answer.revision().cloned());
+                Answer::part(reference, observed, freshness, window, revision, content)
+            });
+        }
+
+        #[test]
         fn suite_refuses_a_lag_left_unstated() {
             let rule = "a stated lag answers whole and behind";
             suite_over(rule, |inner, read| {
