@@ -20,7 +20,20 @@ use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 use crate::scratch::Scratch;
 
 const AT: u64 = 1_700_000_000_000;
-const INDEX_COLUMNS: [&str; 14] = [
+const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
+const SCHEMA: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+const DATA_VERSION: &str = "PRAGMA main.data_version";
+const SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
+const COMPARED: [&str; 5] = [
+    "BEGIN IMMEDIATE",
+    META,
+    DATA_VERSION,
+    SCHEMA_VERSION,
+    SCHEMA,
+];
+const REUSED: [&str; 4] = ["BEGIN IMMEDIATE", META, DATA_VERSION, SCHEMA_VERSION];
+const INDEX_COLUMNS: [&str; 15] = [
     "delivery",
     "pending_source",
     "pending_since",
@@ -35,8 +48,9 @@ const INDEX_COLUMNS: [&str; 14] = [
     "claimable_from",
     "open_wait_deadline",
     "pending_compartment",
+    "at_restart_bound",
 ];
-const COLUMNS_OF_OTHER_KINDS: [&str; 8] = [
+const COLUMNS_OF_OTHER_KINDS: [&str; 9] = [
     "open_wait_task",
     "operation_task",
     "owner_link_to",
@@ -45,6 +59,7 @@ const COLUMNS_OF_OTHER_KINDS: [&str; 8] = [
     "wait_task",
     "claimable_from",
     "open_wait_deadline",
+    "at_restart_bound",
 ];
 
 fn at(millis: u64) -> Timestamp {
@@ -139,27 +154,17 @@ fn put(
     (store, texts): &(SqliteStore, Texts),
     record: Record,
     held: u64,
+    ahead: &[&str],
 ) -> (Result<(), CommitError>, Vec<Step>) {
     texts.lock().expect("the trace's texts").clear();
     let answer = store.commit(Transaction::new().put(record, Expect::Version(held)));
     let texts = texts.lock().expect("the trace's texts");
-    let schema =
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
-    let start = texts
-        .iter()
-        .position(|sql| sql == schema)
-        .expect("the schema check before the put")
-        + 1;
+    let start = ahead.len().min(texts.len());
     let end = texts
         .iter()
         .rposition(|sql| sql == if answer.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .expect("the transaction ends");
-    let meta = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
-    assert_eq!(
-        texts[..start],
-        ["BEGIN IMMEDIATE", meta, schema],
-        "the statements ahead of the put"
-    );
+    assert_eq!(texts[..start], *ahead, "the statements ahead of the put");
     let word = if answer.is_ok() { "COMMIT" } else { "ROLLBACK" };
     assert_eq!(texts[end..], [word], "the statements from the end word on");
     let mut statements = &texts[start..end];
@@ -273,8 +278,10 @@ fn a_put_under_a_version_runs_the_statements_of_the_row_it_meets() {
         ),
     ];
     let mut kept_cells = None;
+    let mut ahead: &[&str] = &COMPARED;
     for (name, record, held, answer, steps) in rows {
-        assert_eq!(put(&handle, record, held), (answer, steps), "{name}");
+        assert_eq!(put(&handle, record, held, ahead), (answer, steps), "{name}");
+        ahead = &REUSED;
         assert_eq!(fault_of(&handle.0), None, "{name}");
         if name == "an event at the held version" {
             kept_cells = Some(cells(&dir, &taken_key));
@@ -301,7 +308,7 @@ fn a_put_under_a_version_runs_the_statements_of_the_row_it_meets() {
         retype("ANY", "INTEGER");
         for (name, record) in [("its delivery", &moved), ("another delivery", &handled)] {
             let handle = traced(&dir);
-            let found = put(&handle, Record::Event(record.clone()), 3);
+            let found = put(&handle, Record::Event(record.clone()), 3, &COMPARED);
             let damage = (Err(CommitError::Unavailable), read.clone());
             assert_eq!(found, damage, "a version cell of {planted}, {name}");
             let fault = Some((Phase::Put, ErrorClass::Corrupt, 0));
@@ -407,12 +414,12 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
             .filter(|(column, cell)| COLUMNS_OF_OTHER_KINDS.contains(column) && *cell == blob([1]));
         assert_eq!(
             strays.count(),
-            8,
+            9,
             "each column of another kind holds a value"
         );
         let steps = vec![Step::Kept, Step::Version, Step::Full];
         let record = Record::Event(record);
-        let found = put(&handle, record.clone(), held);
+        let found = put(&handle, record.clone(), held, &COMPARED);
         assert_eq!(found, (Ok(()), steps), "the put under version {held}");
         let next = held + 1;
         let stored = Value::Integer(i64::try_from(next).expect("a small version"));
@@ -454,11 +461,92 @@ fn an_engine_error_of_each_update_is_a_fault_at_the_put() {
             .authorizer(Some(deny))
             .expect("install the authorizer");
         let handle = adopted(connection);
-        let found = put(&handle, Record::Event(record), 1);
+        let found = put(&handle, Record::Event(record), 1, &COMPARED);
         let refused = (Err(CommitError::Unavailable), steps);
         assert_eq!(found, refused, "an update of {denied} denied");
         let fault = Some((Phase::Put, ErrorClass::Other, SQLITE_AUTH));
         assert_eq!(fault_of(&handle.0), fault, "an update of {denied} denied");
+    }
+    case.remove();
+}
+
+#[test]
+fn a_handle_reads_the_catalog_at_its_first_commit_behind_a_vacuum_and_at_the_bound() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "windows");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, fixed()).expect("create"));
+    let (store, texts) = traced(&dir);
+    let mut compared = Vec::new();
+    for count in 1..=1_028_u128 {
+        if count == 2 {
+            let peer = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+            let cookie = || -> i64 {
+                peer.query_row("PRAGMA schema_version", [], |row| row.get(0))
+                    .expect("the schema version")
+            };
+            let before = cookie();
+            peer.execute_batch("VACUUM").expect("vacuum");
+            assert_eq!(cookie(), before + 1, "the vacuum's schema version");
+        }
+        texts.lock().expect("the trace's texts").clear();
+        let fill = Transaction::new().put(Record::Task(task(count)), Expect::Absent);
+        assert_eq!(store.commit(fill), Ok(()), "commit {count}");
+        let texts = texts.lock().expect("the trace's texts");
+        assert_eq!(texts[..4], REUSED, "commit {count}");
+        let reads = texts.iter().filter(|sql| *sql == SCHEMA).count();
+        if reads != 0 {
+            compared.push((count, reads));
+        }
+    }
+    assert_eq!(compared, [(1, 1), (2, 1), (1_026, 1)]);
+    drop(store);
+    case.remove();
+}
+
+#[test]
+fn a_denied_or_ignored_read_of_a_header_value_is_a_fault_at_the_meta_phase() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "header-faults");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, fixed()).expect("create"));
+    let rows: [(&str, Authorization, i32, &[&str]); 4] = [
+        (
+            "data_version",
+            Authorization::Deny,
+            SQLITE_AUTH,
+            &REUSED[..2],
+        ),
+        ("data_version", Authorization::Ignore, 0, &REUSED[..3]),
+        (
+            "schema_version",
+            Authorization::Deny,
+            SQLITE_AUTH,
+            &REUSED[..3],
+        ),
+        ("schema_version", Authorization::Ignore, 0, &REUSED),
+    ];
+    for (draw, (refused, answer, code, ahead)) in (1..).zip(rows) {
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+        let hook = move |context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma { pragma_name, .. } if pragma_name == refused => answer,
+            _ => Authorization::Allow,
+        };
+        connection
+            .authorizer(Some(hook))
+            .expect("install the authorizer");
+        let (store, texts) = adopted(connection);
+        texts.lock().expect("the trace's texts").clear();
+        let fill = Transaction::new().put(Record::Task(task(draw)), Expect::Absent);
+        let found = store.commit(fill);
+        assert_eq!(
+            found,
+            Err(CommitError::Unavailable),
+            "{refused}, {answer:?}"
+        );
+        let fault = Some((Phase::Meta, ErrorClass::Other, code));
+        assert_eq!(fault_of(&store), fault, "{refused}, {answer:?}");
+        let texts = texts.lock().expect("the trace's texts");
+        let ran = [ahead, &["ROLLBACK"]].concat();
+        assert_eq!(texts[..], *ran, "{refused}, {answer:?}");
     }
     case.remove();
 }

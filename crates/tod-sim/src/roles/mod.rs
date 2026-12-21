@@ -1,6 +1,8 @@
 //! The role steps: plain code over a slot context, each doing one enabled thing.
 
 pub mod intake;
+pub mod operator;
+pub mod reviewer;
 pub mod tasks;
 pub mod waits;
 
@@ -11,15 +13,21 @@ use tod_core::records::{
     TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
-use tod_kernel::{DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::Verb;
+use crate::ports::{Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
 pub const CLAIM: u16 = 0x0200;
+
+pub const FINISH_UNPROVEN: &str = "finish.unproven";
+
+pub const BIND_TOO_LARGE: &str = "bound.bind_too_large";
+pub const MARK_TOO_LARGE: &str = "bound.mark_too_large";
+pub const FINISH_TOO_LARGE: &str = "bound.finish_too_large";
 
 /// `Acted`: the step took an action, whatever its verb answered. `Idle`: nothing was enabled, or the only
 /// enabled attempt is held on unchanged state.
@@ -42,6 +50,10 @@ pub trait Role: Send {
 /// `TaskCancelled`, `OutcomeUnknown` and `SourceUnreadable`, and the two refusals of `claim`, `Paused` and
 /// `RestartBound`. `Contended` is a correct kernel's answer where the records kept changing under the call; the
 /// decision file of the error classes lists its sources.
+/// For `Unproven(ProtectedCheck)`, `finish_class` returns `Refused` when `judged` is true and `window` is `None`
+/// or contains a `Window` with `refused` set to true; otherwise it delegates to `classify(error, false)`.
+/// For `TooLarge`, `windowed` returns `Refused` when `size` is `None` or contains a `Window` with `refused` set to
+/// true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Refused,
@@ -328,6 +340,48 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
     })
 }
 
+/// `finish_class` returns `Class::Refused` for `Unproven(ProtectedCheck)` when `judged` is true and `window` is
+/// either `None` or `Some(w)` with `w.refused` true.
+fn finish_class(
+    error: &KernelError,
+    window: Option<Window>,
+    judged: bool,
+) -> Result<Class, Failure> {
+    let unproven = *error == KernelError::Unproven(CheckStage::ProtectedCheck);
+    if unproven && judged && window.is_none_or(|window| window.refused) {
+        return Ok(Class::Refused);
+    }
+    classify(error, false)
+}
+
+/// `windowed` returns `Ok(Class::Refused)` for `TooLarge` when `size` is `None` or the window's `refused` field
+/// is `true`. It delegates every other error to `classify(error, false)`.
+///
+/// # Errors
+///
+/// If `error` is `TooLarge` and `size` contains a window with `refused == false`, `windowed` returns a
+/// `Failure` with `id` set to `FailureId::UnclassifiedError` and `detail` set to the debug representation of
+/// `error`.
+pub fn windowed(error: &KernelError, size: Option<Window>) -> Result<Class, Failure> {
+    if *error == KernelError::TooLarge && size.is_none_or(|window| window.refused) {
+        return Ok(Class::Refused);
+    }
+    classify(error, false)
+}
+
+/// `sized` increments `counter` once per successfully classified `KernelError::TooLarge`.
+fn sized(
+    ctx: &mut SlotContext,
+    error: &KernelError,
+    counter: &'static str,
+) -> Result<Class, Failure> {
+    let class = windowed(error, ctx.window(Stage::Size))?;
+    if *error == KernelError::TooLarge {
+        ctx.count(counter);
+    }
+    Ok(class)
+}
+
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
 /// dropped when the finish answers `Ok`. Where the stored task is other than `Running`, or no row is open and
 /// one is passed, the step sets the value aside and returns `Did::Acted`; a later claim takes up the task where
@@ -373,7 +427,16 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
             ctx.drop_lease();
             return Ok(None);
         };
-        classify(&error, false).map(Some)
+        let judged = ctx.world().judged().is_some();
+        let class = if error == KernelError::TooLarge {
+            sized(ctx, &error, FINISH_TOO_LARGE)?
+        } else {
+            finish_class(&error, ctx.window(Stage::Protected), judged)?
+        };
+        if matches!(error, KernelError::Unproven(_)) {
+            ctx.count(FINISH_UNPROVEN);
+        }
+        Ok(Some(class))
     })
 }
 
@@ -384,10 +447,10 @@ pub(crate) mod fixture;
 
 #[cfg(test)]
 mod tests {
-    use tod_core::predicates::{ExpectedWork, PlannedTask, RowKind};
+    use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
     use tod_core::records::{
-        CancelRule, CorrelationId, DeliveryId, EffectKind, Key, OperationState, TaskId, TaskState,
-        Timestamp, Trigger,
+        CancelRule, ClaimState, CorrelationId, DeliveryId, DeliveryKey, EffectKind, EventKind, Key,
+        OperationState, TaskId, TaskState, Timestamp, Trigger,
     };
     use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease, Step, StepEnd, WaitRequest};
     use tod_kernel::{CheckStage, DenialKind, KernelError};
@@ -401,14 +464,20 @@ mod tests {
         PARK_DEADLINE, another, before_calls, claims, methods_since, operation_at, park, park_step,
         past, planned, send_request, starts, step_and_dispatch, step_to,
     };
-    use super::{Class, Did, RowState, attempt, claim, classify, fenced, finish, rows, step_verb};
-    use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, Method, Outcome, SlotId, Verb};
+    use super::{
+        Class, Did, FINISH_TOO_LARGE, FINISH_UNPROVEN, RowState, attempt, claim, classify, fenced,
+        finish, finish_class, rows, step_verb, windowed,
+    };
+    use crate::ports::scripted::{Scripted, Seen};
+    use crate::ports::{Call, Engine, Grant, Method, Outcome, Probe, SlotId, Stage, Verb, Window};
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::seed::below;
+    use crate::slot::grounds;
     use crate::slot::{Attempt, Phase, SlotContext};
-    use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
+    use crate::world::testing::{
+        A, B, Rig, START, arrival, fixture, put_again, rig, rig_with, source, to,
+    };
 
     /// The claim's classification reads the stored task after an `IllegalTransition` alone: a `Done` or
     /// `Cancelled` task is `Moved`, every other reading an unclassified error, and every other error leaves the
@@ -1953,6 +2022,231 @@ mod tests {
         assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
         assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
         rig.engine.release();
+    }
+
+    #[test]
+    fn a_refused_protected_check_is_a_refusal_where_a_state_inside_the_call_fails_it() {
+        let unproven = KernelError::Unproven(CheckStage::ProtectedCheck);
+        let window = |passed, refused| Some(Window { passed, refused });
+        for held in [None, window(false, true), window(true, true)] {
+            assert_eq!(finish_class(&unproven, held, true), Ok(Class::Refused));
+        }
+        let unclassified = [
+            (&unproven, window(true, false), true),
+            (&unproven, window(false, true), false),
+            (&unproven, None, false),
+            (&KernelError::Unproven(CheckStage::Evidence), None, true),
+            (&KernelError::TooLarge, window(false, true), true),
+        ];
+        for (error, held, judged) in unclassified {
+            let failure = finish_class(error, held, judged).expect_err("no class");
+            assert_eq!(failure.id, FailureId::UnclassifiedError);
+            assert_eq!(failure.detail, format!("{error:?}"));
+        }
+        let lost = finish_class(&KernelError::LeaseLost, window(true, false), true);
+        assert_eq!(lost, Ok(Class::Refused));
+    }
+
+    #[derive(Clone, Copy)]
+    struct StagedWindow(Stage, Option<Window>);
+
+    impl From<Option<Window>> for StagedWindow {
+        fn from(window: Option<Window>) -> Self {
+            Self(Stage::Protected, window)
+        }
+    }
+
+    struct Windowed<W> {
+        inner: std::sync::Arc<Scripted>,
+        slot: SlotId,
+        window: W,
+    }
+
+    impl<W: Copy + Into<StagedWindow> + Send + Sync> Engine for Windowed<W> {
+        fn before(&self, slot: SlotId, call: &Call) -> Grant {
+            self.inner.before(slot, call)
+        }
+
+        fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
+            self.inner.after(slot, call, outcome);
+        }
+
+        fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>) {
+            self.inner.start(slot, verb, lease);
+        }
+
+        fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
+            self.inner.end(slot, verb, probe);
+        }
+
+        fn local(&self, slot: SlotId) -> bool {
+            self.inner.local(slot)
+        }
+
+        fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+            let StagedWindow(held_stage, window) = self.window.into();
+            window.filter(|_| slot == self.slot && stage == held_stage)
+        }
+    }
+
+    pub(super) fn windowed_rig(ladder: usize, stage: Stage, window: Option<Window>) -> Rig {
+        let mut laddered = fixture();
+        laddered.ladders = vec![ladder];
+        let mut rig = rig_with(laddered);
+        rig.shared.engine = std::sync::Arc::new(Windowed {
+            inner: std::sync::Arc::clone(&rig.engine),
+            slot: A,
+            window: StagedWindow(stage, window),
+        });
+        rig
+    }
+
+    fn finding_work(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId) {
+        let world = &rig.shared.world;
+        let kind = EventKind::new("request").expect("a valid label");
+        let key = DeliveryKey::new("k1").expect("a valid key");
+        let about = vec![world.subject(0)];
+        let pushed = tod_core::ports::intake::Arrival::new(key.clone(), kind, about, Vec::new());
+        world.push(0, pushed);
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let task = bound.expect("a bind").expect("a new task");
+        let row = Row::new(DeliveryId::new(source(0), key), RowKind::Effect(to(0)));
+        let planned = PlannedTask::new(vec![row], false);
+        (ExpectedWork::new(vec![planned]), task)
+    }
+
+    #[test]
+    fn a_finish_classes_a_refused_protected_check_by_the_window_of_its_slot() {
+        use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+        let window = |passed, refused| Some(Window { passed, refused });
+        let unclassified = (FailureId::UnclassifiedError, "Unproven(ProtectedCheck)");
+        let rows = [
+            ("verified", A, window(true, false), Ok(Did::Acted), 0),
+            ("disputed", A, window(true, false), Err(unclassified), 0),
+            ("disputed", A, window(true, true), Ok(Did::Acted), 1),
+            ("disputed", A, window(false, true), Ok(Did::Acted), 1),
+            ("disputed", B, window(true, false), Ok(Did::Acted), 1),
+            ("lost", A, window(true, false), Ok(Did::Acted), 0),
+        ];
+        for (state, windowed, held, answer, unproven) in rows {
+            let mut linked = fixture();
+            linked.links = 1;
+            let mut rig = rig_with(linked);
+            rig.shared.engine = std::sync::Arc::new(Windowed {
+                inner: std::sync::Arc::clone(&rig.engine),
+                slot: windowed,
+                window: held,
+            });
+            let (mut slot, mut other) = (rig.slot(A, 0), rig.slot(B, 0));
+            let (work, task) = finding_work(&rig, &mut slot);
+            claim(&mut slot, &work).expect("a claim");
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]);
+            let world = &rig.shared.world;
+            if state == "disputed" {
+                let judged = world.judged().expect("a world with links");
+                let store = world.host().record_store();
+                let key = Key::Claim(judged.last[0]);
+                let read = store.get(&key).expect("a read").expect("the result");
+                let Record::Claim(mut result) = read.record().clone() else {
+                    panic!("a claim row");
+                };
+                result.state = ClaimState::Disputed;
+                let expect = Expect::Version(read.version());
+                let put = Transaction::new().put(Record::Claim(result), expect);
+                store.commit(put).expect("the result's put");
+            }
+            if state == "lost" {
+                let expiry = slot.lease().expect("a lease").expires_at;
+                world.move_store(past(expiry));
+                assert_eq!(claim(&mut other, &work), Ok(Did::Acted));
+            }
+            let finished = finish(&mut slot, &work);
+            let finished = finished.map_err(|failure| (failure.id, failure.detail));
+            let answer = answer.map_err(|(id, detail)| (id, detail.to_owned()));
+            let counted = slot.counters().get(FINISH_UNPROVEN).copied().unwrap_or(0);
+            let label = format!("{state}, the window {held:?} of {windowed:?}");
+            assert_eq!((finished, counted), (answer, unproven), "{label}");
+            let done = world.task(task).map(|held| held.state) == Some(TaskState::Done);
+            assert_eq!(done, state == "verified", "{label}");
+        }
+    }
+
+    #[test]
+    fn a_finish_classes_a_size_refusal_by_the_size_window_of_its_slot() {
+        use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+        let window = |passed, refused| Some(Window { passed, refused });
+        let unclassified = Err((FailureId::UnclassifiedError, "TooLarge".to_owned()));
+        let rows = [
+            (63, Stage::Size, window(true, false), unclassified, 0),
+            (63, Stage::Size, window(true, true), Ok(Did::Acted), 1),
+            (63, Stage::Protected, window(true, false), Ok(Did::Acted), 1),
+            (62, Stage::Size, window(true, false), Ok(Did::Acted), 0),
+        ];
+        for (depth, stage, held, answer, counted) in rows {
+            let rig = windowed_rig(depth - 2, stage, held);
+            let mut slot = rig.slot(A, 0);
+            let (work, task) = finding_work(&rig, &mut slot);
+            claim(&mut slot, &work).expect("a claim");
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]);
+            let world = &rig.shared.world;
+            let scope = world.task(task).expect("the task").scope;
+            let store = world.host().record_store();
+            let read = store.get(&Key::Scope(scope)).expect("a read");
+            let read = read.expect("the task's scope");
+            let Record::Scope(mut hung) = read.record().clone() else {
+                panic!("a scope row");
+            };
+            hung.parent = Some(world.ladders()[0][0]);
+            let put = Transaction::new().put(Record::Scope(hung), Expect::Version(read.version()));
+            store.commit(put).expect("the hang's put");
+            let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish);
+            let state = world.snapshot();
+            let grounds = grounds(&step_verb(&step), slot.lease(), &state, false);
+            let size = grounds.iter().find(|ground| ground.stage() == Stage::Size);
+            let label = format!("{depth} scopes, the window {held:?} of {stage:?}");
+            let holds = size.expect("the size ground of a finish").holds(&state);
+            assert_eq!(holds, depth == 63, "{label}");
+            let finished = finish(&mut slot, &work);
+            let finished = finished.map_err(|failure| (failure.id, failure.detail));
+            let sized = slot.counters().get(FINISH_TOO_LARGE).copied().unwrap_or(0);
+            assert_eq!((finished, sized), (answer, counted), "{label}");
+            let unproven = slot.counters().get(FINISH_UNPROVEN).copied();
+            assert_eq!(unproven, None, "{label}");
+            let done = world.task(task).map(|held| held.state) == Some(TaskState::Done);
+            assert_eq!(done, depth == 62, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_size_refusal_is_a_refusal_where_a_state_inside_the_call_holds_it() {
+        let window = |passed, refused| Some(Window { passed, refused });
+        let windows = [
+            None,
+            window(false, true),
+            window(true, true),
+            window(true, false),
+        ];
+        let too_large = KernelError::TooLarge;
+        for size in &windows[..3] {
+            assert_eq!(windowed(&too_large, *size), Ok(Class::Refused), "{size:?}");
+        }
+        let failure = windowed(&too_large, windows[3]).expect_err("no class");
+        assert_eq!(failure.id, FailureId::UnclassifiedError);
+        assert_eq!(failure.detail, "TooLarge");
+        let landed = [
+            (KernelError::Denied(DenialKind::Publish), Class::Refused),
+            (KernelError::LeaseLost, Class::Refused),
+            (KernelError::Contended, Class::Contended),
+        ];
+        for (error, class) in landed {
+            for size in windows {
+                assert_eq!(windowed(&error, size), Ok(class), "{error:?} {size:?}");
+            }
+        }
     }
 
     #[test]

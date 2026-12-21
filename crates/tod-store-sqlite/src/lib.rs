@@ -8,19 +8,21 @@
 //! reads use the index columns, which hold each stored record's `index_entries` after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
 //! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! was, a `meta` row that changed since the handle's checks, a schema change since those checks if the commit
+//! compares the catalog, or damaged stored data; when a read meets
 //! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
 //! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
-//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
+//! off the damage, and its reads and `now` return what other handles commit later; `quarantine` clears `counted`,
+//! so the handle's next `pending_event_summary` reads the pending index again. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body is above
 //! its kind's level. With a valid key, a read that decodes a body above its kind's level returns `Refused` and
 //! leaves the handle usable.
 //! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
 //! up to the engine's own size limit before the adapter refuses it.
-//! See "SQLite record store" and "Tasks, ledger and gate" in `docs/decisions/` for the storage contracts.
+//! See "SQLite record store", "Tasks, ledger and gate" and "Ports" in `docs/decisions/` for the storage contracts.
 #![forbid(unsafe_code)]
 
 mod error;
@@ -92,6 +94,7 @@ const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const LOG_HEADER: u64 = 32;
 const FRAME: u64 = 536;
 const BUDGET: &str = "budget the third step's log";
+const FOURTH_BUDGET: &str = "budget the fourth step's log";
 const PEAK: &str = "SELECT (2 * page_count + 1 + ?1) * (page_size + 24), secure_delete = 1 OR auto_vacuum <> 0 \
     FROM pragma_page_count(), pragma_page_size(), pragma_secure_delete(), pragma_auto_vacuum()";
 #[cfg(test)]
@@ -134,15 +137,29 @@ struct Inner {
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
+    /// A commit requires the `meta` row to match the handle's checked `meta` value. A commit that compares the
+    /// catalog also requires its rows to equal `schema`.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
+    /// The `DATA_VERSION` and `SCHEMA_VERSION` values that `judge` read ahead of the last `layout::holds_kept`
+    /// call that returned `true`, and the count of later commits that reused that result. `passed` is `None`
+    /// until the first `layout::holds_kept` call that returns `true`.
+    passed: Option<([i64; 2], u16)>,
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    /// `counted` maps source bytes to pending-event counts.
+    counted: BTreeMap<Vec<u8>, Counted>,
+    stamp: Option<i64>,
     /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
+}
+
+/// `times` counts one source's pending events by timestamp; `total` is their sum.
+struct Counted {
+    times: BTreeMap<u64, u64>,
+    total: u64,
 }
 
 /// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
@@ -357,6 +374,11 @@ impl SqliteStore {
     /// returns `Failed` at "resolve the store directory".
     ///
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
+    ///
+    /// For a store at layout 2 or 3 with bytes in the WAL, admission checks the migration budget
+    /// before emptying the WAL. Under the write lock, admission rechecks the budget using the current
+    /// WAL length. If the starting page count exceeds the migration's page limit, admission returns
+    /// `LogBudget`. An allocation beyond that limit fails with class `Full` and rolls back.
     ///
     /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
     /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
@@ -699,12 +721,15 @@ impl SqliteStore {
             inner: Mutex::new(Inner {
                 connection: Some(connection),
                 schema,
+                passed: None,
                 last: 0,
                 meta,
                 fault: None,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
+                counted: BTreeMap::new(),
+                stamp: None,
                 _share: None,
             }),
             clock,
@@ -759,27 +784,28 @@ fn validate(
     if scalar::<bool>(connection, TEMPORARY_OBJECTS, TEMPORARY)? {
         return Err(OpenError::setting(TEMPORARY));
     }
-    let (current, mut meta, mut schema, peak) = transaction(
+    let (current, mut meta, mut schema, early) = transaction(
         connection,
         TransactionBehavior::Deferred,
         "run the checks",
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
             let early = filled && meta.layout >= layout::LEAST_POPULATED;
-            let peak = early && layout::third_pending(steps, current);
-            let peak = if peak {
-                Some(step_peak(guard, current)?)
+            let budget = if early && layout::third_pending(steps, current) {
+                Some(step_room(step_peak(guard, current)?, 0))
+            } else if early && layout::fourth_pending(steps, current) {
+                Some(migration_page_limit(guard, 0).map(|_| ()))
             } else {
                 None
             };
-            Ok((current, meta, schema, peak))
+            Ok((current, meta, schema, budget))
         },
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
     if !up_to_date(current, steps, meta) {
-        if let Some(peak) = peak {
-            step_room(peak, 0)?;
+        if let Some(budget) = early {
+            budget?;
             empty_log(connection, main, sync)?;
         }
         (meta, schema) = migrate(connection, steps, main)?;
@@ -871,7 +897,8 @@ fn migrate(
     steps: &[&str],
     main: &Path,
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
-    transaction(
+    let mut previous_limit = None;
+    let result = transaction(
         connection,
         TransactionBehavior::Immediate,
         PENDING_STEPS,
@@ -889,9 +916,22 @@ fn migrate(
                         least: layout::LEAST_POPULATED,
                     });
                 }
-                if layout::third_pending(steps, current) {
-                    let log = log_len(main).map_err(OpenError::io(BUDGET))?;
-                    step_room(step_peak(guard, current)?, log)?;
+                let third = layout::third_pending(steps, current);
+                let fourth = layout::fourth_pending(steps, current);
+                if third || fourth {
+                    let step = if third { BUDGET } else { FOURTH_BUDGET };
+                    let log = log_len(main).map_err(OpenError::io(step))?;
+                    if third {
+                        step_room(step_peak(guard, current)?, log)?;
+                    }
+                    if fourth {
+                        let limit = migration_page_limit(guard, log)?;
+                        let previous = scalar(guard, "PRAGMA main.max_page_count", FOURTH_BUDGET)?;
+                        if limit < previous {
+                            previous_limit = Some(previous);
+                            set_pragma(guard, "main.max_page_count", limit, FOURTH_BUDGET)?;
+                        }
+                    }
                 }
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             }
@@ -905,7 +945,11 @@ fn migrate(
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
-    )
+    );
+    if let Some(previous) = previous_limit {
+        set_pragma(connection, "main.max_page_count", previous, FOURTH_BUDGET)?;
+    }
+    result
 }
 
 fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {
@@ -1452,6 +1496,34 @@ fn frames() -> u64 {
 
 fn admitted() -> u64 {
     LOG_HEADER + FRAME * frames()
+}
+
+/// SQLite's `walFrames` overwrites a page's earlier spill in the same transaction. It appends
+/// the last commit frame even if its page already spilled, and can repeat that frame to reach
+/// the next sector boundary. The page-number limit covers allocations throughout the transaction,
+/// including pages freed again before commit.
+fn migration_page_limit(connection: &Connection, log: u64) -> Result<i64, OpenError> {
+    let (pages, size): (u32, u32) = connection
+        .query_row(
+            "SELECT page_count, page_size FROM pragma_page_count(), pragma_page_size()",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(OpenError::engine(FOURTH_BUDGET))?;
+    let frame = u64::from(size) + 24;
+    // The bundled Unix VFS reports 4096 outside QNX. SQLite caps the VFS result at MAX_SECTOR_SIZE.
+    let sector: u64 = if cfg!(target_os = "nto") { 65536 } else { 4096 };
+    let overhead = log + LOG_HEADER + (1 + (sector - 1).div_ceil(frame)) * frame;
+    let admitted = admitted();
+    let budget = overhead + u64::from(pages) * frame;
+    if budget > admitted {
+        return Err(OpenError::LogBudget {
+            step: FOURTH_BUDGET,
+            budget,
+            admitted,
+        });
+    }
+    Ok(((admitted - overhead) / frame).cast_signed())
 }
 
 /// `step_peak` returns the third step's peak log size in bytes and whether `secure_delete` equals 1 or
