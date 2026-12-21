@@ -93,6 +93,26 @@ fn busy_timeout(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
     pragma(store, compartment, "busy_timeout")
 }
 
+/// `held_briefly` acquires the compartment's write lock before returning, so a writer on another connection meets
+/// a held lock until the worker rolls back after sleeping for at least 100 ms.
+fn held_briefly(path: &Path) -> std::thread::JoinHandle<()> {
+    let holder = open_file(path).expect("open a further connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("give the write lock back");
+    })
+}
+
+fn set_wait(entry: &mut crate::Compartment, wait: std::time::Duration) {
+    entry.wait = Some(wait);
+    crate::write::poll(&mut entry.connection, wait).expect("install the handler");
+}
+
 #[test]
 fn adopt_sets_the_synchronous_level_of_the_marker() {
     for (durability, level) in [(Durability::Full, 2), (Durability::NoSync, 1)] {
@@ -674,9 +694,14 @@ fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
         Ok(Some(b"l".to_vec()))
     );
     assert_eq!(
+        store.lock().open[&lazy].wait,
+        Some(std::time::Duration::from_millis(5_000)),
+        "the lazy open's wait, where its busy timeout read 5000"
+    );
+    assert_eq!(
         busy_timeout(&store, lazy),
-        5000,
-        "the lazy open's busy timeout"
+        0,
+        "the lazy open's busy timeout reads 0 under the handler"
     );
     let connection = open_file(&store.path(at)).expect("open the file");
     connection
@@ -8531,7 +8556,10 @@ mod first_use {
         use tod_core::records::{CompartmentId, ContentHash};
 
         use super::super::scratch::Scratch;
-        use super::super::{busy_timeout, numbered, owner_only_files, plain_file, repaged, stored};
+        use super::super::{
+            busy_timeout, held_briefly, numbered, owner_only_files, plain_file, repaged, set_wait,
+            stored,
+        };
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
             insert, log_len, made_store, marks, no_wait, open, peer, peer_between, pragma,
@@ -8786,11 +8814,18 @@ mod first_use {
                 "the held-back pass writes no page of the file"
             );
             assert_eq!(
-                busy_timeout(&store, at),
-                5000,
-                "the pass puts the busy timeout back"
+                store.lock().open[&at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the pass keeps the handle's wait, where the busy timeout read 5000"
             );
+            assert_eq!(
+                busy_timeout(&store, at),
+                0,
+                "the busy timeout reads 0 behind the pass"
+            );
+            let held = held_briefly(&path);
             put(n);
+            held.join().expect("the holder gives the lock back");
             let log = saved(&sidecar(&path, "-wal"));
             let (_, frames, mark) = reading(&third);
             reader
@@ -8832,6 +8867,191 @@ mod first_use {
             );
             drop((replayed, early, store, reader, third));
             dir.finish();
+        }
+
+        #[test]
+        fn a_lazily_opened_compartment_waits_for_a_held_lock_and_answers_busy_at_its_wait() {
+            const WAIT: Duration = Duration::from_millis(50);
+            const BEGIN_BUSY: &str = "begin the write failed: busy error, code 5";
+            let at = compartment(141);
+            let (dir, root) = stored("a_lazily_opened_compartment_waits", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            assert_eq!(
+                store.get(at, &ContentHash::of(STORED)),
+                Ok(Some(STORED.to_vec())),
+                "a get opens the compartment"
+            );
+            assert_eq!(
+                store.put(at, STORED),
+                Ok(ContentHash::of(STORED)),
+                "a repeat put of the stored payload"
+            );
+            assert_eq!(
+                log_len(&path),
+                0,
+                "the lazy open stands beside a log with no bytes"
+            );
+            let first = numbered(0, 1_000);
+            let held = held_briefly(&path);
+            assert_eq!(
+                store.put(at, &first),
+                Ok(ContentHash::of(&first)),
+                "the first put meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            set_wait(
+                store
+                    .lock()
+                    .open
+                    .get_mut(&at)
+                    .expect("the compartment is open"),
+                WAIT,
+            );
+            let third = numbered(2, 1_000);
+            assert_eq!(
+                store.put(at, &third),
+                Ok(ContentHash::of(&third)),
+                "a second put into the log"
+            );
+            let two = log_len(&path);
+            store.lock().bound = 1;
+            let fourth = numbered(3, 1_000);
+            assert_eq!(
+                store.put(at, &fourth),
+                Ok(ContentHash::of(&fourth)),
+                "the put behind a whole pass at the bound"
+            );
+            store.lock().bound = crate::write::LOG_BOUND;
+            assert!(
+                log_len(&path) < two,
+                "the whole pass emptied the log of two puts ahead of the third's frames"
+            );
+            let holder = open_file(&path).expect("open a further connection");
+            holder
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            let (release, released) = mpsc::channel::<()>();
+            let holding = thread::spawn(move || {
+                let _ = released.recv_timeout(Duration::from_secs(5));
+                holder
+                    .execute_batch("ROLLBACK")
+                    .expect("give the write lock back");
+            });
+            let second = numbered(1, 1_000);
+            for (call, bound, detail) in [
+                ("the put", None, BEGIN_BUSY),
+                ("the same put again", None, BEGIN_BUSY),
+                ("the put at the bound", Some(1), COPY_BUSY),
+                (
+                    "the put behind the pass at the bound",
+                    Some(crate::write::LOG_BOUND),
+                    BEGIN_BUSY,
+                ),
+            ] {
+                if let Some(bound) = bound {
+                    store.lock().bound = bound;
+                }
+                assert!(log_len(&path) >= 1, "the log holds bytes ahead of {call}");
+                let began = Instant::now();
+                let answer = store.put(at, &second);
+                let waited = began.elapsed();
+                let error = answer.expect_err(call);
+                assert_eq!(
+                    (error.kind(), error.detail()),
+                    (PortErrorKind::Unavailable, detail),
+                    "{call}"
+                );
+                assert_eq!(store.fault(), None, "{call} quarantines nothing");
+                assert!(waited >= WAIT, "{call} waits {WAIT:?}: {waited:?}");
+            }
+            release
+                .send(())
+                .expect("tell the holder to give the lock back");
+            holding.join().expect("the holder gives the lock back");
+            assert_eq!(
+                store.put(at, &second),
+                Ok(ContentHash::of(&second)),
+                "the same put passes"
+            );
+            drop(store);
+            dir.finish();
+        }
+
+        #[test]
+        fn behind_the_first_use_pass_an_adopted_connection_holds_its_callers_busy_timeout() {
+            let peer = peer(
+                "behind_the_first_use_pass_an_adopted_connection",
+                142,
+                Durability::Full,
+            );
+            let store = adopted(&peer, |connection| {
+                connection
+                    .busy_timeout(Duration::from_millis(1_234))
+                    .expect("set the caller's busy timeout");
+            });
+            assert!(
+                log_len(&peer.path) > 0,
+                "the log holds the peer's frames ahead of the first use"
+            );
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "the first use runs its pass"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            assert_eq!(
+                store.lock().open[&peer.at].wait,
+                None,
+                "the adopted compartment holds no wait"
+            );
+            assert_eq!(
+                busy_timeout(&store, peer.at),
+                1_234,
+                "the adopted connection holds its caller's busy timeout behind the pass"
+            );
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn behind_the_first_use_pass_a_lazily_opened_compartment_waits_for_a_held_lock() {
+            let peer = peer(
+                "behind_the_first_use_pass_a_lazily_opened_compartment",
+                143,
+                Durability::Full,
+            );
+            let store = open(&peer.root);
+            assert!(
+                log_len(&peer.path) > 0,
+                "the log holds the peer's frames ahead of the first use"
+            );
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "the first use runs its pass"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            assert_eq!(
+                store.lock().open[&peer.at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the lazily opened compartment holds the handle's wait behind the pass"
+            );
+            assert_eq!(
+                busy_timeout(&store, peer.at),
+                0,
+                "the busy timeout reads 0 behind the pass"
+            );
+            let next = numbered(0, 1_000);
+            let held = held_briefly(&peer.path);
+            assert_eq!(
+                store.put(peer.at, &next),
+                Ok(ContentHash::of(&next)),
+                "the put behind the first use meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            drop((store, peer.connection));
+            peer.dir.finish();
         }
 
         #[test]
@@ -8901,9 +9121,24 @@ mod first_use {
                 ("copy the compartment's log", ErrorClass::Other, 23)
             );
             assert_eq!(
+                store.lock().open[&at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the failed pass keeps the handle's wait, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 busy_timeout(&store, at),
-                5000,
-                "the failed pass puts the busy timeout back"
+                0,
+                "the busy timeout reads 0 behind the failed pass"
+            );
+            let held = held_briefly(&path);
+            let waited = store.lock().open[&at]
+                .connection
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            held.join().expect("the holder gives the lock back");
+            assert_eq!(
+                waited,
+                Ok(()),
+                "behind the failed pass the handle's wait of 5,000 ms outlasts the peer's hold, so the statement that takes the write lock waits and succeeds; it runs on the handle's connection because the quarantined handle refuses its next put"
             );
             let later = numbered(2, 1_000);
             let refused = store
@@ -9024,10 +9259,10 @@ mod first_use {
                     "a handle starts at a threshold of 1,000 frames and a bound of 256 MiB"
                 );
                 state.bound = BOUND;
-                state.open[&at]
-                    .connection
-                    .busy_timeout(Duration::ZERO)
-                    .expect("set no busy timeout for the handle");
+                set_wait(
+                    state.open.get_mut(&at).expect("the compartment is open"),
+                    Duration::ZERO,
+                );
             }
             let first = numbered(0, 1_500);
             assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
@@ -9606,7 +9841,7 @@ mod first_use {
                     }
                     let entry = state.open.get_mut(&at).expect("the compartment is open");
                     if leg == "held" {
-                        no_wait(&mut entry.connection);
+                        set_wait(entry, Duration::ZERO);
                     }
                     entry
                         .connection
@@ -9762,10 +9997,10 @@ mod first_use {
             {
                 let mut state = store.lock();
                 state.bound = 1;
-                state.open[&at]
-                    .connection
-                    .busy_timeout(WAIT)
-                    .expect("set the handle's busy timeout");
+                set_wait(
+                    state.open.get_mut(&at).expect("the compartment is open"),
+                    WAIT,
+                );
             }
             let third = numbered(2, 1_500);
             let before = snapshot(&path);
@@ -9792,9 +10027,30 @@ mod first_use {
                 "the pass that waited leaves the file's and the log's bytes"
             );
             assert_eq!(
+                store.lock().open[&at].wait,
+                Some(WAIT),
+                "the pass keeps the handle's wait, where the busy timeout read 25"
+            );
+            assert_eq!(
                 busy_timeout(&store, at),
-                25,
-                "the pass puts the busy timeout back"
+                0,
+                "the busy timeout reads 0 behind the pass"
+            );
+            let held = held_briefly(&path);
+            let start = Instant::now();
+            let answer = store.lock().open[&at]
+                .connection
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            let spent = start.elapsed();
+            held.join().expect("the holder gives the lock back");
+            assert_eq!(
+                answer.map_err(|error| error.sqlite_error_code()),
+                Err(Some(ErrorCode::DatabaseBusy)),
+                "behind the pass the handle's wait of {WAIT:?} ends inside the peer's hold, so the statement that takes the write lock answers busy"
+            );
+            assert!(
+                spent >= WAIT,
+                "behind the pass the statement that takes the write lock waits at least the handle's wait of {WAIT:?} before it answers busy: {spent:?}; it runs on the handle's connection because a put at the bound runs its own pass, under the pass's own handler, ahead of the write"
             );
             reader
                 .execute_batch("COMMIT")
@@ -9819,10 +10075,10 @@ mod first_use {
             {
                 let mut state = store.lock();
                 state.bound = 1;
-                state.open[&at]
-                    .connection
-                    .busy_timeout(Duration::ZERO)
-                    .expect("set no busy timeout for the handle");
+                set_wait(
+                    state.open.get_mut(&at).expect("the compartment is open"),
+                    Duration::ZERO,
+                );
             }
             let length = log_len(&path);
             let second = numbered(1, 1_500);
@@ -10217,6 +10473,7 @@ mod first_use {
                     used: false,
                     page,
                     close: None,
+                    wait: None,
                     share: None,
                 };
                 assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");
@@ -10436,10 +10693,23 @@ mod first_use {
                 "a pass held back at a peer's checkpoint quarantines nothing"
             );
             assert_eq!(
-                busy_timeout(&store, at),
-                5000,
-                "the pass puts the busy timeout back"
+                store.lock().open[&at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the pass keeps the handle's wait, where the busy timeout read 5000"
             );
+            assert_eq!(
+                busy_timeout(&store, at),
+                0,
+                "the busy timeout reads 0 behind the pass"
+            );
+            let held = held_briefly(&path);
+            let waited = numbered(3, 1_000);
+            assert_eq!(
+                store.put(at, &waited),
+                Ok(ContentHash::of(&waited)),
+                "behind the pass the handle's wait of 5,000 ms outlasts the peer's hold, so the put waits for the write lock and succeeds"
+            );
+            held.join().expect("the holder gives the lock back");
             let last = numbered(2, 1_000);
             assert_eq!(store.put(at, &last), Ok(ContentHash::of(&last)));
             let third = open_file(&path).expect("open a third connection");
