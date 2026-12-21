@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+/// `Content` holds the bytes of one connector read. `Debug` formats the byte count as `Content(N bytes)`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Content(Vec<u8>);
 

@@ -340,6 +340,17 @@ mod conformance {
             connector.hold(locator("r"), at(5), b"c".to_vec());
             let message = "one more hold states another revision";
             assert_eq!(revision("r").as_deref(), Some("scripted@2"), "{message}");
+            let windowed = connector.read(&read("r", Some((6, 11))));
+            let stated = (
+                windowed.revision().map(Revision::as_str),
+                windowed.content(),
+            );
+            let message = "a read of a window states the count of every hold";
+            assert_eq!(
+                stated,
+                (Some("scripted@2"), Some(&Content::new(b"a".to_vec()))),
+                "{message}"
+            );
             let connector = scripted();
             for (time, text) in [(20, "a"), (30, "d"), (20, "b"), (25, "c")] {
                 connector.hold(locator("r"), at(time), text.as_bytes().to_vec());
@@ -354,6 +365,9 @@ mod conformance {
             let half = (part, Window::new(at(10), at(26)), held(b"abc"));
             let message = "in part, a read states the first half of its window, rounded up";
             assert_eq!(readings(Some((10, 41))), half, "{message}");
+            let even = (part, Window::new(at(10), at(25)), held(b"ab"));
+            let message = "in part, an even span states its exact half, open at its end";
+            assert_eq!(readings(Some((10, 40))), even, "{message}");
             let message = "in part, a window of one millisecond is stated whole";
             assert_eq!(
                 readings(Some((20, 21))).1,
