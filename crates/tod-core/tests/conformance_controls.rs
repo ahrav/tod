@@ -1146,6 +1146,14 @@ mod conformance {
                 ("read-changed r2", r#"/expect/changed="1""#),
                 ("read-content r1", r#"/expect="denied""#),
                 ("read-changed r2", r#"/expect={"same_as":"r1"}"#),
+                ("find-hits f1", r#"/expect="ended""#),
+                ("bind-gives-a-binding b1", "/expect/bound/version=2"),
+                ("bind-refused-for-scope b3", r#"/expect={"same_as":"b0"}"#),
+                (
+                    "bind-refused-for-the-version b1",
+                    "/expect/refused_version/accepts=[2]",
+                ),
+                ("bind-gives-a-binding b1", r#"/expect="refused_scope""#),
             ];
             for (place, plant) in rows {
                 let set = planted(place, plant);
@@ -1158,6 +1166,26 @@ mod conformance {
                     drop(conformance(&Scripted::new(), &set))
                 });
             }
+        }
+
+        #[test]
+        fn suite_refuses_a_session_keyed_scope_that_serves_a_source_never_held() {
+            let mut set = only(FILES[1], Some("two-principals-under-one-session"));
+            set.files[0].1.cases[0].steps.retain(|step| step.id != "f2");
+            let factory = Scripted::wrapped(|provider, staged| {
+                let scopes = Mutex::default();
+                Arc::new(SessionKeyed {
+                    inner: Inner::new(provider, staged),
+                    scopes,
+                })
+            });
+            refuses(
+                &row(
+                    Rule::ScopeOfItsOwn,
+                    "cases/outcomes.json two-principals-under-one-session f3",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
     }
 
