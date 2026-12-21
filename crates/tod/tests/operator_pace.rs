@@ -6048,14 +6048,14 @@ fn the_three_names_send_a_word_only_where_they_name_the_words_own_root() {
             name("/srv/root/var/tod/../tod/data", front, region),
             "/",
             CELL_DATA,
-            false,
+            true,
         ),
         (
             "the root named through a link",
             name(link, front, region),
             "/",
             CELL_DATA,
-            false,
+            true,
         ),
         (
             "the word and the name both through the link",
