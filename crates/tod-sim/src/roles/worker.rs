@@ -226,3 +226,72 @@ impl Role for Stepper {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tod_core::ports::intake::Arrival;
+    use tod_core::records::{EventKind, Timestamp};
+
+    use super::{Stepper, witness};
+    use crate::liveness::{PER_SEEK, PER_WAKE};
+    use crate::plan_tasks::{TaskPlan, delivery};
+    use crate::ports::scripted::Seen;
+    use crate::roles::{Did, Role};
+    use crate::scenarios::waits::I6_CRASH_SHAPE;
+    use crate::slot::SlotContext;
+    use crate::world::testing::{A, rig};
+
+    /// The liveness bound counts `PER_SEEK` port calls for a full seeking round and `PER_WAKE` for the pass that
+    /// starts a run.
+    #[test]
+    fn a_seeking_round_and_a_run_s_start_make_the_port_calls_of_the_liveness_terms() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, "sim::worker::terms", 0);
+        plan.worker = true;
+        let mut stepper = Stepper::new(Arc::new(plan));
+        let world = Arc::clone(&rig.shared.world);
+        let calls = || {
+            let seen = rig.engine.seen();
+            seen.iter()
+                .filter(|seen| matches!(seen, Seen::Before(..)))
+                .count()
+        };
+        let later = |ms: u64| {
+            let at = world.store_time().as_millis() + ms;
+            world.move_store(Timestamp::from_millis(at));
+        };
+        let pass = |stepper: &mut Stepper, slot: &mut SlotContext| {
+            let before = calls();
+            let did = stepper.step(slot).expect("a pass fails no line");
+            (did, calls() - before)
+        };
+        let seek = usize::try_from(PER_SEEK).expect("a small count");
+        let wake = usize::try_from(PER_WAKE).expect("a small count");
+        assert_eq!(
+            pass(&mut stepper, &mut slot),
+            (Did::Idle, seek),
+            "the first round reads the open-call walk's scope row and page"
+        );
+        let rests = pass(&mut stepper, &mut slot);
+        assert_eq!(rests, (Did::Idle, 0), "the role rests");
+        later(1);
+        let second = pass(&mut stepper, &mut slot);
+        assert_eq!(second, (Did::Idle, seek - 2), "the walk rests");
+        let kind = EventKind::new("request").expect("a valid label");
+        let subjects = vec![world.subject(0)];
+        let first = Arrival::new(delivery(0, 0).key().clone(), kind, subjects, b"p".to_vec());
+        world.push(0, first);
+        let (did, _) = pass(&mut stepper, &mut slot);
+        assert_eq!(
+            did,
+            Did::Acted,
+            "the pass takes the arrival in and claims its task"
+        );
+        assert_eq!(slot.counters().get(witness::CLAIMED), Some(&1));
+        assert_eq!(pass(&mut stepper, &mut slot), (Did::Acted, wake));
+        assert_eq!(slot.counters().get(witness::STARTED), Some(&1));
+    }
+}
