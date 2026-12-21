@@ -725,8 +725,16 @@ pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) ->
         Verb::Dispatch(id) => {
             let own =
                 |stored: &&Operation| stored.task == task && stored.compartment == held.compartment;
-            let state = view.operation(*id).filter(own)?.state;
-            matches!(state, Confirmed | Failed | Unknown).then_some(Found::Settled(state))
+            let stored = view.operation(*id).filter(own)?;
+            if matches!(stored.state, Confirmed | Failed | Unknown) {
+                return Some(Found::Settled(stored.state));
+            }
+            let sends = |scope: &&Scope| {
+                scope.paused_at.is_none() && scope.authority.can_publish(&stored.destination)
+            };
+            let granted = chain(view, held.scope).is_some_and(|chain| chain.iter().all(sends));
+            let deferred = held.exposed && held.read_private;
+            (store_paused(view) || !granted || deferred).then_some(Found::Denied)
         }
         _ => None,
     }
@@ -2283,9 +2291,27 @@ mod tests {
             let register = Verb::RegisterWait(correlation());
             let dispatch = Verb::Dispatch(operation().id);
             let asked = |view: &Snapshot, verb: &Verb| found(view, task(), token, verb);
-            let intended = snapshot(vec![leased(token), sent(OperationState::Intended)]);
+            let scoped = |mut records: Vec<Record>, edit: fn(&mut Scope)| {
+                let mut near = granting(scope());
+                edit(&mut near);
+                records.extend([Record::Scope(near), Record::Scope(granting(root()))]);
+                snapshot(records)
+            };
+            let granted = |records: Vec<Record>| scoped(records, |_| ());
+            let intended = granted(vec![leased(token), sent(OperationState::Intended)]);
             for verb in [&request, &register, &dispatch] {
                 assert_eq!(asked(&intended, verb), None, "{verb:?}");
+            }
+            let narrowed: fn(&mut Scope) = |scope| scope.authority = Authority::empty();
+            let paused: fn(&mut Scope) = |scope| scope.paused_at = Some(START);
+            for state in [OperationState::Intended, OperationState::Dispatched] {
+                let rows = || vec![leased(token), sent(state)];
+                for edit in [narrowed, paused] {
+                    let denied = asked(&scoped(rows(), edit), &dispatch);
+                    assert_eq!(denied, Some(Found::Denied), "{state:?}");
+                }
+                let unresolved = asked(&snapshot(rows()), &dispatch);
+                assert_eq!(unresolved, Some(Found::Denied), "{state:?}");
             }
             let past = [
                 OperationState::Dispatched,
@@ -2295,11 +2321,14 @@ mod tests {
             ];
             for state in past {
                 let timed_out = Record::Wait(wait(WaitState::TimedOut));
-                let held = snapshot(vec![leased(token), sent(state), timed_out]);
+                let held = granted(vec![leased(token), sent(state), timed_out]);
                 assert_eq!(asked(&held, &request), Some(Found::Sent), "{state:?}");
                 let settled = state != OperationState::Dispatched;
                 let settled = settled.then_some(Found::Settled(state));
                 assert_eq!(asked(&held, &dispatch), settled, "{state:?}");
+                let unsent = scoped(vec![leased(token), sent(state)], narrowed);
+                let kept = settled.or(Some(Found::Denied));
+                assert_eq!(asked(&unsent, &dispatch), kept, "{state:?}");
                 let stored = Some(Found::Stored(WaitState::TimedOut));
                 assert_eq!(asked(&held, &register), stored);
                 let next = FencingToken::new(4).expect("a token");
@@ -2381,6 +2410,27 @@ mod tests {
                 (vec![], 1)
             );
             assert_eq!(concerns(&finished(&mark, &after, None, &[], 0, &[])), []);
+        }
+
+        #[test]
+        fn counted_takes_the_first_verified_result_of_a_blob_in_key_order() {
+            use super::super::counted;
+
+            let view = judging(Box::new(|_, _| ()));
+            let rows = counted(&view, task()).expect("the view passes the protected check");
+            let held = view.records().get(&rows[3].0).map(Versioned::record);
+            let Some(Record::Claim(claim)) = held else {
+                panic!("the fourth counted row is the link's verified result");
+            };
+            for draw in [1, 99] {
+                let mut second = claim.clone();
+                second.id = ClaimId::mint(START, draw).expect("a time inside the id range");
+                let first = Key::Claim(claim.id).min(Key::Claim(second.id));
+                let records = view.records().values().map(|held| held.record().clone());
+                let both = snapshot(records.chain([Record::Claim(second)]).collect());
+                let rows = counted(&both, task()).expect("two verified results of one blob pass");
+                assert_eq!((rows.len(), &rows[3].0), (4, &first), "draw {draw}");
+            }
         }
     }
 }

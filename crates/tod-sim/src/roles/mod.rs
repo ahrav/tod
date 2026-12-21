@@ -282,6 +282,11 @@ pub(crate) fn settled(
         Some(Err(KernelError::OutcomeUnknown)) => {
             found(ctx, Found::Settled(OperationState::Unknown))
         }
+        Some(Err(error @ KernelError::Denied(DenialKind::Publish))) => found(ctx, Found::Denied)
+            .map_err(|_| Failure {
+                id: FailureId::UnclassifiedError,
+                detail: format!("{error:?}"),
+            }),
         _ => Ok(()),
     }
 }
