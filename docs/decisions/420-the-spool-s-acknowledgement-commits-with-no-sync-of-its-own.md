@@ -542,8 +542,9 @@ commit or checkpoint of the file, a producer's `append` or the kernel's own thre
 direction of that cost is unmeasured. No measure waits at the file's gate either: every measure drives one handle
 on one thread, so the stand step's reading holds the cost of the gate and of `INDEXES` with no contention, and
 the gate's wait between two handles of the service is unmeasured. An ordinary call on a live handle takes the
-process-wide `INDEXES` mutex three times for a read, four for an `append` and five for an advancing
-acknowledgement, and once more for each further try of `begin`; the cost of those takes is unmeasured. The
+process-wide `INDEXES` mutex three times for a read, four for an `append`, five for an advancing
+acknowledgement and six where its handle has synced and `ack` reads the mode, and once more for each further try
+of `begin`; the cost of those takes is unmeasured. The
 planted commit of the eighth condition's cases runs in the place of `COMMIT` and writes no frame; a real failed
 sync at commit leaves the append's frames in the held log, where the next first open recovers them, so an append
 that answered `OutcomeUnknown` can then read as stored. `commit_sql` reaches `append` alone, so no case fails an
