@@ -65,7 +65,6 @@ pub const KILL_AT: &str = "TOD_WHOLE_KILL_AT";
 pub const LIMIT_MS: &str = "TOD_WHOLE_LIMIT_MS";
 pub const GOALS: &str = "TOD_WHOLE_GOALS";
 pub const PLAN: &str = "TOD_WHOLE_PLAN";
-pub const CLAIM_WOKEN: &str = "TOD_WHOLE_CLAIM_WOKEN";
 pub const FEED: &str = "TOD_WHOLE_FEED";
 pub const STALE_MS: &str = "TOD_WHOLE_STALE_MS";
 pub const NAP_MS: &str = "TOD_WHOLE_NAP_MS";
