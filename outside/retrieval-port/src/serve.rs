@@ -71,6 +71,9 @@ impl Provider {
         if operations.is_empty() && !self.is(Flaw::ABindWithNoOperationIsBound) {
             return Some(out.byte(5));
         }
+        if self.needs_session && session.is_empty() {
+            return Some(out.byte(3));
+        }
         if !offered {
             let accepts: &[u32] = match self.flaw {
                 Flaw::AVersionRefusalListsNothing if cfg!(feature = "mutants") => &[],

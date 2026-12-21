@@ -48,6 +48,7 @@ pub struct Provider {
     pub(crate) scopes: BTreeMap<(Id, String), Id>,
     pub(crate) faults: BTreeMap<(Id, String), u8>,
     pub term: u64,
+    pub needs_session: bool,
     pub flaw: Flaw,
 }
 
@@ -66,6 +67,7 @@ impl Provider {
             scopes: BTreeMap::new(),
             faults: BTreeMap::new(),
             term: 600_000,
+            needs_session: false,
             flaw,
         }
     }
