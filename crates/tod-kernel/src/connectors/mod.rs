@@ -144,17 +144,6 @@ enum Unchecked {
     Withheld,
 }
 
-const fn word(unchecked: Unchecked) -> &'static str {
-    match unchecked {
-        Unchecked::Part => "part",
-        Unchecked::Stale => "stale",
-        Unchecked::Denied => "denied",
-        Unchecked::Unavailable => "unavailable",
-        Unchecked::Refused => "refused",
-        Unchecked::Withheld => "withheld",
-    }
-}
-
 #[derive(Default)]
 struct Consult {
     readings: Vec<(Option<Timestamp>, Reading)>,
@@ -167,17 +156,12 @@ struct Consult {
 
 impl Consult {
     fn reuse(&mut self, walked: Vec<Kept>, need: &Need) -> Vec<Option<Window>> {
-        self.newest = walked
-            .last()
-            .and_then(|kept| Some((kept.note, kept.revision.clone()?)));
+        let newest = walked.last();
+        self.newest = newest.and_then(|kept| Some((kept.note, kept.revision.clone()?)));
         let (taken, missing) = cover(need.read.window, need.allowance_ms, &walked);
-        for (parts, kept) in taken
-            .into_iter()
-            .zip(walked)
-            .filter(|(parts, _)| !parts.is_empty())
-        {
-            self.reused
-                .extend(parts.iter().map(|part| (kept.note, *part)));
+        let pairs = taken.into_iter().zip(walked);
+        for (parts, kept) in pairs.filter(|(parts, _)| !parts.is_empty()) {
+            self.reused.extend(parts.iter().map(|p| (kept.note, *p)));
             self.readings.push((start(parts[0]), Reading::Reused(kept)));
         }
         self.reused.sort_by_key(|(_, part)| start(*part));
@@ -218,7 +202,15 @@ impl Consult {
             text += &format!("changed {name} {note}\n");
         }
         for unchecked in self.unchecked {
-            text += &format!("unchecked {name} {}\n", word(unchecked));
+            let word = match unchecked {
+                Unchecked::Part => "part",
+                Unchecked::Stale => "stale",
+                Unchecked::Denied => "denied",
+                Unchecked::Unavailable => "unavailable",
+                Unchecked::Refused => "refused",
+                Unchecked::Withheld => "withheld",
+            };
+            text += &format!("unchecked {name} {word}\n");
         }
         self.readings.sort_by_key(|(from, _)| *from);
         let readings = self.readings.into_iter().map(|(_, reading)| reading);
@@ -283,11 +275,8 @@ impl Kernel {
                 Err(error) => return Err(error),
             };
             let blob = self.verified_blob(note.compartment, usize::from(position), note.body);
-            walked.extend(kept_answer(
-                id,
-                &need.read.resource,
-                blob.map_err(kind_only)?,
-            ));
+            let kept = kept_answer(id, blob.map_err(kind_only)?);
+            walked.extend(kept.filter(|kept| kept.reference == need.read.resource));
         }
         Ok(walked)
     }
@@ -444,12 +433,11 @@ fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Kept]) -> Taken {
         return (taken, Vec::new());
     };
     let mut free = vec![(asked.from().as_millis(), asked.to().as_millis())];
-    let stated = walked
-        .iter()
-        .enumerate()
-        .filter_map(|(position, kept)| Some((position, kept.window?, kept.observed)));
-    for (position, window, observed) in stated.rev() {
-        let cut = observed.as_millis().saturating_sub(allowance_ms);
+    for (position, kept) in walked.iter().enumerate().rev() {
+        let Some(window) = kept.window else {
+            continue;
+        };
+        let cut = kept.observed.as_millis().saturating_sub(allowance_ms);
         let usable = (window.from().as_millis(), cut.min(window.to().as_millis()));
         let mut left = Vec::new();
         for (from, to) in free {
@@ -500,7 +488,7 @@ fn words(held: &HeldAnswer) -> Vec<Unchecked> {
     words
 }
 
-fn kept_answer(note: NoteId, resource: &Locator, mut stored: Vec<u8>) -> Option<Kept> {
+fn kept_answer(note: NoteId, mut stored: Vec<u8>) -> Option<Kept> {
     let mut blob = Blob(&stored);
     (blob.line("")? == VERSION_LINE && blob.line("")? == "answer").then_some(())?;
     let observed = Timestamp::from_millis(blob.line("observed ")?.parse().ok()?);
@@ -510,12 +498,9 @@ fn kept_answer(note: NoteId, resource: &Locator, mut stored: Vec<u8>) -> Option<
         Some((from, to)) => Some(span(from.parse().ok()?, to.parse().ok()?)?),
         None => (window == "none").then_some(None)?,
     };
-    let reference = Locator::new(blob.sized("reference ")??)
-        .ok()
-        .filter(|kept| kept == resource)?;
+    let reference = Locator::new(blob.sized("reference ")??).ok()?;
     let revision = blob.sized("revision ")?.map(Revision::new);
-    let head = stored.len() - blob.0.len();
-    stored.drain(..head);
+    stored.drain(..stored.len() - blob.0.len());
     Some(Kept {
         note,
         reference,
