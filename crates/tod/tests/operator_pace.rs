@@ -6578,6 +6578,73 @@ fn a_word_that_a_signal_ends_while_its_client_runs_can_still_send_its_command() 
             ended,
             "each ended word leaves its call's directory"
         );
+        if std::env::var_os("TOD_CUT_TERMINAL").is_some() {
+            gate(true);
+            let words = ["pause", CELL_DATA];
+            let plain_word = cell.command((root, &side), &cell.client, "/", &names, &words);
+            let mut line = vec![plain_word.get_program().to_string_lossy().into_owned()];
+            line.extend(
+                plain_word
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned()),
+            );
+            let mut command = Command::new("env");
+            command.args(["--default-signal=INT", "script", "-qfec"]);
+            command.arg(line.join(" ")).arg("/dev/null");
+            for name in NAMES {
+                command.env_remove(name);
+            }
+            for (name, value) in &names {
+                command.env(name, value);
+            }
+            command.stdin(Stdio::piped());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut word = command.spawn().expect("the word starts under a terminal");
+            until("the client stands at its gate", CALL * 6, || {
+                side.dir.join("client-at-gate").exists()
+            });
+            let clients = || {
+                let entries = fs::read_dir("/proc").expect("the process table lists");
+                let lines = entries
+                    .flatten()
+                    .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok());
+                let named = |line: &Vec<u8>| line.windows(12).any(|part| part == b"/usr/bin/aws");
+                lines.filter(named).count()
+            };
+            let sleepers_ahead = clients();
+            let mut keys = word.stdin.take().expect("the terminal's keys");
+            let typed = keys.write_all(b"\x03").and_then(|()| keys.flush());
+            let cut = (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                word.try_wait().is_ok_and(|status| status.is_some())
+            });
+            drop(keys);
+            let clients_behind = clients();
+            let (at_once, left) = (paused(), cell.left());
+            std::thread::sleep(Duration::from_millis(500));
+            let later = paused();
+            mark(&side, "client-go", Some(""));
+            let shown = shown_within(&side, CALL * 2, |read| read.paused == Some(true));
+            let output = word.wait_with_output().expect("the word is reaped");
+            println!(
+                "cut: the interrupt character typed at the word's terminal while its client stood at \
+                 the gate: typed={} the word ended inside 1 s={cut} with {} and printed {:?}; the \
+                 document read paused={at_once:?} at once and {later:?} 500 ms on; entries under the \
+                 scratch: {left} (ahead of this word: {ended}); behind the client's go the document \
+                 read paused {shown:?} ms on; processes of the made client ahead of the key: \
+                 {sleepers_ahead}, behind it: {}",
+                typed.is_ok(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                clients_behind
+            );
+            gate(false);
+            if shown.is_some() {
+                let words = ["resume", CELL_DATA];
+                let back = cell.word((root, &side), &cell.client, "/", &names, &words);
+                println!("cut: the resume behind it: {}", back.line());
+            }
+        }
         halt.store(true, Ordering::SeqCst);
         front.join().expect("the front ends");
     });
@@ -13292,14 +13359,49 @@ fn raise_order(label: &str, root: &Path, side: &Side, limit: Duration) {
         }
     } else {
         let from = Instant::now();
-        let child = word(&data(root));
+        let by_terminal = std::env::var("TOD_RAISE_ACT_BY").is_ok_and(|by| by == "terminal");
+        let mut child = if by_terminal && mistake == "ended" {
+            let line = format!(
+                "{} status {}",
+                env!("CARGO_BIN_EXE_tod"),
+                data(root).display()
+            );
+            let mut command = Command::new("env");
+            command.args([
+                "--default-signal=INT",
+                "script",
+                "-qfec",
+                &line,
+                "/dev/null",
+            ]);
+            command.stdin(Stdio::piped());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            for name in NAMES {
+                command.env_remove(name);
+            }
+            command.spawn().expect("the word runs under a terminal")
+        } else {
+            word(&data(root))
+        };
         match mistake.as_str() {
             "ended" => {
                 std::thread::sleep(Duration::from_millis(act_ms));
                 let number = i32::try_from(knob("TOD_RAISE_ACT_SIGNAL", 15)).unwrap_or(15);
-                let sent = support::signal(child.id(), number);
+                let (sent, how) = if let Some(mut keys) = child.stdin.take() {
+                    let typed = keys.write_all(b"\x03").and_then(|()| keys.flush());
+                    std::thread::sleep(Duration::from_millis(500));
+                    (
+                        typed.is_ok(),
+                        "the interrupt character typed at its terminal".to_owned(),
+                    )
+                } else {
+                    (
+                        support::signal(child.id(), number),
+                        format!("signal {number}"),
+                    )
+                };
                 steps.push(format!(
-                    "`tod status <data>` by hand, signal {number} {act_ms} ms in sent={sent}: {}; cached {}; \
+                    "`tod status <data>` by hand, {how} {act_ms} ms in sent={sent}: {}; cached {}; \
                      layout {:?}; the files: {:?}",
                     said(child, from),
                     cached(),
