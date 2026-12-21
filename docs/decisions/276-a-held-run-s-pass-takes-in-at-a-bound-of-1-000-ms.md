@@ -63,7 +63,13 @@ A pass at the bound costs the take-in's port calls beside the relay's. Counted f
 in-memory adapters, with a page of 16 rows and the held run's own trigger pending in the source's page: a relayed
 read below the bound makes 7 calls, as before; a relayed read at the bound over one source where nothing is new
 makes 19, the cursor's commit and the second clock reading among them; each further source where nothing is new
-adds 6, and an arrival that the take-in stores and binds adds 10. So a held run adds at most one take-in for each
+adds 6, and an arrival that the take-in stores and binds adds 10. Derived by reading the code, and counted at one
+such event alone: each bound pending event with no correlation id in the page that the take-in visits adds 2 reads
+(its event row and its task row) to every take-in while it stays pending, at most one page of pending rows a source
+a take-in. The held run's own trigger is one such event, so for the same relayed read with no new arrival and no
+other work of the take-in the 19 stands as 17 + 2k at k = 1; an arrival that a take-in beside the run stores and
+binds adds to k while it stays pending, and a saved scan remainder, a renewal, a walk of open calls, a settlement or
+a retry changes the total. So a held run adds at most one take-in for each
 1,000 ms of store time, whatever the caller's step. Taking in at every pass of a held run would add those calls to
 every pass.
 
@@ -71,7 +77,8 @@ every pass.
 
 A host registers a cursor whose `stale_after_ms` stands above 1,000 ms plus three of its longest store times
 between two passes of a worker, seeking passes included, plus the longest time one pass spends inside its port
-calls. Three, since a waking pass takes nothing in and a pass that ends the run returns ahead of its take-in: a
+calls. Three, since a waking pass takes nothing in and a pass that ends the run by its top judgment (the deadline
+by the top reading, or a cancel or a lost lease that the renewal reports) returns ahead of its take-in: a
 seeking pass, the waking pass, a first running pass that ends the run, and the next seeking pass. Each further
 waking pass behind an unknown submit, at most two a wake, and each pass whose renewal the store refused adds one
 more step. Under the specification's C10 (a pass at least every 10,000 ms), with seeking passes at the same rate, a
@@ -110,6 +117,25 @@ take-in.
   holds the keys of the last take-in beside the run in place of those of the claiming pass's take-in. A caller that
   calls `take_lost` behind every pass reads every key.
 
+## The landed case that moves
+
+`acceptance::p5::stored_call_with_no_live_instance_of_its_limit_is_cancelled` of
+`crates/tod-kernel/tests/acceptance_p5_takeover.rs` (#288) changes the placement of the run's passes in three legs,
+"at its limit", "past its limit" and "at its limit inside the read", by the lead's ruling of 18 December, in a
+commit of its own. Every assertion keeps its bytes, and the diff of the file adds three lines.
+
+| Legs | Old placement | New placement | Reason |
+|---|---|---|---|
+| the three | the claiming pass at the dead holder's expiry plus 1 ms; the clock then moves to the job wait's deadline, 1 ms past it, or inside the waking read, up to 20,000 ms behind the claim's take-in | the claiming pass at the job wait's deadline less 1 ms, so the waking pass and the run's first pass stand at most 2 ms behind the claim's take-in and no take-in falls between the claim and the park | a running pass 1,000 ms or more behind the claim's take-in takes in, and its take-in settles the run's own job wait `TimedOut` ahead of the relay |
+
+On the old placement at seed 0 the case fails at its first such leg, at its assertion that the pass behind the
+relayed wake context ends `Parked`: that pass relays the peer's `RunTool`, refused `Unavailable` with no dispatch.
+The head's answer at the old timing is the case
+`held_run_s_own_job_wait_times_out_at_its_take_in_ahead_of_the_relay` of `acceptance_p5_loop.rs`: a held run's own
+job wait due at a running pass 1,000 ms or more behind the last take-in reads `TimedOut` behind that pass's take-in,
+the relayed wake context lists it `TimedOut` and no open wait, and the peer's next request, a park, is refused
+`IllegalTransition` and replied `Invalid`.
+
 ## The sentences this entry narrows
 
 Each landed entry and the specification's body keep their bytes; each sentence below holds with the change stated
@@ -133,6 +159,21 @@ beside it.
   count still to retry), and retry state for known completions. These survive passes; tallies and replies do not."
   The reading of the last take-in is one more item that survives. The same entry's "renewal and deadline checks
   happen in passes" gains the take-in beside a run.
+- `418-a-seeking-pass-claims-behind-each-chunk-of-its-take-in.md`: "With a peer that takes seconds a run, a backlog
+  stands unread in the spool." and "Derived from the code and not measured: while each pass finds a task claimable
+  behind its first chunk, a pass takes at most 30 deliveries of a source, so a source that receives more than 30
+  deliveries during each run grows its unread backlog." A seek that claims in its first round still takes at most
+  30 deliveries of a source. Derived from the code and not measured: a run held 1,000 ms of store time or more also
+  takes in at most one page a source at each bound where its passes run, so a take-in beside the run stores up to
+  one page a source of the deliveries that arrive during it as events, and the new ones count in `pending` and the
+  oldest pending age. `unread` keeps the deliveries that no take-in has read: those behind a run shorter than the
+  bound, behind the waking passes and a pass that ends the run, behind a take-in that fails, and beyond one page a
+  source a take-in. A source that receives more than that during each run grows its unread backlog.
+- `417-the-health-document-counts-the-spool-s-unread-deliveries.md`: "Under a seeking pass that claims behind each
+  chunk of its take-in, a pass with a task claimable takes at most 30 deliveries ahead of its claim, so with a peer
+  that takes seconds a run most of a backlog stands unread in the spool, where neither `pending` nor the age counts
+  it." The bullet above states what changes for a run held 1,000 ms or more. The measurement of entries 417 and 418
+  ran before this entry, and its counts are no reading of this entry's order.
 
 The sentence that the worker "does one bounded piece of work in a pass" (#72's decision 4 and
 `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`) stands: a pass at the bound makes one take-in
@@ -150,15 +191,16 @@ step function, and it leaves every other host of a worker unrepaired. (3) The ho
 worker's take-in beside a held run, which the specification allows: it needs no kernel line, but every host must
 carry the timer itself, and no kernel check holds the duty.
 
-The second reading of the clock keeps the specification's P5-END whole: a take-in that carries the store's time to
-the deadline is followed by no poll and no relay at or past it. A pass that takes nothing in makes no added port
-call.
+The second reading of the clock judges the deadline alone, and so keeps whole P5-END's rule that no request is
+relayed at or past the deadline: a take-in that carries the store's time to the deadline is followed by no poll and
+no relay at or past it. The renewal stays judged by the top reading, ahead of the take-in, and the take-in's own
+time lies under the run's lease (limit 2). A pass that takes nothing in makes no added port call.
 
 ## The limits that stay
 
 1. The bound holds for a pass, not for a host: a caller whose step is longer than 1,000 ms takes in once a step at
-   most, and not in a waking pass or in a pass that ends the run. At the slowest step the specification allows, the
-   cursor's check can be 30,000 ms old and more.
+   most, and not in a waking pass or in a pass that ends the run by its top judgment. At the slowest step the
+   specification allows, the cursor's check can be 30,000 ms old and more.
 2. A pass that blocks inside one port call, a model call or a dispatch among them, holds the take-in for that call's
    length; a second thread or a second worker covers it. The take-in's own time lies between the pass's judgments
    and its relay, under the run's lease, where before this entry the worker held no run while it took in; one

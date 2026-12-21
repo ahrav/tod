@@ -89,7 +89,7 @@ impl Fixture {
             fail_due: Mutex::new(None),
             show_claimable: Mutex::new(None),
             after_now: Mutex::new(None),
-            fail_nows: AtomicBool::new(false),
+            clock_down: AtomicBool::new(false),
             gets: AtomicUsize::new(0),
         });
         let own = rig.ports.worker();
@@ -404,7 +404,7 @@ struct Clocked {
     /// and returns the pre-update result.
     after_now: Mutex<Option<Timestamp>>,
     /// While set, each `now` call fails `Unavailable`.
-    fail_nows: AtomicBool,
+    clock_down: AtomicBool,
     /// The count of `get` calls since the last `now` call.
     gets: AtomicUsize,
 }
@@ -423,7 +423,7 @@ impl RecordStore for Clocked {
                 "an armed clock failure",
             ));
         }
-        if self.fail_nows.load(Ordering::SeqCst) {
+        if self.clock_down.load(Ordering::SeqCst) {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "an armed run of clock failures",
@@ -7470,6 +7470,7 @@ mod acceptance {
                     let (role, held) = holder(asking, task);
                     fx.play(seed, move |_| role.clone());
                     fresh(&fx);
+                    let version = cursor(&fx).version();
                     assert_eq!(fx.did(), PassKind::Claimed, "{asking}");
                     let (granted, mut kept) = (fx.now(), fx.now());
                     let leased = fx.rig.task(task).0.lease_holder;
@@ -7478,6 +7479,8 @@ mod acceptance {
                         Some(kept),
                         "{asking}: the claiming pass takes in"
                     );
+                    let moved = cursor(&fx).version();
+                    assert_eq!(moved, version + 1, "{asking}: the claiming pass's commit");
                     fx.at(fx.now() - START + step);
                     fresh(&fx);
                     assert_eq!(fx.did(), PassKind::Started, "{asking}");
@@ -7532,8 +7535,11 @@ mod acceptance {
                 let mut fx = Fixture::new(limits(200, renew + late, page), 0, &[]);
                 let task = fx.task("edges");
                 fx.play(seed, move |_| reader(Key::Task(task)));
+                let version = cursor(&fx).version();
                 assert_eq!(fx.did(), PassKind::Claimed);
                 assert_eq!(checked(&fx), Some(START), "the claiming pass takes in");
+                let moved = cursor(&fx).version();
+                assert_eq!(moved, version + 1, "the claiming pass's commit");
                 fx.at(TAKE_IN_MS);
                 let before = cursor(&fx);
                 assert_eq!(fx.did(), PassKind::Started);
@@ -7614,6 +7620,7 @@ mod acceptance {
                 let mut stream = Stream::new(seed, name);
                 let page = stream.between(2, 16);
                 let late = stream.between(1, 5_000);
+                let shift = stream.between(1, TAKE_IN_MS - 1);
                 let renew = LEASE_TERM_MS / 3;
                 let mut fx = Fixture::new(limits(200, renew + late, page), 0, &[]);
                 let task = fx.task("deadline");
@@ -7635,11 +7642,11 @@ mod acceptance {
                 fx.at(renew);
                 let clocked = fx.clocked.clone();
                 fx.store.before_commit(move || {
-                    clocked.fail_nows.store(true, Ordering::SeqCst);
+                    clocked.clock_down.store(true, Ordering::SeqCst);
                 });
                 fx.store.before_commit(|| {});
                 let pass = fx.pass();
-                fx.clocked.fail_nows.store(false, Ordering::SeqCst);
+                fx.clocked.clock_down.store(false, Ordering::SeqCst);
                 assert_eq!((pass.renewed, pass.did), (true, PassKind::Quiet));
                 assert_eq!(fx.polls(), polls, "a failed second reading polls nothing");
                 assert_eq!(fx.expiry(task), fx.now() + LEASE_TERM_MS, "renewed");
@@ -7650,6 +7657,26 @@ mod acceptance {
                 assert!(!pass.renewed, "the renewed lease stands");
                 assert_eq!(turn(pass.did, RequestKind::Read).refused, None);
                 assert_eq!(cursor(&fx), before, "the take-in's reading stands");
+
+                let moved = START + renew + TAKE_IN_MS + shift;
+                fx.at(renew + TAKE_IN_MS);
+                *locked(&fx.clocked.after_now) = Some(Timestamp::from_millis(moved));
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert_eq!(
+                    checked(&fx),
+                    Some(moved),
+                    "the take-in reads the moved clock"
+                );
+                fx.at(renew + 2 * TAKE_IN_MS);
+                let version = cursor(&fx).version();
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                let next = (cursor(&fx).version(), checked(&fx));
+                let at = Some(fx.now());
+                assert_eq!(
+                    next,
+                    (version + 1, at),
+                    "the bound runs from the top reading"
+                );
             }
 
             #[test]

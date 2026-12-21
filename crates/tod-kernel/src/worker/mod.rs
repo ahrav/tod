@@ -25,8 +25,6 @@ const SEEK_PAGES: usize = 4;
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
-/// A running pass takes in when at least `TAKE_IN_MS` of store time has elapsed since `taken_at` and `now` precedes
-/// the lease's renewal threshold.
 const TAKE_IN_MS: u64 = 1_000;
 
 /// The third unknown submit of one wake ends it.
@@ -293,16 +291,15 @@ impl Worker {
                 deadline,
                 ref mut rule,
             } => {
-                let did = 'pass: {
-                    if take_in_due(now, self.taken_at, lease) {
-                        self.taken_at = now;
-                        self.take_in();
-                        match self.kernel.now() {
-                            Ok(later) if later >= deadline => break 'pass Err(EndCause::Deadline),
-                            Ok(_) => {}
-                            Err(_) => break 'pass Ok(PassKind::Quiet),
-                        }
+                let did = if take_in_due(now, self.taken_at, lease) {
+                    self.taken_at = now;
+                    self.take_in();
+                    match self.kernel.now() {
+                        Ok(later) if later >= deadline => Err(EndCause::Deadline),
+                        Ok(_) => self.run(lease, run, rule),
+                        Err(_) => Ok(PassKind::Quiet),
                     }
+                } else {
                     self.run(lease, run, rule)
                 };
                 if did == Err(EndCause::Parked) {
