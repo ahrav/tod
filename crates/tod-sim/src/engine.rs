@@ -1571,7 +1571,9 @@ impl Engine for Run {
         let (started, slack) = match mark {
             PassMark::Start(due, lease, kept) => {
                 let at = self.world.store_time().as_millis();
-                let woken = kept.iter().filter_map(|&(task, token)| {
+                let page = self.core().scans.get(&slot).map(|scan| scan.1);
+                let older = page.map_or(0, |page| kept.len().saturating_sub(page));
+                let woken = kept.iter().skip(older).filter_map(|&(task, token)| {
                     let held = self.world.task(task)?;
                     let woken = held.state == TaskState::Pending && held.fencing_token == token;
                     let expiry = held.lease_expires_at.filter(|_| woken)?;

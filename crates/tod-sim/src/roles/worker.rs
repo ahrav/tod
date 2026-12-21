@@ -241,9 +241,6 @@ impl Role for Stepper {
             PassKind::Quiet => self.seeking,
         };
         if let (PassKind::Ended(EndCause::Parked), Some(held)) = (&pass.did, lease) {
-            if self.parked.len() == PAGE {
-                self.parked.remove(0);
-            }
             self.parked.push(held);
         }
         self.lease = match pass.did {
