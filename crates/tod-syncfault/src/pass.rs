@@ -470,6 +470,18 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             std::process::exit(i32::from(!done))
         }
+        ["places", store, dir, log, count] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let count: u64 = count.parse().expect("a count");
+            let from = next(&log);
+            match held(store, &dir) {
+                Ok(held) => places(&held, &dir, &log, from, count),
+                Err(error) => {
+                    line(&log, &format!("O\tERR\t{error}"));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["check", store, dir, log] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let store = match held(store, &dir) {
@@ -491,7 +503,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass road records|blobs|spool DIR LOG AHEAD | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass check records|blobs|spool DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass places records|blobs|spool DIR LOG COUNT | pass road records|blobs|spool DIR LOG AHEAD | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
@@ -563,4 +575,99 @@ fn numbered(log: &Path) -> Option<u64> {
         }
     });
     puts.max()
+}
+
+/// The first log under `dir` that holds a header.
+fn log_under(dir: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let found = if path.is_dir() {
+            log_under(&path)
+        } else {
+            let long = entry.metadata().is_ok_and(|found| found.len() >= 32);
+            (long && path.to_string_lossy().ends_with("-wal")).then_some(path)
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// `places` puts `count` times and, behind each put, compares the store's log with its bytes ahead of the put
+/// through `frames::places`. `PASS_SIZES` holds the blob payloads' lengths, taken in turn, and `PASS_BATCH`
+/// the count of payloads a put of the blob store carries. The log gets one line for each frame that stands
+/// where an earlier generation's frame held the same first eight bytes and page, and the output one line of
+/// counts.
+fn places(store: &Held, dir: &Path, log: &Path, from: u64, count: u64) -> ExitCode {
+    let sizes = std::env::var("PASS_SIZES").unwrap_or_default();
+    let mut sizes: Vec<usize> = sizes
+        .split(',')
+        .filter_map(|text| text.parse().ok())
+        .collect();
+    if sizes.is_empty() {
+        sizes.push(3_000);
+    }
+    let batch = sized_by("PASS_BATCH", 1) as u64;
+    let mut before = Vec::new();
+    let (mut oks, mut generations, mut frames, mut over, mut equal) = (0_u64, 0_u64, 0, 0, 0);
+    let (mut blocks, mut blocks_equal, mut sectors, mut sectors_equal) = (0, 0, 0, 0);
+    let mut held = 0;
+    for n in from..from + count {
+        let put = match store {
+            Held::Blobs(blobs) => {
+                let payloads: Vec<Vec<u8>> = (0..batch)
+                    .map(|at| {
+                        let seed = n * batch + at;
+                        sized(
+                            seed,
+                            sizes[usize::try_from(seed).unwrap_or(0) % sizes.len()],
+                        )
+                    })
+                    .collect();
+                let payloads: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+                let put = blobs.put_batch(CompartmentId::of(scope()), &payloads);
+                put.map(|_| ()).map_err(|error| format!("{error:?}"))
+            }
+            _ => store.put(n),
+        };
+        match put {
+            Ok(()) => oks += 1,
+            Err(error) => {
+                line(log, &format!("C\t{n}\tERR\t{error}"));
+                break;
+            }
+        }
+        let Some(after) = log_under(dir).and_then(|path| std::fs::read(path).ok()) else {
+            continue;
+        };
+        let Some(found) = crate::frames::places(&before, &after) else {
+            before = after;
+            continue;
+        };
+        generations += u64::from(found.restarted || before.is_empty());
+        frames += if found.restarted {
+            found.holds
+        } else {
+            found.holds.saturating_sub(held)
+        };
+        held = found.holds;
+        over += found.over;
+        equal += found.equal.len();
+        for (frame, page, commit, previous) in &found.equal {
+            line(
+                log,
+                &format!("T\t{n}\t{frame}\t{page}\t{commit}\t{previous}\t{generations}"),
+            );
+        }
+        blocks += found.blocks;
+        blocks_equal += found.blocks_equal;
+        sectors += found.sectors;
+        sectors_equal += found.sectors_equal;
+        before = after;
+    }
+    println!(
+        "PLACES\tputs={oks}\tgenerations={generations}\tframes={frames}\tover an earlier frame={over}\tequal={equal}\tblocks={blocks}\tblocks equal={blocks_equal}\tsectors={sectors}\tsectors equal={sectors_equal}"
+    );
+    ExitCode::SUCCESS
 }

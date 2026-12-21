@@ -319,3 +319,76 @@ pub fn twins(log: &Path) -> bool {
     println!("TWINS\tframes={}\ttwins={twins}", read.whole);
     true
 }
+
+/// What one write of a log laid over the bytes that stood at the same places ahead of it.
+#[derive(Default)]
+pub struct Places {
+    /// The header's salts differ from the salts ahead of the write: the write started the log anew.
+    pub restarted: bool,
+    /// The count of frames in the header's chain.
+    pub holds: usize,
+    /// Frames of the header's chain that stand where a whole frame of other salts stood.
+    pub over: usize,
+    /// Of those, each frame whose first eight bytes and page equal the earlier frame's: its number, its page
+    /// number, its commit mark, and whether the earlier frame's first salt is the header's less 1.
+    pub equal: Vec<(usize, u32, u32, bool)>,
+    /// Blocks of 4,096 bytes that the write changed and that stood whole ahead of it.
+    pub blocks: usize,
+    /// Of those, the blocks whose earlier bytes differ from the new bytes at bytes 8 to 23 of frames alone.
+    pub blocks_equal: usize,
+    /// The same two counts for sectors of 512 bytes.
+    pub sectors: usize,
+    pub sectors_equal: usize,
+}
+
+/// `places` compares a log's bytes ahead of a write (`before`) with its bytes behind it (`after`), place by
+/// place. A device that kept the earlier bytes of a place holds the frames that `equal` lists under an earlier
+/// generation's salts and checksum, with the first eight bytes and the page that the engine admitted.
+#[must_use]
+pub fn places(before: &[u8], after: &[u8]) -> Option<Places> {
+    let read = chain(after)?;
+    let frame = FRAME_HEADER + read.page;
+    let mut found = Places {
+        restarted: before.len() >= LOG_HEADER && before[16..24] != read.salts,
+        holds: read.holds,
+        ..Places::default()
+    };
+    for number in 1..=read.holds {
+        let at = LOG_HEADER + (number - 1) * frame;
+        let Some(earlier) = before.get(at..at + frame) else {
+            break;
+        };
+        if earlier[8..16] == read.salts {
+            continue;
+        }
+        found.over += 1;
+        let new = &after[at..at + frame];
+        if earlier[..8] == new[..8] && earlier[FRAME_HEADER..] == new[FRAME_HEADER..] {
+            let previous = big(earlier, 8).wrapping_add(1) == big(&read.salts, 0);
+            found
+                .equal
+                .push((number, big(new, 0), big(new, 4), previous));
+        }
+    }
+    let end = (LOG_HEADER + read.holds * frame)
+        .min(before.len())
+        .min(after.len());
+    let words = |at: usize| at >= LOG_HEADER && (8..24).contains(&((at - LOG_HEADER) % frame));
+    let count = |size: usize| {
+        let (mut changed, mut equal) = (0, 0);
+        for from in (0..end / size).map(|block| block * size) {
+            let (old, new) = (&before[from..from + size], &after[from..from + size]);
+            if old == new {
+                continue;
+            }
+            changed += 1;
+            let differ = old.iter().zip(new).enumerate();
+            let mut other = differ.filter(|(at, (a, b))| a != b && !words(from + at));
+            equal += usize::from(other.next().is_none());
+        }
+        (changed, equal)
+    };
+    (found.blocks, found.blocks_equal) = count(4_096);
+    (found.sectors, found.sectors_equal) = count(512);
+    Some(found)
+}
