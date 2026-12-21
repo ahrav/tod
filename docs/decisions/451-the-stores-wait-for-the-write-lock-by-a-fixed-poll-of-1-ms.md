@@ -66,28 +66,16 @@ No public item, port, statement, write or sync changes.
 
 ## A limit: a compile under a held lock
 
-The engine also sets the count to 0 at each checkpoint call and inside the compile of a `PRAGMA`, ahead of that
-compile's schema read. A compile of any other statement inherits the count from the last step. At zero the handler
-starts a new wait; at a positive count it uses the previous start time. When the handler gives up, SQLite sets the
-count to -1. Until the count resets, SQLite returns busy on a lock conflict without calling the handler or reading
-its clock.
+A compile alone waits under a held lock where a holder stands in the engine's exclusive locking mode and a new
+connection's first statement reads the schema. Under this change that compile waits the bound of 5 s from its own
+start. The engine sets the count to 0 at a handler's installation and behind each prepare. Where the handler gives
+up, it sets the count to -1 and answers busy with no call of the handler until the count is set to 0 again. So it
+passes the handler a count of 0 at that compile's first busy call, also right behind a compile that gave up. An
+outside measurement on the production files of #451 read the bound at 5,004 to 5,005 ms at the record store's open
+and at 5,004 ms at a compartment's first put.
 
-On an own connection of either store the first statement behind the installation is a `PRAGMA`: `synchronous` in the
-record store, and `mmap_size` and then `synchronous` in the blob store. The compile of `synchronous` reads the
-schema and waits under the handler from a count of 0. Behind it the connection holds the main file's shared lock for
-its life, so no connection takes the lock that blocks a read, and both stores refuse a file outside the write-ahead
-log.
-
-The probe of #451 read these rows, one run each. Beside a further connection that held the main file's exclusive
-lock for 200 ms, `SqliteStore::open` answered `Ok` in 206.1 ms; beside one that kept the lock, it answered `Failed`
-at the step `set synchronous to FULL` in 5,000.8 ms. The blob store's lazy open read 202.2 ms and 5,000.9 ms. On a
-rollback-journal file with two raw connections and `store::poll` at 300 ms, the first compile of a `SELECT` behind a
-`BEGIN IMMEDIATE` that gave up answered busy in 0.024 ms under an exclusive lock, and the same compile again in
-300.1 ms.
-
-Two changes would reach the limit: one that puts a statement other than a `PRAGMA` first on an own connection, and
-one that lets a store serve a rollback-journal file. The probe did not try a recovery of the index by another
-connection while a handle is open.
+A compile inside a step behind a peer's change of the schema stays a reading with no row: its wait would share the
+step's clock.
 
 ## What was weighed
 
