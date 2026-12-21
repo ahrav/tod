@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use retrieval_port::adapter::Transport;
 use tod_core::records::Timestamp;
 
-use crate::link::{Framed, Link, Mend, Reading, SLICE, Socket, Wait, whole, write_frame};
+use crate::link::{Framed, Link, Mend, Reading, SLICE, Sending, Socket, Wait, whole, write_frame};
 
 impl Socket {
     pub fn new(path: PathBuf, clock: Reading, wait: Wait, mend: Mend) -> Self {
@@ -18,6 +18,7 @@ impl Socket {
             clock,
             wait,
             mend,
+            sending: Sending::ByDeadline,
             link: Mutex::default(),
         }
     }
@@ -31,15 +32,22 @@ impl Socket {
         let left = until.as_millis().checked_sub(now)?;
         Some(Duration::from_millis(left.saturating_add(1)))
     }
-}
 
-impl Transport for Socket {
-    fn send(&self, frame: Vec<u8>) -> bool {
+    /// With `Some(until)`, each attempt sets the socket write timeout to the remaining milliseconds plus one,
+    /// counting `until` as inclusive. A failed write closes the connection before the second attempt.
+    fn written(&self, frame: &[u8], until: Option<Timestamp>) -> bool {
         let mut link = self.link();
         if self.mend == Mend::Fresh && link.unfinished() {
             link.close();
         }
         for _ in 0..2 {
+            let left = match until {
+                Some(until) => match self.left(until) {
+                    Some(left) => Some(left),
+                    None => return false,
+                },
+                None => None,
+            };
             if link.stream.is_none() {
                 link.pending.clear();
                 link.stream = UnixStream::connect(&self.path).ok();
@@ -47,12 +55,24 @@ impl Transport for Socket {
             let Some(stream) = link.stream.as_mut() else {
                 return false;
             };
-            if write_frame(stream, &frame).is_ok() {
+            let timed = stream.set_write_timeout(left).is_ok();
+            if timed && write_frame(stream, frame).is_ok() {
                 return true;
             }
             link.close();
         }
         false
+    }
+}
+
+impl Transport for Socket {
+    fn send(&self, frame: Vec<u8>) -> bool {
+        self.written(&frame, None)
+    }
+
+    fn send_by(&self, frame: Vec<u8>, until: Timestamp) -> bool {
+        let until = (self.sending == Sending::ByDeadline).then_some(until);
+        self.written(&frame, until)
     }
 
     fn receive(&self, until: Timestamp) -> Option<Vec<u8>> {

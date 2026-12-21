@@ -12,7 +12,9 @@ use tod_kernel::{GatherQuery, Gathered, KernelError, Retriever};
 use tod_store_sqlite::SqliteStore;
 
 use crate::desk::{Desk, list, wall, words};
-use crate::link::{Mend, Reading, Socket, Wait};
+use crate::hooked::Hooked;
+use crate::link::{Mend, Reading, Sending, Socket, Wait};
+use crate::relay::Relay;
 use crate::remote::Remote;
 use crate::routed::Routed;
 use crate::watched::Watched;
@@ -21,6 +23,8 @@ pub struct Scene {
     pub remote: Remote,
     pub desk: Desk,
     pub retriever: Retriever,
+    pub hook: Arc<Hooked>,
+    pub relay: Option<Relay>,
 }
 
 pub fn told(result: &Result<Gathered, KernelError>) -> String {
@@ -52,7 +56,8 @@ pub fn told(result: &Result<Gathered, KernelError>) -> String {
 pub fn query(text: &str, limit: usize, deadline_ms: u64, sources: &[&str]) -> GatherQuery {
     let named = |name: &&str| SourceName::new(name).expect("a source name");
     let sources = sources.iter().map(named).collect();
-    GatherQuery::new(text, limit, deadline_ms, sources, None, None).expect("a query of the kernel's form")
+    GatherQuery::new(text, limit, deadline_ms, sources, None, None)
+        .expect("a query of the kernel's form")
 }
 
 pub fn entry(identity: Identity, source: &str, key: &str, text: &str) -> Entry {
@@ -110,17 +115,43 @@ impl Scene {
         )
     }
 
+    /// `relayed` starts the relay program from the provider program's directory and connects the socket adapter to
+    /// `relay.sock`; with `Some(margin)` the adapter stands inside `Watched`.
+    pub fn relayed(
+        program: &Path,
+        dir: &Path,
+        people: &[Identity],
+        mend: Mend,
+        margin: Option<Duration>,
+        sending: Sending,
+    ) -> Self {
+        let relay = Relay::start(&program.with_file_name("relay"), dir);
+        let mut socket = Socket::new(relay.path.clone(), Arc::new(wall), Wait::Clock, mend);
+        socket.sending = sending;
+        let inner: Arc<dyn Retrieval> = Arc::new(Wired::new(socket, Flaw::None));
+        let port = match margin {
+            Some(margin) => Arc::new(Watched::new(inner, Arc::new(wall), margin)),
+            None => inner,
+        };
+        let mut scene = Self::over(program, dir, people, port);
+        scene.relay = Some(relay);
+        scene
+    }
+
     fn over(program: &Path, dir: &Path, people: &[Identity], port: Arc<dyn Retrieval>) -> Self {
         let remote = Remote::start(program, dir);
         let store = SqliteStore::create(&dir.join("store"), Arc::new(wall));
         let store = Arc::new(store.expect("the directory takes a store"));
         let desk = Desk::new(Some(store), people, 7);
-        let retriever = Retriever::new(Some(port), list());
+        let hook = Arc::new(Hooked::new(port));
+        let retriever = Retriever::new(Some(hook.clone()), list());
         retriever.enable();
         Self {
             remote,
             desk,
             retriever,
+            hook,
+            relay: None,
         }
     }
 

@@ -38,6 +38,13 @@ impl<T: Transport> Transport for Counted<T> {
         self.inner.send(frame)
     }
 
+    fn send_by(&self, frame: Vec<u8>, until: Timestamp) -> bool {
+        let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
+        awaited.insert(std::thread::current().id(), named(&frame, REPLY));
+        drop(awaited);
+        self.inner.send_by(frame, until)
+    }
+
     fn receive(&self, until: Timestamp) -> Option<Vec<u8>> {
         let frame = self.inner.receive(until)?;
         let awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);

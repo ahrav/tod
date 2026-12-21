@@ -15,11 +15,21 @@ use crate::control::{
 use crate::link::write_frame;
 use crate::served::read_frame;
 
+pub struct Hand(Mutex<UnixStream>);
+
 pub struct Remote {
     pub dir: PathBuf,
     program: PathBuf,
     child: Child,
-    control: Mutex<UnixStream>,
+    hand: Hand,
+}
+
+impl std::ops::Deref for Remote {
+    type Target = Hand;
+
+    fn deref(&self) -> &Hand {
+        &self.hand
+    }
 }
 
 pub(crate) fn started(program: &Path, dir: &Path, control: &str) -> (Child, UnixStream) {
@@ -44,7 +54,7 @@ impl Remote {
             dir: dir.to_owned(),
             program: program.to_owned(),
             child,
-            control: Mutex::new(control),
+            hand: Hand(Mutex::new(control)),
         }
     }
 
@@ -59,11 +69,18 @@ impl Remote {
     pub fn again(&mut self) {
         let _ = self.child.wait();
         let (child, control) = started(&self.program, &self.dir, "control.sock");
-        (self.child, self.control) = (child, Mutex::new(control));
+        (self.child, self.hand) = (child, Hand(Mutex::new(control)));
+    }
+}
+
+impl Hand {
+    pub fn open(dir: &Path) -> Self {
+        let control = UnixStream::connect(dir.join("control.sock"));
+        Self(Mutex::new(control.expect("the provider's control socket")))
     }
 
     fn ask(&self, out: Out) -> Option<Vec<u8>> {
-        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut control = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         write_frame(&mut *control, &out.0).ok()?;
         let reply = read_frame(&mut *control)?;
         (reply.first() == Some(&0)).then(|| reply[1..].to_vec())
@@ -147,7 +164,7 @@ impl Remote {
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        let _ = self.ask(Out::tag(QUIT));
+        let _ = self.hand.ask(Out::tag(QUIT));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

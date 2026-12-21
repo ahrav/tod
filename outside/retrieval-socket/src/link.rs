@@ -57,6 +57,12 @@ pub enum Mend {
     Fresh,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sending {
+    ByDeadline,
+    Unbounded,
+}
+
 #[derive(Default)]
 pub(crate) struct Link {
     pub(crate) stream: Option<UnixStream>,
@@ -88,5 +94,6 @@ pub struct Socket {
     pub clock: Reading,
     pub wait: Wait,
     pub mend: Mend,
+    pub sending: Sending,
     pub(crate) link: Mutex<Link>,
 }

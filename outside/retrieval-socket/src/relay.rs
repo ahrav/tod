@@ -57,7 +57,10 @@ fn pieces(stream: &mut UnixStream, bytes: &[u8], at: usize, pause: Duration) -> 
 
 /// `value` holds a byte count in its low 16 bits and milliseconds above them.
 const fn halves(value: u64) -> (usize, Duration) {
-    ((value & 0xffff) as usize, Duration::from_millis(value >> 16))
+    (
+        (value & 0xffff) as usize,
+        Duration::from_millis(value >> 16),
+    )
 }
 
 pub fn pump(shared: &Relayed, mut down: UnixStream, provider: &Path) {
@@ -152,10 +155,20 @@ pub fn control(shared: &Relayed, mut stream: UnixStream) {
     }
 }
 
+pub struct Knob(Mutex<UnixStream>);
+
 pub struct Relay {
     pub path: PathBuf,
     child: Child,
-    control: Mutex<UnixStream>,
+    knob: Knob,
+}
+
+impl std::ops::Deref for Relay {
+    type Target = Knob;
+
+    fn deref(&self) -> &Knob {
+        &self.knob
+    }
 }
 
 impl Relay {
@@ -164,12 +177,19 @@ impl Relay {
         Self {
             path: dir.join("relay.sock"),
             child,
-            control: Mutex::new(control),
+            knob: Knob(Mutex::new(control)),
         }
+    }
+}
+
+impl Knob {
+    pub fn open(dir: &Path) -> Self {
+        let control = UnixStream::connect(dir.join("relay-control.sock"));
+        Self(Mutex::new(control.expect("the relay's control socket")))
     }
 
     fn tell(&self, out: Out) {
-        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut control = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let told = write_frame(&mut *control, &out.0).ok();
         let heard = told.and_then(|()| read_frame(&mut *control));
         assert_eq!(heard, Some(vec![0]), "the relay takes a control");

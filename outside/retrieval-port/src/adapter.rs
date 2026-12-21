@@ -13,6 +13,12 @@ use crate::frames::{BIND, In, Out, REPLY};
 pub trait Transport: Send + Sync {
     fn send(&self, frame: Vec<u8>) -> bool;
 
+    /// The provided body ignores `until` and calls `send`; a transport whose write can block overrides it.
+    fn send_by(&self, frame: Vec<u8>, until: Timestamp) -> bool {
+        let _ = until;
+        self.send(frame)
+    }
+
     /// `receive` returns the next frame, or `None` once the clock reads past `until` with no frame.
     fn receive(&self, until: Timestamp) -> Option<Vec<u8>>;
 }
@@ -39,7 +45,7 @@ impl<T: Transport> Wired<T> {
     }
 
     pub(crate) fn awaited(&self, call: &Call, tag: u8, frame: Vec<u8>) -> Option<Vec<u8>> {
-        if !self.transport.send(frame) {
+        if !self.transport.send_by(frame, call.deadline) {
             return None;
         }
         loop {
