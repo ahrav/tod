@@ -243,9 +243,11 @@ mod conformance {
 
     mod connector {
         use tod_core::ports::connector::{
-            Connector, Fault, InMemoryConnector, Read, Stage, Window, conformance,
+            Connector, Cover, Fault, Freshness, InMemoryConnector, Read, Revision, Stage, Window,
+            conformance,
         };
         use tod_core::records::{ConnectorName, Locator, Timestamp};
+        use tod_core::retention::Content;
 
         const fn at(millis: u64) -> Timestamp {
             Timestamp::from_millis(millis)
@@ -288,6 +290,7 @@ mod conformance {
                 let connector = scripted();
                 connector.set_clock(at(1_000));
                 connector.hold(locator("r"), at(400), b"a".to_vec());
+                connector.hold(locator("s"), at(300), b"b".to_vec());
                 if let Some(fault) = fault {
                     connector.fail(fault);
                 }
@@ -318,45 +321,75 @@ mod conformance {
                 );
             }
             let connector = scripted();
-            let revision = |connector: &InMemoryConnector| {
-                let answer = connector.read(&read("r", None));
+            let revision = |name: &str| {
+                let answer = connector.read(&read(name, None));
                 answer
                     .revision()
                     .map(|revision| revision.as_str().to_owned())
             };
+            let message = "a resource never held states the count 0";
+            assert_eq!(revision("q").as_deref(), Some("scripted@0"), "{message}");
             connector.hold(locator("r"), at(10), b"a".to_vec());
-            let once = revision(&connector);
-            assert_eq!(
-                once.as_deref(),
-                Some("scripted@1"),
-                "the revision holds the count of holds"
-            );
-            assert_eq!(revision(&connector), once, "a read moves no revision");
+            let once = revision("r");
+            let message = "the revision holds the count of holds";
+            assert_eq!(once.as_deref(), Some("scripted@1"), "{message}");
+            assert_eq!(revision("r"), once, "a read moves no revision");
             connector.hold(locator("s"), at(10), b"b".to_vec());
             let message = "a hold for another resource moves no revision";
-            assert_eq!(revision(&connector), once, "{message}");
+            assert_eq!(revision("r"), once, "{message}");
             connector.hold(locator("r"), at(5), b"c".to_vec());
             let message = "one more hold states another revision";
+            assert_eq!(revision("r").as_deref(), Some("scripted@2"), "{message}");
+            let connector = scripted();
+            for (time, text) in [(20, "a"), (30, "d"), (20, "b"), (25, "c")] {
+                connector.hold(locator("r"), at(time), text.as_bytes().to_vec());
+            }
+            connector.fail(Fault::InPart);
+            let readings = |window| {
+                let answer = connector.read(&read("r", window));
+                (answer.cover(), answer.window(), answer.content().cloned())
+            };
+            let part = Cover::Part(Freshness::Unstated);
+            let held = |text: &[u8]| Some(Content::new(text.to_vec()));
+            let half = (part, Window::new(at(10), at(26)), held(b"abc"));
+            let message = "in part, a read states the first half of its window, rounded up";
+            assert_eq!(readings(Some((10, 41))), half, "{message}");
+            let message = "in part, a window of one millisecond is stated whole";
             assert_eq!(
-                revision(&connector).as_deref(),
-                Some("scripted@2"),
+                readings(Some((20, 21))).1,
+                Window::new(at(20), at(21)),
+                "{message}"
+            );
+            let message = "in part, a read with no window holds every point and states none";
+            assert_eq!(readings(None), (part, None, held(b"abcd")), "{message}");
+            let connector = scripted();
+            connector.hold(locator("r"), at(20), b"a".to_vec());
+            connector.hold(locator("r"), at(10), b"b".to_vec());
+            connector.fail(Fault::Lag);
+            let behind = connector.read(&read("r", None));
+            let stated = (behind.revision().map(Revision::as_str), behind.content());
+            let message = "a lag states the revision and the content before the last hold";
+            assert_eq!(
+                stated,
+                (Some("scripted@1"), held(b"a").as_ref()),
                 "{message}"
             );
             let (one, other) = (scripted(), scripted());
             assert!(other.reads().is_empty(), "a new connector's log is empty");
             other.hold(locator("r"), at(10), b"a".to_vec());
             let before = other.read(&read("r", None));
+            let (windowed, plain) = (read("r", Some((5, 6))), read("r", None));
+            let _ = one.read(&windowed);
             one.hold(locator("r"), at(20), b"z".to_vec());
             one.set_clock(at(9_000));
             one.fail(Fault::Denied);
+            let _ = one.read(&plain);
+            let message = "a control call keeps the connector's own log";
+            assert_eq!(one.reads(), [windowed, plain.clone()], "{message}");
             let message = "a control call on one connector changes no answer of another";
-            assert_eq!(other.read(&read("r", None)), before, "{message}");
+            assert_eq!(other.read(&plain), before, "{message}");
             let message = "a control call on one connector changes no log of another";
-            assert_eq!(
-                other.reads(),
-                [read("r", None), read("r", None)],
-                "{message}"
-            );
+            assert_eq!(other.reads(), [plain.clone(), plain], "{message}");
         }
     }
 

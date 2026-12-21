@@ -50,6 +50,7 @@ This entry adds to "Port traits are synchronous and object-safe"
 (`6-port-traits-are-synchronous-and-object-safe.md`). Its sentence "A method returns its value or a `PortError`"
 names `Clock::now` and `Entropy::next_u128` as the two methods that return their value alone; `Connector::read` is
 a third, since its five ends are values and a `PortError`'s free text could carry a source's text into a store.
+Like those two, `read` is `#[must_use]`, since an answer dropped unread drops a denial or an outage.
 
 ## The request and the values
 
@@ -130,11 +131,14 @@ choices that section 2.4 of the companion leaves to this ticket:
 
 `conformance(connector, stage, run)` stands in the port's file with no `cfg`. `stage` takes one `Stage`: a point (a
 resource, a time and bytes), a clock time, or a fault. `run` varies the suite's resource texts and its token. The
-suite stages a clock time above 0 first, and its first row reads it: the answer to a held resource states the
-reference asked and the time staged, as rule 2 asks of every adapter. The rows run in the order S1, S3, S2, S4 to S8
+suite stages a clock time above 0 first, and three rows read it: the answers of S1, S6 and S7 state the reference
+asked and the time staged, as rule 2 asks of every adapter. The rows run in the order S1, S3, S2, S4 to S8
 over one connector value, since a later fault replaces the one held, and S3 runs ahead of S2 so that the adapter
-that ignores the window meets its own sentence first. Each assertion's rule is one constant sentence that stands
-whole in its message; S3 and S5 hold two assertions, and the wrong adapters for them meet the first.
+that ignores the window meets its own sentence first. S3 stages its points out of time order, so a connector that
+joins points in hold order fails it, and S5 holds its later point at the earlier time, so a connector that drops the
+latest point in time in place of the last hold fails it. Each assertion's rule is one constant sentence that stands
+whole in its message. S3, S4 and S5 hold two assertions, and the wrong adapters for them meet the first; S4's
+second reads rule 5 for every adapter: a part holds the points inside its stated window alone.
 
 This entry adds to "A wrong adapter controls each of fourteen port suites"
 (`117-a-wrong-adapter-controls-each-of-fourteen-port-suites.md`): fifteen port suites now hold a control. That entry

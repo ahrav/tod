@@ -193,6 +193,7 @@ pub trait Connector: Send + Sync {
     /// 4. An answer under `Denied` or `Unavailable` carries the reference and the observation time alone.
     /// 5. A connector that knows its view was behind states `Behind`.
     /// 6. The reference identifies the resource asked, and the revision identifies the source's state.
+    #[must_use]
     fn read(&self, read: &Read) -> Answer;
 }
 
@@ -224,23 +225,17 @@ pub struct InMemoryConnector {
 
 #[derive(Debug)]
 struct Script {
-    held: BTreeMap<Locator, Held>,
+    points: BTreeMap<Locator, Vec<(Timestamp, usize, Vec<u8>)>>,
     clock: Timestamp,
     fault: Option<Fault>,
     reads: Vec<Read>,
-}
-
-#[derive(Debug, Default)]
-struct Held {
-    points: Vec<(Timestamp, u64, Vec<u8>)>,
-    holds: u64,
 }
 
 impl InMemoryConnector {
     #[must_use]
     pub const fn new(name: ConnectorName) -> Self {
         let script = Script {
-            held: BTreeMap::new(),
+            points: BTreeMap::new(),
             clock: Timestamp::from_millis(0),
             fault: None,
             reads: Vec::new(),
@@ -253,10 +248,12 @@ impl InMemoryConnector {
 
     pub fn hold(&self, resource: Locator, at: Timestamp, bytes: Vec<u8>) {
         let mut script = self.lock();
-        let held = script.held.entry(resource).or_default();
-        held.holds += 1;
-        let place = held.points.partition_point(|(time, _, _)| *time <= at);
-        held.points.insert(place, (at, held.holds, bytes));
+        let points = script.points.entry(resource).or_default();
+        let (place, ordinal) = (
+            points.partition_point(|(time, _, _)| *time <= at),
+            points.len() + 1,
+        );
+        points.insert(place, (at, ordinal, bytes));
     }
 
     pub fn set_clock(&self, at: Timestamp) {
@@ -276,8 +273,8 @@ impl InMemoryConnector {
         self.script.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn revision(&self, holds: u64) -> Revision {
-        let text = format!("{}@{holds}", self.name.as_str());
+    fn revision(&self, count: usize) -> Revision {
+        let text = format!("{}@{count}", self.name.as_str());
         Revision::new(&text).expect("a name of at most 64 bytes, `@` and a count fit 256 bytes")
     }
 }
@@ -291,24 +288,26 @@ impl Connector for InMemoryConnector {
         let mut script = self.lock();
         script.reads.push(read.clone());
         let (reference, observed) = (read.resource.clone(), script.clock);
-        let held = script.held.get(&read.resource);
-        let holds = held.map_or(0, |held| held.holds);
+        let points = script
+            .points
+            .get(&read.resource)
+            .map_or(&[][..], Vec::as_slice);
+        let count = points.len();
         let (part, freshness, through) = match script.fault {
             Some(Fault::Denied) => return Answer::denied(reference, observed),
             Some(Fault::Down) => return Answer::unavailable(reference, observed),
-            Some(Fault::InPart) => (true, Freshness::Unstated, holds),
-            Some(Fault::Lag) => (false, Freshness::Behind, holds.saturating_sub(1)),
-            None => (false, Freshness::Unstated, holds),
+            Some(Fault::InPart) => (true, Freshness::Unstated, count),
+            Some(Fault::Lag) => (false, Freshness::Behind, count.saturating_sub(1)),
+            None => (false, Freshness::Unstated, count),
         };
         let window = read
             .window
             .map(|asked| if part { first_half(asked) } else { asked });
-        let points = held.map_or(&[][..], |held| held.points.as_slice());
         let inside =
             |at: Timestamp| window.is_none_or(|window| window.from <= at && at < window.to);
         let bytes = points
             .iter()
-            .filter(|(at, hold, _)| *hold <= through && inside(*at))
+            .filter(|(at, ordinal, _)| *ordinal <= through && inside(*at))
             .flat_map(|(_, _, bytes)| bytes.iter().copied())
             .collect();
         let build = if part { Answer::part } else { Answer::whole };
@@ -336,11 +335,10 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         |texts: &[&str]| Content::new(texts.iter().flat_map(|text| bytes(text)).collect());
     let window = |from, to| Window::new(at(from), at(to)).expect("from lies before to");
     let point = |name: &str, time: u64, text: &str| {
-        let (resource, at, bytes) = (resource(name), at(time), bytes(text));
         stage(Stage::Point {
-            resource,
-            at,
-            bytes,
+            resource: resource(name),
+            at: at(time),
+            bytes: bytes(text),
         });
     };
     let ask = |name: &str, window| {
@@ -349,7 +347,10 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
             window,
         })
     };
-    let (whole, clock) = (Cover::Whole(Freshness::Unstated), at(1_000 + run));
+    let (whole, clock) = (
+        Cover::Whole(Freshness::Unstated),
+        at(run.saturating_add(1_000)),
+    );
     stage(Stage::Clock(clock));
     point("held", 10, "a");
     let held = ask("held", None);
@@ -364,7 +365,7 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         "a held resource reads back whole with its content under the reference asked and the time staged"
     );
     let asked = window(100, 200);
-    for (time, text) in [(200, "d"), (100, "b"), (199, "c"), (99, "a")] {
+    for (time, text) in [(200, "d"), (199, "c"), (100, "b"), (99, "a")] {
         point("edges", time, text);
     }
     let edges = ask("edges", Some(asked));
@@ -390,8 +391,16 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
     let inside = part.window().is_some_and(|stated| asked.holds(&stated));
     let message = "a source in part answers part with a stated window inside the one asked";
     assert!(parts.contains(&part.cover()) && inside, "{message}");
-    point("lagged", 10, "first");
-    point("lagged", 20, "second");
+    let stated = part.window().unwrap_or(asked);
+    let within: Vec<&str> = [(100, "b"), (199, "c")]
+        .into_iter()
+        .filter(|&(time, _)| stated.holds(&window(time, time + 1)))
+        .map(|(_, text)| text)
+        .collect();
+    let message = "a part holds the points inside its stated window alone";
+    assert_eq!(part.content(), Some(&content(&within)), "{message}");
+    point("lagged", 20, "first");
+    point("lagged", 10, "second");
     stage(Stage::Fault(Fault::Lag));
     let lagged = ask("lagged", Some(window(10, 21)));
     let message = "a stated lag answers whole and behind";
@@ -413,12 +422,15 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         stage(Stage::Fault(fault));
         let ended = ask("edges", Some(asked));
         let readings = (
+            ended.reference(),
+            ended.observed(),
             ended.cover(),
             ended.window(),
             ended.revision(),
             ended.content(),
         );
-        assert_eq!(readings, (cover, None, None, None), "{message}");
+        let expected = (&resource("edges"), clock, cover, None, None, None);
+        assert_eq!(readings, expected, "{message}");
     }
     for answer in [held, edges, empty, part, lagged] {
         let revision = answer.revision().map_or("", Revision::as_str);
