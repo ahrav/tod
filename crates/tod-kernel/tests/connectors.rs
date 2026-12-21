@@ -312,7 +312,6 @@ fn a_lost_lease_ends_the_read_with_no_call() {
     }
 }
 
-#[test]
 fn a_leased_task_that_lacks_exposed_ends_the_read_with_no_call() {
     for read_private in [false, true] {
         let mut world = World::new();
@@ -362,6 +361,7 @@ fn a_leased_task_that_lacks_exposed_ends_the_read_with_no_call() {
 
 #[test]
 fn a_host_refusal_makes_no_call() {
+    a_leased_task_that_lacks_exposed_ends_the_read_with_no_call();
     let world = World::new();
     let rig = &world.rig;
     let read = windowed(RESOURCE);
@@ -608,6 +608,7 @@ fn the_ninth_answer_of_a_resource_is_returned_and_not_kept() {
         let (task, _) = world.rig.task(world.lease.task);
         let stored = [(task.compartment, first.clone())];
         for count in 1..=8 {
+            let owed = world.owed();
             let writes = world.read(&connectors, &world.connection, &read);
             assert_eq!(
                 writes.puts, stored,
@@ -616,17 +617,11 @@ fn the_ninth_answer_of_a_resource_is_returned_and_not_kept() {
             let (cover, _, kept, _) = parts(writes.reading);
             let shown = Cover::Whole(Freshness::Unstated);
             assert_eq!(cover, shown, "{declaration:?}: read {count}");
-            let notes = writes.applied.iter().flat_map(Transaction::puts);
-            let notes = notes.filter_map(|put| match put.record() {
-                Record::Note(note) => Some((note.id, put.expect())),
-                _ => None,
-            });
             let kept = kept.expect("a free position keeps the answer");
-            let once = [(kept, Expect::Absent)];
             assert_eq!(
-                notes.collect::<Vec<_>>(),
-                once,
-                "{declaration:?}: read {count} puts its note once"
+                writes.applied,
+                [owed, vec![world.kept(kept, &first)]].concat(),
+                "{declaration:?}: read {count} commits its fenced note with the connection as its sole source"
             );
             ids.push(kept);
         }
@@ -634,9 +629,25 @@ fn the_ninth_answer_of_a_resource_is_returned_and_not_kept() {
             world.owed().is_empty(),
             "the gate owes no fact ahead of the ninth read"
         );
+        let suffix = b"ninth";
+        connector.hold(read.resource.clone(), at(FROM + 200), suffix.to_vec());
         let writes = world.read(&connectors, &world.connection, &read);
+        assert_eq!(connector.reads(), vec![read.clone(); 9]);
         let (puts, applied) = (writes.puts.len(), writes.applied.len());
-        let (cover, _, kept, withheld) = parts(writes.reading);
+        let Ok(Reading::Answered {
+            held,
+            kept,
+            withheld,
+        }) = writes.reading
+        else {
+            panic!("the ninth read returns the connector's answer");
+        };
+        let latest = [lines, suffix].concat();
+        assert_eq!(held.length(), Some(latest.len()));
+        assert_eq!(held.revision().map(Revision::as_str), Some("scripted@2"));
+        let expected = withheld_at_ninth.map_or(Ok(latest.as_slice()), Err);
+        assert_eq!(held.bytes(Use::Keep), Some(expected));
+        let cover = held.cover();
         let ninth = (cover, kept, withheld, puts, applied);
         let returned = (
             Cover::Whole(Freshness::Unstated),
@@ -672,6 +683,7 @@ fn the_ninth_answer_of_a_resource_is_returned_and_not_kept() {
 
 #[test]
 fn a_durable_read_keeps_the_answer_whole() {
+    an_answer_that_states_no_revision_is_kept_under_the_word_none();
     let world = World::new();
     world.rig.ports.clock().set(at(START + 7));
     world.rig.observer().set(at(START + 9));
@@ -966,7 +978,6 @@ impl Connector for Stating {
     }
 }
 
-#[test]
 fn an_answer_that_states_no_revision_is_kept_under_the_word_none() {
     let world = World::new();
     let asked = Read {
