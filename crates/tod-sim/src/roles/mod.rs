@@ -15,7 +15,7 @@ use tod_core::records::{
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::{Stage, Verb, Window};
+use crate::ports::{Found, Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
@@ -257,6 +257,39 @@ pub fn fenced<T>(
         ctx.drop_lease();
     }
     Some(result)
+}
+
+/// # Errors
+///
+/// `found` returns `answer.found` when the state at the call's last new read gives an answer different from
+/// `answer`.
+pub(crate) fn found(ctx: &SlotContext, answer: Found) -> Result<(), Failure> {
+    match ctx.found() {
+        Some(fresh) if fresh != Some(answer) => Err(Failure {
+            id: FailureId::Clause("answer.found".to_owned()),
+            detail: format!(
+                "{answer:?}, where the state at the call's last new read gives {fresh:?}"
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// # Errors
+///
+/// `settled` propagates `answer.found` for a dispatch that reports a settled state, treating `OutcomeUnknown`
+/// as `OperationState::Unknown`.
+pub(crate) fn settled(
+    ctx: &SlotContext,
+    sent: Option<&Result<OperationState, KernelError>>,
+) -> Result<(), Failure> {
+    match sent {
+        Some(Ok(state)) => found(ctx, Found::Settled(*state)),
+        Some(Err(KernelError::OutcomeUnknown)) => {
+            found(ctx, Found::Settled(OperationState::Unknown))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn step_verb(step: &Step) -> Verb {
