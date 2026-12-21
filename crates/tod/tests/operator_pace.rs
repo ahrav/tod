@@ -486,12 +486,16 @@ impl Drop for Unit {
 
 impl Unit {
     fn service(hint: &str, settings: &[String], root: &Path, side: &Side) -> Self {
+        let exe = std::env::current_exe().expect("the test binary's path");
+        Self::service_of(&exe, hint, settings, root, side)
+    }
+
+    fn service_of(exe: &Path, hint: &str, settings: &[String], root: &Path, side: &Side) -> Self {
         let name = format!(
             "tod-walk-{}-{hint}-{}.service",
             std::process::id(),
             now_ms()
         );
-        let exe = std::env::current_exe().expect("the test binary's path");
         let mut command = Command::new("systemd-run");
         command.args(["--user", "--quiet", "--no-block", "-p", "Type=exec"]);
         command.arg(format!("--unit={name}"));
@@ -14640,6 +14644,537 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         }
         fs::rename(&retired, data(root)).expect("the retired data is laid back");
     }
+    case.finish();
+    held.finish();
+}
+
+fn word_of(binary: &Path, word: &str, dir: &Path, shown: &str) -> String {
+    let mut command = Command::new(binary);
+    command.arg(word).arg(dir).stdin(Stdio::null());
+    for name in NAMES {
+        command.env_remove(name);
+    }
+    let from = Instant::now();
+    let output = command.output().expect("the word runs");
+    let ms = from.elapsed().as_millis();
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr).replace(shown, "<root>");
+    let line = |start: &str| {
+        let found = out.lines().find(|line| line.starts_with(start));
+        found.map_or_else(|| "-".to_owned(), |line| line.chars().take(160).collect())
+    };
+    format!(
+        "{} in {ms} ms; lines on standard output: {}; {:?}; {:?}; standard error: {:?}",
+        output.status,
+        out.lines().count(),
+        line("source="),
+        line("spool "),
+        err.trim_end()
+    )
+}
+
+fn unit_up(unit: &Unit, root: &Path, limit: Duration) -> Option<u64> {
+    let health = root.join("var/tod/health.json");
+    let from = Instant::now();
+    while from.elapsed() < limit {
+        let main = unit.show().get("MainPID").cloned().unwrap_or_default();
+        let text = fs::read_to_string(&health).unwrap_or_default();
+        let line: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let ours = main != "0" && line["pid"].as_u64().map(|pid| pid.to_string()) == Some(main);
+        if ours && line["status"].as_str() == Some("healthy") {
+            return Some(now_ms());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+fn counted_by(root: &Path, groups: &[&[String]]) -> Option<(usize, Vec<[usize; 4]>)> {
+    let read = || {
+        let opened = stores::open_on(&data(root), tod::load::host_clock()).ok()?;
+        let mut group_of: BTreeMap<&str, usize> = BTreeMap::new();
+        for (index, group) in groups.iter().enumerate() {
+            group_of.extend(group.iter().map(|id| (id.as_str(), index)));
+        }
+        let events = support::events(&opened.records);
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut counts = vec![[0_usize; 4]; groups.len()];
+        for event in &events {
+            let key = event.delivery_id.key().as_str();
+            let Some(group) = group_of.get(key) else {
+                continue;
+            };
+            let times = seen.entry(key).or_default();
+            *times += 1;
+            let count = &mut counts[*group];
+            count[0] += usize::from(*times == 1);
+            count[1] += usize::from(event.status == EventStatus::Handled);
+            let stored = opened.blobs.get(event.compartment, &event.payload_hash);
+            count[2] += usize::from(matches!(stored, Ok(Some(_))));
+            count[3] += usize::from(*times == 2);
+        }
+        Some((events.len(), counts))
+    };
+    std::panic::catch_unwind(read).ok().flatten()
+}
+
+fn phases_told(label: &str, looks: &[Look], began: u64, marks: &[(&str, u64)], terms: Terms) {
+    let on: Vec<Vec<&'static str>> = (0..looks.len()).map(|at| shows(looks, at, terms)).collect();
+    let phase = |at: u64| {
+        let found = marks.iter().rposition(|(_, from)| at >= *from);
+        found.unwrap_or(0)
+    };
+    let mut counts = vec![0_usize; marks.len()];
+    for look in looks {
+        counts[phase(look.at)] += 1;
+    }
+    let named = marks.iter().zip(&counts);
+    let named: Vec<String> = named
+        .map(|((name, from), count)| {
+            format!(
+                "{name} from {:.1} s: {count} looks",
+                (*from as f64 - began as f64) / 1_000.0
+            )
+        })
+        .collect();
+    println!("{label}: watch: the phases: {named:#?}");
+    for rule in RULES {
+        let mut by = vec![0_usize; marks.len()];
+        for (look, on) in looks.iter().zip(&on) {
+            by[phase(look.at)] += usize::from(on.contains(&rule));
+        }
+        if by.iter().any(|count| *count > 0) {
+            println!("{label}: watch: rule={rule} looks_on_by_phase={by:?}");
+        }
+    }
+    let mut last: Option<&Vec<&'static str>> = None;
+    for (look, on) in looks.iter().zip(&on) {
+        if last.is_none_or(|last| last != on) {
+            println!(
+                "{label}: watch: t={:.1} s phase={} on={on:?} {}",
+                (look.at as f64 - began as f64) / 1_000.0,
+                marks[phase(look.at)].0,
+                look.line(began)
+            );
+        }
+        last = Some(on);
+    }
+}
+
+fn document_line(side: &Side) -> String {
+    health_through(side).map_or_else(|error| error, |read| read.line())
+}
+
+fn sender_by_the_clock(
+    side: &Side,
+    each_ms: u64,
+    sent: &Mutex<Vec<(String, u64)>>,
+    halt: &AtomicBool,
+) -> Fed {
+    let (began, mut fed) = (now_ms(), Fed::default());
+    for nth in 0_u64.. {
+        let due = began + nth * each_ms;
+        while now_ms() < due && !halt.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if halt.load(Ordering::SeqCst) {
+            break;
+        }
+        let id = format!("redeploy-{nth}");
+        if !fed.offer(side, &id, due, halt) {
+            fed.gave_up = !halt.load(Ordering::SeqCst);
+            break;
+        }
+        let taken = now_ms();
+        sent.lock()
+            .expect("the sent keys")
+            .push((id.clone(), taken));
+        fed.ids.push(id);
+        fed.at.push(due);
+        fed.taken.push(taken);
+    }
+    fed
+}
+
+fn watch_by_the_second(
+    root: &Path,
+    side: &Side,
+    current: &Mutex<String>,
+    done: &AtomicBool,
+) -> Vec<Look> {
+    let mut looks: Vec<Look> = Vec::new();
+    while !done.load(Ordering::SeqCst) {
+        let from = Instant::now();
+        let name = current.lock().expect("the unit's name").clone();
+        let unit = std::mem::ManuallyDrop::new(Unit { name, plan: None });
+        let look = looked(root, side, &unit, looks.last());
+        looks.push(look);
+        std::thread::sleep(Duration::from_secs(1).saturating_sub(from.elapsed()));
+    }
+    looks
+}
+
+#[test]
+fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_unit_and_back() {
+    let label = "redeploy";
+    let named = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let (Some(kept), Some(old_exe), Some(old_tod)) = (
+        named("TOD_REDEPLOY_ROOT"),
+        named("TOD_REDEPLOY_OLD_EXE"),
+        named("TOD_REDEPLOY_OLD_TOD"),
+    ) else {
+        return;
+    };
+    if !manager() {
+        return;
+    }
+    let each_ms = knob("TOD_REDEPLOY_EACH_MS", 100).max(1);
+    let [ahead_s, raised_s, back_s] = [
+        knob("TOD_REDEPLOY_AHEAD_S", 30),
+        knob("TOD_REDEPLOY_RAISED_S", 60),
+        knob("TOD_REDEPLOY_BACK_S", 30),
+    ];
+    let (case, held) = (Case::new("redeploy-root"), Case::new("redeploy-side"));
+    let root = case.root();
+    let shown = root.display().to_string();
+    let by_reference = format!("cp -a --reflink=always {}/var {shown}/", kept.display());
+    assert!(
+        shell(&by_reference),
+        "{label}: the kept root is copied by reference"
+    );
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let new_tod = PathBuf::from(env!("CARGO_BIN_EXE_tod"));
+    let settings = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ];
+    let settings: Vec<String> = settings.iter().map(|text| (*text).to_owned()).collect();
+    let store = data(root).join("records/store.db");
+    let layout = || {
+        let mut head = [0_u8; 64];
+        let read = File::open(&store).and_then(|mut file| file.read_exact(&mut head));
+        read.map(|()| big_word(&head, 60)).ok()
+    };
+    let limit = Duration::from_secs(knob("TOD_START_LIMIT_S", 300));
+    let terms = Terms {
+        silent_ms: knob("TOD_WATCH_SILENT_S", 10) * 1_000,
+        held_ms: 2_000,
+        over: (10_000 / each_ms).max(1),
+    };
+    println!(
+        "{label}: each_ms={each_ms} ahead_s={ahead_s} raised_s={raised_s} back_s={back_s} \
+         silent_ms={} over={} settings={settings:?}; layout ahead {:?}",
+        terms.silent_ms,
+        terms.over,
+        layout()
+    );
+    let unit_a = Unit::service_of(&old_exe, "old", &settings, root, &side);
+    let up_a = unit_up(&unit_a, root, limit);
+    assert!(up_a.is_some(), "{label}: the earlier build's unit comes up");
+    let _ = comes_inside(Duration::from_secs(10), || health_through(&side).is_ok());
+    let began = now_ms();
+    let mut steps: Vec<String> = vec![format!(
+        "t=0.0 s: the earlier build's unit reads healthy; layout {:?}; the document: {}",
+        layout(),
+        document_line(&side)
+    )];
+    let mut say = |text: String| {
+        let at = (now_ms() as f64 - began as f64) / 1_000.0;
+        steps.push(format!("t={at:.1} s: {text}"));
+    };
+    let current = Mutex::new(unit_a.name.clone());
+    let sent: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let flags = [(); 2].map(|()| AtomicBool::new(false));
+    let [halt, done] = &flags;
+    let (fed, looks, marks, owed) = std::thread::scope(|scope| {
+        let _halts = flags.each_ref().map(Halts);
+        let sender = scope.spawn(|| sender_by_the_clock(&side, each_ms, &sent, halt));
+        let watcher = scope.spawn(|| watch_by_the_second(root, &side, &current, done));
+        std::thread::sleep(Duration::from_secs(ahead_s));
+        let stop_a = now_ms();
+        let ms = unit_a.stop();
+        say(format!(
+            "the unit's stop: {ms} ms; the health file: {}",
+            health_of(root)
+        ));
+        drop(unit_a);
+        say(format!(
+            "the earlier build's `tod status <data>`: {}",
+            word_of(&old_tod, "status", &data(root), &shown)
+        ));
+        let copy = held.root().join("copy");
+        let line = format!("cp -a {} {}", data(root).display(), copy.display());
+        let copied = timed_line(&line);
+        let list = sizes_under(&copy);
+        say(format!(
+            "the copy by `cp -a`: {copied:?}; its list: {} files, {} bytes",
+            list.len(),
+            list.iter().map(|file| file.1).sum::<u64>()
+        ));
+        let read = timed_line(&format!("cat {} > /dev/null", store.display()));
+        say(format!("the store's file read once: {read:?}"));
+        say(format!(
+            "the later build's `tod status <data>` by hand: {}; layout {:?}",
+            word_of(&new_tod, "status", &data(root), &shown),
+            layout()
+        ));
+        let unit_b_at = now_ms();
+        let unit_b = Unit::service("new", &settings, root, &side);
+        *current.lock().expect("the unit's name") = unit_b.name.clone();
+        let up_b = unit_up(&unit_b, root, limit);
+        say(format!(
+            "the later build's unit: healthy {:?} ms behind its start; the document: {}",
+            up_b.map(|at| at - unit_b_at),
+            document_line(&side)
+        ));
+        wait_until(unit_b_at + 16_000);
+        say(format!(
+            "the check 16 s behind the unit's start: the health file {}; the unit {}",
+            health_of(root),
+            state_of(&unit_b.show())
+        ));
+        wait_until(unit_b_at + raised_s * 1_000);
+        let stop_b = now_ms();
+        let ms = unit_b.stop();
+        say(format!(
+            "the way back: the unit's stop: {ms} ms; the health file: {}",
+            health_of(root)
+        ));
+        drop(unit_b);
+        let before = sizes_under(&data(root));
+        let refused = word_of(&old_tod, "status", &data(root), &shown);
+        say(format!(
+            "the earlier build's `tod status <data>` over the raised root: {refused}; layout {:?}; \
+             names and sizes as before the word: {}",
+            layout(),
+            before == sizes_under(&data(root))
+        ));
+        let entry = root.join("var/tod/restoring");
+        laid(&entry, "file");
+        let (names, ms) = holders_named(&root.join("var/tod").display().to_string());
+        say(format!(
+            "the entry laid; the read of the holders named {names:?} in {ms} ms"
+        ));
+        let retired = held.root().join("retired-data");
+        fs::rename(data(root), &retired).expect("data is moved away");
+        let line = format!("cp -a {} {}", copy.display(), data(root).display());
+        let laid_copy = timed_line(&line);
+        let same = sizes_under(&data(root)) == list;
+        lifted(&entry);
+        say(format!(
+            "data moved away; the copy laid by `cp -a`: {laid_copy:?}; names and sizes equal the \
+             copy's list: {same}; the entry taken away; layout {:?}",
+            layout()
+        ));
+        let unit_c_at = now_ms();
+        let unit_c = Unit::service_of(&old_exe, "back", &settings, root, &side);
+        *current.lock().expect("the unit's name") = unit_c.name.clone();
+        let up_c = unit_up(&unit_c, root, limit);
+        say(format!(
+            "the earlier build's unit over the copy: healthy {:?} ms behind its start; the \
+             document: {}",
+            up_c.map(|at| at - unit_c_at),
+            document_line(&side)
+        ));
+        let owed = |(id, taken): &(String, u64)| {
+            (*taken > stop_a && *taken <= unit_c_at).then(|| id.clone())
+        };
+        let owed: Vec<String> = {
+            let sent = sent.lock().expect("the sent keys");
+            sent.iter().filter_map(owed).collect()
+        };
+        let (mut answers, from) = (BTreeMap::<String, u64>::new(), Instant::now());
+        for id in &owed {
+            let request = post("/v1/intake", &event(id));
+            let mut said = String::new();
+            for _ in 0..50 {
+                said = match side.call(&request) {
+                    Ok((code, _)) => code.to_string(),
+                    Err(cause) => cause,
+                };
+                if said == "202" {
+                    break;
+                }
+                std::thread::sleep(RETRY);
+            }
+            *answers.entry(said).or_default() += 1;
+        }
+        say(format!(
+            "the sender repeated the {} keys answered 202 behind the copy: answers {answers:?} in \
+             {} ms; the document: {}",
+            owed.len(),
+            from.elapsed().as_millis(),
+            document_line(&side)
+        ));
+        wait_until(unit_c_at + back_s * 1_000);
+        halt.store(true, Ordering::SeqCst);
+        let fed = sender.join().expect("the sender ends");
+        let (mut level, from) = (0, Instant::now());
+        while level < 3 && from.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_secs(1));
+            let rests = |read: Document| read.pending == Some(0) && read.leases == 0;
+            let rests = health_through(&side).is_ok_and(rests);
+            level = if rests { level + 1 } else { 0 };
+        }
+        say(format!(
+            "the feed ended; at rest by three reads of the document: {} in {} ms; the document: {}",
+            level == 3,
+            from.elapsed().as_millis(),
+            document_line(&side)
+        ));
+        let stop_c = now_ms();
+        let ms = unit_c.stop();
+        say(format!(
+            "the unit's stop: {ms} ms; the health file: {}",
+            health_of(root)
+        ));
+        done.store(true, Ordering::SeqCst);
+        let looks = watcher.join().expect("the watch ends");
+        drop(unit_c);
+        let marks = [
+            stop_a,
+            up_b.unwrap_or(unit_b_at),
+            stop_b,
+            up_c.unwrap_or(unit_c_at),
+            stop_c,
+            unit_b_at,
+            unit_c_at,
+        ];
+        (fed, looks, marks, owed)
+    });
+    let [stop_a, up_b, stop_b, up_c, stop_c, unit_b_at, unit_c_at] = marks;
+    println!("{label}: the steps: {steps:#?}");
+    let gap = |at: u64| {
+        let last = fed.taken.iter().rev().find(|taken| **taken <= at);
+        let next = fed.taken.iter().find(|taken| **taken > at);
+        last.zip(next).map(|(last, next)| next - last)
+    };
+    let tries = |from: u64, to: u64| {
+        let mut causes: BTreeMap<&str, u64> = BTreeMap::new();
+        for (at, cause) in &fed.refused {
+            if (from..to).contains(at) {
+                *causes.entry(cause.as_str()).or_default() += 1;
+            }
+        }
+        causes
+    };
+    let waits = fed.taken.iter().zip(&fed.at);
+    let worst = waits.map(|(taken, due)| taken.saturating_sub(*due)).max();
+    println!(
+        "{label}: the sender: answered_202={} gave_up={} refused_tries={} slowest_call_ms={} the longest \
+         wait from a key's due time to its 202: {worst:?} ms; between two 202s across the forward \
+         leg: {:?} ms (the unit's stop to its next start: {} ms; to healthy: {} ms), refused tries by \
+         cause: {:?}; across the way back: {:?} ms (the stop to the next start: {} ms; to healthy: {} \
+         ms), refused tries by cause: {:?}; refused tries outside both: {:?}",
+        fed.ids.len(),
+        fed.gave_up,
+        fed.refused.len(),
+        fed.slowest,
+        gap(stop_a),
+        unit_b_at - stop_a,
+        up_b - stop_a,
+        tries(stop_a, up_b + 1_000),
+        gap(stop_b),
+        unit_c_at - stop_b,
+        up_c - stop_b,
+        tries(stop_b, up_c + 1_000),
+        tries(0, stop_a)
+            .into_iter()
+            .chain(tries(up_b + 1_000, stop_b))
+            .chain(tries(up_c + 1_000, u64::MAX))
+            .collect::<Vec<_>>()
+    );
+    let marks = [
+        ("the earlier build's unit", began),
+        ("down on the way forward", stop_a),
+        ("the later build's unit", up_b),
+        ("down on the way back", stop_b),
+        ("the earlier build's unit over the copy", up_c),
+        ("behind the last stop", stop_c),
+    ];
+    phases_told(label, &looks, began, &marks, terms);
+    let class = |from: u64, to: u64| {
+        let pairs = fed.ids.iter().zip(&fed.taken);
+        let inside = pairs.filter(|(_, taken)| **taken > from && **taken <= to);
+        inside.map(|(id, _)| id.clone()).collect::<Vec<String>>()
+    };
+    let (ahead, behind, after) = (
+        class(0, stop_a),
+        class(stop_a, unit_c_at),
+        class(unit_c_at, u64::MAX),
+    );
+    println!(
+        "{label}: keys answered 202 ahead of the first stop: {}; behind the copy and up to the \
+         put-back's start: {} (repeated: {}); behind the put-back's start: {}",
+        ahead.len(),
+        behind.len(),
+        owed.len(),
+        after.len()
+    );
+    let old_word = word_of(&old_tod, "status", &data(root), &shown);
+    println!(
+        "{label}: the root behind the way back: the earlier build's `tod status <data>`: \
+         {old_word}; layout {:?}",
+        layout()
+    );
+    let back = counted_by(root, &[&ahead, &behind, &after]);
+    println!(
+        "{label}: the root behind the way back, by this build's read of every event: (events, \
+         [found, handled, payload held, doubled] for the keys ahead, behind the copy, behind the \
+         put-back): {back:?}"
+    );
+    let put_back = held.root().join("put-back-data");
+    fs::rename(data(root), &put_back).expect("the put-back data is moved aside");
+    let retired = held.root().join("retired-data");
+    fs::rename(&retired, data(root)).expect("the raised data is laid back");
+    let lines = side.lines();
+    let process = plain(root, &side);
+    let came = comes_inside(limit, || side.lines() > lines);
+    let rested = came && comes_inside(Duration::from_secs(120), || at_rest(&side));
+    let document = document_line(&side);
+    ended_by_term(process);
+    let forward = counted_by(root, &[&ahead, &behind]);
+    println!(
+        "{label}: the raised root that the way back retired, behind one more start of this build: \
+         came={came} rested={rested}; the document: {document}; (events, [found, handled, payload \
+         held, doubled] for the keys ahead of the first stop, behind it): {forward:?}"
+    );
+    let whole = |counts: &[usize; 4], keys: &[String]| {
+        let all = keys.len();
+        *counts == [all, all, all, 0]
+    };
+    let forward_whole = forward
+        .as_ref()
+        .is_some_and(|(_, counts)| whole(&counts[0], &ahead) && whole(&counts[1], &behind));
+    let beyond = |read: &Option<(usize, Vec<[usize; 4]>)>| {
+        let (events, counts) = read.as_ref()?;
+        Some(*events - counts.iter().map(|count| count[0]).sum::<usize>())
+    };
+    println!(
+        "{label}: events beyond the sender's keys: the raised root {:?}, the root behind the way \
+         back {:?}",
+        beyond(&forward),
+        beyond(&back)
+    );
+    let back_whole = back.as_ref().is_some_and(|(_, counts)| {
+        whole(&counts[0], &ahead) && whole(&counts[1], &behind) && whole(&counts[2], &after)
+    });
+    println!(
+        "{label}: the forward leg whole (each key answered 202 up to the way back one handled event \
+         with its payload): {forward_whole}; the way back whole (each key one handled event behind \
+         the repeats): {back_whole}; the sender gave up: {}",
+        fed.gave_up
+    );
+    let _ = fs::remove_dir_all(&put_back);
+    let _ = fs::remove_dir_all(held.root().join("copy"));
+    assert!(
+        forward_whole && back_whole && !fed.gave_up,
+        "{label}: a key is lost or doubled"
+    );
     case.finish();
     held.finish();
 }
