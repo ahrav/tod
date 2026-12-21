@@ -559,6 +559,11 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
     let unlimited = spool_host(&twin, payload.len(), None);
     assert_eq!(unlimited.status.code(), Some(0), "{}", text(&unlimited));
     let log = logged(&unlimited);
+    assert!(
+        log >= 4_096,
+        "the twin's log holds a page or more: {}",
+        text(&unlimited)
+    );
     twin.finish();
     let script = limited(log - 4_096);
     let ran = spool_host(&case, payload.len(), Some(&script));

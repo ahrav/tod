@@ -318,6 +318,7 @@ impl Drop for IntakeSpool {
             }
             (sole, last)
         });
+        // Set ahead of the return below, so that `Share::drop` takes off `closing` each share this step counted.
         share.1 = sole;
         if !last {
             return;
