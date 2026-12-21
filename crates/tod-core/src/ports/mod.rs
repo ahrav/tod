@@ -1,6 +1,7 @@
 pub mod blob_store;
 pub mod clock;
 pub mod compute;
+pub mod connector;
 pub mod destination;
 pub mod entropy;
 pub mod failure_bundles;
