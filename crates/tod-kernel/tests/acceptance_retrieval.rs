@@ -1271,6 +1271,11 @@ fn a_reply_judged_inside_or_at_the_deadline_drops_its_source_alone() {
             "{twist:?} {step}"
         );
         assert_eq!(world.wrapper.fired(), [twist]);
+        assert_eq!(
+            world.rig.worker_store().now().unwrap(),
+            Timestamp::from_millis(START + step),
+            "the clock moved inside the first Read"
+        );
     }
 }
 
@@ -1678,6 +1683,27 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
             }
         }
     }
+    let world = World::new();
+    let (task, _) = neither(&world);
+    let conflicts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..8 {
+        let (other, lease, seen) = (world.other.clone(), task.lease.clone(), conflicts.clone());
+        let (store, row) = (world.store.clone(), Key::Task(task.lease.task));
+        world.store.before_commit(move || {
+            assert!(other.renew(&lease).is_ok());
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 7 {
+                store.before_get(row, move || other.cancel_task(lease.task).unwrap());
+            }
+        });
+    }
+    let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
+    assert_eq!(
+        result,
+        Err(KernelError::TaskCancelled),
+        "a cancel behind the eighth conflict"
+    );
+    let ran = world.store.ran();
+    assert_eq!((ran.before_commit, ran.before_get), (8, 1));
 }
 
 #[test]
