@@ -671,3 +671,38 @@ none of it lands. That scratch form met no condition beyond the level itself and
 and 7 are what this entry's form adds to it. A row of a deployment's chaos stage that ends the service inside the
 acknowledgement's sync names no call behind this change; such a row moves to the next synced commit of the spool.
 No file of this repository holds such a row.
+
+## What the mode costs at rest, as measured
+
+The outside store seat, which builds nothing that lands, ran its rows on the built head of the sole owner's mode,
+and the decision panel ruled on them on 21 December: two seats of three pass the form of point 4 below, and the
+holding seat would withdraw the mode over the rows of point 2. The figures are the seat's rows as the lead read
+them; no step of this ticket ran them. The log that stands behind every close is the one that point 5 of "The sole
+owner's mode" states: "The log and its index stand behind the last close of every sole owner, also one that made
+no acknowledgement, and the next first open, of either mode, writes the log again and empties it by the step of
+issue 349." The first item of that section's costs states the same log behind every stop of the service.
+
+1. *With no fault the mode loses nothing on the built head.* 0 of 13,568 rows of the crash judge hold a loss
+   word, where the head before the mode read 1,560. 16 opens by a second process beside a sole owner are each
+   refused, in both modes. 0 of 630 rows behind an owner ended ahead of each of 315 events hold a loss word. The
+   running service with four feeders reads 81 rows, every arrival one event. 0 of 396 rows behind a clean close
+   with a stop ahead of each event of the next first open hold a loss word.
+2. *The first cost: the landed first-use step runs over frames at every first open.* On the default branch a log
+   stands only behind a kill. The step's two header faults are one read of the log's header that answers one
+   byte changed, or a cached page that keeps it changed, and then a stop inside the pass. Under them the sole
+   head reads 358 and 365 of 463 rows with a loss word; the default branch reads 0 of 201 behind the same clean
+   close, and 49 and 50 of 64 behind a kill. The header's own checksum is a separate asking of the decision panel.
+3. *The second cost: an older main file of the spool laid by hand beside the standing log.* Where the log holds
+   frames of a later round than the laid file, the step's comparison passes, its checkpoint writes those pages
+   into the older file, and the spool answers `Ok` to appends that no read returns (125 of 125, then 130 of 130)
+   or refuses every open with the engine's code 11. Under the service the root comes up, answers `202` to 5
+   posts and ends `unhealthy` with `stores`, and those 5 arrivals have no event. On the default branch the same
+   lay gives a whole older spool or a start refused by its cursor. The runbook excludes the lay: a copy is laid
+   whole into the place the data directory left, and a store's main file is never laid beside a log.
+4. *The ruling.* This pull request lands as built with both costs stated. A ticket of its own builds a sole
+   owner's clean last close that empties the log, with its own review rounds and the seat's rows on its head. In
+   a scratch form of 19 lines that close read the default branch's cells: 0 of 1,188 rows under both faults,
+   0 of 10,655 rows of the crash judge, and the lay of point 3 as the default branch reads it. The first
+   deployment waits on that ticket. Where that ticket fails its own review, or its rows hold a loss word with no
+   fault, the service's three sole sites go back to the plain open by a change of their own ahead of the first
+   deployment.
