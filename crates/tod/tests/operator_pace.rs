@@ -11560,6 +11560,31 @@ fn a_copy_kept_on_another_file_system_and_a_cut_archive_are_put_back_by_the_six_
              code={:?} said={said:?};",
             out.status.code()
         ));
+        if name.contains("/blobs/") && name.ends_with(".db") {
+            let laid_again = lay_by("tar", &cut, &cut, root).status();
+            lifted(&entry);
+            let words = four_words(root);
+            let process = start(root, &side);
+            let last = usize::try_from(knob("TOD_KEPT_LAST", 40)).unwrap_or(40);
+            let repeats = ids.iter().rev().take(last);
+            let answered =
+                |id: &&String| matches!(side.call(&post("/v1/intake", &event(id))), Ok((202, _)));
+            let taken = repeats.filter(answered).count();
+            std::thread::sleep(Duration::from_millis(300));
+            let rested = comes_inside(Duration::from_secs(30), || at_rest(&side));
+            let read = health_through(&side).map(|read| read.line());
+            ended_by_term(process);
+            let scan = std::panic::catch_unwind(|| rows(root, &ids).line());
+            println!(
+                "{label}: g: the root with the payloads gone: laid={:?}; the words: {words}; a start, \
+                 then a repeat of each of the last {last} keys: answered_202={taken} rested={rested}; \
+                 the document: {read:?}; rows {:?}",
+                laid_again.map(|status| status.code()),
+                scan.ok()
+            );
+            fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+            laid(&entry, "file");
+        }
     }
     let zipped = held.root().join("copy.tgz");
     fs::rename(&retired, data(root)).expect("the retired data is laid back");
