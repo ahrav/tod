@@ -182,9 +182,11 @@ impl Case {
         let file = fs::OpenOptions::new().read(true).write(true).open(log);
         let file = file.expect("open the live log");
         let mut byte = [0];
-        file.read_exact_at(&mut byte, 24).expect("read byte 24");
-        file.write_all_at(&[byte[0] ^ 2], 24)
-            .expect("write byte 24");
+        let at = changed_byte();
+        file.read_exact_at(&mut byte, at)
+            .expect("read the header byte");
+        file.write_all_at(&[byte[0] ^ 2], at)
+            .expect("write the header byte");
     }
 
     fn refusal(&self) -> String {
@@ -322,8 +324,9 @@ fn rows(store: &str, fault: Fault) -> Vec<Row> {
         let durable = case.check(store, &image);
         let live = case.check_live(store);
         let again = case.check_live(store);
+        let third = case.check_live(store);
         println!(
-            "ROW|{store}|{label}|{at}|{event}|flipped={flipped}|said={said}|live={live}|image={durable}|live-log={cached}|image-log={device}|again={again}"
+            "ROW|{store}|{label}|{at}|{event}|flipped={flipped}|said={said}|live={live}|image={durable}|live-log={cached}|image-log={device}|again={again}|third={third}"
         );
         let whole = [&live, &durable]
             .iter()
@@ -347,6 +350,15 @@ fn lost(rows: &[Row]) -> Vec<usize> {
 const RECORDS: &str = "store.db-wal@0 flip:24 4 once";
 const SPOOL: &str = "spool.db-wal@0 flip:24 4 once";
 const BLOBS: &str = ".db-wal@0 flip:24 3 once";
+
+fn changed_byte() -> u64 {
+    let given = std::env::var("HEADER_SUM_BYTE").ok();
+    given.and_then(|text| text.parse().ok()).unwrap_or(24)
+}
+
+fn arm(read: &str) -> String {
+    read.replace("flip:24", &format!("flip:{}", changed_byte()))
+}
 
 #[test]
 fn record_store_reads_every_commit_behind_a_stop_inside_its_first_use_pass_over_a_header_read_as_written()
@@ -384,37 +396,37 @@ const SPOOL_STAY: Fault = Fault::Stays("spool.db-wal", 1);
 const BLOBS_STAY: Fault = Fault::Stays(".db-wal", 1);
 
 #[test]
-#[ignore = "prints the rows of the record store where one read of the header answers byte 24 changed, and asserts no outcome"]
+#[ignore = "prints the rows of the record store where one read of the header answers one byte changed, byte 24 or the byte HEADER_SUM_BYTE names, and asserts no outcome"]
 fn rows_of_the_record_store_under_a_header_read_changed_once() {
-    rows("records", Fault::Once(RECORDS));
+    rows("records", Fault::Once(&arm(RECORDS)));
 }
 
 #[test]
-#[ignore = "prints the rows of the spool where one read of the header answers byte 24 changed, and asserts no outcome"]
+#[ignore = "prints the rows of the spool where one read of the header answers one byte changed, byte 24 or the byte HEADER_SUM_BYTE names, and asserts no outcome"]
 fn rows_of_the_spool_under_a_header_read_changed_once() {
-    rows("spool", Fault::Once(SPOOL));
+    rows("spool", Fault::Once(&arm(SPOOL)));
 }
 
 #[test]
-#[ignore = "prints the rows of the blob store where one read of the header answers byte 24 changed, and asserts no outcome"]
+#[ignore = "prints the rows of the blob store where one read of the header answers one byte changed, byte 24 or the byte HEADER_SUM_BYTE names, and asserts no outcome"]
 fn rows_of_the_blob_store_under_a_header_read_changed_once() {
-    rows("blobs", Fault::Once(BLOBS));
+    rows("blobs", Fault::Once(&arm(BLOBS)));
 }
 
 #[test]
-#[ignore = "prints the rows of the record store where byte 24 of the live header stays changed, and asserts no outcome"]
+#[ignore = "prints the rows of the record store where one byte of the live header stays changed, byte 24 or the byte HEADER_SUM_BYTE names, and asserts no outcome"]
 fn rows_of_the_record_store_under_a_live_header_that_stays_changed() {
     rows("records", RECORDS_STAY);
 }
 
 #[test]
-#[ignore = "prints the rows of the spool where byte 24 of the live header stays changed, and asserts no outcome"]
+#[ignore = "prints the rows of the spool where one byte of the live header stays changed, byte 24 or the byte HEADER_SUM_BYTE names, and asserts no outcome"]
 fn rows_of_the_spool_under_a_live_header_that_stays_changed() {
     rows("spool", SPOOL_STAY);
 }
 
 #[test]
-#[ignore = "prints the rows of the blob store where byte 24 of the live header stays changed, and asserts no outcome"]
+#[ignore = "prints the rows of the blob store where one byte of the live header stays changed, byte 24 or the byte HEADER_SUM_BYTE names, and asserts no outcome"]
 fn rows_of_the_blob_store_under_a_live_header_that_stays_changed() {
     rows("blobs", BLOBS_STAY);
 }
