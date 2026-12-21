@@ -153,24 +153,6 @@ impl Acks {
     }
 }
 
-/// `Finish` records the finishing call's reads and retains each distinct set of counted rows once across
-/// snapshots.
-struct Finish {
-    task: TaskId,
-    passing: Vec<Counted>,
-    reads: Vec<Reading>,
-}
-
-impl Finish {
-    fn take(&mut self, state: &Snapshot) {
-        if let Some(rows) = counted(state, self.task)
-            && !self.passing.contains(&rows)
-        {
-            self.passing.push(rows);
-        }
-    }
-}
-
 struct Sought {
     task: TaskId,
     token: FencingToken,
@@ -241,7 +223,6 @@ struct Core {
     /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a bind, a dispatch or a
     /// finishing step then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
-    finishes: BTreeMap<SlotId, Finish>,
     sought: BTreeMap<SlotId, Sought>,
     /// `last_version` records the store's maximum version sampled after `judge` builds the snapshot stored in
     /// `last`.
@@ -527,7 +508,6 @@ fn launch(
         paths: Paths::default(),
         lost_send: None,
         windows: BTreeMap::new(),
-        finishes: BTreeMap::new(),
         sought: BTreeMap::new(),
         last_version: 0,
         granted: None,
@@ -1233,7 +1213,7 @@ impl Run {
         }
         let after = Arc::new(self.world.snapshot());
         let version = self.world.host().record_store().max_version();
-        let (before, ordinal, paths, mut open, finish) = {
+        let (before, ordinal, paths, mut open) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
@@ -1241,23 +1221,22 @@ impl Run {
             for sought in core.sought.values_mut() {
                 sought.last = found(&after, sought.task, sought.token, &sought.verb);
             }
-            for finish in core.finishes.values_mut() {
-                finish.take(&after);
-            }
-            let finish = rules.finished.as_ref();
-            let finish = finish.and_then(|(mark, _)| core.finishes.remove(&mark.slot));
             let open = std::mem::take(&mut core.windows);
-            (before, core.snapshots, core.paths.clone(), open, finish)
+            (before, core.snapshots, core.paths.clone(), open)
         };
         for held in open.values_mut().flatten() {
             held.take(&after);
         }
-        let passed = rules.finished.as_ref().and_then(|(mark, _)| {
-            let held = open.get(&mark.slot)?;
-            let held = held
-                .iter()
-                .find(|held| held.ground.stage() == Stage::Protected)?;
-            Some(held.window)
+        let finish = rules.finished.as_ref().map(|(mark, room)| {
+            let held = open.get(&mark.slot).and_then(|held| {
+                held.iter()
+                    .find(|held| held.ground.stage() == Stage::Protected)
+            });
+            let (passing, reads) = held.map_or((&[][..], &[][..]), |held| {
+                (&held.passing[..], &held.reads[..])
+            });
+            let window = held.map(|held| held.window);
+            finished(mark, &after, window, passing, *room, reads)
         });
         if !open.is_empty() {
             self.core().windows = open;
@@ -1291,11 +1270,8 @@ impl Run {
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
         }
-        if let Some((mark, room)) = &rules.finished {
-            let (passing, reads) = finish.as_ref().map_or((&[][..], &[][..]), |finish| {
-                (&finish.passing[..], &finish.reads[..])
-            });
-            tally = tally.join(finished(mark, &after, passed, passing, *room, reads));
+        if let Some(finish) = finish {
+            tally = tally.join(finish);
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1459,6 +1435,8 @@ struct Rules {
 struct Held {
     ground: Ground,
     window: Window,
+    passing: Vec<Counted>,
+    reads: Vec<Reading>,
 }
 
 impl Held {
@@ -1466,6 +1444,8 @@ impl Held {
         let mut held = Self {
             ground,
             window: Window::default(),
+            passing: Vec::new(),
+            reads: Vec::new(),
         };
         held.take(state);
         held
@@ -1474,8 +1454,14 @@ impl Held {
     fn take(&mut self, state: &Snapshot) {
         if self.ground.holds(state) {
             self.window.refused = true;
-        } else {
-            self.window.passed = true;
+            return;
+        }
+        self.window.passed = true;
+        if let Ground::Unproven(task) = self.ground
+            && let Some(rows) = counted(state, task)
+            && !self.passing.contains(&rows)
+        {
+            self.passing.push(rows);
         }
     }
 }
@@ -1495,8 +1481,11 @@ impl Engine for Run {
         }
         if let Some(sought) = core.sought.get_mut(&slot) {
             sought.read(read());
-        } else if let Some(finish) = core.finishes.get_mut(&slot) {
-            finish.reads.push(read());
+        } else if let Some(held) = core.windows.get_mut(&slot) {
+            let finish = |held: &&mut Held| matches!(held.ground, Ground::Unproven(_));
+            if let Some(held) = held.iter_mut().find(finish) {
+                held.reads.push(read());
+            }
         }
     }
 
@@ -1980,28 +1969,13 @@ impl Engine for Run {
             }
             _ => false,
         };
-        let (held, finish): (Vec<Held>, _) = if opens(verb) && self.oracle == Oracle::On {
+        let held: Vec<Held> = if opens(verb) && self.oracle == Oracle::On {
             let state = self.world.snapshot();
             let judged = self.world.judged().is_some();
-            let grounds = grounds(verb, lease, &state, judged);
-            let finish = grounds.iter().find_map(|ground| match ground {
-                Ground::Unproven(task) => {
-                    let (passing, reads) = (Vec::new(), Vec::new());
-                    let mut finish = Finish {
-                        task: *task,
-                        passing,
-                        reads,
-                    };
-                    finish.take(&state);
-                    Some(finish)
-                }
-                _ => None,
-            });
-            let grounds = grounds.into_iter();
-            let held = grounds.map(|ground| Held::open(ground, &state)).collect();
-            (held, finish)
+            let grounds = grounds(verb, lease, &state, judged).into_iter();
+            grounds.map(|ground| Held::open(ground, &state)).collect()
         } else {
-            (Vec::new(), None)
+            Vec::new()
         };
         let seeks = matches!(
             verb,
@@ -2029,10 +2003,6 @@ impl Engine for Run {
         core.windows.remove(&slot);
         if !held.is_empty() {
             core.windows.insert(slot, held);
-        }
-        core.finishes.remove(&slot);
-        if let Some(finish) = finish {
-            core.finishes.insert(slot, finish);
         }
         core.sought.remove(&slot);
         if let Some(sought) = sought {
