@@ -5336,6 +5336,14 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
     fn put_back(kept: &Kept) {
         for (at, copy) in kept {
             std::fs::copy(copy, at).expect("the kept file is written back");
+            for engine in ["-wal", "-shm"] {
+                let beside = format!("{}{engine}", at.display());
+                let gone = std::fs::remove_file(&beside).map_err(|error| error.kind());
+                assert!(
+                    matches!(gone, Ok(()) | Err(std::io::ErrorKind::NotFound)),
+                    "{beside}: {gone:?}"
+                );
+            }
         }
     }
 
