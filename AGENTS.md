@@ -61,6 +61,9 @@ The repository holds the workspace's code, its tests, its formal models and its 
 benchmarks, measurement output and scratch files stay outside it. A pull request that rests on a measurement
 states the figures in its description.
 
+`fixtures/retrieval/v1/` holds the fixture set of the first retrieval contract with the contract's document, and
+`cargo nextest run --locked -p tod-core conformance::retrieval::` plays it against the scripted provider.
+
 ## Public text
 
 The repository is public. Its files, commits, issues and pull requests name no company-internal system,
@@ -76,6 +79,13 @@ YAML and Markdown as data. `languages.toml` names the allowed extensions by kind
 one entry for each other file with its path, its language, the reason it is the correct fit and its ruling. The
 decision panel rules on each new entry. The local gate and the pre-push check fail a file outside
 `languages.toml` by its extension or its shebang, and an sh file over the bound.
+
+Python stands in no file of this repository: no file whose name ends in `.py`, `.pyi`, `.pyw` or `.ipynb`, in
+upper or lower case, no file whose first line starts a Python interpreter, and no kind, extension, shebang or
+entry of `languages.toml`. The rule has no exception; a later need comes by the owner's own word. The test
+`no_python` of the package `tod` fails on such a file or line and names each, and the hook
+`.githooks/pre-commit` refuses a commit that stages such a file. A clone with no hooks path of its own turns the
+hook on with `git config core.hooksPath .githooks`.
 
 ## Ownership and autonomy
 

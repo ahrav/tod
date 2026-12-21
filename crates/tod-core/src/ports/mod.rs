@@ -9,6 +9,7 @@ pub mod intake;
 pub mod memory;
 pub mod model_access;
 pub mod record_store;
+pub mod retrieval;
 pub mod router;
 pub mod runner;
 pub mod sandbox;

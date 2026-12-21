@@ -6,6 +6,8 @@ use std::sync::Arc;
 use crate::ports::connector::{Answer, Connector, Cover, Read, Revision, Window};
 use crate::records::{Locator, Timestamp};
 
+/// `Content` holds the bytes of one connector read. `Debug` formats the byte count as `Content(N bytes)`.
+///
 /// Rust permits reads of `Content.0` only within the defining module and its descendants. Rust reports E0616 for a
 /// read elsewhere:
 ///
@@ -74,6 +76,42 @@ pub struct Withheld {
 }
 
 /// Every answer from `Registered::read` carries the registration's `Retention`.
+///
+/// Rust reports E0616 when code outside the defining module and its descendants writes to `Registered::retention`:
+///
+/// ```compile_fail,E0616
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::InMemoryConnector;
+/// # use tod_core::records::ConnectorName;
+/// # use tod_core::retention::{Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// let mut registered = Registered::new(connector, Retention::Transient);
+/// registered.retention = Retention::Durable;
+/// ```
+///
+/// Rust reports E0616 when code outside the defining module and its descendants reads `Registered::connector`:
+///
+/// ```compile_fail,E0616
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::InMemoryConnector;
+/// # use tod_core::records::ConnectorName;
+/// # use tod_core::retention::{Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// let mut registered = Registered::new(connector, Retention::Transient);
+/// let adapter = &registered.connector;
+/// ```
+///
+/// Code outside the defining module and its descendants reads the declaration through `Registered::retention`:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use tod_core::ports::connector::InMemoryConnector;
+/// # use tod_core::records::ConnectorName;
+/// # use tod_core::retention::{Registered, Retention};
+/// # let connector = Arc::new(InMemoryConnector::new(ConnectorName::new("scripted").unwrap()));
+/// let mut registered = Registered::new(connector, Retention::Transient);
+/// let retention = registered.retention();
+/// ```
 pub struct Registered {
     connector: Arc<dyn Connector>,
     retention: Retention,

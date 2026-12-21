@@ -59,11 +59,13 @@ pub enum HostRefusal {
 
 #[derive(Debug)]
 pub enum Reading {
+    /// A check of the host ended the read before the connector call.
     Refused(HostRefusal),
     Answered {
         held: HeldAnswer,
         kept: Option<NoteId>,
-        /// For `Whole(Unstated)`, `withheld` holds the error from `held.bytes(Use::Keep)`.
+        /// For `Whole(Unstated)`, `withheld` holds the error from `held.bytes(Use::Keep)`. For every other cover
+        /// `withheld` is `None`.
         withheld: Option<Withheld>,
     },
     Reused(Kept),
@@ -271,6 +273,7 @@ impl Kernel {
     ///
     /// # Errors
     ///
+    /// If `task.exposed` is false, `read_connector` returns `Err(KernelError::Unavailable)` before `admitted_entry`.
     /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`.
     pub fn read_connector(
         &self,
@@ -280,6 +283,9 @@ impl Kernel {
         read: &Read,
     ) -> Result<Reading, KernelError> {
         let (task, _) = self.running(lease)?;
+        if !task.exposed {
+            return Err(KernelError::Unavailable);
+        }
         let registered = match self.admitted_entry(connectors, task.id, connection)? {
             Ok(registered) => registered,
             Err(refusal) => return Ok(Reading::Refused(refusal)),

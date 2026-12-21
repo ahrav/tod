@@ -10,8 +10,10 @@ one function of the held answer hands a content's bytes on under `Durable` alone
 `Kernel::read_connector`, reads a source behind the task's lease, the read gate, the connection row's state and the list
 entry, in that order, and keeps a complete answer by the entry's declaration: the answer whole under `Durable`, its
 notice alone under `ReferenceOnly`, nothing under `Transient`. A complete answer is one whose cover is
-`Whole(Unstated)`. The kept note and its bytes stand in "A kept read is a note that cites its connection over a stored
-form of version 1" (`449-a-kept-read-is-a-note-that-cites-its-connection-over-a-store.md`).
+`Whole(Unstated)`. The keep takes the first free of eight positions of the task, the connection and the resource asked,
+and a complete answer read while all eight are taken is returned and not kept. The kept note and its bytes stand in "A
+kept read is a note that cites its connection over a stored form of version 1"
+(`449-a-kept-read-is-a-note-that-cites-its-connection-over-a-store.md`).
 
 ## The names
 
@@ -36,9 +38,10 @@ form of version 1" (`449-a-kept-read-is-a-note-that-cites-its-connection-over-a-
 `Withheld` names the declaration and the use.
 
 The content's bytes are a private field of `Content` in `crates/tod-core/src/retention.rs`, and the fields of
-`HeldAnswer` are private there too. No code outside that file builds a held answer from a declaration and an answer,
-changes a bound declaration, or reads a content's bytes but through `bytes`, and no public function of the core takes a
-declaration and a content from a caller. Four doc tests of the file show the four programs that do not compile: a
+`HeldAnswer` and of `Registered` are private there too. No code outside that file builds a held answer from a
+declaration and an answer, changes a bound declaration, or reads a content's bytes but through `bytes`, and no public
+function of the core takes a declaration and a content from a caller. Six doc tests of the file show the six programs
+that do not compile: a write of `Registered`'s `retention` field and a read of its `connector` field (E0616 each), a
 struct literal of `HeldAnswer` (E0451), a write of its `retention` field and a read of its `answer` field (E0616
 each), and a read of `Content.0` (E0616). Each fence names its code, as the failing blocks of
 the core's identity file do, as a reader's note of the error the compiler gives: no stable toolchain checks the code on
@@ -46,7 +49,8 @@ a `compile_fail` fence, and the pinned rustdoc passes such a block on any compil
 the compiler: each program, built as a binary against the core, fails with that one error alone. The pin is the twin:
 each block stands beside a program that compiles and differs in the one forbidden line, in the form of the identity
 file's doc tests and of RT-5, so a change elsewhere in the program that broke its compile turns the twin red; the
-two field blocks share one twin, a read of the cover. The
+two field blocks of `HeldAnswer` share one twin, a read of the cover, and the two blocks of `Registered` share one, a
+read of `retention()`. The
 lead's reading of 21 December puts the twin in the place of the ticket's sentence that a block "is pinned once, by its
 error code on its fence".
 
@@ -90,7 +94,8 @@ hold, meets the compiler's warning.
 refusal stands inside `Ok`, as `model_call` returns its outcome. `KernelError` keeps its variants. The steps, in order:
 
 1. The lease is judged once, as the read begins, by `Kernel::running`, whose errors pass through as they are: a stale
-   token gives `LeaseLost`.
+   token gives `LeaseLost`. A task row whose `exposed` is false then ends the read in `KernelError::Unavailable`, ahead
+   of the gate read.
 2. The connection's row is read through `Kernel::read`, which judges the task's chain against the row's compartment and
    commits the facts the read owes. Its one denial value, which it also returns for an absent row, maps to
    `HostRefusal::Gate`; every other error passes through unchanged. A record of another kind under the connection's key
@@ -111,7 +116,8 @@ attempt), and `Unavailable` for a failed probe read, blob put, store clock read 
 commit the note may stand at its derived id, where a later probe finds it.
 
 `Reading::Answered` holds the held answer, the kept note's id where a note was written, and the `Withheld` that the keep
-met. Under `ReferenceOnly` a complete answer's reading holds both, the notice's note id and `Withheld`. Its debug text
+met. Under `ReferenceOnly` a complete answer's reading holds `Withheld`, and the notice's note id where the read
+committed the notice; a read while the eight positions are taken holds `Withheld` alone. Its debug text
 shows no byte of a content. The method of `Reading` that hands the bytes on for a model turn is the next ticket's.
 
 The source read is a host function and no verb, and it is the first code that reads a connection's state. This adds to
@@ -122,8 +128,11 @@ stands: the source read reads a connection row through the gate, puts none, and 
 
 The source read commits no task fact of its own and puts no task row. `Kernel::bind`, the one writer of a new task row
 in the kernel's sources, stores every task it creates with `exposed` set, and the gate's read commits `read_private`
-where the connection's compartment differs from the task's. A task whose lease a host holds therefore holds `exposed`
-before a content leaves the source read, and the comment on `Task` that lists the fact's writers stays true.
+where the connection's compartment differs from the task's. `Kernel::bind`, the one production writer of a new task
+row, stores the row with `exposed` set; the source read checks `exposed` at its entry and refuses a task that lacks it,
+since a valid lease does not show that `bind` made the row, so a content leaves the source read only for a task that
+holds the fact, and the comment on `Task` that lists the fact's writers stays true. The check rests on the standing rule
+that no kernel commit lowers the fact, and it does not guard against a writer that clears the fact behind the check.
 
 ## What a restriction costs
 
@@ -175,6 +184,13 @@ The worker's comment check judges each doc comment, and these sentences stand he
   note this read committed: a `Whole(Unstated)` answer under `Durable` or `ReferenceOnly` is kept at the lowest free
   position of positions 0 to 7, so `kept` is `None` for an answer of another cover, under `Transient`, and where the
   eight positions are taken."
+- `Reading` and its variant `Answered`, one wording refused each, so they carry no doc, and the second sentence of the
+  field `withheld` is the check's own suggestion: "A `Refused` reading ends the read at a check of the host, before the
+  connector call; an `Answered` reading holds the connector's answer, which may itself state `Denied` or `Unavailable`;
+  and a kernel error returns no reading. `withheld` is `None` under `Durable` and for every cover but
+  `Whole(Unstated)`, and a `None` grants no use: `HeldAnswer::bytes` still withholds a restricted content of a part or
+  a lagging answer. For a complete answer under `ReferenceOnly` or `Transient` it is `Some`, also at the position bound
+  where no note is kept."
 - The doc line of `derive` in the kernel's `entries` module that names its third field, three wordings refused, so it
   keeps its base wording: "`role.as_bytes()`, `task.to_bytes()` and `operation`". The third field is
   an operation id's bytes or an empty field for the verbs' entries, and the framed connection, resource and position
