@@ -12886,9 +12886,34 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
     let laying = timed_line(&format!("cp -a {h}/tree {d}"));
     fs::remove_file(file_ending(&data(root).join("blobs"), ".db-wal")).expect("the log leaves");
     lifted(&entry);
-    let Up {
-        told, mut tried, ..
-    } = up_over(root, &side);
+    let in_unit = std::env::var_os("TOD_STUCK_UNIT").is_some() && manager();
+    let settings: Vec<String> = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .iter()
+    .map(|setting| (*setting).to_owned())
+    .collect();
+    let lines = side.lines();
+    let unit = in_unit.then(|| Unit::service("stuck", &settings, root, &side));
+    let (told, mut tried) = if let Some(unit) = &unit {
+        let from = Instant::now();
+        let came = comes_inside(Duration::from_secs(60), || {
+            side.lines() > lines && health_through(&side).is_ok()
+        });
+        let told = format!(
+            "the unit came up={came} in {} ms; unit={}; the document: {}",
+            from.elapsed().as_millis(),
+            state_of(&unit.show()),
+            read()
+        );
+        (told, None)
+    } else {
+        let Up { told, tried, .. } = up_over(root, &side);
+        (told, Some(tried))
+    };
     let resumed = word_through(&side, "resume", None).map(|said| (said.exit, said.out));
     println!(
         "{label}: b: laid={laying:?}; a start: {told}; a resume through the endpoint: {resumed:?}"
@@ -12945,26 +12970,68 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
         });
         named.map(str::to_owned).collect()
     };
+    let lone_count = knob("TOD_STUCK_LONE", 0);
+    let lone_ahead = Duration::from_secs(knob("TOD_STUCK_LONE_AHEAD_S", 0));
+    let lone_limit = Duration::from_secs(knob("TOD_STUCK_LONE_LIMIT_S", 70));
+    let lone_gap = Duration::from_secs(knob("TOD_STUCK_LONE_GAP_S", 5));
+    let lone_rows = || {
+        let mut rows = Vec::new();
+        std::thread::sleep(lone_ahead);
+        for nth in 0..lone_count {
+            let ends = || side.lives().iter().map(|life| life.ends.len()).sum::<usize>();
+            let (before, ahead, id) = (ends(), read(), format!("lone-{nth}"));
+            let (sent, began) = (now_ms(), Instant::now());
+            let answered = side.call(&post("/v1/intake", &event(&id)));
+            let (code, answered_ms) = (answered.map(|(code, _)| code), began.elapsed().as_millis());
+            let ended = comes_inside(lone_limit, || ends() > before);
+            let lives = side.lives();
+            let behind = |notes: &Vec<u64>| notes.iter().filter(|at| **at >= sent).count();
+            let next = |notes: &Vec<u64>| notes.iter().find(|at| **at >= sent).map(|at| at - sent);
+            let claim = lives.iter().filter_map(|life| next(&life.claims)).next();
+            let end = lives.iter().filter_map(|life| next(&life.ends)).next();
+            let waits: usize = lives.iter().map(|life| behind(&life.waits)).sum();
+            let claims: usize = lives.iter().map(|life| behind(&life.claims)).sum();
+            rows.push(format!(
+                "{id}: answered {code:?} in {answered_ms} ms; ended={ended}; ms from the post to the \
+                 next claim: {claim:?}, to the next end: {end:?}; the loop's waits behind the post: \
+                 {waits}, its claims: {claims}; the document ahead: {ahead}; behind: {}",
+                read()
+            ));
+            std::thread::sleep(lone_gap);
+        }
+        rows
+    };
     let mut early = String::new();
-    if std::env::var_os("TOD_STUCK_REPEAT_FIRST").is_some() {
+    let lone = if std::env::var_os("TOD_STUCK_REPEAT_FIRST").is_some() {
         let all: Vec<&String> = first.iter().chain(&held_ids).collect();
         let sent =
             |id: &&&String| matches!(side.call(&post("/v1/intake", &event(id))), Ok((202, _)));
         let count = all.iter().filter(sent).count();
         let (from, mut seen) = (Instant::now(), Vec::<(u64, String)>::new());
-        while from.elapsed() < Duration::from_secs(knob("TOD_STUCK_AFTER_S", 100)) {
-            let line = format!("{} restart_alerts={}", read(), ids_of(&status()).len());
-            if seen.last().is_none_or(|last| last.1 != line) {
-                seen.push((from.elapsed().as_secs(), line));
+        let rows = std::thread::scope(|scope| {
+            let beside = scope.spawn(lone_rows);
+            while from.elapsed() < Duration::from_secs(knob("TOD_STUCK_AFTER_S", 100)) {
+                let line = format!("{} restart_alerts={}", read(), ids_of(&status()).len());
+                if seen.last().is_none_or(|last| last.1 != line) {
+                    seen.push((from.elapsed().as_secs(), line));
+                }
+                std::thread::sleep(Duration::from_secs(2));
             }
-            std::thread::sleep(Duration::from_secs(2));
-        }
+            beside.join().expect("the lone arrivals end")
+        });
         early = format!(
             "ahead of any cancel a repeat of each of the {} keys: answered_202={count}; the document \
              and the count of restart alerts by s behind it: {seen:?};",
             all.len()
         );
-    }
+        rows
+    } else {
+        lone_rows()
+    };
+    println!(
+        "{label}: lone: {} new arrivals, one at a time, beside the tasks that stand: {lone:#?}",
+        lone.len()
+    );
     let ids = if early.is_empty() {
         ids
     } else {
@@ -12984,16 +13051,30 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
     let rested = comes_inside(Duration::from_secs(40), || at_rest(&side));
     let (at_the_end, status_at_the_end) = (read(), status());
     let state = |process: &std::process::Child| support::process_state(process.id());
-    let ended = if tried.process.as_ref().map(state) == Some('Z') {
+    let ended = if let Some(unit) = &unit {
+        let shown = state_of(&unit.show());
+        format!(
+            "by the unit's stop in {} ms; the unit ahead of it: {shown}; behind it: {}",
+            unit.stop(),
+            state_of(&unit.show())
+        )
+    } else if tried
+        .as_ref()
+        .and_then(|tried| tried.process.as_ref().map(state))
+        == Some('Z')
+    {
         let status = tried
-            .process
-            .take()
+            .as_mut()
+            .and_then(|tried| tried.process.take())
             .and_then(|mut process| process.wait().ok());
         format!("by itself: {status:?}")
     } else {
-        tried.stop();
+        if let Some(tried) = tried.take() {
+            tried.stop();
+        }
         "by SIGTERM".to_owned()
     };
+    drop(unit);
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
     for (_, state) in open_tasks(root) {
         *states.entry(state).or_default() += 1;
