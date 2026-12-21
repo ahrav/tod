@@ -275,17 +275,6 @@ impl LiveConnection {
     }
 }
 
-fn shut(slot: &mut Option<LiveConnection>) {
-    let leaks = |kept: &LiveConnection| kept.marked() && kept.set_db_config(HOLD, true).is_err();
-    std::mem::forget(slot.take().filter(leaks));
-}
-
-impl Drop for IntakeSpool {
-    fn drop(&mut self) {
-        drop(self.lock());
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Lock {
     Kept,
@@ -352,7 +341,7 @@ impl Fault {
             }
             Self::Closed => PortError::new(PortErrorKind::Unavailable, CLOSED),
         };
-        shut(connection);
+        *connection = None;
         answer
     }
 }
@@ -855,9 +844,11 @@ impl IntakeSpool {
         if lock == Lock::Sole {
             connection.file(|entry| entry.sole = entry.sole.take().or(held.take()));
         }
-        connection
-            .set_db_config(HOLD, false)
-            .map_err(OpenError::engine(HOLD_STEP))?;
+        if !connection.sole() {
+            connection
+                .set_db_config(HOLD, false)
+                .map_err(OpenError::engine(HOLD_STEP))?;
+        }
         connection.live = connection.live.or(held.take());
         Ok(Self {
             base,
@@ -1086,7 +1077,7 @@ impl IntakeSpool {
         match answer {
             Ok((value, long)) => {
                 if long && self.copy(connection).is_err() {
-                    shut(&mut slot);
+                    *slot = None;
                 }
                 Ok(value)
             }
@@ -1094,7 +1085,7 @@ impl IntakeSpool {
                 let answer = fault.settle(&mut slot);
                 if slot.as_ref().is_some_and(|kept| !kept.is_autocommit()) {
                     // Dropping the kept connection releases the open transaction's lock.
-                    shut(&mut slot);
+                    *slot = None;
                 }
                 Err(answer)
             }
@@ -1129,7 +1120,7 @@ impl IntakeSpool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.lowered.load(Ordering::Relaxed) || slot.iter().any(LiveConnection::marked) {
-            shut(&mut slot);
+            *slot = None;
         }
         slot
     }
