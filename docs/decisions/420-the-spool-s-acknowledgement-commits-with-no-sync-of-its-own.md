@@ -8,9 +8,9 @@ level to `NORMAL` for its one write transaction, inside the handle's lock, and s
 any checkpoint statement and before the lock is released. A handle whose level does not read back as `FULL` is closed
 inside the lock, and a handle that a call left lowered is closed at its next call or at `is_dead`. Every `append`
 commits at `FULL` on every path, and so does the first advancing acknowledgement of a handle that has synced no
-commit of its own, and every acknowledgement of a handle of the shared mode. No port's sentence or signature, no
-stored form, no statement of
-`append`, no statement of the acknowledgement's transaction and no line of the kernel changes. The decision panel
+commit of its own, and every acknowledgement of a handle of the shared mode. The port, stored form, kernel and
+SQL of the acknowledgement transaction are unchanged. `append` executes its `COMMIT` through `commit_sql` so
+the tests can return an engine error at that statement. The decision panel
 added an eighth condition, the remedy of review round 1's finding C1: a mark for the spool's log that every handle
 of the process reads (section "The eighth condition"). On round 2's findings C1, C2 and C3 it ruled the lowered
 acknowledgement a mode of a sole owner of the spool (section "The sole owner's mode").
@@ -172,8 +172,9 @@ device's log, and a power loss then loses an accepted delivery.
   checkpoint of `run` (`Checkpoint::Failed`, step "truncate the log") and a commit (`Fault::Commit`). The call
   that met it keeps its answer: the committed value where `copy` failed, the engine's answer where the truncating
   checkpoint failed, `OutcomeUnknown` where the commit failed. Where a checkpoint's statement answers that error
-  and the restore of the busy timeout behind it fails too, `checkpoint` answers the statement's error, and both
-  callers pass every error of `checkpoint` to `meets`. An error of another primary code keeps the road it
+  and restoring the busy timeout also fails, truncation reports the checkpoint's step and code; the threshold
+  call returns the committed value and closes the handle. Both paths check the statement error for the mark.
+  An error of another primary code keeps the road it
   had at each place. A lowered acknowledgement whose own commit fails and whose set-back fails too answers
   `Fault::Lowered` and sets no mark; at `NORMAL` that commit's sync covers no frame of an earlier commit, since
   the engine syncs a restarted log's header alone and restarts only a log that a checkpoint copied whole.
@@ -409,7 +410,8 @@ match it reads the sole open's road answer `Ok(())` beside the shared handle.
 turned red, each by point 2 or point 5. The lead ruled that they move, as a closed list, and said that the
 panel's seats had not seen them by name. Seven cases of `endpoints.rs` read what they need through the health
 document's count of accepted deliveries, open their handle behind the service's end, or open it inside the
-service's process, where it joins the entry. Six cases of
+service's process, where it joins the entry. The restart cases also read `unread` through operator `status`
+while the worker is parked: zero before the repeat POST and one at its `202`, before the next pass. Six cases of
 `serve_parts.rs` expect the index kept behind a closed set-up and plant their directory, link or pipe in its
 place. Five cases of `serve.rs` put a spool back through a helper that removes the log and the index beside the
 files it writes. The case of a spool write past a file size limit held a handle of a second process beside the
@@ -437,7 +439,7 @@ reads three frames and one sync, the second three frames and no sync ahead of th
 and the third three frames and no sync ahead of the threshold checkpoint's sync of the log. In the case of a
 kernel's handle beside a producer's, both of the sole mode, each of the producer's four appends and the kernel's
 first acknowledgement read one sync, the kernel's next two acknowledgements read six frames and no sync, and the
-close of both handles reads no sync and no write. A trace of the burst bench at the head is pending.
+close of both handles reads no sync and no write. The burst trace is reported below.
 
 *Lines.* The mode changes 103 lines of `crates/tod-intake-spool/src/lib.rs` and 14 lines of the three files of
 `crates/tod`, 117 under the stop of 220 that the lead set. Against the default branch at `9a3d1ce3` `lib.rs` reads
@@ -580,25 +582,21 @@ write lock, with the handle closed where that set-back is denied.
 
 ## The span's syncs at the base and at the head
 
-Every figure of this section is of the binary of `500e5e9d`. `a6767e78`, `76d4ff00`, `8b85a878` and `5552b6db`
-change `src/lib.rs` behind it, and so do the commits of the sole owner's mode, from which the burst measure makes
-its spool through `create_sole`; a trace of the head's binary by the same command is pending.
-
-A system-call trace of one run of the burst bench at the base `96019fd0` and one at `500e5e9d`, the
-commit of this change's code, by the method of
+A system-call trace of one run of the burst bench at the merge base `9a3d1ce3` and one at `f465667c`, with
+the writer gate, mark and sole-owner spool in the head binary, by the method of
 "The span's syncs at the base and at the head" in `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`:
 the binary that `cargo bench -p tod --bench burst_intake --no-run` names, built with cargo started at the root of
 each commit's tree under the workspace's `.cargo/config.toml`, which sets `LIBSQLITE3_FLAGS` to
-`-DHAVE_FDATASYNC=1`, so the compiled-in engine's syncs are `fdatasync` calls and 22 calls of each whole trace
-are `fsync` calls on both sides. The trace ran as `strace -f -y -s 0 -e
+`-DHAVE_FDATASYNC=1`. The count includes successful `fsync` and `fdatasync` calls, including directory syncs.
+The trace ran as `strace -f -y -s 0 -e
 trace=pwrite64,write,fsync,fdatasync,openat,close,unlinkat,unlink,ftruncate -o <file> <binary>`. The span starts
 behind the sync of the commit that stores the cursors and ends ahead of the stores' close; a commit is a sync of a
 log directly behind a write of frames to that log. A sync of the log that a write to the log's main file and that
 file's sync follow, with no write to the log between, is a checkpoint's, also where it stands directly behind an
 unsynced acknowledgement's frames, and a sync behind a write of 32 bytes at offset 0 of the log is a restarted
 log's header's. The base's executable has SHA-256
-`b2c67090da4faf5d7d30933300f5d6be08913b7ebbcb4c96c3b2d098004b95ee` and the head's
-`1cd0622e1a337ea26d8dcc3f2ad57fd69df149fc49b959300c6c75e056552625`.
+`a50f745accb97fe1dcda78471b26cd5511cce9002077c272824ea71fddb2cc7f` and the head's
+`bf34427fd15835b0cb0b1f9d45cdb7e79af8151c6942dc2a915bf59e813adcc2`.
 
 | In the span, each a sync call | Base | Head |
 |---|---|---|
@@ -611,13 +609,12 @@ log's header's. The base's executable has SHA-256
 | Record store: log commits; other log syncs; file syncs | 96; 2; 1 | 96; 2; 1 |
 | Sum of sync calls | 334 | 246 |
 
-Outside the span the two traces read alike, call for call: 2,608 sync calls from the bench's start through the
-sync of the commit that stores the cursors, 2,561 of them commits of the spool's log, one for each of the 2,560
-appends and one for the layout commit of `create`, and 12 at the stores' close. Each `append` ahead of the span
-reads one sync of the spool's log on both sides. In the span the spool's checkpoint sync of the log stands
-directly behind an acknowledgement's frames at the head. The one count that differs is the spool's 88
-acknowledgements, by ruling 5. The lines of the diff that set or read back the level are the lowering in `ack`
-and the set-back's call of `full`, whose two statements keep their lines.
+The cursor commit is sync 2,611 at the base and 2,616 at the head. Each trace includes 2,561 spool-log commit
+syncs through that point: one for the layout and one per append for 2,560 deliveries. The last in-span sync is
+a record-log commit, number 2,945 at the base and 2,862 at the head. Twelve close syncs follow at the base and
+ten at the head, where the sole owner keeps the spool log. The whole-process counts are 2,957 and 2,872. Within
+the span only the 88 acknowledgement syncs differ. At `f465667c`, `ack` sets `NORMAL` at `src/lib.rs:1321`
+and calls `full` at line 1365; `full` sets `FULL` at line 1749 and reads the level at line 1752.
 
 ## The burst pair's readings and the terms that remain
 
