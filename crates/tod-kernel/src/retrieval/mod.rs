@@ -363,7 +363,18 @@ impl Retriever {
             versions: BTreeSet::from([VERSION]),
         };
         out.bound = Some(identity);
-        let mut judged = || self.judged(kernel, lease, generation, identity, &mut rows);
+        let mut judged = || -> Result<Result<Timestamp, GapKind>, KernelError> {
+            let (_, version) = kernel.running(lease)?;
+            if !enabled() {
+                return Ok(Err(GapKind::Unavailable(Reason::SwitchedOff)));
+            }
+            let now = kernel.now()?;
+            let changed = rows[0].1 != Some(version) || !kernel.unchanged(&rows[1..])?;
+            if changed && home_identity(kernel, lease.task, &mut rows)? != Some(identity) {
+                return Ok(Err(GapKind::Denied));
+            }
+            Ok(Ok(now))
+        };
         let dropped = |_| GapKind::Unavailable(Reason::Dropped);
         let reply = provider.bind(&bind);
         let offer = match judged()?.and_then(|now| reply.accept(&bind.call, now).map_err(dropped)) {
@@ -407,26 +418,6 @@ impl Retriever {
             Err(kind) => kind,
         };
         out.put(find.sources.iter().chain(sent.then_some(&tod)), kind)
-    }
-
-    fn judged(
-        &self,
-        kernel: &Kernel,
-        lease: &Lease,
-        generation: u64,
-        identity: Identity,
-        rows: &mut Vec<(Key, Option<u64>)>,
-    ) -> Result<Result<Timestamp, GapKind>, KernelError> {
-        let (_, version) = kernel.running(lease)?;
-        if self.generation.load(SeqCst) != generation {
-            return Ok(Err(GapKind::Unavailable(Reason::SwitchedOff)));
-        }
-        let now = kernel.now()?;
-        let changed = rows[0].1 != Some(version) || !kernel.unchanged(&rows[1..])?;
-        if changed && home_identity(kernel, lease.task, rows)? != Some(identity) {
-            return Ok(Err(GapKind::Denied));
-        }
-        Ok(Ok(now))
     }
 
     fn found(
