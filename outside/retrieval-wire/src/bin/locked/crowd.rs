@@ -14,7 +14,7 @@ use super::{LAY, Waits, cursor_on, kind, micros, passed, put, renewal, second_le
 type Act = Box<dyn FnMut() -> (u64, &'static str) + Send>;
 
 /// `touch` returns the version-checked cursor commit's duration in microseconds and its result kind.
-fn touch(store: &Arc<dyn RecordStore>, key: &RowKey) -> (u64, &'static str) {
+pub fn touch(store: &Arc<dyn RecordStore>, key: &RowKey) -> (u64, &'static str) {
     let row = store.get(key).expect("the store reads");
     let row = row.expect("the cursor stands");
     let version = row.version();

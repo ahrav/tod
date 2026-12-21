@@ -80,8 +80,66 @@ fn compartment_file(root: &Path) -> PathBuf {
     root.join(name.expect("a compartment's file stands"))
 }
 
+/// `meets beside <directory> <seconds> <pause milliseconds>` times one blob store handle's puts while a second
+/// handle of the same store continuously puts blobs into the same compartment.
+fn beside(root: &Path, seconds: u64, pause: u64) {
+    let dir = root.join(format!("meets-beside-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("the directory takes a new directory");
+    let start = Timestamp::from_millis(START);
+    let scope = ScopeId::mint(start, 1).expect("the start lies inside the id range");
+    let compartment = CompartmentId::of(scope);
+    let paced = FsBlobStore::create(&dir.join("blobs"), Durability::Full).expect("a blob store");
+    let ahead = paced.put(compartment, b"ahead of the rounds");
+    ahead.expect("a put ahead of the rounds");
+    let busy = FsBlobStore::open(&dir.join("blobs")).expect("a second handle opens the store");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        let (mut count, mut refused) = (0_u64, 0_u64);
+        while !stopped.load(Ordering::SeqCst) {
+            let payload = format!("busy {count} {}", "y".repeat(300));
+            refused += u64::from(busy.put(compartment, payload.as_bytes()).is_err());
+            count += 1;
+        }
+        (count, refused)
+    });
+    let began = Instant::now();
+    let (mut waits, mut refused) = (Vec::new(), 0_u64);
+    while began.elapsed() < Duration::from_secs(seconds) {
+        std::thread::sleep(Duration::from_millis(pause));
+        let payload = format!("paced {} {}", waits.len(), "x".repeat(300));
+        let asked = Instant::now();
+        let answer = paced.put(compartment, payload.as_bytes());
+        waits.push(u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX));
+        refused += u64::from(answer.is_err());
+    }
+    stop.store(true, Ordering::SeqCst);
+    let (count, busy_refused) = thread.join().expect("the writing thread ends");
+    waits.sort_unstable();
+    let at = |place: usize| waits.get(place).copied().unwrap_or(0);
+    println!(
+        "beside\tthe paced handle pauses, milliseconds\tseconds\tputs of the paced handle\tthe put, microseconds: least\tmedian\tmost\tof them ended with an error\tputs of the handle with no pause\tof them ended with an error"
+    );
+    println!(
+        "beside\t{pause}\t{seconds}\t{}\t{}\t{}\t{}\t{refused}\t{count}\t{busy_refused}",
+        waits.len(),
+        at(0),
+        at(waits.len() / 2),
+        at(waits.len().saturating_sub(1)),
+    );
+    drop(paced);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, root, seconds, pause] = args.as_slice()
+        && mode == "beside"
+    {
+        let number = |text: &String, or: u64| text.parse().unwrap_or(or);
+        beside(Path::new(root), number(seconds, 20), number(pause, 250));
+        return;
+    }
     let holds: Vec<u64> = args
         .iter()
         .skip(2)
