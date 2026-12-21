@@ -1431,6 +1431,11 @@ struct Rules {
 struct Held {
     ground: Ground,
     window: Window,
+    /// `open` initializes all three entries to `ground.holds(state)`. `at[0]` tracks the latest `take` result;
+    /// `at[1]` captures `at[0]` each time `read` receives a previously unseen `Reading`; `at[2]` captures
+    /// `at[1]` at the start of each `read`.
+    at: [bool; 3],
+    reads: Vec<Reading>,
 }
 
 impl Held {
@@ -1438,16 +1443,28 @@ impl Held {
         let mut held = Self {
             ground,
             window: Window::default(),
+            at: [false; 3],
+            reads: Vec::new(),
         };
         held.take(state);
+        held.at = [held.at[0]; 3];
         held
     }
 
     fn take(&mut self, state: &Snapshot) {
-        if self.ground.holds(state) {
+        self.at[0] = self.ground.holds(state);
+        if self.at[0] {
             self.window.refused = true;
         } else {
             self.window.passed = true;
+        }
+    }
+
+    fn read(&mut self, reading: &Reading) {
+        self.at[2] = self.at[1];
+        if !self.reads.contains(reading) {
+            self.at[1] = self.at[0];
+            self.reads.push(reading.clone());
         }
     }
 }
@@ -1456,8 +1473,20 @@ impl Engine for Run {
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
         let core = self.core();
         let held = core.windows.get(&slot)?;
-        let held = held.iter().find(|held| held.ground.stage() == stage)?;
-        Some(held.window)
+        let of = if stage == Stage::Cut {
+            Stage::Size
+        } else {
+            stage
+        };
+        let held = held.iter().find(|held| held.ground.stage() == of)?;
+        Some(if stage == Stage::Cut {
+            Window {
+                passed: !held.at[2],
+                refused: held.at[2],
+            }
+        } else {
+            held.window
+        })
     }
 
     fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
@@ -1465,8 +1494,19 @@ impl Engine for Run {
         if !core.flights.contains_key(&slot) {
             return;
         }
-        if let Some(sought) = core.sought.get_mut(&slot) {
-            sought.read(read());
+        let core = &mut *core;
+        let mut sized = core.windows.get_mut(&slot).into_iter().flatten();
+        let sized = sized.find(|held| held.ground.stage() == Stage::Size);
+        let sought = core.sought.get_mut(&slot);
+        if sized.is_none() && sought.is_none() {
+            return;
+        }
+        let reading = read();
+        if let Some(held) = sized {
+            held.read(&reading);
+        }
+        if let Some(sought) = sought {
+            sought.read(reading);
         }
     }
 

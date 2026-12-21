@@ -531,7 +531,7 @@ fn over_the_bound(
         match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
             Some(Err(KernelError::TooLarge)) => {
                 ctx.count(witness::STEP_TOO_LARGE);
-                windowed(&KernelError::TooLarge, ctx.window(Stage::Size)).map(Some)
+                windowed(&KernelError::TooLarge, ctx.window(Stage::Cut)).map(Some)
             }
             Some(Err(error)) => {
                 ctx.count(witness::STEP_OTHER);
