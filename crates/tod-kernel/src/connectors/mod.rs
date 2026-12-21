@@ -128,7 +128,7 @@ pub struct Consulted {
     pub statement: TraceId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unchecked {
     Part,
     Stale,
@@ -138,18 +138,14 @@ enum Unchecked {
     Withheld,
 }
 
-impl Unchecked {
-    const fn word(self) -> &'static str {
-        match self {
-            Self::Part => "part",
-            Self::Stale => "stale",
-            Self::Denied => "denied",
-            Self::Unavailable => "unavailable",
-            Self::Refused => "refused",
-            Self::Withheld => "withheld",
-        }
-    }
-}
+const WORDS: [&str; 6] = [
+    "part",
+    "stale",
+    "denied",
+    "unavailable",
+    "refused",
+    "withheld",
+];
 
 #[derive(Default)]
 struct Consult {
@@ -209,7 +205,7 @@ impl Consult {
             text += &format!("changed {name} {note}\n");
         }
         for word in self.unchecked {
-            text += &format!("unchecked {name} {}\n", word.word());
+            text += &format!("unchecked {name} {}\n", WORDS[word as usize]);
         }
         self.readings.sort_by_key(|(from, _)| *from);
         let readings = self.readings.into_iter().map(|(_, reading)| reading);
@@ -525,6 +521,7 @@ mod tests {
     use tod_core::records::{ConnectionId, Locator, TaskId, Timestamp};
 
     use super::kept_note_id;
+    use super::{Consult, span};
 
     #[test]
     fn a_kept_note_id_has_a_known_answer() {
@@ -537,5 +534,29 @@ mod tests {
             id, "01a3185c5000e181782e0a63196ba75a",
             "the kept-read id of {task}, tracker, the resource and position 3"
         );
+    }
+
+    #[test]
+    fn a_statement_has_a_known_form() {
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
+        let connection = ConnectionId::new("tracker").expect("a connection id");
+        let resource = Locator::new("deploys\napi").expect("a resource");
+        let kept = kept_note_id(task, &connection, &resource, 3);
+        let read = kept_note_id(task, &connection, &resource, 4);
+        let consult = Consult {
+            reused: vec![(None, kept, span(34_200_000, 35_760_000))],
+            read: vec![(Some(read), span(35_760_000, 36_360_000))],
+            changed: Some(kept),
+            ..Consult::default()
+        };
+        let telemetry = ConnectionId::new("telemetry").expect("a connection id");
+        let (_, payload) = consult.finish(&telemetry);
+        let want = "tod reuse v1\n\
+            reused telemetry 01a3185c5000e181782e0a63196ba75a 34200000 35760000\n\
+            read telemetry 01a3185c50003ba37adef1be371ab047 35760000 36360000\n\
+            changed telemetry 01a3185c5000e181782e0a63196ba75a\n";
+        let text = String::from_utf8(payload).expect("a statement is text");
+        assert_eq!(text, want, "the statement of the literal example");
     }
 }
