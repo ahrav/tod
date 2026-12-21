@@ -165,15 +165,27 @@ In `crates/tod-intake-spool/src/tests/unsynced.rs`:
   the landed `AtClose`, runs inside the owner's connection close, behind its step and ahead of the release of its
   `Share`: a plain `open` joins, appends and is dropped. Behind the outer drop `kept_log(&dir) == EMPTY`, and the
   next first open reads the arrival.
+  Ahead of its join the destructor reads `entry.gate` as `None`: inside the owner's close the gate that the
+  owner's step took stands released.
 - `a_last_close_whose_checkpoint_a_reader_holds_leaves_the_log_s_bytes_and_loses_nothing`. A connection of the test,
   its own close held, stands in a read transaction at the log's end, and the handle's busy timeout is 3,600 s. The
   log keeps its bytes and the index counts each of its frames copied; behind the reader's close the next first open,
   through `open_sole`, reads and writes the log's header and frames once, empties the log and reads every delivery
   and the acknowledged position.
+  A destructor on the owner's connection, the landed `AtClose`, reads `entry.gate` as `None` and `entry.faulted` as
+  `false`: inside the connection's close behind a held checkpoint the gate stands released and the file unmarked.
 - `a_last_close_that_finds_the_gate_held_by_another_thread_or_its_own_runs_no_checkpoint`. In two rows the case
   writes into the entry's gate another thread's id or the dropping thread's own, through a share that it then
   drops, and drops the sole owner: the log keeps the bytes that stood with frames and the index its copied count,
   and the next first open empties the log and reads the delivery.
+- `the_last_close_of_a_handle_that_a_call_left_lowered_runs_no_checkpoint_and_loses_nothing`. A sole owner appends,
+  its `lowered` flag is set as the landed case `a_handle_that_a_call_left_lowered_closes_at_its_next_call` sets
+  it, and it is dropped as the file's last handle: the log keeps the bytes that stood with frames and the index its
+  copied count, and the next first open empties the log and reads the delivery.
+- `the_last_close_of_a_shared_handle_prepares_no_checkpoint_statement`. A shared handle on a connection whose
+  `Levels` records each statement of the synchronous level, of a transaction and of a checkpoint appends and is
+  dropped as the file's last: the close records no statement, and the engine's close removes the log that stood
+  with frames and its index.
 - `the_arm_that_hands_a_wrapped_truncation_fault_to_the_mark_marks_the_file_under_a_hand_built_fault`, built on the
   helper `pair`: `run` meets the truncating checkpoint's I/O error wrapped in a failed set-back and marks the file by
   the arm that marks a wrapped commit. No production path builds that fault: the road through `ack` hands `run` a
@@ -360,3 +372,6 @@ head" of issue 420's entry. The burst bench's `drive` reads the span's clock whi
   are the engine's own. The cases read the gate, the mark and both error arms of the drop; a checkpoint that fails
   behind its copy, with a main file that holds some of the pages, is a row of the outside measurement, pending at
   this commit.
+- No case of the repository reads a mark that another thread sets between `lock`'s read of the mark and the
+  step's read of `entry.faulted`. The two reads differ in that window alone, and a case of it needs two threads at
+  a lock in real time.
