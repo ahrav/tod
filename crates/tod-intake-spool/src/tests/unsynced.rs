@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::time::Duration;
@@ -14,11 +16,11 @@ use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN, Position, Timestam
 use super::scratch::Scratch;
 use super::{
     AFTER_METADATA, BASE, NOW, arrival, at, case, hooked, log_length, log_of, other, overwrite,
-    pragma, short, source, spool, unlaid_at, watching,
+    pieces, positioned, pragma, short, source, spool, unlaid_at, watching,
 };
 use crate::{
-    CLOSED, FILE_FULL, FILE_NAME, HOLD, IntakeSpool, LOG_FULL, Lock, MARKED, MAX_FRAMES, OpenError,
-    Owed, Share, connect, sidecar,
+    CLOSED, FILE_FULL, FILE_NAME, HOLD, IntakeSpool, LIVE, LOCK_FILE, LOG_FULL, Lock, MARKED,
+    MAX_FRAMES, OpenError, Owed, Share, connect, index_header, sidecar,
 };
 
 const LOWER: &str = "synchronous NORMAL";
@@ -1464,4 +1466,305 @@ fn a_handle_that_meets_the_failure_as_the_file_s_one_connection_closes_with_its_
     closed_alone(&dir, &handle, &main, "commit");
     drop(handle);
     commit.remove();
+}
+
+fn copied(dir: &Path) -> Option<u32> {
+    let path = dir.join(FILE_NAME);
+    let share = Share::take(&path)?;
+    let header = index_header(Some(&share), &path)?;
+    Some(u32::from_ne_bytes([
+        header[96], header[97], header[98], header[99],
+    ]))
+}
+
+#[derive(Clone, PartialEq)]
+struct Log(Vec<u8>);
+
+impl std::fmt::Debug for Log {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
+fn kept_log(dir: &Path) -> (Option<Log>, Option<u32>) {
+    (std::fs::read(log_of(dir)).ok().map(Log), copied(dir))
+}
+
+#[test]
+fn the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_next_first_open() {
+    let name = source("producer");
+    for row in ["open", "open_sole"] {
+        let mut case = case(&format!("sole-last-close-{row}"));
+        let (dir, handle) = owned(&mut case);
+        for key in ["a", "b", "c"] {
+            handle.append(&name, &arrival(key)).expect("append");
+        }
+        assert_eq!(
+            (handle.ack(&name, at(BASE + 1)), file_lowered(&dir)),
+            (Ok(()), true),
+            "{row}: the acknowledgement behind the handle's synced appends is a lowered one"
+        );
+        let stood = kept_log(&dir);
+        drop(handle);
+        assert_eq!(
+            kept_log(&dir),
+            stood,
+            "{row}: the file's last close leaves the log's bytes and the index's count of copied frames"
+        );
+        let length = log_length(&dir);
+        drop(positioned());
+        let opened = match row {
+            "open" => IntakeSpool::open(&dir),
+            _ => IntakeSpool::open_sole(&dir),
+        };
+        let opened = opened.expect("the next first open");
+        let (rewritten, emptied) = (positioned(), log_length(&dir));
+        let batch = opened.read(&name, Position::START, 8).expect("read");
+        assert_eq!(
+            (rewritten, emptied, batch.arrivals()),
+            (
+                pieces(length, 4_096),
+                0,
+                [arrival("b"), arrival("c")].as_slice()
+            ),
+            "{row}: the next first open reads and writes the log's header and frames once and empties the log, \
+             and the two arrivals above the acknowledged position read back"
+        );
+        assert_eq!(
+            (opened.last(&name), opened.acked(&name)),
+            (Ok(at(BASE + 3)), Ok(at(BASE + 1))),
+            "{row}: the last position of the three answered appends and the acknowledged position"
+        );
+        drop(opened);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_the_drops() {
+    let name = source("producer");
+    for row in ["quiet-last", "quiet-first"] {
+        let mut case = case(&format!("sole-{row}"));
+        let (dir, quiet) = owned(&mut case);
+        let peer = IntakeSpool::open_sole(&dir).expect("a second sole handle");
+        for key in ["a", "b"] {
+            peer.append(&name, &arrival(key)).expect("append");
+        }
+        assert_eq!(
+            quiet.last(&name),
+            Ok(at(BASE + 2)),
+            "{row}: the quiet handle's last call, a read"
+        );
+        assert_eq!(
+            (peer.ack(&name, at(BASE + 1)), file_lowered(&dir)),
+            (Ok(()), true),
+            "{row}: the peer's first lowered acknowledgement, behind the quiet handle's last call"
+        );
+        let stood = kept_log(&dir);
+        let (first, last) = match row {
+            "quiet-last" => (peer, quiet),
+            _ => (quiet, peer),
+        };
+        drop(first);
+        let between = kept_log(&dir);
+        drop(last);
+        assert_eq!(
+            [between, kept_log(&dir)],
+            [stood.clone(), stood],
+            "{row}: behind each drop the log's bytes and the index's count of copied frames stand"
+        );
+        case.remove();
+    }
+    let mut case = case("sole-no-ack");
+    let (dir, owner) = owned(&mut case);
+    owner.append(&name, &arrival("a")).expect("append");
+    let stood = kept_log(&dir);
+    drop(owner);
+    assert_eq!(
+        kept_log(&dir),
+        stood,
+        "a sole owner that made no acknowledgement leaves its log"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_shared_handle_s_ack_commits_at_full_and_its_last_close_removes_the_log() {
+    let mut case = case("shared-ack");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (handle, levels) = recorded(&dir, None, Lock::Shared);
+    let name = source("producer");
+    for key in ["a", "b", "c"] {
+        handle.append(&name, &arrival(key)).expect("append");
+    }
+    levels.take();
+    for through in [BASE + 1, BASE + 2] {
+        assert_eq!(
+            (
+                handle.ack(&name, at(through)),
+                levels.take(),
+                file_lowered(&dir)
+            ),
+            (Ok(()), texts([BEGIN, COMMIT]), false),
+            "an advancing acknowledgement of a shared handle that has synced runs no statement on the level and \
+             leaves the file's lowered unset"
+        );
+    }
+    let stood = kept_log(&dir).0.is_some_and(|log| !log.0.is_empty());
+    drop(handle);
+    assert_eq!(
+        (stood, kept_log(&dir)),
+        (true, (None, None)),
+        "the shared handle's close, the file's last, runs the engine's checkpoint, which removes the log and its index"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused()
+ {
+    let name = source("producer");
+    let mut sole = case("sole-joined");
+    let (dir, owner) = owned(&mut sole);
+    let joined = IntakeSpool::open(&dir).expect("a plain open joins through the entry");
+    for key in ["a", "b"] {
+        joined.append(&name, &arrival(key)).expect("append");
+    }
+    assert_eq!(
+        (joined.ack(&name, at(BASE + 1)), file_lowered(&dir)),
+        (Ok(()), true),
+        "the joined handle's acknowledgement behind its own synced appends is a lowered one"
+    );
+    drop(owner);
+    let stood = kept_log(&dir);
+    drop(joined);
+    assert_eq!(
+        kept_log(&dir),
+        stood,
+        "the joined handle's close, the file's last, leaves the log's bytes and the index's count of copied frames"
+    );
+    sole.remove();
+    let mut shared = case("sole-beside-shared");
+    let (dir, created) = spool(&mut shared);
+    let declined = |_: &dyn Fn() -> Duration, _: &OpenError| false;
+    let road = |sole: bool, dir: &Path| {
+        let (hold, now) = (|at: &Path| File::open(at), std::time::Instant::now);
+        IntakeSpool::enter_as(sole, dir, connect, hold, &File::sync_all, now, declined).map(drop)
+    };
+    let held = OpenError::Failed {
+        step: LIVE,
+        code: 0,
+    };
+    assert_eq!(
+        (
+            road(true, &dir),
+            created.append(&name, &arrival("a")),
+            file_lowered(&dir)
+        ),
+        (Err(held.clone()), Ok(at(BASE + 1)), false),
+        "the sole open's road with its retry declined answers the held live lock beside the shared handle, which \
+         goes on"
+    );
+    drop(created);
+    std::fs::remove_file(dir.join(LOCK_FILE)).expect("remove the spool's lock file");
+    let owner =
+        IntakeSpool::open_sole(&dir).expect("behind the shared handle's drop the sole open passes");
+    assert_eq!(
+        (road(false, &dir), road(true, &dir)),
+        (Err(held.clone()), Err(held)),
+        "on a spool without its lock file a second open of either mode answers the held live lock"
+    );
+    drop(owner);
+    shared.remove();
+}
+
+const OTHER_PROCESS: &str = "TOD_SPOOL_SOLE_OTHER_PROCESS";
+const OTHER_PROCESS_CASE: &str =
+    "tests::unsynced::an_open_by_another_process_beside_a_sole_owner_is_refused_in_both_modes";
+const REPORT: &str = "@tod-sole ";
+
+struct Started(Child);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn opens(dir: &Path) -> String {
+    let answers = (
+        IntakeSpool::open(dir).map(drop),
+        IntakeSpool::open_sole(dir).map(drop),
+    );
+    format!("{answers:?}")
+}
+
+fn other_process(dir: &Path) {
+    println!("{REPORT}{}", opens(dir));
+    let mut word = String::new();
+    std::io::stdin()
+        .read_line(&mut word)
+        .expect("read the parent's word");
+    if !word.is_empty() {
+        println!("{REPORT}{}", opens(dir));
+    }
+}
+
+#[test]
+fn an_open_by_another_process_beside_a_sole_owner_is_refused_in_both_modes() {
+    if let Some(dir) = std::env::var_os(OTHER_PROCESS) {
+        return other_process(Path::new(&dir));
+    }
+    let mut case = case("sole-other-process");
+    let (dir, owner) = owned(&mut case);
+    let peer = IntakeSpool::open(&dir).expect("a second handle joins through the entry");
+    let child = Command::new(std::env::current_exe().expect("the test binary's path"))
+        .args([
+            OTHER_PROCESS_CASE,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OTHER_PROCESS, &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the child");
+    let mut child = Started(child);
+    let id = child.0.id().to_string();
+    let noted = case.file(case.path().join("child.pid"));
+    std::fs::write(&noted, &id).expect("write the child's id");
+    assert_eq!(
+        std::fs::read_to_string(&noted).ok(),
+        Some(id),
+        "the child's id reads back as written"
+    );
+    let output = child.0.stdout.take().expect("the child's output");
+    let mut lines = BufReader::new(output).lines().map_while(Result::ok);
+    let mut report = || {
+        lines.find_map(|line| {
+            line.find(REPORT)
+                .map(|at| line[at + REPORT.len()..].to_owned())
+        })
+    };
+    let held = "Err(Failed { step: \"hold the live spool\", code: 0 })";
+    assert_eq!(
+        report(),
+        Some(format!("({held}, {held})")),
+        "beside the sole owner's two handles the child's open and its sole open answer the held live lock"
+    );
+    drop((owner, peer));
+    let mut input = child.0.stdin.take().expect("the child's input");
+    input.write_all(b"gone\n").expect("tell the child");
+    assert_eq!(
+        report(),
+        Some("(Ok(()), Ok(()))".to_owned()),
+        "behind the drop of the owner's handles the child opens in each mode"
+    );
+    let ended = child.0.wait().expect("the child ends");
+    assert!(ended.success(), "the child's own run passes: {ended}");
+    drop(child);
+    case.remove();
 }
