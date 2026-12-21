@@ -59,6 +59,8 @@ pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
             sources: vec![source],
             destinations: (0..DESTINATIONS.len()).map(destination).collect(),
             subjects: plan.findings,
+            ladders: Vec::new(),
+            links: 0,
         },
         arrivals: plan.arrivals(),
         expected: plan.expected.clone(),

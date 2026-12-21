@@ -1059,6 +1059,7 @@ mod sv_02_args_refused_line {
 
 mod sv_05_setup_acts_by_what_it_finds {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use tod::serve::layout::{CLIENT, DATA, HEALTH, SINK, SPOOL};
 
     fn leftovers(case: &Case, count: usize) -> Vec<(String, u64)> {
@@ -1221,37 +1222,122 @@ mod sv_05_setup_acts_by_what_it_finds {
         let line = format!("tod status: the stores did not open: {nine}\n");
         assert_eq!(stderr(&status()), line, "nine leftovers");
         std::fs::remove_dir(&ninth).expect("the ninth leftover is removed");
-        let fixed = |word: &str, path: &Path, task: &[&str]| {
+        let fixed = |word: &str, path: &Path, task: &[&str], cause: &str| {
             let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
             command.arg(word).arg(path).args(task);
             let ran = support::ran(command, word);
             let row = format!("{word} {}", path.display());
             assert_eq!(ran.status.code(), Some(1), "{row}: {ran:?}");
             assert!(ran.stdout.is_empty(), "{row}: {ran:?}");
-            let line = format!("tod {word}: the stores did not open\n");
+            let line = format!("tod {word}: the stores did not open: {cause}\n");
             assert_eq!(stderr(&ran), line, "{row}");
         };
-        fixed("pause", layout.data(), &[]);
-        fixed("resume", layout.data(), &[]);
+        fixed("pause", layout.data(), &[], "the root: entity not found");
+        fixed("resume", layout.data(), &[], "the root: entity not found");
         fixed(
             "cancel",
             layout.data(),
             &["0123456789abcdef0123456789abcdef"],
+            "the root: entity not found",
         );
-        fixed("status", &layout.tod().join("elsewhere"), &[]);
+        fixed(
+            "status",
+            &layout.tod().join("elsewhere"),
+            &[],
+            "the root: entity not found",
+        );
         std::os::unix::fs::symlink("absent", layout.data()).expect("a dangling data link");
-        fixed("status", &layout.data().join(""), &[]);
+        fixed(
+            "status",
+            &layout.data().join(""),
+            &[],
+            "the root: entity not found",
+        );
         std::fs::remove_file(layout.data()).expect("the dangling link is removed");
-        std::fs::create_dir(layout.data()).expect("an empty data directory");
-        fixed("status", layout.data(), &[]);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(layout.data())
+            .expect("an empty data directory");
+        fixed(
+            "status",
+            layout.data(),
+            &[],
+            "the blob store's adapter refused the store: NotDirectory",
+        );
         std::fs::remove_dir(layout.data()).expect("the empty data directory is removed");
         std::fs::remove_dir(layout.tod().join(format!("setup-{:032x}", 7)))
             .expect("a leftover is removed");
         let ran = status();
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         assert!(ran.stdout.is_empty(), "{ran:?}");
-        assert_eq!(stderr(&ran), "tod status: the stores did not open\n");
+        assert_eq!(
+            stderr(&ran),
+            "tod status: the stores did not open: the root: entity not found\n"
+        );
         case.finish();
+    }
+
+    #[test]
+    fn the_leftovers_clause_is_printed_in_each_spelling_of_the_data_directory() {
+        let case = Case::new("serve-setup-spelled");
+        leftovers(&case, 8);
+        let layout = case.layout();
+        let link = case.root().join("root-link");
+        std::os::unix::fs::symlink(case.root(), &link).expect("a link to the root");
+        let tod = layout.tod().display().to_string();
+        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+        let line = format!("tod status: the stores did not open: {named}\n");
+        let rows = [
+            (layout.data().to_path_buf(), None),
+            (link.join("var").join("tod").join(DATA), None),
+            (Path::new(&format!("{tod}/../tod/data")).to_path_buf(), None),
+            (Path::new(DATA).to_path_buf(), Some(layout.tod())),
+        ];
+        for (path, within) in rows {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(&path);
+            if let Some(within) = within {
+                command.current_dir(within);
+            }
+            let ran = support::ran(command, "status");
+            let row = format!("{} from {within:?}", path.display());
+            assert_eq!(ran.status.code(), Some(1), "{row}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "{row}: {ran:?}");
+            assert_eq!(stderr(&ran), line, "{row}");
+        }
+        let unresolved = case.root().join("absent").join("..").join("var");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("status").arg(unresolved.join("tod").join(DATA));
+        let ran = support::ran(command, "status");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let cause = "tod status: the stores did not open: the root: entity not found\n";
+        assert_eq!(stderr(&ran), cause, "a parent that does not resolve");
+        case.finish();
+    }
+
+    #[test]
+    fn the_leftovers_clause_of_a_root_with_a_line_feed_is_one_line() {
+        for (name, end, escape) in [
+            ("line\nfeed", '\n', "\\n"),
+            ("carriage\rreturn", '\r', "\\r"),
+        ] {
+            let case = Case::new(name);
+            leftovers(&case, 8);
+            let layout = case.layout();
+            let tod = layout.tod().display().to_string();
+            assert!(tod.contains(name), "the root contains {name:?}");
+            let tod = tod.replace(end, escape);
+            let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(layout.data());
+            let ran = support::ran(command, "status");
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            let line = format!("tod status: the stores did not open: {named}\n");
+            assert_eq!(stderr(&ran), line);
+            case.finish();
+        }
     }
 
     #[test]
@@ -6690,6 +6776,196 @@ mod sv_27_the_listeners_rows {
         drop(reader);
         case.finish();
     }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_on_a_socket_without_a_spare_thread() {
+        held_on_a_socket("serve-held-socket", 2, "fit 0");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_on_a_socket_with_a_spare_thread() {
+        held_on_a_socket("serve-held-socket-thread", 10, "fit 8");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn held_on_a_socket(name: &str, stacks: usize, fit: &str) {
+        let case = Case::new(name);
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, stacks, &stand_in, &support::references());
+        let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        command
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let mut child = support::Child::start(command, "stacks");
+        child.attach(support::ERR, peer, support::CAPTURE);
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
+        assert_eq!(stderr(&ran), "tod serve: another process holds the root\n");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_ends_at_status_1_on_a_socket_whose_peer_closed() {
+        let case = Case::new("serve-held-socket-closed");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, 2, &stand_in, &support::references());
+        let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        command
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_in_a_regular_file_without_a_spare_thread() {
+        held_in_a_file("serve-held-file", 2, "fit 0");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_in_a_regular_file_with_a_spare_thread() {
+        held_in_a_file("serve-held-file-thread", 10, "fit 8");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn held_in_a_file(name: &str, stacks: usize, fit: &str) {
+        let case = Case::new(name);
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, stacks, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let ahead = "an earlier line\n";
+        std::io::Write::write_all(&mut file, ahead.as_bytes()).unwrap();
+        let kept = file.try_clone().unwrap();
+        let read = std::fs::File::open(&path).unwrap();
+        command.stderr(file).stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
+        let line = "tod serve: another process holds the root\n";
+        let mut written = String::new();
+        let bound = u64::try_from(ahead.len() + line.len() + 1).unwrap();
+        std::io::Read::read_to_string(&mut std::io::Read::take(read, bound), &mut written).unwrap();
+        let (earlier, behind) = written
+            .split_at_checked(ahead.len())
+            .unwrap_or((&written, ""));
+        assert_eq!(earlier, ahead);
+        assert_eq!(behind, line);
+        let at = std::io::Seek::stream_position(&mut &kept).unwrap();
+        assert_eq!(at, bound - 1);
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_failed_listener_spawn_returns_with_a_full_stderr_socket() {
+        use std::io::Write;
+        let case = Case::new("serve-full-socket");
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut child = stack_command(&case, 10, &stand_in, &support::references());
+        let (mut end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        end.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        let full = loop {
+            match end.write(&[b'\n'; 4096]) {
+                Ok(count) => filled += count,
+                Err(error) => break error.kind(),
+            }
+        };
+        assert_eq!(full, std::io::ErrorKind::WouldBlock, "{filled} bytes");
+        end.set_nonblocking(false).unwrap();
+        let kept = end.try_clone().unwrap();
+        let flags = || {
+            let at = std::os::fd::AsRawFd::as_raw_fd(&kept);
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{at}")).unwrap();
+            let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+            flags.expect("a flags line").trim().to_owned()
+        };
+        let before = flags();
+        child
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(child, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        assert_eq!(flags(), before);
+        drop(peer);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_returns_status_1_with_no_thread_and_stderr_at_the_file_limit() {
+        let case = Case::new("serve-held-file-limit");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let stacks = stack_command(&case, 2, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(1024).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "ulimit -c 0 && ulimit -f 1 && exec \"$0\" \"$@\""])
+            .arg(stacks.get_program())
+            .args(stacks.get_args())
+            .current_dir(case.root())
+            .envs(
+                stacks
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(file);
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(
+            marks(&String::from_utf8_lossy(&ran.stdout))
+                .first()
+                .map(String::as_str),
+            Some("fit 0"),
+            "{ran:?}"
+        );
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 1024);
+        drop(lock);
+        case.finish();
+    }
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -8284,6 +8560,7 @@ mod the_stand_in_of_the_client {
 #[cfg(target_os = "linux")]
 mod cq_17_a_root_has_one_owning_process {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::process::ExitStatusExt;
     use std::panic::catch_unwind;
     use std::path::PathBuf;
@@ -8795,6 +9072,75 @@ mod cq_17_a_root_has_one_owning_process {
     }
 
     #[test]
+    fn a_word_beside_a_process_that_holds_a_stores_file_names_the_file_and_the_cause() {
+        if reran_alone(
+            "a_word_beside_a_process_that_holds_a_stores_file_names_the_file_and_the_cause",
+        ) {
+            return;
+        }
+
+        let case = Case::new("serve-own-file-cause");
+        let data = case.layout().data().to_path_buf();
+        let mut first = holder(&case, "hold");
+        first.line(OUT, "@waiting");
+        let killed = first.kill();
+        assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+        let log = format!("{}-wal", tod_store_sqlite::FILE_NAME);
+        let log = std::fs::metadata(data.join("records").join(log));
+        let length = log.expect("the record store's log").len();
+        assert!(length > 0, "the killed holder leaves bytes in the log");
+        let mut file = holder(&case, "file");
+        file.line(OUT, "@opened");
+        let beside = command("pause", &data);
+        assert_eq!(beside.status.code(), Some(1), "{beside:?}");
+        assert!(beside.stdout.is_empty(), "{beside:?}");
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let held = format!("no sole lease stood on {} or its log", main.display());
+        assert_eq!(
+            String::from_utf8_lossy(&beside.stderr),
+            format!("tod pause: the stores did not open: {held}\n")
+        );
+        let ended = file.kill();
+        assert_eq!(ended.status.signal(), Some(9), "{ended:?}");
+        let log = format!("{}-wal", tod_store_sqlite::FILE_NAME);
+        let log = std::fs::metadata(data.join("records").join(log));
+        let length = log.expect("the record store's log").len();
+        assert!(length > 0, "the log holds bytes ahead of the second pause");
+        let behind = command("pause", &data);
+        succeeded(&behind, "the pause behind the holder's kill");
+        assert!(behind.stderr.is_empty(), "{behind:?}");
+        case.finish();
+
+        let case = Case::new("serve-link-restoring");
+        let layout = case.layout();
+        assert_eq!(start(&case), 0);
+        let data = layout.data().to_path_buf();
+        let alias = case.root().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).expect("a link to data");
+        let mark = layout.tod().join("restoring");
+        let words = ["status", "pause", "resume", "cancel"];
+        for held in [true, false] {
+            let _lease = held.then(|| stores::lock(&data).expect("the case's lease"));
+            std::fs::write(&mark, "").expect("the mark as a regular file");
+            let (ran, events) = watched(&case, &[layout.tod()], || {
+                words.map(|word| command(word, &alias))
+            });
+            for (word, ran) in words.iter().zip(&ran) {
+                assert_eq!(ran.status.code(), Some(1), "held={held}, {word}: {ran:?}");
+                assert!(ran.stdout.is_empty(), "held={held}, {word}: {ran:?}");
+                let err = String::from_utf8_lossy(&ran.stderr);
+                assert_eq!(err, format!("tod {word}: the stores did not open\n"));
+            }
+            assert_eq!(events, Vec::new(), "held={held}: no word opens an entry");
+            std::fs::remove_file(&mark).expect("the mark is removed");
+            if held {
+                refused(&command("status", &alias), "status");
+            }
+        }
+        case.finish();
+    }
+
+    #[test]
     fn a_first_start_holds_the_lease_behind_its_rename_and_behind_its_staging_directory_s_making() {
         if reran_alone(
             "a_first_start_holds_the_lease_behind_its_rename_and_behind_its_staging_directory_s_making",
@@ -9083,7 +9429,10 @@ mod cq_17_a_root_has_one_owning_process {
         let linked = command("status", &alias);
         assert_eq!(linked.status.code(), Some(1), "{linked:?}");
         let err = String::from_utf8_lossy(&linked.stderr);
-        assert_eq!(err, "tod status: the stores did not open\n");
+        assert_eq!(
+            err,
+            "tod status: the stores did not open: the root: not a directory\n"
+        );
         assert!(linked.stdout.is_empty(), "{linked:?}");
         let lock = stores::lock(layout.tod()).expect("the lock of var/tod");
         succeeded(
@@ -9103,7 +9452,10 @@ mod cq_17_a_root_has_one_owning_process {
             mode(0o700);
             assert_eq!(unread.status.code(), Some(1), "{unread:?}");
             let err = String::from_utf8_lossy(&unread.stderr);
-            assert_eq!(err, "tod status: the stores did not open\n");
+            assert_eq!(
+                err,
+                "tod status: the stores did not open: the root: permission denied\n"
+            );
             assert!(unread.stdout.is_empty(), "{unread:?}");
         } else {
             mode(0o700);
@@ -9115,7 +9467,10 @@ mod cq_17_a_root_has_one_owning_process {
         let absent = command("status", &case.root().join("absent"));
         assert_eq!(absent.status.code(), Some(1), "{absent:?}");
         let err = String::from_utf8_lossy(&absent.stderr);
-        assert_eq!(err, "tod status: the stores did not open\n");
+        assert_eq!(
+            err,
+            "tod status: the stores did not open: the root: entity not found\n"
+        );
         assert!(absent.stdout.is_empty(), "{absent:?}");
         case.finish();
     }
@@ -9259,7 +9614,10 @@ mod cq_17_a_root_has_one_owning_process {
 
         let case = Case::new("serve-own-failed-open");
         let root = case.root().join("no-stores");
-        std::fs::create_dir(&root).expect("a directory with no stores");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .expect("a directory with no stores");
         let err = case.root().join("err");
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -9275,14 +9633,17 @@ mod cq_17_a_root_has_one_owning_process {
         });
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         assert!(ran.stdout.is_empty(), "{ran:?}");
-        let expected = "tod status: the stores did not open\n";
+        let expected = "tod status: the stores did not open: the blob store's adapter refused the store: NotDirectory\n";
         let mut line = String::new();
         std::io::Seek::rewind(&mut kept).expect("the handle rewinds");
         let bound = u64::try_from(expected.len() + 1).expect("a small bound");
         std::io::Read::read_to_string(&mut std::io::Read::take(&kept, bound), &mut line)
             .expect("the command's line");
         assert_eq!(line, expected);
-        assert_eq!(line, "tod status: the stores did not open\n");
+        assert_eq!(
+            line,
+            "tod status: the stores did not open: the blob store's adapter refused the store: NotDirectory\n"
+        );
         let close = watch::looked(&root).pop().expect("the lease's close");
         let closes: Vec<usize> = (0..events.len())
             .filter(|at| events[*at] == close)
@@ -9723,7 +10084,8 @@ mod the_status_judges_a_root_as_a_start_does {
             let path = format!("{}{spelled}", alias.display());
             let ran = word("status", Path::new(&path), None);
             let found = (ran.status.code(), stderr(&ran));
-            let line = "tod status: the stores did not open\n".to_owned();
+            let line =
+                "tod status: the stores did not open: the root: not a directory\n".to_owned();
             assert_eq!(found, (Some(1), line), "{path}");
             assert!(ran.stdout.is_empty(), "{path}: {ran:?}");
         }

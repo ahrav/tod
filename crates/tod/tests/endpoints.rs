@@ -521,6 +521,15 @@ fn child() {
         return;
     };
     let dir = std::env::current_dir().expect("the child's working directory");
+    if role == "named" {
+        let name = dir.file_name().expect("the case directory's name");
+        for spelled in [PathBuf::from("."), Path::new("..").join(name)] {
+            let values = std::array::from_fn(|at| words.get(at).cloned());
+            let front = tod::forward::named(&spelled, values).is_some();
+            println!("\n@named {} {front}", spelled.display());
+        }
+        return;
+    }
     let late = START + tod_core::verbs::LEASE_TERM_MS + 1;
     let clock = StoreClock::at(if role == "late" { late } else { START });
     let (wait, wake, lines) = waking(&clock);
@@ -1482,6 +1491,64 @@ mod ep_8_operator_answer_is_the_command {
         );
         drop(records);
         served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_pause_or_a_resume_that_a_store_refuses_answers_the_stores_cause() {
+        let case = Case::new("ep-8-refused");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        support::pause(&served.layout, &clock);
+        support::resume(&served.layout, &clock);
+        let compartment = served.layout.data().join("blobs");
+        let compartment = compartment.join("ffffffffffffffffffffffffffffffff.db");
+        let second = case.root().join("second-name.db");
+        std::fs::hard_link(&compartment, &second).expect("a second name of the compartment's file");
+        let records = support::open_records(&served.layout, &clock);
+        let rows = support::versioned(&records);
+        let paused = ran(&served.exchange(&operator("pause", None)));
+        let line = r#"tod pause: a store is unavailable: refused: the compartment's file: Unsupported { check: "refuse a linked compartment's file" }"#;
+        assert_eq!(paused, (1, Vec::new(), vec![line.to_owned()]));
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "the pause stored nothing"
+        );
+        served.calls.fail_now();
+        let resumed = ran(&served.exchange(&operator("resume", None)));
+        let line = "tod resume: a store is unavailable: unavailable: a planted fault";
+        assert_eq!(resumed, (1, Vec::new(), vec![line.to_owned()]));
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "the resume stored nothing"
+        );
+        drop(records);
+        served.close();
+        let held = Case::new("ep-8-refused-paused");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&held, &clock, quiet());
+        support::pause(&served.layout, &clock);
+        let records = support::open_records(&served.layout, &clock);
+        let scope = records.get(&Key::Scope(ScopeId::STORE)).expect("a read");
+        let paused = scope.map(|row| match row.into_record() {
+            Record::Scope(scope) => scope.paused_at.is_some(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(paused, Some(true), "the pause stands ahead of the resume");
+        let rows = support::versioned(&records);
+        served.calls.fail_now();
+        let resumed = ran(&served.exchange(&operator("resume", None)));
+        assert_eq!(resumed, (1, Vec::new(), vec![line.to_owned()]));
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "the refused resume leaves the pause"
+        );
+        drop(records);
+        served.close();
+        held.finish();
         case.finish();
     }
 }
@@ -3646,6 +3713,98 @@ mod held_words_go_through_the_front {
         }
         assert_eq!(front.starts(), 0, "no client started");
         other.finish();
+        front.finish();
+    }
+
+    #[test]
+    fn a_word_is_forwarded_for_its_root_however_the_root_is_spelled() {
+        let (front, case, other) = (
+            Front::new(),
+            Case::new("forward-spelled"),
+            Case::new("forward-spelled-other"),
+        );
+        let root = case.root().to_path_buf();
+        let name = root.file_name().expect("the case directory's name");
+        let (link, elsewhere) = (
+            front.dir.root().join("root"),
+            front.dir.root().join("other"),
+        );
+        std::os::unix::fs::symlink(&root, &link).expect("a link to the root");
+        std::os::unix::fs::symlink(other.root(), &elsewhere).expect("a link to another directory");
+        let dotted = root.join("..").join(name);
+        let document = br#"{"v":1,"exit":0,"out":["an out"],"err":["an err"]}"#;
+        let ran = |served: &Path, given: &Path| {
+            let command = word(&["status", &given.display().to_string()]);
+            front.ran(&command, (named(served), front.client()), |_| {
+                Some((0, document.to_vec()))
+            })
+        };
+        let plain = ran(&root, &root);
+        let answered = (Exit::Ran, "an out\n".to_owned(), "an err\n".to_owned());
+        assert_eq!(plain, answered, "the plain row");
+        let rows = [(&root, &link), (&root, &dotted), (&link, &root)];
+        for (served, given) in rows {
+            let row = format!("{} for {}", given.display(), served.display());
+            assert_eq!(ran(served, given), plain, "{row}");
+        }
+        let command = word(&["status", &elsewhere.display().to_string()]);
+        let unnamed = front.ran(&command, (named(&root), front.client()), |_| {
+            panic!("a client started for another directory")
+        });
+        let line = format!("tod status: {UNNAMED}\n");
+        assert_eq!(unnamed, (Exit::Held, String::new(), line));
+        let absent = root.join("absent").join("name");
+        for (served, given) in [(&absent, &root), (&root, &absent), (&absent, &absent)] {
+            let command = word(&["status", &given.display().to_string()]);
+            let ran = front.ran(&command, (named(served), front.client()), |_| {
+                panic!("a client started for a path that does not resolve")
+            });
+            let row = format!("{} for {}", given.display(), served.display());
+            let line = format!("tod status: {UNNAMED}\n");
+            assert_eq!(ran, (Exit::Held, String::new(), line), "{row}");
+        }
+        assert_eq!(
+            front.starts(),
+            rows.len() + 1,
+            "one start for each named row"
+        );
+        let inside = root.join("scratch");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode;
+        std::fs::create_dir(&inside).expect("a scratch under the root");
+        std::fs::set_permissions(&inside, mode(0o700)).expect("the scratch's mode");
+        let under = || {
+            let mut client = front.client();
+            client.scratch.clone_from(&inside);
+            client
+        };
+        for given in [&link, &dotted] {
+            let command = word(&["status", &given.display().to_string()]);
+            let ran = front.ran(&command, (named(&root), under()), |_| {
+                panic!("a client started with its scratch under the root")
+            });
+            let line = format!("tod status: {UNSENT}\n");
+            let row = format!("a scratch under {}", given.display());
+            assert_eq!(ran, (Exit::Held, String::new(), line), "{row}");
+        }
+        assert_eq!(
+            front.starts(),
+            rows.len() + 1,
+            "no start beside the scratch's rows"
+        );
+        let plainly = root.display().to_string();
+        let words = [plainly.as_str(), ADDRESS, REGION];
+        let command = support::rerun(CHILD, "named", &root, &words);
+        let child = support::ran_with(command, "named", "");
+        assert_eq!(child.status.code(), Some(0), "{child:?}");
+        let out = String::from_utf8_lossy(&child.stdout);
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("@named "))
+            .collect();
+        let above = format!("@named ../{} true", name.display());
+        assert_eq!(lines, ["@named . true", above.as_str()], "{child:?}");
+        other.finish();
+        case.finish();
         front.finish();
     }
 

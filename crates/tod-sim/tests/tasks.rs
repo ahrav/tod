@@ -105,6 +105,14 @@ mod sim {
             a_bind_and_a_send_commit_under_the_stored_authority,
             tod_sim::cases::all()
         );
+        graded!(
+            a_size_refusal_rests_on_one_state_of_the_chain,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for,
+            tod_sim::cases::all()
+        );
     }
     mod i6 {
         graded!(two_workers_crash_one_other_finishes);

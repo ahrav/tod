@@ -8,12 +8,14 @@
 //! reads use the index columns, which hold each stored record's `index_entries` after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
 //! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! was, a `meta` row that changed since the handle's checks, a schema change since those checks if the commit
+//! compares the catalog, or damaged stored data; when a read meets
 //! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
 //! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
-//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
+//! off the damage, and its reads and `now` return what other handles commit later; `quarantine` clears `counted`,
+//! so the handle's next `pending_event_summary` reads the pending index again. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body is above
 //! its kind's level. With a valid key, a read that decodes a body above its kind's level returns `Refused` and
@@ -135,15 +137,29 @@ struct Inner {
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
+    /// A commit requires the `meta` row to match the handle's checked `meta` value. A commit that compares the
+    /// catalog also requires its rows to equal `schema`.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
+    /// The `DATA_VERSION` and `SCHEMA_VERSION` values that `judge` read ahead of the last `layout::holds_kept`
+    /// call that returned `true`, and the count of later commits that reused that result. `passed` is `None`
+    /// until the first `layout::holds_kept` call that returns `true`.
+    passed: Option<([i64; 2], u16)>,
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    /// `counted` maps source bytes to pending-event counts.
+    counted: BTreeMap<Vec<u8>, Counted>,
+    stamp: Option<i64>,
     /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
+}
+
+/// `times` counts one source's pending events by timestamp; `total` is their sum.
+struct Counted {
+    times: BTreeMap<u64, u64>,
+    total: u64,
 }
 
 /// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
@@ -705,12 +721,15 @@ impl SqliteStore {
             inner: Mutex::new(Inner {
                 connection: Some(connection),
                 schema,
+                passed: None,
                 last: 0,
                 meta,
                 fault: None,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
+                counted: BTreeMap::new(),
+                stamp: None,
                 _share: None,
             }),
             clock,
