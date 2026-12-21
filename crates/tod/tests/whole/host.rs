@@ -52,8 +52,8 @@ const PRODUCED: &str = "produced.log";
 const TIDY_ANY: &str = "TOD_WHOLE_TIDY_ANY";
 /// With `free`, the serve host locks a side directory and leaves the stores' directory to the commands.
 const LEASE: &str = "TOD_WHOLE_LEASE";
-/// With `TOD_WHOLE_TAKE_ONLY` set, the host calls `Worker::take_in` until three calls in a row store and bind
-/// nothing, then returns 0.
+/// With `TOD_WHOLE_TAKE_ONLY` set, the host calls `Worker::take_in` until each laid goal is bound or 2,000 calls
+/// in a row store and bind nothing, then returns 0.
 const TAKE_ONLY: &str = "TOD_WHOLE_TAKE_ONLY";
 
 fn number(name: &str) -> Option<u64> {
@@ -425,7 +425,8 @@ pub fn run(root: &Path) -> i32 {
             }
         };
         let (mut stored, mut bound, mut empty) = (0, 0, 0);
-        while empty < 3 {
+        let laid = crate::goals() - crate::fed();
+        while bound < laid && empty < 2_000 {
             let done = worker.take_in();
             stored += done.stored;
             bound += done.bound;
