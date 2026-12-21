@@ -6163,6 +6163,16 @@ pub(super) mod recorded {
     thread_local! {
         pub(crate) static FAULT: std::cell::Cell<Option<(&'static str, u64, i32)>> =
             const { std::cell::Cell::new(None) };
+        pub(crate) static CHANGE: std::cell::Cell<Option<(u64, Change)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// `CHANGE` arms the read at its offset: `Flip(at)` flips the low bit of byte `at` of the bytes read, and
+    /// `End` reads 16 bytes and answers `UnexpectedEof`.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Change {
+        Flip(usize),
+        End,
     }
 
     fn fault(call: &'static str, offset: u64) -> std::io::Result<()> {
@@ -6183,7 +6193,15 @@ pub(super) mod recorded {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             let call = super::lock_at("read");
             fault("read", offset)?;
+            let change = CHANGE.get().filter(|armed| armed.0 == offset);
+            if let Some((_, Change::End)) = change {
+                std::os::unix::fs::FileExt::read_exact_at(self, &mut buf[..16], offset)?;
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
+            if let Some((_, Change::Flip(at))) = change {
+                buf[at] ^= 1;
+            }
             super::note((call, offset, buf.len()));
             Ok(())
         }
@@ -12947,6 +12965,95 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_
     let read = [arrival("first"), arrival("a"), arrival("b")];
     assert_eq!(producer_reads(&handle), read, "the handle's deliveries");
     drop((handle, holder, index));
+    case.remove();
+}
+
+#[test]
+fn a_first_open_refuses_a_log_header_read_with_a_changed_checksum_and_writes_nothing() {
+    for byte in [24, 31] {
+        let mut case = case("changed-read");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        recorded::CHANGE.set(Some((0, recorded::Change::Flip(byte))));
+        let open = stepped(&dir, false, || {}, |_| {});
+        recorded::CHANGE.set(None);
+        let leg = format!("byte {byte} of the header read");
+        assert_eq!(
+            positioned(),
+            [("read", 0, 32)],
+            "{leg}: the step reads the header alone"
+        );
+        let read = [arrival("first"), arrival("a"), arrival("b")];
+        refused_open(&dir, open, (&before.0, &before.1), &read, &leg);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_first_open_at_a_count_of_0_refuses_a_log_header_that_fails_its_checksum_and_answers_a_failed_read()
+ {
+    let mut case = case("changed-header");
+    let (dir, _) = two_commits(&mut case, false);
+    let old = files(&dir).1;
+    let mut changed = old[..32].to_vec();
+    changed[24] ^= 1;
+    overwrite(&log_of(&dir), &changed);
+    let before = files(&dir);
+    let failed = |code| OpenError::Failed {
+        step: "sync the spool's log",
+        code,
+    };
+    let end = Some((0, recorded::Change::End));
+    for (leg, fault, change, answer, calls) in [
+        (
+            "the header's read",
+            None,
+            None,
+            REFUSAL,
+            vec![("read", 0, 32)],
+        ),
+        (
+            "a refused read",
+            Some(("read", 0, 5)),
+            None,
+            failed(5),
+            vec![],
+        ),
+        (
+            "a read that ends behind 16 bytes",
+            None,
+            end,
+            failed(0),
+            vec![],
+        ),
+    ] {
+        recorded::FAULT.set(fault);
+        recorded::CHANGE.set(change);
+        let open = stepped(&dir, false, || {}, |_| {});
+        recorded::FAULT.set(None);
+        recorded::CHANGE.set(None);
+        assert_eq!(
+            (open.opened.map(drop), open.record, positioned()),
+            (Err(answer), vec![("BEGIN", 0), ("ROLLBACK", 0)], calls),
+            "{leg}: the answer, BEGIN and ROLLBACK alone from the step's BEGIN on, and the positioned calls of the log"
+        );
+        assert_eq!(
+            files(&dir),
+            before,
+            "{leg}: the spool file and the log keep their bytes"
+        );
+    }
+    overwrite(&log_of(&dir), &old[..32]);
+    let length = log_length(&dir);
+    let open = stepped(&dir, false, || {}, |_| {});
+    let read = [arrival("first"), arrival("a"), arrival("b")];
+    drop(passed_open(
+        &dir,
+        open,
+        length,
+        &read,
+        "the header written back",
+    ));
     case.remove();
 }
 

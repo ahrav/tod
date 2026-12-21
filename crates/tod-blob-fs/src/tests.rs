@@ -5808,6 +5808,35 @@ mod first_use {
     }
 
     #[test]
+    fn a_log_header_that_fails_its_own_checksum_ahead_of_the_adoption_refuses_the_first_put() {
+        for byte in [24, 31] {
+            let name = format!("a_log_header_that_fails_its_own_checksum_{byte}");
+            let watched = watched(&name, 474, move |connection| {
+                let path = Path::new(connection.path().expect("the file's path"));
+                let log = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(sidecar(path, "-wal"));
+                let log = log.expect("open the log");
+                let mut head = [0; 32];
+                log.read_exact_at(&mut head, 0)
+                    .expect("read the log header");
+                head[byte] ^= 1;
+                log.write_all_at(&head, 0).expect("change the log header");
+            });
+            let [file, log] = snapshot(&watched.path);
+            watched.taken();
+            let error = watched
+                .store
+                .put(watched.at, b"the handle's payload C")
+                .expect_err("the comparison refuses");
+            let (file, log) = (file.expect("the file stands"), log.expect("the log stands"));
+            let (dir, ..) = refused(watched, &error, &file, &log);
+            dir.finish();
+        }
+    }
+
+    #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
         let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
         let mut store = adopted(&peer, |connection| {
@@ -6559,6 +6588,66 @@ mod first_use {
                 "the log keeps its bytes"
             );
             drop(log);
+            let Watched { dir, store, .. } = watched;
+            drop(store);
+            dir.finish();
+        }
+
+        #[test]
+        fn at_a_count_of_0_a_failed_read_of_the_log_header_fails_and_a_log_of_31_bytes_passes() {
+            let watched = watched(
+                "at_a_count_of_0_a_failed_read_of_the_log_header",
+                475,
+                |_| {},
+            );
+            let mut counted = index_header(&watched);
+            counted[16..20].fill(0);
+            let own = crate::write::checksum(cfg!(target_endian = "big"), (0, 0), &counted[..40]);
+            counted[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            counted[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            counted.copy_within(..48, 48);
+            let live = fs::read(sidecar(&watched.path, "-wal")).expect("read the log");
+            let (long, short) = (
+                watched.dir.made_file(watched.dir.join("long-log")),
+                watched.dir.made_file(watched.dir.join("short-log")),
+            );
+            fs::write(&long, &live[..64]).expect("write a log of 64 bytes");
+            fs::write(&short, &live[..31]).expect("write a log of 31 bytes");
+            let past = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            let calls = std::cell::Cell::new(0);
+            let sync = |_: &File| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let failed = |error: std::io::Error| {
+                crate::Fault::io("the case's read", &error).quarantine(PortErrorKind::Unavailable)
+            };
+            let writes = File::options().write(true).open(&long);
+            let writes = writes.expect("open the log of 64 bytes for writes alone");
+            let short = File::options().read(true).write(true).open(&short);
+            let short = short.expect("open the log of 31 bytes");
+            for log in [&writes, &short] {
+                log.set_modified(past).expect("set the log's time");
+            }
+            let answer = crate::write::compare(&writes, Some(counted), 4_096, &sync, failed);
+            assert_eq!(
+                answer.err().and_then(|failure| failure.fault).map(|fault| (
+                    fault.step,
+                    fault.class,
+                    fault.code
+                )),
+                Some(("the case's read", crate::ErrorClass::Io, 9)),
+                "through a descriptor opened for writes alone, the failure of the system's error 9"
+            );
+            let answer = crate::write::compare(&short, Some(counted), 4_096, &sync, failed);
+            assert!(answer.is_ok(), "a log of 31 bytes passes");
+            let time = |log: &File| log.metadata().and_then(|found| found.modified()).ok();
+            assert_eq!(
+                (calls.get(), time(&writes), time(&short)),
+                (0, Some(past), Some(past)),
+                "no sync, and the time of neither log has moved"
+            );
+            drop((writes, short));
             let Watched { dir, store, .. } = watched;
             drop(store);
             dir.finish();

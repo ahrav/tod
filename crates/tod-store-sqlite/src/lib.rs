@@ -388,7 +388,7 @@ impl SqliteStore {
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
@@ -591,10 +591,10 @@ impl SqliteStore {
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
-    /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, and at a frame count above 0 where `copied > frames || length < end`.
+    /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, at a frame count above 0 where `copied > frames || length < end` or `rewrite_prefix` returns `Ok(None)`, and at a frame count of 0 where the log holds at least 32 bytes and `whole_header` refuses its first 32.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
-    /// During `from_connection`, if `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
+    /// During `from_connection`, if `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -1183,7 +1183,9 @@ fn rewrite(
 }
 
 /// `compare` bounds the rewrite by the admitted frame count at byte 16 of the engine's index header, and syncs
-/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31.
+/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31. At a count of 0,
+/// `compare` performs a read-only check: it accepts logs shorter than 32 bytes; for logs of at least 32 bytes,
+/// it reads the first 32 bytes and returns `REFUSED` where `whole_header` refuses them.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
     let header = index_header(main).map_err(|_| REFUSED)?;
@@ -1194,11 +1196,17 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     if header[..48] != header[48..96] || header[12] == 0 || !sealed || word(0) != 3_007_000 {
         return Err(REFUSED);
     }
+    let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
     if frames == 0 {
-        return Ok(());
+        if length < 32 {
+            return Ok(());
+        }
+        let mut head = [0; 32];
+        log.read_exact_at(&mut head, 0)
+            .map_err(OpenError::io(SYNC_LOG))?;
+        return whole_header(&head).then_some(()).ok_or(REFUSED);
     }
     let end = u64::from(frames).saturating_mul(frame).saturating_add(32);
-    let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
     if copied > frames || length < end {
         return Err(REFUSED);
     }
@@ -1236,7 +1244,8 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
 }
 
 /// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
-/// offset. If `header[16..24]` differs from `*salts`, `rewrite_prefix` returns `Ok(None)` before writing.
+/// offset. If `header[16..24]` differs from `*salts` or `whole_header` refuses `header`, `rewrite_prefix` returns
+/// `Ok(None)` before writing.
 fn rewrite_prefix(
     log: &impl FileExt,
     end: u64,
@@ -1245,7 +1254,7 @@ fn rewrite_prefix(
 ) -> std::io::Result<Option<[u32; 2]>> {
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0)?;
-    if header[16..24] != *salts {
+    if header[16..24] != *salts || !whole_header(&header) {
         return Ok(None);
     }
     log.write_all_at(&header, 0)?;
@@ -1263,6 +1272,13 @@ fn rewrite_prefix(
         log.write_all_at(&piece, at)?;
     }
     Ok(Some(sum))
+}
+
+/// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
+/// of bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+fn whole_header(header: &[u8; 32]) -> bool {
+    let stored = |at: usize| u32::from_be_bytes(header.as_chunks::<4>().0[at / 4]);
+    checksum([0, 0], &header[..24], header[3] & 1 == 1) == [stored(24), stored(28)]
 }
 
 fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
