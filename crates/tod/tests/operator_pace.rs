@@ -12577,6 +12577,21 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                 if std::env::var_os("TOD_LOOP_COLD").is_some() {
                     out_of_cache(&[&data(root), &tree]);
                 }
+                if std::env::var_os("TOD_LOOP_KILLED").is_some() {
+                    let Up {
+                        came, mut tried, ..
+                    } = up_over(root, &side);
+                    if came {
+                        let id = format!("killed-{arm}-{tool}-{round}");
+                        let _ = side.call(&post("/v1/intake", &event(&id)));
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    if let Some(mut process) = tried.process.take() {
+                        let _ = process.kill();
+                        let _ = process.wait();
+                    }
+                }
+                let logs_ahead: u64 = log_bytes(root).iter().map(|log| log.1).sum();
                 let mut held_word = None;
                 if held_arm {
                     let word = says[turn % says.len()];
@@ -12715,8 +12730,12 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                             )
                         })
                         .collect();
+                    let first_word = spans
+                        .first()
+                        .map(|(word, began, ended, _)| format!("{word} us={}", ended - began));
                     println!(
-                        "{label}: s: arm={arm} tool={tool} round={round} equal={equal} words={} us min, \
+                        "{label}: s: arm={arm} tool={tool} round={round} equal={equal} \
+                         log_bytes_ahead={logs_ahead} first_word={first_word:?} words={} us min, \
                          median, max={:?}; in flight at the entry: {flying:?}; the cached pages of \
                          the record store as the root stands: {}",
                         spans.len(),

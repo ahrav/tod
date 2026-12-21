@@ -272,6 +272,19 @@ impl Live {
         call(&self.2, self.1, &request).map(|(code, _)| code)
     }
 
+    fn word(&self, word: &str) -> Option<u64> {
+        let body = format!(r#"{{"v":1,"command":"{word}"}}"#);
+        let head = format!(
+            "POST /v1/operator HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let request = [head.as_bytes(), body.as_bytes()].concat();
+        let (code, body) = call(&self.2, self.1, &request).ok()?;
+        let read: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        (code == 200).then(|| read["exit"].as_u64())?
+    }
+
     fn unread(&self) -> Option<u64> {
         let request = format!(
             "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\n\r\n"
@@ -1225,7 +1238,14 @@ fn a_stop_signal_spread_over_a_drain_leaves_at_most_one_task_claimed_and_later_s
     let (mut in_a_drain, mut stood, mut outside, mut open) = (0, 0, 0, 0);
     for nth in 1..=stops {
         if open < knob(LOW) {
+            let held = run.live.as_ref().and_then(|live| live.word("pause"));
             run.feed(&format!("stood-{nth:05}"), knob(BURST));
+            let lifted = run.live.as_ref().and_then(|live| live.word("resume"));
+            assert_eq!(
+                (held, lifted),
+                (Some(0), Some(0)),
+                "stop {nth}: the burst stands behind a pause and a resume"
+            );
         }
         let delay = Duration::from_micros((spread * (nth - 1) / stops) as u64);
         std::thread::sleep(Duration::from_millis(lead) + delay);
