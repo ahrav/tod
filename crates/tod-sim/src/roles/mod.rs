@@ -6,11 +6,12 @@ pub mod reviewer;
 pub mod tasks;
 pub mod waits;
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
-    CorrelationId, DestinationId, Event, EventStatus, Key, Operation, OperationState, Task, TaskId,
-    TaskState, WaitState,
+    CorrelationId, DestinationId, Event, EventStatus, Key, Operation, OperationId, OperationState,
+    Task, TaskId, TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
@@ -281,6 +282,7 @@ pub(crate) fn found(ctx: &SlotContext, answer: Found) -> Result<(), Failure> {
 /// as `OperationState::Unknown`.
 pub(crate) fn settled(
     ctx: &SlotContext,
+    operation: OperationId,
     sent: Option<&Result<OperationState, KernelError>>,
 ) -> Result<(), Failure> {
     match sent {
@@ -288,11 +290,17 @@ pub(crate) fn settled(
         Some(Err(KernelError::OutcomeUnknown)) => {
             found(ctx, Found::Settled(OperationState::Unknown))
         }
-        Some(Err(error @ KernelError::Denied(DenialKind::Publish))) => found(ctx, Found::Denied)
-            .map_err(|_| Failure {
+        Some(Err(error @ KernelError::Denied(DenialKind::Publish))) => {
+            let stored = ctx.world().read(&Key::Operation(operation));
+            if matches!(stored, Some(Record::Operation(held)) if is_owner_bound(&held.destination))
+            {
+                return Ok(());
+            }
+            found(ctx, Found::Denied).map_err(|_| Failure {
                 id: FailureId::UnclassifiedError,
                 detail: format!("{error:?}"),
-            }),
+            })
+        }
         _ => Ok(()),
     }
 }
