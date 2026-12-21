@@ -7531,6 +7531,7 @@ mod acceptance {
                 let mut stream = Stream::new(seed, name);
                 let page = stream.between(2, 16);
                 let late = stream.between(1, 5_000);
+                let ahead = stream.between(1, 5_000);
                 let renew = LEASE_TERM_MS / 3;
                 let mut fx = Fixture::new(limits(200, renew + late, page), 0, &[]);
                 let task = fx.task("edges");
@@ -7550,6 +7551,8 @@ mod acceptance {
 
                 fx.at(2 * TAKE_IN_MS - 1);
                 let (attempts, reads) = (fx.store.commit_attempts().len(), fx.store.clock_reads());
+                let (gets, pages) = (fx.store.gets().len(), fx.store.page_reads().len());
+                let (dues, lookups) = (fx.store.due_read_indexes().len(), fx.store.lookups().len());
                 assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
                 let tried = fx.store.commit_attempts().len() - attempts;
                 assert_eq!(
@@ -7558,6 +7561,20 @@ mod acceptance {
                 );
                 let read = fx.store.clock_reads() - reads;
                 assert_eq!(read, 1, "a pass below the bound reads the clock once");
+                let relayed = |key: &Key| matches!(key, Key::Task(_) | Key::Scope(_));
+                assert!(
+                    fx.store.gets()[gets..].iter().all(relayed),
+                    "a pass below the bound gets the rows of its relayed read alone"
+                );
+                let indexed = (
+                    fx.store.page_reads().len(),
+                    fx.store.due_read_indexes().len(),
+                );
+                assert_eq!(
+                    (indexed, fx.store.lookups().len()),
+                    ((pages, dues), lookups),
+                    "a pass below the bound makes no indexed read and no lookup"
+                );
                 fx.at(2 * TAKE_IN_MS);
                 let (attempts, version) = (fx.store.commit_attempts().len(), cursor(&fx).version());
                 assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
@@ -7610,6 +7627,28 @@ mod acceptance {
                     cursor(&fx),
                     before,
                     "the pass at the deadline takes nothing in"
+                );
+
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                assert_eq!(fx.did(), PassKind::Idle, "a seeking pass with no task");
+                fx.at(ahead);
+                let task = fx.task("first");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                fx.start();
+                fx.at(ahead + TAKE_IN_MS - 1);
+                let before = cursor(&fx);
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert_eq!(
+                    cursor(&fx),
+                    before,
+                    "the run's first pass 1 ms short of the bound takes nothing in"
+                );
+                fx.at(ahead + TAKE_IN_MS);
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert_eq!(
+                    checked(&fx),
+                    Some(START + ahead + TAKE_IN_MS),
+                    "the bound runs from the claiming pass's reading"
                 );
             }
 
@@ -7677,6 +7716,22 @@ mod acceptance {
                     (version + 1, at),
                     "the bound runs from the top reading"
                 );
+
+                let mut fx = Fixture::new(limits(200, renew + late, page), 0, &[]);
+                let task = fx.task("short");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                fx.start();
+                let polls = fx.polls();
+                fx.at(TAKE_IN_MS);
+                *locked(&fx.clocked.after_now) = Some(Timestamp::from_millis(deadline - 1));
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert_eq!(fx.polls(), polls + 1, "one poll 1 ms short of the deadline");
+                assert_eq!(
+                    checked(&fx),
+                    Some(deadline - 1),
+                    "the take-in reads the clock 1 ms short of the deadline"
+                );
+                assert_eq!(fx.stops(), 0, "the run is kept 1 ms short of the deadline");
             }
 
             #[test]
@@ -7740,6 +7795,72 @@ mod acceptance {
                 assert_eq!(parked.refused, Some(KernelError::IllegalTransition));
                 assert_eq!(fx.reply(3), RunReply::Refused(RunRefusal::Invalid));
                 assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
+            }
+
+            #[test]
+            fn held_run_s_park_behind_its_take_in_stores_pending_and_is_claimed_from_the_kept_list()
+            {
+                let seed = tod_seed();
+                let name = "held_run_s_park_behind_its_take_in_stores_pending_and_is_claimed_from_the_kept_list";
+                let mut stream = Stream::new(seed, name);
+                let page = stream.between(2, 16);
+                let late = stream.between(0, 5_000);
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                let task = fx.task("kept");
+                let soon = Timestamp::from_millis(START + TAKE_IN_MS + late);
+                let far = Timestamp::from_millis(START + 10 * LONG);
+                fx.play(seed, move |_| {
+                    let wait = |deadline| Step::Wait {
+                        deadline,
+                        in_step: false,
+                    };
+                    Role::once(vec![
+                        Step::Ask(RunRequest::WakeContext),
+                        wait(soon),
+                        wait(far),
+                        Step::Handle(StepEnd::Park),
+                    ])
+                });
+                fx.start();
+                assert_eq!(turn(fx.did(), RequestKind::WakeContext).refused, None);
+                for _ in 0..2 {
+                    assert_eq!(turn(fx.did(), RequestKind::RegisterWait).refused, None);
+                }
+                let rows = fx
+                    .rig
+                    .observer()
+                    .open_waits_of_task(task, None, PageLimit::MAX);
+                let due = |row: Versioned| match row.into_record() {
+                    Record::Wait(wait) => (wait.deadline, wait.correlation_id),
+                    other => panic!("{other:?} among a task's open waits"),
+                };
+                let mut waits: Vec<_> = rows.unwrap().into_iter().map(due).collect();
+                waits.sort();
+                let [(first, due), (second, open)] = waits[..] else {
+                    panic!("two open waits: {waits:?}");
+                };
+                assert_eq!((first, second), (soon, far));
+                let (expiry, leased) = (fx.expiry(task), fx.rig.task(task).0);
+
+                fx.at(TAKE_IN_MS + late);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::Parked));
+                let settled = fx.rig.wait(due).state;
+                assert_eq!(
+                    settled,
+                    WaitState::TimedOut,
+                    "the take-in ahead of the park"
+                );
+                assert_eq!(fx.rig.wait(open).state, WaitState::Open);
+                let parked = fx.rig.task(task).0.state;
+                assert_eq!(parked, TaskState::Pending, "the park behind the settlement");
+                assert!(!fx.listed(task), "the work queue waits for the expiry");
+                assert_eq!(fx.did(), PassKind::Claimed, "the kept task is claimed");
+                let claimed = fx.rig.task(task).0;
+                assert_eq!(claimed.state, TaskState::Running);
+                assert_eq!(claimed.lease_holder, leased.lease_holder, "the same holder");
+                let grants = claimed.fencing_token.get() - leased.fencing_token.get();
+                assert_eq!(grants, 1, "one grant");
+                assert!(fx.now() <= expiry, "the claim falls inside the kept lease");
             }
         }
     }
