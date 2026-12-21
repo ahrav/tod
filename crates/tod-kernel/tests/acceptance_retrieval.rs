@@ -2470,6 +2470,9 @@ mod acceptance {
             CORRECTION, ONCE, RANKING, control, cross_harness_correction_body,
             second_principal_body, tod_ranking_body,
         };
+        use super::super::{
+            DOCUMENT, RESTRICTED, recovery_and_rollback_body, replay_against_fresh_work_body,
+        };
 
         #[test]
         fn tod_ranking() {
@@ -2507,25 +2510,27 @@ mod acceptance {
 
         #[test]
         fn replay_against_fresh_work() {
-            super::super::replay_against_fresh_work_body(false);
+            replay_against_fresh_work_body(false);
         }
 
         #[test]
         fn replay_against_fresh_work_fails_under_its_rule_over_a_list_that_declares_them_durable() {
-            let body = || super::super::replay_against_fresh_work_body(true);
-            assert_eq!(control(super::super::RESTRICTED, body), Ok(()));
+            let body = || replay_against_fresh_work_body(true);
+            assert_eq!(control(RESTRICTED, body), Ok(()));
         }
 
         #[test]
         fn recovery_and_rollback() {
-            super::super::recovery_and_rollback_body(false);
+            recovery_and_rollback_body(false);
         }
 
         #[test]
         fn recovery_and_rollback_fails_under_its_rule_over_a_run_that_asks_for_the_document_again()
         {
-            let body = || super::super::recovery_and_rollback_body(true);
-            assert_eq!(control(super::super::DOCUMENT, body), Ok(()));
+            assert_eq!(
+                control(DOCUMENT, || recovery_and_rollback_body(true)),
+                Ok(())
+            );
         }
     }
 }
@@ -3865,20 +3870,28 @@ fn names(logged: &Logged, source: &str) -> bool {
     }
 }
 
+const OWN: &[u8] = b"own bytes qzown ";
+
+fn turn(
+    kernel: &tod_kernel::Kernel,
+    world: &World,
+    run: RunId,
+    evidence: &[Item],
+) -> Result<EvidenceTurn, KernelError> {
+    evidence_turn(kernel, &world.lease, run, &policy(), OWN, evidence, roomy())
+}
+
 fn answered(
     kernel: &tod_kernel::Kernel,
     world: &World,
     run: RunId,
     evidence: &[Item],
 ) -> (u64, Vec<u8>) {
-    let (own, lease, policy) = (b"own bytes qzown ", &world.lease, policy());
-    let turned = evidence_turn(kernel, lease, run, &policy, own, evidence, roomy());
+    let turned = turn(kernel, world, run, evidence);
     let Ok(EvidenceTurn::Model(ModelOutcome::Answered { charge, .. })) = turned else {
         panic!("the turn is answered: {turned:?}")
     };
-    let joined = [&own[..]]
-        .into_iter()
-        .chain(evidence.iter().map(Item::bytes));
+    let joined = [OWN].into_iter().chain(evidence.iter().map(Item::bytes));
     (charge.billionths(), joined.collect::<Vec<_>>().concat())
 }
 
@@ -3899,7 +3912,8 @@ fn replay_against_fresh_work_body(defect: bool) {
     }
     let retriever = Retriever::new(Some(world.wrapper.clone() as Arc<dyn Retrieval>), list);
     retriever.enable();
-    let turn = |run: RunId, evidence: &[Item]| drop(answered(&world.kernel, &world, run, evidence));
+    let answer =
+        |run: RunId, evidence: &[Item]| drop(answered(&world.kernel, &world, run, evidence));
     let query = world.query(&["memo"]);
     let first = world.record("memo", "template-zqvxe", &texts[0]);
     let one = ok(world.call(&retriever, &query).result);
@@ -3908,15 +3922,15 @@ fn replay_against_fresh_work_body(defect: bool) {
         whole(vec![memo(&world, &first, &texts[0])], false),
         "row 1"
     );
-    turn(world.run, items(&one));
+    answer(world.run, items(&one));
     let [sent1] = &sent(&world)[..] else {
         panic!("row 1: one model call")
     };
     let at = policy().instruction_text.len();
     assert!(
-        sent1.breakpoints[0] == at as u64
-            && holds(&sent1.prompt[at..], &texts[0])
-            && !holds(&sent1.prompt[..at], &texts[0]),
+        sent1.breakpoints == [at as u64, sent1.prompt.len() as u64]
+            && sent1.prompt[..at] == policy().instruction_text[..]
+            && holds(&sent1.prompt[at..], &texts[0]),
         "row 1: the memory's text lies behind the instruction breakpoint"
     );
     world.provider.set_available(false);
@@ -3956,7 +3970,7 @@ fn replay_against_fresh_work_body(defect: bool) {
         whole(vec![memo(&world, &second, &texts[1])], false),
         "row 3"
     );
-    turn(run, items(&three));
+    answer(run, items(&three));
     let prompt = &sent(&world)[1].prompt;
     assert!(
         holds(prompt, &texts[1]) && !holds(prompt, &texts[0]),
@@ -3967,8 +3981,8 @@ fn replay_against_fresh_work_body(defect: bool) {
     let windows = again.bytes().windows(first_text.len());
     let once = windows.filter(|window| *window == first_text).count();
     assert_eq!(
-        (again.bytes(), once),
-        (&sent1.prompt[..], 1),
+        (&again, once),
+        (&rebuilt, 1),
         "row 3: run 1's rebuild stays equal and holds the first revision once"
     );
     world
@@ -3992,7 +4006,7 @@ fn replay_against_fresh_work_body(defect: bool) {
         ),
         "row 4: the source taken from the principal"
     );
-    turn(run, &[]);
+    answer(run, items(&taken));
     let prompt = &sent(&world)[2].prompt;
     assert!(
         !holds(prompt, &texts[0]) && !holds(prompt, &texts[1]),
@@ -4015,8 +4029,12 @@ fn replay_against_fresh_work_body(defect: bool) {
     );
     let result = ok(five.result);
     if let Ok(evidence) = result.whole() {
-        turn(run, evidence);
+        answer(run, evidence);
     }
+    let bare = [&texts[2], &texts[3]].map(|text| watch_for(text, vec![], vec![]));
+    let hits = world.hits(&bare, &[]).into_iter();
+    let blobbed: Vec<_> = hits.filter(|hit| hit.2 == "blob").collect();
+    assert_eq!(blobbed, vec![], "{RESTRICTED}: row 5: a blob");
     let withheld = [
         ("refs", GapKind::Withheld(Retention::ReferenceOnly)),
         ("temp", GapKind::Withheld(Retention::Transient)),
@@ -4073,6 +4091,14 @@ fn replay_against_fresh_work_body(defect: bool) {
         world.hits(&watched, &returned),
         vec![],
         "{RESTRICTED}: row 6: the zeros"
+    );
+    let Record::Spend(spend) = world.rig.row(&Key::Spend(world.rig.scope)).into_record() else {
+        panic!("the scope's spend row")
+    };
+    assert_eq!(
+        (effects(&world), sent(&world).len(), spend.holds.len()),
+        ((0, 0, 0), 3, 0),
+        "the end: no effect, three model calls and no hold"
     );
 }
 
@@ -4147,9 +4173,11 @@ fn operations(world: &World) -> usize {
     rows.iter().filter(operation).count()
 }
 
-fn deliveries(world: &World) -> usize {
+fn effects(world: &World) -> (usize, usize, usize) {
     let log = world.rig.destination.log();
-    log.iter().filter(|call| call.verb == "deliver").count()
+    let delivered = log.iter().filter(|call| call.verb == "deliver").count();
+    let writes = world.rig.ports.destination().writes(&tracker()).len();
+    (operations(world), delivered, writes)
 }
 
 fn recovery_and_rollback_body(defect: bool) {
@@ -4176,7 +4204,7 @@ fn recovery_and_rollback_body(defect: bool) {
     let retriever = Retriever::new(Some(provider.clone()), listed(Retention::Durable));
     retriever.enable();
     let query = world.about(subject, &["memo"], 8);
-    let mut kernel = world.worker();
+    let kernel = world.worker();
     let mut turns = Vec::new();
     let clock = world.rig.worker_store();
     let late = world.on_call("find", move || clock.advance(10_001));
@@ -4189,30 +4217,21 @@ fn recovery_and_rollback_body(defect: bool) {
         (1, vec!["bind", "find"]),
         "row 1: the reply at the Find is held past the deadline"
     );
-    let spend = || {
+    let spend_row = || {
         world
             .rig
             .observer()
             .get(&Key::Spend(world.rig.scope))
             .unwrap()
     };
-    let unspent = spend();
-    let expired = evidence_turn(
-        &kernel,
-        &world.lease,
-        world.run,
-        &policy(),
-        b"own",
-        items(&r1),
-        roomy(),
-    );
+    let unspent = spend_row();
     assert_eq!(
-        expired,
+        turn(&kernel, &world, world.run, items(&r1)),
         Ok(EvidenceTurn::Expired),
         "row 1: the items are past the call's deadline"
     );
     assert_eq!(
-        (quotes.seen().len(), sent(&world).len(), spend()),
+        (quotes.seen().len(), sent(&world).len(), spend_row()),
         (0, 0, unspent),
         "row 1: nothing quoted, sent or held"
     );
@@ -4301,7 +4320,7 @@ fn recovery_and_rollback_body(defect: bool) {
     let state = kernel.dispatch(&world.lease, operation);
     let unknown = tod_core::records::OperationState::Unknown;
     assert_eq!(state, Ok(unknown), "row 5: the response is lost");
-    kernel = world.worker();
+    let kernel = world.worker();
     let retriever = Arc::new(Retriever::new(Some(provider), listed(Retention::Durable)));
     let confirmed = tod_core::records::OperationState::Confirmed;
     assert_eq!(
@@ -4309,17 +4328,55 @@ fn recovery_and_rollback_body(defect: bool) {
         Ok(confirmed),
         "row 5: the further worker settles it"
     );
+    let verbs: Vec<_> = world
+        .rig
+        .destination
+        .log()
+        .iter()
+        .map(|call| call.verb)
+        .collect();
+    let receipt = world.rig.ports.destination().writes(&tracker())[0]
+        .receipt()
+        .clone();
+    assert_eq!(
+        (verbs, world.rig.operation(operation).receipt),
+        (vec!["deliver", "lookup"], Some(receipt)),
+        "row 5: the further worker looks the write up and keeps its receipt"
+    );
     if defect {
         let copy = kernel.request_effect(&world.lease, document("document-copy"));
-        let _ = kernel.dispatch(&world.lease, copy.unwrap());
+        let delivered = kernel.dispatch(&world.lease, copy.unwrap());
+        assert_eq!(delivered, Ok(confirmed), "the copy is delivered");
     }
-    let writes = world.rig.ports.destination().writes(&tracker()).len();
     assert_eq!(
-        (operations(&world), deliveries(&world), writes),
+        effects(&world),
         (1, 1, 1),
         "{DOCUMENT}: row 5: one operation row, one deliver call and one held write"
     );
-    let gather = || ok(retriever.gather(&kernel, &world.lease, world.run, &query));
+    let gather = || {
+        let rows = || {
+            let rows = support::snapshot(world.rig.observer()).into_iter();
+            let kept = |row: &tod_core::ports::record_store::Versioned| {
+                !matches!(row.record(), Record::TraceEntry(_))
+            };
+            rows.filter(kept).collect::<Vec<_>>()
+        };
+        let (before, put, traces) = (rows(), puts(&world), world.rig.trace_entries().len());
+        let result = ok(retriever.gather(&kernel, &world.lease, world.run, &query));
+        let gap = usize::from(result.whole().is_err());
+        let stored = world.rig.blobs.stored();
+        let added = (puts(&world) - put, world.rig.trace_entries().len() - traces);
+        assert!(
+            rows() == before && added == (gap, gap),
+            "a call writes one gap entry for each Partial and nothing else"
+        );
+        let payloads = &stored[stored.len() - gap..];
+        assert!(
+            payloads.iter().all(|(_, bytes)| !holds(bytes, TOKEN)),
+            "a gap payload holds no byte of a reply"
+        );
+        result
+    };
     let from = world.logged().len();
     let off = gather();
     let switched = [("memo", OFF), ("tod", OFF)];
@@ -4334,10 +4391,6 @@ fn recovery_and_rollback_body(defect: bool) {
         r6,
         whole(first.clone(), false),
         "row 6: one gather behind the enable is whole"
-    );
-    assert!(
-        distinct(&ids(&world)),
-        "row 6: no request id repeats across the restart"
     );
     turns.push(answered(&kernel, &world, world.run, items(&r6)));
     let outage = world.provider.clone();
@@ -4405,14 +4458,15 @@ fn recovery_and_rollback_body(defect: bool) {
         "row 10: the answered turns"
     );
     let instruction = policy().instruction_text;
-    for (at, ((_, length, _, _), sent)) in quoted.iter().zip(&prompts).enumerate() {
+    for (at, ((_, length, _, quote), call)) in quoted.iter().zip(&prompts).enumerate() {
         let earlier = at
             .checked_sub(1)
-            .map_or(&instruction, |at| &prompts[at].prompt);
+            .map_or(&instruction, |prior| &prompts[prior].prompt);
         assert!(
-            *length == sent.prompt.len() as u64
-                && sent.prompt.starts_with(earlier)
-                && sent.prompt.ends_with(&turns[at].1),
+            *length == call.prompt.len() as u64
+                && call.prompt.starts_with(earlier)
+                && call.prompt.ends_with(&turns[at].1)
+                && turns[at].0 < quote.billionths(),
             "row 10: turn {at}: the quote covers the instruction, the history and the appended part"
         );
     }
@@ -4439,5 +4493,14 @@ fn recovery_and_rollback_body(defect: bool) {
     let returned = [
         &r1, &again, &r2, &r3, &r4, &off, &r6, &r7, &back, &r8, &r9, &recorded,
     ];
+    assert_eq!(
+        effects(&world),
+        (1, 1, 1),
+        "{DOCUMENT}: the end: one operation row, one deliver call and one held write"
+    );
+    assert!(
+        distinct(&ids(&world)),
+        "row 6: no request id repeats across the restart"
+    );
     assert_eq!(world.hits(&watched, &returned), vec![], "the zeros");
 }
