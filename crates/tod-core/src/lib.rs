@@ -11,6 +11,7 @@ pub mod port_error;
 pub mod ports;
 pub mod predicates;
 pub mod records;
+pub mod retention;
 pub mod run;
 pub mod trace;
 pub mod verbs;

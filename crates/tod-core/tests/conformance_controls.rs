@@ -143,6 +143,291 @@ mod conformance {
         }
     }
 
+    mod connector {
+        use super::refuses;
+        use tod_core::ports::connector::{
+            Answer, Connector, Cover, Freshness, InMemoryConnector, Read, Revision, Stage, Window,
+            conformance,
+        };
+        use tod_core::records::{ConnectorName, Timestamp};
+        use tod_core::retention::Content;
+
+        struct Wrong<F> {
+            inner: InMemoryConnector,
+            wrong: F,
+        }
+
+        impl<F: Fn(&InMemoryConnector, &Read) -> Answer + Send + Sync> Connector for Wrong<F> {
+            fn read(&self, read: &Read) -> Answer {
+                (self.wrong)(&self.inner, read)
+            }
+        }
+
+        fn suite_over(
+            rule: &str,
+            wrong: impl Fn(&InMemoryConnector, &Read) -> Answer + Send + Sync,
+        ) {
+            let inner = InMemoryConnector::new(ConnectorName::new("wrong").expect("a label"));
+            let connector = Wrong { inner, wrong };
+            let stage = |stage| match stage {
+                Stage::Point {
+                    resource,
+                    at,
+                    bytes,
+                } => connector.inner.hold(resource, at, bytes),
+                Stage::Clock(at) => connector.inner.set_clock(at),
+                Stage::Fault(fault) => connector.inner.fail(fault),
+            };
+            refuses(rule, || conformance(&connector, &stage, 1));
+        }
+
+        fn restated(answer: &Answer, freshness: Freshness) -> Answer {
+            let (reference, observed) = (answer.reference().clone(), answer.observed());
+            let (window, revision) = (answer.window(), answer.revision().cloned());
+            let content = answer
+                .content()
+                .cloned()
+                .expect("a whole or a part holds a content");
+            Answer::whole(reference, observed, freshness, window, revision, content)
+        }
+
+        fn empty(answer: &Answer, read: &Read) -> Answer {
+            let (reference, observed) = (answer.reference().clone(), answer.observed());
+            let content = Content::new(Vec::new());
+            Answer::whole(
+                reference,
+                observed,
+                Freshness::Unstated,
+                read.window,
+                None,
+                content,
+            )
+        }
+
+        #[test]
+        fn suite_refuses_an_empty_result_given_as_an_outage() {
+            let rule = "a window that holds nothing reads whole with content of no byte";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let nothing = answer.content().is_some_and(Content::is_empty);
+                let (reference, observed) = (answer.reference().clone(), answer.observed());
+                if nothing {
+                    Answer::unavailable(reference, observed)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_window_ignored() {
+            let rule = "a read of a window states the window asked";
+            suite_over(rule, |inner, read| {
+                inner.read(&Read {
+                    resource: read.resource.clone(),
+                    window: None,
+                })
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_given_as_whole() {
+            let rule = "a source in part answers part with a stated window inside the one asked";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Part(freshness) => restated(&answer, freshness),
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_that_holds_points_outside_its_window() {
+            let rule = "a part holds the points inside its stated window alone";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let freshness = match answer.cover() {
+                    Cover::Part(freshness) => freshness,
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => return answer,
+                };
+                let every = inner.read(&Read {
+                    resource: read.resource.clone(),
+                    window: None,
+                });
+                let content = every.content().cloned().expect("a part holds a content");
+                let (reference, observed) = (answer.reference().clone(), answer.observed());
+                let (window, revision) = (answer.window(), answer.revision().cloned());
+                Answer::part(reference, observed, freshness, window, revision, content)
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_lag_left_unstated() {
+            let rule = "a stated lag answers whole and behind";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let behind = answer.cover() == Cover::Whole(Freshness::Behind);
+                if behind {
+                    restated(&answer, Freshness::Unstated)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_denial_given_as_empty() {
+            let rule = "a denied read answers denied with no window, revision or content, under the reference asked and the time staged";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if answer.cover() == Cover::Denied {
+                    empty(&answer, read)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_an_outage_given_as_empty() {
+            let rule = "an outage answers unavailable with no window, revision or content, under the reference asked and the time staged";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if answer.cover() == Cover::Unavailable {
+                    empty(&answer, read)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_an_empty_whole_answer_without_its_window() {
+            let rule = "a window that holds nothing reads whole with content of no byte";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let nothing = answer.content().is_some_and(Content::is_empty);
+                match answer.cover() {
+                    Cover::Whole(freshness) if nothing => {
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (revision, content) =
+                            (answer.revision().cloned(), Content::new(Vec::new()));
+                        Answer::whole(reference, observed, freshness, None, revision, content)
+                    }
+                    Cover::Whole(_) | Cover::Part(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_read_one_millisecond_past_the_window_asked() {
+            let rule = "a read of a window holds the points inside it alone, in time order";
+            suite_over(rule, |inner, read| {
+                let Some(asked) = read.window else {
+                    return inner.read(read);
+                };
+                let to = Timestamp::from_millis(asked.to().as_millis() + 1);
+                let (resource, window) = (read.resource.clone(), Window::new(asked.from(), to));
+                let answer = inner.read(&Read { resource, window });
+                match answer.cover() {
+                    Cover::Whole(freshness) => {
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (window, revision) = (Some(asked), answer.revision().cloned());
+                        let content = answer.content().cloned().expect("a whole holds a content");
+                        Answer::whole(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Part(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_that_states_a_window_outside_the_one_asked() {
+            let rule = "a source in part answers part with a stated window inside the one asked";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Part(freshness) => {
+                        let stated = answer.window().expect("a part of a window states a window");
+                        let from = Timestamp::from_millis(stated.from().as_millis() - 1);
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (window, revision) =
+                            (Window::new(from, stated.to()), answer.revision().cloned());
+                        let content = answer.content().cloned().expect("a part holds a content");
+                        Answer::part(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_revision_that_holds_the_token() {
+            let rule = "no reference and no stated revision holds the suite's token";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Whole(freshness) => {
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (window, revision) = (answer.window(), Revision::new("canary:1z").ok());
+                        let content = answer.content().cloned().expect("a whole holds a content");
+                        Answer::whole(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Part(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_held_resource_read_as_empty() {
+            let rule = "a held resource reads back whole with its content under the reference asked and the time staged";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if read.window.is_none() {
+                    empty(&answer, read)
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_lag_that_ignores_the_window() {
+            let rule = "a stated lag holds the state before the last hold";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                if answer.cover() == Cover::Whole(Freshness::Behind) {
+                    let resource = read.resource.clone();
+                    inner.read(&Read {
+                        resource,
+                        window: None,
+                    })
+                } else {
+                    answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_stated_at_time_0() {
+            let rule = "every answer states the reference asked and the time staged";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Part(freshness) => {
+                        let (reference, observed) =
+                            (answer.reference().clone(), Timestamp::from_millis(0));
+                        let (window, revision) = (answer.window(), answer.revision().cloned());
+                        let content = answer.content().cloned().expect("a part holds a content");
+                        Answer::part(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+    }
+
     mod entropy {
         use std::sync::{Mutex, PoisonError};
 
