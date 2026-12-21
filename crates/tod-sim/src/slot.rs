@@ -530,6 +530,13 @@ pub enum Ground {
         scope: ScopeId,
         least: usize,
     },
+    /// For a non-finishing `CommitStep`, the size condition is `destinations.len() + 2 > TRANSACTION_BOUND`.
+    /// `wait` holds the first requested correlation ID, if any.
+    Step {
+        task: TaskId,
+        park: bool,
+        wait: Option<CorrelationId>,
+    },
 }
 
 impl Ground {
@@ -537,7 +544,10 @@ impl Ground {
     pub const fn stage(&self) -> Stage {
         match self {
             Self::Unproven(_) => Stage::Protected,
-            Self::TooLarge { .. } | Self::FinishWithWaits { .. } | Self::Walk { .. } => Stage::Size,
+            Self::TooLarge { .. }
+            | Self::FinishWithWaits { .. }
+            | Self::Walk { .. }
+            | Self::Step { .. } => Stage::Size,
         }
     }
 
@@ -554,7 +564,33 @@ impl Ground {
                 ref handled,
             } => oversized_finish(snapshot, task, waits, handled),
             Self::Walk { scope, least } => walked(snapshot, scope) >= least,
+            Self::Step { task, park, wait } => oversized_step(snapshot, task, park, wait),
         }
+    }
+}
+
+fn oversized_step(
+    snapshot: &Snapshot,
+    task: TaskId,
+    park: bool,
+    wait: Option<CorrelationId>,
+) -> bool {
+    let running = |held: &&Task| held.state == TaskState::Running;
+    let Some(held) = snapshot.task(task).filter(running) else {
+        return false;
+    };
+    let new = wait.filter(|&id| snapshot.wait(id).is_none());
+    match (park, new) {
+        (false, _) => true,
+        (true, Some(id)) => !snapshot.events().any(|event| {
+            event.correlation_id == Some(id)
+                && event.status == EventStatus::Pending
+                && event.compartment == held.compartment
+                && event.task.is_none_or(|bound| bound == task)
+        }),
+        (true, None) => snapshot
+            .waits()
+            .any(|wait| wait.task == task && wait.state == WaitState::Open),
     }
 }
 
@@ -617,15 +653,13 @@ fn walked(snapshot: &Snapshot, scope: ScopeId) -> usize {
 /// `grounds` can produce grounds only when `opens(verb)` returns `true`.
 #[must_use]
 pub const fn opens(verb: &Verb) -> bool {
-    matches!(
-        verb,
-        Verb::Bind(_)
-            | Verb::Dispatch(_)
-            | Verb::CommitStep {
-                then: StepEnd::Finish,
-                ..
-            }
-    )
+    match verb {
+        Verb::Bind(_) | Verb::Dispatch(_) => true,
+        Verb::CommitStep {
+            then, destinations, ..
+        } => matches!(then, StepEnd::Finish) || destinations.len() + 2 > TRANSACTION_BOUND,
+        _ => false,
+    }
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
@@ -692,6 +726,13 @@ pub fn grounds(
                 };
                 grounds.push(ground);
             }
+        }
+        (Verb::CommitStep { then, waits, .. }, Some(lease)) => {
+            grounds.push(Ground::Step {
+                task: lease.task,
+                park: *then == StepEnd::Park,
+                wait: waits.first().copied(),
+            });
         }
         _ => {}
     }
@@ -2748,6 +2789,77 @@ mod tests {
             let task = Concern::Key(Key::Task(task()));
             assert_eq!(failed, [("admitted.finish", task)]);
             assert_eq!(concerns(&finished(&mark, None)), []);
+        }
+
+        #[test]
+        fn a_step_over_the_bound_opens_a_ground_that_holds_beside_a_running_task_and_a_park_s_witness()
+         {
+            use tod_core::ports::record_store::TRANSACTION_BOUND;
+            use tod_core::records::TaskState;
+
+            let step = |then, waits: Vec<CorrelationId>, count: usize| Verb::CommitStep {
+                then,
+                handled: Vec::new(),
+                waits,
+                destinations: vec![to(0); count],
+            };
+            let (park, on) = (super::StepEnd::Park, super::StepEnd::Continue);
+            let over = TRANSACTION_BOUND - 1;
+            assert!(!opens(&step(park, Vec::new(), over - 1)));
+            assert!(opens(&step(park, Vec::new(), over)));
+            let lease = Lease::new(task(), FencingToken::INITIAL, START);
+            let empty = snapshot(Vec::new());
+            let of = |verb: &Verb| {
+                let [ground] = <[Ground; 1]>::try_from(grounds(verb, Some(&lease), &empty, true))
+                    .expect("one ground");
+                assert_eq!(ground.stage(), crate::ports::Stage::Size);
+                ground
+            };
+            let held = |state| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = state;
+                Record::Task(held)
+            };
+            let running = || held(TaskState::Running);
+            let stored = |state| Record::Wait(wait(state));
+            let mut completion = event(7, "k7");
+            completion.correlation_id = Some(correlation());
+            completion.task = None;
+            let mut handled = completion.clone();
+            handled.status = EventStatus::Handled;
+            let mut foreign = completion.clone();
+            foreign.compartment = CompartmentId::of(scope());
+            let pending = |event: &Event| Record::Event(event.clone());
+            let going = of(&step(on, Vec::new(), over));
+            let parking = of(&step(park, Vec::new(), over));
+            let naming = of(&step(park, vec![correlation()], over));
+            let open = WaitState::Open;
+            let rows: [(&Ground, Vec<Record>, bool); 12] = [
+                (&going, vec![running()], true),
+                (&going, vec![held(TaskState::Pending)], false),
+                (&going, Vec::new(), false),
+                (&parking, vec![running()], false),
+                (&parking, vec![running(), stored(open)], true),
+                (
+                    &parking,
+                    vec![running(), stored(WaitState::Completed)],
+                    false,
+                ),
+                (
+                    &parking,
+                    vec![held(TaskState::Cancelled), stored(open)],
+                    false,
+                ),
+                (&naming, vec![running()], true),
+                (&naming, vec![running(), pending(&completion)], false),
+                (&naming, vec![running(), pending(&handled)], true),
+                (&naming, vec![running(), pending(&foreign)], true),
+                (&naming, vec![running(), stored(WaitState::TimedOut)], false),
+            ];
+            for (at, (ground, records, holds)) in rows.into_iter().enumerate() {
+                assert_eq!(ground.holds(&snapshot(records)), holds, "row {at}");
+            }
+            assert!(naming.holds(&snapshot(vec![running(), stored(open)])));
         }
     }
 }
