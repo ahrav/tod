@@ -18,7 +18,7 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, Runner, ScriptedPeer};
 use tod_core::records::Key as RowKey;
-use tod_core::run::RunReply;
+use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::LEASE_TERM_MS;
 use tod_kernel::{PassKind, RunLimits, Worker};
 
@@ -83,50 +83,78 @@ impl ScriptedPeer for Hangs {
     }
 }
 
-fn worker(made: &Set, seed: u64) -> Worker {
+struct Asks(Duration);
+
+impl ScriptedPeer for Asks {
+    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+        std::thread::sleep(self.0);
+        PeerMove::Ask(RunRequest::WakeContext)
+    }
+}
+
+fn worker(made: &Set, seed: u64, asks: u64) -> Worker {
     let feed = cursor_on(made, &format!("crew-{seed}"));
     let backed = made.gate.backed().expect("a gate over the kernel");
     let mut ports = backed.world().shelf.ports();
     ports.entropy = Arc::new(InMemoryEntropy::new(seed));
     let runner = InMemoryRunner::default();
-    runner.on_submit(Box::new(|_| Box::new(Hangs)));
+    runner.on_submit(Box::new(move |_| -> Box<dyn ScriptedPeer> {
+        match asks {
+            0 => Box::new(Hangs),
+            gap => Box::new(Asks(Duration::from_millis(gap))),
+        }
+    }));
     let runner: Arc<dyn Runner> = Arc::new(runner);
     let page = PageLimit::new(64).expect("a page of 64 rows");
     let limits = RunLimits::new(200, 600_000, page);
     Worker::new(ports, runner, vec![feed], limits).expect("a worker")
 }
 
-fn expiry(made: &Set) -> u64 {
+fn stand(made: &Set) -> (u64, u64) {
     let backed = made.gate.backed().expect("a gate over the kernel");
     let (row, _) = backed.world().task_row(ANA);
-    row.lease_expires_at.map_or(0, |at| at.as_millis())
+    let expiry = row.lease_expires_at.map_or(0, |at| at.as_millis());
+    (row.fencing_token.get(), expiry)
 }
 
-fn works(dir: &Path, epoch: u64, pause: u64, seed: u64, ports: &Ports) {
+/// A renewal counts as granted where the run goes on and the task row's expiry moved under the token that the row
+/// held when this worker's run started.
+fn works(dir: &Path, [epoch, pause, seed, asks]: [u64; 4], ports: &Ports) {
     let (made, stop) = seat(dir, epoch, ports);
-    let mut worker = worker(&made, seed);
+    let mut worker = worker(&made, seed, asks);
     begin(&stop);
     let began = Instant::now();
     let millis = || micros(began) / 1_000;
     let (mut passes, mut asked, mut granted, mut longest) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut own = None;
     while !stop.load(Ordering::SeqCst) {
-        let before = expiry(&made);
+        let before = stand(&made);
         let at = Instant::now();
         let pass = worker.pass();
         let took = micros(at);
         passes += 1;
         if pass.renewed {
-            let moved = expiry(&made) != before && !matches!(pass.did, PassKind::Ended(_));
+            let after = stand(&made);
+            let live = !matches!(pass.did, PassKind::Ended(_));
+            let moved = live && after.1 != before.1 && Some(after.0) == own;
             (asked, granted, longest) = (asked + 1, granted + u64::from(moved), longest.max(took));
             let answer = if moved { "granted" } else { "not granted" };
             println!("renewal\t{}\t{took}\t{answer}", millis());
         }
         match pass.did {
             PassKind::Claimed => println!("claimed\t{}", millis()),
-            PassKind::Started => println!("started\t{}", millis()),
+            PassKind::Started => {
+                own = Some(stand(&made).0);
+                println!("started\t{}", millis());
+            }
             PassKind::Ended(cause) => println!("ended\t{}\t{cause:?}", millis()),
             PassKind::Idle | PassKind::Quiet => rest(pause, &stop),
-            PassKind::Relayed(_) => {}
+            PassKind::Relayed(turn) => {
+                let answer = turn
+                    .refused
+                    .map_or("served".to_owned(), |error| format!("{error:?}"));
+                println!("relayed\t{}\t{answer}", millis());
+            }
         }
     }
     println!("done\t{passes}\t{asked}\t{granted}\t{longest}");
@@ -147,10 +175,10 @@ fn writes(dir: &Path, epoch: u64, seed: u64, ports: &Ports) {
     println!("done\t{count}\t{refused}\t{longest}");
 }
 
-pub fn child(role: &str, dir: &Path, [epoch, pause, seed]: [u64; 3], ports: &Ports) {
+pub fn child(role: &str, dir: &Path, numbers: [u64; 4], ports: &Ports) {
     match role {
-        "worker" => works(dir, epoch, pause, seed, ports),
-        _ => writes(dir, epoch, seed, ports),
+        "worker" => works(dir, numbers, ports),
+        _ => writes(dir, numbers[0], numbers[2], ports),
     }
 }
 
@@ -159,6 +187,7 @@ pub struct Lay {
     pub seeker: Option<u64>,
     pub pause: u64,
     pub seconds: u64,
+    pub asks: u64,
 }
 
 struct Seat {
@@ -169,7 +198,7 @@ struct Seat {
 }
 
 impl Seat {
-    fn spawn(role: &str, dir: &Path, numbers: [u64; 3]) -> Self {
+    fn spawn(role: &str, dir: &Path, numbers: [u64; 4]) -> Self {
         let program = std::env::current_exe().expect("the program's own path");
         let mut command = Command::new(program);
         command.args(["crew-child", role]).arg(dir);
@@ -228,7 +257,7 @@ impl Seat {
     }
 }
 
-pub const HEAD: &str = "crew\twriting processes beside the holder\tthe seeking worker's pause, microseconds\tthe holding worker's pause, microseconds\tseconds\tthe run started at, milliseconds\tthe run's end\tthe run ended at, milliseconds behind its start\trenewals asked\trenewals granted\tthe longest renewing pass, microseconds\tpasses of the holding worker\tthe seeking worker claimed at, milliseconds behind the run's start\tpasses of the seeking worker\twrites of each writer\twrites with another answer than Ok\tthe longest write, microseconds";
+pub const HEAD: &str = "crew\twriting processes beside the holder\tthe seeking worker's pause, microseconds\tthe holding worker's pause, microseconds\tseconds\tthe run started at, milliseconds\tthe run's end\tthe run ended at, milliseconds behind its start\trenewals asked\trenewals granted\tthe longest renewing pass, microseconds\tpasses of the holding worker\tthe seeking worker claimed at, milliseconds behind the run's start\tpasses of the seeking worker\twrites of each writer\twrites with another answer than Ok\tthe longest write, microseconds\trequests relayed for the holder's run\tof them behind the seeking worker's claim\tof those served";
 
 fn field(line: &str, at: usize) -> String {
     line.split('\t').nth(at).unwrap_or("").to_owned()
@@ -236,6 +265,12 @@ fn field(line: &str, at: usize) -> String {
 
 fn number(line: &str, at: usize) -> u64 {
     field(line, at).parse().unwrap_or(0)
+}
+
+fn trace(name: &str, kept: &[String]) {
+    for line in kept {
+        eprintln!("{name}\t{line}");
+    }
 }
 
 pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
@@ -248,13 +283,13 @@ pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
             .expect("the second task is cancelled");
     }
     let epoch = wall_micros();
-    let mut holder = Seat::spawn("worker", &dir, [epoch, lay.pause, 1]);
+    let mut holder = Seat::spawn("worker", &dir, [epoch, lay.pause, 1, lay.asks]);
     let mut writers: Vec<Seat> = (0..lay.writers)
-        .map(|place| Seat::spawn("writer", &dir, [epoch, 0, 10 + place as u64]))
+        .map(|place| Seat::spawn("writer", &dir, [epoch, 0, 10 + place as u64, 0]))
         .collect();
     let mut seeker = lay
         .seeker
-        .map(|pause| Seat::spawn("worker", &dir, [epoch, pause, 2]));
+        .map(|pause| Seat::spawn("worker", &dir, [epoch, pause, 2, 0]));
     holder.tell("go");
     let started = holder.until("started", SET_UP);
     let started = started.map_or(0, |line| number(&line, 1));
@@ -275,10 +310,30 @@ pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
             .or_else(|| seat.until("claimed", Duration::ZERO));
         found.map(|line| number(&line, 1))
     });
+    let taken = claimed;
     let claimed = claimed.map_or("never".to_owned(), |at| at.to_string());
-    let (done, _) = holder.end();
+    let (done, kept) = holder.end();
+    trace("holder", &kept);
+    let relayed = kept.iter().filter(|line| line.starts_with("relayed"));
+    let relayed: Vec<(u64, bool)> = relayed
+        .map(|line| {
+            (
+                number(line, 1).saturating_sub(started),
+                field(line, 2) == "served",
+            )
+        })
+        .collect();
+    let behind = relayed
+        .iter()
+        .filter(|(at, _)| taken.is_some_and(|taken| *at > taken));
+    let behind: Vec<bool> = behind.map(|(_, served)| *served).collect();
+    let served = behind.iter().filter(|served| **served).count();
     let done = done.unwrap_or_default();
-    let sought = seeker.map(|seat| seat.end().0.unwrap_or_default());
+    let sought = seeker.map(|seat| {
+        let (done, kept) = seat.end();
+        trace("seeker", &kept);
+        done.unwrap_or_default()
+    });
     let sought = sought.map_or("no seeker".to_owned(), |line| field(&line, 1));
     let wrote: Vec<String> = writers
         .into_iter()
@@ -291,7 +346,7 @@ pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
         .seeker
         .map_or("no seeker".to_owned(), |pause| pause.to_string());
     format!(
-        "crew\t{}\t{pause}\t{}\t{}\t{started}\t{end}\t{ended_at}\t{}\t{}\t{}\t{}\t{claimed}\t{sought}\t{}\t{refused}\t{longest}",
+        "crew\t{}\t{pause}\t{}\t{}\t{started}\t{end}\t{ended_at}\t{}\t{}\t{}\t{}\t{claimed}\t{sought}\t{}\t{refused}\t{longest}\t{}\t{}\t{served}",
         lay.writers,
         lay.pause,
         lay.seconds,
@@ -300,5 +355,7 @@ pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
         field(&done, 4),
         field(&done, 1),
         each.join(" "),
+        relayed.len(),
+        behind.len(),
     )
 }

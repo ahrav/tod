@@ -93,7 +93,7 @@ fn crew(writers: &str, seeker: &str, seconds: &str) -> Vec<String> {
     let found = rows(env!("CARGO_BIN_EXE_locked"), "crew", &["crew"], &after);
     assert_eq!(found.len(), 1, "{found:?}");
     let row = found.into_iter().next().expect("one row");
-    assert_eq!(row.len(), 17, "{row:?}");
+    assert_eq!(row.len(), 20, "{row:?}");
     assert_eq!(row[6], "none", "the run stays live: {row:?}");
     row
 }
@@ -136,4 +136,15 @@ fn a_second_handle_of_the_compartment_puts_beside_the_paced_handle() {
     let busy: u64 = row[8].parse().expect("the second handle's puts");
     assert!(paced > 0 && busy > 0, "both handles put: {row:?}");
     assert_eq!(row[9], "0", "the second handle's puts all pass: {row:?}");
+}
+
+#[test]
+fn a_run_that_asks_has_each_request_relayed_and_served() {
+    let after = ["0", "none", "200000", "3", "200"];
+    let found = rows(env!("CARGO_BIN_EXE_locked"), "crew", &["crew"], &after);
+    let row = found.into_iter().next().expect("one row");
+    assert_eq!(row.len(), 20, "{row:?}");
+    let relayed: u64 = row[17].parse().expect("the relayed requests");
+    assert!(relayed > 0, "the worker relays the run's requests: {row:?}");
+    assert_eq!((row[18].as_str(), row[19].as_str()), ("0", "0"), "{row:?}");
 }

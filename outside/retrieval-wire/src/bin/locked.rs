@@ -366,21 +366,23 @@ fn main() {
     let number =
         |text: Option<String>, or: u64| text.and_then(|text| text.parse().ok()).unwrap_or(or);
     let all: Vec<String> = std::env::args().skip(1).collect();
-    if let [mode, role, dir, epoch, pause, seed] = all.as_slice()
+    if let [mode, role, dir, epoch, pause, seed, asks] = all.as_slice()
         && mode == "crew-child"
     {
-        let numbers = [epoch, pause, seed].map(|text| text.parse().unwrap_or(0));
+        let numbers = [epoch, pause, seed, asks].map(|text| text.parse().unwrap_or(0));
         crew::child(role, Path::new(dir), numbers, &ports);
         return;
     }
-    if let [mode, root, writers, seeker, pause, seconds] = all.as_slice()
+    if let [mode, root, writers, seeker, pause, seconds, asks @ ..] = all.as_slice()
         && mode == "crew"
+        && asks.len() < 2
     {
         let lay = crew::Lay {
             writers: writers.parse().unwrap_or(1),
             seeker: seeker.parse().ok(),
             pause: pause.parse().unwrap_or(5_000_000),
             seconds: seconds.parse().unwrap_or(150),
+            asks: asks.first().and_then(|text| text.parse().ok()).unwrap_or(0),
         };
         println!("{}", crew::HEAD);
         println!("{}", crew::crew(Path::new(root), &lay, &ports));
@@ -416,7 +418,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds>"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [milliseconds between two requests of the holder's run]"
         ),
     }
 }
