@@ -57,7 +57,11 @@ test needs a provider that can be put into each state a real provider can be in.
 `InMemoryRetrieval` keys every entry by workspace first and judges its access rule by principal. It makes its own
 revisions as a count for each key, so a revision of one key does not move with a write to another key; a provider
 that numbered every write of a store from one count differed from a second world by a revision number alone in 10
-of 12,000 steps of an outside measure, and 0 with a count for each key. It names binding ids from a count over its
+of 12,000 steps of an outside measure, and 0 with a count for each key. A revision text names one content of a key
+for the key's whole life, a delete included: `record` counts every revision the key ever held, so a key recorded
+again behind its `delete` answers `Changed` to a Read that expects the revision from before the delete (the row
+`read-missing-deleted` r5 of `cases/outcomes.json`). This is the reading of RC-12 row 1 that makes a Read under an
+expected revision safe. It names binding ids from a count over its
 life, states each binding's end as the Bind's deadline plus `InMemoryRetrieval::BINDING_LENGTH_MS`, and ends bindings at `restart`
 alone. Under the stated lag a source answers from its state before the last write that changes what the binding's
 principal reads, and names the view from a count of those writes. The lag serves an earlier revision of a key the
