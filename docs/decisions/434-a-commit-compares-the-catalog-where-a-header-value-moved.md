@@ -138,6 +138,13 @@ only at the statement's first use on the connection. Two landed cases held the c
   and the two summaries of its trace on one statement, where it read 1 to 10 for the commits; the schema
   version's stay 1 to 10.
 
+Two stored values stay, since they are written at different moments: `stamp` of #415 holds the data version that
+the handle's last full count read, written in a summary, and the pair of this entry holds the data version and
+the schema version that the handle's last passed comparison read, written inside a commit's transaction. One
+value cannot serve both uses, since each says which act ran behind its value: a pair that a summary's read moved
+would leave the comparison out at the commit behind a peer's change of the catalog, and a stamp that a commit's
+read moved would leave a peer's insert out of the next summary.
+
 ## What a caller sees
 
 - Every commit runs the two reads, and a commit that leaves the comparison out runs no read of the catalog.
