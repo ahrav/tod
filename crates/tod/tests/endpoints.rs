@@ -643,6 +643,10 @@ fn health(up: &Up, client: &Arc<rustls::ClientConfig>) -> serde_json::Value {
     support::document(&up.exchange(client, &get("/v1/health")))
 }
 
+fn accepted(up: &Up, client: &Arc<rustls::ClientConfig>) -> Option<u64> {
+    health(up, client)["sources"][0]["accepted"].as_u64()
+}
+
 fn intake(document: &serde_json::Value) -> &serde_json::Value {
     let sources = document["sources"].as_array().expect("a list of sources");
     assert_eq!(sources.len(), 1, "one source");
@@ -858,16 +862,15 @@ mod ep_3_intake_durable_before_202 {
         let layout = case.layout();
         let woken = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&woken);
-        let reader = Arc::new(spool(&layout));
-        let read = Arc::clone(&reader);
+        let read = layout.clone();
         let wake: Wake = Arc::new(move || {
-            let last = read.last(&support::source()).expect("last");
+            let last = spool(&read).last(&support::source()).expect("last");
             seen.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(last);
         });
         let served = Served::new(&case, &clock, wake);
-        let start = reader.last(&support::source()).expect("last");
+        let start = last(&layout);
         let mut answers = Vec::new();
         for id in ["a", "b"] {
             let answer = served.exchange(&post("/v1/intake", &event("mail", id, "x")));
@@ -2112,12 +2115,11 @@ mod the_posts_wait_for_the_settled_write {
         let file = support::health(&layout);
         assert_eq!(file["status"], "starting", "the file before its rename");
         let records = support::open_records(&layout, &clock);
-        let (rows, position) = (support::versioned(&records), last(&layout));
+        let rows = support::versioned(&records);
         for request in &posts {
             let answer = support::exchange(address, &client, request);
             assert_eq!(answer, support::UNAVAILABLE, "ahead of the settled write");
         }
-        assert_eq!(last(&layout), position, "no append");
         assert_eq!(support::versioned(&records), rows, "no command ran");
         let read = support::exchange(address, &client, &get("/v1/health"));
         assert_eq!(support::document(&read)["status"], "starting");
@@ -2129,11 +2131,14 @@ mod the_posts_wait_for_the_settled_write {
         child.feed(b"pass\n");
         let line = line_of(&mut child, tod::serve::STARTED);
         assert_eq!(support::started(&line), Some(address));
-        let up = Up { child, address };
+        let mut up = Up { child, address };
+        up.idle();
+        assert_eq!(accepted(&up, &client), Some(0), "no append");
         assert_eq!(up.exchange(&client, &posts[0]), ACCEPTED);
         let ran = support::document(&up.exchange(&client, &posts[1]));
         assert_eq!(ran["exit"], 0, "the pause ran: {ran}");
-        assert_eq!(last(&layout).get(), position.get() + 1, "one append");
+        up.idle();
+        assert_eq!(accepted(&up, &client), Some(1), "one append");
         let notes = support::rows(&records, RecordKind::Note);
         assert_eq!(notes.len(), 1, "the pause's alert note: {notes:?}");
         drop(records);
@@ -2160,12 +2165,13 @@ mod sv_30_kills_behind_a_202 {
         match point {
             "appended" => {
                 up.idle();
-                let start = last(&layout);
                 let (address, posting) = (up.address, Arc::clone(&client));
                 let request = post("/v1/intake", &first);
                 let poster =
                     std::thread::spawn(move || support::ended_by(address, &posting, &request));
                 up.line("@at appended");
+                up.kill();
+                let start = tod_core::records::Position::START;
                 let read = spool(&layout)
                     .read(&support::source(), start, 2)
                     .expect("a read");
@@ -2180,7 +2186,6 @@ mod sv_30_kills_behind_a_202 {
                     "a second handle reads the delivery ahead of the answer"
                 );
                 assert_eq!(read.arrivals()[0].payload(), first.as_slice());
-                up.kill();
                 let (answer, ended) = poster.join().expect("the poster ends");
                 assert!(
                     answer.is_empty(),
@@ -2213,18 +2218,19 @@ mod sv_30_kills_behind_a_202 {
         let mut after = Up::start(case.root(), "late", &stand_in);
         after.idle();
         let events = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
-        let before = last(&layout);
+        let before = accepted(&after, &client);
+        let before = before.expect("the count of accepted deliveries");
         assert_eq!(
             after.exchange(&client, &post("/v1/intake", &second)),
             ACCEPTED,
             "the repeat"
         );
+        after.idle();
         assert_eq!(
-            last(&layout).get(),
-            before.get() + 1,
+            accepted(&after, &client),
+            Some(before + 1),
             "the repeat's position"
         );
-        after.idle();
         let again = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
         assert_eq!(
             (again[0].id, again[0].task),
@@ -2430,16 +2436,6 @@ mod ep_14_no_clear_payload {
         ]
         .concat();
         let connection = orphan(&layout);
-        let fault = spool(&layout)
-            .last(&support::source())
-            .expect_err("the damage");
-        let texts = [format!("{fault}"), format!("{fault:?}")];
-        assert!(
-            texts
-                .iter()
-                .all(|text| !support::found(text.as_bytes(), &all))
-        );
-        let all = [all, texts.map(String::into_bytes).to_vec()].concat();
         let accepted = event("mail", PAYLOAD, PAYLOAD);
         let answer = up.exchange(&client, &marked(TEXT, "/v1/intake", &accepted));
         assert_eq!(answer, support::UNAVAILABLE, "the append meets the damage");
@@ -2455,6 +2451,18 @@ mod ep_14_no_clear_payload {
             "the dead producer ends the host"
         );
         assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        drop(orphan(&layout));
+        let fault = spool(&layout)
+            .last(&support::source())
+            .expect_err("the damage");
+        support::repaired(&layout);
+        let texts = [format!("{fault}"), format!("{fault:?}")];
+        assert!(
+            texts
+                .iter()
+                .all(|text| !support::found(text.as_bytes(), &all))
+        );
+        let all = [all, texts.map(String::into_bytes).to_vec()].concat();
         streams(&ran, &all);
         assert_eq!(everywhere(case.root(), &all), Vec::<PathBuf>::new());
         let records = support::open_records(&layout, &clock);
