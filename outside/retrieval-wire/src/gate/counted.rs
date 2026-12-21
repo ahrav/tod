@@ -115,6 +115,8 @@ pub struct Hooks {
     pub after_get: Option<(RowKey, GetHook)>,
     pub failing_get: Option<RowKey>,
     pub before_commit: Option<CommitHook>,
+    /// `after_commit` runs after `inner.commit` returns `Ok(())` and before `Counted::commit` returns.
+    pub after_commit: Option<CommitHook>,
     pub refusing: Option<Refusal>,
     pub commits: Vec<Result<(), CommitError>>,
 }
@@ -123,6 +125,10 @@ pub struct Counted {
     inner: Arc<dyn RecordStore>,
     cost: Arc<Mutex<Cost>>,
     hooks: Mutex<Hooks>,
+    made: Instant,
+    /// Each pair records nanoseconds since `made`: the first sample precedes `inner.now()` and the second
+    /// follows its return.
+    clock_nanos: Mutex<Vec<(u64, u64)>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -135,7 +141,17 @@ impl Counted {
             inner,
             cost,
             hooks: Mutex::default(),
+            made: Instant::now(),
+            clock_nanos: Mutex::default(),
         }
+    }
+
+    pub fn nanos(&self) -> u64 {
+        u64::try_from(self.made.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub fn clock_nanos(&self) -> Vec<(u64, u64)> {
+        locked(&self.clock_nanos).clone()
     }
 
     pub fn hooks(&self) -> MutexGuard<'_, Hooks> {
@@ -177,7 +193,11 @@ impl RecordStore for Counted {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
-        self.inner.now()
+        let started = self.nanos();
+        let read = self.inner.now();
+        let ended = self.nanos();
+        locked(&self.clock_nanos).push((started, ended));
+        read
     }
 
     fn get(&self, key: &RowKey) -> Result<Option<Versioned>, PortError> {
@@ -257,6 +277,10 @@ impl RecordStore for Counted {
                 .as_ref()
                 .and_then(|judge| judge(&transaction))
         };
+        let kept = {
+            let hooks = self.hooks();
+            hooks.after_commit.is_some().then(|| transaction.clone())
+        };
         let answer = match refused {
             Some(error) => Err(error),
             None => {
@@ -264,6 +288,13 @@ impl RecordStore for Counted {
                 self.timed(|span, took| span.commits += took, commit)
             }
         };
+        if let (Ok(()), Some(committed)) = (&answer, kept) {
+            let hook = self.hooks().after_commit.take();
+            if let Some(mut hook) = hook {
+                hook(&committed);
+                self.hooks().after_commit = Some(hook);
+            }
+        }
         self.count(|tally| match answer {
             Ok(()) => tally.commits += 1,
             Err(_) => tally.refused += 1,

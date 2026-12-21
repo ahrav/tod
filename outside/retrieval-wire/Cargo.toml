@@ -11,7 +11,12 @@ description = "A consumer of Bind, Find and Read over a scripted provider with a
 layer = "adapter"
 
 [features]
-mutants = ["dep:wall-clock-urandom", "wall-clock-urandom/mutants", "dep:tod-host-os"]
+mutants = [
+    "dep:wall-clock-urandom",
+    "wall-clock-urandom/mutants",
+    "dep:tod-host-os",
+    "dep:tod-destination-file",
+]
 
 [dependencies]
 tod-core = { path = "../../crates/tod-core" }
@@ -22,6 +27,7 @@ tod-blob-fs = { path = "../../crates/tod-blob-fs" }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
 tod-host-os = { path = "../../crates/tod-host-os", optional = true }
+tod-destination-file = { path = "../../crates/tod-destination-file", optional = true }
 
 [dev-dependencies]
 # The self-dependency exposes the wrong variants to the crate's tests.

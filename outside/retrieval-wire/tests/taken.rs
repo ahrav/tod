@@ -20,14 +20,17 @@ use tod_core::ports::record_store::{
     CommitError, Expect, Guard, PageLimit, Record, RecordKind, RecordStore, Transaction,
 };
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, Runner, ScriptedPeer};
-use tod_core::ports::sandbox::COMMAND_V1;
+use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Sandbox};
 use tod_core::records::{
-    Authority, Budget, Cost, EffectKind, InstructionVersion, Key as RowKey, ModelVersion,
-    OperationId, OperationState, Receipt, RunId, Scope, ScopeId, SourceCursor, SourceId, Task,
-    TaskId, Timestamp, WaitState,
+    Authority, Budget, CorrelationId, Cost, EffectKind, InstructionVersion, Key as RowKey,
+    ModelVersion, OperationId, OperationState, Receipt, RunId, Scope, ScopeId, SourceCursor,
+    SourceId, Task, TaskId, Timestamp, WaitState,
 };
 use tod_core::run::RunReply;
-use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease, ModelPolicy, ToolRequest};
+use tod_core::trace::TraceLabel;
+use tod_core::verbs::{
+    EffectRequest, LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy, ToolRequest,
+};
 use tod_kernel::{
     DenialKind, EndCause, Kernel, KernelError, PassKind, RunLimits, Worker, WorkerPass,
 };
@@ -804,4 +807,142 @@ fn the_next_holders_tool_call_runs_on_the_instance_that_the_old_holder_provision
     assert!(call.is_ok(), "the next holder's call is stored: {call:?}");
     assert_eq!(verbs.instances(), 1, "the next holder provisions nothing");
     assert_eq!(verbs.waits(), [WaitState::Open]);
+}
+
+impl Verbs {
+    fn passing_the_term(&self) -> Box<dyn FnMut() + Send> {
+        let Hands { clock, .. } = hands(&self.made.gate);
+        let mut first = true;
+        Box::new(move || {
+            if std::mem::take(&mut first) {
+                clock.advance(LEASE_TERM_MS + 1);
+            }
+        })
+    }
+
+    fn lay_behind_the_commit_of(
+        &self,
+        puts: fn(&Record) -> bool,
+        mut act: Box<dyn FnMut() + Send>,
+    ) {
+        let mut first = true;
+        let hook = move |committed: &Transaction| {
+            let found = committed.puts().iter().any(|put| puts(put.record()));
+            if found && std::mem::take(&mut first) {
+                act();
+            }
+        };
+        self.counted.hooks().after_commit = Some(Box::new(hook));
+    }
+
+    fn job(&self, job: CorrelationId) -> Presence {
+        let backed = self.made.gate.backed().expect("a gate over the kernel");
+        let world = backed.world();
+        world
+            .shelf
+            .memory()
+            .sandbox()
+            .probe(ResourceHandle::Job(job))
+    }
+
+    fn renews(&self) -> bool {
+        self.kernel.renew(&self.lease).is_ok()
+    }
+}
+
+fn dispatched(record: &Record) -> bool {
+    matches!(record, Record::Operation(operation) if operation.state == OperationState::Dispatched)
+}
+
+fn request_entry(record: &Record) -> bool {
+    matches!(record, Record::TraceEntry(entry) if entry.kind == TraceLabel::Request.kind())
+}
+
+fn open_wait(record: &Record) -> bool {
+    matches!(record, Record::Wait(wait) if wait.state == WaitState::Open)
+}
+
+/// The lease term expires after the verb's last fenced commit. While the task row retains the holder's token,
+/// the adapter call proceeds and the holder can renew the lease.
+#[test]
+fn a_delivery_past_the_term_under_a_lease_that_no_worker_took_goes_out() {
+    let verbs = verbs();
+    let id = verbs.intent();
+    verbs.lay_behind_the_commit_of(dispatched, verbs.passing_the_term());
+    assert_eq!(
+        verbs.kernel.dispatch(&verbs.lease, id),
+        Ok(OperationState::Confirmed)
+    );
+    assert_eq!(verbs.calls(), [(DELIVER, "own")]);
+    assert_eq!(verbs.operations(), [(OperationState::Confirmed, true)]);
+    assert!(verbs.renews(), "a later renewal keeps the lease");
+}
+
+#[test]
+fn a_model_call_past_the_term_under_a_lease_that_no_worker_took_goes_out_and_is_answered() {
+    let verbs = verbs();
+    let run = verbs.run();
+    verbs.lay_behind_the_commit_of(request_entry, verbs.passing_the_term());
+    let answer = verbs.model(run);
+    assert!(
+        matches!(answer, Ok(ModelOutcome::Answered { .. })),
+        "the answer is handed on: {answer:?}"
+    );
+    assert_eq!(verbs.calls(), [(MODEL_CALL, "own")]);
+    let (settled, holds) = verbs.spend();
+    assert!(settled > 0 && holds == 0, "the bill is settled");
+    assert!(verbs.renews(), "a later renewal keeps the lease");
+}
+
+#[test]
+fn a_submit_past_the_term_under_a_lease_that_no_worker_took_goes_out() {
+    let verbs = verbs();
+    verbs.lay_behind_the_commit_of(open_wait, verbs.passing_the_term());
+    assert!(verbs.tool().is_ok(), "the verb answers the call's id");
+    assert_eq!(
+        verbs.calls(),
+        [(HELD, "own"), (PROVISION, "own"), (SUBMIT, "own")]
+    );
+    assert_eq!(verbs.waits(), [WaitState::Open]);
+    assert!(verbs.renews(), "a later renewal keeps the lease");
+}
+
+/// The next holder claims the task after the old holder's `provision` returns, reads that instance through
+/// `Compute::held` and submits its own job on it. The store then refuses the old holder's commit under the
+/// fence, and the instance stays live with the next holder's job.
+#[test]
+fn the_old_holders_refused_commit_leaves_the_instance_that_the_next_holder_submitted_on() {
+    let verbs = verbs();
+    let Hands {
+        peer, task, clock, ..
+    } = hands(&verbs.made.gate);
+    let made = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&made);
+    let next = move || {
+        clock.advance(LEASE_TERM_MS + 1);
+        let lease = peer.claim(task);
+        let lease = lease.expect("another worker claims past the term");
+        let call = peer.run_tool(&lease, ToolRequest::new(vec![COMMAND_V1, 9]));
+        *locked(&kept) = Some(call);
+    };
+    verbs.lay_behind(PROVISION, Box::new(next));
+    assert_eq!(verbs.tool(), Err(KernelError::LeaseLost));
+    let call = locked(&made).take();
+    let call = call.expect("the next holder made its call");
+    let call = call.expect("the next holder's call is stored");
+    assert_eq!(verbs.calls(), [(HELD, "own"), (PROVISION, "own")]);
+    assert_eq!(verbs.instances(), 1, "one instance stands for the task");
+    assert_eq!(verbs.waits(), [WaitState::Open]);
+    assert_eq!(verbs.job(call), Presence::Live);
+}
+
+/// The claim lands immediately before `Compute::held`, after every earlier read and commit of `run_tool`.
+#[test]
+fn a_taking_ahead_of_compute_held_lets_the_provision_out_and_no_job() {
+    let verbs = verbs();
+    verbs.take_ahead_of(HELD);
+    assert_eq!(verbs.tool(), Err(KernelError::LeaseLost));
+    assert_eq!(verbs.calls(), [(HELD, "taken"), (PROVISION, "taken")]);
+    assert!(verbs.waits().is_empty(), "no wait is stored");
+    assert_eq!(verbs.instances(), 1, "the provision stands");
 }

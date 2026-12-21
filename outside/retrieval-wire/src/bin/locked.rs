@@ -379,18 +379,31 @@ fn main() {
         crew::child(role, Path::new(dir), parsed, &ports);
         return;
     }
-    if let [mode, root, writers, verb, place, seconds] = all.as_slice()
+    if let [mode, root, calls, more @ ..] = all.as_slice()
+        && mode == "clock"
+    {
+        println!("{}", inside::CLOCK_HEAD);
+        let calls = calls.parse().unwrap_or(1_000);
+        let label = more.first().map_or("-", String::as_str);
+        let line = inside::clock(Path::new(root), calls, label, &ports);
+        println!("{line}");
+        return;
+    }
+    if let [mode, root, writers, verb, place, seconds, more @ ..] = all.as_slice()
         && mode == "inside"
     {
         let index = |names: &[&str], value: &str| {
             let found = names.iter().position(|name| *name == value);
             found.unwrap_or(0) as u64
         };
+        let shared = more.first().and_then(|word| word.strip_prefix("shared="));
+        let shared = shared.and_then(|lags| lags.split_once(','));
         let lay = inside::Lay {
             writers: writers.parse().unwrap_or(0),
             kind: index(&inside::KINDS, verb),
             place: index(&inside::PLACES, place),
             seconds: seconds.parse().unwrap_or(120),
+            shared: shared.map(|(old, next)| (old.parse().unwrap_or(0), next.parse().unwrap_or(0))),
         };
         println!("{}", inside::HEAD);
         println!("{}", inside::inside(Path::new(root), &lay, &ports));
@@ -460,7 +473,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply> <the longest stall, seconds>"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply|commit> <the longest stall, seconds> [shared=<the old holder's lag behind the taking, microseconds>,<the next holder's lag behind its claim, microseconds>] | locked clock <directory> <tool calls> [label]"
         ),
     }
 }

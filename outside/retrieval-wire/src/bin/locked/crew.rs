@@ -254,6 +254,7 @@ pub fn child(role: &str, dir: &Path, numbers: [u64; 7], ports: &Ports) {
     match role {
         "worker" => works(dir, numbers, ports),
         "inside" => super::inside::acts(dir, numbers, ports),
+        "next" => super::inside::follows(dir, numbers, ports),
         _ => writes(dir, numbers[0], numbers[2], ports),
     }
 }
