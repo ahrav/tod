@@ -269,6 +269,10 @@ impl LiveConnection {
     fn marked(&self) -> bool {
         self.file(|entry| entry.faulted) == Some(true)
     }
+
+    fn sole(&self) -> bool {
+        self.file(Indexed::owned) == Some(true)
+    }
 }
 
 fn shut(slot: &mut Option<LiveConnection>) {
@@ -1307,9 +1311,9 @@ impl Intake for IntakeSpool {
     /// If the reserve exceeds the available log space, `ack` attempts a truncating checkpoint.
     /// A completed checkpoint permits one retry. A blocked checkpoint leaves the cursor and deliveries unchanged.
     /// The handle closes if rollback leaves the transaction open.
-    /// After a successful commit of this handle, an advancing acknowledgement commits at
-    /// `PRAGMA synchronous = NORMAL`, and `ack` returns with the handle open only after the level reads back as
-    /// `FULL`.
+    /// After a successful commit of this handle, an advancing acknowledgement on a connection for which `sole`
+    /// answers `true` commits at `PRAGMA synchronous = NORMAL`, and `ack` returns with the handle open only after
+    /// the level reads back as `FULL`.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";
@@ -1320,7 +1324,7 @@ impl Intake for IntakeSpool {
             if through <= acked {
                 return Ok(((), false));
             }
-            if self.synced.load(Ordering::Relaxed) && connection.indexed.is_some() {
+            if self.synced.load(Ordering::Relaxed) && connection.sole() {
                 self.lowered.store(true, Ordering::Relaxed);
                 connection
                     .execute_batch("PRAGMA synchronous = NORMAL")
