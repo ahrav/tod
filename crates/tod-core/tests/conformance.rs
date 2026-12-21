@@ -281,9 +281,20 @@ mod conformance {
 
         #[test]
         fn in_memory() {
-            for run in [1, 2] {
-                let connector = scripted();
-                conformance(&connector, &stage(&connector), run);
+            for run in [1, u64::MAX] {
+                let connector = InMemoryConnector::new(ConnectorName::new("canary1z").unwrap());
+                let previous = std::cell::Cell::new(at(0));
+                let apply = stage(&connector);
+                conformance(
+                    &connector,
+                    &|event| {
+                        if let Stage::Clock(time) = &event {
+                            assert!(previous.replace(*time) < *time, "staged clock must advance");
+                        }
+                        apply(event);
+                    },
+                    run,
+                );
             }
             let faults = [Fault::Denied, Fault::Down, Fault::InPart, Fault::Lag];
             for fault in [None].into_iter().chain(faults.map(Some)) {

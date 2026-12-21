@@ -329,7 +329,7 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
     let at = Timestamp::from_millis;
     let resource =
         |name: &str| Locator::new(&format!("suite-{run}-{name}")).expect("a short locator");
-    let token = format!("canary{run}z");
+    let token = format!("canary:{run}z");
     let bytes = |text: &str| format!("{text}:{token}").into_bytes();
     let content =
         |texts: &[&str]| Content::new(texts.iter().flat_map(|text| bytes(text)).collect());
@@ -347,10 +347,8 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
             window,
         })
     };
-    let (whole, clock) = (
-        Cover::Whole(Freshness::Unstated),
-        at(run.saturating_add(1_000)),
-    );
+    let offset = run.min(u64::MAX - 2_000);
+    let (whole, clock) = (Cover::Whole(Freshness::Unstated), at(offset + 1_000));
     stage(Stage::Clock(clock));
     point("held", 20, "a");
     point("held", 10, "c");
@@ -390,7 +388,7 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         (whole, Some(nothing), Some(&Content::new(Vec::new()))),
         "a window that holds nothing reads whole with content of no byte"
     );
-    let later = at(run.saturating_add(2_000));
+    let later = at(offset + 2_000);
     stage(Stage::Clock(later));
     stage(Stage::Fault(Fault::InPart));
     let part = ask("edges", Some(asked));

@@ -4,7 +4,8 @@ Area: Ports
 Ticket 448 adds the port `Connector` in `crates/tod-core/src/ports/connector.rs`, with its values, its in-memory
 adapter `InMemoryConnector` (the scripted connector) and its suite `conformance(connector, stage, run)`, and adds
 `Content` in `crates/tod-core/src/retention.rs`. The port has one method, `read(&self, &Read) -> Answer`, which is
-synchronous, takes no generic parameter and returns no `Result`, so `Arc<dyn Connector>` is `Send + Sync`. The port
+synchronous, takes no generic parameter and returns an `Answer` directly. The trait's `Send + Sync` bounds make
+`Arc<dyn Connector>` both `Send` and `Sync`. The port
 is provisional. The header sentence that the ticket asks of the port's file stands here word for word, since the
 worker's comment check refused three wordings of it: "Provisional: `Ports` holds no field for it and no run reaches
 it." Provisional means that the port changes no version of the frozen contract and that its sentences are ruled on

@@ -366,7 +366,7 @@ mod conformance {
                 match answer.cover() {
                     Cover::Whole(freshness) => {
                         let (reference, observed) = (answer.reference().clone(), answer.observed());
-                        let (window, revision) = (answer.window(), Revision::new("canary1z").ok());
+                        let (window, revision) = (answer.window(), Revision::new("canary:1z").ok());
                         let content = answer.content().cloned().expect("a whole holds a content");
                         Answer::whole(reference, observed, freshness, window, revision, content)
                     }
