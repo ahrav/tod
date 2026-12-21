@@ -1636,7 +1636,10 @@ fn each_end_of_a_read_has_its_statement() {
 fn a_kept_answer_of_another_reference_is_not_reused() {
     let world = World::new();
     let mut stating = Connectors::default();
-    let registered = Registered::new(Arc::new(Stating), Retention::Durable);
+    let registered = Registered::new(
+        Arc::new(Stating(Some(" st\u{e4}ted\n@9 "))),
+        Retention::Durable,
+    );
     assert!(stating.register(world.connection.clone(), registered));
     let asked = Read {
         resource: Locator::new("runbooks/db").unwrap(),
