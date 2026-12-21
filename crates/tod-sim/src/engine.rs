@@ -162,6 +162,15 @@ struct Sought {
     reads: Vec<Reading>,
 }
 
+impl Sought {
+    fn read(&mut self, reading: Reading) {
+        if !self.reads.contains(&reading) {
+            self.fresh = self.last;
+            self.reads.push(reading);
+        }
+    }
+}
+
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
 struct StaleWatch {
     holder: SlotId,
@@ -1445,13 +1454,8 @@ impl Engine for Run {
         if !core.flights.contains_key(&slot) {
             return;
         }
-        let Some(sought) = core.sought.get_mut(&slot) else {
-            return;
-        };
-        let reading = read();
-        if !sought.reads.contains(&reading) {
-            sought.fresh = sought.last;
-            sought.reads.push(reading);
+        if let Some(sought) = core.sought.get_mut(&slot) {
+            sought.read(read());
         }
     }
 
