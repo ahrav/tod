@@ -1610,6 +1610,8 @@ fn main() {
                 .iter()
                 .for_each(|line| println!("{line}")),
             Some("create") => fixture::create(&root),
+            Some("stand-rows") => fixture::stand_rows(&root),
+            Some("repeat") => feed::repeats(&root),
             Some("feed") => fixture::feed(&root),
             Some("feed-times") => feed::times(&root)
                 .iter()

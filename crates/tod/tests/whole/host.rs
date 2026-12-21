@@ -14,13 +14,15 @@ use tod_core::ports::compute::{Compute, InMemoryCompute};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::model_access::ModelAccess;
-use tod_core::ports::record_store::{PageLimit, Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{
+    DueIndex, PageLimit, Record, RecordKind, RecordStore, Versioned,
+};
 use tod_core::ports::runner::{Runner, Submitted};
 use tod_core::ports::sandbox::{InMemorySandbox, Sandbox};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CorrelationId, Cost, DeliveryId, EventKind, EventStatus, InstructionVersion, Key, ModelVersion,
-    TaskState,
+    TaskState, Timestamp,
 };
 use tod_core::verbs::ModelPolicy;
 use tod_destination_file::FileDestination;
@@ -50,6 +52,9 @@ const PRODUCED: &str = "produced.log";
 const TIDY_ANY: &str = "TOD_WHOLE_TIDY_ANY";
 /// With `free`, the serve host locks a side directory and leaves the stores' directory to the commands.
 const LEASE: &str = "TOD_WHOLE_LEASE";
+/// With `TOD_WHOLE_TAKE_ONLY` set, the host calls `Worker::take_in` until three calls in a row store and bind
+/// nothing, then returns 0.
+const TAKE_ONLY: &str = "TOD_WHOLE_TAKE_ONLY";
 
 fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
@@ -143,6 +148,37 @@ fn produce(
                 first.elapsed() >= lasts
             });
             ended.collect()
+        } else if number(JOB_MS).is_some() {
+            // Under the wait plan, the producer starts the `TOD_WHOLE_JOB_MS` timer when it first observes an
+            // unserved open wait.
+            let page = PageLimit::new(64).expect("a page inside the bound");
+            let through = Timestamp::from_millis(8_000_000_000_000);
+            let mut after = None;
+            loop {
+                let index = DueIndex::OpenWaitDeadline;
+                let rows = records.records_due(index, through, after.as_ref(), page);
+                let rows = rows.unwrap_or_default();
+                for row in &rows {
+                    if let Record::Wait(wait) = row.record() {
+                        after = Some((wait.deadline, Key::Wait(wait.correlation_id)));
+                        if !served.contains(&wait.correlation_id) {
+                            seen.entry(wait.correlation_id).or_insert_with(Instant::now);
+                        }
+                    }
+                }
+                if rows.len() < page.get() {
+                    break;
+                }
+            }
+            let ended: Vec<CorrelationId> = seen
+                .iter()
+                .filter(|(_, first)| first.elapsed() >= lasts)
+                .map(|(wait, _)| *wait)
+                .collect();
+            for wait in &ended {
+                seen.remove(wait);
+            }
+            ended
         } else {
             let rows = records.scan(RecordKind::Wait).unwrap_or_default();
             let ids = rows.iter().filter_map(|row| match row.record() {
@@ -163,12 +199,19 @@ fn produce(
             let arrival = Arrival::new(key, kind.clone(), vec![], b"answer".to_vec())
                 .with_correlation_id(correlation);
             let appended = match &mut pointed {
-                Some(producer) => producer.append(&source(), &arrival).map(|_| ()),
+                Some(producer) => producer.append(&source(), &arrival).map(|_| None),
                 None => {
                     let spool = spool.as_ref().expect("the producer's spool handle");
-                    spool.append(&source(), &arrival).map(|_| ())
+                    spool.append(&source(), &arrival).map(Some)
                 }
             };
+            if let (Ok(Some(position)), true) = (&appended, crate::feed::timed()) {
+                eprintln!(
+                    "host: answer wait={correlation} position={} at_ms={}",
+                    position.get(),
+                    crate::feed::unix_ms()
+                );
+            }
             if appended.is_err() {
                 served.remove(&correlation);
             } else if once {
@@ -187,6 +230,12 @@ fn produce(
 /// The exit status is 0 for a settled store, `TIMED_OUT` at the limit, and an `OPEN_*` code for an adapter
 /// that refused to open.
 pub fn run(root: &Path) -> i32 {
+    let mut knobs: Vec<String> = std::env::vars()
+        .filter(|(name, _)| name.starts_with("TOD_WHOLE_") || name == "TOD_SEED")
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    knobs.sort();
+    eprintln!("host: knobs {}", knobs.join(" "));
     let limit = Duration::from_millis(number(LIMIT_MS).unwrap_or(150_000));
     let started = Instant::now();
     let kill_name = std::env::var(KILL_NAME).ok();
@@ -371,6 +420,24 @@ pub fn run(root: &Path) -> i32 {
         })
     };
     let stop = AtomicBool::new(false);
+    if std::env::var_os(TAKE_ONLY).is_some() {
+        let mut worker = match build(None) {
+            Ok(worker) => worker,
+            Err(error) => {
+                eprintln!("host: the worker refused: {error}");
+                return 24;
+            }
+        };
+        let (mut stored, mut bound, mut empty) = (0, 0, 0);
+        while empty < 3 {
+            let done = worker.take_in();
+            stored += done.stored;
+            bound += done.bound;
+            empty = if done.stored + done.bound == 0 { empty + 1 } else { 0 };
+        }
+        eprintln!("host: took in alone: stored={stored} bound={bound}");
+        return 0;
+    }
     std::thread::scope(|scope| {
         if waits() {
             let memory = in_memory.as_ref().map(|(_, sandbox)| sandbox.as_ref());

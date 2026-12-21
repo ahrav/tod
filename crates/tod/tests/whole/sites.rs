@@ -16,19 +16,21 @@ use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
     Transaction, Versioned,
 };
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::sandbox::{JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox};
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId, Key, ModelVersion,
-    Operation, Position, Receipt, SourceId, TaskId, Timestamp,
+    Operation, Position, Receipt, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::run::RunReply;
 
 use crate::hold::{HoldRule, commit_under_hold};
 use crate::pace::Tally;
+
+pub const ONE_A_READ: &str = "TOD_WHOLE_ONE_A_READ";
 
 pub struct Sites {
     /// `true` from a commit whose one put is a source cursor to the next commit.
@@ -45,6 +47,10 @@ pub struct Sites {
     cursors: AtomicU64,
     log: Mutex<File>,
     pub tally: Tally,
+    pub calls: AtomicU64,
+    pub cursor: AtomicU64,
+    pub pass_cursor: AtomicU64,
+    pub pass_last: AtomicU64,
 }
 
 impl Sites {
@@ -74,6 +80,10 @@ impl Sites {
             cursors: AtomicU64::new(0),
             log: Mutex::new(log),
             tally: Tally::new(),
+            calls: AtomicU64::new(0),
+            cursor: AtomicU64::new(0),
+            pass_cursor: AtomicU64::new(0),
+            pass_last: AtomicU64::new(0),
         })
     }
 
@@ -119,6 +129,7 @@ impl Sited<dyn RecordStore> {
     ) -> Result<R, PortError> {
         let started = Instant::now();
         let answer = call(&*self.inner);
+        self.sites.calls.fetch_add(1, Ordering::Relaxed);
         self.sites
             .tally
             .call("read", started.elapsed(), answer.is_err());
@@ -192,6 +203,42 @@ impl RecordStore for Sited<dyn RecordStore> {
     /// pass with nothing to take in makes that pair, so their count follows the host's idle time.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let puts = transaction.puts();
+        self.sites.calls.fetch_add(1, Ordering::Relaxed);
+        let moved = puts.iter().find_map(|put| match put.record() {
+            Record::SourceCursor(cursor) => Some(cursor.position.get()),
+            _ => None,
+        });
+        let timed_out: Vec<(CorrelationId, u64)> = puts
+            .iter()
+            .filter_map(|put| match put.record() {
+                Record::Wait(wait) if wait.state == WaitState::TimedOut => {
+                    Some((wait.correlation_id, wait.deadline.as_millis()))
+                }
+                _ => None,
+            })
+            .collect();
+        let answer = self.commit_inner(transaction);
+        if answer.is_ok() {
+            if let Some(position) = moved {
+                self.sites.cursor.store(position, Ordering::Relaxed);
+            }
+            for (wait, deadline) in timed_out {
+                eprintln!(
+                    "host: timeout wait={wait} at_ms={} deadline={deadline} cursor={} pass_cursor={} pass_last={}",
+                    crate::feed::unix_ms(),
+                    self.sites.cursor.load(Ordering::Relaxed),
+                    self.sites.pass_cursor.load(Ordering::Relaxed),
+                    self.sites.pass_last.load(Ordering::Relaxed),
+                );
+            }
+        }
+        answer
+    }
+}
+
+impl Sited<dyn RecordStore> {
+    fn commit_inner(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let puts = transaction.puts();
         let idle = puts.len() == 1 && matches!(puts[0].key(), Key::SourceCursor(_));
         self.sites.idle.store(idle, Ordering::SeqCst);
         let started = Instant::now();
@@ -260,6 +307,11 @@ impl BlobStore for Sited<dyn BlobStore> {
 
 impl Intake for Sited<dyn Intake> {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+        let max = if std::env::var_os(ONE_A_READ).is_some() {
+            max.min(1)
+        } else {
+            max
+        };
         self.inner.read(source, after, max)
     }
 

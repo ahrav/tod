@@ -44,6 +44,34 @@ pub fn settled_gap() -> Option<Duration> {
     number(SETTLED_MS).map(|millis| Duration::from_millis(millis as u64))
 }
 
+const REPEATS: &str = "TOD_WHOLE_REPEATS";
+const REPEAT_OF: &str = "TOD_WHOLE_REPEAT_OF";
+
+/// `repeats` schedules `TOD_WHOLE_REPEATS` append attempts at `TOD_WHOLE_FEED_GAP_MS` intervals from the loop's
+/// start. Overdue attempts proceed immediately. Attempt `nth` carries the key of goal `1 + nth % of`.
+pub fn repeats(root: &Path) {
+    let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the feeder's spool handle opens");
+    let gap = Duration::from_millis(number(GAP_MS).unwrap_or(50) as u64);
+    let of = number(REPEAT_OF).unwrap_or(1).max(1);
+    let started = Instant::now();
+    let mut refused = 0;
+    let count = number(REPEATS).unwrap_or(0);
+    for nth in 0..count {
+        if let Some(left) = (gap * nth as u32).checked_sub(started.elapsed()) {
+            std::thread::sleep(left);
+        }
+        if spool.append(&source(), &goal_arrival(1 + nth % of)).is_err() {
+            refused += 1;
+        }
+    }
+    eprintln!(
+        "repeat: appended={} refused={refused} span_ms={} gap_ms={} of={of}",
+        count - refused,
+        started.elapsed().as_millis(),
+        gap.as_millis()
+    );
+}
+
 pub fn paced(root: &Path, gap_ms: usize) {
     let open = || IntakeSpool::open(&root.join(SPOOL)).expect("the feeder's spool handle opens");
     let mut spool = open();

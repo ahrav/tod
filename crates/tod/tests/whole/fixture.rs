@@ -12,7 +12,7 @@ use tod_core::predicates::{
 use tod_core::records::{
     Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey, EventKind,
     EventStatus, OperationState, Position, Receipt, Scope, ScopeId, SourceCursor, TaskState,
-    WaitState,
+    Timestamp, WaitState, WorkerId,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::system_clock;
@@ -454,4 +454,36 @@ pub fn report(root: &Path) -> Vec<String> {
         ));
     }
     lines
+}
+
+pub const STAND_ROWS: &str = "TOD_WHOLE_STAND_ROWS";
+
+/// Rewrites up to `TOD_WHOLE_STAND_ROWS` unleased `Pending` task rows as rows at the restart bound: 11 grants
+/// since a step, a holder that names no live worker, and a lease that expired a few milliseconds ago.
+pub fn stand_rows(root: &Path) {
+    let opened = stores::open(&root.join(STORES)).expect("the stores open");
+    let now = opened.records.now().expect("the store's clock reads");
+    let holder = WorkerId::mint(now, 40).expect("a time inside the id range");
+    let wanted = crate::number(STAND_ROWS).unwrap_or(0);
+    let mut made = 0;
+    for row in opened.records.scan(RecordKind::Task).expect("the tasks scan") {
+        if made == wanted {
+            break;
+        }
+        let version = row.version();
+        let Record::Task(mut task) = row.into_record() else {
+            continue;
+        };
+        if task.state != TaskState::Pending || task.lease_holder.is_some() {
+            continue;
+        }
+        let expired = now.as_millis() - 1 - (wanted - made) as u64;
+        task.lease_holder = Some(holder);
+        task.lease_expires_at = Some(Timestamp::from_millis(expired));
+        task.grants_since_step = 11;
+        let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
+        opened.records.commit(put).expect("the made row commits");
+        made += 1;
+    }
+    println!("stand-rows made={made} wanted={wanted}");
 }

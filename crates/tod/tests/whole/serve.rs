@@ -3,8 +3,9 @@
 //! file under the root.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ pub const WAIT_MS: &str = "TOD_WHOLE_SERVE_WAIT_MS";
 /// position differs from the acknowledged position. For any other set value, the host compares the last
 /// position with `seen` (initially `None`). On a difference, the host updates `seen` and ends the wait.
 pub const WAKE: &str = "TOD_WHOLE_SERVE_WAKE";
+pub const PASS_LOG: &str = "TOD_WHOLE_PASS_LOG";
 pub const NO_STEPPER: i32 = 25;
 pub const NO_HEALTH: i32 = 26;
 const LINE: [&str; 8] = [
@@ -53,9 +55,21 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
 }
 
-fn stops(sites: &Arc<Sites>, started: Instant, limit: Duration, mark: &Arc<Mutex<Instant>>) -> Stops {
+fn stops(
+    root: &Path,
+    sites: &Arc<Sites>,
+    started: Instant,
+    limit: Duration,
+    mark: &Arc<Mutex<Instant>>,
+) -> Stops {
     let (sites, mark) = (Arc::clone(sites), Arc::clone(mark));
     let last = Mutex::new(String::new());
+    let logged = std::env::var_os(PASS_LOG).is_some().then(|| {
+        let spool = IntakeSpool::open(&root.join(crate::SPOOL)).expect("the pass log's spool handle opens");
+        let file = std::fs::File::create(root.join("pass.log")).expect("the pass log opens");
+        Mutex::new((spool, std::io::BufWriter::new(file)))
+    });
+    let counted = AtomicU64::new(0);
     Arc::new(move |stop: Stop<'_>| {
         let Stop::Stepped(stepped) = stop else {
             return;
@@ -66,9 +80,29 @@ fn stops(sites: &Arc<Sites>, started: Instant, limit: Duration, mark: &Arc<Mutex
         };
         let name = kind.split(['(', ' ', '{']).next().unwrap_or_default();
         let mut mark = mark.lock().unwrap_or_else(PoisonError::into_inner);
+        let took = mark.elapsed();
+        sites.tally.call(&format!("pass:{name}"), took, false);
+        let calls = sites.calls.load(Ordering::Relaxed);
+        let made = calls - counted.swap(calls, Ordering::Relaxed);
         sites
             .tally
-            .call(&format!("pass:{name}"), mark.elapsed(), false);
+            .call(&format!("calls:{name}"), Duration::from_micros(made), false);
+        if let Some(logged) = &logged {
+            let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
+            let cursor = sites.cursor.load(Ordering::Relaxed);
+            let end = logged.0.last(&crate::source()).map_or(0, |last| last.get());
+            sites.pass_cursor.store(cursor, Ordering::Relaxed);
+            sites.pass_last.store(end, Ordering::Relaxed);
+            let _ = writeln!(
+                logged.1,
+                "{} {} {name} {made} {cursor} {end}",
+                crate::feed::unix_ms(),
+                took.as_micros()
+            );
+            if started.elapsed() > limit || name == "Idle" {
+                let _ = logged.1.flush();
+            }
+        }
         *mark = Instant::now();
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
         if *last != kind {
@@ -102,7 +136,7 @@ pub fn run(
         return NO_HEALTH;
     };
     let mark = Arc::new(Mutex::new(Instant::now()));
-    let stops = stops(sites, started, limit, &mark);
+    let stops = stops(root, sites, started, limit, &mark);
     let clock = Arc::clone(&ports.clock);
     let mut health = HealthFile::new(&layout, parsed.region().clone(), clock, stops.clone());
     let written = health
