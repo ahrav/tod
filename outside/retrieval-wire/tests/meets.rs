@@ -98,7 +98,7 @@ fn crew_with(after: &[&str]) -> Vec<String> {
     let found = rows(env!("CARGO_BIN_EXE_locked"), "crew", &["crew"], after);
     assert_eq!(found.len(), 1, "{found:?}");
     let row = found.into_iter().next().expect("one row");
-    assert_eq!(row.len(), 27, "{row:?}");
+    assert_eq!(row.len(), 28, "{row:?}");
     row
 }
 
@@ -222,5 +222,54 @@ fn a_holder_that_stalls_past_its_term_loses_the_lease_and_ends_its_run_at_its_re
         last_reading(&row)[0],
         3,
         "the claim raised the token: {row:?}"
+    );
+    assert_eq!(row[27], "", "no further connection: {row:?}");
+}
+
+#[test]
+fn a_taken_holder_keeps_its_run_while_a_connection_holds_the_write_lock_and_ends_it_at_the_release()
+{
+    let lay = [
+        "0",
+        "1000",
+        "200000",
+        "60",
+        "stall=1000,31000",
+        "lock=31000,8000",
+    ];
+    let row = crew_with(&lay);
+    assert_eq!(row[6], "LeaseLost", "{row:?}");
+    let claimed: u64 = row[12].parse().expect("the seeking worker claims");
+    let resumed: u64 = row[23].parse().expect("the holder returns");
+    let ended: u64 = row[7].parse().expect("the run's end");
+    let lock: Vec<&str> = row[27].split(' ').collect();
+    assert_eq!(
+        lock[3..],
+        ["true", "true"],
+        "the lock is taken once: {row:?}"
+    );
+    let taken: u64 = lock[1].parse().expect("the lock's start");
+    let released: u64 = lock[2].parse().expect("the lock's end");
+    assert!(
+        claimed < taken,
+        "the claim comes ahead of the lock: {row:?}"
+    );
+    assert!(taken < resumed, "the lock stands at the return: {row:?}");
+    assert!(
+        released - taken >= 7_900,
+        "the lock is held for its whole length: {row:?}"
+    );
+    assert!(
+        ended >= released,
+        "the run stands until the lock's release: {row:?}"
+    );
+    assert!(
+        ended - released < 5_000,
+        "the first renewal behind the release ends the run: {row:?}"
+    );
+    let asked: u64 = row[8].parse().expect("renewals asked");
+    assert!(
+        asked >= 2,
+        "a renewal with no answer leaves the run: {row:?}"
     );
 }

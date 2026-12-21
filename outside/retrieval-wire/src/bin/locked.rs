@@ -385,7 +385,11 @@ fn main() {
         println!("{}", inside::CLOCK_HEAD);
         let calls = calls.parse().unwrap_or(1_000);
         let label = more.first().map_or("-", String::as_str);
-        let line = inside::clock(Path::new(root), calls, label, &ports);
+        let verb = more.get(1).map_or("tool", String::as_str);
+        let kind = inside::KINDS.iter().position(|kind| *kind == verb);
+        let far = more.get(2).is_some_and(|word| word == "far");
+        let kind = kind.unwrap_or(2) as u64;
+        let line = inside::clock(Path::new(root), calls, label, kind, far, &ports);
         println!("{line}");
         return;
     }
@@ -396,14 +400,18 @@ fn main() {
             let found = names.iter().position(|name| *name == value);
             found.unwrap_or(0) as u64
         };
-        let shared = more.first().and_then(|word| word.strip_prefix("shared="));
-        let shared = shared.and_then(|lags| lags.split_once(','));
+        let pair = |name: &str| {
+            let word = more.iter().find_map(|word| word.strip_prefix(name));
+            let (old, next) = word?.split_once(',')?;
+            Some((old.parse().unwrap_or(0), next.parse().unwrap_or(0)))
+        };
         let lay = inside::Lay {
             writers: writers.parse().unwrap_or(0),
             kind: index(&inside::KINDS, verb),
             place: index(&inside::PLACES, place),
             seconds: seconds.parse().unwrap_or(120),
-            shared: shared.map(|(old, next)| (old.parse().unwrap_or(0), next.parse().unwrap_or(0))),
+            shared: pair("shared="),
+            backend: pair("backend="),
         };
         println!("{}", inside::HEAD);
         println!("{}", inside::inside(Path::new(root), &lay, &ports));
@@ -421,6 +429,7 @@ fn main() {
             kind: 0,
             stall: (0, 0),
             seekers: 1,
+            lock: (0, 0),
         };
         for word in more {
             let (name, value) = word.split_once('=').unwrap_or(("asks", word.as_str()));
@@ -435,6 +444,7 @@ fn main() {
                         .unwrap_or(0) as u64
                 }
                 "stall" => lay.stall = (next(), next()),
+                "lock" => lay.lock = (next(), next()),
                 "seekers" => lay.seekers = usize::try_from(next()).unwrap_or(1),
                 _ => {}
             }
@@ -473,7 +483,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply|commit> <the longest stall, seconds> [shared=<the old holder's lag behind the taking, microseconds>,<the next holder's lag behind its claim, microseconds>] | locked clock <directory> <tool calls> [label]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] [lock=<milliseconds behind the run's start at which a further connection takes the write lock>,<milliseconds it holds the lock>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply|commit|held|provision> <the longest stall, seconds> [shared=<the old holder's lag behind the taking, microseconds>,<the next holder's lag behind its claim, microseconds>] [backend=<the old holder's lag behind the taking, microseconds>,<0 for a next holder whose run hangs, or n for one tool call n - 1 milliseconds behind the next holder's run's start>] | locked clock <directory> <calls> [label] [model|effect|tool] [far]"
         ),
     }
 }

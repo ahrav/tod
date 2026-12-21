@@ -263,6 +263,25 @@ pub struct Line {
 }
 
 impl Line {
+    /// Requests of this `Line` and of its clones reach `carry` one at a time on one thread. A request that
+    /// `carry` answers with `None` returns `Lost::NoAnswer`.
+    pub fn through(mut carry: impl FnMut(Ask) -> Option<Reply> + Send + 'static) -> Self {
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            for message in receive {
+                if let Message::Ask(ask, reply) = message
+                    && let Some(answer) = carry(ask)
+                {
+                    let _ = reply.send(answer);
+                }
+            }
+        });
+        Self {
+            send,
+            cut: Arc::default(),
+        }
+    }
+
     pub fn cut(&self, cut: bool) {
         self.cut.store(cut, Ordering::SeqCst);
     }

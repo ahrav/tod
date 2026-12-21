@@ -12,6 +12,7 @@ pub mod backend;
 #[cfg(feature = "mutants")]
 pub mod broken;
 pub mod compare;
+pub mod far;
 pub mod further;
 pub mod rig;
 

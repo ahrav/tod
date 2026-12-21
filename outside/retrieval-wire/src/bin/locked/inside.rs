@@ -3,35 +3,45 @@
 //! Each call of a model, destination, compute or sandbox adapter prints the token state of the task row at its
 //! start.
 
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use job_wire::backend::Backend;
+use job_wire::{BOUND, WireCompute, WireSandbox};
 use retrieval_wire::cases::ANA;
 use retrieval_wire::gate::counted::Counted;
-use retrieval_wire::gate::kernel::{at, tracker};
+use retrieval_wire::gate::kernel::{START, at, tracker};
 use retrieval_wire::gate::shelf::Store;
 use retrieval_wire::host::Ports;
 use retrieval_wire::live::{Hands, hands, set};
-use retrieval_wire::taps::{DELIVER, HELD, MODEL_CALL, SUBMIT, Tap, Tapped};
+use retrieval_wire::taps::{DELIVER, HELD, MODEL_CALL, PROVISION, SUBMIT, Tap, Tapped};
+use tod_blob_fs::{Durability, FsBlobStore};
+use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::compute::Compute;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Transaction};
-use tod_core::ports::sandbox::COMMAND_V1;
+use tod_core::ports::sandbox::{COMMAND_V1, Sandbox};
 use tod_core::records::{
-    Cost, EffectKind, Key as RowKey, OperationState, RunId, ScopeId, TaskId, WaitState, WorkerId,
+    CompartmentId, ContentHash, Cost, EffectKind, Key as RowKey, OperationState, RunId, ScopeId,
+    TaskId, WaitState, WorkerId,
 };
 use tod_core::trace::TraceLabel;
 use tod_core::verbs::{EffectRequest, ModelOutcome, ToolRequest};
 use tod_destination_file::FileDestination;
 use tod_kernel::{Kernel, KernelError};
 
-use super::crew::{SET_UP, Seat, begin, field, number, policy, roomy, seat, trace, wall_micros};
+use super::crew::{
+    AHEAD, SET_UP, Seat, begin, field, number, policy, roomy, seat, trace, wall_micros,
+};
 use super::{LAY, second_lease};
 
 pub const KINDS: [&str; 3] = ["model", "effect", "tool"];
-pub const PLACES: [&str; 4] = ["read", "send", "reply", "commit"];
+pub const PLACES: [&str; 6] = ["read", "send", "reply", "commit", "held", "provision"];
 /// The calls that the places `send` and `reply` stall at: one for each verb.
 const LEAVES: [&str; 3] = [MODEL_CALL, DELIVER, SUBMIT];
 const NONE: u64 = u64::MAX;
@@ -39,6 +49,87 @@ const READ: u64 = 0;
 const SEND: u64 = 1;
 const REPLY: u64 = 2;
 const COMMIT: u64 = 3;
+const IN_HELD: u64 = 4;
+const AT_PROVISION: u64 = 5;
+const SOCKET: &str = "backend.sock";
+const BLOBS: &str = "blobs";
+
+struct Shared {
+    file: FsBlobStore,
+    own: Arc<dyn BlobStore>,
+}
+
+impl BlobStore for Shared {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.file.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        match self.file.get(compartment, hash)? {
+            None => self.own.get(compartment, hash),
+            found => Ok(found),
+        }
+    }
+}
+
+pub(super) fn blobs(dir: &Path, own: Arc<dyn BlobStore>) -> Option<Arc<dyn BlobStore>> {
+    let file = dir
+        .join(SOCKET)
+        .exists()
+        .then(|| FsBlobStore::open(&dir.join(BLOBS)));
+    let file = file?.expect("a handle of the blob store opens");
+    Some(Arc::new(Shared { file, own }))
+}
+
+type Pair = (Arc<dyn Compute>, Arc<dyn Sandbox>);
+
+fn wire(dir: &Path) -> Option<Pair> {
+    let path = dir.join(SOCKET);
+    let line = path.exists().then(|| job_wire::far::line(&path));
+    let line = line?.expect("the backend's socket connects");
+    let compute = WireCompute::new(line.clone(), BOUND);
+    Some((Arc::new(compute), Arc::new(WireSandbox::new(line, BOUND))))
+}
+
+struct Stamp {
+    epoch: u64,
+    open: Mutex<u64>,
+}
+
+impl Tap for Stamp {
+    fn ahead(&self, _: &'static str) {
+        let now = wall_micros().saturating_sub(self.epoch);
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = now;
+    }
+
+    fn behind(&self, port: &'static str, answer: &str) {
+        let ended = wall_micros().saturating_sub(self.epoch);
+        let started = *self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let (from, to) = (started / 1_000, ended / 1_000);
+        println!("port\t{port}\t{from}\t{to}\t-\t{answer}\t{started}\t{ended}");
+    }
+}
+
+pub(super) fn far(dir: &Path, epoch: u64) -> Option<Pair> {
+    let (compute, sandbox) = wire(dir)?;
+    let open = Mutex::new(0);
+    let tap: Arc<dyn Tap> = Arc::new(Stamp { epoch, open });
+    let compute = Tapped(compute, Arc::clone(&tap));
+    Some((Arc::new(compute), Arc::new(Tapped(sandbox, tap))))
+}
+
+pub(super) fn waits(observer: &dyn RecordStore) -> String {
+    let rows = observer.scan(RecordKind::Wait).unwrap_or_default();
+    let cells = rows.iter().filter_map(|row| match row.record() {
+        Record::Wait(wait) => Some(format!("{} {:?}", wait.correlation_id, wait.state)),
+        _ => None,
+    });
+    cells.collect::<Vec<_>>().join(", ")
+}
 
 /// The `commit` hook treats the first transaction containing a matching put as the adapter-call boundary.
 fn leaves(record: &Record) -> bool {
@@ -107,11 +198,15 @@ impl Watch {
 
     fn armed(&self, port: &str, place: u64) -> bool {
         let order = Ordering::SeqCst;
-        LEAVES.contains(&port)
-            && self
-                .place
-                .compare_exchange(place, NONE, order, order)
-                .is_ok()
+        let here = match place {
+            IN_HELD => port == HELD,
+            AT_PROVISION => port == PROVISION,
+            _ => LEAVES.contains(&port),
+        };
+        here && self
+            .place
+            .compare_exchange(place, NONE, order, order)
+            .is_ok()
     }
 }
 
@@ -119,6 +214,12 @@ impl Tap for Watch {
     fn ahead(&self, port: &'static str) {
         if self.armed(port, SEND) {
             self.stall("send");
+        }
+        if self.armed(port, IN_HELD) {
+            self.stall("held");
+        }
+        if self.armed(port, AT_PROVISION) {
+            self.stall("provision");
         }
         let open = (self.millis(), self.holder(), self.micros());
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = Some(open);
@@ -199,13 +300,6 @@ fn outcome(answer: Result<ModelOutcome, KernelError>) -> String {
     }
 }
 
-fn named<T>(answer: Result<T, KernelError>) -> String {
-    match answer {
-        Ok(_) => "Ok".to_owned(),
-        Err(error) => format!("{error:?}"),
-    }
-}
-
 /// The holder's child: `kind` indexes `KINDS`, `place` indexes `PLACES`, and `bound` is the longest stall in
 /// milliseconds. When `shared` is nonzero, the holder uses `dir/sink.jsonl` and waits `lag` microseconds after
 /// polling ends.
@@ -237,8 +331,15 @@ pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], p
     let tap = || -> Arc<dyn Tap> { watch.clone() };
     wired.entropy = Arc::new(InMemoryEntropy::new(41));
     wired.model_access = Arc::new(Tapped(Arc::clone(&wired.model_access), tap()));
-    if shared != 0 {
+    if shared == 1 {
         wired.destination = sink(dir);
+    }
+    if let Some((compute, sandbox)) = wire(dir) {
+        wired.compute = compute;
+        wired.sandbox = sandbox;
+    }
+    if let Some(blobs) = blobs(dir, Arc::clone(&wired.blob_store)) {
+        wired.blob_store = blobs;
     }
     wired.destination = Arc::new(Tapped(Arc::clone(&wired.destination), tap()));
     wired.compute = Arc::new(Tapped(Arc::clone(&wired.compute), tap()));
@@ -301,7 +402,10 @@ pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], p
             Ok(state) => format!("{state:?}"),
             Err(error) => format!("{error:?}"),
         },
-        ("tool", Ok(_)) => named(kernel.run_tool(&lease, ToolRequest::new(vec![COMMAND_V1, 7]))),
+        ("tool", Ok(_)) => match kernel.run_tool(&lease, ToolRequest::new(vec![COMMAND_V1, 7])) {
+            Ok(id) => format!("Ok {id}"),
+            Err(error) => format!("{error:?}"),
+        },
         _ => "not prepared".to_owned(),
     };
     let (ended, state) = (watch.millis(), watch.holder());
@@ -311,6 +415,7 @@ pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], p
         std::thread::sleep(Duration::from_millis(20));
     }
     println!("last\t{}", rows(&observer, task, scope));
+    println!("waits\t{}", waits(&*observer));
     println!("done");
 }
 
@@ -396,9 +501,10 @@ pub struct Lay {
     pub seconds: u64,
     /// `Some((old, next))` plays both holders over one file destination with these lags in microseconds.
     pub shared: Option<(u64, u64)>,
+    pub backend: Option<(u64, u64)>,
 }
 
-pub const HEAD: &str = "inside\twriting processes beside the holder\tthe verb\tthe place of the stall\tthe holder claimed at, milliseconds\tthe verb began\tthe stall began\tthe stall ended\tthe seeking worker claimed at\tthe verb ended\tthe verb's answer\tport calls that started while the task row held another token\tevery port call: the port, its start, its end, the task row's token state at its start, its answer\tbehind the verb: the task row\tthe spend row\ttrace entries\toperations\twaits\tnotes\tat the play's end: the task row\tthe spend row\ttrace entries\toperations\twaits\tnotes\twith shared: the old holder's lag, microseconds\tthe next holder's lag\tlines of the destination's file\tkeys on them\tthe next holder's answer\tits dispatch began, microseconds\tended\tthe next holder's port calls\tbehind its verb: the task row\tthe spend row\ttrace entries\toperations\twaits\tnotes";
+pub const HEAD: &str = "inside\twriting processes beside the holder\tthe verb\tthe place of the stall\tthe holder claimed at, milliseconds\tthe verb began\tthe stall began\tthe stall ended\tthe seeking worker claimed at\tthe verb ended\tthe verb's answer\tport calls that started while the task row held another token\tevery port call: the port, its start, its end, the task row's token state at its start, its answer\tbehind the verb: the task row\tthe spend row\ttrace entries\toperations\twaits\tnotes\tat the play's end: the task row\tthe spend row\ttrace entries\toperations\twaits\tnotes\twith shared: the old holder's lag, microseconds\tthe next holder's lag\tlines of the destination's file\tkeys on them\tthe next holder's answer\tits dispatch began, microseconds\tended\tthe next holder's port calls\tbehind its verb: the task row\tthe spend row\ttrace entries\toperations\twaits\tnotes\twith backend: the old holder's lag, microseconds\tthe next holder's run asks\tinstances at the backend\tof them live\teach instance\tjobs at the backend\teach job and its instance\tthe store's waits at the play's end\tthe next holder's port calls\tthe next holder's passes\tthe backend's requests in order";
 
 fn after(line: Option<&String>, skip: usize) -> String {
     let cells = line.map(|line| line.split('\t').skip(skip).collect::<Vec<_>>());
@@ -421,7 +527,27 @@ pub fn inside(root: &Path, lay: &Lay, ports: &Ports) -> String {
         roomy(&made);
     }
     let epoch = wall_micros();
-    let (both, old, next) = lay.shared.map_or((0, 0, 0), |(old, next)| (1, old, next));
+    let (both, old, next) = match (lay.shared, lay.backend) {
+        (Some((old, next)), _) => (1, old, next),
+        (None, Some((old, next))) => (2, old, next),
+        (None, None) => (0, 0, 0),
+    };
+    let backend = lay.backend.map(|_| {
+        let made = FsBlobStore::create(&dir.join(BLOBS), Durability::Full);
+        drop(made.expect("the blob store is made"));
+        let backend = Arc::new(Backend::start());
+        let listener = UnixListener::bind(dir.join(SOCKET)).expect("the backend's socket binds");
+        job_wire::far::serve(&backend, listener, BOUND);
+        let ticking = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            loop {
+                let elapsed = wall_micros().saturating_sub(epoch) / 1_000;
+                ticking.set_clock(START + AHEAD + elapsed);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        backend
+    });
     if lay.shared.is_some() {
         std::fs::File::create(dir.join(SINK)).expect("the destination's file is made empty");
     }
@@ -438,9 +564,10 @@ pub fn inside(root: &Path, lay: &Lay, ports: &Ports) -> String {
     let mut writers: Vec<Seat> = (0..lay.writers)
         .map(|place| Seat::spawn("writer", &dir, [epoch, 0, 10 + place as u64, 0, 0, 0, 0]))
         .collect();
-    let mut seeker = match lay.shared {
-        Some(_) => Seat::spawn("next", &dir, [epoch, 0, 0, 0, 1, next, 0]),
-        None => Seat::spawn("worker", &dir, [epoch, 100_000, 2, 0, 0, 0, 0]),
+    let mut seeker = match (lay.shared, lay.backend) {
+        (Some(_), _) => Seat::spawn("next", &dir, [epoch, 0, 0, 0, 1, next, 0]),
+        (None, Some(_)) => Seat::spawn("worker", &dir, [epoch, 100_000, 2, next, 3, 0, 0]),
+        (None, None) => Seat::spawn("worker", &dir, [epoch, 100_000, 2, 0, 0, 0, 0]),
     };
     holder.tell("go");
     let claimed = holder.until("claimed", SET_UP);
@@ -499,8 +626,43 @@ pub fn inside(root: &Path, lay: &Lay, ports: &Ports) -> String {
             after(first(&sought, "rows").as_ref(), 1),
         )
     });
+    let held = backend.map_or(String::new(), |backend| {
+        let instances = backend.instances();
+        let live = instances.iter().filter(|row| row.live).count();
+        let each = instances.iter().map(|row| {
+            let state = if row.live { "live" } else { "ended" };
+            format!("{} until {} {state}", row.handle, row.until)
+        });
+        let each: Vec<String> = each.collect();
+        let jobs = backend.jobs();
+        let job = |job: &job_wire::backend::JobRow| {
+            format!("{} on {}", job_wire::correlation(job.id), job.handle)
+        };
+        let jobs: Vec<String> = jobs.iter().map(job).collect();
+        let passes = sought.iter().filter(|line| {
+            let word = line.split('\t').next().unwrap_or("");
+            ["claimed", "started", "relayed", "ended", "reply"].contains(&word)
+        });
+        let passes: Vec<String> = passes.map(|line| line.replace('\t', " ")).collect();
+        let filler = if lay.shared.is_some() {
+            ""
+        } else {
+            "\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
+        };
+        format!(
+            "{filler}\t{old}\t{next}\t{}\t{live}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}",
+            instances.len(),
+            each.join(", "),
+            jobs.len(),
+            jobs.join(", "),
+            after(first(&sought, "waits").as_ref(), 1),
+            joined(&sought),
+            passes.join("; "),
+            backend.asked(),
+        )
+    });
     format!(
-        "inside\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{taken}\t{}\t{}\t{stale}\t{}\t{}\t{}{shared}",
+        "inside\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{taken}\t{}\t{}\t{stale}\t{}\t{}\t{}{shared}{held}",
         lay.writers,
         KINDS[lay.kind as usize % KINDS.len()],
         PLACES[lay.place as usize % PLACES.len()],
@@ -516,7 +678,7 @@ pub fn inside(root: &Path, lay: &Lay, ports: &Ports) -> String {
     )
 }
 
-pub const CLOCK_HEAD: &str = "clock\tthe run's label\ttool calls that answered an id\ttool calls refused\tthe first refusal\treadings of the store's clock\ta reading: the median, nanoseconds\tthe ninth decile\tthe least\ta tool call: the median, microseconds\tmedian nanoseconds and count: the verb's first read to compute.held\tthat read to the reading ahead of sandbox_of\tthat reading to compute.held\tthe wait's commit to sandbox.submit\tthat commit to the reading ahead of submit\tthat reading to sandbox.submit";
+pub const CLOCK_HEAD: &str = "clock\tthe run's label\tcalls that answered\tcalls refused\tthe first refusal\treadings of the store's clock\ta reading: the median, nanoseconds\tthe ninth decile\tthe least\ta call: the median, microseconds\tmedian nanoseconds and count: the verb's first read to compute.held\tthat read to the reading ahead of sandbox_of\tthat reading to compute.held\tthe verb's last fenced commit to its adapter call\tthat commit to the last reading ahead of the call\tthat reading to the adapter call\tcompute.held: its length\tthe reading ahead of sandbox_of to compute.held's return\tthe verb\tthe compute and sandbox adapters\tthe calls' sum, milliseconds\tthe longest call, microseconds";
 
 fn at_tenth(sorted: &[u64], tenths: usize) -> u64 {
     let place = sorted.len().saturating_sub(1) * tenths / 10;
@@ -545,11 +707,16 @@ impl Tap for Stamps {
         self.push(port);
     }
 
-    fn behind(&self, _: &'static str, _: &str) {}
+    fn behind(&self, port: &'static str, _: &str) {
+        if port == HELD {
+            self.push(HELD_END);
+        }
+    }
 }
 
-/// `clock` reports store-clock readings collected during `calls` tool requests under one lease.
-pub fn clock(root: &Path, calls: u64, label: &str, ports: &Ports) -> String {
+const HELD_END: &str = "compute.held returned";
+
+pub fn clock(root: &Path, calls: u64, label: &str, kind: u64, far: bool, ports: &Ports) -> String {
     let dir = root.join(format!("clock-{}-{}", std::process::id(), wall_micros()));
     {
         let made = set(LAY, &Store::Kept(dir.clone()), ports);
@@ -573,15 +740,24 @@ pub fn clock(root: &Path, calls: u64, label: &str, ports: &Ports) -> String {
         at: Mutex::default(),
     });
     let tap = || -> Arc<dyn Tap> { stamps.clone() };
+    let _backend = far.then(|| {
+        let backend = Backend::start();
+        backend.set_clock(START + AHEAD);
+        let listener = UnixListener::bind(dir.join(SOCKET)).expect("the backend's socket binds");
+        job_wire::far::serve(&backend, listener, BOUND);
+        backend
+    });
+    if let Some((compute, sandbox)) = wire(&dir) {
+        wired.compute = compute;
+        wired.sandbox = sandbox;
+    }
+    wired.model_access = Arc::new(Tapped(Arc::clone(&wired.model_access), tap()));
+    wired.destination = Arc::new(Tapped(Arc::clone(&wired.destination), tap()));
     wired.compute = Arc::new(Tapped(Arc::clone(&wired.compute), tap()));
     wired.sandbox = Arc::new(Tapped(Arc::clone(&wired.sandbox), tap()));
     let (read, put) = (Arc::clone(&stamps), Arc::clone(&stamps));
     counted.hooks().after_get = Some((RowKey::Task(task), Box::new(move || read.push("get"))));
-    let hook = move |committed: &Transaction| {
-        if committed.puts().iter().any(|put| leaves(put.record())) {
-            put.push("commit");
-        }
-    };
+    let hook = move |_: &Transaction| put.push("commit");
     counted.hooks().after_commit = Some(Box::new(hook));
     let worker = WorkerId::mint(at(), 0x920).expect("the start lies inside the id range");
     let kernel = Kernel::new(wired, worker);
@@ -593,19 +769,55 @@ pub fn clock(root: &Path, calls: u64, label: &str, ports: &Ports) -> String {
     };
     let before = counted.clock_nanos().len();
     let (mut took, mut refused, mut cause) = (Vec::new(), 0_u64, String::new());
-    let mut spans: [Vec<u64>; 6] = Default::default();
-    for _ in 0..calls {
+    let mut spans: [Vec<u64>; 8] = Default::default();
+    let verb = KINDS[kind as usize % KINDS.len()];
+    let leaf = LEAVES[kind as usize % LEAVES.len()];
+    let run = RunId::mint(at(), 0x921).expect("the start lies inside the id range");
+    if verb == "model"
+        && let Err(error) = kernel.begin_run(&lease, run, &[])
+    {
+        cause = format!("at begin_run: {error:?}");
+    }
+    for round in 0..calls {
+        let effect = EffectKind::new(&format!("comment-{round}"));
+        let report = format!("a report {round}").into_bytes();
+        let asked = match (verb, effect) {
+            ("effect", Ok(effect)) => {
+                let request = EffectRequest::new(effect, tracker(), report);
+                Some(kernel.request_effect(&lease, request))
+            }
+            ("effect", Err(_)) => Some(Err(KernelError::Refused)),
+            _ => None,
+        };
         let seen = counted.clock_nanos().len();
         stamps.take();
         let started = Instant::now();
-        let call = kernel.run_tool(&lease, ToolRequest::new(vec![COMMAND_V1, 7]));
+        let call = match (verb, asked) {
+            ("model", _) => {
+                let limit = Cost::from_billionths(u64::MAX);
+                let ask = b"Answer in one line.\n";
+                match kernel.model_call(&lease, run, &policy(), ask, limit) {
+                    Ok(ModelOutcome::Answered { .. }) => Ok(()),
+                    other => Err(outcome(other)),
+                }
+            }
+            ("effect", Some(Ok(id))) => match kernel.dispatch(&lease, id) {
+                Ok(OperationState::Confirmed) => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+            ("effect", Some(Err(error))) => Err(format!("at request_effect: {error:?}")),
+            _ => {
+                let call = kernel.run_tool(&lease, ToolRequest::new(vec![COMMAND_V1, 7]));
+                call.map(drop).map_err(|error| format!("{error:?}"))
+            }
+        };
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         match call {
-            Ok(_) => took.push(micros),
+            Ok(()) => took.push(micros),
             Err(error) => {
                 refused += 1;
                 if cause.is_empty() {
-                    cause = format!("{error:?}");
+                    cause = error;
                 }
             }
         }
@@ -615,26 +827,33 @@ pub fn clock(root: &Path, calls: u64, label: &str, ports: &Ports) -> String {
             let found = stamped.iter().find(|(port, _)| *port == name);
             found.map(|(_, at)| *at)
         };
-        let (Some(read), Some(held), Some(commit), Some(submit)) =
-            (first("get"), first(HELD), first("commit"), first(SUBMIT))
-        else {
-            continue;
-        };
         let between = |from: u64, to: u64| -> Vec<(u64, u64)> {
             let inside = readings
                 .iter()
                 .filter(|(start, end)| *start >= from && *end <= to);
             inside.copied().collect()
         };
+        let leave = first(leaf);
+        let commits = stamped.iter().filter(|(name, _)| *name == "commit");
+        let ahead = commits.filter(|(_, at)| leave.is_some_and(|leave| *at <= leave));
+        let commit = ahead.map(|(_, at)| *at).next_back();
+        if let (Some(commit), Some(leave)) = (commit, leave) {
+            spans[3].push(leave.saturating_sub(commit));
+            if let Some((start, end)) = between(commit, leave).last().copied() {
+                spans[4].push(start - commit);
+                spans[5].push(leave - end);
+            }
+        }
+        let (Some(read), Some(held), Some(back)) = (first("get"), first(HELD), first(HELD_END))
+        else {
+            continue;
+        };
         spans[0].push(held.saturating_sub(read));
+        spans[6].push(back.saturating_sub(held));
         if let [_, (start, end)] = between(read, held)[..] {
             spans[1].push(start - read);
             spans[2].push(held - end);
-        }
-        spans[3].push(submit.saturating_sub(commit));
-        if let [(start, end)] = between(commit, submit)[..] {
-            spans[4].push(start - commit);
-            spans[5].push(submit - end);
+            spans[7].push(back - end);
         }
     }
     stop.store(true, Ordering::SeqCst);
@@ -644,10 +863,22 @@ pub fn clock(root: &Path, calls: u64, label: &str, ports: &Ports) -> String {
     took.sort_unstable();
     let medians = spans.map(|mut span| {
         span.sort_unstable();
-        format!("{} of {}", at_tenth(&span, 5), span.len())
+        format!(
+            "{} ({} to {}) of {}",
+            at_tenth(&span, 5),
+            at_tenth(&span, 0),
+            at_tenth(&span, 10),
+            span.len()
+        )
     });
+    let wires = if far {
+        "job-wire over a socket"
+    } else {
+        "in memory"
+    };
+    let (sum, longest) = (took.iter().sum::<u64>() / 1_000, at_tenth(&took, 10));
     format!(
-        "clock\t{label}\t{}\t{refused}\t{cause}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "clock\t{label}\t{}\t{refused}\t{cause}\t{}\t{}\t{}\t{}\t{}\t{}\t{verb}\t{wires}\t{sum}\t{longest}",
         took.len(),
         readings.len(),
         at_tenth(&readings, 5),

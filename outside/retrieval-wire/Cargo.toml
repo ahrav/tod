@@ -16,6 +16,7 @@ mutants = [
     "wall-clock-urandom/mutants",
     "dep:tod-host-os",
     "dep:tod-destination-file",
+    "dep:job-wire",
 ]
 
 [dependencies]
@@ -28,6 +29,7 @@ rusqlite = { version = "0.43", default-features = false, features = ["bundled"] 
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
 tod-host-os = { path = "../../crates/tod-host-os", optional = true }
 tod-destination-file = { path = "../../crates/tod-destination-file", optional = true }
+job-wire = { path = "../job-wire", optional = true }
 
 [dev-dependencies]
 # The self-dependency exposes the wrong variants to the crate's tests.

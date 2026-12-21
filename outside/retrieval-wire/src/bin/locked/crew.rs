@@ -17,15 +17,17 @@ use retrieval_wire::live::{Hands, Set, hands, set};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{PageLimit, Record, RecordKind};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, Runner, ScriptedPeer};
+use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::records::{Budget, Cost, InstructionVersion, Key as RowKey, ModelVersion};
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{LEASE_TERM_MS, ModelPolicy, Step, StepEnd};
+use tod_core::verbs::{LEASE_TERM_MS, ModelPolicy, Step, StepEnd, ToolRequest};
 use tod_kernel::{PassKind, RunLimits, Worker};
+use tod_store_sqlite::FILE_NAME;
 
 use super::crowd::touch;
 use super::{LAY, cursor_on, micros, second_lease};
 
-const AHEAD: u64 = LEASE_TERM_MS + 1_000;
+pub(super) const AHEAD: u64 = LEASE_TERM_MS + 1_000;
 pub(super) const SET_UP: Duration = Duration::from_secs(60);
 
 pub(super) fn wall_micros() -> u64 {
@@ -90,6 +92,7 @@ fn reply_name(reply: &RunReply) -> String {
         RunReply::Stepped => "Stepped".to_owned(),
         RunReply::Model(_) => "Model".to_owned(),
         RunReply::WakeContext(_) => "WakeContext".to_owned(),
+        RunReply::Correlation(id) => format!("Correlation {id}"),
         RunReply::Refused(refusal) => format!("Refused({refusal:?})"),
         _ => "another reply".to_owned(),
     }
@@ -112,22 +115,45 @@ impl ScriptedPeer for Asks {
     }
 }
 
+struct Calls(Duration, bool);
+
+impl ScriptedPeer for Calls {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if let Some(reply) = reply {
+            println!("reply\t{}", reply_name(reply));
+        }
+        if std::mem::replace(&mut self.1, true) {
+            return PeerMove::Hang;
+        }
+        std::thread::sleep(self.0);
+        PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(vec![COMMAND_V1, 9])))
+    }
+}
+
 pub(super) fn policy() -> ModelPolicy {
     let model = ModelVersion::new("model-1").expect("a model name inside its bound");
     let rules = InstructionVersion::new("rules-1").expect("a rules name inside its bound");
     ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 16)
 }
 
-fn worker(made: &Set, seed: u64, asks: u64, kind: u64) -> Worker {
+fn worker(made: &Set, dir: &Path, epoch: u64, seed: u64, asks: u64, kind: u64) -> Worker {
     let feed = cursor_on(made, &format!("crew-{seed}"));
     let backed = made.gate.backed().expect("a gate over the kernel");
     let mut ports = backed.world().shelf.ports();
     ports.entropy = Arc::new(InMemoryEntropy::new(seed));
+    if let Some((compute, sandbox)) = super::inside::far(dir, epoch) {
+        ports.compute = compute;
+        ports.sandbox = sandbox;
+    }
+    if let Some(blobs) = super::inside::blobs(dir, Arc::clone(&ports.blob_store)) {
+        ports.blob_store = blobs;
+    }
     let runner = InMemoryRunner::default();
     runner.on_submit(Box::new(move |_| -> Box<dyn ScriptedPeer> {
-        match asks {
-            0 => Box::new(Hangs),
-            gap => Box::new(Asks(Duration::from_millis(gap), kind)),
+        match (asks, kind) {
+            (0, _) => Box::new(Hangs),
+            (gap, 3) => Box::new(Calls(Duration::from_millis(gap - 1), false)),
+            (gap, kind) => Box::new(Asks(Duration::from_millis(gap), kind)),
         }
     }));
     let runner: Arc<dyn Runner> = Arc::new(runner);
@@ -168,7 +194,7 @@ fn works(
     ports: &Ports,
 ) {
     let (made, stop) = seat(dir, epoch, ports);
-    let mut worker = worker(&made, seed, asks, kind);
+    let mut worker = worker(&made, dir, epoch, seed, asks, kind);
     begin(&stop);
     let began = Instant::now();
     println!("wall\t{}", wall_micros().saturating_sub(epoch) / 1_000);
@@ -232,6 +258,8 @@ fn works(
     let (token, _, version) = stand(&made);
     let (settled, holds, entries) = ledger(&made);
     println!("rows\t{token}\t{version}\t{settled}\t{holds}\t{entries}");
+    let backed = made.gate.backed().expect("a gate over the kernel");
+    println!("waits\t{}", super::inside::waits(&*backed.world().observer));
     println!("done\t{passes}\t{asked}\t{granted}\t{longest}");
 }
 
@@ -250,9 +278,31 @@ fn writes(dir: &Path, epoch: u64, seed: u64, ports: &Ports) {
     println!("done\t{count}\t{refused}\t{longest}");
 }
 
+fn locks(dir: &Path, [_, at, hold, ..]: [u64; 7]) {
+    let lock = rusqlite::Connection::open(dir.join(FILE_NAME)).expect("the store file opens");
+    let waits = lock.busy_timeout(Duration::from_secs(5));
+    waits.expect("the connection takes a busy timeout");
+    let stop = Arc::new(AtomicBool::new(false));
+    begin(&stop);
+    let began = Instant::now();
+    rest(at * 1_000, &stop);
+    let millis = || micros(began) / 1_000;
+    let asked = millis();
+    let taken = lock.execute_batch("BEGIN IMMEDIATE").is_ok();
+    let from = millis();
+    rest(hold * 1_000, &stop);
+    let ended = lock.execute_batch("ROLLBACK").is_ok();
+    println!("locked\t{asked}\t{from}\t{}\t{taken}\t{ended}", millis());
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("done");
+}
+
 pub fn child(role: &str, dir: &Path, numbers: [u64; 7], ports: &Ports) {
     match role {
         "worker" => works(dir, numbers, ports),
+        "locker" => locks(dir, numbers),
         "inside" => super::inside::acts(dir, numbers, ports),
         "next" => super::inside::follows(dir, numbers, ports),
         _ => writes(dir, numbers[0], numbers[2], ports),
@@ -268,6 +318,7 @@ pub struct Lay {
     pub kind: u64,
     pub stall: (u64, u64),
     pub seekers: usize,
+    pub lock: (u64, u64),
 }
 
 pub(super) struct Seat {
@@ -337,7 +388,7 @@ impl Seat {
     }
 }
 
-pub const HEAD: &str = "crew\twriting processes beside the holder\tthe seeking worker's pause, microseconds\tthe holding worker's pause, microseconds\tseconds\tthe run started at, milliseconds\tthe run's end\tthe run ended at, milliseconds behind its start\trenewals asked\trenewals granted\tthe longest renewing pass, microseconds\tpasses of the holding worker\tthe first seeking worker claimed at, milliseconds behind the run's start\tpasses of each seeking worker\twrites of each writer\twrites with another answer than Ok\tthe longest write, microseconds\trequests relayed for the holder's run\tof them behind the seeking worker's claim\tof those served\tseeking workers\tthe request's kind\tthe stall: the run's age and the length, milliseconds\tthe holder resumed at, milliseconds behind the run's start\trequests relayed while the task row held another token\tof those with no refusal of a verb\tthe holder's last reading: the token, the row's version, the settled spend, the holds, the trace entries";
+pub const HEAD: &str = "crew\twriting processes beside the holder\tthe seeking worker's pause, microseconds\tthe holding worker's pause, microseconds\tseconds\tthe run started at, milliseconds\tthe run's end\tthe run ended at, milliseconds behind its start\trenewals asked\trenewals granted\tthe longest renewing pass, microseconds\tpasses of the holding worker\tthe first seeking worker claimed at, milliseconds behind the run's start\tpasses of each seeking worker\twrites of each writer\twrites with another answer than Ok\tthe longest write, microseconds\trequests relayed for the holder's run\tof them behind the seeking worker's claim\tof those served\tseeking workers\tthe request's kind\tthe stall: the run's age and the length, milliseconds\tthe holder resumed at, milliseconds behind the run's start\trequests relayed while the task row held another token\tof those with no refusal of a verb\tthe holder's last reading: the token, the row's version, the settled spend, the holds, the trace entries\tthe write lock held by a further connection: asked at, taken at, released at, milliseconds behind that connection's start, and whether each statement passed";
 
 pub(super) fn field(line: &str, at: usize) -> String {
     line.split('\t').nth(at).unwrap_or("").to_owned()
@@ -390,11 +441,18 @@ pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
             Seat::spawn("worker", &dir, [epoch, pause, 2 + place as u64, 0, 0, 0, 0])
         })
         .collect();
+    let (lock_at, lock_for) = lay.lock;
+    let mut locker =
+        (lock_for > 0).then(|| Seat::spawn("locker", &dir, [epoch, lock_at, lock_for, 0, 0, 0, 0]));
     holder.tell("go");
     let started = holder.until("started", SET_UP);
     let started = started.map_or(0, |line| number(&line, 1));
     let began = Instant::now();
-    for seat in writers.iter_mut().chain(seekers.iter_mut()) {
+    for seat in writers
+        .iter_mut()
+        .chain(seekers.iter_mut())
+        .chain(locker.iter_mut())
+    {
         seat.tell("go");
     }
     let ended = holder.until("ended", Duration::from_secs(lay.seconds));
@@ -470,8 +528,15 @@ pub fn crew(root: &Path, lay: &Lay, ports: &Ports) -> String {
     let pause = lay
         .seeker
         .map_or("no seeker".to_owned(), |pause| pause.to_string());
+    let locked = locker.map_or(String::new(), |seat| {
+        let (_, kept) = seat.end();
+        let line = kept.iter().find(|line| line.starts_with("locked"));
+        line.map_or(String::new(), |line| {
+            line.split('\t').skip(1).collect::<Vec<_>>().join(" ")
+        })
+    });
     format!(
-        "crew\t{}\t{pause}\t{}\t{}\t{started}\t{end}\t{ended_at}\t{}\t{}\t{}\t{}\t{claimed}\t{sought}\t{}\t{refused}\t{longest}\t{}\t{}\t{served}\t{seeking}\t{}\t{at} {length}\t{resumed}\t{}\t{stale_served}\t{rows}",
+        "crew\t{}\t{pause}\t{}\t{}\t{started}\t{end}\t{ended_at}\t{}\t{}\t{}\t{}\t{claimed}\t{sought}\t{}\t{refused}\t{longest}\t{}\t{}\t{served}\t{seeking}\t{}\t{at} {length}\t{resumed}\t{}\t{stale_served}\t{rows}\t{locked}",
         lay.writers,
         lay.pause,
         lay.seconds,

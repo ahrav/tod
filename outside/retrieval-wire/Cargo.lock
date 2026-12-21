@@ -125,6 +125,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "job-wire"
+version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -181,6 +188,7 @@ dependencies = [
 name = "retrieval-wire"
 version = "0.1.0"
 dependencies = [
+ "job-wire",
  "retrieval-wire",
  "rusqlite",
  "tod-blob-fs",
