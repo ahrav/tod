@@ -38,11 +38,7 @@ fn holding(items: Vec<Item>, pairs: &[(&str, GapKind)]) -> Gathered {
 }
 
 fn item(source: &str, (key, revision): &(MemoryKey, Revision)) -> Item {
-    Item {
-        source: name(source),
-        key: key.clone(),
-        revision: revision.clone(),
-    }
+    retrieval::memory(source, key, revision)
 }
 
 #[track_caller]
@@ -141,7 +137,7 @@ fn an_unavailable_provider_answers_the_bind_and_no_find_follows() {
         matches!(called.result, Ok(Gathered::Whole { .. })),
         "the next call reaches the provider"
     );
-    assert_eq!(world.logged(), ["bind", "bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "bind", "find", "read"]);
 }
 
 #[test]
@@ -455,7 +451,8 @@ fn a_reference_only_source_is_found_and_its_hits_are_withheld() {
         called.result,
         Ok(holding(vec![item("memo", &durable)], &withheld))
     );
-    let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
+    let [Logged::Bind(bind), Logged::Find(find), Logged::Read(_)] = &world.provider.requests()[..]
+    else {
         panic!()
     };
     assert_eq!(bind.sources, BTreeSet::from([name("memo"), name("refs")]));
@@ -482,7 +479,7 @@ fn the_bind_states_the_identity_the_sources_left_the_operations_the_session_and_
     let world = World::new();
     let session = SessionName::new("session-1").unwrap();
     let sources = vec![name("memo"), name("refs")];
-    let query = GatherQuery::new(TOKEN, 8, 10_000, sources, Some(session.clone())).unwrap();
+    let query = GatherQuery::new(TOKEN, 8, 10_000, sources, Some(session.clone()), None).unwrap();
     let at = tod_core::ports::record_store::RecordStore::now(world.rig.observer()).unwrap();
     let clock = world.rig.worker_store();
     world.on_call("bind", move || clock.advance(1));
@@ -652,7 +649,13 @@ fn a_source_the_binding_did_not_grant_is_denied_and_not_asked() {
         called.result,
         Ok(holding(items, &[("refs", GapKind::Denied)]))
     );
-    let [Logged::Bind(_), Logged::Find(find)] = &world.provider.requests()[..] else {
+    let [
+        Logged::Bind(_),
+        Logged::Find(find),
+        Logged::Read(_),
+        Logged::Read(_),
+    ] = &world.provider.requests()[..]
+    else {
         panic!()
     };
     assert_eq!(find.sources, [name("memo"), name("notes")]);
@@ -663,7 +666,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
     let world = World::new();
     let first = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN}"));
     let _ = world.record("memo", "key-2", TOKEN);
-    let query = GatherQuery::new(TOKEN, 1, 10_000, vec![name("memo")], None).unwrap();
+    let query = GatherQuery::new(TOKEN, 1, 10_000, vec![name("memo")], None, None).unwrap();
     let called = world.call(&world.on(), &query);
     let want = Gathered::Whole {
         items: vec![item("memo", &first)],
@@ -679,7 +682,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
         called.entries.is_empty() && called.puts == 0,
         "a Whole writes no gap entry"
     );
-    let empty = GatherQuery::new("zqqxj", 8, 10_000, vec![name("memo")], None).unwrap();
+    let empty = GatherQuery::new("zqqxj", 8, 10_000, vec![name("memo")], None, None).unwrap();
     let called = world.call(&world.on(), &empty);
     assert_eq!(
         called.result,
@@ -692,7 +695,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
         called.entries.is_empty(),
         "an empty whole answer writes no gap entry"
     );
-    assert_eq!(world.logged(), ["bind", "find", "bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "find", "read", "bind", "find"]);
 }
 
 #[test]
@@ -723,7 +726,8 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         called.payloads,
         [format!("retrieval-gap 1\n{}memo part\n", bind_line(&world))]
     );
-    let [Logged::Bind(sent), Logged::Find(_)] = &world.provider.requests()[..] else {
+    let [Logged::Bind(sent), Logged::Find(_), Logged::Read(_)] = &world.provider.requests()[..]
+    else {
         panic!()
     };
     assert_eq!(
@@ -778,7 +782,11 @@ fn a_stated_lag_is_stale_and_no_key_of_it_is_used() {
             bind_line(&world)
         )]
     );
-    assert_eq!(world.logged(), ["bind", "find"], "no confirming Find");
+    assert_eq!(
+        world.logged(),
+        ["bind", "find", "read"],
+        "no confirming Find"
+    );
 }
 
 #[test]
@@ -828,9 +836,10 @@ fn each_failed_cover_and_each_failed_find_gives_its_gap() {
             called.payloads,
             [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
         );
+        let read = (!each).then_some("read");
         assert_eq!(
             world.logged(),
-            ["bind", "find"],
+            ["bind", "find"].into_iter().chain(read).collect::<Vec<_>>(),
             "row {at}: one Bind and one Find"
         );
         assert_eq!(
@@ -862,7 +871,14 @@ fn a_reply_that_breaks_its_request_is_dropped_whole_and_its_planted_key_stands_n
         let world = World::new();
         let _ = world.record("memo", "key-1", TOKEN);
         world.wrapper.twist(twist.clone());
-        let query = GatherQuery::new(TOKEN, limit, 10_000, vec![name("memo"), name("refs")], None);
+        let query = GatherQuery::new(
+            TOKEN,
+            limit,
+            10_000,
+            vec![name("memo"), name("refs")],
+            None,
+            None,
+        );
         let called = world.call(&world.on(), &query.unwrap());
         assert_eq!(
             called.result,
@@ -892,7 +908,7 @@ fn an_asked_source_left_unreported_is_unavailable_while_the_other_keys_are_used(
         "no key of notes"
     );
     assert_eq!(world.wrapper.fired(), [Twist::Unreported(name("notes"))]);
-    assert_eq!(world.logged(), ["bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "find", "read"]);
 }
 
 #[test]
@@ -965,7 +981,7 @@ fn a_query_is_built_inside_its_bounds_or_not_at_all() {
     let sources = || vec![name("memo")];
     let long = "q".repeat(4_097);
     let built = |text: &str, limit, deadline, sources| {
-        GatherQuery::new(text, limit, deadline, sources, None).is_some()
+        GatherQuery::new(text, limit, deadline, sources, None, None).is_some()
     };
     assert!(!built("", 8, 10_000, sources()) && !built(&long, 8, 10_000, sources()));
     assert!(built("q", 8, 10_000, sources()) && built(&long[1..], 8, 10_000, sources()));

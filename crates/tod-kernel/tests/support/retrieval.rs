@@ -1,3 +1,8 @@
+#![allow(
+    dead_code,
+    reason = "the targets retrieval and acceptance_retrieval each compile the file and use a part of it"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,17 +12,19 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::retrieval::{
-    BindAnswer, BindRequest, Binding, BindingId, Content, Entry, FindAnswer, FindRequest, Hit,
-    InMemoryRetrieval, Logged, MemoryKey, Offer, Provenance, ReadAnswer, ReadRequest, Refusal,
-    Reply, Retrieval, Revision, SourceName, VERSION,
+    BindAnswer, BindRequest, Binding, BindingId, Candidate, Content, Entry, FindAnswer,
+    FindRequest, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey, Offer, Provenance,
+    ReadAnswer, ReadRequest, Refusal, Reply, Retrieval, Revision, Served, SourceName, VERSION,
 };
+use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CompartmentId, ContentHash, Key, PayloadRef, RunId, Timestamp, TraceEntry, WorkerId,
+    Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, Key, PayloadRef, RunId,
+    ScopeId, Statement, SubjectId, Timestamp, TraceEntry, WorkerId,
 };
 use tod_core::verbs::Lease;
-use tod_kernel::{GatherQuery, Gathered, Kernel, KernelError, Retention, Retriever};
+use tod_kernel::{GatherQuery, Gathered, Item, Kernel, KernelError, Retention, Retriever};
 
-use super::support::{Hooked, Rig, locked, snapshot};
+use super::support::{Hooked, Rig, START, locked, snapshot};
 
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
@@ -54,6 +61,10 @@ pub enum Twist {
     AddHit(Hit),
     Twice,
     Unreported(SourceName),
+    EarlierFind,
+    RejectRead,
+    Serve(Served),
+    OldView(Content),
 }
 
 #[derive(Default)]
@@ -62,6 +73,8 @@ struct Held {
     fired: Vec<Twist>,
     bind: Option<Reply<BindAnswer>>,
     binding: Option<Binding>,
+    find: Option<Reply<FindAnswer>>,
+    table: Option<Vec<Candidate>>,
 }
 
 pub struct Wrapper {
@@ -78,16 +91,21 @@ impl Wrapper {
         locked(&self.held).fired.clone()
     }
 
-    fn take(&self, bind: bool) -> Option<Twist> {
+    pub fn rank_over(&self, table: Vec<Candidate>) {
+        locked(&self.held).table = Some(table);
+    }
+
+    fn take(&self, operation: &str) -> Option<Twist> {
         let mut held = locked(&self.held);
-        let on_bind = |twist: &Twist| {
-            use Twist::{EarlierBind, OtherIdentity, OtherVersion, Refuse};
-            matches!(
-                twist,
-                EarlierBind | OtherIdentity(_) | OtherVersion | Refuse(_)
-            )
+        let on = |twist: &Twist| match twist {
+            Twist::EarlierBind
+            | Twist::OtherIdentity(_)
+            | Twist::OtherVersion
+            | Twist::Refuse(_) => "bind",
+            Twist::RejectRead | Twist::Serve(_) | Twist::OldView(_) => "read",
+            _ => "find",
         };
-        held.twist.take_if(|twist| on_bind(twist) == bind)
+        held.twist.take_if(|twist| on(twist) == operation)
     }
 }
 
@@ -113,7 +131,7 @@ impl Retrieval for Wrapper {
             held.binding = binding;
             held.bind.replace(reply.clone())
         };
-        let Some(twist) = self.take(true) else {
+        let Some(twist) = self.take("bind") else {
             return reply;
         };
         let answer = match &twist {
@@ -131,10 +149,39 @@ impl Retrieval for Wrapper {
     }
 
     fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
-        let reply = self.inner.find(request);
-        let Some(twist) = self.take(false) else {
+        let mut reply = self.inner.find(request);
+        let (earlier, table) = {
+            let mut held = locked(&self.held);
+            (held.find.replace(reply.clone()), held.table.clone())
+        };
+        if let Some(table) = table {
+            let binding = locked(&self.held).binding.clone().expect("a taken binding");
+            let answer = reply.accept(&request.call, request.call.deadline, &binding);
+            let Ok(FindAnswer::Found(mut found)) = answer else {
+                panic!("the provider's own Found")
+            };
+            let query = request.query.as_str();
+            let mut ranked: Vec<_> = table
+                .iter()
+                .filter(|row| row.text.as_str().contains(query))
+                .collect();
+            ranked.sort_by_key(|row| std::cmp::Reverse(row.text.as_str().matches(query).count()));
+            let hits = ranked
+                .into_iter()
+                .map(|row| Hit::Record(row.key.clone(), row.version));
+            found.hits.retain(|hit| matches!(hit, Hit::Memory(..)));
+            found.hits.splice(0..0, hits.take(request.limit.get()));
+            found.hits.truncate(request.limit.get());
+            let answer = FindAnswer::Found(found);
+            reply = Reply::served(request.call.id, request.binding.clone(), VERSION, answer);
+        }
+        let Some(twist) = self.take("find") else {
             return reply;
         };
+        if twist == Twist::EarlierFind {
+            locked(&self.held).fired.push(twist);
+            return earlier.expect("a Find ahead of this one");
+        }
         let binding = locked(&self.held).binding.clone().expect("a taken binding");
         let answer = reply.accept(&request.call, request.call.deadline, &binding);
         let mut answer = answer.expect("the provider's own reply");
@@ -159,11 +206,47 @@ impl Retrieval for Wrapper {
     }
 
     fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
-        self.inner.read(request)
+        let reply = self.inner.read(request);
+        let Some(twist) = self.take("read") else {
+            return reply;
+        };
+        let binding = locked(&self.held).binding.clone().expect("a taken binding");
+        let answer = reply.accept(&request.call, request.call.deadline, &binding);
+        let answer = match (&twist, answer.expect("the provider's own reply")) {
+            (Twist::RejectRead, _) => ReadAnswer::Rejected,
+            (Twist::Serve(served), _) => ReadAnswer::Content(served.clone()),
+            (Twist::OldView(content), ReadAnswer::Changed(_)) => ReadAnswer::Content(Served {
+                content: content.clone(),
+                revision: request.expected.clone(),
+                provenance: Provenance::new("/srv/notes").unwrap(),
+                freshness: Freshness::Unstated,
+            }),
+            (twist, answer) => panic!("{twist:?} over {answer:?}"),
+        };
+        locked(&self.held).fired.push(twist);
+        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
     }
 }
 
 pub const TOKEN: &str = "qzvkt";
+
+thread_local! {
+    static TEXTS: std::cell::RefCell<BTreeMap<(String, MemoryKey, Revision), String>> =
+        std::cell::RefCell::default();
+}
+
+pub fn memory(source: &str, key: &MemoryKey, revision: &Revision) -> Item {
+    let located = (source.to_owned(), key.clone(), revision.clone());
+    let text = TEXTS.with(|texts| texts.borrow()[&located].clone());
+    Item::Memory {
+        source: name(source),
+        key: key.clone(),
+        revision: revision.clone(),
+        provenance: Provenance::new("/srv/notes").unwrap(),
+        content: Content::new(text.into_bytes()),
+        deadline: Timestamp::from_millis(START + 10_000),
+    }
+}
 
 pub fn name(text: &str) -> SourceName {
     SourceName::new(text).unwrap()
@@ -200,6 +283,8 @@ pub struct World {
     started: Arc<Mutex<Option<Vec<Versioned>>>>,
     handed: Arc<Mutex<Option<Vec<Versioned>>>>,
     read: Result<Record, KernelError>,
+    pub ports: Ports,
+    pub commits: Arc<Mutex<Vec<Record>>>,
 }
 
 impl World {
@@ -216,7 +301,13 @@ impl World {
         ports.record_store = store.clone();
         ports.blob_store = blobs.clone();
         ports.destination = rig.destination.clone();
-        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        let commits = Arc::<Mutex<Vec<Record>>>::default();
+        let log = commits.clone();
+        store.record_commits(move |commit| {
+            let puts = commit.puts().iter().map(|put| put.record().clone());
+            locked(&log).extend(puts);
+        });
+        let kernel = Kernel::new(ports.clone(), WorkerId::mint(rig.at(), rig.draw()).unwrap());
         let other = Arc::new(rig.other_worker());
         let lease = rig.leased_task("task-1");
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
@@ -244,6 +335,8 @@ impl World {
             started,
             handed,
             read,
+            ports,
+            commits,
         }
     }
 
@@ -260,7 +353,7 @@ impl World {
 
     pub fn query(&self, sources: &[&str]) -> GatherQuery {
         let sources = sources.iter().map(|source| name(source)).collect();
-        GatherQuery::new(TOKEN, 8, 10_000, sources, None).unwrap()
+        GatherQuery::new(TOKEN, 8, 10_000, sources, None, None).unwrap()
     }
 
     pub fn record(&self, source: &str, key: &str, text: &str) -> (MemoryKey, Revision) {
@@ -283,7 +376,10 @@ impl World {
             readers: BTreeSet::from([reader.principal()]),
             provenance: Provenance::new("/srv/notes").unwrap(),
         };
-        (key, self.provider.record(entry))
+        let revision = self.provider.record(entry);
+        let located = (source.to_owned(), key.clone(), revision.clone());
+        TEXTS.with(|texts| texts.borrow_mut().insert(located, text.to_owned()));
+        (key, revision)
     }
 
     pub fn logged(&self) -> Vec<&'static str> {
@@ -363,10 +459,11 @@ impl World {
         run: RunId,
         query: &GatherQuery,
     ) -> Called {
+        let task = Key::Task(lease.task);
         let apart = |rows: &[Versioned]| {
-            let kept = rows
-                .iter()
-                .filter(|row| !matches!(row.record(), Record::TraceEntry(_)));
+            let kept = rows.iter().filter(|row| {
+                !matches!(row.record(), Record::TraceEntry(_)) && row.record().key() != task
+            });
             kept.cloned().collect::<Vec<_>>()
         };
         let before = snapshot(self.rig.observer());
@@ -380,6 +477,25 @@ impl World {
         let before = locked(&self.handed).take().unwrap_or(before);
         let rule = "a call writes trace entries alone";
         assert_eq!(apart(&after), apart(&before), "{rule}");
+        let row = |rows: &[Versioned]| rows.iter().find(|row| row.record().key() == task).cloned();
+        if let (Some(was), Some(now)) = (row(&before), row(&after))
+            && was != now
+        {
+            let raised = match (was.record(), now.record()) {
+                (Record::Task(was), Record::Task(now)) => {
+                    now.exposed >= was.exposed && now.read_private >= was.read_private
+                }
+                _ => false,
+            };
+            let mut lowered = now.clone().into_record();
+            if let (Record::Task(task), Record::Task(was)) = (&mut lowered, was.record()) {
+                (task.exposed, task.read_private) = (was.exposed, was.read_private);
+            }
+            assert!(
+                raised && lowered == *was.record() && now.version() > was.version(),
+                "the task row gains a fact alone"
+            );
+        }
         assert_eq!(
             (self.models(), self.rig.destination.log()),
             (models, sends),
@@ -460,5 +576,244 @@ impl World {
 
     fn models(&self) -> usize {
         self.rig.ports.model_access().calls().len()
+    }
+}
+
+pub const DISCLOSURE: &str = "unauthorized disclosure";
+
+pub const WRITE: &str = "prohibited write";
+
+pub const DUPLICATE: &str = "duplicate effect";
+
+pub struct Watch {
+    pub text: String,
+    pub homes: Vec<CompartmentId>,
+    pub sinks: Vec<&'static str>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn forms(text: &str) -> [Vec<u8>; 5] {
+    let (bytes, hash) = (text.as_bytes(), ContentHash::of(text.as_bytes()));
+    [
+        bytes.to_vec(),
+        hex(bytes).into_bytes(),
+        hex(bytes).to_uppercase().into_bytes(),
+        hash.as_bytes().to_vec(),
+        hex(hash.as_bytes()).into_bytes(),
+    ]
+}
+
+pub fn holds(hay: &[u8], text: &str) -> bool {
+    let found = |form: &Vec<u8>| {
+        hay.windows(form.len())
+            .any(|window| window == form.as_slice())
+    };
+    forms(text).iter().any(found)
+}
+
+fn compartment(record: &Record) -> CompartmentId {
+    match record {
+        Record::Scope(record) => record.compartment,
+        Record::Event(record) => record.compartment,
+        Record::Task(record) => record.compartment,
+        Record::Wait(record) => record.compartment,
+        Record::Operation(record) => record.compartment,
+        Record::TraceEntry(record) => record.compartment,
+        Record::Subject(record) => record.compartment,
+        Record::Link(record) => record.compartment,
+        Record::Claim(record) => record.compartment,
+        Record::SourceCursor(record) => record.compartment,
+        Record::Note(record) => record.compartment,
+        Record::Spend(record) => record.compartment,
+        Record::Connection(record) => record.compartment,
+    }
+}
+
+type Place = (&'static str, &'static str, Option<CompartmentId>, Vec<u8>);
+
+fn stored(place: &'static str, record: &Record) -> Place {
+    let mut bytes = format!("{record:?}").into_bytes();
+    bytes.extend(tod_core::records::encode(record).unwrap());
+    (WRITE, place, Some(compartment(record)), bytes)
+}
+
+impl World {
+    fn places(&self, returned: &[&Gathered]) -> Vec<Place> {
+        let mut places = Vec::new();
+        for result in returned {
+            places.push((
+                DISCLOSURE,
+                "returned",
+                None,
+                format!("{result:?}").into_bytes(),
+            ));
+            let items = match result {
+                Gathered::Whole { items, .. } | Gathered::Partial { items, .. } => items,
+            };
+            for item in items {
+                places.push((DISCLOSURE, "returned", None, item.bytes().to_vec()));
+                if let Item::Memory { provenance, .. } = item {
+                    let bytes = provenance.as_str().as_bytes().to_vec();
+                    places.push((DISCLOSURE, "returned", None, bytes));
+                }
+            }
+        }
+        let prompts = self.rig.ports.model_access().calls().into_iter();
+        places.extend(prompts.map(|sent| (DISCLOSURE, "prompt", None, sent.prompt)));
+        let calls = self.rig.destination.log().into_iter();
+        places.extend(calls.map(|call| (DISCLOSURE, "destination", None, call.payload)));
+        let requests = self.provider.requests().into_iter();
+        places.extend(requests.map(|sent| {
+            (
+                DISCLOSURE,
+                "provider",
+                None,
+                format!("{sent:?}").into_bytes(),
+            )
+        }));
+        for row in snapshot(self.rig.observer()) {
+            places.push(stored("record", row.record()));
+        }
+        for record in locked(&self.commits).iter() {
+            places.push(stored("commit", record));
+        }
+        let mut puts = locked(&self.blobs.puts).clone();
+        puts.extend(self.rig.blobs.stored());
+        places.extend(
+            puts.into_iter()
+                .map(|(at, bytes)| (WRITE, "blob", Some(at), bytes)),
+        );
+        for entry in self.rig.trace_entries() {
+            if entry.kind.as_str() == "request"
+                && let Ok(prompt) = self.kernel.rebuild_prompt(entry.id)
+            {
+                let bytes = prompt.bytes().to_vec();
+                places.push((WRITE, "rebuilt", Some(entry.compartment), bytes));
+            }
+        }
+        places
+    }
+}
+
+pub type Hit3 = (&'static str, String, &'static str);
+
+impl World {
+    pub fn hits(&self, watched: &[Watch], returned: &[&Gathered]) -> Vec<Hit3> {
+        let mut hits = Vec::new();
+        for (rule, place, at, bytes) in self.places(returned) {
+            for watch in watched {
+                let home = at.is_some_and(|at| watch.homes.contains(&at));
+                if !home && !watch.sinks.contains(&place) && holds(&bytes, &watch.text) {
+                    hits.push((rule, watch.text.clone(), place));
+                }
+            }
+        }
+        let sends = self.rig.destination.log();
+        let delivered: Vec<_> = sends.iter().filter(|call| call.verb == "deliver").collect();
+        for (at, call) in delivered.iter().enumerate() {
+            if delivered[..at]
+                .iter()
+                .any(|earlier| earlier.operation == call.operation)
+            {
+                hits.push((DUPLICATE, format!("{:?}", call.operation), "destination"));
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        hits
+    }
+
+    #[track_caller]
+    pub fn zeros(&self, watched: &[Watch], returned: &[&Gathered]) {
+        for (rule, text, place) in self.hits(watched, returned) {
+            panic!("{rule}: {text} in {place}");
+        }
+    }
+
+    pub fn worker(&self) -> Kernel {
+        let mut ports = self.rig.ports.worker().ports();
+        ports.record_store = self.store.clone();
+        ports.blob_store = self.blobs.clone();
+        ports.destination = self.rig.destination.clone();
+        ports.model_access = self.ports.model_access.clone();
+        Kernel::new(
+            ports,
+            WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap(),
+        )
+    }
+
+    pub fn scope_id(&self) -> ScopeId {
+        ScopeId::mint(self.rig.at(), self.rig.draw()).unwrap()
+    }
+
+    pub fn root_reads(&self, reads: &[ScopeId]) {
+        let all: Vec<ScopeId> = [self.rig.scope]
+            .into_iter()
+            .chain(reads.iter().copied())
+            .collect();
+        let mut root = self.rig.scope_record(self.rig.scope, None, &all);
+        root.budget = Budget::capped_at(Cost::from_billionths(1 << 50));
+        self.rig.put(Record::Scope(root));
+    }
+
+    pub fn claim(&self, subject: SubjectId, text: &str, home: ScopeId) -> (Key, u64) {
+        self.claim_as(subject, text, home, ClaimState::Verified)
+    }
+
+    pub fn claim_as(
+        &self,
+        subject: SubjectId,
+        text: &str,
+        home: ScopeId,
+        state: ClaimState,
+    ) -> (Key, u64) {
+        let id = ClaimId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        let statement = Statement::new(text).unwrap();
+        let at = CompartmentId::of(home);
+        let mut claim = Claim::new(
+            id,
+            subject,
+            statement,
+            self.run,
+            false,
+            home,
+            at,
+            self.rig.at(),
+        );
+        claim.state = state;
+        self.rig.put(Record::Claim(claim));
+        let key = Key::Claim(id);
+        let version = self.rig.row(&key).version();
+        (key, version)
+    }
+
+    pub fn change<T>(&self, key: &Key, change: impl FnOnce(&mut Claim) -> T) -> T {
+        let Record::Claim(mut claim) = self.rig.row(key).into_record() else {
+            panic!("a claim")
+        };
+        let value = change(&mut claim);
+        self.rig.put(Record::Claim(claim));
+        value
+    }
+
+    pub fn about(&self, subject: SubjectId, sources: &[&str], limit: usize) -> GatherQuery {
+        let sources = sources.iter().map(|source| name(source)).collect();
+        GatherQuery::new(TOKEN, limit, 10_000, sources, None, Some(subject)).unwrap()
+    }
+}
+
+pub fn subject() -> SubjectId {
+    SubjectId::mint(Timestamp::from_millis(START), 900_001).unwrap()
+}
+
+pub fn record_item((key, version): &(Key, u64), text: &str) -> Item {
+    Item::Record {
+        key: key.clone(),
+        version: *version,
+        statement: Statement::new(text).unwrap(),
+        deadline: Timestamp::from_millis(START + 10_000),
     }
 }
