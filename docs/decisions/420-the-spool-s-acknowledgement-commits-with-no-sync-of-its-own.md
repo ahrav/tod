@@ -175,9 +175,10 @@ device's log, and a power loss then loses an accepted delivery.
   and restoring the busy timeout also fails, truncation reports the checkpoint's step and code; the threshold
   call returns the committed value and closes the handle. Both paths check the statement error for the mark.
   An error of another primary code keeps the road it
-  had at each place. A lowered acknowledgement whose own commit fails and whose set-back fails too answers
-  `Fault::Lowered` and sets no mark; at `NORMAL` that commit's sync covers no frame of an earlier commit, since
-  the engine syncs a restarted log's header alone and restarts only a log that a checkpoint copied whole.
+  had at each place. A lowered acknowledgement whose own commit answers that error and whose set-back fails too
+  answers `Fault::Lowered`, which wraps the commit's fault: `run` reads the fault that `Fault::Lowered` wraps at
+  the place where it reads its answer's own fault, so that commit's error marks the file as well, and a refusal
+  or a full log that `Fault::Lowered` wraps sets no mark.
 - *What a handle does that reads the mark.* `lock`, which every call and `is_dead` take, reads the mark at the
   call's entry, and a write reads it again inside the gate ahead of its transaction, where `begin` answers
   `Fault::Closed`. Either road empties the handle's slot. The connection is one of the sole mode, whose `HOLD` (the
@@ -417,6 +418,20 @@ With no lowered commit on the file, an append's threshold checkpoint fails and t
 timeout is denied: the append answers its position, the handle reads closed, the busy timeout was read three
 times, and the second handle appends. Under the plant the handle stays open.
 
+*The hosted reviewer's thread.* The hosted reviewer of pull request 422 found that a commit's I/O error which
+`Fault::Lowered` wraps set no mark: that handle closed, and every other handle of the file went on writing. The
+lead ruled the finding right, and `run` now reads the wrapped fault where it sets the mark. One more case of
+`unsynced.rs`, which now holds thirty-six, red once on the head before the change:
+`a_lowered_ack_whose_commit_meets_an_io_error_and_whose_set_back_fails_marks_the_file`. A sole owner's handle
+acknowledges beside a joined handle, with the set-back denied by the authorizer. In its first row the
+acknowledgement's `COMMIT` answers `SQLITE_IOERR_DELETE_NOENT` (5898): the acknowledgement also writes a database
+that the test attached in the rollback journal mode, whose journal the test's commit hook removes. The
+acknowledgement answers `OutcomeUnknown`, its handle is closed, the file's `faulted` reads `true`, and the joined
+handle's next append answers `Unavailable` and stores nothing. In two more rows `Fault::Lowered` wraps a refusal
+and a full log: the file stays unmarked and the joined handle appends. Before the change the first row read the
+file unmarked, and the joined handle's append answered its position. With the mark set for every wrapped fault
+the second row is red, and with it set for a wrapped full log alone the third.
+
 *The landed cases of the package `tod`.* With the service's three sites in the sole mode, nineteen landed cases
 turned red, each by point 2 or point 5. The lead ruled that they move, as a closed list, and said that the
 panel's seats had not seen them by name. Seven cases of `endpoints.rs` read what they need through the health
@@ -545,7 +560,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the thirty-five cases passing and the trace below repeated.
+A change of the engine's version lands only with the thirty-six cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
@@ -581,9 +596,11 @@ acknowledgement and six where its handle has synced and `ack` reads the mode, an
 of `begin`; the cost of those takes is unmeasured. The
 planted commit of the eighth condition's cases runs in the place of `COMMIT` and writes no frame; a real failed
 sync at commit leaves the append's frames in the held log, where the next first open recovers them, so an append
-that answered `OutcomeUnknown` can then read as stored. `commit_sql` reaches `append` alone, so no case fails an
-acknowledgement's own commit with the I/O error: neither the mark behind it, nor the failed set-back behind it
-(`Fault::Lowered`, no mark), nor an acknowledgement at `FULL` beside a peer's lowered commit. E holds that a repeat runs no
+that answered `OutcomeUnknown` can then read as stored. `commit_sql` reaches `append` alone, so one case fails an
+acknowledgement's own commit with an I/O error, through a database that it attaches, and holds the failed
+set-back behind it (`Fault::Lowered`, the mark set); that commit's frames stand in the spool's log. No case
+holds the mark behind such a commit where the set-back passes, nor an acknowledgement at `FULL` beside a peer's
+lowered commit. E holds that a repeat runs no
 statement on the level and that a repeat or a refusal leaves a handle unsynced, F that the set-back stands ahead
 of the truncating checkpoint, G the answer of a lowering that an authorizer denies, with the set-back behind it
 and the handle closed, and H that a reading of the acknowledged position, a read, an append refused for its

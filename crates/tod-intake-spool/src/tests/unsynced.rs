@@ -1881,6 +1881,95 @@ fn a_commit_that_passes_behind_the_mark_leaves_the_mark_standing() {
     case.remove();
 }
 
+/// An acknowledgement on the handle's connection that updates `source` also writes the database attached at
+/// `beside`. The commit hook unlinks that database's rollback journal, so SQLite's delete of the journal reports
+/// `SQLITE_IOERR_DELETE_NOENT` (5898) at `COMMIT`.
+fn failing_commit(handle: &IntakeSpool, beside: &Path) {
+    let journal = sidecar(beside, "-journal");
+    let mut kept = handle.lock();
+    let connection = kept.as_mut().expect("a live connection");
+    let attached = beside.to_str().expect("a UTF-8 path");
+    rusqlite::Connection::open(beside)
+        .and_then(|made| made.execute_batch("CREATE TABLE fault (at INTEGER)"))
+        .expect("make a database in the rollback journal mode");
+    connection
+        .execute("ATTACH DATABASE ?1 AS beside", [attached])
+        .expect("attach the database");
+    connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fault AFTER UPDATE ON source BEGIN INSERT INTO fault VALUES (1); END",
+        )
+        .expect("make the trigger that writes the attached table");
+    connection
+        .commit_hook(Some(move || std::fs::remove_file(&journal).is_err()))
+        .expect("install the commit hook");
+}
+
+#[test]
+fn a_lowered_ack_whose_commit_meets_an_io_error_and_whose_set_back_fails_marks_the_file() {
+    let name = source("producer");
+    let lost = "commit the write failed with code 5898";
+    let rows = [
+        (
+            "wrapped-commit",
+            MAX_FRAMES,
+            BASE + 2,
+            PortError::new(PortErrorKind::OutcomeUnknown, lost),
+            COMMIT,
+            (true, closed(), positions(BASE + 2, BASE + 2)),
+        ),
+        (
+            "wrapped-refusal",
+            MAX_FRAMES,
+            BASE + 3,
+            PortError::new(PortErrorKind::Refused, PAST),
+            ROLLBACK,
+            (false, Ok(at(BASE + 3)), positions(BASE + 3, BASE + 1)),
+        ),
+        (
+            "wrapped-full-log",
+            0,
+            BASE + 2,
+            PortError::new(PortErrorKind::Unavailable, LOG_FULL),
+            ROLLBACK,
+            (false, Ok(at(BASE + 3)), positions(BASE + 3, BASE + 1)),
+        ),
+    ];
+    for (row, frames, through, answer, end, behind) in rows {
+        let mut case = case(row);
+        let (dir, created) = spool(&mut case);
+        drop(created);
+        let (mut owner, levels) = levels(&dir, None);
+        let joined = IntakeSpool::open_sole(&dir).expect("a second handle joins the sole owner");
+        lower(&owner);
+        owner.frames = frames;
+        failing_commit(&owner, &case.database(case.path().join("beside.db")));
+        levels.take();
+        *levels.armed.lock().expect("the arming's lock") = Some((SET, Authorization::Deny));
+        assert_eq!(
+            (
+                owner.ack(&name, at(through)),
+                levels.take(),
+                owner.is_dead()
+            ),
+            (Err(answer), texts([LOWER, BEGIN, end, SET]), true),
+            "{row}: the answer of the acknowledgement's body, its statements up to the denied set-back, and the \
+             acknowledging handle closed"
+        );
+        assert_eq!(
+            (
+                file_faulted(&dir),
+                joined.append(&name, &arrival("c")),
+                stored(&dir)
+            ),
+            behind,
+            "{row}: the file's mark, the joined handle's next append, and the stored positions behind it"
+        );
+        drop((owner, joined));
+        case.remove();
+    }
+}
+
 const JOINED: &str = "TOD_SPOOL_SOLE_JOINED_HANDLE";
 const JOINED_CASE: &str = "tests::unsynced::another_process_stays_refused_while_a_joined_handle_outlives_the_handle_that_took_the_lock";
 

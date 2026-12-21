@@ -1071,7 +1071,13 @@ impl IntakeSpool {
                 }
             };
         }
-        if let Err(Fault::Commit(error) | Fault::Engine("truncate the log", error)) = &answer {
+        // When restoring `FULL` fails, `Fault::Lowered(Some(wrapped), _)` preserves the fault from `ack`'s `body`
+        // for file marking.
+        let met = match &answer {
+            Err(Fault::Lowered(Some(wrapped), _)) => Some(&**wrapped),
+            answer => answer.as_ref().err(),
+        };
+        if let Some(Fault::Commit(error) | Fault::Engine("truncate the log", error)) = met {
             connection.file(|entry| entry.meets(error));
         }
         match answer {
