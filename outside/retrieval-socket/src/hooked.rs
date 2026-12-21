@@ -29,6 +29,11 @@ impl Hooked {
         self.reads.load(Ordering::SeqCst)
     }
 
+    pub fn cancel(&self) {
+        let mut hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+        hooks.clear();
+    }
+
     /// `ahead` measures `read` from the counter at registration. An offset of 0 targets the next call to
     /// increment the counter.
     pub fn ahead(&self, read: usize, hook: impl FnOnce() + Send + 'static) {
