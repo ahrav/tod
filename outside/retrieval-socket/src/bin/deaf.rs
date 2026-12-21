@@ -44,12 +44,15 @@ fn main() {
                 return;
             }
         }
+        drop(scene);
+        let _ = row.send((u64::MAX, (String::new(), 1), 0));
     });
     println!("call\tms\tthreads\tresult\tdeadline {deadline} margin {margin}");
     let bound = Duration::from_millis(deadline + margin + 3_000);
     let (mut last, mut slow, mut heard, mut returned) = (0, 0_u64, false, 0);
     loop {
         match rows.recv_timeout(bound) {
+            Ok((u64::MAX, ..)) => break,
             Ok((_, (_, 0), _)) => {}
             Ok((call, (told, micros), count)) => {
                 let ms = micros as f64 / 1000.0;
@@ -74,9 +77,6 @@ fn main() {
                         "the relay reads again behind call {call}; threads behind one second: {}",
                         threads()
                     );
-                }
-                if call >= calls + 3 {
-                    break;
                 }
             }
             Err(_) if !heard => {
