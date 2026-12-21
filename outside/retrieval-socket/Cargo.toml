@@ -1,0 +1,21 @@
+[package]
+name = "retrieval-socket"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The adapter of the crate retrieval-port over a Unix socket, its provider as a program of its own with controls for a transport's faults, and the kernel's gather over both in real time."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "tool"
+
+[dependencies]
+retrieval-port = { path = "../retrieval-port" }
+tod-core = { path = "../../crates/tod-core" }
+# The feature compiles the kernel's retrieval consumer in, which this crate calls.
+tod-kernel = { path = "../../crates/tod-kernel", features = ["retrieval"] }
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+
+[profile.dev]
+opt-level = 1

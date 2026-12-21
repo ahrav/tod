@@ -1,0 +1,94 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use retrieval_port::adapter::Wired;
+use retrieval_port::flaw::Flaw;
+use tod_core::identity::Identity;
+use tod_core::ports::retrieval::{
+    Content, Entry, MemoryKey, Provenance, Retrieval, Revision, SourceName, Staging,
+};
+use tod_kernel::{GatherQuery, Gathered, KernelError, Retriever};
+use tod_store_sqlite::SqliteStore;
+
+use crate::desk::{Desk, list, wall, words};
+use crate::link::{Mend, Reading, Socket, Wait};
+use crate::remote::Remote;
+
+pub struct Scene {
+    pub remote: Remote,
+    pub desk: Desk,
+    pub retriever: Retriever,
+}
+
+pub fn told(result: &Result<Gathered, KernelError>) -> String {
+    let listed = |items: &[tod_kernel::Item]| {
+        let named = |item: &tod_kernel::Item| {
+            let (source, key) = (item.source.as_str(), item.key.as_str());
+            format!("{source}:{key}@{}", item.revision.as_str())
+        };
+        items.iter().map(named).collect::<Vec<_>>().join(",")
+    };
+    match result {
+        Ok(Gathered::Whole { items, more }) => format!("whole [{}] more={more}", listed(items)),
+        Ok(Gathered::Partial { items, more, gaps }) => {
+            format!(
+                "partial [{}] more={more} gaps: {}",
+                listed(items),
+                words(gaps)
+            )
+        }
+        Err(error) => format!("error {error:?}"),
+    }
+}
+
+pub fn query(text: &str, limit: usize, deadline_ms: u64, sources: &[&str]) -> GatherQuery {
+    let named = |name: &&str| SourceName::new(name).expect("a source name");
+    let sources = sources.iter().map(named).collect();
+    GatherQuery::new(text, limit, deadline_ms, sources, None).expect("a query of the kernel's form")
+}
+
+impl Scene {
+    /// The SQLite store uses `wall`; the socket uses the caller's `clock`.
+    pub fn new(
+        program: &Path,
+        dir: &Path,
+        people: &[Identity],
+        clock: Reading,
+        wait: Wait,
+        mend: Mend,
+    ) -> Self {
+        let remote = Remote::start(program, dir);
+        let store = SqliteStore::create(&dir.join("store"), Arc::new(wall));
+        let store = Arc::new(store.expect("the directory takes a store"));
+        let desk = Desk::new(Some(store), people);
+        let socket = Socket::new(remote.data(), clock, wait, mend);
+        let port: Arc<dyn Retrieval> = Arc::new(Wired::new(socket, Flaw::None));
+        let retriever = Retriever::new(Some(port), list());
+        retriever.enable();
+        Self {
+            remote,
+            desk,
+            retriever,
+        }
+    }
+
+    pub fn record(&self, seat: usize, source: &str, key: &str, text: &str) -> Option<Revision> {
+        let identity = self.desk.seats[seat].identity;
+        let entry = Entry {
+            workspace: identity.workspace(),
+            source: SourceName::new(source).expect("a source name"),
+            key: MemoryKey::new(key).expect("a key"),
+            content: Content::new(text.as_bytes().to_vec()),
+            readers: [identity.principal()].into(),
+            provenance: Provenance::new("session=socket").expect("a provenance"),
+        };
+        self.remote.lay(&Staging::Record(entry))
+    }
+
+    pub fn timed(&mut self, seat: usize, query: &GatherQuery) -> (String, u128) {
+        let began = Instant::now();
+        let result = self.desk.gather(&self.retriever, seat, query);
+        (told(&result), began.elapsed().as_micros())
+    }
+}
