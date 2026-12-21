@@ -1645,5 +1645,10 @@ fn an_off_state_answers_ahead_of_the_rows_of_the_identity() {
             "wired {wired}: the same fault ends a call that reads the identity"
         );
         assert_eq!(world.store.ran().read_faults, 1, "wired {wired}");
+        assert_eq!(
+            world.logged(),
+            Vec::<&str>::new(),
+            "wired {wired}: no request leaves"
+        );
     }
 }
