@@ -113,6 +113,25 @@ and writes nothing again (`empty_log`); the service's set-up finds the index a r
 `crates/tod/tests/serve_parts.rs` and the three `remove_file` lines that issue 420 added there hold with no line
 changed, since the index stands.
 
+One wrong read by the engine, the log's header read wrong once at a start with the files as written, is a stated
+limit, and on the default branch since issue 420 landed a log stands behind every sole owner's clean close, so
+that limit is met at every start of the service and not only behind a kill; the outside store seat read its end
+there as silent, a start that reads healthy while 10 of 10 arrivals that were answered `Ok` have no event. This
+change closes that place and leaves the fault: a log with frames still stands behind a kill, behind a file that
+holds the mark and behind a close whose handle had closed on an error, so the limit of one wrong read at a start
+has those places. The seat read a second end of that wrong read on the default branch: where arrivals came through
+the front and were handled, the start behind a clean stop leaves the stored cursor past the emptied spool, and
+that start and every later one end unhealthy; with this change no log stands behind a clean stop, and the row
+loses nothing, 0 of 90.
+
+The emptying close is the drop of the spool's last handle, and the service reaches that drop where its loop
+returns, at the host's wait that answers `Woke::Done`. No production code builds that answer today, and no handler
+of a signal stands in the service's crate or in the host's, so a stop of the unit by its stop signal is a kill and
+leaves the log as a kill does: the seat read status 143 and a log of 383,192 to 494,432 bytes on this change's
+draft, as on the default branch. The ticket that gives the service a clean stop, a ticket of its own ahead of the
+first deployment, is what brings this change's gain to a deployment. The figures of these two paragraphs are the
+seat's rows as the lead read them; no step of this ticket ran them.
+
 ## The landed cases that turn
 
 Six landed places move, each to an exact equality. `EMPTY` is `(Some(Log(Vec::new())), Some(0))`, the reading of
@@ -375,3 +394,7 @@ head" of issue 420's entry. The burst bench's `drive` reads the span's clock whi
 - No case of the repository reads a mark that another thread sets between `lock`'s read of the mark and the
   step's read of `entry.faulted`. The two reads differ in that window alone, and a case of it needs two threads at
   a lock in real time.
+  In that window the step's read alone keeps the truncating checkpoint off a marked file. A row of the outside
+  measurement, pending at this commit, holds it: rounds of a drop beside a thread whose call marks the file, with
+  the count of closes that emptied a marked file's log, on the code as built and on a copy with the step's read
+  left out.
