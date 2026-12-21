@@ -105,5 +105,5 @@ fn the_three_checks_answer_ok_on_a_whole_store() {
     harness(&["root", text(&root)]);
     assert_eq!(answer(&root, "quick"), "ok");
     assert_eq!(answer(&root, "integrity"), "ok");
-    assert_eq!(answer(&root, "counts"), "ok, 12 indexes");
+    assert_eq!(answer(&root, "counts"), "ok, 13 indexes");
 }
