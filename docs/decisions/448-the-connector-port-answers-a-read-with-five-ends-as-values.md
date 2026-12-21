@@ -143,7 +143,7 @@ choices that section 2.4 of the companion leaves to this ticket:
 - Under `Denied` and `Down` every read answers `Denied` and `Unavailable`, with the reference and the time.
 - Every read enters the log in call order, with its resource and its window, under each fault too.
 
-## The suite and its seven controls
+## The suite and its fourteen controls
 
 `conformance(connector, stage, run)` stands in the port's file with no `cfg`. `stage` takes one `Stage`: a point (a
 resource, a time and bytes), a clock time, or a fault. `run` varies the suite's resource texts and its token.
@@ -170,16 +170,20 @@ every adapter: a part holds the points inside its stated window alone.
 This entry adds to "A wrong adapter controls each of fourteen port suites"
 (`117-a-wrong-adapter-controls-each-of-fourteen-port-suites.md`): fifteen port suites now hold a control. That entry
 leaves a control for each further rule of a suite as later work, and this suite is the first to hold one for each
-end. Seven wrong adapters stand in `crates/tod-core/tests/conformance_controls.rs` under
+end. Fourteen wrong adapters stand in `crates/tod-core/tests/conformance_controls.rs` under
 `conformance::connector::suite_refuses_`, each the scripted connector behind one wrapper whose `read` returns an
 answer of the public constructors, or reads the inner connector with a request changed, and each a plain test
-through `refuses`: an empty result given as an outage (S2), the window ignored (S3, the stated window), a part
-given as whole (S4), a part that holds points outside its window (S4's second assertion, through the inner
-connector's content for the whole resource), a lag left unstated (S5), a denial given as empty (S6) and an outage
-given as empty (S7). The part that holds points outside its window stands by the lead's ruling on S4's second
+through `refuses`, named here with the assertion it fails first: a held resource read as empty (S1), an empty
+result given as an outage (S2), an empty whole answer without its window (S2), the window ignored (S3, the stated
+window), a read one millisecond past the window asked (S3's second assertion), a part given as whole (S4, the
+cover), a part that states a window outside the one asked (S4, the stated window), a part that holds points outside
+its window (S4's second assertion, through the inner connector's content for the whole resource), a lag left
+unstated (S5), a lag that ignores the window (S5's second assertion), a denial given as empty (S6), an outage given
+as empty (S7), a part stated at time 0 (S8's first assertion) and a revision that holds the suite's token (S8's
+second). The part that holds points outside its window stands by the lead's ruling on S4's second
 assertion, which this suite adds beyond the ticket: the ruling admitted that assertion on the condition that a
-wrong adapter fails it. Five assertions hold no wrong adapter that fails them first, as the ticket leaves them:
-S1, the second assertions of S3 and S5, and S8's two; the case `in_memory` runs them over the scripted connector.
+wrong adapter fails it. Each of the 13 listed assertions of S1 to S8, with the cover and the stated window of S4's
+first sentence listed apart, has a wrong adapter that fails it first.
 
 ## The count of ports
 
