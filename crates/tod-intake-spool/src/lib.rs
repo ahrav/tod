@@ -297,7 +297,6 @@ impl std::fmt::Debug for IntakeSpool {
 
 impl Drop for IntakeSpool {
     fn drop(&mut self) {
-        let me = std::thread::current().id();
         let mut slot = self.lock();
         let Some(connection) = slot.as_mut() else {
             return;
@@ -312,7 +311,7 @@ impl Drop for IntakeSpool {
             let last =
                 sole && entry.closing == entry.shares && !entry.faulted && entry.gate.is_none();
             if last {
-                entry.gate = Some(me);
+                entry.gate = Some(std::thread::current().id());
             }
             (sole, last)
         });

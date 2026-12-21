@@ -34,11 +34,11 @@ All of it stands in `crates/tod-intake-spool/src/lib.rs`: one `impl Drop for Int
   `run` gives them; `Held` and `Complete` are dropped. A `Gate` value, built only where the step took the gate,
   releases it at the end of the drop's body. Then the fields drop: the connection closes with `HOLD` set, and the
   `Share` behind it.
-- The drop takes both locks through `PoisonError::into_inner`, waits on no lock of another thread, and holds the
+- The drop takes both locks through `PoisonError::into_inner`, takes the `INDEXES` mutex for single steps and the gate only where it is free, and holds the
   `INDEXES` mutex across no statement and no drop of a `Share`. `HOLD` stays set on every connection of a sole
   entry for its life, as issue 420 set it.
 
-The production change is 40 lines added and 2 removed, rustdoc among them; the bound of the ticket is 80.
+The production change is 39 lines added and 2 removed, rustdoc among them; the bound of the ticket is 80.
 
 ## What the close reads
 
@@ -82,7 +82,7 @@ frame and synced the main file; only the log's bytes are sure to stand.
 
 ## The wait
 
-The drop waits for no lock and runs at most one checkpoint, which answers `Held` at the engine's first busy call. Its
+The drop waits on no gate and on no lock that another thread holds across a statement, and runs at most one checkpoint, which answers `Held` at the engine's first busy call. Its
 time is the copy of the frames in the log at the close, a count with no bound short of `MAX_FRAMES`: the log stands
 near the threshold of 1,000 frames while threshold checkpoints pass and grows while one is held. A close that the
 service unit's kill cuts, by its manager's default of 90 s behind the stop signal, is the table's last row: the log's
@@ -145,7 +145,7 @@ In `crates/tod-intake-spool/src/tests/unsynced.rs`:
   its own close held, stands in a read transaction at the log's end, and the handle's busy timeout is 3,600 s. The
   log keeps its bytes and the index counts each of its frames copied; behind the reader's close the next first open
   empties the log and reads every delivery and the acknowledged position.
-- The case `a_lowered_ack_whose_commit_meets_an_io_error_and_whose_set_back_fails_marks_the_file` gains a row,
+- The case `a_lowered_ack_whose_commit_meets_an_io_error_and_whose_set_back_fails_marks_the_file` gains a row behind its loop,
   `wrapped-truncation`: `run` meets the truncating checkpoint's I/O error wrapped in a failed set-back and marks the
   file by the arm that marks a wrapped commit. The road through `ack` hands `run` a wrapped full log alone, since
   `run` runs its truncating checkpoint on an unwrapped full log, so the row hands `run` the wrapped fault itself.
@@ -153,7 +153,7 @@ In `crates/tod-intake-spool/src/tests/unsynced.rs`:
 ## What a caller sees
 
 - Behind the drop of the last live handle of a file opened through `open_sole`, with no reader holding the
-  checkpoint back, no write, checkpoint or open of the file in flight and no mark, `spool.db-wal` stands at 0 bytes
+  checkpoint back, no write, checkpoint or open of the file in flight, no mark and no failed checkpoint, `spool.db-wal` stands at 0 bytes
   beside `spool.db-shm`, and every page stands in `spool.db`. The next first open reads and writes no byte of the
   log.
 - That drop takes the time of one truncating checkpoint over the frames in the log.
@@ -226,25 +226,17 @@ The last sentence holds for a log with frames.
 
 Lines 381, 382 and 384, rows of the table of landed cases under "The sole owner's mode":
 
-> `the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_next_first_open`: the last close
-> leaves the log's bytes and the index's count of copied frames; the next first open, by `open` and by
-> `open_sole`, reads and writes the log's header and frames once and empties the log, and reads the last position,
-> the acknowledged position and the two deliveries above it
-
-> `a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_the_drops`: of two sole handles the
-> one that made no acknowledgement closes with the log kept, in both orders of the drops, with the peer's first
-> lowered acknowledgement behind its last call; a sole owner that made none leaves its log
-
-> `a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused`: a
-> handle that `open` returns beside a sole entry lowers its acknowledgement and its close, the file's last, leaves
-> the log; the sole open's road with its retry declined answers the held live lock beside a shared handle of the
-> process; on a spool without its lock file a second open of either mode answers it too
+> | Case | What it holds | Its red run |
+> |---|---|---|
+> | `the_last_close_of_a_sole_handle_behind_a_lowered_ack_leaves_the_log_to_the_next_first_open` | the last close leaves the log's bytes and the index's count of copied frames; the next first open, by `open` and by `open_sole`, reads and writes the log's header and frames once and empties the log, and reads the last position, the acknowledged position and the two deliveries above it | `admit_as` releases `HOLD` in the sole mode: the log and the index are gone behind the close |
+> | `a_sole_handle_that_made_no_ack_closes_with_the_log_kept_in_either_order_of_the_drops` | of two sole handles the one that made no acknowledgement closes with the log kept, in both orders of the drops, with the peer's first lowered acknowledgement behind its last call; a sole owner that made none leaves its log | the close decides its hold from the entry's mark, as `shut` did: behind the second drop the log and the index are gone |
+> | `a_plain_open_beside_a_sole_entry_joins_in_the_sole_mode_and_a_sole_open_beside_a_shared_handle_is_refused` | a handle that `open` returns beside a sole entry lowers its acknowledgement and its close, the file's last, leaves the log; the sole open's road with its retry declined answers the held live lock beside a shared handle of the process; on a spool without its lock file a second open of either mode answers it too | none shown |
 
 Now the first case, renamed as L1 names it, reads `EMPTY` behind the last close, and the next first open, by either
 road, reads and writes no byte of the log and reads the same positions and deliveries. The second, renamed as L2
 names it, reads the log as it stood behind the first drop and `EMPTY` behind the second, in both orders, and
 `EMPTY` behind a sole owner that made no acknowledgement. The third reads `EMPTY` behind the joined handle's close,
-the file's last, and its other two reads stand.
+the file's last, and its other two reads stand. The red run of each of the first two rows stays red at the head: a plant that lets the engine checkpoint at the close removes the log and the index, which `EMPTY` does not read.
 
 Lines 582 to 583, under "What no case observes":
 

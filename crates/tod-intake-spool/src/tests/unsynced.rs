@@ -1632,8 +1632,11 @@ fn the_later_of_two_sole_drops_and_a_sole_owner_with_no_ack_each_empty_the_log()
         let between = kept_log(&dir);
         drop(last);
         assert_eq!(
-            [between, kept_log(&dir)],
-            [stood, EMPTY],
+            (
+                stood.0.as_ref().is_some_and(|log| !log.0.is_empty()),
+                [between, kept_log(&dir)]
+            ),
+            (true, [stood, EMPTY]),
             "{row}: behind the first drop the log's bytes and the index's count of copied frames stand, and the \
              second drop, the file's last, empties the log"
         );

@@ -5468,7 +5468,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(
             (newer != older, logged.ok()),
             (true, Some(false)),
-            "the kept main file differs from the newer life's, whose log stands at 0 bytes"
+            "the kept main file differs from the newer life's, whose log holds no frame"
         );
         std::fs::write(&main, &older).expect("the older main file is laid beside the newer log");
         let (stood, at) = (cursor.get(), cursor.get() - 1);
