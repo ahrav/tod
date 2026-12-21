@@ -1,4 +1,5 @@
 pub mod control;
+pub mod counted;
 pub mod desk;
 pub mod factory;
 pub mod kept;

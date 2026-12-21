@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
@@ -7,6 +8,7 @@ use retrieval_port::adapter::Wired;
 use retrieval_port::flaw::Flaw;
 use retrieval_port::frames::FIND;
 use retrieval_port::seeded::principals;
+use retrieval_socket::counted::Counted;
 use retrieval_socket::desk::{Desk, list, wall};
 use retrieval_socket::link::{Mend, Socket, Wait};
 use retrieval_socket::remote::Remote;
@@ -30,7 +32,13 @@ fn main() {
     let program = std::env::current_exe().expect("the program's path");
     let remote = Remote::start(&program.with_file_name("provider"), &dir);
     let socket = Socket::new(remote.data(), Arc::new(wall), Wait::Clock, Mend::Fresh);
+    let mut counted = None;
     let port: Arc<dyn Retrieval> = match mode.as_str() {
+        "counted" => {
+            let wired = Arc::new(Wired::new(Counted::new(socket), Flaw::None));
+            counted = Some(wired.clone());
+            wired
+        }
         "turns" => Arc::new(Turns::new(Wired::new(socket, Flaw::None))),
         "routed" => {
             let routed = Routed::new(remote.data(), Arc::new(wall));
@@ -120,7 +128,8 @@ fn main() {
         println!("\tnot whole: {}", odd.join(", "));
     }
     let requests = remote.log().len();
+    let other = counted.map_or(0, |wired| wired.transport.other.load(Ordering::SeqCst));
     println!(
-        "mode {mode}\tdeadline {deadline}\twall ms {took}\trequests at the provider {requests}"
+        "mode {mode}\tdeadline {deadline}\twall ms {took}\trequests at the provider {requests}\tframes read that named another call {other}"
     );
 }
