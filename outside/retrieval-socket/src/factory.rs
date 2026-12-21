@@ -7,7 +7,7 @@ use tod_core::ports::retrieval::{Declined, Factory, Retrieval, Revision, Staging
 use tod_core::records::Timestamp;
 
 use crate::desk::wall;
-use crate::link::{Mend, Socket, Wait};
+use crate::link::{Mend, Reading, Socket, Wait};
 use crate::remote::Remote;
 use crate::served::SILENT;
 
@@ -18,8 +18,12 @@ pub struct Socketed {
 
 impl Socketed {
     pub fn new(program: &Path, dir: &Path) -> Self {
+        Self::with_clock(program, dir, Arc::new(wall))
+    }
+
+    pub fn with_clock(program: &Path, dir: &Path, clock: Reading) -> Self {
         let remote = Remote::start(program, dir);
-        let socket = Socket::new(remote.data(), Arc::new(wall), Wait::Clock, Mend::Fresh);
+        let socket = Socket::new(remote.data(), clock, Wait::Clock, Mend::Fresh);
         Self {
             port: Wired::new(socket, Flaw::None),
             remote,

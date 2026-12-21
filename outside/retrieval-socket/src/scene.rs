@@ -48,6 +48,17 @@ pub fn query(text: &str, limit: usize, deadline_ms: u64, sources: &[&str]) -> Ga
     GatherQuery::new(text, limit, deadline_ms, sources, None).expect("a query of the kernel's form")
 }
 
+pub fn entry(identity: Identity, source: &str, key: &str, text: &str) -> Entry {
+    Entry {
+        workspace: identity.workspace(),
+        source: SourceName::new(source).expect("a source name"),
+        key: MemoryKey::new(key).expect("a key"),
+        content: Content::new(text.as_bytes().to_vec()),
+        readers: [identity.principal()].into(),
+        provenance: Provenance::new("session=socket").expect("a provenance"),
+    }
+}
+
 impl Scene {
     /// The SQLite store uses `wall`; the socket uses the caller's `clock`.
     pub fn new(
@@ -75,15 +86,8 @@ impl Scene {
 
     pub fn record(&self, seat: usize, source: &str, key: &str, text: &str) -> Option<Revision> {
         let identity = self.desk.seats[seat].identity;
-        let entry = Entry {
-            workspace: identity.workspace(),
-            source: SourceName::new(source).expect("a source name"),
-            key: MemoryKey::new(key).expect("a key"),
-            content: Content::new(text.as_bytes().to_vec()),
-            readers: [identity.principal()].into(),
-            provenance: Provenance::new("session=socket").expect("a provenance"),
-        };
-        self.remote.lay(&Staging::Record(entry))
+        self.remote
+            .lay(&Staging::Record(entry(identity, source, key, text)))
     }
 
     pub fn timed(&mut self, seat: usize, query: &GatherQuery) -> (String, u128) {
