@@ -48,11 +48,13 @@ pub enum HostRefusal {
 
 #[derive(Debug)]
 pub enum Reading {
+    /// A check of the host ended the read before the connector call.
     Refused(HostRefusal),
     Answered {
         held: HeldAnswer,
         kept: Option<NoteId>,
-        /// For `Whole(Unstated)`, `withheld` holds the error from `held.bytes(Use::Keep)`.
+        /// For `Whole(Unstated)`, `withheld` holds the error from `held.bytes(Use::Keep)`. For every other cover
+        /// `withheld` is `None`.
         withheld: Option<Withheld>,
     },
 }
