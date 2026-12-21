@@ -209,7 +209,9 @@ the expected table.
   the play did.
 - **L16.** Each control of the case plants its defect at a place the test owns. The row
   `a_grant_that_leaves_before_the_walk_hands_nothing` of the `connectors` target reads a break inside the host's
-  access check at the walk.
+  access check at the walk. The companion's smallest wrong build for RU-2 passes the row `a_kept_notice_is_not_walked`
+  under the built order, where the walk runs only under a `Durable` entry, and the planted change M13, a walk under
+  every declaration, turns it red.
 - **L18.** A denial by the source is seen only at a call: while Tod's grant stands and the connection is `Admitted`, a
   kept answer whose cover holds the question is reused with no call.
 - **L19.** A question that a kernel error ends (a lost lease between two calls, a damaged kept blob, a failed store, a
