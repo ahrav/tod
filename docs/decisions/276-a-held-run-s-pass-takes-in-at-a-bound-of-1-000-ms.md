@@ -51,11 +51,12 @@ added load at one take-in a second for each worker that holds a run.
 
 ## What the bound gives
 
-A delivery appended to a listed source during a held run is stored as an event by the end of the first running pass
-whose reading stands 1,000 ms or more past `taken_at`: within 1,000 ms of store time and one step of the caller
-behind the append. Where a pass ends the run ahead of its take-in (at the deadline, or on a cancel or a lost lease
-that the renewal reports), the next pass seeks and takes in, so the figure is two steps; each pass whose renewal
-the store refused adds one more. A completion or a due deadline of a wait is settled by the same take-in. The
+For a delivery in the source's next page, the first eligible running pass stores the event if intake succeeds.
+That pass starts within 1,000 ms of store time plus one caller step after the append; its port calls still have
+to finish. Deliveries beyond that page wait for later take-ins. Where a pass ends the run ahead of its take-in
+(at the deadline, or on a cancel or a lost lease that the renewal reports), the next pass seeks and takes in, so
+the figure is two steps; each refused renewal adds one more. The same take-in can settle a completion or a due
+wait that its scans reach. The
 cursor's last good check can be older than that, since the passes between two take-ins also count the waking pass;
 the next section gives its bound.
 
@@ -148,8 +149,8 @@ beside it.
 - #82's text: "A waking or running pass never calls it." A running pass calls the take-in at the bound; a waking
   pass still never does.
 - The specification's named limits (#72): "A run sees its own tool result or answer only after it parks or after
-  the caller runs the take-in." Or after a pass of the run takes in: at most 1,000 ms of store time and one step
-  behind the result's arrival.
+  the caller runs the take-in." A running pass can also make the result visible once its take-in stores the delivery
+  and settles the wait. A backlog in either scan can put those operations in different passes.
 - `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`: "A pass reads the store's clock once, at its
   top, and judges the deadline and the renewal by that reading". It judges the take-in's turn by that reading too,
   and a running pass that takes in reads the clock once more behind the take-in to judge the deadline ahead of its
@@ -201,13 +202,13 @@ time lies under the run's lease (limit 2). A pass that takes nothing in makes no
 1. The bound holds for a pass, not for a host: a caller whose step is longer than 1,000 ms takes in once a step at
    most, and not in a waking pass or in a pass that ends the run by its top judgment. At the slowest step the
    specification allows, the cursor's check can be 30,000 ms old and more.
-   In the service of #216 the bound reads 1,000 ms where a wake of the loop follows and the loop's idle period of
-   5,000 ms where none does, since the loop waits for a wake or its idle period behind a quiet pass.
+   In the service of #216 a wake starts a pass. If that pass falls below the bound and returns quiet without moving
+   the cursor, the loop can wait another 5,000 ms for its idle timeout. A wake alone gives no 1,000 ms delivery bound.
 2. A pass that blocks inside one port call, a model call or a dispatch among them, holds the take-in for that call's
    length; a second thread or a second worker covers it. The take-in's own time lies between the pass's judgments
    and its relay, under the run's lease, where before this entry the worker held no run while it took in; one
    take-in is at most one page a source. `taken_at` takes the pass's top reading, so a take-in that lasts 1,000 ms
-   of store time or more is followed by a take-in in each later pass, one a pass.
+   or more satisfies the elapsed-time condition for the next pass. Each pass that takes in sets a new `taken_at`.
 3. One take-in stores at most one page of arrivals a source, so a burst behind a held run drains at one page for
    each bound. The due waits and the walk of open calls drain at one page a take-in too, and a completion search
    that resumes leaves the rest of the due page to a later take-in.

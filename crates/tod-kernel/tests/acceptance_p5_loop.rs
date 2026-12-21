@@ -7374,7 +7374,7 @@ mod acceptance {
             use tod_core::ports::sandbox::COMMAND_V1;
             use tod_core::records::DeliveryKey;
             use tod_core::verbs::ToolRequest;
-            use tod_kernel::{SourceState, SourceStatus};
+            use tod_kernel::SourceState;
 
             const TAKE_IN_MS: u64 = 1_000;
 
@@ -7411,11 +7411,11 @@ mod acceptance {
             fn fresh(fx: &Fixture) {
                 let status = fx.rig.kernel.status().unwrap();
                 let at = status.at.as_millis();
-                let stale = |source: &&SourceStatus| source.state == SourceState::Stale;
-                assert_eq!(
-                    status.sources.iter().filter(stale).count(),
-                    0,
-                    "stale at {at}"
+                let source = status.sources.as_slice();
+                assert!(
+                    matches!(source, [row] if row.source == fx.rig.source
+                        && matches!(row.state, SourceState::Busy | SourceState::Quiet)),
+                    "expected the healthy fixture source at {at}, got {source:?}"
                 );
                 assert!(
                     status.alerts.is_empty(),
@@ -7562,8 +7562,10 @@ mod acceptance {
                 let read = fx.store.clock_reads() - reads;
                 assert_eq!(read, 1, "a pass below the bound reads the clock once");
                 let relayed = |key: &Key| matches!(key, Key::Task(_) | Key::Scope(_));
+                let observed = fx.store.gets();
+                assert_eq!(observed[gets..].len(), 6, "row reads of one relay");
                 assert!(
-                    fx.store.gets()[gets..].iter().all(relayed),
+                    observed[gets..].iter().all(relayed),
                     "a pass below the bound gets the rows of its relayed read alone"
                 );
                 let indexed = (
@@ -7922,13 +7924,27 @@ mod acceptance {
                 fx.at(TAKE_IN_MS + late);
                 assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
                 let event = fx.rig.observer().event_by_delivery(&delivery).unwrap();
-                let lost = event.expect("the completion's event").record().key();
+                let Key::Event(id) = event.expect("the completion's event").record().key() else {
+                    panic!("expected the completion event");
+                };
                 assert_eq!(
                     fx.worker.take_lost(),
-                    [lost],
+                    [Key::Event(id)],
                     "the take-in beside the run lists its lost key"
                 );
                 assert_eq!(fx.worker.take_lost(), [], "the list is read once");
+                assert_eq!(fx.worker.take_in().lost, [Key::Event(id)]);
+                let settled = fx
+                    .rig
+                    .kernel
+                    .settle_wait(awaited, Settlement::Completion(id));
+                assert_eq!(settled, Ok(SettleOutcome::Settled));
+                fx.at(2 * TAKE_IN_MS + late);
+                assert_eq!(turn(fx.did(), RequestKind::Read).refused, None);
+                assert!(
+                    fx.worker.take_lost().is_empty(),
+                    "the next take-in replaces the unread lost key"
+                );
             }
         }
     }
