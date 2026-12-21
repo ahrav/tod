@@ -154,6 +154,11 @@ pub struct Scripted {
 }
 
 impl Scripted {
+    fn clear_faults(&self) {
+        self.provider.clear_faults();
+        self.provider.on_call(Box::new(|| {}));
+    }
+
     pub fn new() -> Self {
         Self::wrapped(|provider, _| provider)
     }
@@ -228,10 +233,7 @@ impl Factory for Scripted {
                     }
                 }));
             }
-            Staging::ClearFaults => {
-                self.provider.clear_faults();
-                self.provider.on_call(Box::new(|| {}));
-            }
+            Staging::ClearFaults => self.clear_faults(),
             Staging::Record(_)
             | Staging::Delete(..)
             | Staging::Hide(..)
@@ -242,5 +244,10 @@ impl Factory for Scripted {
         }
         staged.push((staging.clone(), revision.clone()));
         Ok(revision)
+    }
+
+    fn reset_after_decline(&self) {
+        self.clear_faults();
+        self.provider.set_available(true);
     }
 }
