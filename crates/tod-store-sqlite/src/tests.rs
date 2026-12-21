@@ -10374,7 +10374,8 @@ mod directory_sync {
                 "a readable descriptor over the whole header: a pass, and no sync"
             );
             let mut zeroed = made;
-            zeroed[24..].fill(0);
+            zeroed[24..32].fill(0);
+            assert_eq!(&zeroed[32..], &made[32..], "the frame bytes stay unchanged");
             let mut changed = made;
             changed[24] ^= 1;
             let refusal = Err(OpenError::Failed {
