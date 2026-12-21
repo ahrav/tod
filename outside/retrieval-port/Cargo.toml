@@ -28,3 +28,7 @@ opt-level = 1
 [[bin]]
 name = "verdicts"
 required-features = ["mutants"]
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]

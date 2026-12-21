@@ -81,8 +81,10 @@ impl Provider {
                 Some(PART) if !self.is(Flaw::APartIsHandedOnAsTheWhole) => 1,
                 _ => 0,
             };
+            let stated = fault == Some(LAG) && !self.is(Flaw::ALagOfTheCandidatesIsNotStated);
+            let (fresh, view) = if stated { (1, "t0") } else { (2, "") };
             if !self.is(Flaw::TheCoverOfTheCandidatesIsLeftOut) {
-                covers.push(("tod".to_owned(), word, 2, String::new()));
+                covers.push(("tod".to_owned(), word, fresh, view.to_owned()));
             }
         }
         for source in &sources {

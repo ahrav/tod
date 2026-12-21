@@ -8,6 +8,7 @@ use tod_core::records::Timestamp;
 
 use crate::adapter::{Transport, Wired};
 use crate::flaw::Flaw;
+use crate::frames::BIND;
 use crate::provider::{DOWN, LAG, PART, Provider};
 
 pub struct Wire {
@@ -19,6 +20,7 @@ pub struct Wire {
     pub replies: Mutex<Vec<Vec<u8>>>,
     pub hold: AtomicBool,
     pub cut: AtomicBool,
+    pub swap: Mutex<Option<Vec<u8>>>,
 }
 
 impl Wire {
@@ -32,6 +34,7 @@ impl Wire {
             replies: Mutex::default(),
             hold: AtomicBool::new(false),
             cut: AtomicBool::new(false),
+            swap: Mutex::default(),
         })
     }
 
@@ -46,7 +49,16 @@ impl Transport for Arc<Wire> {
             return false;
         }
         let now = self.clock.now().as_millis();
-        let reply = self.provider().serve(&frame, now);
+        let mut reply = self.provider().serve(&frame, now);
+        let mut swap = self.swap.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(BIND), Some(id), true) =
+            (frame.first().copied(), frame.get(1..17), swap.is_some())
+        {
+            reply = swap.take();
+            if let Some(head) = reply.as_mut().and_then(|reply| reply.get_mut(1..17)) {
+                head.copy_from_slice(id);
+            }
+        }
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         inbox.extend(
             self.ahead

@@ -6,7 +6,6 @@ use tod_core::ports::retrieval::{BindAnswer, Factory, FindAnswer, Hit, ReadAnswe
 const USER: u128 = 0x00a1_a1a1_a1a1_a1a1_a1a1_a1a1_a1a1_a1a1;
 const HARNESS: u128 = 0x00aa_2222_bbbb_2222_cccc_2222_dddd_2222;
 
-/// The transport delivers, as the reply to the user's Bind, the binding that the provider made for the harness.
 fn a_binding_of_another_party(flaw: Flaw) -> (Made, Result<BindAnswer, String>) {
     let made = Made::new(flaw);
     let (user, harness) = (identity(USER, None), identity(USER, Some(HARNESS)));
@@ -15,13 +14,8 @@ fn a_binding_of_another_party(flaw: Flaw) -> (Made, Result<BindAnswer, String>) 
     let first = made.bind_request(1, harness, &["notes"]);
     made.bound(&first).expect("the harness is bound");
     let second = made.bind_request(2, user, &["notes"]);
-    let mut stray = made.wire.replies.lock().expect("the log")[0].clone();
-    stray[1..17].copy_from_slice(&second.call.id.to_bytes());
-    made.wire
-        .ahead
-        .lock()
-        .expect("the frames ahead")
-        .push(stray);
+    let stray = made.wire.replies.lock().expect("the log")[0].clone();
+    *made.wire.swap.lock().expect("the swapped reply") = Some(stray);
     let reply = made.port().bind(&second);
     let answer = reply
         .accept(&second.call, made.now())

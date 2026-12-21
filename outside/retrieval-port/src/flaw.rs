@@ -39,6 +39,8 @@ flaws! {
     AHiddenMatchTurnsTheOrder => "C15",
     AHitIsGivenTwice => "the suite's rule on distinct hits",
     AKeyIsComparedWithoutItsCase => "the values: byte for byte",
+    ALagOfTheCandidatesIsNotStated => "faults: a source control takes the candidates' source tod as any other",
+    ALagCountsAWriteToAHiddenKey => "faults: a write that changes nothing the principal reads moves neither the state nor the view",
     ALagIsNotStated => "C13",
     ALagServesAKeyTheViewHides => "C10; states: lag_stated",
     APartIsHandedOnAsTheWhole => "C13",

@@ -16,13 +16,13 @@ impl Provider {
     }
 
     pub fn hide(&mut self, workspace: Id, principal: Id, source: &str, key: &str) {
-        let hidden = (
-            self.place(workspace),
-            principal,
-            source.to_owned(),
-            key.to_owned(),
-        );
-        self.hidden.insert(hidden);
+        let place = self.place(workspace);
+        let at = self
+            .logs
+            .get(&(place, source.to_owned()))
+            .map_or(0, Vec::len);
+        let hidden = (place, principal, source.to_owned(), key.to_owned());
+        self.hidden.entry(hidden).or_insert(at);
     }
 
     pub fn take_source(&mut self, workspace: Id, principal: Id, source: &str) {
@@ -70,7 +70,11 @@ impl Provider {
                 Some(item) => state.insert(key.clone(), item.clone()),
                 None => state.remove(key),
             };
-            if before != reads(state.get(key)) || self.is(Flaw::AViewCountsEveryWrite) {
+            let hidden = (place, principal, source.to_owned(), key.clone());
+            let masked = self.hidden.get(&hidden).is_some_and(|at| index >= *at);
+            let masked = masked && !self.is(Flaw::ALagCountsAWriteToAHiddenKey);
+            let moved = !masked && before != reads(state.get(key));
+            if moved || self.is(Flaw::AViewCountsEveryWrite) {
                 changes += 1;
                 last = Some(index);
             }
@@ -78,7 +82,7 @@ impl Provider {
         let shown = |key: &String, item: &Item| {
             let hidden = (place, principal, source.to_owned(), key.clone());
             let reader = item.readers.contains(&principal);
-            reader && !self.hidden.contains(&hidden)
+            reader && !self.hidden.contains_key(&hidden)
         };
         let mut now = state;
         now.retain(|key, item| shown(key, item));
