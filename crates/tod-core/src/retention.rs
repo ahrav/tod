@@ -352,13 +352,27 @@ mod tests {
                 }
             }
         }
-        connector.fail(Fault::Denied);
-        let denied = Registered::new(connector, Retention::Transient).read(&read);
-        assert_eq!(
-            (denied.bytes(Use::Turn), denied.length()),
-            (None, None),
-            "a denied answer gives no bytes, no Withheld and no length"
-        );
+        let ends = [
+            (Fault::Denied, Cover::Denied),
+            (Fault::Down, Cover::Unavailable),
+        ];
+        for (fault, cover) in ends {
+            connector.fail(fault);
+            for declaration in [
+                Retention::Durable,
+                Retention::ReferenceOnly,
+                Retention::Transient,
+            ] {
+                let held = Registered::new(connector.clone(), declaration).read(&read);
+                for asked in [Use::Keep, Use::Turn] {
+                    assert_eq!(
+                        (held.cover(), held.bytes(asked), held.length()),
+                        (cover, None, None),
+                        "{declaration:?} for {asked:?} under {fault:?}: no bytes, no Withheld and no length"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
