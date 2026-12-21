@@ -46,6 +46,12 @@ and the schema version stands as it was), and an edit of `sqlite_schema` through
 which a caller reaches only by an unsafe function of the engine's binding, since `from_connection` takes the
 connection by value.
 
+The limit, by its condition: a change through the handle's own connection that leaves the data version and the
+schema version at their values passes a commit until the next periodic comparison, at most 1,023 commits. An edit
+of the catalog's text under `writable_schema` is one such change, and a trigger added with the schema cookie
+written back is another. No change by another connection or another process passes a commit, the wrap above
+aside.
+
 The engine's rules under it, read in the bundled `sqlite3.c` of `libsqlite3-sys` 0.40.0 (engine 3.54.1). The
 data version is the pager's count plus the connection's own correction (`sqlite3BtreeGetMeta`, 83227 to 83228).
 The count rises at the connection's own commit (65730), which the correction takes back (77178), and in

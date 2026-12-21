@@ -722,7 +722,9 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
 /// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
-/// in this transaction holds the binary's form level.
+/// in this transaction holds the binary's form level. A schema change made through `connection` that leaves
+/// `DATA_VERSION` and `SCHEMA_VERSION` equal to the pair in `passed` reaches `layout::holds_kept` within
+/// `PASSES + 1` later commits.
 fn judge<'a>(
     connection: &Connection,
     guards: &[Guard],
