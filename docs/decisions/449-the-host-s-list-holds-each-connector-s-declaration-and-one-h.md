@@ -94,7 +94,8 @@ hold, meets the compiler's warning.
 refusal stands inside `Ok`, as `model_call` returns its outcome. `KernelError` keeps its variants. The steps, in order:
 
 1. The lease is judged once, as the read begins, by `Kernel::running`, whose errors pass through as they are: a stale
-   token gives `LeaseLost`.
+   token gives `LeaseLost`. A task row whose `exposed` is false then ends the read in `KernelError::Unavailable`, ahead
+   of the gate read.
 2. The connection's row is read through `Kernel::read`, which judges the task's chain against the row's compartment and
    commits the facts the read owes. Its one denial value, which it also returns for an absent row, maps to
    `HostRefusal::Gate`; every other error passes through unchanged. A record of another kind under the connection's key
@@ -127,8 +128,11 @@ stands: the source read reads a connection row through the gate, puts none, and 
 
 The source read commits no task fact of its own and puts no task row. `Kernel::bind`, the one writer of a new task row
 in the kernel's sources, stores every task it creates with `exposed` set, and the gate's read commits `read_private`
-where the connection's compartment differs from the task's. A task whose lease a host holds therefore holds `exposed`
-before a content leaves the source read, and the comment on `Task` that lists the fact's writers stays true.
+where the connection's compartment differs from the task's. `Kernel::bind`, the one production writer of a new task
+row, stores the row with `exposed` set; the source read checks `exposed` at its entry and refuses a task that lacks it,
+since a valid lease does not show that `bind` made the row, so a content leaves the source read only for a task that
+holds the fact, and the comment on `Task` that lists the fact's writers stays true. The check rests on the standing rule
+that no kernel commit lowers the fact, and it does not guard against a writer that clears the fact behind the check.
 
 ## What a restriction costs
 
