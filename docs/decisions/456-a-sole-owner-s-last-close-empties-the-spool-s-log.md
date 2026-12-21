@@ -10,7 +10,7 @@ with what holds now. The clean close of this entry is the clean close of the las
 the table of close paths below has it.
 
 The last live handle of a sole entry, dropped with a live connection, runs the crate's own truncating checkpoint
-once, inside the file's gate and with no wait, and gives its error to the file's mark. Its connection then closes
+once, taking the file's gate only if it is free, and gives its error to the file's mark. Its connection then closes
 with `HOLD` set, so the engine's own close checkpoint runs on no path. No public item, port, error value, error text
 or statement changes, and the lowered acknowledgement of issue 420 keeps its form.
 
@@ -66,9 +66,11 @@ a holder for the busy timeout". The step reads each once, in the lock that takes
 mark in `lock` can only end the drop with no checkpoint. The step takes a free gate or none, and leaves a gate that
 its own thread holds.
 
-A handle that opens behind that step joins through the entry, which the dropping handle's share keeps. Its commits
-wait in `begin` for the gate, and its own drop behind the gate's release is then the last; dropped sooner, it has
-committed nothing and runs nothing. A handle that joins inside the last handle's connection close counts the closing
+A handle that opens behind that step joins through the entry, which the dropping handle's share keeps. On another
+thread, `begin` waits for the gate up to the busy timeout. On the thread that owns the gate, `begin` admits the
+joined handle immediately: case A commits two appends and an acknowledgement inside the checkpoint callback.
+A joined handle dropped while the gate is held skips its close checkpoint in either case.
+A handle that joins inside the last handle's connection close counts the closing
 handle's flagged share beside its own, so its drop is the last. Lock order, as in `run`: the handle's lock, the
 `INDEXES` mutex for single steps, then the engine's locks inside the gate.
 
@@ -89,8 +91,11 @@ frame and synced the main file; only the log's bytes are sure to stand.
 
 ## The wait
 
-The drop waits on no gate and on no lock that another thread holds across a statement, and runs at most one checkpoint, which answers `Held` at the engine's first busy call. Its
-time is the copy of the frames above the index's copied count, one write for each distinct page they hold, with a
+The drop skips an occupied file gate. It can still wait for the process-wide `INDEXES` mutex: `index_header`
+holds that mutex while it checks, opens and reads an index file. A stalled read for one spool can therefore delay
+the close of another spool before its checkpoint begins. The engine's busy timeout does not bound this wait.
+The drop runs at most one checkpoint, which answers `Held` at the engine's first busy call. Its work includes
+copying the frames above the index's copied count, one write for each distinct page they hold, with a
 sync of the log ahead of the copy and one of the main file behind it. That count has no bound short of
 `MAX_FRAMES`: the log stands near the threshold of 1,000 frames while threshold checkpoints pass and grows while
 one is held. A close that the service unit's kill cuts, by its manager's default of 90 s behind the stop signal, is
@@ -121,7 +126,7 @@ change closes that place and leaves the fault: a log with frames still stands be
 holds the mark and behind a close whose handle had closed on an error, so the limit of one wrong read at a start
 has those places. The seat read a second end of that wrong read on the default branch: where arrivals came through
 the front and were handled, the start behind a clean stop leaves the stored cursor past the emptied spool, and
-that start and every later one end unhealthy; with this change no log stands behind a clean stop, and the row
+that start and every later one end unhealthy; with this change the log stands at zero bytes behind a clean stop, and the row
 loses nothing, 0 of 90.
 
 The emptying close is the drop of the spool's last handle, and the service reaches that drop where its loop
@@ -218,8 +223,8 @@ In `crates/tod-intake-spool/src/tests/unsynced.rs`:
   checkpoint back, no write, checkpoint or open of the file in flight, no mark and no failed checkpoint, `spool.db-wal` stands at 0 bytes
   beside `spool.db-shm`, and every page stands in `spool.db`. The next first open reads and writes no byte of the
   log. That state holds up to the power cut that "Stated limits" names.
-- That drop takes the time of one truncating checkpoint, as "The wait" states it: the copy of the frames above the
-  index's copied count, a count with no bound short of `MAX_FRAMES`.
+- That drop can wait for another spool's index I/O before it runs its truncating checkpoint. The checkpoint copies
+  the frames above the index's copied count, a count with no bound short of `MAX_FRAMES`.
 - A drop whose checkpoint fails with the engine's I/O error beside a lowered commit on the file marks the file while
   its entry lives: a handle that joined through the entry answers the closed handle's text at its next call, and an
   open answers `Failed` at "find the spool's log clear of a failed sync" until the entry leaves.
@@ -374,7 +379,7 @@ head" of issue 420's entry. The burst bench's `drive` reads the span's clock whi
   an open in flight whose share stands, or a failed checkpoint leaves the log's bytes to the next first open. The
   shares of an open in flight are those that an open, a join through the entry and a replacement take ahead of a
   handle. It is the state of issue 420's head, in which nothing is lost with no fault.
-- The drop's time is the copy of the frames above the index's copied count, unbounded short of `MAX_FRAMES`; a kill
+- The drop can wait for `INDEXES`, and its checkpoint copies frames above the index's copied count, unbounded short of `MAX_FRAMES`; a kill
   behind the stop signal leaves the frames for the next first open ahead of the truncation, and an empty log behind
   it.
 - No case of the repository reads a drop under a poisoned lock or inside an unwind; the pre-PR gate reads those
