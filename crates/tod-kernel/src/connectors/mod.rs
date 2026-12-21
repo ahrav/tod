@@ -127,23 +127,15 @@ impl Kernel {
             return Ok((None, withheld));
         };
         let now = self.now()?;
+        let (blobs, records) = (&self.ports.blob_store, &self.ports.record_store);
         let stored = stored_form(held, content);
-        let body = self.ports.blob_store.put(task.compartment, &stored);
-        let mut note = Note::new(
-            id,
-            body.map_err(unavailable)?,
-            task.scope,
-            task.compartment,
-            now,
-        );
+        let body = blobs.put(task.compartment, &stored).map_err(unavailable)?;
+        let mut note = Note::new(id, body, task.scope, task.compartment, now);
         note.sources = vec![Key::Connection(connection.clone())];
         let commit = Transaction::new()
             .fence(lease.task, lease.token)
             .put(Record::Note(note), Expect::Absent);
-        self.ports
-            .record_store
-            .commit(commit)
-            .map_err(commit_error)?;
+        records.commit(commit).map_err(commit_error)?;
         Ok((Some(id), withheld))
     }
 
