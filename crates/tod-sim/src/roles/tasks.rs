@@ -17,13 +17,13 @@ use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, KernelError};
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
-use crate::ports::{Stage, Verb, hold};
+use crate::ports::{Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    step_verb, windowed,
+    sized, step_verb,
 };
 use crate::slot::{Attempt, SlotContext};
 
@@ -337,11 +337,7 @@ impl Host {
             let Err(error) = bound else {
                 return Ok(None);
             };
-            let class = windowed(&error, ctx.window(Stage::Size))?;
-            if error == KernelError::TooLarge {
-                ctx.count(BIND_TOO_LARGE);
-            }
-            Ok(Some(class))
+            Ok(Some(sized(ctx, &error, BIND_TOO_LARGE)?))
         })
     }
 
@@ -678,11 +674,7 @@ impl Run {
             let Some(error) = error else {
                 return Ok(None);
             };
-            let class = windowed(&error, ctx.window(Stage::Size))?;
-            if error == KernelError::TooLarge {
-                ctx.count(MARK_TOO_LARGE);
-            }
-            Ok(Some(class))
+            Ok(Some(sized(ctx, &error, MARK_TOO_LARGE)?))
         })
     }
 
@@ -763,15 +755,17 @@ mod tests {
     use crate::plan_tasks::PlanTask;
     use crate::ports::scripted::{Scripted, Seen};
     use crate::ports::{Grant, Method, Outcome, SlotId};
+    use crate::ports::{Stage, Window};
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::roles::fixture::{
-        another, before_calls, methods_since, past, planned, row_event, starts, step_and_dispatch,
-        step_to,
+        Windowed, another, before_calls, methods_since, past, planned, row_event, starts,
+        step_and_dispatch, step_to,
     };
     use crate::scenarios::tasks::{I2, I2_SHAPE};
     use crate::world::World;
     use crate::world::testing::{A, B, Rig, START, arrival, rig, source, to};
+    use crate::world::testing::{fixture, rig_with};
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
@@ -1477,6 +1471,77 @@ mod tests {
         assert!(bound(&world).is_some());
         assert_eq!(held(&slot), Some(1), "the bind that stores the task");
         rig.engine.release();
+    }
+
+    #[test]
+    fn a_bind_and_a_dispatch_class_a_size_refusal_by_the_size_window_of_their_slot() {
+        let window = |passed, refused| Some(Window { passed, refused });
+        let unclassified = Err((FailureId::UnclassifiedError, "TooLarge".to_owned()));
+        let rows = [
+            (Stage::Size, window(true, false), unclassified, 0),
+            (Stage::Size, window(true, true), Ok(Did::Acted), 1),
+            (Stage::Protected, window(true, false), Ok(Did::Acted), 1),
+        ];
+        let windowed = |stage, held| {
+            let mut laddered = fixture();
+            laddered.ladders = vec![59];
+            let mut rig = rig_with(laddered);
+            rig.shared.engine = Arc::new(Windowed {
+                inner: Arc::clone(&rig.engine),
+                slot: A,
+                window: held,
+                stage,
+            });
+            rig
+        };
+        for (stage, held, answer, counted) in rows {
+            let label = format!("the window {held:?} of {stage:?}");
+            let rig = windowed(stage, held);
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let row = Row::new(delivery(0, 0), RowKind::Effect(destination(0)));
+            let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+            let mut host = Host::new(plan(expected, None));
+            world.push(0, arrival("t0r0"));
+            let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+            let snapshot = world.snapshot();
+            let scope = snapshot.events().next().expect("the stored event").scope;
+            let top = world.ladders()[0][0];
+            move_scope(&slot, scope, |row| row.parent = Some(top));
+            let bound = host.bind(&mut slot);
+            let bound = bound.map_err(|failure| (failure.id, failure.detail));
+            let sized = slot.counters().get(BIND_TOO_LARGE).copied().unwrap_or(0);
+            let read = (bound, sized);
+            assert_eq!(read, (answer.clone(), counted), "a bind under {label}");
+            let snapshot = world.snapshot();
+            let event = snapshot.events().next().expect("the stored event");
+            assert_eq!(event.task, None, "a bind under {label}");
+            rig.engine.release();
+            let rig = windowed(stage, held);
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+            assert_eq!(ask(&mut run, &mut slot, Some(event)), Ok(Did::Acted));
+            let scope = world.task(task).expect("the bound task").scope;
+            let top = world.ladders()[0][0];
+            move_scope(&slot, scope, |row| row.parent = Some(top));
+            let sent = run.dispatch(&mut slot);
+            let sent = sent.map_err(|failure| (failure.id, failure.detail));
+            let sized = slot.counters().get(MARK_TOO_LARGE).copied().unwrap_or(0);
+            let read = (sent, sized);
+            assert_eq!(read, (answer, counted), "a dispatch under {label}");
+            let held = world.task_operations(task);
+            let states: Vec<OperationState> = held.iter().map(|held| held.state).collect();
+            assert_eq!(states, vec![Intended], "a dispatch under {label}");
+            rig.engine.release();
+        }
     }
 
     #[test]

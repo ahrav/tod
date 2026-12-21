@@ -1361,6 +1361,8 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
         let (sink, made) = (Arc::clone(&seen), Arc::clone(&seen));
         let beside = Arc::new(Mutex::new(Vec::new()));
         let other = Arc::clone(&beside);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let sized = Arc::clone(&sizes);
         let mut calls = 0;
         let role = holder(move |ctx, _, lease| {
             calls += 1;
@@ -1398,6 +1400,7 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
                 Err::<(), _>(KernelError::Unavailable)
             });
             hold(&sink, "the windows").push(ctx.window(Stage::Protected));
+            hold(&sized, "the size windows").push(ctx.window(Stage::Size));
             Some(taken(answer))
         });
         let watcher = script(move |ctx| {
@@ -1411,10 +1414,16 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
         let report = run(linked, CASE, 0, oracle);
         let windows = hold(&seen, "the windows").clone();
         let beside = hold(&beside, "the other slot's windows").clone();
-        (windows, beside, report.failure_text().unwrap_or_default())
+        let sizes = hold(&sizes, "the size windows").clone();
+        (
+            windows,
+            beside,
+            sizes,
+            report.failure_text().unwrap_or_default(),
+        )
     };
     let window = |passed, refused| Some(Window { passed, refused });
-    let (windows, beside, text) = linked(Oracle::On);
+    let (windows, beside, sizes, text) = linked(Oracle::On);
     assert_eq!(
         windows,
         [
@@ -1432,8 +1441,12 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
     assert!(beside.iter().filter(open).count() > 0, "{beside:?}");
     let read: Vec<_> = beside.iter().filter_map(|(_, window)| *window).collect();
     assert_eq!(read, [], "{text}");
-    let (windows, _, text) = linked(Oracle::Off);
+    let size = window(true, false);
+    let held = [size, size, size, size, size, None, size];
+    assert_eq!(sizes, held, "{text}");
+    let (windows, _, sizes, text) = linked(Oracle::Off);
     assert_eq!(windows, [None; 7], "{text}");
+    assert_eq!(sizes, [None; 7], "{text}");
     let unlinked = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&unlinked);
     let mut asked = false;

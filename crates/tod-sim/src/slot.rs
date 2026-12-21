@@ -8,8 +8,8 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
-    ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, EventId, EventStatus, EvidenceRef, Key, Link, Origin,
+    Scope, ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -509,10 +509,14 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
     })
 }
 
+/// A `Ground` is one reason for a refusal, which `holds` tests against one snapshot. `Unproven(task)` holds
+/// where `protected` fails for `task`. `TooLarge` holds where the chain from `scope` resolves and holds `least`
+/// scopes or more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ground {
     Unproven(TaskId),
     TooLarge { scope: ScopeId, least: usize },
+    Walk { scope: ScopeId, least: usize },
 }
 
 impl Ground {
@@ -520,10 +524,12 @@ impl Ground {
     pub const fn stage(&self) -> Stage {
         match self {
             Self::Unproven(_) => Stage::Protected,
-            Self::TooLarge { .. } => Stage::Size,
+            Self::TooLarge { .. } | Self::Walk { .. } => Stage::Size,
         }
     }
 
+    /// `take` sets `window.refused` when `ground.holds(state)` returns `true`; otherwise, `take` sets
+    /// `window.passed`.
     #[must_use]
     pub fn holds(&self, snapshot: &Snapshot) -> bool {
         match *self {
@@ -531,8 +537,34 @@ impl Ground {
             Self::TooLarge { scope, least } => {
                 chain(snapshot, scope).is_some_and(|chain| chain.len() >= least)
             }
+            Self::Walk { scope, least } => walked(snapshot, scope) >= least,
         }
     }
+}
+
+/// `walked` counts the scopes whose rows the kernel's `scope_chain` loads from `scope` in `snapshot`, an absent
+/// or ill-formed row included; the count ends ahead of a repeated scope and of `ScopeId::STORE`.
+fn walked(snapshot: &Snapshot, scope: ScopeId) -> usize {
+    let (mut seen, mut next) = (BTreeSet::new(), Some(scope));
+    while let Some(id) = next.filter(|&id| id != ScopeId::STORE && seen.insert(id)) {
+        let held = scope_row(snapshot, id).filter(|held| held.is_well_formed());
+        next = held.and_then(|held| held.parent);
+    }
+    seen.len()
+}
+
+/// `grounds` can produce grounds only when `opens(verb)` returns `true`.
+#[must_use]
+pub const fn opens(verb: &Verb) -> bool {
+    matches!(
+        verb,
+        Verb::Bind(_)
+            | Verb::Dispatch(_)
+            | Verb::CommitStep {
+                then: StepEnd::Finish,
+                ..
+            }
+    )
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
@@ -546,11 +578,14 @@ pub fn grounds(
 ) -> Vec<Ground> {
     let least = |beside: usize| (TRANSACTION_BOUND + 1).saturating_sub(beside);
     let mut grounds = Vec::new();
+    if !opens(verb) {
+        return grounds;
+    }
     match (verb, lease) {
         (Verb::Bind(event), _) => {
             if let Some(event) = snapshot.event(*event) {
                 let scope = event.scope;
-                grounds.push(Ground::TooLarge {
+                grounds.push(Ground::Walk {
                     scope,
                     least: least(4),
                 });
@@ -577,9 +612,12 @@ pub fn grounds(
             if judged {
                 grounds.push(Ground::Unproven(lease.task));
             }
-            if let Some(task) = snapshot.task(lease.task) {
+            if let Some(task) = snapshot.task(lease.task)
+                && waits.is_empty()
+            {
                 let chained = matches!(task.serves, Serves::Finding(_));
-                let beside = 2 + handled.len() + waits.len();
+                let handled: BTreeSet<&EventId> = handled.iter().collect();
+                let beside = 2 + handled.len();
                 let least = if chained { least(beside) } else { usize::MAX };
                 let scope = task.scope;
                 grounds.push(Ground::TooLarge { scope, least });
@@ -1619,8 +1657,12 @@ mod tests {
                 scope: scope(),
                 least,
             };
+            let walk = |least| Ground::Walk {
+                scope: scope(),
+                least,
+            };
             assert_eq!(of(&mark), [size(61)]);
-            assert_eq!(of(&bind), [size(61)]);
+            assert_eq!(of(&bind), [walk(61)]);
             assert_eq!(of(&step_mark(&[])), []);
             let finish = |handled: Vec<EventId>, waits: Vec<CorrelationId>| Mark {
                 verb: Verb::CommitStep {
@@ -1638,9 +1680,21 @@ mod tests {
             assert_eq!(of(&finish(Vec::new(), Vec::new())), [size(63)]);
             let handled = vec![event(4, "k1").id];
             assert_eq!(of(&finish(handled.clone(), Vec::new())), [size(62)]);
-            assert_eq!(of(&finish(handled, vec![correlation()])), [size(61)]);
+            let twice = vec![handled[0], handled[0]];
+            assert_eq!(of(&finish(twice, Vec::new())), [size(62)]);
+            assert_eq!(of(&finish(handled, vec![correlation()])), []);
             assert!(size(2).holds(&held));
             assert!(!size(3).holds(&held));
+            assert!(walk(2).holds(&held));
+            assert!(!walk(3).holds(&held));
+            let unrooted = lacking(&Key::Scope(root()));
+            assert!(!size(2).holds(&unrooted));
+            assert!(walk(2).holds(&unrooted));
+            assert!(!walk(3).holds(&unrooted));
+            let looped = admitting(|scopes| scopes[1].parent = Some(scope()));
+            assert!(!size(2).holds(&looped));
+            assert!(walk(2).holds(&looped));
+            assert!(!walk(3).holds(&looped));
         }
 
         #[test]

@@ -20,7 +20,9 @@ literals gains `ladders: Vec::new()`.
 While a row hangs, its restore under the root is a candidate in either phase. A span, one more candidate in the
 fault phase alone and at most `MOVES` times, puts row 1 under the first rung of the second ladder while row 0
 hangs and row 1 stands under the root, so one state of the store holds the source's scope, both ladders and the
-root; the next two steps put row 0 and then row 1 back, and a span spends none of the hangs' counts. Each move is
+root; the next two steps put row 0 and then row 1 back, and a span spends none of the hangs' counts. The pick
+records under `KIND_OPERATE` the ordinal `2 * row` for a hang of row `row`, `2 * row + 1` for its restore and
+`2 * rows.len()` for a span, and each move carries its ordinal from the candidate it was picked as. Each move is
 one commit through the slot's wrapped store, as each move of
 `424-an-operator-slot-moves-scope-rows-and-the-call-rule-admitted.md` is, and counts `ladder.hung_source`,
 `ladder.hung_rung`, `ladder.spanned` or `ladder.unhung` where the host's read after the commit finds the row as
@@ -29,38 +31,51 @@ holds 58 scopes, and behind a span 64.
 
 **The window's general form.** `ports::Stage` names a ground's stage, `Protected` or `Size`, and `Engine::window`
 and `SlotContext::window` take a stage. `slot::Ground` is one reason for a refusal as a test of one snapshot:
-`Unproven(task)` holds where `protected` fails for the task, and `TooLarge { scope, least }` where the chain from
-`scope` to the root resolves and holds `least` scopes or more. The engine holds a list of `Held`, one ground with
-its window, for each slot. At the start mark of a bind, a dispatch or a finishing step, with the oracle on, the
-start hook builds one snapshot of the world, opens one `Held` for each ground that `slot::grounds` gives the verb
-there, and takes that snapshot as the window's first state; every start mark removes the slot's earlier windows.
-`Run::judge` hands every open `Held` each snapshot it judges until the slot's next start mark: a state where the
-ground holds sets `refused`, one where it does not sets `passed`, and a flag once set stays set. By the lead's
-ruling on finding C13 of round 1 on pull request 435, the judge copies the open windows in one lock scope, tests
-their grounds against the snapshot with the lock released, and writes the flags in a second scope, so the engine
-holds no lock across a predicate. `Run`'s `window(slot, stage)` answers the window of the slot's first `Held` of
-that stage. The cost is one snapshot of the world at each bind, dispatch and finishing step with the oracle on,
-and no decision is drawn for it; with the oracle off no window opens.
+`Unproven(task)` holds where `protected` fails for the task, `TooLarge { scope, least }` where the chain from
+`scope` to the root resolves and holds `least` scopes or more, and `Walk { scope, least }` where the kernel's
+walk from `scope` loads `least` scope rows or more: each row up to and including the first absent or ill-formed
+one, ending ahead of a repeated scope and of the store's own scope, whether or not the chain resolves. The
+engine holds a list of `Held`, one ground with its window, for each slot. At the start mark of a verb that
+`slot::opens` names, a bind, a dispatch or a finishing step, with the oracle on, the start hook builds one
+snapshot of the world, opens one `Held` for each ground that `slot::grounds` gives the verb there, and takes
+that snapshot as the window's first state; every start mark removes the slot's earlier windows.  `Run::judge`
+hands every open `Held` each snapshot it judges until the slot's next start mark: a state where the ground holds
+sets `refused`, one where it does not sets `passed`, and a flag once set stays set. By the lead's ruling on
+finding C13 of round 1 on pull request 435, the judge takes the open windows out of the engine's core in one
+lock scope, tests their grounds against the snapshot with the lock released, and puts them back in a second
+scope, so the engine holds no lock across a predicate. `Run`'s `window(slot, stage)` answers the window of the
+slot's first `Held` of that stage. The cost is one snapshot of the world at each bind, dispatch and finishing
+step with the oracle on, and no decision is drawn for it; with the oracle off no window opens.
 
 **The grounds.** With `least(beside)` as `TRANSACTION_BOUND + 1 - beside`, `grounds` gives a `Bind` of a stored
-event `TooLarge` from the event's scope with `least(4)`, 61 scopes, and a leased `Dispatch` `TooLarge` from the
-task's scope with `least(4)`. A leased finishing step gets `Unproven` where the world holds links, and `TooLarge`
-from the task's scope with `least(2 + handled + waits)` for a task that serves a finding, 63 for the roles'
-finish, and `usize::MAX`, a count that no chain reaches, for any other task. Every other verb gets none. The
-kernel's bind binds at a chain of 60 scopes and answers `TooLarge` at 61, which the unit test
-`a_bind_is_refused_by_size_from_the_chain_length_that_its_ground_names` reads beside the ground.
+event `Walk` from the event's scope with `least(4)`, 61 rows, since the kernel's bind counts the store's scope row
+and the rows its walk loaded, the absent or ill-formed one where the walk stops among them, and refuses by size
+where they and three puts pass the bound. A leased `Dispatch` gets `TooLarge` from the task's scope with
+`least(4)`. A leased finishing step gets `Unproven` where the world holds links. Where it names no wait, it gets
+`TooLarge` from the task's scope with `least(2 + handled)`, `handled` counting each distinct id once, for a task
+that serves a finding, 63 for the roles' finish, and `usize::MAX`, a count that no chain reaches, for any other
+task. A finishing step that names a wait gets no `TooLarge`: the kernel puts a new wait and the completion it
+finds and no row for a registered wait, so a count of named ids is no count of the commit's puts, and a `TooLarge`
+of such a step is a refusal beside no window. Every other verb gets none. The kernel's bind binds at a chain of 60
+scopes and answers `TooLarge` at 61, which the unit test
+`a_bind_is_refused_by_size_from_the_chain_length_that_its_ground_names` reads beside the ground, and
+`a_bind_is_refused_by_size_from_the_rows_its_walk_loads_where_the_chain_does_not_resolve` reads a bind of 60 rows
+and one of 61 rows whose root names an absent parent. `a_finish_classes_a_size_refusal_by_the_size_window_of_its_slot`
+reads the kernel's finish commit at 62 scopes and answer `TooLarge` at 63 beside the ground, and
+`a_bind_and_a_dispatch_class_a_size_refusal_by_the_size_window_of_their_slot` reads a bind and a dispatch at 61.
 
 **The judge.** `roles::windowed(error, size)` takes `TooLarge` as `Class::Refused` where the `Size` window is
-absent or holds `refused`, and fails the run as `unclassified-error` with the error's text where the window holds
-passing states alone. Every other error goes to `classify(error, false)`. The bind of `tasks::Host`, the dispatch
-of `tasks::Run` and `roles::finish` class a `TooLarge` by it and count `bound.bind_too_large`,
-`bound.mark_too_large` and `bound.finish_too_large` behind the judge, for each `TooLarge` that it takes as a
-refusal; every other error of a finish goes to `finish_class` with the `Protected` window. An answer beside no
-window is a refusal: with the oracle off, and for a row that the start snapshot does not hold (a bind of an event
-or a dispatch or a finish of a task that the snapshot lacks). This was weighed against failing a run on every
-`TooLarge` with the oracle off, under which one seed would pass with the oracle on and fail with it off; so the
-judge judges where the gate reads, with the oracle on, and both settings give one digest for a run that
-satisfies the checks. The three counters count in both settings, so the witness counters agree as well.
+absent or holds `refused`, and fails the run as `unclassified-error` with the error's text where the window
+holds passing states alone. Every other error goes to `classify(error, false)`. The bind of `tasks::Host`,
+the dispatch of `tasks::Run` and `roles::finish` class a `TooLarge` by it and count `bound.bind_too_large`,
+`bound.mark_too_large` and `bound.finish_too_large` behind the judge through the helper `sized`, for each
+`TooLarge` that it takes as a refusal; every other error of a finish goes to `finish_class` with the `Protected`
+window. An answer beside no window is a refusal: with the oracle off, and for a row that the start snapshot
+does not hold (a bind of an event or a dispatch or a finish of a task that the snapshot lacks). This was
+weighed against failing a run on every `TooLarge` with the oracle off, under which one seed would pass with
+the oracle on and fail with it off; so the judge judges where the gate reads, with the oracle on, and both
+settings give one digest for a run that satisfies the checks. The three counters count in both settings,
+so the witness counters agree as well.
 
 **The sentences this entry changes.** In `27-the-role-core-s-error-classes-come-from-the-reference-kernel.md`:
 "Every other value, `WrongTask`, `NotCorrelated`, `PayloadMissing`, `TooLarge`, `NotLeased`, `Unproven(_)`,
@@ -115,6 +130,18 @@ its case and the walk case wait with later units. The window that opens on the l
 the judges of a call's answer, so the engine builds one snapshot of its own at each bind, dispatch and finishing
 step. The build's seed lines stay out, and the two lines above stand in their place.
 
-**What stays untested.** A finish that handles events or names waits beside a size refusal, against the kernel;
-a mark at exactly 61 scopes and a finish at exactly 63, against the kernel. A step and a park over the transaction
-bound have no window of a stage of their own and keep the wildcard arm.
+**What stays untested.** A finish that handles events beside a size refusal, against the kernel. A step and a
+park over the transaction bound have no window of a stage of their own and keep the wildcard arm.
+
+**The run's cap.** Over seeds 0 to 1,023 of the case with the oracle on and the unchanged kernel, the largest
+count of port calls of one run is 979, 872 in the fault phase and 107 in the liveness phase, at seed 647, against
+the run's cap of 1,200 port calls, a margin of 221. The figure is a sample of those 1,024 seeds and bounds no
+other seed.
+
+**Doc comments the comment check refused.** Each was refused three times by the worker's comment check in round 1
+of the review, so it stands at its base wording or is left out, and this entry says what it would have said. The
+doc of `slot::Ground` holds no sentence on `Walk`, which the paragraph "The window's general form" states. The doc of
+`slot::grounds` keeps its base wording: the paragraph "The grounds" states each verb's ground and its count.
+`KIND_OPERATE` keeps its base wording: the ordinals of `climb` stand in the paragraph "The operator on ladders".
+`MOVES` keeps its base wording: `Operator::on_span` sets the budgets of `2 * MOVES` hangs while a bind or a send is
+open, `MOVES` hangs while none is open and a task runs, and `MOVES` spans.

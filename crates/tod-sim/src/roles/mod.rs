@@ -363,16 +363,23 @@ fn finish_class(
 /// `Failure` with `id` set to `FailureId::UnclassifiedError` and `detail` set to the debug representation of
 /// `error`.
 pub fn windowed(error: &KernelError, size: Option<Window>) -> Result<Class, Failure> {
-    if *error != KernelError::TooLarge {
-        return classify(error, false);
-    }
-    if size.is_none_or(|window| window.refused) {
+    if *error == KernelError::TooLarge && size.is_none_or(|window| window.refused) {
         return Ok(Class::Refused);
     }
-    Err(Failure {
-        id: FailureId::UnclassifiedError,
-        detail: format!("{error:?}"),
-    })
+    classify(error, false)
+}
+
+/// `sized` increments `counter` once per successfully classified `KernelError::TooLarge`.
+fn sized(
+    ctx: &mut SlotContext,
+    error: &KernelError,
+    counter: &'static str,
+) -> Result<Class, Failure> {
+    let class = windowed(error, ctx.window(Stage::Size))?;
+    if *error == KernelError::TooLarge {
+        ctx.count(counter);
+    }
+    Ok(class)
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
@@ -422,9 +429,7 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
         };
         let judged = ctx.world().judged().is_some();
         let class = if error == KernelError::TooLarge {
-            let class = windowed(&error, ctx.window(Stage::Size))?;
-            ctx.count(FINISH_TOO_LARGE);
-            class
+            sized(ctx, &error, FINISH_TOO_LARGE)?
         } else {
             finish_class(&error, ctx.window(Stage::Protected), judged)?
         };
@@ -456,18 +461,19 @@ mod tests {
     use tod_core::records::{EventId, OperationId, WaitState};
 
     use super::fixture::{
-        PARK_DEADLINE, another, before_calls, claims, methods_since, operation_at, park, park_step,
-        past, planned, send_request, starts, step_and_dispatch, step_to,
+        PARK_DEADLINE, Windowed, another, before_calls, claims, methods_since, operation_at, park,
+        park_step, past, planned, send_request, starts, step_and_dispatch, step_to,
     };
     use super::{
-        Class, Did, FINISH_UNPROVEN, RowState, attempt, claim, classify, fenced, finish,
-        finish_class, rows, step_verb, windowed,
+        Class, Did, FINISH_TOO_LARGE, FINISH_UNPROVEN, RowState, attempt, claim, classify, fenced,
+        finish, finish_class, rows, step_verb, windowed,
     };
-    use crate::ports::scripted::{Scripted, Seen};
-    use crate::ports::{Call, Engine, Grant, Method, Outcome, Probe, SlotId, Stage, Verb, Window};
+    use crate::ports::scripted::Seen;
+    use crate::ports::{Grant, Method, Outcome, SlotId, Stage, Verb, Window};
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::seed::below;
+    use crate::slot::grounds;
     use crate::slot::{Attempt, Phase, SlotContext};
     use crate::world::testing::{
         A, B, Rig, START, arrival, fixture, put_again, rig, rig_with, source, to,
@@ -2041,39 +2047,6 @@ mod tests {
         assert_eq!(lost, Ok(Class::Refused));
     }
 
-    struct Windowed {
-        inner: std::sync::Arc<Scripted>,
-        slot: SlotId,
-        window: Option<Window>,
-    }
-
-    impl Engine for Windowed {
-        fn before(&self, slot: SlotId, call: &Call) -> Grant {
-            self.inner.before(slot, call)
-        }
-
-        fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
-            self.inner.after(slot, call, outcome);
-        }
-
-        fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>) {
-            self.inner.start(slot, verb, lease);
-        }
-
-        fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
-            self.inner.end(slot, verb, probe);
-        }
-
-        fn local(&self, slot: SlotId) -> bool {
-            self.inner.local(slot)
-        }
-
-        fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
-            self.window
-                .filter(|_| slot == self.slot && stage == Stage::Protected)
-        }
-    }
-
     fn finding_work(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId) {
         let world = &rig.shared.world;
         let kind = EventKind::new("request").expect("a valid label");
@@ -2113,6 +2086,7 @@ mod tests {
                 inner: std::sync::Arc::clone(&rig.engine),
                 slot: windowed,
                 window: held,
+                stage: Stage::Protected,
             });
             let (mut slot, mut other) = (rig.slot(A, 0), rig.slot(B, 0));
             let (work, task) = finding_work(&rig, &mut slot);
@@ -2145,6 +2119,58 @@ mod tests {
             assert_eq!((finished, counted), (answer, unproven), "{label}");
             let done = world.task(task).map(|held| held.state) == Some(TaskState::Done);
             assert_eq!(done, state == "verified", "{label}");
+        }
+    }
+
+    #[test]
+    fn a_finish_classes_a_size_refusal_by_the_size_window_of_its_slot() {
+        use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+        let window = |passed, refused| Some(Window { passed, refused });
+        let unclassified = Err((FailureId::UnclassifiedError, "TooLarge".to_owned()));
+        let rows = [
+            (63, Stage::Size, window(true, false), unclassified, 0),
+            (63, Stage::Size, window(true, true), Ok(Did::Acted), 1),
+            (63, Stage::Protected, window(true, false), Ok(Did::Acted), 1),
+            (62, Stage::Size, window(true, false), Ok(Did::Acted), 0),
+        ];
+        for (depth, stage, held, answer, counted) in rows {
+            let mut laddered = fixture();
+            laddered.ladders = vec![depth - 2];
+            let mut rig = rig_with(laddered);
+            rig.shared.engine = std::sync::Arc::new(Windowed {
+                inner: std::sync::Arc::clone(&rig.engine),
+                slot: A,
+                window: held,
+                stage,
+            });
+            let mut slot = rig.slot(A, 0);
+            let (work, task) = finding_work(&rig, &mut slot);
+            claim(&mut slot, &work).expect("a claim");
+            step_and_dispatch(&rig, &mut slot, task, &work.tasks[0].rows[0]);
+            let world = &rig.shared.world;
+            let scope = world.task(task).expect("the task").scope;
+            let store = world.host().record_store();
+            let read = store.get(&Key::Scope(scope)).expect("a read");
+            let read = read.expect("the task's scope");
+            let Record::Scope(mut hung) = read.record().clone() else {
+                panic!("a scope row");
+            };
+            hung.parent = Some(world.ladders()[0][0]);
+            let put = Transaction::new().put(Record::Scope(hung), Expect::Version(read.version()));
+            store.commit(put).expect("the hang's put");
+            let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish);
+            let state = world.snapshot();
+            let grounds = grounds(&step_verb(&step), slot.lease(), &state, false);
+            let size = grounds.iter().find(|ground| ground.stage() == Stage::Size);
+            let label = format!("{depth} scopes, the window {held:?} of {stage:?}");
+            let holds = size.expect("the size ground of a finish").holds(&state);
+            assert_eq!(holds, depth == 63, "{label}");
+            let finished = finish(&mut slot, &work);
+            let finished = finished.map_err(|failure| (failure.id, failure.detail));
+            let sized = slot.counters().get(FINISH_TOO_LARGE).copied().unwrap_or(0);
+            assert_eq!((finished, sized), (answer, counted), "{label}");
+            let done = world.task(task).map(|held| held.state) == Some(TaskState::Done);
+            assert_eq!(done, depth == 62, "{label}");
         }
     }
 

@@ -288,3 +288,51 @@ pub(crate) fn park(rig: &Rig, slot: &mut SlotContext, row: &Row, deadline: Times
     });
     assert_eq!(parked, Some(Ok(())));
 }
+
+pub(crate) struct Windowed {
+    pub(crate) inner: std::sync::Arc<crate::ports::scripted::Scripted>,
+    pub(crate) slot: crate::ports::SlotId,
+    pub(crate) window: Option<crate::ports::Window>,
+    pub(crate) stage: crate::ports::Stage,
+}
+
+impl crate::ports::Engine for Windowed {
+    fn before(&self, slot: crate::ports::SlotId, call: &crate::ports::Call) -> crate::ports::Grant {
+        self.inner.before(slot, call)
+    }
+
+    fn after(
+        &self,
+        slot: crate::ports::SlotId,
+        call: &crate::ports::Call,
+        outcome: &crate::ports::Outcome,
+    ) {
+        self.inner.after(slot, call, outcome);
+    }
+
+    fn start(
+        &self,
+        slot: crate::ports::SlotId,
+        verb: &Verb,
+        lease: Option<&tod_core::verbs::Lease>,
+    ) {
+        self.inner.start(slot, verb, lease);
+    }
+
+    fn end(&self, slot: crate::ports::SlotId, verb: &Verb, probe: Option<&crate::ports::Probe>) {
+        self.inner.end(slot, verb, probe);
+    }
+
+    fn local(&self, slot: crate::ports::SlotId) -> bool {
+        self.inner.local(slot)
+    }
+
+    fn window(
+        &self,
+        slot: crate::ports::SlotId,
+        stage: crate::ports::Stage,
+    ) -> Option<crate::ports::Window> {
+        self.window
+            .filter(|_| slot == self.slot && stage == self.stage)
+    }
+}

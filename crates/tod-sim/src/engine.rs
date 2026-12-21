@@ -43,7 +43,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, grounds,
-    registration,
+    opens, registration,
 };
 use crate::world::World;
 
@@ -1192,28 +1192,14 @@ impl Run {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            let open: Vec<(SlotId, Vec<Held>)> = core
-                .windows
-                .iter()
-                .map(|(slot, held)| (*slot, held.clone()))
-                .collect();
+            let open = std::mem::take(&mut core.windows);
             (before, core.snapshots, core.paths.clone(), open)
         };
-        for held in open.iter_mut().flat_map(|(_, held)| held.iter_mut()) {
+        for held in open.values_mut().flatten() {
             held.take(&after);
         }
         if !open.is_empty() {
-            let mut core = self.core();
-            for (slot, taken) in open {
-                let Some(held) = core.windows.get_mut(&slot) else {
-                    continue;
-                };
-                for (held, took) in held.iter_mut().zip(taken) {
-                    if held.ground == took.ground {
-                        held.window = took.window;
-                    }
-                }
-            }
+            self.core().windows = open;
         }
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
@@ -1398,7 +1384,7 @@ struct Rules {
     admitted: Option<Mark>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Held {
     ground: Ground,
     window: Window,
@@ -1899,16 +1885,7 @@ impl Engine for Run {
             }
             _ => false,
         };
-        let windowed = matches!(
-            verb,
-            Verb::Bind(_)
-                | Verb::Dispatch(_)
-                | Verb::CommitStep {
-                    then: StepEnd::Finish,
-                    ..
-                }
-        );
-        let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
+        let held: Vec<Held> = if opens(verb) && self.oracle == Oracle::On {
             let state = self.world.snapshot();
             let judged = self.world.judged().is_some();
             let grounds = grounds(verb, lease, &state, judged).into_iter();
