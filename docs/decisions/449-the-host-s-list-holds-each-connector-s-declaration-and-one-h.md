@@ -39,11 +39,13 @@ The content's bytes are a private field of `Content` in `crates/tod-core/src/ret
 changes a bound declaration, or reads a content's bytes but through `bytes`, and no public function of the core takes a
 declaration and a content from a caller. Two doc tests of the file show the two programs that do not compile: a struct
 literal of `HeldAnswer` (E0451) and a read of `Content.0` (E0616). Each fence names its code, as the failing blocks of
-the core's identity file do. The pinned toolchain's rustdoc runs a `compile_fail` block without comparing the code on
-its fence, so the two codes were read from the compiler: each program, built as a binary against the core, fails with
-that one error alone. For the same reason each block stands beside a twin that compiles and differs in the one
-forbidden line, in the form of the identity file's doc tests and of RT-5: a change elsewhere in the program that broke
-its compile would turn the twin red. The ticket took the code alone; the twins are this change's addition.
+the core's identity file do, as a reader's note of the error the compiler gives: no stable toolchain checks the code on
+a `compile_fail` fence, and the pinned rustdoc passes such a block on any compile error. The two codes were read from
+the compiler: each program, built as a binary against the core, fails with that one error alone. The pin is the twin:
+each block stands beside a program that compiles and differs in the one forbidden line, in the form of the identity
+file's doc tests and of RT-5, so a change elsewhere in the program that broke its compile turns the twin red. The
+lead's reading of 21 December puts the twin in the place of the ticket's sentence that a block "is pinned once, by its
+error code on its fence".
 
 `HeldAnswer` hands out no `Answer`. `Answer` and `Content` derive `Clone` and `Connector` is a public trait, so a
 reading of the whole answer would let code that holds a restricted reading clone its answer, return the clone from an
