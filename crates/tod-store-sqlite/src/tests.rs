@@ -7881,8 +7881,19 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_handle_of_open_waits_for_a_held_lock_and_answers_busy_at_its_wait() {
+        fn a_handle_of_create_or_open_waits_for_a_held_lock_and_answers_busy_at_its_wait() {
             const WAIT: Duration = Duration::from_millis(50);
+            let made = fresh("waits-create");
+            let created = SqliteStore::create(&made, clock()).expect("create");
+            let held = held_briefly(&made);
+            assert_eq!(
+                created.commit(put(1)),
+                Ok(()),
+                "the created handle's first commit meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            drop(created);
+            remove(&made);
             let dir = closed_store("waits");
             let store = SqliteStore::open(&dir, clock()).expect("open");
             let held = held_briefly(&dir);
@@ -7908,10 +7919,15 @@ mod directory_sync {
                 ("the commit", None),
                 ("the same commit again", None),
                 ("the commit at the bound", Some(1)),
+                (
+                    "the commit behind the pass at the bound",
+                    Some(crate::store::BOUND),
+                ),
             ] {
                 if let Some(bound) = bound {
                     store.raw().bound = bound;
                 }
+                assert!(len(&dir) >= Some(1), "the log holds bytes ahead of {call}");
                 let began = Instant::now();
                 let answer = store.commit(put(3));
                 let waited = began.elapsed();

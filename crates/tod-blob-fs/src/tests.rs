@@ -8883,6 +8883,11 @@ mod first_use {
                 "a get opens the compartment"
             );
             assert_eq!(
+                store.put(at, STORED),
+                Ok(ContentHash::of(STORED)),
+                "a repeat put of the stored payload"
+            );
+            assert_eq!(
                 log_len(&path),
                 0,
                 "the lazy open stands beside a log with no bytes"
@@ -8915,14 +8920,27 @@ mod first_use {
                     .expect("give the write lock back");
             });
             let second = numbered(1, 1_000);
-            for call in ["the put", "the same put again"] {
+            for (call, bound, detail) in [
+                ("the put", None, BEGIN_BUSY),
+                ("the same put again", None, BEGIN_BUSY),
+                ("the put at the bound", Some(1), COPY_BUSY),
+                (
+                    "the put behind the pass at the bound",
+                    Some(crate::write::LOG_BOUND),
+                    BEGIN_BUSY,
+                ),
+            ] {
+                if let Some(bound) = bound {
+                    store.lock().bound = bound;
+                }
+                assert!(log_len(&path) >= 1, "the log holds bytes ahead of {call}");
                 let began = Instant::now();
                 let answer = store.put(at, &second);
                 let waited = began.elapsed();
                 let error = answer.expect_err(call);
                 assert_eq!(
                     (error.kind(), error.detail()),
-                    (PortErrorKind::Unavailable, BEGIN_BUSY),
+                    (PortErrorKind::Unavailable, detail),
                     "{call}"
                 );
                 assert_eq!(store.fault(), None, "{call} quarantines nothing");
@@ -8939,6 +8957,42 @@ mod first_use {
             );
             drop(store);
             dir.finish();
+        }
+
+        #[test]
+        fn behind_the_first_use_pass_an_adopted_connection_holds_its_callers_busy_timeout() {
+            let peer = peer(
+                "behind_the_first_use_pass_an_adopted_connection",
+                142,
+                Durability::Full,
+            );
+            let store = adopted(&peer, |connection| {
+                connection
+                    .busy_timeout(Duration::from_millis(1_234))
+                    .expect("set the caller's busy timeout");
+            });
+            assert!(
+                log_len(&peer.path) > 0,
+                "the log holds the peer's frames ahead of the first use"
+            );
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "the first use runs its pass"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            assert_eq!(
+                store.lock().open[&peer.at].wait,
+                None,
+                "the adopted compartment holds no wait"
+            );
+            assert_eq!(
+                busy_timeout(&store, peer.at),
+                1_234,
+                "the adopted connection holds its caller's busy timeout behind the pass"
+            );
+            drop((store, peer.connection));
+            peer.dir.finish();
         }
 
         #[test]
