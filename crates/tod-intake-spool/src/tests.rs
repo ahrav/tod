@@ -6168,7 +6168,7 @@ pub(super) mod recorded {
     }
 
     /// `CHANGE` arms the read at its offset: `Flip(at)` flips the low bit of byte `at` of the bytes read, and
-    /// `End` reads 16 bytes and answers `UnexpectedEof`.
+    /// `End` reads 16 bytes of a read longer than 16 bytes and answers `UnexpectedEof`.
     #[derive(Clone, Copy)]
     pub(crate) enum Change {
         Flip(usize),
@@ -6194,13 +6194,17 @@ pub(super) mod recorded {
             let call = super::lock_at("read");
             fault("read", offset)?;
             let change = CHANGE.get().filter(|armed| armed.0 == offset);
-            if let Some((_, Change::End)) = change {
+            if let Some((_, Change::End)) = change
+                && buf.len() > 16
+            {
                 std::os::unix::fs::FileExt::read_exact_at(self, &mut buf[..16], offset)?;
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
             std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
-            if let Some((_, Change::Flip(at))) = change {
-                buf[at] ^= 1;
+            if let Some((_, Change::Flip(at))) = change
+                && let Some(byte) = buf.get_mut(at)
+            {
+                *byte ^= 1;
             }
             super::note((call, offset, buf.len()));
             Ok(())
@@ -12844,6 +12848,51 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_a
         (Ok(()), 0, vec![("read", 0, 32)]),
         "a new file at the index's name answers by its own header, where the held descriptor reads copies that differ"
     );
+    drop((descriptor, share));
+    case.remove();
+}
+
+#[test]
+fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_it_fails_its_checksum()
+ {
+    let mut case = case("header-sum-0");
+    let file = case.database(case.path().join("made.db"));
+    std::fs::write(&file, b"made").expect("write the made file");
+    let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
+    let equal = [made(0), made(0), vec![0; 40]].concat();
+    std::fs::write(&index, &equal).expect("write the made index");
+    let mut planted = vec![5; 32 + 4_120];
+    planted[24..28].fill(0x3c);
+    planted[28..32].fill(0x64);
+    let mut changed = planted.clone();
+    changed[24] ^= 1;
+    std::fs::write(&log, &planted).expect("write a log of one frame");
+    let share = super::Share::take(&file).expect("a share of the made file");
+    let descriptor = File::options().read(true).write(true).open(&log);
+    let descriptor = descriptor.expect("open the log");
+    let syncs = std::cell::Cell::new(0);
+    let sync = |handle: &File| {
+        syncs.set(syncs.get() + 1);
+        handle.sync_all()
+    };
+    for (bytes, answer, leg) in [
+        (planted, Ok(()), "a whole header"),
+        (changed, Err(REFUSAL), "byte 24 changed"),
+    ] {
+        std::fs::write(&log, &bytes).expect("write the log");
+        drop(positioned());
+        assert_eq!(
+            (
+                super::compare(Some(&share), &file, &descriptor, 4_120, &sync),
+                syncs.replace(0),
+                positioned(),
+                std::fs::read(&log).expect("read the log")
+            ),
+            (answer, 0, vec![("read", 0, 32)], bytes),
+            "{leg} at a count of 0: the answer, with no sync, the header's read alone of the log and the log's bytes \
+             unchanged"
+        );
+    }
     drop((descriptor, share));
     case.remove();
 }

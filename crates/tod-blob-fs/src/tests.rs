@@ -5810,11 +5810,7 @@ mod first_use {
             "the log's header holds the changed bytes, and the log's time has not moved"
         );
         drop(store);
-        File::options()
-            .write(true)
-            .open(&log)
-            .and_then(|file| file.write_all_at(&admitted, 0))
-            .expect("write the header back as it stood");
+        overwrite(&peer.path, &admitted);
         let later = open(&peer.root);
         for payload in [A, B] {
             assert_eq!(
@@ -5851,16 +5847,12 @@ mod first_use {
             let name = format!("a_log_header_that_fails_its_own_checksum_{byte}");
             let watched = watched(&name, 474, move |connection| {
                 let path = Path::new(connection.path().expect("the file's path"));
-                let log = File::options()
-                    .read(true)
-                    .write(true)
-                    .open(sidecar(path, "-wal"));
-                let log = log.expect("open the log");
                 let mut head = [0; 32];
-                log.read_exact_at(&mut head, 0)
+                File::open(sidecar(path, "-wal"))
+                    .and_then(|log| log.read_exact_at(&mut head, 0))
                     .expect("read the log header");
                 head[byte] ^= 1;
-                log.write_all_at(&head, 0).expect("change the log header");
+                overwrite(path, &head);
             });
             let [file, log] = snapshot(&watched.path);
             watched.taken();
@@ -6632,7 +6624,8 @@ mod first_use {
         }
 
         #[test]
-        fn at_a_count_of_0_a_failed_read_of_the_log_header_fails_and_a_log_of_31_bytes_passes() {
+        fn at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes()
+         {
             let watched = watched(
                 "at_a_count_of_0_a_failed_read_of_the_log_header",
                 475,
@@ -6680,12 +6673,51 @@ mod first_use {
             let answer = crate::write::compare(&short, Some(counted), 4_096, &sync, failed);
             assert!(answer.is_ok(), "a log of 31 bytes passes");
             let time = |log: &File| log.metadata().and_then(|found| found.modified()).ok();
+            let answer = |log: &File| {
+                let answer = crate::write::compare(log, Some(counted), 4_096, &sync, failed);
+                answer.map_err(|failure| {
+                    failure
+                        .fault
+                        .map(|fault| (fault.step, fault.class, fault.code))
+                })
+            };
+            let reads = File::open(&long).expect("open the log of 64 bytes for reads");
+            assert_eq!(
+                answer(&reads),
+                Ok(()),
+                "a readable descriptor over the whole header passes"
+            );
+            let mut changed = live[..64].to_vec();
+            changed[24] ^= 1;
+            fs::write(&long, &changed).expect("change byte 24 of the log header");
+            writes.set_modified(past).expect("set the log's time");
+            let compare = (
+                "compare the log with the engine's index",
+                crate::ErrorClass::Other,
+                0,
+            );
+            assert_eq!(
+                (answer(&reads), time(&writes), fs::read(&long).ok()),
+                (Err(Some(compare)), Some(past), Some(changed.clone())),
+                "a readable descriptor over a changed header: the refusal, the log's time not moved and its bytes kept"
+            );
+            writes.set_len(32).expect("cut the log to 32 bytes");
+            writes.set_modified(past).expect("set the log's time");
+            assert_eq!(
+                (answer(&writes), fs::read(&long).ok()),
+                (
+                    Err(Some(("the case's read", crate::ErrorClass::Io, 9))),
+                    Some(changed[..32].to_vec())
+                ),
+                "a log of 32 bytes through a descriptor opened for writes alone: the failure of the system's error 9, \
+                 and the log's bytes kept"
+            );
             assert_eq!(
                 (calls.get(), time(&writes), time(&short)),
                 (0, Some(past), Some(past)),
                 "no sync, and the time of neither log has moved"
             );
-            drop((writes, short));
+            drop((writes, short, reads));
             let Watched { dir, store, .. } = watched;
             drop(store);
             dir.finish();

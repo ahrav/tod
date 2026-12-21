@@ -10336,7 +10336,8 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_failed_read_of_the_log_header_at_a_count_of_0_answers_the_system_s_error() {
+        fn at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes()
+         {
             let dir = fresh("unread-header");
             fs::create_dir(&dir).expect("make the store directory");
             let main = dir.join(FILE_NAME);
@@ -10366,7 +10367,44 @@ mod directory_sync {
                 Some(made.to_vec()),
                 "the log keeps its bytes"
             );
-            drop((file, share));
+            let reads = File::open(log(&dir)).expect("open the log for reads");
+            assert_eq!(
+                (crate::compare(&main, &reads, 4_120, &sync), syncs.get()),
+                (Ok(()), 0),
+                "a readable descriptor over the whole header: a pass, and no sync"
+            );
+            let mut changed = made;
+            changed[24] ^= 1;
+            fs::write(log(&dir), changed).expect("change byte 24 of the log header");
+            let refusal = Err(OpenError::Failed {
+                step: COMPARE,
+                class: ErrorClass::Other,
+                code: 0,
+            });
+            assert_eq!(
+                (
+                    crate::compare(&main, &reads, 4_120, &sync),
+                    syncs.get(),
+                    fs::read(log(&dir)).ok()
+                ),
+                (refusal, 0, Some(changed.to_vec())),
+                "a readable descriptor over a changed header: the refusal, no sync, and the log's bytes kept"
+            );
+            let failed = Err(OpenError::Failed { step, class, code });
+            for (length, answer) in [(32, failed), (31, Ok(()))] {
+                file.set_len(length).expect("cut the log");
+                assert_eq!(
+                    (
+                        crate::compare(&main, &file, 4_120, &sync),
+                        syncs.get(),
+                        fs::read(log(&dir)).ok()
+                    ),
+                    (answer, 0, Some(changed[..length as usize].to_vec())),
+                    "a log of {length} bytes through a descriptor opened for writes alone: the system's error where \
+                     the step reads the header, else a pass; no sync, and the log's bytes kept"
+                );
+            }
+            drop((file, reads, share));
             remove(&dir);
         }
 

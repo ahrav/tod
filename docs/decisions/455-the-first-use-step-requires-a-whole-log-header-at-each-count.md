@@ -38,7 +38,9 @@ Behind each answer that is no pass the step has written and synced nothing, and 
 pass, so the log keeps its bytes. Every other check, refusal, write and sync of the step stands, in its order.
 The refusal by the frames' running checksum stays behind the frames' writes. The healthy start that entries 347
 to 349 pin at a count of 0, an index under other salts beside a log that keeps its old header, still opens: that
-header is whole. The cost is a checksum of 24 bytes and, at a count of 0, a read of the length and of 32 bytes.
+header is whole. Counted from the code, the cost is a checksum of 24 bytes and, at a count of 0, a read of the
+log's length and, of a log of 32 bytes or more, a read of its 32 bytes. As entries 347 and 348 state, no measure
+of the workspace times the step.
 
 ## In the place of the spool's `compare` rustdoc
 
@@ -74,7 +76,8 @@ cuts in each store, and under a salt byte that stays changed it lost the same 40
 this rule, of which no line landed, read no acknowledged put absent in any cell of either fault in any store.
 
 The rule is no condition of the first deployment: the fault of one read needs a wrong read of eight bytes and a
-stop inside the pass, and the fault that stays has no place under the service's own start.
+stop inside the pass, and the fault that stays has no place under the service's own start where its leases stand
+and its advice drops the log's cached pages (entry 386).
 
 ## What a caller sees
 
@@ -89,12 +92,27 @@ step text changes.
 
 At a refusal at a count of 0 the operator removes no log by hand, since the store wrote nothing and the log
 holds its frames. A start of the service on that root drops the log's clean cached pages under its lease, ahead
-of the engine's open; where the device holds the header as written, that start comes up with every commit.
-Where each start is refused, the device returns the changed header, and the files stand unchanged for a restore
-of the root from a copy, which replaces a file and its log together. That restore is what the operator does, as
-at every start that is refused. A rollback-mode store beside such a log served nothing: before this rule its
-first open emptied the log and each later open answered `JournalMode`; now the first open answers the refusal.
-It takes the same restore.
+of the engine's open, where every lease stands (entry 386); where the device holds the header as written and the
+drop reaches the header's page, that start comes up with every commit. The drop proves no page left the cache: a
+start whose lease meets another holder ends with the store's reason, a start that proves no lease, as on a host
+whose leases are off, opens with no drop, and a page that is dirty, under writeback, locked or held elsewhere by
+the kernel stays cached (entry 386, limits 1 and 5). So a refusal at each start shows a changed header on the
+device only behind a read past the page cache: a reboot, or a direct read of the log's first 32 bytes with the
+store stopped.
+
+A refusal at each start has a second cause. A power loss inside the engine's own write of a new log header,
+where it restarts the log behind a checkpoint that copied every frame and synced the main file and ahead of the
+next commit's return, can leave a header that is not whole on a device whose writes can tear inside a sector.
+The main file then holds every acknowledged commit. The header's bytes alone do not tell that state from a
+changed header over admitted frames, so the step refuses both.
+
+Where each start is refused and the read past the cache shows a header that is not whole, the operator keeps a
+copy of the refused store file and its log, and then restores the root from a copy, which replaces a file and its
+log together. That restore is what the operator does, as at every start that is refused. The refusal itself
+destroys nothing, and a restore from an older copy drops the commits made behind that copy, so the kept files
+stand for a later recovery of the commits that the refused main file holds. A rollback-mode store beside such a
+log served nothing: before this rule its first open emptied the log and each later open answered `JournalMode`;
+now the first open answers the refusal. It takes the same restore.
 
 ## What waits
 
@@ -105,13 +123,22 @@ Each of these stays as it is, with what brings it forward:
 - a start that refuses a store whose log is of another life than its main file: a row of the service's next
   round;
 - the pages of the log beyond its header under a wrong read: the volume's own block check; no row;
+- a log header that the engine's own write tears at a log restart, behind a checkpoint that copied every frame
+  and synced the main file: the main file holds every acknowledged commit, each start refuses, and the operator
+  keeps the refused files ahead of a restore, as "What an operator does" says. No case or row tears that write;
+  a row that tears the engine's 32-byte header write inside a sector brings it forward;
 - a wrong read of the header by the engine's recovery alone, the step's read right: the step reads a whole
   header at a count of 0, and the pass empties the log. The outside seat's row loses 40 of 75 acknowledged puts
   in each store, under this form as under the landed step. A first-use step that walks the log's frames at a
-  count of 0 refuses that state in 48 of 48 rows with nothing absent, at 53 to 57 lines a store. It stays a
-  measured form outside the repository and this state a stated limit, since the fault is one of a single read,
-  the walk refuses one sound store beside a live holder that this rule opens, and the walk holds only with the
-  order of the next point;
+  count of 0 refuses that state in 48 of 48 rows with nothing absent, at 53 to 57 lines a store. The lead ruled
+  on 21 December 2026, behind the outside seat's rows, that the walk stays a measured form outside the repository
+  and this state a stated limit, since the fault is one of a single read, the walk refuses one sound store beside
+  a live holder that this rule opens, and the walk holds only with the order of the next point. The limit holds
+  for a wrong read of the header or of a frame: where the engine reads one frame wrong at a start, it admits the
+  frames ahead of it, the step's comparison of that prefix with the index passes, and the pass empties the log
+  with the later commits in it, with 40 of 75 acknowledged puts absent for a frame of the first commit, 20 or 21
+  for the middle frame and 1 for the last, in each store, under this form as under the landed step. The stores
+  rely on the volume for the integrity of a read;
 - a record store that owes the form-level raise: `validate` commits it ahead of the step and writes the log's
   header anew over one that is not whole. The seat's row on a scratch raise loses 40 of 75 likewise. The
   comparison run ahead of the migration's commit refuses a header that fails its sum and keeps the log, with 0
@@ -125,17 +152,20 @@ Each of these stays as it is, with what brings it forward:
 New cases: in the record store
 `a_log_header_that_fails_its_own_checksum_is_refused_with_no_byte_written_and_opens_whole_behind_it`, at a count
 above 0 with byte 24 and byte 31 changed at the step's stop and at a count of 0 with byte 24 changed ahead of the
-call, and `a_failed_read_of_the_log_header_at_a_count_of_0_answers_the_system_s_error`; in the spool
-`a_first_open_refuses_a_log_header_read_with_a_changed_checksum_and_writes_nothing` and
+call, and `at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes`; in
+the spool `a_first_open_refuses_a_log_header_read_with_a_changed_checksum_and_writes_nothing` and
 `a_first_open_at_a_count_of_0_refuses_a_log_header_that_fails_its_checksum_and_answers_a_failed_read`, over two
-read arms of the helper `recorded`; in the blob store
-`a_log_header_that_fails_its_own_checksum_ahead_of_the_adoption_refuses_the_first_put` and
-`at_a_count_of_0_a_failed_read_of_the_log_header_fails_and_a_log_of_31_bytes_passes`. Eight landed cases change
+read arms of the helper `recorded`, and
+`at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_it_fails_its_checksum`; in the blob
+store `a_log_header_that_fails_its_own_checksum_ahead_of_the_adoption_refuses_the_first_put` and
+`at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes`. Eight landed
+cases change
 a line. Five plant a made log whose bytes 24 to 31 held no checksum, and now hold one: in the record store
 `the_rewrite_reads_the_checksum_order_from_byte_3_of_the_log`,
 `the_comparison_takes_an_index_header_only_where_the_engine_would`,
 `a_rollback_mode_store_beside_a_log_opens_until_the_log_goes` and
-`a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call`, and in the spool the case below.
+`a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call`, and in the spool the third of
+the three cases that the next sentence names.
 Three pin the step's positioned calls at a count of 0, which now hold the header's read where the step passes:
 `a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_reads_the_header_alone`, formerly ending
 `requires_nothing_of_the_log`; `an_open_empties_a_log_that_holds_its_header_alone`; and
