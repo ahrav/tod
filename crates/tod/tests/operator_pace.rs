@@ -7884,9 +7884,14 @@ const WINDOW_MUTES: [&str; 3] = [
     "unit-state-twice",
 ];
 
-/// `window_told` prints one line per parsed `TOD_WINDOW_STATED_S` duration for each `window:` mark with a
+/// `stated_window_told` prints one line per parsed `TOD_WINDOW_STATED_S` duration for each `window:` mark with a
 /// successor.
-fn window_told(label: &str, looks: &[Look], on: &[Vec<&'static str>], marks: &[(&str, u64)]) {
+fn stated_window_told(
+    label: &str,
+    looks: &[Look],
+    on: &[Vec<&'static str>],
+    marks: &[(&str, u64)],
+) {
     let stated = std::env::var("TOD_WINDOW_STATED_S").unwrap_or_else(|_| "60,30,3".to_owned());
     for (nth, (name, opens)) in marks.iter().enumerate() {
         let Some(named) = name.strip_prefix("window:") else {
@@ -15736,7 +15741,7 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
         ("window:the way back", stop_b),
         ("the check", unit_c_at + 16_000),
     ];
-    window_told(label, &looks, &on, &windows);
+    stated_window_told(label, &looks, &on, &windows);
     let mut outside: BTreeMap<&str, usize> = BTreeMap::new();
     let mut sound_looks = 0_usize;
     for (look, on) in looks.iter().zip(&on) {
