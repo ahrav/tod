@@ -1255,6 +1255,61 @@ mod ld_5_concurrent_ends_300_runs {
         );
     }
 
+    #[test]
+    fn the_traced_load_counts_its_source_once() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use tod_store_sqlite::{FILE_NAME, SqliteStore};
+
+        let case = Fixture::new("load-traced");
+        let ticking = store_clock(|reads| START + 1_000 + reads);
+        let opened = load::set_up(case.root(), &ticking).expect("the service's set-up");
+        case.stores(case.root(), &*opened.records);
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&texts);
+        let record = move |traced: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(statement, _) = traced {
+                let mut texts = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                texts.push(statement.sql().into_owned());
+            }
+        };
+        let file = case.layout().data().join(RECORDS).join(FILE_NAME);
+        let mut connection = rusqlite::Connection::open(file).expect("open the store file");
+        connection
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
+            .expect("install the trace");
+        let traced = SqliteStore::from_connection(connection, ticking.clone());
+        let fixed = Fixed::default();
+        let mut ports = host_ports(&opened, &fixed);
+        ports.record_store = Arc::new(traced.expect("adopt the connection"));
+        let figures = load::drive(&opened, ports, fixed.runner.clone());
+        drop(opened);
+        assert!(
+            matches!(
+                figures.as_deref(),
+                Ok([Figure::Value(_), Figure::Count(300)])
+            ),
+            "{figures:?}"
+        );
+        let texts = std::mem::take(&mut *texts.lock().unwrap_or_else(PoisonError::into_inner));
+        let counts = texts.iter().filter(|sql| {
+            sql.contains("INDEXED BY record_pending_source") && sql.contains("pending_since")
+        });
+        assert_eq!(counts.count(), 1, "the reads of the pending index's times");
+        let full = texts.iter().filter(|sql| {
+            sql.starts_with("UPDATE main.record SET") && sql.contains("delivery = :delivery")
+        });
+        assert_eq!(full.count(), 0, "the runs of the full update");
+        let kept = texts
+            .iter()
+            .filter(|sql| sql.contains("delivery IS :delivery"));
+        assert_ne!(kept.count(), 0, "the runs of the kept update");
+        support::ended(
+            &support::open_records(&case.layout(), &support::StoreClock::at(START)),
+            300,
+        );
+        case.finish();
+    }
+
     fn positions(case: &Fixture) -> (u64, u64) {
         let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the spool opens");
         let last = spool
