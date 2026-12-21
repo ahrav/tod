@@ -694,9 +694,14 @@ fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
         Ok(Some(b"l".to_vec()))
     );
     assert_eq!(
+        store.lock().open[&lazy].wait,
+        Some(std::time::Duration::from_millis(5_000)),
+        "the lazy open's wait, where its busy timeout read 5000"
+    );
+    assert_eq!(
         busy_timeout(&store, lazy),
-        5000,
-        "the lazy open's busy timeout"
+        0,
+        "the lazy open's busy timeout reads 0 under the handler"
     );
     let connection = open_file(&store.path(at)).expect("open the file");
     connection
@@ -8809,9 +8814,14 @@ mod first_use {
                 "the held-back pass writes no page of the file"
             );
             assert_eq!(
+                store.lock().open[&at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the pass keeps the handle's wait, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 busy_timeout(&store, at),
-                5000,
-                "the pass puts the busy timeout back"
+                0,
+                "the busy timeout reads 0 behind the pass"
             );
             let held = held_briefly(&path);
             put(n);
@@ -8998,9 +9008,14 @@ mod first_use {
                 ("copy the compartment's log", ErrorClass::Other, 23)
             );
             assert_eq!(
+                store.lock().open[&at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the failed pass keeps the handle's wait, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 busy_timeout(&store, at),
-                5000,
-                "the failed pass puts the busy timeout back"
+                0,
+                "the busy timeout reads 0 behind the failed pass"
             );
             let later = numbered(2, 1_000);
             let refused = store
@@ -9121,10 +9136,10 @@ mod first_use {
                     "a handle starts at a threshold of 1,000 frames and a bound of 256 MiB"
                 );
                 state.bound = BOUND;
-                state.open[&at]
-                    .connection
-                    .busy_timeout(Duration::ZERO)
-                    .expect("set no busy timeout for the handle");
+                set_wait(
+                    state.open.get_mut(&at).expect("the compartment is open"),
+                    Duration::ZERO,
+                );
             }
             let first = numbered(0, 1_500);
             assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
@@ -9703,7 +9718,7 @@ mod first_use {
                     }
                     let entry = state.open.get_mut(&at).expect("the compartment is open");
                     if leg == "held" {
-                        no_wait(&mut entry.connection);
+                        set_wait(entry, Duration::ZERO);
                     }
                     entry
                         .connection
@@ -9859,10 +9874,10 @@ mod first_use {
             {
                 let mut state = store.lock();
                 state.bound = 1;
-                state.open[&at]
-                    .connection
-                    .busy_timeout(WAIT)
-                    .expect("set the handle's busy timeout");
+                set_wait(
+                    state.open.get_mut(&at).expect("the compartment is open"),
+                    WAIT,
+                );
             }
             let third = numbered(2, 1_500);
             let before = snapshot(&path);
@@ -9889,9 +9904,14 @@ mod first_use {
                 "the pass that waited leaves the file's and the log's bytes"
             );
             assert_eq!(
+                store.lock().open[&at].wait,
+                Some(WAIT),
+                "the pass keeps the handle's wait, where the busy timeout read 25"
+            );
+            assert_eq!(
                 busy_timeout(&store, at),
-                25,
-                "the pass puts the busy timeout back"
+                0,
+                "the busy timeout reads 0 behind the pass"
             );
             reader
                 .execute_batch("COMMIT")
@@ -9916,10 +9936,10 @@ mod first_use {
             {
                 let mut state = store.lock();
                 state.bound = 1;
-                state.open[&at]
-                    .connection
-                    .busy_timeout(Duration::ZERO)
-                    .expect("set no busy timeout for the handle");
+                set_wait(
+                    state.open.get_mut(&at).expect("the compartment is open"),
+                    Duration::ZERO,
+                );
             }
             let length = log_len(&path);
             let second = numbered(1, 1_500);
@@ -10534,9 +10554,14 @@ mod first_use {
                 "a pass held back at a peer's checkpoint quarantines nothing"
             );
             assert_eq!(
+                store.lock().open[&at].wait,
+                Some(Duration::from_millis(5_000)),
+                "the pass keeps the handle's wait, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 busy_timeout(&store, at),
-                5000,
-                "the pass puts the busy timeout back"
+                0,
+                "the busy timeout reads 0 behind the pass"
             );
             let last = numbered(2, 1_000);
             assert_eq!(store.put(at, &last), Ok(ContentHash::of(&last)));

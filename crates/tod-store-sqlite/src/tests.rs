@@ -459,9 +459,14 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     };
     let opened = SqliteStore::open(&dir, clock()).expect("open");
     assert_eq!(
+        opened.raw().wait,
+        Some(std::time::Duration::from_millis(5_000)),
+        "the returned handle's wait, where its busy timeout read 5000"
+    );
+    assert_eq!(
         settings(&opened)[0],
-        5000,
-        "the returned handle's busy timeout"
+        0,
+        "the returned handle's busy timeout reads 0 under the handler"
     );
     let connection = connect(&dir);
     connection
@@ -4284,7 +4289,12 @@ fn create_returns_a_handle_with_the_engine_settings() {
             .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
             .expect("read the setting")
     };
-    assert_eq!((read("synchronous"), read("busy_timeout")), (2, 5000));
+    assert_eq!(
+        inner.wait,
+        Some(std::time::Duration::from_millis(5_000)),
+        "create's handle's wait, where its busy timeout read 5000"
+    );
+    assert_eq!((read("synchronous"), read("busy_timeout")), (2, 0));
     let mode: String = live(&inner)
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("read the journal mode");
@@ -7813,9 +7823,14 @@ mod directory_sync {
                 "the store file keeps its bytes"
             );
             assert_eq!(
+                store.raw().wait,
+                Some(Duration::from_millis(5_000)),
+                "the handle's wait stands, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 setting(&store, "busy_timeout"),
-                5_000,
-                "the busy timeout stands"
+                0,
+                "the busy timeout reads 0 behind the held-back pass"
             );
             let draw = draws.len() as u128 + 1;
             let held = held_briefly(&dir);
@@ -7942,9 +7957,14 @@ mod directory_sync {
                     "the log keeps its frames and gains the commit's; {leg}"
                 );
                 assert_eq!(
+                    store.raw().wait,
+                    Some(Duration::from_millis(5_000)),
+                    "the handle's wait stands behind the failed pass, where the busy timeout read 5000; {leg}"
+                );
+                assert_eq!(
                     setting(&store, "busy_timeout"),
-                    5_000,
-                    "the busy timeout stands behind the failed pass; {leg}"
+                    0,
+                    "the busy timeout reads 0 behind the failed pass; {leg}"
                 );
                 let answer = store.commit(put(3));
                 assert_eq!(
@@ -8021,8 +8041,7 @@ mod directory_sync {
             let dir = closed_store("bound");
             let store = SqliteStore::open(&dir, clock()).expect("open");
             store.raw().bound = bound;
-            let zeroed = live(&store.raw()).busy_timeout(Duration::ZERO);
-            zeroed.expect("a zero busy timeout");
+            set_wait(&store, Duration::ZERO);
             store.commit(put(2)).expect("the first commit into the log");
             let behind = behind_the_end(&dir);
             let peer = connect(&dir);
@@ -8100,9 +8119,14 @@ mod directory_sync {
             );
             assert!(!holds(&store, draw), "the refused commit wrote nothing");
             assert_eq!(
+                store.raw().wait,
+                Some(Duration::from_millis(5_000)),
+                "the handle's wait stands behind the failed pass, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 setting(&store, "busy_timeout"),
-                5_000,
-                "the busy timeout stands behind the failed pass"
+                0,
+                "the busy timeout reads 0 behind the failed pass"
             );
             assert_eq!(
                 store.commit(put(draw)),
