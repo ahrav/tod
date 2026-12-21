@@ -46,13 +46,21 @@ pub fn settled_gap() -> Option<Duration> {
 
 const REPEATS: &str = "TOD_WHOLE_REPEATS";
 const REPEAT_OF: &str = "TOD_WHOLE_REPEAT_OF";
+const REPEAT_FROM: &str = "TOD_WHOLE_REPEAT_FROM";
+const REPEAT_TO_LAST: &str = "TOD_WHOLE_REPEAT_TO_LAST";
 
 /// `repeats` schedules `TOD_WHOLE_REPEATS` append attempts at `TOD_WHOLE_FEED_GAP_MS` intervals from the loop's
-/// start. Overdue attempts proceed immediately. Attempt `nth` carries the key of goal `1 + nth % of`.
+/// start, and an overdue attempt proceeds immediately.
 pub fn repeats(root: &Path) {
     let spool = IntakeSpool::open(&root.join(SPOOL)).expect("the feeder's spool handle opens");
     let gap = Duration::from_millis(number(GAP_MS).unwrap_or(50) as u64);
     let of = number(REPEAT_OF).unwrap_or(1).max(1);
+    let from = number(REPEAT_FROM).unwrap_or(1).max(1);
+    let to = if std::env::var_os(REPEAT_TO_LAST).is_some() {
+        crate::sources().pop().expect("a source")
+    } else {
+        source()
+    };
     let started = Instant::now();
     let mut refused = 0;
     let count = number(REPEATS).unwrap_or(0);
@@ -60,7 +68,7 @@ pub fn repeats(root: &Path) {
         if let Some(left) = (gap * nth as u32).checked_sub(started.elapsed()) {
             std::thread::sleep(left);
         }
-        if spool.append(&source(), &goal_arrival(1 + nth % of)).is_err() {
+        if spool.append(&to, &goal_arrival(from + nth % of)).is_err() {
             refused += 1;
         }
     }

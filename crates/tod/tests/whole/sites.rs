@@ -28,6 +28,44 @@ use tod_core::records::{
 use tod_core::run::RunReply;
 
 use crate::hold::{HoldRule, commit_under_hold};
+
+/// `TOD_WHOLE_PAGE_FAIL` holds `<nth>,<ms>`. From the process's nth `records_with` call on, `records_with` and
+/// `records_due` return `Unavailable` for `ms` milliseconds. The host logs the start time and the time of the
+/// first page check that observes expiry.
+fn page_fails(counted: bool) -> bool {
+    static SET: std::sync::OnceLock<Option<(u64, u128)>> = std::sync::OnceLock::new();
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static FROM: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let set = SET.get_or_init(|| {
+        let text = std::env::var("TOD_WHOLE_PAGE_FAIL").ok()?;
+        let (nth, ms) = text.split_once(',')?;
+        Some((nth.parse().ok()?, ms.parse().ok()?))
+    });
+    let Some((nth, ms)) = *set else { return false };
+    let calls = if counted {
+        CALLS.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        CALLS.load(Ordering::SeqCst)
+    };
+    if calls < nth {
+        return false;
+    }
+    let from = FROM.get_or_init(|| {
+        eprintln!("host: page reads fail from at_ms={}", crate::feed::unix_ms());
+        Instant::now()
+    });
+    let failing = from.elapsed().as_millis() < ms;
+    if !failing && !OVER.swap(true, Ordering::SeqCst) {
+        eprintln!("host: page reads answer again at_ms={}", crate::feed::unix_ms());
+    }
+    failing
+}
+
+fn page_failure() -> PortError {
+    let kind = tod_core::port_error::PortErrorKind::Unavailable;
+    PortError::new(kind, "the row's knob fails this page read")
+}
 use crate::pace::Tally;
 
 pub const ONE_A_READ: &str = "TOD_WHOLE_ONE_A_READ";
@@ -187,6 +225,9 @@ impl RecordStore for Sited<dyn RecordStore> {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        if page_fails(true) {
+            return Err(page_failure());
+        }
         self.read(|store| store.records_with(entry, after, limit))
     }
 
@@ -197,6 +238,9 @@ impl RecordStore for Sited<dyn RecordStore> {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        if page_fails(false) {
+            return Err(page_failure());
+        }
         self.read(|store| store.records_due(index, through, after, limit))
     }
 
