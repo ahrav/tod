@@ -14201,6 +14201,127 @@ struct Pair {
     same: usize,
     copied: Option<usize>,
     unlaid: usize,
+    tail_frames: usize,
+    tail_met: usize,
+    tail_other: usize,
+    step: Option<Step>,
+}
+
+/// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
+/// main-file value for the same `(kind, key)`. `Step::odd` counts the changed rows whose `version` differs
+/// from the expected version: the main-file value plus one, or 1 for a row that only the copy with the log
+/// holds.
+#[derive(Debug, Default, Clone)]
+struct Step {
+    changed: u64,
+    odd: u64,
+    ms: u128,
+    ended: Option<String>,
+}
+
+/// `first_commit_end` returns the exclusive end offset of the first commit frame after validating the WAL
+/// magic, page size, header checksum, frame salts, and rolling frame checksums.
+fn first_commit_end(log: &[u8], page: u64) -> Option<usize> {
+    let magic = big_word(log, 0);
+    if log.len() < 32 || magic & !1 != 0x377f_0682 || u64::from(big_word(log, 8)) != page {
+        return None;
+    }
+    let big = magic & 1 == 1;
+    let mut sum = sum_over(big, (0, 0), &log[..24]);
+    if (big_word(log, 24), big_word(log, 28)) != sum {
+        return None;
+    }
+    let frame = 24 + usize::try_from(page).ok()?;
+    let mut at = 32;
+    while at + frame <= log.len() {
+        let head = &log[at..at + 24];
+        if head[8..16] != log[16..24] {
+            break;
+        }
+        sum = sum_over(big, sum, &head[..8]);
+        sum = sum_over(big, sum, &log[at + 24..at + frame]);
+        if (big_word(head, 16), big_word(head, 20)) != sum {
+            break;
+        }
+        at += frame;
+        if big_word(head, 4) != 0 {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn stepped(main: &Path, page: u64, scratch: &Path) -> Option<Step> {
+    let log = fs::read(format!("{}-wal", main.display())).ok()?;
+    let end = first_commit_end(&log, page)?;
+    let from = Instant::now();
+    fs::create_dir_all(scratch).ok()?;
+    let (alone, with) = (scratch.join("alone.db"), scratch.join("with.db"));
+    let copy = |to: &Path| {
+        let line = format!("cp --reflink=auto {} {}", main.display(), to.display());
+        shell(&line)
+    };
+    let laid = copy(&alone) && copy(&with);
+    let laid = laid && fs::write(scratch.join("with.db-wal"), &log[..end]).is_ok();
+    let read = || -> rusqlite::Result<(u64, u64)> {
+        let db = rusqlite::Connection::open(&with)?;
+        db.execute("ATTACH DATABASE ?1 AS alone", [alone.display().to_string()])?;
+        db.query_row(
+            "SELECT count(*), coalesce(sum(CASE WHEN a.version IS NULL THEN b.version != 1 \
+             ELSE b.version != a.version + 1 END), 0) \
+             FROM main.record AS b LEFT JOIN alone.record AS a ON a.kind = b.kind AND a.key = b.key \
+             WHERE a.version IS NOT b.version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+    let mut step = Step::default();
+    if laid {
+        match read() {
+            Ok((changed, odd)) => (step.changed, step.odd) = (changed, odd),
+            Err(error) => step.ended = Some(error.to_string()),
+        }
+    } else {
+        step.ended = Some("the scratch copies were not laid".to_owned());
+    }
+    step.ms = from.elapsed().as_millis();
+    let _ = fs::remove_dir_all(scratch);
+    Some(step)
+}
+
+fn owners_of(main: &Path, pages: &[u32], scratch: &Path) -> String {
+    if pages.is_empty() || fs::create_dir_all(scratch).is_err() {
+        return "none read".to_owned();
+    }
+    let copy = scratch.join("owners.db");
+    let line = format!("cp --reflink=auto {} {}", main.display(), copy.display());
+    let list: Vec<String> = pages.iter().map(u32::to_string).collect();
+    let read = || -> rusqlite::Result<Vec<String>> {
+        let db = rusqlite::Connection::open(&copy)?;
+        let sql = format!(
+            "SELECT pageno, name, pagetype, ncell, path FROM dbstat WHERE pageno IN ({}) ORDER BY pageno",
+            list.join(",")
+        );
+        let mut query = db.prepare(&sql)?;
+        let rows = query.query_map([], |row| {
+            let (page, name): (u32, String) = (row.get(0)?, row.get(1)?);
+            let (kind, cells, path): (String, u32, String) =
+                (row.get(2)?, row.get(3)?, row.get(4)?);
+            Ok(format!("{page}={name}:{kind}:cells={cells}:path={path}"))
+        })?;
+        rows.collect()
+    };
+    let from = Instant::now();
+    let told = if shell(&line) {
+        read().map_or_else(
+            |error| format!("the read ended: {error}"),
+            |rows| rows.join(" "),
+        )
+    } else {
+        "the scratch copy was not laid".to_owned()
+    };
+    let _ = fs::remove_dir_all(scratch);
+    format!("{told} (read in {} ms)", from.elapsed().as_millis())
 }
 
 fn big_word(bytes: &[u8], at: usize) -> u32 {
@@ -14266,6 +14387,17 @@ fn committed(log: &[u8], page: u64) -> (Vec<(u32, usize)>, u64, u64) {
 /// `pair_of` reads a store's main file, its log and its index with no engine: the header of the main
 /// file, the log's committed frames, and the main file's copy of each page that the log holds.
 fn pair_of(main: &Path, under: &Path) -> Pair {
+    let mut pair = pair_plain(main, under);
+    let asked = std::env::var_os("TOD_STEP_READ").is_some();
+    if asked && pair.page >= 512 && main.ends_with("records/store.db") {
+        let beside = under.ancestors().nth(4).unwrap_or(under);
+        let scratch = beside.join(format!("step-{}", std::process::id()));
+        pair.step = stepped(main, pair.page, &scratch);
+    }
+    pair
+}
+
+fn pair_plain(main: &Path, under: &Path) -> Pair {
     use std::os::unix::fs::FileExt;
 
     let name = main
@@ -14327,6 +14459,46 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
             pair.same += usize::from(laid[..] == log[*at..*at + size]);
         }
     }
+    let frame = 24 + size;
+    let now_salt = big_word(&log, 16);
+    let mut images: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (number, at) in &order {
+        images.entry(*number).or_default().push(*at);
+    }
+    let mut tail: Vec<(u32, usize, bool)> = Vec::new();
+    let mut before: Option<Vec<u8>> = None;
+    let mut at = 32 + order.len() * frame;
+    while log.len() >= 32 && at + frame <= log.len() {
+        let head = &log[at..at + 24];
+        let first = big_word(head, 8);
+        if first == now_salt {
+            at += frame;
+            continue;
+        }
+        let salts = head[8..16].to_vec();
+        if first != now_salt.wrapping_sub(1) || *before.get_or_insert(salts.clone()) != salts {
+            break;
+        }
+        tail.push((big_word(head, 0), at + 24, big_word(head, 4) != 0));
+        at += frame;
+    }
+    let trusted = tail.iter().rposition(|(_, _, commit)| *commit);
+    pair.tail_frames = trusted.map_or(0, |last| last + 1);
+    let mut tail_last: BTreeMap<u32, usize> = BTreeMap::new();
+    for (number, at, _) in &tail[..pair.tail_frames] {
+        tail_last.insert(*number, *at);
+    }
+    for (number, at) in &tail_last {
+        let Some(laid) = reads(*number) else {
+            continue;
+        };
+        pair.tail_met += 1;
+        let as_tail = laid[..] == log[*at..*at + size];
+        let valid = images.get(number);
+        let as_valid =
+            valid.is_some_and(|ats| ats.iter().any(|at| laid[..] == log[*at..*at + size]));
+        pair.tail_other += usize::from(!(as_tail || as_valid));
+    }
     let native = |at: usize| {
         let four = index.get(at..at + 4).and_then(|four| four.try_into().ok());
         four.map(u32::from_ne_bytes).map(|word| word as usize)
@@ -14354,20 +14526,19 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
 }
 
 impl Pair {
-    /// The four candidate reads, each true where it says that the main file and the log are of two lives:
-    /// the main file holds more pages than the log's last commit names; a page past the main file's end is
-    /// absent from the log; the header's change counter stands outside the log's copies of page 1; a page
-    /// that the index counts as copied reads in the main file as no copy of the log at or behind that count.
-    fn verdicts(&self) -> [bool; 4] {
+    fn verdicts(&self) -> [bool; 6] {
         let held = self.commits > 0;
         let outside = |(first, last): (u32, u32)| {
             self.counter.saturating_add(1) < first || self.counter > last
         };
+        let step = self.step.as_ref();
         [
             held && self.main_pages > self.last_pages,
             held && self.missing > 0,
             self.ones.is_some_and(outside),
             self.unlaid > 0,
+            self.tail_other > 0,
+            step.is_some_and(|step| step.odd > 0 || step.ended.is_some()),
         ]
     }
 
@@ -14383,12 +14554,13 @@ impl Pair {
     }
 
     fn line(&self) -> String {
-        let [size, cover, counter, index] = self.verdicts();
+        let [size, cover, counter, index, tail, step] = self.verdicts();
         format!(
             "{}: page={} main_pages={} head_pages={} counter={} log_bytes={} frames={} commits={} \
              last_pages={} logged_pages={} counters_of_page_1={:?} past_the_end_absent={} \
-             in_main={} laid_as_the_last_copy={} index_copied={:?} not_as_copied={} state={} => \
-             size={size} cover={cover} counter={counter} index={index}",
+             in_main={} laid_as_the_last_copy={} index_copied={:?} not_as_copied={} \
+             tail_frames={} tail_pages_in_main={} tail_pages_as_neither={} step_read={:?} state={} => \
+             size={size} cover={cover} counter={counter} index={index} tail={tail} step={step}",
             self.name,
             self.page,
             self.main_pages,
@@ -14405,13 +14577,17 @@ impl Pair {
             self.same,
             self.copied,
             self.unlaid,
+            self.tail_frames,
+            self.tail_met,
+            self.tail_other,
+            self.step,
             self.state()
         )
     }
 
     fn brief(&self) -> String {
         let told = self.verdicts();
-        let names = ["size", "cover", "counter", "index"];
+        let names = ["size", "cover", "counter", "index", "tail", "step"];
         let said: Vec<&str> = names
             .iter()
             .zip(told)
@@ -14529,6 +14705,18 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     if copied == 0 { "copied=0" } else { "copied>0" }
                 });
                 *said.entry(format!("{store} {copied}")).or_default() += 1;
+                let tail = pair.tail_met > 0;
+                *said
+                    .entry(format!("{store} tail_pages_read={tail}"))
+                    .or_default() += 1;
+                let step = pair.step.as_ref().map_or("none", |step| {
+                    if step.changed > 0 {
+                        "rows-changed"
+                    } else {
+                        "no-row-changed"
+                    }
+                });
+                *said.entry(format!("{store} step_read={step}")).or_default() += 1;
                 if pair.verdicts().iter().any(|told| *told) {
                     refused.push(format!("stop {nth} {kind} at {ran} ms: {}", pair.line()));
                 }
@@ -14640,6 +14828,26 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             let taken_in = before + count + repeated;
             let _ = comes_inside(Duration::from_secs(10), || rests_at(taken_in));
         }
+        let at_a_pass = std::env::var_os("TOD_LIVES_KILL_AT_PASS").is_some();
+        if tag == "third-life" && kill && at_a_pass && !ids.is_empty() {
+            let main = data(root).join("records/store.db");
+            let mut met = None;
+            for nth in 0..3_000_usize {
+                let pair = pair_plain(&main, &data(root));
+                if pair.frames >= 900 && pair.copied == Some(pair.frames) {
+                    met = Some(pair.line());
+                    break;
+                }
+                let answered = side.call(&post("/v1/intake", &event(&ids[nth % ids.len()])));
+                repeated += u64::from(matches!(answered, Ok((202, _))));
+                let taken_in = before + count + repeated;
+                let _ = comes_inside(Duration::from_secs(10), || rests_at(taken_in));
+            }
+            println!(
+                "{label}: a: the life {tag}: repeats went on to {repeated} until the index counted every \
+                 committed frame of the record store's log as copied: {met:?}"
+            );
+        }
         let count_all = count + repeated;
         std::thread::sleep(Duration::from_millis(300));
         let rested =
@@ -14710,6 +14918,28 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         head_of(format!("{h}/copy-2/records/store.db")),
         head_of(format!("{d}/records/store.db")),
         differing.trim()
+    );
+    let numbers: Vec<u32> = differing
+        .split_whitespace()
+        .filter_map(|number| number.parse().ok())
+        .collect();
+    let standing_log = fs::read(format!("{d}/records/store.db-wal")).unwrap_or_default();
+    let mut logged: Vec<u32> = committed(&standing_log, 4_096)
+        .0
+        .iter()
+        .map(|frame| frame.0)
+        .collect();
+    logged.sort_unstable();
+    logged.dedup();
+    let (standing, scratch) = (
+        data(root).join("records/store.db"),
+        held.root().join("owners"),
+    );
+    println!(
+        "{label}: a: dbstat of the record store's main file as the root stands, copied with no log: the \
+         pages that differ from copy-2's: {}; the pages that the standing log holds: {}",
+        owners_of(&standing, &numbers, &scratch),
+        owners_of(&standing, &logged, &scratch)
     );
     println!(
         "{label}: a: accepted behind each life: {at_1}, {at_2}, {at_3}; copy-1 and copy-2 by cp -a: \
