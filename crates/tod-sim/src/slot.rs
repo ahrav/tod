@@ -2157,5 +2157,60 @@ mod tests {
             let born = rows(WaitState::Completed, &[(&bystander, 2)]);
             assert_eq!(woke(&snapshot(Vec::new()), &born).premise_count("woke"), 0);
         }
+
+        #[test]
+        fn found_reports_a_sent_request_a_stored_wait_and_a_settled_operation_under_the_held_lease()
+        {
+            use tod_core::records::{OperationState, WorkerId};
+
+            use super::super::found;
+            use crate::ports::Found;
+
+            let token = FencingToken::new(3).expect("a token");
+            let leased = |token: FencingToken| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.fencing_token = token;
+                held.lease_holder = Some(WorkerId::mint(START, 5).expect("an id"));
+                held.lease_expires_at = Some(START);
+                Record::Task(held)
+            };
+            let sent = |state: OperationState| {
+                let mut sent = operation();
+                sent.state = state;
+                Record::Operation(sent)
+            };
+            let request = Verb::RequestEffect(to(0));
+            let register = Verb::RegisterWait(correlation());
+            let dispatch = Verb::Dispatch(operation().id);
+            let asked = |view: &Snapshot, verb: &Verb| found(view, task(), token, verb);
+            let intended = snapshot(vec![leased(token), sent(OperationState::Intended)]);
+            for verb in [&request, &register, &dispatch] {
+                assert_eq!(asked(&intended, verb), None, "{verb:?}");
+            }
+            let past = [
+                OperationState::Dispatched,
+                OperationState::Confirmed,
+                OperationState::Failed,
+                OperationState::Unknown,
+            ];
+            for state in past {
+                let timed_out = Record::Wait(wait(WaitState::TimedOut));
+                let held = snapshot(vec![leased(token), sent(state), timed_out]);
+                assert_eq!(asked(&held, &request), Some(Found::Sent), "{state:?}");
+                let settled = state != OperationState::Dispatched;
+                let settled = settled.then_some(Found::Settled(state));
+                assert_eq!(asked(&held, &dispatch), settled, "{state:?}");
+                let stored = Some(Found::Stored(WaitState::TimedOut));
+                assert_eq!(asked(&held, &register), stored);
+                let next = FencingToken::new(4).expect("a token");
+                let taken = snapshot(vec![leased(next), sent(state)]);
+                assert_eq!(asked(&taken, &request), None, "another token");
+                assert_eq!(asked(&snapshot(vec![sent(state)]), &request), None);
+            }
+            let mut released = Task::new(task(), Serves::Goal, scope(), home(), START);
+            released.fencing_token = token;
+            let unheld = vec![Record::Task(released), sent(OperationState::Confirmed)];
+            assert_eq!(asked(&snapshot(unheld), &request), None, "no lease holder");
+        }
     }
 }
