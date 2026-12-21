@@ -97,8 +97,19 @@ drop reaches the header's page, that start comes up with every commit. The drop 
 start whose lease meets another holder ends with the store's reason, a start that proves no lease, as on a host
 whose leases are off, opens with no drop, and a page that is dirty, under writeback, locked or held elsewhere by
 the kernel stays cached (entry 386, limits 1 and 5). So a refusal at each start shows a changed header on the
-device only behind a read past the page cache: a reboot, or a direct read of the log's first 32 bytes with the
-store stopped.
+device only behind a read past the page cache, with the store stopped: a read of the log behind a reboot of the
+host, or a direct read (`O_DIRECT`) of the log's first block at offset 0, whose first 32 bytes are the header.
+A direct read takes a buffer, an offset and a length aligned as the file and its device require, such as a
+multiple of the device's logical block size; on XFS a direct read of 32 bytes fails with `EINVAL`. A direct
+read passes the cache only where the file system serves it from the device; where it fails, returns fewer than
+32 bytes or may come from the cache, the read behind a reboot is the one to use. The operator judges the 32
+bytes by the checksum of "The rule": bytes 24 to 31 hold, as two big-endian words, the engine's checksum of
+bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+
+Where a direct read shows a whole header and each start is still refused, a cached page may hold the changed
+header. The direct read leaves that page in place, and a reboot clears it, so the operator leaves the files in
+place, reboots the host with the store stopped and starts the service again, and restores nothing on that read.
+A whole header shows nothing of the index or the frames.
 
 A refusal at each start has a second cause. A power loss inside the engine's own write of a new log header,
 where it restarts the log behind a checkpoint that copied every frame and synced the main file and ahead of the
@@ -106,13 +117,17 @@ next commit's return, can leave a header that is not whole on a device whose wri
 The main file then holds every acknowledged commit. The header's bytes alone do not tell that state from a
 changed header over admitted frames, so the step refuses both.
 
-Where each start is refused and the read past the cache shows a header that is not whole, the operator keeps a
-copy of the refused store file and its log, and then restores the root from a copy, which replaces a file and its
-log together. That restore is what the operator does, as at every start that is refused. The refusal itself
-destroys nothing, and a restore from an older copy drops the commits made behind that copy, so the kept files
-stand for a later recovery of the commits that the refused main file holds. A rollback-mode store beside such a
-log served nothing: before this rule its first open emptied the log and each later open answered `JournalMode`;
-now the first open answers the refusal. It takes the same restore.
+Where each start is refused and a read past the cache shows a header that is not whole, or each start behind a
+reboot is still refused, the operator restores, as at every start that is refused. The three stores restore as
+one unit (`67-one-host-one-user-the-three-stores-restore-as-one-unit.md`): the operator stops the service and
+every other process that holds a store open, keeps a copy of the whole root, each store file with its log,
+outside the place the restore writes, makes that copy durable, and then restores all three stores from one copy,
+which replaces each file and its log together. The refusal itself destroys nothing. A restore from an older copy
+drops the commits made behind that copy in each store, even where the start then comes up, so the kept root
+stands for a possible later recovery of the commits that the refused store's main file and log hold and of those
+that the other two stores made behind that copy. A rollback-mode store beside such a log served nothing: before
+this rule its first open emptied the log and each later open answered `JournalMode`; now the first open answers
+the refusal. It takes the same restore.
 
 ## What waits
 
@@ -122,11 +137,13 @@ Each of these stays as it is, with what brings it forward:
   behind a clean stop, so this comparison then runs behind a kill alone;
 - a start that refuses a store whose log is of another life than its main file: a row of the service's next
   round;
-- the pages of the log beyond its header under a wrong read: the volume's own block check; no row;
-- a log header that the engine's own write tears at a log restart, behind a checkpoint that copied every frame
-  and synced the main file: the main file holds every acknowledged commit, each start refuses, and the operator
-  keeps the refused files ahead of a restore, as "What an operator does" says. No case or row tears that write;
-  a row that tears the engine's 32-byte header write inside a sector brings it forward;
+- the pages of the log beyond its header under a wrong read: the volume's own block check; no row. Its loss, as
+  the outside seat's rows read it, stands in the point below on a wrong read by the engine's recovery;
+- a log header that a power loss tears inside the engine's own write at a log restart, behind a checkpoint that
+  copied every frame and synced the main file and ahead of the next commit's return: the main file then holds
+  every acknowledged commit, each start refuses, and the operator keeps a copy of the whole root ahead of a
+  restore, as "What an operator does" says. No case or row tears that write; a row that tears the engine's
+  32-byte header write inside a sector brings it forward;
 - a wrong read of the header by the engine's recovery alone, the step's read right: the step reads a whole
   header at a count of 0, and the pass empties the log. The outside seat's row loses 40 of 75 acknowledged puts
   in each store, under this form as under the landed step. A first-use step that walks the log's frames at a
@@ -134,11 +151,13 @@ Each of these stays as it is, with what brings it forward:
   on 21 December 2026, behind the outside seat's rows, that the walk stays a measured form outside the repository
   and this state a stated limit, since the fault is one of a single read, the walk refuses one sound store beside
   a live holder that this rule opens, and the walk holds only with the order of the next point. The limit holds
-  for a wrong read of the header or of a frame: where the engine reads one frame wrong at a start, it admits the
-  frames ahead of it, the step's comparison of that prefix with the index passes, and the pass empties the log
-  with the later commits in it, with 40 of 75 acknowledged puts absent for a frame of the first commit, 20 or 21
-  for the middle frame and 1 for the last, in each store, under this form as under the landed step. The stores
-  rely on the volume for the integrity of a read;
+  for a wrong read of the header or of a frame: where a read hands the engine wrong bytes for one frame at a
+  start, the engine's admitted count moves only at a commit frame, so it admits the commits that end ahead of
+  that frame; the step's comparison of that prefix with the index passes, or, at a count of 0 for a frame of the
+  first commit, the step finds the header whole; and the pass empties the log with that frame's commit and every
+  later commit in it that the main file does not hold. The outside seat's rows read 40 of 75 acknowledged puts
+  absent for a frame of the first commit, 20 or 21 for the middle frame and 1 for the last, in each store, under
+  this form as under the landed step. The stores rely on the volume for the integrity of a read;
 - a record store that owes the form-level raise: `validate` commits it ahead of the step and writes the log's
   header anew over one that is not whole. The seat's row on a scratch raise loses 40 of 75 likewise. The
   comparison run ahead of the migration's commit refuses a header that fails its sum and keeps the log, with 0

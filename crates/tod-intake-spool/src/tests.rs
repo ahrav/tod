@@ -12875,6 +12875,39 @@ fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_i
         syncs.set(syncs.get() + 1);
         handle.sync_all()
     };
+    let failed = |code| {
+        Err(OpenError::Failed {
+            step: "sync the spool's log",
+            code,
+        })
+    };
+    for (fault, change, answer, leg) in [
+        (Some(("read", 0, 5)), None, failed(5), "a refused read"),
+        (
+            None,
+            Some((0, recorded::Change::End)),
+            failed(0),
+            "a read that ends behind 16 bytes",
+        ),
+    ] {
+        recorded::FAULT.set(fault);
+        recorded::CHANGE.set(change);
+        drop(positioned());
+        let compared = super::compare(Some(&share), &file, &descriptor, 4_120, &sync);
+        recorded::FAULT.set(None);
+        recorded::CHANGE.set(None);
+        assert_eq!(
+            (
+                compared,
+                syncs.replace(0),
+                positioned(),
+                std::fs::read(&log).expect("read the log")
+            ),
+            (answer, 0, vec![], planted.clone()),
+            "{leg} at a count of 0: the system's error, with no sync, no completed call on the log and the log's \
+             bytes unchanged"
+        );
+    }
     for (bytes, answer, leg) in [
         (planted, Ok(()), "a whole header"),
         (changed, Err(REFUSAL), "byte 24 changed"),

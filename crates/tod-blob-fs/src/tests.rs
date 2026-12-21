@@ -6627,7 +6627,7 @@ mod first_use {
         fn at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes()
          {
             let watched = watched(
-                "at_a_count_of_0_a_failed_read_of_the_log_header",
+                "at_a_count_of_0_a_changed_log_header_is_refused",
                 475,
                 |_| {},
             );
@@ -6660,20 +6660,8 @@ mod first_use {
             for log in [&writes, &short] {
                 log.set_modified(past).expect("set the log's time");
             }
-            let answer = crate::write::compare(&writes, Some(counted), 4_096, &sync, failed);
-            assert_eq!(
-                answer.err().and_then(|failure| failure.fault).map(|fault| (
-                    fault.step,
-                    fault.class,
-                    fault.code
-                )),
-                Some(("the case's read", crate::ErrorClass::Io, 9)),
-                "through a descriptor opened for writes alone, the failure of the system's error 9"
-            );
-            let answer = crate::write::compare(&short, Some(counted), 4_096, &sync, failed);
-            assert!(answer.is_ok(), "a log of 31 bytes passes");
             let time = |log: &File| log.metadata().and_then(|found| found.modified()).ok();
-            let answer = |log: &File| {
+            let outcome = |log: &File| {
                 let answer = crate::write::compare(log, Some(counted), 4_096, &sync, failed);
                 answer.map_err(|failure| {
                     failure
@@ -6681,37 +6669,54 @@ mod first_use {
                         .map(|fault| (fault.step, fault.class, fault.code))
                 })
             };
+            let unread = Err(Some(("the case's read", crate::ErrorClass::Io, 9)));
+            assert_eq!(
+                outcome(&writes),
+                unread,
+                "through a descriptor opened for writes alone, the failure of the system's error 9"
+            );
+            assert_eq!(outcome(&short), Ok(()), "a log of 31 bytes passes");
             let reads = File::open(&long).expect("open the log of 64 bytes for reads");
             assert_eq!(
-                answer(&reads),
+                outcome(&reads),
                 Ok(()),
                 "a readable descriptor over the whole header passes"
+            );
+            assert_eq!(
+                (calls.get(), time(&writes), fs::read(&long).ok()),
+                (0, Some(past), Some(live[..64].to_vec())),
+                "behind the failed read of 64 bytes and the whole header's pass: no sync, the log's time not moved \
+                 and its bytes kept"
             );
             let mut changed = live[..64].to_vec();
             changed[24] ^= 1;
             fs::write(&long, &changed).expect("change byte 24 of the log header");
             writes.set_modified(past).expect("set the log's time");
-            let compare = (
+            let refusal = (
                 "compare the log with the engine's index",
                 crate::ErrorClass::Other,
                 0,
             );
             assert_eq!(
-                (answer(&reads), time(&writes), fs::read(&long).ok()),
-                (Err(Some(compare)), Some(past), Some(changed.clone())),
+                (outcome(&reads), time(&writes), fs::read(&long).ok()),
+                (Err(Some(refusal)), Some(past), Some(changed.clone())),
                 "a readable descriptor over a changed header: the refusal, the log's time not moved and its bytes kept"
             );
-            writes.set_len(32).expect("cut the log to 32 bytes");
-            writes.set_modified(past).expect("set the log's time");
-            assert_eq!(
-                (answer(&writes), fs::read(&long).ok()),
-                (
-                    Err(Some(("the case's read", crate::ErrorClass::Io, 9))),
-                    Some(changed[..32].to_vec())
-                ),
-                "a log of 32 bytes through a descriptor opened for writes alone: the failure of the system's error 9, \
-                 and the log's bytes kept"
-            );
+            for (length, answer) in [(32, unread), (31, Ok(()))] {
+                writes.set_len(length).expect("cut the log");
+                writes.set_modified(past).expect("set the log's time");
+                assert_eq!(
+                    (outcome(&writes), time(&writes), fs::read(&long).ok()),
+                    (
+                        answer,
+                        Some(past),
+                        Some(changed[..length as usize].to_vec())
+                    ),
+                    "a log of {length} bytes through a descriptor opened for writes alone: the failure of the \
+                     system's error 9 where the step reads the header, else a pass; the log's time not moved and \
+                     its bytes kept"
+                );
+            }
             assert_eq!(
                 (calls.get(), time(&writes), time(&short)),
                 (0, Some(past), Some(past)),
