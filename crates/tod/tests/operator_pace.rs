@@ -12582,8 +12582,10 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                         came, mut tried, ..
                     } = up_over(root, &side);
                     if came {
-                        let id = format!("killed-{arm}-{tool}-{round}");
-                        let _ = side.call(&post("/v1/intake", &event(&id)));
+                        for nth in 0..knob("TOD_LOOP_KILLED_KEYS", 1) {
+                            let id = format!("killed-{arm}-{tool}-{round}-{nth}");
+                            let _ = side.call(&post("/v1/intake", &event(&id)));
+                        }
                         std::thread::sleep(Duration::from_millis(200));
                     }
                     if let Some(mut process) = tried.process.take() {
@@ -12592,6 +12594,22 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     }
                 }
                 let logs_ahead: u64 = log_bytes(root).iter().map(|log| log.1).sum();
+                if let Some(dir) = std::env::var_os("TOD_LOOP_TRACE") {
+                    let _ = fs::create_dir_all(&dir);
+                    let to = Path::new(&dir).join(format!("round-{round}.strace"));
+                    let line = format!(
+                        "strace -f -ttt -T -o {} {} status {} > /dev/null 2>&1",
+                        to.display(),
+                        env!("CARGO_BIN_EXE_tod"),
+                        data(root).display()
+                    );
+                    println!(
+                        "{label}: t: round={round} log_bytes_ahead={logs_ahead} a status under a \
+                         trace: {:?}; log bytes behind it: {:?}",
+                        timed_line(&line),
+                        log_bytes(root)
+                    );
+                }
                 let mut held_word = None;
                 if held_arm {
                     let word = says[turn % says.len()];
