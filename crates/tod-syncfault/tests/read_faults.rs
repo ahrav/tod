@@ -1057,7 +1057,7 @@ fn the_index_by_delivery_loses_entries_where_a_read_of_the_record_stores_file_an
 }
 
 #[test]
-#[ignore = "fails on main at 97f853ec: a whole read of the record store's file that returns another page's bytes leaves the index by delivery without the entries of the deliveries taken in behind it"]
+#[ignore = "void on main at 99558568: the index's root is page 2, so the arm hands back the file's first page, the engine answers code 11 at the read and the loop ends with stores; an index page's bytes in the root's place are not made"]
 fn a_read_of_the_record_stores_file_that_answers_another_pages_bytes_leaves_the_store_whole() {
     let row = Row::looped(
         "read-faults-records-other-red",
@@ -1065,6 +1065,7 @@ fn a_read_of_the_record_stores_file_that_answers_another_pages_bytes_leaves_the_
     );
     assert_eq!(row.log.len(), 1, "{:?}", row.log);
     let judged = row.judged();
+    println!("WITNESS\t{:?}\t{}\t{:?}", row.log, judged.line(), row.lines);
     assert!(judged.whole(ALL), "{:?} {}", row.lines, judged.line());
 }
 
@@ -1184,7 +1185,7 @@ fn the_loop_idles_healthy_and_quiet_where_reads_of_the_compartments_file_fail_fo
 }
 
 #[test]
-#[ignore = "fails on main at 97f853ec: where each put of a compartment fails at a read, the loop idles with healthy in the health file and quiet in the document, and the status word exits 0"]
+#[ignore = "void on main at 99558568: green by the status word's refusal of the harness's root (the registration names another compartment, grant or publish set); the loop stays healthy and quiet, with unread at 2 in the document"]
 fn reads_of_the_compartments_file_that_fail_for_good_are_told_by_a_line() {
     let row = Row::looped("read-faults-blobs-rest-red", "BLOBS eio 1 rest");
     assert!(!row.log.is_empty());
@@ -1192,6 +1193,12 @@ fn reads_of_the_compartments_file_that_fail_for_good_are_told_by_a_line() {
     let told = row.ended_with_stores()
         || !row.said("document\t").contains("\"state\":\"quiet\"")
         || !said.starts_with("status Some(0)");
+    println!(
+        "WITNESS\tended_with_stores={}\t{}\t{said}\t{:?}",
+        row.ended_with_stores(),
+        row.said("document\t"),
+        row.lines
+    );
     assert!(told, "{:?} {said}", row.lines);
 }
 

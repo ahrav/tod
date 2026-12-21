@@ -17,6 +17,35 @@ struct Case {
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// `EVICTED` pairs each recorded log path with the number of byte offsets where the live and device copies
+    /// differ.
+    static EVICTED: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `SAID` stores lines from `said` that contain `\tERR`.
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const COMPARED: &str = "compare the log with the engine's index";
+
+fn evicted(part: &str) -> usize {
+    EVICTED.with_borrow(|logs| {
+        let named = logs.iter().filter(|(name, _)| name.contains(part));
+        named.map(|(_, changed)| changed).sum()
+    })
+}
+
+fn refused_at_the_comparison(part: &str) {
+    assert!(
+        evicted(part) > 0,
+        "the eviction changes a byte of a log whose path holds {part}"
+    );
+    let said = SAID.with_borrow(Clone::clone);
+    assert!(
+        said.iter().any(|line| line.contains(COMPARED)),
+        "a call of the later start answers the comparison's refusal: {said:?}"
+    );
+}
+
 fn library() -> PathBuf {
     let profile = Path::new(EXE).parent().expect("the binary's directory");
     let name = "libtod_syncfault.so";
@@ -114,6 +143,13 @@ impl Case {
             let mut device = fs::read(image.join(held)).unwrap_or_default();
             let length = fs::metadata(&live).expect("read the log's length").len();
             device.resize(usize::try_from(length).expect("a log's length"), 0);
+            let cached = fs::read(&live).expect("read the live log");
+            let changed = cached.iter().zip(&device).filter(|(a, b)| a != b).count();
+            println!(
+                "EVICT\t{}\tchanged={changed}\tlength={length}",
+                held.display()
+            );
+            EVICTED.with_borrow_mut(|logs| logs.push((held.display().to_string(), changed)));
             let file = fs::OpenOptions::new().write(true).open(&live);
             let file = file.expect("open the live log");
             file.write_all_at(&device, 0).expect("write the log");
@@ -121,6 +157,11 @@ impl Case {
     }
 
     fn check(&self, store: &str) -> String {
+        let said = fs::read_to_string(self.dir.join("log")).unwrap_or_default();
+        for line in said.lines().filter(|line| line.contains("\tERR")) {
+            println!("WITNESS\t{line}");
+            SAID.with_borrow_mut(|lines| lines.push(line.to_owned()));
+        }
         let mut command = Command::new(EXE);
         command
             .args(["pass", "check", store])
@@ -249,9 +290,9 @@ fn record_store_reads_every_commit_behind_a_stop_inside_its_first_use_step() {
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the first-use step reads a log whose pages left, writes the device's bytes back and copies frames that the device never held"]
 fn record_store_reads_every_commit_where_the_logs_pages_leave_inside_its_first_use_step() {
     reads_every_put(&behind_a_later_start("records", "16", Window::Step, true));
+    refused_at_the_comparison("store.db-wal");
 }
 
 #[test]
@@ -272,9 +313,9 @@ fn blob_store_reads_every_payload_behind_a_stop_inside_its_first_use_step() {
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the first-use step reads a log whose pages left, writes the device's bytes back and copies frames that the device never held"]
 fn blob_store_reads_every_payload_where_the_logs_pages_leave_inside_its_first_use_step() {
     reads_every_put(&behind_a_later_start("blobs", "12", Window::Step, true));
+    refused_at_the_comparison(".db-wal");
 }
 
 #[test]
@@ -283,7 +324,7 @@ fn blob_store_reads_every_payload_behind_a_handle_that_reads_ahead_of_its_first_
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the first-use step reads a log whose pages left, writes the device's bytes back and copies frames that the device never held"]
+#[ignore = "void on main at 99558568: the handle's first read runs the first-use step, which empties the log, and the eviction at this gate changes no byte"]
 fn blob_store_reads_every_payload_where_the_logs_pages_leave_between_a_read_and_the_first_put() {
     reads_every_put(&behind_a_later_start("blobs", "12", Window::Reads, true));
 }
@@ -373,6 +414,9 @@ fn behind_a_turned_back_transaction(evict: bool) -> String {
     if evict {
         let live = fs::OpenOptions::new().write(true).open(case.log());
         let live = live.expect("open the live log");
+        let cached = fs::read(case.log()).expect("read the live log");
+        let changed = cached.iter().zip(&device).filter(|(a, b)| a != b).count();
+        EVICTED.with_borrow_mut(|logs| logs.push(("records/store.db-wal".to_owned(), changed)));
         live.write_all_at(&device, 0).expect("write the log");
         assert_eq!(
             case.judged(),
@@ -391,9 +435,9 @@ fn record_store_reads_every_commit_behind_a_refused_transaction_that_spilled() {
 }
 
 #[test]
-#[ignore = "fails on main at 14644ba9: the first-use step copies a refused transaction's frames, whose chain holds"]
 fn record_store_reads_every_commit_where_the_device_holds_a_refused_transactions_frames() {
     reads_every_put(&behind_a_turned_back_transaction(true));
+    refused_at_the_comparison("store.db-wal");
 }
 
 fn blob_log(world: &Path) -> PathBuf {
@@ -505,9 +549,9 @@ fn blob_store_reads_every_payload_behind_a_refused_batch_that_spilled() {
 }
 
 #[test]
-#[ignore = "fails on main at ba3d7c01: the first-use step copies a refused batch's frames, whose chain holds"]
 fn blob_store_reads_every_payload_where_the_device_holds_a_refused_batchs_frames() {
     reads_every_put(&behind_a_turned_back_batch(true, true));
+    refused_at_the_comparison(".db-wal");
 }
 
 /// A holder puts once and stands. A second process puts a batch through a handle of its own and ends inside
@@ -591,9 +635,9 @@ fn blob_store_reads_every_payload_behind_a_batch_that_a_kill_ended_beside_a_hold
 }
 
 #[test]
-#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of a batch that a kill ended"]
 fn blob_store_reads_every_payload_where_the_device_holds_the_frames_of_a_batch_that_a_kill_ended() {
     reads_every_put(&behind_a_batch_that_a_kill_ended(true));
+    refused_at_the_comparison(".db-wal");
 }
 
 fn spool_log(world: &Path) -> PathBuf {
@@ -915,10 +959,10 @@ fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_beside
 }
 
 #[test]
-#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of a transaction that a kill ended"]
 fn record_store_reads_every_commit_where_the_device_holds_the_frames_of_a_transaction_that_a_kill_ended()
  {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(SPILLED, true));
+    refused_at_the_comparison("store.db-wal");
 }
 
 #[test]
@@ -927,10 +971,10 @@ fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_behind
 }
 
 #[test]
-#[ignore = "fails on main at 9eeb3c66: the first-use step copies the first frame of a transaction that a kill ended"]
 fn record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_transaction_that_a_kill_ended()
  {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(FIRST_FRAME, true));
+    refused_at_the_comparison("store.db-wal");
 }
 
 #[test]
@@ -939,10 +983,10 @@ fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_ahead_
 }
 
 #[test]
-#[ignore = "fails on main at 9eeb3c66: the first-use step copies the first frame of a commit that a kill ended ahead of its sync"]
 fn record_store_reads_every_commit_where_the_device_holds_every_frame_of_a_transaction_that_a_kill_ended()
  {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(EVERY_FRAME, true));
+    refused_at_the_comparison("store.db-wal");
 }
 
 #[test]
@@ -1284,6 +1328,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             .status()
             .expect("start the command");
         leased = ended.code() == Some(3);
+        println!("PAUSE\tleased={leased}");
         if leased {
             assert_eq!(
                 ends(&wal),
@@ -1450,6 +1495,17 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     }
 }
 
+fn refused_once_over_a_changed_log(root: &Root, part: &str) {
+    assert!(
+        evicted(part) > 0,
+        "the eviction changes a byte of a log whose path holds {part}"
+    );
+    assert!(
+        root.refused,
+        "the later start ends with the stores unopened"
+    );
+}
+
 fn opens_whole_with_no_pause(root: &Root) {
     assert!(root.opened, "no start of the service opened the stores");
     assert!(root.answered, "tod status failed: {}", root.said);
@@ -1510,14 +1566,14 @@ fn the_service_opens_behind_a_start_that_ended_ahead_of_its_first_commit_behind_
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the first-use step of a start that ends ahead of its first commit writes the device's bytes back and copies frames the device never held, and no start opens"]
-fn the_service_opens_where_a_start_ended_ahead_of_its_first_commit_and_the_device_holds_the_first_frame_of_a_pause()
+fn the_service_opens_where_the_logs_pages_leave_under_a_start_that_ended_ahead_of_its_first_commit_behind_a_kill_inside_its_failed_commit()
  {
-    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
-        true,
-        true,
-        Opener::Refused,
-    ));
+    let root = behind_a_service_whose_commit_failed(true, true, Opener::Refused);
+    assert!(
+        evicted("records/store.db-wal") > 0,
+        "the eviction changes the record store's log"
+    );
+    opens_whole_with_no_pause(&root);
 }
 
 #[test]
@@ -1553,14 +1609,11 @@ fn the_service_alone_refuses_once_and_opens_where_the_logs_pages_leave_ahead_of_
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the first-use step writes the device's bytes back and copies frames the device never held, and no start opens"]
 fn the_service_alone_opens_where_the_logs_pages_leave_behind_its_validation_behind_a_kill_inside_its_failed_commit()
  {
-    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
-        true,
-        true,
-        Opener::Alone,
-    ));
+    let root = behind_a_service_whose_commit_failed(true, true, Opener::Alone);
+    refused_once_over_a_changed_log(&root, "records/store.db-wal");
+    opens_whole_with_no_pause(&root);
 }
 
 #[test]
@@ -1573,14 +1626,11 @@ fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_a_blob_put() 
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the blob store's first-use step writes the device's bytes back and copies frames the device never held into the compartment's file"]
 fn the_service_alone_opens_where_a_compartments_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_a_blob_put()
  {
-    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
-        true,
-        true,
-        Opener::Blob,
-    ));
+    let root = behind_a_service_whose_commit_failed(true, true, Opener::Blob);
+    refused_once_over_a_changed_log(&root, "blobs/");
+    opens_whole_with_no_pause(&root);
 }
 
 #[test]
@@ -1603,7 +1653,7 @@ fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside
 }
 
 #[test]
-#[ignore = "fails on main at 3e01c4cb: the first-use step of tod status writes the device's bytes back and copies frames the device never held, and no start opens"]
+#[ignore = "void on main at 99558568: the root's lock refuses the pause, which writes no frame, and the status word drops the log's cached pages ahead of its open, so the eviction at this gate changes no byte"]
 fn the_service_opens_where_tod_status_opened_first_and_the_device_holds_the_first_frame_of_a_pause()
 {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
@@ -1622,10 +1672,10 @@ fn the_service_alone_opens_behind_a_kill_inside_the_failed_commit_of_a_delivery_
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0: the first-use step writes the device's bytes back and copies frames the device never held, and no start opens"]
 fn the_service_alone_opens_where_the_logs_pages_leave_behind_a_kill_inside_the_failed_commit_of_a_delivery_behind_quiet_passes()
  {
     let root = behind_a_service_whose_commit_failed(true, true, Opener::Fed);
+    refused_once_over_a_changed_log(&root, "records/store.db-wal");
     opens_whole_with_no_pause(&root);
     assert!(root.events >= 5, "the acknowledged deliveries' events");
 }

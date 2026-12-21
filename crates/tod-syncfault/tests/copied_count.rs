@@ -297,7 +297,6 @@ fn the_files_as_found_after_a_copy_from_the_page_cache_recover_half_of_the_last_
 
 /// Under each frame of the last commit, the device holds an earlier frame of the same page.
 #[test]
-#[ignore = "finding 115: first use truncates the WAL behind a copy of the device's frames"]
 fn first_use_keeps_each_acknowledged_rewrite_after_a_copy_of_the_devices_frames() {
     let (base, _second) = copied_after_eviction("device", true, &[LOW]);
     assert_eq!(pages(&base.device)[4], pages(&base.cached)[4]);
@@ -306,6 +305,7 @@ fn first_use_keeps_each_acknowledged_rewrite_after_a_copy_of_the_devices_frames(
     let step = opened(&base.root());
     let answer = admitted(&step);
     let reads = base.reads(step);
+    assert_eq!(answer, Err(COMPARED.to_owned()), "the first use's answer");
     assert!(
         kept(&base, &reads),
         "first use answered {answer:?}; reads {reads:?}"
@@ -327,13 +327,13 @@ fn first_use_keeps_each_subject_after_a_copy_of_the_devices_frames_of_another_pa
 }
 
 #[test]
-#[ignore = "finding 115: first use truncates the WAL behind a copy of the device's frames"]
 fn first_use_keeps_each_acknowledged_rewrite_after_a_copy_of_a_frame_the_device_lacks() {
     let (base, _second) = copied_after_eviction("device-short", false, &[LOW]);
     assert_eq!(pages(&base.device).len(), 4);
     let step = opened(&base.root());
     let answer = admitted(&step);
     let reads = base.reads(step);
+    assert_eq!(answer, Err(COMPARED.to_owned()), "the first use's answer");
     assert!(
         kept(&base, &reads),
         "first use answered {answer:?}; reads {reads:?}"
@@ -341,12 +341,12 @@ fn first_use_keeps_each_acknowledged_rewrite_after_a_copy_of_a_frame_the_device_
 }
 
 #[test]
-#[ignore = "finding 115: first use truncates the WAL behind a copy of the device's frames"]
 fn an_adopted_connection_that_copied_the_devices_frames_keeps_each_acknowledged_rewrite() {
     let (base, second) = copied_after_eviction("device-adopted", true, &[LOW]);
     let step = SqliteStore::from_connection(second, clock());
     let answer = admitted(&step);
     let reads = base.reads(step);
+    assert_eq!(answer, Err(COMPARED.to_owned()), "the first use's answer");
     assert!(
         kept(&base, &reads),
         "first use answered {answer:?}; reads {reads:?}"
@@ -416,7 +416,6 @@ fn first_use_keeps_the_rewrites_of_a_wal_whose_stale_copied_count_equals_its_adm
 }
 
 #[test]
-#[ignore = "finding 115: first use truncates a WAL whose stale copied count covers uncopied frames"]
 fn first_use_keeps_the_rewrites_of_a_wal_whose_stale_copied_count_exceeds_its_admitted_count() {
     let (dir, _holder, second) = restarted("count-above");
     stale(&dir.join("root"), 10);
@@ -424,6 +423,7 @@ fn first_use_keeps_the_rewrites_of_a_wal_whose_stale_copied_count_exceeds_its_ad
     let step = opened(&dir.join("root"));
     let answer = admitted(&step);
     let reads = rewrites(&dir, step);
+    assert_eq!(answer, Err(COMPARED.to_owned()), "the first use's answer");
     let whole = reads.iter().all(|read| *read == Ok(5));
     assert!(whole, "first use answered {answer:?}; reads {reads:?}");
 }
@@ -600,13 +600,13 @@ fn first_use_refuses_a_whole_store_beside_a_process_that_copied_from_the_page_ca
 }
 
 #[test]
-#[ignore = "finding 115: first use truncates the WAL behind a copy of the device's frames"]
 fn first_use_keeps_each_acknowledged_rewrite_beside_a_process_that_copied_the_devices_frames() {
     let (base, child) = beside_a_process("process-device", "after");
     let step = opened(&base.root());
     let answer = admitted(&step);
     let reads = base.reads(step);
     ended(&base, child);
+    assert_eq!(answer, Err(COMPARED.to_owned()), "the first use's answer");
     assert!(
         kept(&base, &reads),
         "first use answered {answer:?}; reads {reads:?}"
