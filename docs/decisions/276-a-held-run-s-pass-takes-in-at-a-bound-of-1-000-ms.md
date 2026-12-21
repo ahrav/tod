@@ -201,6 +201,8 @@ time lies under the run's lease (limit 2). A pass that takes nothing in makes no
 1. The bound holds for a pass, not for a host: a caller whose step is longer than 1,000 ms takes in once a step at
    most, and not in a waking pass or in a pass that ends the run by its top judgment. At the slowest step the
    specification allows, the cursor's check can be 30,000 ms old and more.
+   In the service of #216 the bound reads 1,000 ms where a wake of the loop follows and the loop's idle period of
+   5,000 ms where none does, since the loop waits for a wake or its idle period behind a quiet pass.
 2. A pass that blocks inside one port call, a model call or a dispatch among them, holds the take-in for that call's
    length; a second thread or a second worker covers it. The take-in's own time lies between the pass's judgments
    and its relay, under the run's lease, where before this entry the worker held no run while it took in; one
