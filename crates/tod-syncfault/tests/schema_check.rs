@@ -1595,7 +1595,15 @@ fn pending(draw: u128) -> Transaction {
     let kind = EventKind::new("report").expect("a valid label");
     let hash = ContentHash::of(&draw.to_le_bytes());
     let delivery = DeliveryId::new(asked(), key);
-    let event = Event::new(id, delivery, kind, hash, scope, CompartmentId::of(scope), at);
+    let event = Event::new(
+        id,
+        delivery,
+        kind,
+        hash,
+        scope,
+        CompartmentId::of(scope),
+        at,
+    );
     Transaction::new().put(Record::Event(event), Expect::Absent)
 }
 
@@ -1646,7 +1654,11 @@ fn a_summary_counts_a_peers_pending_event_ahead_of_and_behind_the_handles_commit
     assert_eq!(figures(&store), (3, 3), "behind the peer's commit");
     assert_eq!(row.commit(&store, pending(4)), Ok(()), "the third commit");
     assert_eq!(figures(&store), (4, 4), "behind the handle's third commit");
-    assert_eq!(second.commit(pending(5)), Ok(()), "the peer's second commit");
+    assert_eq!(
+        second.commit(pending(5)),
+        Ok(()),
+        "the peer's second commit"
+    );
     assert_eq!(
         figures(&store),
         (5, 5),
@@ -1661,7 +1673,11 @@ fn a_summary_counts_a_peers_pending_event_ahead_of_and_behind_the_handles_commit
 fn compared_then_asked(name: &str) -> (PathBuf, SqliteStore, Row, SqliteStore) {
     let (records, store, mut row) = store_of(name);
     let second = second_handle(&records);
-    assert_eq!(second.commit(pending(10)), Ok(()), "{name}: the peer's commit");
+    assert_eq!(
+        second.commit(pending(10)),
+        Ok(()),
+        "{name}: the peer's commit"
+    );
     assert_eq!(
         row.commit(&store, pending(11)),
         Ok(()),
@@ -1687,11 +1703,23 @@ fn a_trigger_added_by_a_peer_behind_a_summary_that_follows_a_comparison_quaranti
 #[test]
 fn a_summary_that_follows_a_comparison_counts_a_peers_pending_event_and_the_next_commit_passes() {
     let (records, store, mut row, second) = compared_then_asked("summary-behind-data");
-    assert_eq!(second.commit(pending(12)), Ok(()), "the peer's second commit");
-    assert_eq!(figures(&store), (3, 3), "the summary behind the peer's commit");
+    assert_eq!(
+        second.commit(pending(12)),
+        Ok(()),
+        "the peer's second commit"
+    );
+    assert_eq!(
+        figures(&store),
+        (3, 3),
+        "the summary behind the peer's commit"
+    );
     assert_eq!(row.commit(&store, put(3)), Ok(()), "the commit behind it");
     assert!(store.fault().is_none(), "no fault");
     assert!(held(&records, 3), "the put stands");
-    assert_eq!(figures(&store), (3, 3), "the summary behind the handle's commit");
+    assert_eq!(
+        figures(&store),
+        (3, 3),
+        "the summary behind the handle's commit"
+    );
     row.expect(&[1, 1, 1, 1], &[1, 0, 1, 1]);
 }
