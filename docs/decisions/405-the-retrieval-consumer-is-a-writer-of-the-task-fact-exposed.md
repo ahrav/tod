@@ -45,7 +45,9 @@ nothing more. Facts only rise, and the gate's read is not changed.
   Before Find, the consumer checks the versions of the task, its scope chain and the kept claims. If they still
   match, the gate's decisions and the statements still apply. Otherwise the consumer rereads the kept claims
   through the gate. A revoked claim gives `Denied`; a changed version gives `Stale`. Neither goes to the provider.
-  If the authority or a retained claim changes during this second pass, the call returns `Contended`. These
+  Where the second pass keeps no claim and the binding grants no source, the call sends no Find and goes on to the
+  final reread with the gaps it holds. Where a Find is still to be sent, the call returns `Contended` if the
+  authority changes after the judgement behind the Bind or a claim changes after the second pass kept it. These
   checks establish a snapshot before the send. The window that stays runs from that check to the provider's
   receipt of the Find: a claim revoked, rewritten or disputed inside it still goes out as a candidate in that
   Find, and the reread after the Find keeps it out of the result with `Denied` or `Stale`. The final
