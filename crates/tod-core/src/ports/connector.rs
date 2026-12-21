@@ -352,7 +352,9 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         at(run.saturating_add(1_000)),
     );
     stage(Stage::Clock(clock));
+    point("held", 20, "b");
     point("held", 10, "a");
+    point("held", 30, "c");
     let held = ask("held", None);
     assert_eq!(
         (
@@ -361,7 +363,12 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
             held.cover(),
             held.content()
         ),
-        (&resource("held"), clock, whole, Some(&content(&["a"]))),
+        (
+            &resource("held"),
+            clock,
+            whole,
+            Some(&content(&["a", "b", "c"]))
+        ),
         "a held resource reads back whole with its content under the reference asked and the time staged"
     );
     let asked = window(100, 200);
@@ -399,24 +406,28 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         .collect();
     let message = "a part holds the points inside its stated window alone";
     assert_eq!(part.content(), Some(&content(&within)), "{message}");
-    point("lagged", 20, "first");
-    point("lagged", 10, "second");
+    point("lagged", 10, "first");
+    point("lagged", 30, "second");
+    point("lagged", 20, "third");
     stage(Stage::Fault(Fault::Lag));
-    let lagged = ask("lagged", Some(window(10, 21)));
+    let lagged = ask("lagged", Some(window(10, 31)));
     let message = "a stated lag answers whole and behind";
     assert_eq!(lagged.cover(), Cover::Whole(Freshness::Behind), "{message}");
     let message = "a stated lag holds the state before the last hold";
-    assert_eq!(lagged.content(), Some(&content(&["first"])), "{message}");
+    let before = content(&["first", "second"]);
+    assert_eq!(lagged.content(), Some(&before), "{message}");
+    let later = at(run.saturating_add(2_000));
+    stage(Stage::Clock(later));
     for (fault, cover, message) in [
         (
             Fault::Denied,
             Cover::Denied,
-            "a denied read answers denied with no window, revision or content",
+            "a denied read answers denied with no window, revision or content, under the reference asked and the time staged",
         ),
         (
             Fault::Down,
             Cover::Unavailable,
-            "an outage answers unavailable with no window, revision or content",
+            "an outage answers unavailable with no window, revision or content, under the reference asked and the time staged",
         ),
     ] {
         stage(Stage::Fault(fault));
@@ -429,10 +440,14 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
             ended.revision(),
             ended.content(),
         );
-        let expected = (&resource("edges"), clock, cover, None, None, None);
+        let expected = (&resource("edges"), later, cover, None, None, None);
         assert_eq!(readings, expected, "{message}");
     }
-    for answer in [held, edges, empty, part, lagged] {
+    let named = ["held", "edges", "edges", "edges", "lagged"];
+    for (answer, name) in [held, edges, empty, part, lagged].into_iter().zip(named) {
+        let stated = (answer.reference(), answer.observed());
+        let message = "every answer states the reference asked and the time staged";
+        assert_eq!(stated, (&resource(name), clock), "{message}");
         let revision = answer.revision().map_or("", Revision::as_str);
         let named = answer.reference().as_str().contains(&token) || revision.contains(&token);
         assert!(

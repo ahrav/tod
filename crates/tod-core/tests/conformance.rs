@@ -362,16 +362,37 @@ mod conformance {
             );
             let message = "in part, a read with no window holds every point and states none";
             assert_eq!(readings(None), (part, None, held(b"abcd")), "{message}");
+            let revision = connector.read(&read("r", None)).revision().cloned();
+            let message = "in part, the revision holds the count of holds";
+            assert_eq!(
+                revision.as_ref().map(Revision::as_str),
+                Some("scripted@4"),
+                "{message}"
+            );
             let connector = scripted();
-            connector.hold(locator("r"), at(20), b"a".to_vec());
-            connector.hold(locator("r"), at(10), b"b".to_vec());
             connector.fail(Fault::Lag);
+            let never = connector.read(&read("q", None));
+            let stated = (
+                never.observed(),
+                never.revision().map(Revision::as_str),
+                never.content(),
+            );
+            let message =
+                "the clock reads 0 until set, and a lag over a resource never held is empty";
+            assert_eq!(
+                stated,
+                (at(0), Some("scripted@0"), held(b"").as_ref()),
+                "{message}"
+            );
+            for (time, text) in [(10, "a"), (30, "b"), (20, "c")] {
+                connector.hold(locator("r"), at(time), text.as_bytes().to_vec());
+            }
             let behind = connector.read(&read("r", None));
             let stated = (behind.revision().map(Revision::as_str), behind.content());
             let message = "a lag states the revision and the content before the last hold";
             assert_eq!(
                 stated,
-                (Some("scripted@1"), held(b"a").as_ref()),
+                (Some("scripted@2"), held(b"ab").as_ref()),
                 "{message}"
             );
             let (one, other) = (scripted(), scripted());

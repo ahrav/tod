@@ -253,7 +253,7 @@ mod conformance {
 
         #[test]
         fn suite_refuses_a_denial_given_as_empty() {
-            let rule = "a denied read answers denied with no window, revision or content";
+            let rule = "a denied read answers denied with no window, revision or content, under the reference asked and the time staged";
             suite_over(rule, |inner, read| {
                 let answer = inner.read(read);
                 if answer.cover() == Cover::Denied {
@@ -266,7 +266,7 @@ mod conformance {
 
         #[test]
         fn suite_refuses_an_outage_given_as_empty() {
-            let rule = "an outage answers unavailable with no window, revision or content";
+            let rule = "an outage answers unavailable with no window, revision or content, under the reference asked and the time staged";
             suite_over(rule, |inner, read| {
                 let answer = inner.read(read);
                 if answer.cover() == Cover::Unavailable {
