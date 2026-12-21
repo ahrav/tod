@@ -4,10 +4,13 @@ use std::time::Duration;
 
 use retrieval_port::frames::FIND;
 use retrieval_port::seeded::principals;
+use retrieval_port::set::{directory, load};
 use retrieval_socket::desk::wall;
+use retrieval_socket::factory::Socketed;
 use retrieval_socket::link::{Mend, Reading};
 use retrieval_socket::scene::{Scene, query};
 use retrieval_socket::served::SILENT;
+use tod_core::ports::retrieval::conformance;
 use tod_core::records::Timestamp;
 
 const DEADLINE: u64 = 200;
@@ -67,4 +70,17 @@ fn an_adapter_whose_clock_runs_behind_is_left_at_the_deadline_and_the_margin() {
     assert_eq!(told, DROPPED);
     returned_by_the_deadline_and_the_margin(micros);
     assert_eq!(call(&mut scene).0, WHOLE);
+}
+
+#[test]
+fn the_suite_passes_over_the_wrapped_adapter_and_plays_every_step() {
+    let set = load(&directory()).expect("the six files load");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("suite{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("the test's directory");
+    let program = Path::new(env!("CARGO_BIN_EXE_provider"));
+    let margin = Duration::from_millis(MARGIN);
+    let made = Socketed::watched(program, &dir, Arc::new(wall), margin);
+    let played = conformance(&made, &set);
+    assert_eq!(played.not_played, Vec::<String>::new());
+    assert!(!played.accepted.is_empty());
 }

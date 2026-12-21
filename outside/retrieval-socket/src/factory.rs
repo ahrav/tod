@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use retrieval_port::adapter::Wired;
 use retrieval_port::flaw::Flaw;
@@ -11,6 +12,7 @@ use crate::link::{Mend, Reading, Socket, Wait};
 use crate::remote::Remote;
 use crate::routed::Routed;
 use crate::served::SILENT;
+use crate::watched::Watched;
 
 pub struct Socketed {
     pub remote: Remote,
@@ -36,6 +38,17 @@ impl Socketed {
         let routed = Routed::new(remote.data(), Arc::new(wall));
         Self {
             port: Box::new(Wired::new(routed, Flaw::None)),
+            remote,
+        }
+    }
+
+    /// The socket adapter reads `clock`; the wrapper around it reads `wall`.
+    pub fn watched(program: &Path, dir: &Path, clock: Reading, margin: Duration) -> Self {
+        let remote = Remote::start(program, dir);
+        let socket = Socket::new(remote.data(), clock, Wait::Clock, Mend::Fresh);
+        let inner: Arc<dyn Retrieval> = Arc::new(Wired::new(socket, Flaw::None));
+        Self {
+            port: Box::new(Watched::new(inner, Arc::new(wall), margin)),
             remote,
         }
     }

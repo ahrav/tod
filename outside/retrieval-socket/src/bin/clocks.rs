@@ -31,6 +31,8 @@ fn said(panic: &(dyn Any + Send)) -> String {
 
 fn main() {
     let base = PathBuf::from(std::env::args().nth(1).expect("a directory for the runs"));
+    let margin = std::env::args().nth(2).and_then(|ms| ms.parse().ok());
+    let margin: Option<Duration> = margin.map(Duration::from_millis);
     let program = std::env::current_exe().expect("the program's path");
     let program = program.with_file_name("provider");
     std::panic::set_hook(Box::new(|_| {}));
@@ -49,7 +51,10 @@ fn main() {
         let (program, held) = (program.clone(), dir.clone());
         std::thread::spawn(move || {
             let set = load(&directory()).expect("the six files load");
-            let made = Socketed::with_clock(&program, &held, clock(by));
+            let made = match margin {
+                Some(margin) => Socketed::watched(&program, &held, clock(by), margin),
+                None => Socketed::with_clock(&program, &held, clock(by)),
+            };
             let began = Instant::now();
             let played = catch_unwind(AssertUnwindSafe(|| conformance(&made, &set)));
             let told = match played {
