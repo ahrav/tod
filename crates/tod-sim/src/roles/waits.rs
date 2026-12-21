@@ -12,10 +12,10 @@ use tod_kernel::KernelError;
 
 use crate::plan_tasks::{MAX_ROWS, RowPlan};
 use crate::plan_waits::{Class, WaitRow, completion};
-use crate::ports::Verb;
+use crate::ports::{Found, Verb};
 use crate::report::{Failure, FailureId, Word};
 use crate::roles::tasks::{Held, Host, class_after, event_at, not_running, step_form};
-use crate::roles::{Class as Answer, Did, attempt, classify, fenced, step_verb};
+use crate::roles::{Class as Answer, Did, attempt, classify, fenced, found, step_verb};
 use crate::slot::{Attempt, Phase, SlotContext};
 
 /// Settle form 0 offers the row's completion, 1 a due timeout, 2 a timeout one millisecond before the
@@ -237,6 +237,9 @@ pub(crate) fn register(
                 let answer = fenced(ctx, verb, |kernel, lease| {
                     kernel.register_wait(lease, request)
                 });
+                if let Some(Ok(state)) = &answer {
+                    found(ctx, Found::Stored(*state))?;
+                }
                 answer.map(|answer| answer.map(|_| ()))
             }
         };
