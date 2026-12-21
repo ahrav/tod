@@ -1,0 +1,110 @@
+[package]
+name = "retrieval-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A consumer of Bind, Find and Read over a scripted provider with a made clock, with a control for each failure, wrong variants of the consumer and two programs that print which case shows each variant and which failures a reply's value tells apart."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+mutants = [
+    "dep:wall-clock-urandom",
+    "wall-clock-urandom/mutants",
+    "dep:tod-host-os",
+    "dep:tod-destination-file",
+    "dep:job-wire",
+]
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+tod-kernel = { path = "../../crates/tod-kernel" }
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+tod-intake-spool = { path = "../../crates/tod-intake-spool" }
+tod-blob-fs = { path = "../../crates/tod-blob-fs" }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
+tod-host-os = { path = "../../crates/tod-host-os", optional = true }
+tod-destination-file = { path = "../../crates/tod-destination-file", optional = true }
+job-wire = { path = "../job-wire", optional = true }
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+retrieval-wire = { path = ".", features = ["mutants"] }
+tod-destination-file = { path = "../../crates/tod-destination-file" }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "matrix"
+required-features = ["mutants"]
+
+[[bin]]
+name = "sweep"
+required-features = ["mutants"]
+
+[[bin]]
+name = "sides"
+required-features = ["mutants"]
+
+[[bin]]
+name = "judged"
+required-features = ["mutants"]
+
+[[bin]]
+name = "ruled"
+required-features = ["mutants"]
+
+[[bin]]
+name = "store"
+required-features = ["mutants"]
+
+[[bin]]
+name = "pairs"
+required-features = ["mutants"]
+
+[[bin]]
+name = "controls"
+required-features = ["mutants"]
+
+[[bin]]
+name = "ports"
+required-features = ["mutants"]
+
+[[bin]]
+name = "apart"
+required-features = ["mutants"]
+
+[[bin]]
+name = "gate_cost"
+
+[[bin]]
+name = "live"
+required-features = ["mutants"]
+
+[[bin]]
+name = "locked"
+required-features = ["mutants"]
+
+[[bin]]
+name = "big"
+required-features = ["mutants"]
+
+[[bin]]
+name = "died"
+required-features = ["mutants"]
+
+[[bin]]
+name = "synced"
+
+[[bin]]
+name = "kept"
+path = "src/bin/kept.rs"
+
+[[bin]]
+name = "classes"
+path = "src/bin/classes.rs"

@@ -1,0 +1,27 @@
+[package]
+name = "host-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A host process that serves one task from its arrival to its receipt over the model-wire and job-wire adapters, wired once over the core's in-memory ports and once over the stores on disk through the public parts of tod::serve."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "tool"
+
+[dependencies]
+tod = { path = "../../crates/tod" }
+tod-core = { path = "../../crates/tod-core" }
+tod-kernel = { path = "../../crates/tod-kernel" }
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+tod-intake-spool = { path = "../../crates/tod-intake-spool" }
+model-wire = { path = "../model-wire" }
+job-wire = { path = "../job-wire" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[profile.dev]
+opt-level = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(entry_with)'] }
