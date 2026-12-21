@@ -45,8 +45,8 @@ that matches one carries `deny(clippy::wildcard_enum_match_arm, clippy::match_wi
 the form of the kernel's entries module.
 
 The cover and the freshness are one vocabulary with two types beside the port of #403 (OQ1): #403 holds three
-operations with three answers, none of which holds an observation time or a window, and its port has not landed. A
-later ticket weighs one Rust type for the cover and the freshness once both ports have landed.
+operations with three answers, none of which holds an observation time or a window, and its port stands on the
+default branch. A later ticket weighs one Rust type for the cover and the freshness once both ports have landed.
 
 ## No error text in a signature
 
@@ -169,9 +169,10 @@ S3, S4 and S5 hold two assertions, and the wrong adapters for them meet the firs
 every adapter: a part holds the points inside its stated window alone.
 
 This entry adds to "A wrong adapter controls each of fourteen port suites"
-(`117-a-wrong-adapter-controls-each-of-fourteen-port-suites.md`): fifteen port suites now hold a control. That entry
-leaves a control for each further rule of a suite as later work, and this suite is the first to hold one for each
-end. Fourteen wrong adapters stand in `crates/tod-core/tests/conformance_controls.rs` under
+(`117-a-wrong-adapter-controls-each-of-fourteen-port-suites.md`): with the suite of #403's `Retrieval`, sixteen
+port suites now hold a control. That entry leaves a control for each further rule of a suite as later work, and
+this suite holds one for each end.
+Fourteen wrong adapters stand in `crates/tod-core/tests/conformance_controls.rs` under
 `conformance::connector::suite_refuses_`, each the scripted connector behind one wrapper whose `read` returns an
 answer of the public constructors, or reads the inner connector with a request changed, and each a plain test
 through `refuses`, named here with the assertion it fails first: a held resource read as empty (S1), an empty
@@ -190,15 +191,14 @@ first sentence listed apart, has a wrong adapter that fails it first.
 
 This entry adds to "Six ports are called at M0 and thirteen are provisional"
 (`6-six-ports-are-called-at-m0-and-thirteen-are-provisional.md`), in the form of the entries 78, 80 and 81 that
-add to it. On the default branch the core holds nineteen ports, nine of them fields of `Ports` and ten provisional;
-with `Connector` it holds twenty, eleven of them provisional. Where the port of #403 lands first, the total and the
-provisional count are each one higher. "Nineteen at M0" stays true, since `Connector` is no port of the first
-milestone. `Ports` keeps its nine fields.
+add to it. On the default branch, which holds the port `Retrieval` of #403, the core holds twenty ports, nine of
+them fields of `Ports` and eleven provisional; with `Connector` it holds twenty-one, twelve of them provisional.
+"Nineteen at M0" stays true, since `Connector` is no port of the first milestone. `Ports` keeps its nine fields.
 
 ## Deferred
 
 Each waits for the evidence named with it: one Rust type for the cover and the freshness shared with #403, once
-#403's port has landed; a freshness bound and a pinned revision on a request, with the `Changed` end and the word
+both ports have landed; a freshness bound and a pinned revision on a request, with the `Changed` end and the word
 `Current`, at the first question that states a freshness bound; a sixth end for a missing resource, a gap list, a
 deadline and a request id, and a bound of its own for a revision, at the first adapter over a real protocol; and a
 control that lifts a fault of the scripted connector, at the first case that needs the plain answer again on one
