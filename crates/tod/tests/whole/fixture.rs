@@ -149,6 +149,8 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut labels, mut traced, mut faulted) = (std::collections::BTreeMap::new(), 0_u64, 0_u64);
     let (mut wait_ids, mut wait_lines) = (Vec::new(), Vec::new());
     let (mut wait_states, mut completions) = ([0_usize; 4], Vec::new());
+    let (mut stood, mut task_waits, mut tool_notes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut task_operations = Vec::new();
     let now = store.now().map_or(0, |now| now.as_millis());
     let all = sources();
     let mut logs: Vec<Vec<DeliveryKey>> = vec![Vec::new(); all.len()];
@@ -175,6 +177,10 @@ pub fn report(root: &Path) -> Vec<String> {
                 cancelled += usize::from(task.state == TaskState::Cancelled);
                 tokens.push(task.fencing_token.get());
                 ids.push(task.id.to_string());
+                let ended = matches!(task.state, TaskState::Done | TaskState::Cancelled);
+                if !ended && task.grants_since_step >= tod_core::verbs::RESTART_BOUND {
+                    stood.push(task.id);
+                }
             }
             Record::Event(event) => {
                 events += 1;
@@ -191,6 +197,7 @@ pub fn report(root: &Path) -> Vec<String> {
                 operations += 1;
                 confirmed += usize::from(operation.state == OperationState::Confirmed);
                 receipts += usize::from(operation.receipt.is_some());
+                task_operations.push(operation.task);
                 let blob = opened
                     .blobs
                     .get(operation.compartment, &operation.payload_hash);
@@ -204,6 +211,9 @@ pub fn report(root: &Path) -> Vec<String> {
                     pushed.push(completion_key(wait.correlation_id));
                 }
                 wait_ids.push((wait.correlation_id, wait.task));
+                let call = tod_core::verbs::CallKind::Tool;
+                let note = tod_core::verbs::call_note_id(call, wait.correlation_id, wait.created_at);
+                task_waits.push((wait.task, wait.created_at, wait.state, wait.deadline.as_millis(), note));
                 let state = match wait.state {
                     WaitState::Open => 0,
                     WaitState::Completed => 1,
@@ -242,9 +252,32 @@ pub fn report(root: &Path) -> Vec<String> {
                 }
                 *labels.entry(label).or_insert(0_usize) += 1;
             }
+            Record::Note(note) => tool_notes.push(note.id),
             _ => {}
         }
     }
+    let stood_line = {
+        let mut sorts = std::collections::BTreeMap::new();
+        let mut with_operation = 0_usize;
+        for task in &stood {
+            let of_task = task_waits.iter().filter(|(of, ..)| of == task);
+            let sort = match of_task.max_by_key(|(_, created, ..)| *created) {
+                None => "no wait".to_owned(),
+                Some((_, _, state, deadline, note)) => {
+                    let tool = note.is_some_and(|id| tool_notes.contains(&id));
+                    let call = if tool { "tool call" } else { "wait" };
+                    let limit = if *deadline <= now { "past" } else { "ahead" };
+                    format!("{state:?} {call}, deadline {limit}")
+                }
+            };
+            *sorts.entry(sort).or_insert(0_usize) += 1;
+            with_operation += usize::from(task_operations.contains(task));
+        }
+        format!(
+            "~ stood tasks={} by newest wait={sorts:?} with an operation={with_operation}",
+            stood.len()
+        )
+    };
     // Under the tool plan the completions pushed are those of the jobs the sandbox accepted.
     if plan().tools() {
         for (job, _) in FileSandbox::new(root).accepted() {
@@ -346,6 +379,7 @@ pub fn report(root: &Path) -> Vec<String> {
             violations(&check_end(&snapshot, &expected))
         ),
         format!("~ tokens={tokens:?} traces={traces} appended={appended}"),
+        stood_line,
         format!(
             "~ waits open={} completed={} timed_out={} cancelled={}; completions {} of {} bound to their \
              wait's task",
