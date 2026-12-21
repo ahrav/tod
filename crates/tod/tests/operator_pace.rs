@@ -11098,7 +11098,13 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
     let tree_of = |state: &str| held.root().join(format!("copy-{state}"));
     let archive_of = |state: &str| held.root().join(format!("copy-{state}.tar"));
     let copied = |state: &str| {
-        let tree = format!("rsync -a {d}/ {}/", shown(&tree_of(state)));
+        let tree_dir = shown(&tree_of(state));
+        let tree = match std::env::var("TOD_LAYING_TREE").as_deref() {
+            Ok("blobs-last") => format!(
+                "mkdir -m 700 {tree_dir} && cp -a {d}/sink.jsonl {d}/records {d}/spool {d}/blobs {tree_dir}/"
+            ),
+            _ => format!("rsync -a {d}/ {tree_dir}/"),
+        };
         let archive = format!("tar -C {t} -cf {} data", shown(&archive_of(state)));
         assert!(
             shell(&tree) && shell(&archive),
@@ -11153,6 +11159,10 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
     let stops = knob("TOD_LAYING_STOPS", 8);
     let shares = knob("TOD_LAYING_SHARES", 4);
     let free_shares = knob("TOD_LAYING_FREE", 2);
+    let only = |name: &str, value: &str| {
+        let list = std::env::var(name).ok();
+        list.is_none_or(|list| list.split(',').any(|one| one == value))
+    };
     let words: [(&str, Option<&str>, &str); 4] = [
         ("status", None, "unpaused"),
         ("pause", None, "unpaused"),
@@ -11162,6 +11172,9 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
     let mut round = 0_u64;
     for mode in ["held", "free"] {
         for (word, task, state) in words {
+            if !only("TOD_LAYING_WORDS", word) {
+                continue;
+            }
             let reference = if state == "paused" {
                 &paused
             } else {
@@ -11171,6 +11184,9 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
                 let _ = word_on(root, "pause", None);
             }
             for tool in ["cp", "tar", "rsync"] {
+                if !only("TOD_LAYING_TOOLS", tool) {
+                    continue;
+                }
                 let each = if mode == "held" { shares } else { free_shares };
                 for nth in 0..stops * each {
                     round += 1;
@@ -11487,6 +11503,39 @@ fn a_copy_kept_on_another_file_system_and_a_cut_archive_are_put_back_by_the_six_
         let said = said.lines().next().unwrap_or("").to_owned();
         beside.read(&format!(
             "d: tar -xf of the archive cut at {to} of {length} ({kind}): code={:?} said={said:?};",
+            out.status.code()
+        ));
+    }
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    let ordered = held.root().join("copy-blobs-last.tar");
+    let made = shell(&format!(
+        "tar -C {t} -cf {} --no-recursion data --recursion data/sink.jsonl data/records data/spool \
+         data/blobs",
+        shown(&ordered)
+    ));
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let ordered_bytes = fs::read(&ordered).expect("the archive with the blob store last reads");
+    let mut ordered_ends = Vec::new();
+    let mut at = 0_u64;
+    for (name, size) in &members_of(&ordered) {
+        at += 512 + size.div_ceil(512) * 512;
+        ordered_ends.push((name.clone(), at));
+    }
+    println!(
+        "{label}: f: the archive with the blob store last: made={made} bytes={} members={:?}",
+        ordered_bytes.len(),
+        ordered_ends
+    );
+    ordered_ends.push(("whole".to_owned(), ordered_bytes.len() as u64));
+    for (name, end) in &ordered_ends {
+        let to = usize::try_from(*end).unwrap_or(0).min(ordered_bytes.len());
+        fs::write(&cut, &ordered_bytes[..to]).expect("the cut archive is written");
+        let out = lay_by("tar", &cut, &cut, root).output().expect("tar runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().next().unwrap_or("").to_owned();
+        beside.read(&format!(
+            "f: tar -xf of the archive with the blob store last cut at {to} (member-end:{name}): \
+             code={:?} said={said:?};",
             out.status.code()
         ));
     }
