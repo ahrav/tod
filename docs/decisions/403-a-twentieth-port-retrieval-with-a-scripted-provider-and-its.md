@@ -89,11 +89,14 @@ are the plain Find's hits at the same limit, with the hits of the other half dro
 The suite stands in the port's file so that another repository calls the same function. Each case of the set stands
 in workspaces of its own, made from the fixture's ids and the case's place in the set, so one provider serves the
 whole set and the factory seeds each case's records under that case's ids. A factory that cannot lay a fault returns
-`Declined`, and the suite returns the declined step and that case's later steps in `Played::not_played`; no case of this ticket plays a
-declining factory, so a reader of the suite function holds that branch.
+`Declined`, and the suite returns the declined step and that case's later steps in `Played::not_played`; the control
+`suite_names_the_steps_behind_a_declined_fault_and_refuses_a_declined_state` of the controls file plays a declining
+factory, over one case with every fault declined and over one case with `restart` declined.
 
-Eight wrong adapters in `crates/tod-core/tests/conformance_controls.rs` each break one rule of the scripted
-provider, and each case passes only where the suite panics with that rule's sentence: a part handed on as the whole;
+Behind the step `403-suite-controls`, `crates/tod-core/tests/conformance_controls.rs` holds fifteen retrieval cases:
+`fixture_refuses_format`, six cases that control the suite's own checks in 34 rows, and eight wrong adapters that each
+break one rule of the scripted provider, each of the eight passing only where the suite panics with that rule's
+sentence: a part handed on as the whole;
 a hidden entry that is ranked and displaces a visible one; a hidden key answered `Denied`; the expected revision
 served in place of `Changed`; an outage answered as an empty result; entries keyed without the workspace; a binding's
 scope keyed by the workspace and the session name, so a second Bind replaces the scope that an earlier binding id
