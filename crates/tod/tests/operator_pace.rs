@@ -12246,7 +12246,9 @@ fn status_until(
     let mut said = 0_usize;
     while !halt.load(Ordering::SeqCst) {
         let word = says[said % says.len()];
-        let (word, task) = word.split_once(':').map_or((word, None), |(word, task)| (word, Some(task)));
+        let (word, task) = word
+            .split_once(':')
+            .map_or((word, None), |(word, task)| (word, Some(task)));
         said += 1;
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
         command.arg(word).arg(data(root)).stdin(Stdio::null());
@@ -12316,7 +12318,10 @@ fn left_open(label: &str, root: &Path, side: &Side, held: &Path) -> (u64, Option
             let read = health_through(side).ok();
             read.and_then(|read| read.pending) == Some(count)
         });
-        ahead = health_through(side).ok().and_then(|read| read.accepted).unwrap_or(0);
+        ahead = health_through(side)
+            .ok()
+            .and_then(|read| read.accepted)
+            .unwrap_or(0);
         let claimed = claims();
         let resumed = word_through(side, "resume", None).map(|said| said.exit);
         let from = Instant::now();
@@ -12343,7 +12348,10 @@ fn left_open(label: &str, root: &Path, side: &Side, held: &Path) -> (u64, Option
             from.elapsed().as_micros()
         ));
         if let Some((id, _)) = open.first() {
-            println!("{label}: a: a life ended by SIGKILL inside its drain: {tries:#?}; logs={:?}", log_bytes(root));
+            println!(
+                "{label}: a: a life ended by SIGKILL inside its drain: {tries:#?}; logs={:?}",
+                log_bytes(root)
+            );
             return (ahead, Some(id.clone()));
         }
     }
@@ -12425,7 +12433,13 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
     let cancel = format!("cancel:{}", task.as_deref().unwrap_or(NO_TASK));
     let says = says.split(',');
     let says: Vec<&str> = says
-        .map(|word| if word == "cancel" { cancel.as_str() } else { word })
+        .map(|word| {
+            if word == "cancel" {
+                cancel.as_str()
+            } else {
+                word
+            }
+        })
         .collect();
     let holders = knob("TOD_LOOP_HOLDERS", 0);
     let phase_ms = knob("TOD_LOOP_PHASE_MS", 0);
@@ -12469,7 +12483,8 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     }
                     if arm == "entry-lsof" {
                         let (names, ms) = holders_named(&t);
-                        let key = format!("the read of the holders behind the entry named {names:?}");
+                        let key =
+                            format!("the read of the holders behind the entry named {names:?}");
                         *tally.lock().expect("the tally").entry(key).or_default() += 1;
                         lengths.lock().expect("the lengths").push(ms);
                     }
@@ -12532,7 +12547,11 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
             println!(
                 "{label}: c: arm={arm} tool={tool}: reads of the holders={} ms min, median, max={:?}",
                 read_ms.len(),
-                (read_ms.first(), read_ms.get(read_ms.len() / 2), read_ms.last())
+                (
+                    read_ms.first(),
+                    read_ms.get(read_ms.len() / 2),
+                    read_ms.last()
+                )
             );
             println!(
                 "{label}: c: arm={arm} tool={tool}: rounds={rounds} loops={words} says={says:?} gap={gap:?} phase_below_ms={phase_ms}; the laying \
@@ -13126,7 +13145,9 @@ fn raise_unit(label: &str, root: &Path, side: &Side, limit: Duration) {
          ms: {journal:#?}; the unit at the end: {state}; cached: {behind}; the document: {document}; \
          the wait's main process ids: {:?}",
         up.map(|(at, _)| at),
-        side.text("post-pids").split_whitespace().collect::<Vec<_>>()
+        side.text("post-pids")
+            .split_whitespace()
+            .collect::<Vec<_>>()
     );
     let stop_ms = unit.stop();
     drop(unit);
@@ -13368,7 +13389,9 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
             if at >= due {
                 due = at + each;
                 let lines = status();
-                let first = lines.iter().find(|line| line.starts_with("alert kind=restarts "));
+                let first = lines
+                    .iter()
+                    .find(|line| line.starts_with("alert kind=restarts "));
                 alerts = format!(
                     "restart_alerts={} first={:?}",
                     ids_of(&lines).len(),
@@ -13382,7 +13405,10 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
                 rows.push(format!("{at} s behind the resume: {line}"));
                 last = line;
             }
-            std::thread::sleep(Duration::from_millis(knob("TOD_STUCK_WATCH_LOOK_MS", 2_000)));
+            std::thread::sleep(Duration::from_millis(knob(
+                "TOD_STUCK_WATCH_LOOK_MS",
+                2_000,
+            )));
         }
         rows
     };
@@ -13967,7 +13993,12 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
     };
     let at_1 = life("first-life", knob("TOD_LIVES_BEFORE", 300), &mut ids, false);
     let copy_1 = timed_line(&format!("cp -a {d} {h}/copy-1"));
-    let at_2 = life("second-life", knob("TOD_LIVES_LAST", 1_700), &mut ids, false);
+    let at_2 = life(
+        "second-life",
+        knob("TOD_LIVES_LAST", 1_700),
+        &mut ids,
+        false,
+    );
     let copy_2 = timed_line(&format!("cp -a {d} {h}/copy-2"));
     let status = binary(root, &["status"]);
     let behind_status = told_under(&data(root)).0;
