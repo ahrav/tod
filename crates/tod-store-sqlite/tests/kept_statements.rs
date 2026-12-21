@@ -265,6 +265,13 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
         .find(|(sql, _)| is_data(sql))
         .map(|(_, counted)| counted[0]);
     assert_eq!(first, Some(1), "the trace shows the data statements");
+    let data = runs.keys().filter(|sql| is_data(sql)).count();
+    assert_eq!(
+        (data, runs.len()),
+        (55, 57),
+        "the data texts and the kept texts of the trace: 57 kept texts ahead of the take of #415 and 57 \
+         behind it, the 55 data texts and the two reads of a commit"
+    );
     println!("the trace showed {} kept texts", runs.len());
     drop(store);
     case.remove();

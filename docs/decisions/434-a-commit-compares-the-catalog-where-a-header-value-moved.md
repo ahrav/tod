@@ -99,9 +99,11 @@ the lane's base stands in `419-the-tasks-at-the-restart-bound-are-a-third-due-en
 
 - "The record store keeps 50 texts" and "above the 50" (lines 72 to 77): the record store now keeps 57 texts,
   the 55 that the entry of #419 states and the two reads of a commit, two more than at the base, under the
-  cache's 64. The counter case of `tests/kept_statements.rs` shows 57 kept texts in its run at this entry's
-  head. The reading of 229,480 bytes (lines 36 to 40) is a reading of the 50 texts, and the two reads stand
-  outside it.
+  cache's 64. The take of #415 leaves both counts as they were: its `PENDING_TIMES` stands in the place of
+  `SUMMARY` among the 55, and its summary's read of the data version is the first of the two reads of a commit,
+  one kept text for both. The counter case of `tests/kept_statements.rs` holds the count as an exact equality
+  on its trace, 55 data texts and 57 kept texts, where its run printed 57 kept texts ahead of the take. The
+  reading of 229,480 bytes (lines 36 to 40) is a reading of the 50 texts, and the two reads stand outside it.
 - "Transaction statements, pragmas and the statements of an open stay compiled at each use in all three." (line
   89): beside them the two reads of a commit, `PRAGMA main.data_version` and `PRAGMA main.schema_version`, are
   kept texts, each compiled at its first use on a connection.
