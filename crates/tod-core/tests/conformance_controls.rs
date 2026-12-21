@@ -289,10 +289,12 @@ mod conformance {
         use tod_core::ports::record_store::PageLimit;
         use tod_core::ports::retrieval::fixture::{Case, Deadline, Expect, Set, Step};
         use tod_core::ports::retrieval::{
-            BindAnswer, BindRequest, Binding, BindingId, Cover, Entry, FindAnswer, FindRequest,
-            Found, Freshness, Hit, InMemoryRetrieval, MemoryKey, Offer, ReadAnswer, ReadRequest,
-            Reply, Retrieval, Revision, Rule, Served, SourceName, Staging, VERSION, conformance,
+            BindAnswer, BindRequest, Binding, BindingId, Cover, Declined, Entry, Factory,
+            FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, MemoryKey, Offer,
+            ReadAnswer, ReadRequest, Reply, Retrieval, Revision, Rule, Served, SourceName, Staging,
+            VERSION, conformance,
         };
+        use tod_core::records::Timestamp;
 
         use super::refuses;
         use crate::retrieval_set::{
@@ -1191,6 +1193,46 @@ mod conformance {
                     Rule::ScopeOfItsOwn,
                     "cases/outcomes.json two-principals-under-one-session f3",
                 ),
+                || drop(conformance(&factory, &set)),
+            );
+        }
+
+        struct Declines(Scripted, fn(&Staging) -> bool);
+
+        impl Factory for Declines {
+            fn port(&self) -> &dyn Retrieval {
+                self.0.port()
+            }
+
+            fn now(&self) -> Timestamp {
+                self.0.now()
+            }
+
+            fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined> {
+                if (self.1)(staging) {
+                    return Err(Declined);
+                }
+                self.0.stage(staging)
+            }
+        }
+
+        #[test]
+        fn suite_names_the_steps_behind_a_declined_fault_and_refuses_a_declined_state() {
+            let set = only(FILES[1], Some("find-source-down"));
+            let factory = Declines(Scripted::new(), |staging| {
+                matches!(staging, Staging::Fault(..))
+            });
+            let unplayed = ["s1", "f2", "s2", "f3"];
+            let unplayed = unplayed.map(|step| format!("{} find-source-down {step}", FILES[1]));
+            assert_eq!(
+                conformance(&factory, &set).not_played,
+                unplayed,
+                "SP-7 row 2: a declined fault leaves its step and the case's later steps unplayed"
+            );
+            let set = only(FILES[1], Some("bind-refused-for-scope"));
+            let factory = Declines(Scripted::new(), |staging| *staging == Staging::Restart);
+            refuses(
+                "cases/outcomes.json bind-refused-for-scope s3: the factory declines a state",
                 || drop(conformance(&factory, &set)),
             );
         }
