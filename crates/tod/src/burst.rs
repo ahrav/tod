@@ -582,14 +582,14 @@ mod disk {
         let dir = scratch.path();
         stores::check_private_root(dir).map_err(|error| Error::Run(error.kind()))?;
         let now = system_clock();
-        let spool = IntakeSpool::create(&dir.join(SPOOL), now).map_err(Error::Spool)?;
+        let spool = IntakeSpool::create_sole(&dir.join(SPOOL), now).map_err(Error::Spool)?;
         let spool = Arc::new(spool);
         let made = stores::create(&dir.join(STORES)).map_err(Error::Stores)?;
         let compute = Arc::new(InMemoryCompute::default());
         let ports = Ports {
             record_store: Arc::new(made.records),
             blob_store: Arc::new(made.blobs),
-            clock: Arc::new(InMemoryClock::new(now)),
+            clock: Arc::new(InMemoryClock::ticking(now)),
             entropy: Arc::new(InMemoryEntropy::new(SEED)),
             intake: Arc::clone(&spool) as _,
             destination: Arc::new(InMemoryDestination::new()),

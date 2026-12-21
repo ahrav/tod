@@ -238,7 +238,7 @@ impl RecordStore for BentDue {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        if index != DueIndex::OpenWaitDeadline {
+        if index != DueIndex::OpenWaitDeadline || through != self.store.now()? {
             return self.store.records_due(index, through, after, limit);
         }
         locked(&self.cursors).push(after.cloned());

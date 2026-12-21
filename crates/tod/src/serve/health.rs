@@ -1,14 +1,19 @@
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
 
 use super::Stops;
 use super::args::Region;
-use super::layout::Layout;
+use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
+use crate::operator::{LastWord, Process};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -32,6 +37,62 @@ impl Reason {
             Self::Gate => "gate",
         }
     }
+}
+
+/// `Refusal` displays `<word>: <entry>: <found>` on one line, escaping carriage returns and line feeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    reason: Reason,
+    text: String,
+}
+
+impl Refusal {
+    #[must_use]
+    pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
+        let text = format!("{}: {entry}: {found}", reason.word());
+        let text = if text.contains(['\r', '\n']) {
+            text.replace('\r', "\\r").replace('\n', "\\n")
+        } else {
+            text
+        };
+        Self { reason, text }
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> Reason {
+        self.reason
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Error for Refusal {}
+
+/// For `map_err`, `refused` produces a `Refusal` whose `found` text joins the error's text and the text of each
+/// `source` behind it with `: `.
+pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnce(E) -> Refusal {
+    move |error| {
+        let mut found = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            found = format!("{found}: {cause}");
+            source = cause.source();
+        }
+        Refusal::new(reason, entry, found)
+    }
+}
+
+/// When used with `map_err`, `refused_at` builds the entry path only on `Err`.
+pub fn refused_at<'a, E: Error>(
+    reason: Reason,
+    dir: &'a std::path::Path,
+    part: &'a str,
+) -> impl FnOnce(E) -> Refusal + 'a {
+    move |error| refused(reason, dir.join(part).display())(error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +120,10 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
+    kept: Option<File>,
+    staged: Option<io::Result<File>>,
+    tried: Option<u8>,
+    written: Option<u8>,
 }
 
 impl HealthFile {
@@ -71,7 +136,28 @@ impl HealthFile {
             region,
             stops,
             last: None,
+            kept: None,
+            staged: None,
+            tried: None,
+            written: None,
         }
+    }
+
+    pub fn stage(&mut self) {
+        self.staged = None;
+        let made = match fs::remove_file(self.layout.health_next()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.layout.health_next()),
+        };
+        let made = made.and_then(|file| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            Ok(file)
+        });
+        self.staged = Some(made);
     }
 
     pub fn write(&mut self, status: Status) -> io::Result<()> {
@@ -81,21 +167,58 @@ impl HealthFile {
         if !follows(self.last, status) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.put(status, self.written, false)
+    }
+
+    pub fn walked(&mut self, done: u64, of: u64) {
+        if self.last != Some(Status::Starting) || of == 0 {
+            return;
+        }
+        let tenth = u8::try_from(u128::from(done) * 10 / u128::from(of)).map_or(10, |n| n.min(10));
+        if self.tried.is_some_and(|tried| tenth <= tried) {
+            return;
+        }
+        self.tried = Some(tenth);
+        if self.put(Status::Starting, Some(tenth), true).is_ok() {
+            self.written = Some(tenth);
+        }
+    }
+
+    fn put(&mut self, status: Status, tenth: Option<u8>, progress: bool) -> io::Result<()> {
         self.layout.make()?;
-        let line = self.line(status, self.clock.now().as_millis());
+        if self.kept.is_none() {
+            self.kept = File::open(self.layout.tod()).ok();
+        }
+        let line = self.line(status, tenth, self.clock.now().as_millis());
         match fs::remove_file(self.layout.health_new()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         (self.stops)(Stop::Cleared);
-        let mut file = OpenOptions::new()
+        if !progress && let Some(written) = self.write_staged(status, &line) {
+            return written;
+        }
+        drop(self.kept.take());
+        let created = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.layout.health_new())?;
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        file.write_all(line.as_bytes())?;
-        drop(file);
+            .open(self.layout.health_new());
+        let written = created.and_then(|mut file| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file.write_all(line.as_bytes())
+        });
+        self.kept = File::open(self.layout.tod()).ok();
+        written.map_err(|error| match &self.staged {
+            Some(Err(staging)) => io::Error::new(
+                error.kind(),
+                format!("{error}: no file was staged ahead of this write: {staging}"),
+            ),
+            _ => error,
+        })?;
+        if progress {
+            return fs::rename(self.layout.health_new(), self.layout.health());
+        }
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -105,11 +228,35 @@ impl HealthFile {
         Ok(())
     }
 
-    fn line(&self, status: Status, at_ms: u64) -> String {
-        let reason = match status {
-            Status::Unhealthy(reason) => format!("\"{}\"", reason.word()),
-            Status::Starting | Status::Healthy => "null".to_owned(),
+    fn write_staged(&mut self, status: Status, line: &str) -> Option<io::Result<()>> {
+        let Some(Ok(mut file)) = self.staged.take_if(|staged| staged.is_ok()) else {
+            return None;
         };
+        let linked = fs::hard_link(self.layout.health_next(), self.layout.health_new());
+        let _ = fs::remove_file(self.layout.health_next());
+        if let Err(error) = linked {
+            return (error.kind() != io::ErrorKind::NotFound).then_some(Err(error));
+        }
+        if let Err(error) = names(&file, self.layout.health_new()) {
+            let _ = fs::remove_file(self.layout.health_new());
+            return Some(Err(error));
+        }
+        let mode = Permissions::from_mode(0o600);
+        let reset = file.set_len(0).and_then(|()| file.set_permissions(mode));
+        let written = reset.and_then(|()| file.write_all(line.as_bytes()));
+        Some(written.and_then(|()| {
+            (self.stops)(Stop::Written(status));
+            fs::rename(self.layout.health_new(), self.layout.health())?;
+            self.last = Some(status);
+            drop(file);
+            self.stage();
+            Ok(())
+        }))
+    }
+
+    fn line(&self, status: Status, tenth: Option<u8>, at_ms: u64) -> String {
+        let reason =
+            reason(status, tenth).map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         format!(
             "{{\"v\":1,\"status\":\"{}\",\"reason\":{reason},\"at_ms\":{at_ms},\"started_at_ms\":{},\"pid\":{},\"mode\":\"shadow\",\"region\":\"{}\"}}\n",
             status.word(),
@@ -120,6 +267,24 @@ impl HealthFile {
     }
 }
 
+impl Drop for HealthFile {
+    fn drop(&mut self) {
+        if let Some(Ok(file)) = &self.staged
+            && names(file, self.layout.health_next()).is_ok()
+        {
+            let _ = fs::remove_file(self.layout.health_next());
+        }
+    }
+}
+
+fn names(file: &File, name: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |found: fs::Metadata| (found.dev(), found.ino());
+    let same = id(file.metadata()?) == id(fs::symlink_metadata(name)?);
+    same.then_some(())
+        .ok_or_else(|| io::Error::other("the staged name names another file"))
+}
+
 const fn follows(last: Option<Status>, next: Status) -> bool {
     match (last, next) {
         (None, Status::Starting)
@@ -128,5 +293,307 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
         (None, Status::Healthy | Status::Unhealthy(_))
         | (Some(_), Status::Starting)
         | (Some(Status::Unhealthy(_)), Status::Healthy) => false,
+    }
+}
+
+fn reason(status: Status, tenth: Option<u8>) -> Option<String> {
+    match (status, tenth) {
+        (Status::Starting, Some(tenth)) => Some(format!("spool-check-{tenth}-of-10")),
+        (Status::Starting, None) | (Status::Healthy, _) => None,
+        (Status::Unhealthy(reason), _) => Some(reason.word().to_owned()),
+    }
+}
+
+const WORD_BYTES: u64 = 4_096;
+
+#[derive(serde::Deserialize)]
+struct Word {
+    v: u8,
+    status: String,
+    #[serde(deserialize_with = "<Option<String> as serde::Deserialize>::deserialize")]
+    reason: Option<String>,
+    at_ms: u64,
+    pid: u32,
+}
+
+#[must_use]
+pub fn beside(data: &Path) -> Option<LastWord> {
+    let data = fs::canonicalize(data).ok()?;
+    if !data.ends_with(Path::new(TOD).join(DATA)) {
+        return None;
+    }
+    let health = data.parent()?.join(HEALTH);
+    if fs::symlink_metadata(&health).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    Some(last_word(&health).unwrap_or_default())
+}
+
+fn last_word(health: &Path) -> Option<LastWord> {
+    let flags = super::setup::SINK_FLAGS?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(health)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    if !found.is_file() || found.len() > WORD_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(WORD_BYTES).read_to_string(&mut text).ok()?;
+    let line = text
+        .strip_suffix('\n')
+        .filter(|line| !line.contains('\n') && line.trim_start().starts_with('{'))?;
+    let word: Word = serde_json::from_str(line)
+        .ok()
+        .filter(|word: &Word| word.v == 1)?;
+    Some(LastWord {
+        status: Some(word.status),
+        reason: word.reason,
+        pid: Some(word.pid),
+        process: process(word.pid),
+        at_ms: Some(word.at_ms),
+    })
+}
+
+fn process(pid: u32) -> Process {
+    if !cfg!(target_os = "linux") {
+        return Process::Unknown;
+    }
+    let table = Path::new("/proc/self/stat").exists();
+    judge(fs::read(format!("/proc/{pid}/stat")), table)
+}
+
+fn judge(stat: io::Result<Vec<u8>>, table: bool) -> Process {
+    match stat {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && table => Process::Gone,
+        Err(_) => Process::Unknown,
+        Ok(stat) => {
+            let end = stat.iter().rposition(|&byte| byte == b')');
+            let after = end.and_then(|end| stat.get(end + 1..));
+            match after.and_then(|after| after.iter().find(|byte| !byte.is_ascii_whitespace())) {
+                Some(b'Z' | b'X') => Process::Gone,
+                Some(_) => Process::Live,
+                None => Process::Unknown,
+            }
+        }
+    }
+}
+
+/// The figures of one pass of the loop that the health document holds beside the file's members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figures {
+    pub at_ms: Option<u64>,
+    pub paused: Option<bool>,
+    pub leases_held: u8,
+    pub state: &'static str,
+    pub accepted: Option<u64>,
+    pub pending: Option<u64>,
+    pub oldest_pending_age_ms: Option<u64>,
+    pub append_failure_kind: Option<&'static str>,
+    pub append_failure_age_ms: Option<u64>,
+    pub unread: Option<u64>,
+    pub refused_direct: u64,
+    pub refused_verified: u64,
+    pub passes: u64,
+}
+
+#[derive(serde::Serialize)]
+struct Document<'a> {
+    v: u8,
+    status: &'a str,
+    reason: Option<&'a str>,
+    at_ms: Option<u64>,
+    host_ms: u64,
+    store_ahead_ms: Option<u64>,
+    started_at_ms: u64,
+    pid: u32,
+    mode: &'a str,
+    region: &'a str,
+    paused: Option<bool>,
+    leases_held: u8,
+    passes: u64,
+    sources: [Source<'a>; 1],
+    gate: Gate,
+}
+
+#[derive(serde::Serialize)]
+struct Source<'a> {
+    source: &'a str,
+    state: &'a str,
+    accepted: Option<u64>,
+    pending: Option<u64>,
+    oldest_pending_age_ms: Option<u64>,
+    append_failure_kind: Option<&'a str>,
+    append_failure_age_ms: Option<u64>,
+    unread: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct Gate {
+    refused_direct: u64,
+    refused_verified: u64,
+}
+
+/// `HealthFile::document` produces the serialized JSON that `Shown` accepts.
+pub struct HealthDocument(Vec<u8>);
+
+impl HealthDocument {
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl HealthFile {
+    #[must_use]
+    pub fn document(&self, figures: &Figures) -> HealthDocument {
+        let status = self.last.unwrap_or(Status::Starting);
+        let reason = reason(status, self.written);
+        let host_ms = self.clock.now().as_millis();
+        let document = Document {
+            v: 1,
+            status: status.word(),
+            reason: reason.as_deref(),
+            at_ms: figures.at_ms,
+            host_ms,
+            store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
+            started_at_ms: self.started_at_ms,
+            pid: std::process::id(),
+            mode: "shadow",
+            region: self.region.as_str(),
+            paused: figures.paused,
+            leases_held: figures.leases_held,
+            passes: figures.passes,
+            sources: [Source {
+                source: super::setup::SOURCE,
+                state: figures.state,
+                accepted: figures.accepted,
+                pending: figures.pending,
+                oldest_pending_age_ms: figures.oldest_pending_age_ms,
+                append_failure_kind: figures.append_failure_kind,
+                append_failure_age_ms: figures.append_failure_age_ms,
+                unread: figures.unread,
+            }],
+            gate: Gate {
+                refused_direct: figures.refused_direct,
+                refused_verified: figures.refused_verified,
+            },
+        };
+        HealthDocument(serde_json::to_vec(&document).expect("the document's members encode"))
+    }
+}
+
+#[derive(Clone)]
+pub struct Shown {
+    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    route: Arc<std::sync::Mutex<Route>>,
+    appending: Arc<std::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Route {
+    kind: Option<PortErrorKind>,
+    since_ms: Option<u64>,
+}
+
+impl Shown {
+    #[must_use]
+    pub fn new(first: HealthDocument) -> Self {
+        Self {
+            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            route: Arc::default(),
+            appending: Arc::default(),
+        }
+    }
+
+    /// Both return values reflect the same route snapshot.
+    #[must_use]
+    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
+        let route = *held(&self.route);
+        (route.kind, route.since_ms)
+    }
+
+    pub(super) fn fail(&self, kind: Option<PortErrorKind>) {
+        held(&self.route).kind = kind;
+    }
+
+    /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
+    /// `route.kind` is `None`, `sample` clears `route.since_ms`.
+    pub(super) fn sample(&self, at_ms: Option<u64>) -> (Option<PortErrorKind>, Option<u64>) {
+        let mut route = held(&self.route);
+        route.since_ms = route.kind.and(route.since_ms.or(at_ms));
+        (route.kind, route.since_ms)
+    }
+
+    /// The intake's handler holds the guard of `appending` from its `append` through its call of `fail`, so the
+    /// kinds that `fail` stores in `route` follow the order in which the appends end.
+    pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
+        held(&self.appending)
+    }
+
+    pub fn show(&self, document: HealthDocument) {
+        *self.slot() = Arc::from(document.0);
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.slot())
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+        held(&self.slot)
+    }
+}
+
+fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::judge;
+    use crate::operator::Process;
+
+    #[test]
+    fn a_stat_entry_reads_its_state_behind_the_last_parenthesis() {
+        let read = |stat: &[u8]| judge(Ok(stat.to_vec()), true);
+        assert_eq!(read(b"42 (tod) S 1 42"), Process::Live);
+        assert_eq!(read(b"42 (tod) R 1 42"), Process::Live);
+        assert_eq!(read(b"42 (tod) Z 1 42"), Process::Gone);
+        assert_eq!(read(b"42 (tod) X 1 42"), Process::Gone);
+        assert_eq!(
+            read(b"42 (a) Z b) S 1 42"),
+            Process::Live,
+            "a name that holds `) Z`"
+        );
+        assert_eq!(
+            read(b"42 (\xff\xfe) Z 1 42"),
+            Process::Gone,
+            "a name outside UTF-8"
+        );
+        assert_eq!(
+            read(b"42 (\xff) S 1 42"),
+            Process::Live,
+            "a name outside UTF-8"
+        );
+        assert_eq!(read(b"42 (tod)"), Process::Unknown, "no state");
+        assert_eq!(read(b"42 (tod)  \n"), Process::Unknown, "a blank state");
+        assert_eq!(read(b"42 tod S"), Process::Unknown, "no parenthesis");
+    }
+
+    #[test]
+    fn an_absent_entry_is_gone_only_beside_a_readable_process_table() {
+        let absent = || Err(io::ErrorKind::NotFound.into());
+        assert_eq!(judge(absent(), true), Process::Gone);
+        assert_eq!(judge(absent(), false), Process::Unknown, "no process table");
+        let denied = || Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(judge(denied(), true), Process::Unknown);
+        assert_eq!(judge(denied(), false), Process::Unknown);
     }
 }

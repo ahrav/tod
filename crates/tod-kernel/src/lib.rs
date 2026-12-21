@@ -45,12 +45,15 @@ use tod_core::trace::TraceError;
 mod context;
 mod entries;
 mod gate;
+mod identity;
 mod intake;
 mod leases;
 mod ledger;
 mod model;
 mod operator;
 mod queue;
+#[cfg(feature = "retrieval")]
+mod retrieval;
 mod router;
 mod spend;
 mod tasks;
@@ -62,6 +65,8 @@ pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worke
 
 pub use intake::{INTAKE_CONNECTION, intake_connection};
 pub use operator::{FleetStatus, SourceState, SourceStatus, StandingAlert};
+#[cfg(feature = "retrieval")]
+pub use retrieval::{Gap, GapKind, GatherQuery, Gathered, Item, Reason, Retention, Retriever};
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
 /// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
@@ -93,8 +98,7 @@ pub enum KernelError {
     LeaseHeld,
     /// `claim` read a pause time on the store's own scope row.
     Paused,
-    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`. The first such answer at one
-    /// fencing token of the task follows the commit of the restart alert's note.
+    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`.
     RestartBound,
     TaskCancelled,
     OutcomeUnknown,
@@ -126,7 +130,9 @@ pub enum KernelError {
     WrongTask,
     /// A completion event lacks the wait's correlation id, or stands in a compartment other than the wait's.
     NotCorrelated,
-    /// The blob store holds no bytes for the payload hash an operation names.
+    /// The blob store reports the payload an operation names as absent, or `payload_stands` reports the
+    /// payload of a `Pending` event as absent or as bytes whose hash differs from `event.payload_hash`, or
+    /// `get_within` reports a parked task's stored command `report.command` as `BoundedBlob::Absent`.
     PayloadMissing,
     /// A step's planned transaction exceeds `TRANSACTION_BOUND` while each check and put expectation in it, and
     /// each counted row of a finish, holds; a submitted commit exceeds `TRANSACTION_BOUND` or holds a body past

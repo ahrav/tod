@@ -349,6 +349,24 @@ pub trait Engine: Send + Sync {
     /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics
     /// with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
+
+    fn window(&self, _slot: SlotId, _stage: Stage) -> Option<Window> {
+        None
+    }
+}
+
+/// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
+/// for the `TooLarge` ground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Protected,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Window {
+    pub passed: bool,
+    pub refused: bool,
 }
 
 /// Takes `lock` with `try_lock` and recovers a poisoned lock.

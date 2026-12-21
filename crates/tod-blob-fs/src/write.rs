@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
-use crate::file::sidecar;
-use crate::{Durability, FsBlobStore, State};
+use crate::file::{log_entry, sidecar};
+use crate::{Compartment, Durability, FsBlobStore, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
 /// `+b.hash=?1` as an index lookup constraint.
@@ -23,17 +24,26 @@ const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
+const LOG_SYNC: &str = "sync the compartment's log";
+const COMPARE: &str = "compare the log with the engine's index";
+pub(crate) const FIRST_USE: [&str; 3] = [EMPTY, LOG_SYNC, COMPARE];
 const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+/// A handle's starting threshold: 1,000 frames of 1,024-byte pages, 1,024,000 bytes counted in pages.
 pub(crate) const THRESHOLD: u64 = 1_000;
+/// The page size in whose frames a handle counts its threshold.
+const THRESHOLD_PAGE: u64 = 1_024;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
-/// Multiplying the frame-count threshold by `SMALLEST_FRAME` gives the byte threshold.
-const SMALLEST_FRAME: u64 = 536;
+/// Multiplying the handle's threshold by `SMALLEST_FRAME` gives the byte gate of the reading behind a commit; at the
+/// starting threshold a log that holds a compartment's `pass_at` frames is longer than the gate at every page size the
+/// engine takes, so the first put that reads the log's length after the crossing opens the gate.
+pub(crate) const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const PIECE: usize = 1 << 20;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -41,6 +51,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         bytes: &[u8],
     ) -> Result<ContentHash, PortError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         let hash = ContentHash::of(bytes);
         self.put_rows(compartment, &[(hash, bytes)]).map(|()| hash)
     }
@@ -50,6 +61,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         payloads: &[&[u8]],
     ) -> Result<Vec<ContentHash>, PortError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
@@ -75,13 +87,8 @@ impl FsBlobStore {
         if let Some(fault) = state.fault {
             return Err(quarantined(fault));
         }
-        let mut written = self.write(&mut state, compartment, rows);
-        if let Err(failure) = &mut written
-            && retire(&mut state, compartment)
-        {
-            failure.fault.get_or_insert(Fault::other(RETIRE));
-        }
-        settle(&mut state, written)
+        let written = self.write(&mut state, compartment, rows);
+        finish(&mut state, compartment, written)
     }
 
     fn write(
@@ -100,23 +107,8 @@ impl FsBlobStore {
         if !entry.synced {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
-            if self.durability == Durability::Full {
-                let failed = |error: std::io::Error| {
-                    Fault::io("sync the compartment's log", &error)
-                        .quarantine(PortErrorKind::Unavailable)
-                };
-                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
-                let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
-                let step = if held {
-                    empty(&mut entry.connection)
-                } else {
-                    Ok(())
-                };
-                let step = step.and_then(|()| log.sync_all().map_err(failed));
-                if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
-                    drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
-                }
-                step?;
+            if self.durability == Durability::Full && !entry.used {
+                self.first_use(compartment, entry, &self.sync)?;
             }
             entry.synced = true;
         }
@@ -158,14 +150,15 @@ impl FsBlobStore {
         }
         for (hash, bytes) in &unstored {
             guard
-                .execute(UPSERT, params![&hash.as_bytes()[..], bytes])
+                .prepare_cached(UPSERT)
+                .and_then(|mut upsert| upsert.execute(params![&hash.as_bytes()[..], bytes]))
                 .map_err(|error| write_failure("write the payload", &error, false))?;
             check(holds(connection, hash, bytes))?;
         }
         // A row's write can change another row of the call through a trigger.
         if let ([_, _, ..], Some(last)) = (rows, unstored.last()) {
             let mut probe = connection
-                .prepare(PROBE)
+                .prepare_cached(PROBE)
                 .map_err(|error| write_failure(CHECK, &error, false))?;
             for row @ (hash, bytes) in rows {
                 if !std::ptr::eq(row, *last) {
@@ -184,12 +177,64 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
+            let pass_at = entry.pass_at(threshold);
             let connection = &mut entry.connection;
-            let copied = copy(connection, threshold);
+            let copied = copy(connection, pass_at);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
         Ok(())
     }
+
+    pub(crate) fn first_use(
+        &self,
+        compartment: CompartmentId,
+        entry: &mut Compartment,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+    ) -> Result<(), Failure> {
+        let failed = |error: std::io::Error| {
+            Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable)
+        };
+        let path = self.path(compartment);
+        let log = log_entry(&sidecar(&path, "-wal"), |path| {
+            File::options().read(true).write(true).open(path)
+        })?;
+        let log = log.map_err(failed)?;
+        let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+        let step = if held {
+            let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
+            rewrite(&entry.connection, &log, index, sync, failed)
+                .and_then(|()| empty(&mut entry.connection))
+        } else {
+            Ok(())
+        };
+        let step = step.and_then(|()| sync(&log).map_err(failed));
+        if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+            drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+        }
+        step?;
+        if let Some(close) = entry.close {
+            let restored = entry
+                .connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
+            restored.map_err(|error| write_failure(EMPTY, &error, false))?;
+        }
+        entry.used = true;
+        Ok(())
+    }
+}
+
+impl Compartment {
+    /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
+    /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
+    /// row is not busy and the log holds at least this many frames and more frames than the mark.
+    pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
+        pass_at(threshold, self.page)
+    }
+}
+
+/// The bytes of `threshold` frames of 1,024-byte pages counted in pages of `page` bytes, rounded down.
+pub(crate) const fn pass_at(threshold: u64, page: u64) -> u64 {
+    threshold.saturating_mul(THRESHOLD_PAGE) / page
 }
 
 /// Whether the file holds a row of `hash` whose bytes equal `bytes`.
@@ -199,7 +244,7 @@ fn holds(
     bytes: &[u8],
 ) -> rusqlite::Result<bool> {
     connection
-        .prepare(PROBE)
+        .prepare_cached(PROBE)
         .and_then(|mut probe| probed(&mut probe, hash, bytes))
 }
 
@@ -225,18 +270,17 @@ fn check(held: rusqlite::Result<bool>) -> Result<(), Failure> {
     }
 }
 
-fn quarantined(fault: Fault) -> PortError {
+pub(crate) fn quarantined(fault: Fault) -> PortError {
     PortError::new(
         PortErrorKind::Unavailable,
         &format!("the handle is quarantined by its first fault: {fault}"),
     )
 }
 
+/// `threshold` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
 fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark))
-            if u64::try_from(frames).is_ok_and(|count| count >= threshold) && frames > mark =>
-        {
+        Ok((0, frames, mark)) if due(frames, mark, threshold) => {
             pass(connection, FULL, false).map(drop)
         }
         reading => reading.map(drop),
@@ -311,6 +355,19 @@ fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i6
     })
 }
 
+/// At `status == 0`, `counted` treats `frames == -1` as a missing count; masking that sentinel would yield
+/// `u32::MAX`.
+pub(crate) fn counted((status, frames, _): (i64, i64, i64)) -> Option<u64> {
+    (status == 0 && frames != -1).then_some(frames.cast_unsigned() & u64::from(u32::MAX))
+}
+
+/// A `-1` in `frames` or `mark` denotes a missing count and suppresses the pass; masking it would yield
+/// `u32::MAX`.
+pub(crate) fn due(frames: i64, mark: i64, threshold: u64) -> bool {
+    let counts = counted((0, frames, 0)).zip(counted((0, mark, 0)));
+    counts.is_some_and(|(log, copied)| log >= threshold && log > copied)
+}
+
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
     let millis: u32 = connection.query_one("PRAGMA busy_timeout", [], |row| row.get(0))?;
     Ok(Duration::from_millis(millis.into()))
@@ -329,6 +386,117 @@ const fn busy(step: &'static str) -> Fault {
     }
 }
 
+/// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
+/// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
+/// write.
+fn rewrite(
+    connection: &Connection,
+    log: &File,
+    index: impl FnOnce() -> Option<[u8; 100]>,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<(), Failure> {
+    let engine = |error: rusqlite::Error| {
+        if busy_class(&error) {
+            drop(connection.release_memory());
+        }
+        write_failure(EMPTY, &error, true)
+    };
+    let page: u32 = connection
+        .query_one("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(engine)?;
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(engine)?;
+    if connection.is_autocommit() {
+        return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
+    }
+    let written = compare(log, index(), page, sync, &failed);
+    let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
+    written.and(rolled)
+}
+
+/// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
+/// is 0, or its checksum over its first 40 bytes in the host's byte order differs from its stored checksum, and, at an admitted frame count
+/// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
+/// the log and index headers have different salts, or the running checksum over the admitted frames differs from
+/// `aFrameCksum`. `compare` writes each piece from the buffer it checksummed and calls `sync` after verifying
+/// `aFrameCksum`.
+pub(crate) fn compare(
+    log: &File,
+    index: Option<[u8; 100]>,
+    page: u32,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<(), Failure> {
+    let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
+    let index = index.ok_or_else(refused)?;
+    let word =
+        |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let (admitted, copied, salts) = (word(16), word(96), &index[32..40]);
+    let (frame_cksum, header_cksum) = ((word(24), word(28)), (word(40), word(44)));
+    if index[..48] != index[48..96]
+        || index[12] == 0
+        || checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]) != header_cksum
+    {
+        return Err(refused());
+    }
+    if admitted == 0 {
+        return Ok(());
+    }
+    let frame = page as usize + 24;
+    let end = u64::from(admitted) * frame as u64 + 32;
+    if copied > admitted || log.metadata().map_err(&failed)?.len() < end {
+        return Err(refused());
+    }
+    let mut head = [0; 32];
+    log.read_exact_at(&mut head, 0).map_err(&failed)?;
+    if head[16..24] != *salts {
+        return Err(refused());
+    }
+    log.write_all_at(&head, 0).map_err(&failed)?;
+    let big = head[3] & 1 == 1;
+    let seed = checksum(big, (0, 0), &head[..24]);
+    let mut sum = seed;
+    let piece = PIECE / frame * frame;
+    let mut buffer = vec![0; piece];
+    for at in (32..end).step_by(piece) {
+        let left = usize::try_from(end - at).map_or(piece, |left| left.min(piece));
+        let read = &mut buffer[..left];
+        log.read_exact_at(read, at).map_err(&failed)?;
+        for frame in read.chunks_exact(frame) {
+            sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
+        }
+        log.write_all_at(read, at).map_err(&failed)?;
+    }
+    if sum != frame_cksum {
+        return Err(refused());
+    }
+    let stored = [seed.0, seed.1].map(u32::to_be_bytes);
+    if head[24..] != *stored.as_flattened() {
+        head[24..].copy_from_slice(stored.as_flattened());
+        log.write_all_at(&head, 0).map_err(&failed)?;
+    }
+    sync(log).map_err(failed)
+}
+
+/// `checksum` implements SQLite's `walChecksumBytes`.
+pub(crate) fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32, u32) {
+    let word = |at: &[u8]| {
+        let at = [at[0], at[1], at[2], at[3]];
+        if big {
+            u32::from_be_bytes(at)
+        } else {
+            u32::from_le_bytes(at)
+        }
+    };
+    for pair in bytes.as_chunks::<8>().0 {
+        first = first.wrapping_add(word(&pair[..4])).wrapping_add(second);
+        second = second.wrapping_add(word(&pair[4..])).wrapping_add(first);
+    }
+    (first, second)
+}
+
 /// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
 fn empty(connection: &mut Connection) -> Result<(), Failure> {
     let passed = pass(connection, TRUNCATE, true);
@@ -344,6 +512,19 @@ fn empty(connection: &mut Connection) -> Result<(), Failure> {
         Err(error) if busy_class(&error) => released().and(Err(write_failure(EMPTY, &error, true))),
         Err(error) => Err(write_failure(EMPTY, &error, true)),
     }
+}
+
+pub(crate) fn finish<T>(
+    state: &mut State,
+    compartment: CompartmentId,
+    mut result: Result<T, Failure>,
+) -> Result<T, PortError> {
+    if let Err(failure) = &mut result
+        && retire(state, compartment)
+    {
+        failure.fault.get_or_insert(Fault::other(RETIRE));
+    }
+    settle(state, result)
 }
 
 fn retire(state: &mut State, compartment: CompartmentId) -> bool {

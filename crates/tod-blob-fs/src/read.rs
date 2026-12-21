@@ -4,10 +4,16 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::FsBlobStore;
-use crate::error::{Failure, read_failure, settle};
+use crate::error::{Failure, read_failure};
+use crate::write::{FIRST_USE, finish, quarantined};
+use crate::{Durability, FsBlobStore};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
+
+enum Sql<'a> {
+    Kept(&'static str),
+    AtUse(&'a str),
+}
 
 pub(crate) fn read_within(bound: i64) -> String {
     format!(
@@ -21,7 +27,8 @@ impl FsBlobStore {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let data = self.read(compartment, READ, [&hash.as_bytes()[..]], |row| {
+        let key = [&hash.as_bytes()[..]];
+        let data = self.read(compartment, Sql::Kept(READ), key, |row| {
             Ok(row.get_ref(0)?.as_blob().ok().map(<[u8]>::to_vec))
         })?;
         data.map(|data| checked(data, hash)).transpose()
@@ -35,7 +42,7 @@ impl FsBlobStore {
     ) -> Result<BoundedBlob, PortError> {
         let bound = i64::try_from(bound).unwrap_or(i64::MAX);
         let key = [&hash.as_bytes()[..]];
-        let read = self.read(compartment, &read_within(bound), key, |row| {
+        let read = self.read(compartment, Sql::AtUse(&read_within(bound)), key, |row| {
             let reported = row.get::<_, i64>(0)?;
             Ok(match row.get_ref(1)? {
                 ValueRef::Blob(cell) => {
@@ -55,21 +62,43 @@ impl FsBlobStore {
     fn read<T>(
         &self,
         compartment: CompartmentId,
-        sql: &str,
+        sql: Sql<'_>,
         params: impl Params,
         map_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, PortError> {
         let mut state = self.lock();
+        if let Some(fault) = state.fault
+            && FIRST_USE.contains(&fault.step)
+            && !state.open.get(&compartment).is_some_and(|entry| entry.used)
+        {
+            return Err(quarantined(fault));
+        }
         let read = match self.opened(&mut state, compartment) {
-            Ok(Some(entry)) => entry
-                .connection
-                .query_row(sql, params, map_row)
-                .optional()
-                .map_err(|error| read_failure("read the payload", &error)),
+            Ok(Some(entry)) => {
+                let owed = self.durability == Durability::Full
+                    && !entry.used
+                    && self.compare_root().is_ok();
+                let used = if owed {
+                    self.first_use(compartment, entry, &self.sync)
+                } else {
+                    Ok(())
+                };
+                used.and_then(|()| {
+                    let connection = &entry.connection;
+                    let read = match sql {
+                        Sql::Kept(sql) => connection
+                            .prepare_cached(sql)
+                            .and_then(|mut statement| statement.query_row(params, map_row)),
+                        Sql::AtUse(sql) => connection.query_row(sql, params, map_row),
+                    };
+                    read.optional()
+                        .map_err(|error| read_failure("read the payload", &error))
+                })
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(Failure::from(error)),
         };
-        settle(&mut state, read)
+        finish(&mut state, compartment, read)
     }
 }
 

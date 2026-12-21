@@ -8,6 +8,10 @@
 //!   .new-<pid>-<counter>.db     0600  a compartment's file being built
 //! ```
 //!
+//! Where `file.nlink() > 1`, `leftovers` collects the root's private names whose device and inode match the
+//! file, and `sweep` removes them through `self.remove`; `leftovers` returns `Unsupported` at `LINKED_FILE`
+//! where `moved` holds or the count differs from `again.nlink()` less one.
+//!
 //! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root.
 //! The first `put`, `get`, `get_within` or nonempty `put_batch` that names a compartment opens its file.
 //! Opening checks the file as [`FsBlobStore::adopt`] does. The first nonempty write builds a missing file;
@@ -19,7 +23,8 @@
 //! A caller commits a record that names a payload hash only after `put` succeeds for that hash. A kill
 //! between the two commits can leave an unreferenced payload. Under [`Durability::Full`], on a local
 //! journaling filesystem whose file and directory syncs and device flushes are honoured, and on storage
-//! whose writes are powersafe, every committed record still names a stored payload after a power loss.
+//! whose writes are powersafe and that keeps a log's earlier bytes through an interrupted write of the same
+//! bytes, every committed record still names a stored payload after a power loss.
 //! The promise needs the path down to the root durable before the store is used: the caller makes durable
 //! the entries that name the root's parent and every directory above it, the ancestors it made, renamed or
 //! linked among them, and the root's own entry too where it installed a store and passes it to `open`,
@@ -55,7 +60,8 @@
 //! before the rename. A failed sync of the root after the rename is a failed restore: it leaves a marker
 //! that `open` accepts, and a power loss can erase the rename, so a destination whose last root sync failed
 //! is not used. Every sync must succeed before `open`, `adopt` or any other program opens a restored file:
-//! the first put of a handle syncs the root and the log alone, and a
+//! the first put of a handle syncs the root and the log, and the compartment's file only where `empty`
+//! copies frames into it, and a
 //! repeat acknowledges a row it finds in the file with no sync of that file. The syncs belong to
 //! [`Durability::Full`] alone.
 //!
@@ -66,8 +72,8 @@
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
 //! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
-//! the kernel can have marked the log's pages clean, and the sync before a handle's first put then covers
-//! nothing. A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
+//! the kernel can have marked the log's pages clean.
+//! A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
 //! the compartment's file. Where writeback of that pass's pages then failed, as a later failed sync of the
 //! file reports, the kernel can have marked them clean: a later checkpoint copies only the frames past
@@ -77,7 +83,7 @@
 //! takes a connection configured and unused. The promise also needs every connection that writes or
 //! checkpoints a compartment's file to run at the store's `synchronous` level: a peer that no handle holds,
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that
-//! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
+//! admission found beside no log or an empty one and that only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers.
 //! A checkpoint that reports a failed file sync fails the put and quarantines the handle. On an adopted
 //! connection, the caller's progress handler can mask that failure with `SQLITE_INTERRUPT`. The handle then
@@ -106,9 +112,10 @@
 //! compartment through the write path of `put`. Of a batch's payloads that are new at the write lock, all are
 //! stored or none, and no earlier blob changes; the sentence is scoped as a put's "whole or absent", to a failed
 //! step and a killed process. An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on a
-//! quarantined handle too. A quarantined handle answers a batch that holds a payload with the same `Unavailable`
-//! without hashing a payload. A batch that holds a payload opens or builds the compartment's file and runs the
-//! handle's first-use syncs through the path `put` uses, then probes each payload outside a transaction. The probe
+//! quarantined handle too. A quarantined handle returns `Unavailable` for a nonempty batch before hashing its
+//! payloads. A nonempty batch opens or builds the compartment's file. The first put or nonempty batch syncs the
+//! root. Under `Full`, the first successful `first_use` syncs the log, including when a `get` or `get_within`
+//! runs it before the batch. The batch then probes each payload outside a transaction. The probe
 //! is advice: where the file holds every payload, the batch takes no write lock, commits nothing and answers the
 //! hashes. Otherwise the payloads the probe found unstored, in input order, take one `BEGIN IMMEDIATE` transaction
 //! at the handle's `synchronous` level, each its upsert and a second probe of the written row, and one `COMMIT`;
@@ -134,8 +141,8 @@
 //! batch size. The batch holds the handle's lock through the log hook and `copy`, and
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
 //! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
-//! those that wait in the log under `threshold` frames, and a reader's snapshot can hold back the
-//! log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
+//! those that wait in the log under the compartment's threshold, 1,024,000 bytes counted in its file's pages, and a
+//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
@@ -156,8 +163,9 @@
 //! an attached database directly after the transaction check, and then clear the main file's
 //! chunk size and set `mmap_size` to 0 on each connection they check, before the first check whose refusal
 //! turns the close checkpoint back on, so the file's length is its page count times its page size after a
-//! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower limit in whole
-//! pages of the file's page size, 2^31 - 1 at 512-byte and at the store's 1,024-byte pages, or to an
+//! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower of the byte limit
+//! in whole pages of the file's page size and one page under the page limit, 2^31 - 1 at the store's 512-byte
+//! pages and at 1,024-byte pages, or to an
 //! adopted connection's own limit where that is lower, and read the engine's answer; an answer under the
 //! cap, or none, is `Unsupported`. They then read `max_page_count` back, which the engine raises to the
 //! file's committed page count, and refuse as `Length` a count past the same bound. A put that would grow
@@ -186,9 +194,11 @@
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
-//! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
+//! answers and [`FsBlobStore::fault`] names the first error. Where the fault's step is one of `FIRST_USE`, a `get`
+//! of a compartment whose entry is not `used` returns that quarantine ahead of any open. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
+//! Before the first-use checkpoint, `rewrite` quarantines the handle if a log read, write, or sync fails.
 //! At a log of `LOG_BOUND` bytes or more, `Pass::Held` and engine errors of class `ErrorClass::Busy` from the put's `TRUNCATE` checkpoint return `PortErrorKind::Unavailable` and leave the handle usable.
 //! `failed` quarantines the handle with `PortErrorKind::Unavailable` for all other engine errors of that checkpoint.
 //! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
@@ -212,12 +222,21 @@
 //! The engine creates a log or index under the umask and the access list, and right after sets 0600 through
 //! its handle; before the engine opens a compartment's file, the lazy open gives 0600 by path to an empty
 //! log or index of one link at another mode without a group or other bit, which a process killed between
-//! those two steps leaves, 0000 included. The adapter opens the log alone beside the engine: the repair
+//! those two steps leaves, 0000 included. The adapter opens the log, and `Share::header` opens the index into
+//! its file's `INDEXES` entry. Dropping the file's last `Share` closes the index descriptor. A `Compartment`
+//! drops its `connection` ahead of its `share`. The repair
 //! compares a second metadata read with the first and changes the mode by path, since closing any
 //! descriptor of the index would release the locks this process's connections hold on it. Two effects
 //! remain. Between the engine's create and its mode change, another connection's open of the compartment
 //! can fail as `Unavailable`, and a retry succeeds. A default access list's named entries stay on a file,
 //! with no permission under the mode's empty group bits.
+//!
+//! The lazy open returns `Unsupported` at `OWNER` where `file.uid()` or the log's owner differs from
+//! `run_user()`. The lazy open returns `Unsupported` at `WRITES` if a `-wal` file checked for `protected`
+//! lacks owner-read permission.
+//!
+//! Where `!entry.synced`, `!entry.used` and `self.durability == Durability::Full`, `write` calls `first_use`,
+//! which opens the `-wal` entry through `log_entry`.
 
 #![forbid(unsafe_code)]
 
@@ -233,8 +252,9 @@ mod write;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::File;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
@@ -267,9 +287,12 @@ pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
     bound: file::Bound,
+    sync: fn(&File) -> std::io::Result<()>,
+    remove: fn(&Path) -> std::io::Result<()>,
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.
     root_handle: Result<File, Fault>,
+    puts: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -277,7 +300,9 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
-    /// The log's frame count at which a put's commit runs a `FULL` pass.
+    /// The count in frames of 1,024-byte pages from which the handle's pass is due; a file of other pages counts
+    /// the same bytes in its own pages, as [`Compartment::pass_at`] gives. The reading behind a commit that opens
+    /// the byte gate runs a `FULL` pass where its row is not busy and the log holds more frames than the mark.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,
@@ -288,6 +313,16 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
+    used: bool,
+    /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
+    /// of 512 bytes.
+    page: u64,
+    /// Under `Durability::Full`, `close` holds the deferred checkpoint-on-close setting when admission finds a
+    /// nonempty WAL. `first_use` restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
+    /// checkpoint.
+    close: Option<bool>,
+    /// Fields drop in declaration order, so `connection` closes before `share` drops.
+    share: Option<file::Share>,
 }
 
 impl std::fmt::Debug for FsBlobStore {
@@ -304,7 +339,10 @@ impl FsBlobStore {
             root,
             durability,
             bound: file::BOUND,
+            sync: File::sync_all,
+            remove: |path| fs::remove_file(path),
             root_handle,
+            puts: AtomicU64::new(0),
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
@@ -331,6 +369,13 @@ impl FsBlobStore {
     #[must_use]
     pub fn root_fault(&self) -> Option<Fault> {
         self.root_handle.as_ref().err().copied()
+    }
+
+    /// This handle counts each `put_bytes` and `put_batch_bytes` call once at entry, so an empty batch and a
+    /// quarantined call count too.
+    #[must_use]
+    pub fn puts(&self) -> u64 {
+        self.puts.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

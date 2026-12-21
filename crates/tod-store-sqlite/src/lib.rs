@@ -2,25 +2,27 @@
 //! `store.db` has one hard link. The process user must own `store.db` and any existing log.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
-//! If the log holds bytes, `open` and `from_connection` empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
-//! reads use the index columns that every put writes. When `checkpoint` returns `Pass::Held`, or the NOOP read
+//! reads use the index columns, which hold each stored record's `index_entries` after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
 //! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
-//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets
+//! was, a `meta` row that changed since the handle's checks, a schema change since those checks if the commit
+//! compares the catalog, or damaged stored data; when a read meets
 //! damage; when a call finds a transaction a panic left open; when `room` or `copy` of a commit passes an error
 //! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
-//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
+//! off the damage, and its reads and `now` return what other handles commit later; `quarantine` clears `counted`,
+//! so the handle's next `pending_event_summary` reads the pending index again. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body is above
-//! its kind's level. With a valid key, a body above its kind's level returns `Refused` and leaves the handle usable.
+//! its kind's level. With a valid key, a read that decodes a body above its kind's level returns `Refused` and
+//! leaves the handle usable.
 //! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
 //! up to the engine's own size limit before the adapter refuses it.
-//! See "SQLite record store" and "Tasks, ledger and gate" in `docs/decisions/` for the storage contracts.
+//! See "SQLite record store", "Tasks, ledger and gate" and "Ports" in `docs/decisions/` for the storage contracts.
 #![forbid(unsafe_code)]
 
 mod error;
@@ -29,6 +31,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -37,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::ErrorCode;
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
 use rusqlite::types::{FromSql, ValueRef};
@@ -60,6 +64,8 @@ type SyncDir<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
 
 /// The store file's name inside the store directory.
 pub const FILE_NAME: &str = "store.db";
+/// The layout number that `layout::STEPS` reach.
+pub const LAYOUT: i64 = layout::STEPS.len() as i64;
 
 /// The suffixes of the engine's files beside the store file: the write-ahead log, its shared-memory index
 /// and the rollback journal.
@@ -72,6 +78,7 @@ const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
 const AUTOCHECKPOINT: &str = "turn the automatic checkpoint off";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
+const FILE_METADATA: &str = "read the store file's metadata";
 const OWNER: &str = "check a store file's owner";
 const LOG_LENGTH: &str = "check the log's length";
 const LOG_MODE: &str = "set the log's mode";
@@ -82,6 +89,19 @@ const LOG_MODE: &str = "set the log's mode";
 /// The first region fits 4,062 frames beside the 136-byte index header; each later region fits 4,096.
 /// `MAX_FRAMES` in `crates/tod-intake-spool/src/lib.rs` uses the same bound.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
+/// `bounded` counts whole frames after `LOG_HEADER`. Using the smallest frame size (a 512-byte page plus a 24-byte
+/// header) keeps the count at least as high as the engine's.
+const LOG_HEADER: u64 = 32;
+const FRAME: u64 = 536;
+const BUDGET: &str = "budget the third step's log";
+const FOURTH_BUDGET: &str = "budget the fourth step's log";
+const PEAK: &str = "SELECT (2 * page_count + 1 + ?1) * (page_size + 24), secure_delete = 1 OR auto_vacuum <> 0 \
+    FROM pragma_page_count(), pragma_page_size(), pragma_secure_delete(), pragma_auto_vacuum()";
+#[cfg(test)]
+thread_local! {
+    /// Each test thread can change its frame limit independently.
+    pub(crate) static FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FRAMES) };
+}
 const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
@@ -89,7 +109,13 @@ const HOLD_LOG: &str = "set the close checkpoint";
 const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
+const COMPARE: &str = "compare the log with the engine's index";
+const PIECE: usize = 1 << 20;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
+/// The connection caches up to `KEPT` prepared statements.
+const KEPT: usize = 64;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
 #[must_use]
@@ -111,13 +137,65 @@ struct Inner {
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
+    /// A commit requires the `meta` row to match the handle's checked `meta` value. A commit that compares the
+    /// catalog also requires its rows to equal `schema`.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
+    /// The `DATA_VERSION` and `SCHEMA_VERSION` values that `judge` read ahead of the last `layout::holds_kept`
+    /// call that returned `true`, and the count of later commits that reused that result. `passed` is `None`
+    /// until the first `layout::holds_kept` call that returns `true`.
+    passed: Option<([i64; 2], u16)>,
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    /// `counted` maps source bytes to pending-event counts.
+    counted: BTreeMap<Vec<u8>, Counted>,
+    stamp: Option<i64>,
+    /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
+    _share: Option<Share>,
+}
+
+/// `times` counts one source's pending events by timestamp; `total` is their sum.
+struct Counted {
+    times: BTreeMap<u64, u64>,
+    total: u64,
+}
+
+/// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
+/// the entry's index descriptor, if present, under the `SHARES` lock when `count` reaches 0.
+static SHARES: Mutex<BTreeMap<(u64, u64), Entry>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Entry {
+    count: usize,
+    index: Option<File>,
+}
+
+struct Share((u64, u64));
+
+impl Share {
+    fn take(found: &fs::Metadata) -> Self {
+        let key = (found.dev(), found.ino());
+        shares().entry(key).or_default().count += 1;
+        Self(key)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = shares();
+        if let Some(entry) = list.get_mut(&self.0) {
+            entry.count -= 1;
+            if entry.count == 0 {
+                list.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn shares() -> MutexGuard<'static, BTreeMap<(u64, u64), Entry>> {
+    SHARES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,9 +220,8 @@ impl SqliteStore {
     /// it, opens the existing file read-write, sets a 5-second busy timeout, `synchronous=FULL` and
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
-    /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
-    /// `user_version`, and syncs `dir`, then its
-    /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
+    /// layout step, inserts the `meta` row for the resulting layout, and sets
+    /// `user_version`. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
     /// After setting the mode of `dir`, `create` resolves `dir` to its canonical path and uses that
@@ -166,10 +243,9 @@ impl SqliteStore {
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
-    /// answered at its sync's step with the open's class and code. If either directory sync fails, the layout
-    /// has committed and `open` can open the store, but power loss may still erase its directory entries. After
+    /// answered at its sync's step with the open's class and code. After
     /// a failed directory sync the caller removes what the call left only where that call made it and the
-    /// caller has had exclusive access since, and creates again; the layout can already stand.
+    /// caller has had exclusive access since, and creates again.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
@@ -207,6 +283,8 @@ impl SqliteStore {
             .mode(OWNER_FILE)
             .open(&path)
             .map_err(OpenError::io("create the store file"))?;
+        let found = file.metadata().map_err(OpenError::io(FILE_METADATA))?;
+        let share = Some(Share::take(&found));
         file.set_permissions(Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set the store file's mode"))?;
         file.sync_all()
@@ -228,17 +306,19 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
+        // The first read in the log's mode makes the log and its index, so the syncs below cover their names.
+        scalar::<i64>(&connection, "SELECT count(*) FROM main.sqlite_schema", WAL)?;
+        held.and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory"))?;
+        above
+            .and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory's parent"))?;
         transaction(
             &connection,
             TransactionBehavior::Immediate,
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        held.and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory"))?;
-        above
-            .and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory's parent"))?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
@@ -253,6 +333,7 @@ impl SqliteStore {
             schema.map(|schema| (meta, schema)),
             sync,
         )
+        .map(|store| store.owning(share))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -292,30 +373,28 @@ impl SqliteStore {
     /// for such a cause, `open` returns the first error from the file checks. If those checks pass, `open`
     /// returns `Failed` at "resolve the store directory".
     ///
-    /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
-    /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
-    /// leaves the judgment of a log's frames to the engine. A killed process can leave part of a page, under a
-    /// file-size limit or with a page larger than the kernel's write unit; such a store is repaired with the
-    /// engine's tools and then opens.
-    ///
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
     ///
+    /// For a store at layout 2 or 3 with bytes in the WAL, admission checks the migration budget
+    /// before emptying the WAL. Under the write lock, admission rechecks the budget using the current
+    /// WAL length. If the starting page count exceeds the migration's page limit, admission returns
+    /// `LogBudget`. An allocation beyond that limit fails with class `Full` and rolls back.
+    ///
     /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
-    /// When `first_byte` reads a byte, admission requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a successful sync of the WAL descriptor opened before the checkpoint.
+    /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
+    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `busy_timeout(BUSY_TIMEOUT)` installs for `open`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// If an earlier failed sync left log frames unwritten, a power loss between the checkpoint's first write to `store.db` and the sync of the emptied log can lose rows.
-    /// If the lost commit grew `store.db`, the store can remain unreadable until restore (limit 1 of `docs/decisions/277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`).
-    /// A `Pass::Held` checkpoint that copied every frame leaves that exposure standing until a later call empties the log or a writer starts the log again.
+    /// If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
+    /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
-    /// A handle quarantined at `Phase::Checkpoint` requests `NO_CHECKPOINT` if it has a connection. On close, the log
-    /// retains every frame; the next `open` empties it.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
@@ -370,6 +449,7 @@ impl SqliteStore {
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         let mut masked = None;
+        let mut masked_index = None;
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 let log = suffix == "-wal";
@@ -383,6 +463,8 @@ impl SqliteStore {
                 mode |= bits;
                 if log && found.len() == 0 && bits & 0o777 != OWNER_FILE {
                     masked = Some(found);
+                } else if suffix == "-shm" && found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                    masked_index = Some(found);
                 } else {
                     let needed = if log { OWNER_FILE } else { 0o200 };
                     protected |= bits & needed != needed;
@@ -406,22 +488,26 @@ impl SqliteStore {
         if let Some(found) = masked {
             owner_only(&sidecar(&path, "-wal"), &found)?;
         }
-        let stood = stands(&path);
+        // An empty index at a mode other than 0600 skips the owner-write check above and gets 0600 by path here.
+        if let Some(found) = masked_index {
+            index_owner_only(&sidecar(&path, "-shm"), &found, file.uid())?;
+        }
         let held = open(dir);
+        let share = Some(Share::take(&file));
         let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
-            .and_then(|()| gate(&path, stood, sync))
+            .and_then(|()| gate(&path, sync))
             .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
         Self::settle(connection, clock, false, true, Some(&path), checked, sync)
-            .map(|store| store.synced(held, sync))
+            .map(|store| store.synced(held, sync).owning(share))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size. After each
+    /// `from_connection` preserves the caller's busy timeout, hooks, limits and `cache_size`. After each
     /// `checkpoint`, `busy_timeout` restores the caller's timeout and clears any handler the caller installed with
     /// `busy_handler`.
     /// The adopted connection keeps the `wal_autocheckpoint` setting and the log hook its caller gave it; a caller turns the automatic checkpoint off by setting `wal_autocheckpoint` to 0 before the call.
@@ -441,8 +527,8 @@ impl SqliteStore {
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
-    /// After `synchronous=FULL` reads back, refusal uses the same empty-log cleanup as `open` if the caller's
-    /// settings permit a close checkpoint and deletion of the log. Earlier refusals leave the sidecars in place.
+    /// A WAL comparison or sync failure leaves the sidecars in place. Other refusals use the same empty-log
+    /// cleanup as `open` after `synchronous=FULL` reads back and the caller's settings permit cleanup.
     ///
     /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
@@ -474,6 +560,7 @@ impl SqliteStore {
     /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that
     /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract:
     /// such a hook can drop a write that the engine then reports as done.
+    /// After attempting `BEGIN IMMEDIATE` on the caller's connection, `rewrite` issues `ROLLBACK` if autocommit is off. A transaction rollback invokes the caller's installed rollback hook during `rewrite`. If `ROLLBACK` returns an error and autocommit remains off, `rewrite` retries `ROLLBACK` once.
     ///
     /// Before its busy handler gives up, `store::checkpoint` interrupts the connection through `get_interrupt_handle`; that interrupt reaches the engine only when the connection owns its SQLite handle.
     /// On a connection wrapped by `Connection::from_handle`, if the busy handler returns `false` at a reader's mark behind the log's end, the checkpoint can copy a log prefix and record its mark while the copied pages remain unsynced in the store file.
@@ -502,8 +589,14 @@ impl SqliteStore {
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
-    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
+    /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
+    /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, and at a frame count above 0 where `copied > frames || length < end`.
+    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
+    /// During `from_connection`, if `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
+    /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -525,22 +618,25 @@ impl SqliteStore {
     /// `adopt` runs `with_steps` with the functions that open the store directory's handle and sync it as
     /// arguments, so the unit tests reach the open and the sync.
     fn adopt(
-        mut connection: Connection,
+        connection: Connection,
         clock: HostClock,
         steps: &[&str],
         open: OpenDir<'_>,
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
+        let named = connection.path().map(fs::symlink_metadata);
+        let mut share = named.and_then(Result::ok).map(|found| Share::take(&found));
+        // Locals drop in reverse order of declaration, so this `connection` closes ahead of `share`'s drop.
+        let mut connection = connection;
         let keep = hold(&connection)?;
         let named = connection.path().map(Path::new);
-        let stood = named.is_some_and(stands);
         let held = match named.and_then(Path::parent) {
             Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
-        let checked = admit(&connection, &mut full).and_then(|main| {
-            let filled = gate(&main, stood, sync)?;
+        let checked = admit(&connection, &mut full, &mut share).and_then(|main| {
+            let filled = gate(&main, sync)?;
             if !main.as_os_str().is_empty() {
                 connection
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
@@ -549,7 +645,7 @@ impl SqliteStore {
             validate(&mut connection, steps, &main, filled, sync)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
-            .map(|store| store.synced(held, sync))
+            .map(|store| store.synced(held, sync).owning(share))
     }
 
     fn settle(
@@ -567,6 +663,7 @@ impl SqliteStore {
                 let mut persist = -1;
                 if full
                     && !keep
+                    && error != OpenError::setting(COMPARE)
                     && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
@@ -597,6 +694,11 @@ impl SqliteStore {
         Ok(Self::new(connection, clock, meta, schema, main))
     }
 
+    fn owning(self, share: Option<Share>) -> Self {
+        self.raw()._share = share;
+        self
+    }
+
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
     /// Where that open or the sync failed, the handle is quarantined at `DirectorySync`.
     fn synced(self, held: std::io::Result<File>, sync: SyncDir<'_>) -> Self {
@@ -619,12 +721,16 @@ impl SqliteStore {
             inner: Mutex::new(Inner {
                 connection: Some(connection),
                 schema,
+                passed: None,
                 last: 0,
                 meta,
                 fault: None,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
+                counted: BTreeMap::new(),
+                stamp: None,
+                _share: None,
             }),
             clock,
         }
@@ -678,15 +784,30 @@ fn validate(
     if scalar::<bool>(connection, TEMPORARY_OBJECTS, TEMPORARY)? {
         return Err(OpenError::setting(TEMPORARY));
     }
-    let (current, mut meta, mut schema) = transaction(
+    let (current, mut meta, mut schema, early) = transaction(
         connection,
         TransactionBehavior::Deferred,
         "run the checks",
-        |guard| check(guard, steps, main),
+        |guard| {
+            let (current, meta, schema) = check(guard, steps, main)?;
+            let early = filled && meta.layout >= layout::LEAST_POPULATED;
+            let budget = if early && layout::third_pending(steps, current) {
+                Some(step_room(step_peak(guard, current)?, 0))
+            } else if early && layout::fourth_pending(steps, current) {
+                Some(migration_page_limit(guard, 0).map(|_| ()))
+            } else {
+                None
+            };
+            Ok((current, meta, schema, budget))
+        },
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
     if !up_to_date(current, steps, meta) {
+        if let Some(budget) = early {
+            budget?;
+            empty_log(connection, main, sync)?;
+        }
         (meta, schema) = migrate(connection, steps, main)?;
     }
     if filled {
@@ -776,7 +897,8 @@ fn migrate(
     steps: &[&str],
     main: &Path,
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
-    transaction(
+    let mut previous_limit = None;
+    let result = transaction(
         connection,
         TransactionBehavior::Immediate,
         PENDING_STEPS,
@@ -794,6 +916,23 @@ fn migrate(
                         least: layout::LEAST_POPULATED,
                     });
                 }
+                let third = layout::third_pending(steps, current);
+                let fourth = layout::fourth_pending(steps, current);
+                if third || fourth {
+                    let step = if third { BUDGET } else { FOURTH_BUDGET };
+                    let log = log_len(main).map_err(OpenError::io(step))?;
+                    if third {
+                        step_room(step_peak(guard, current)?, log)?;
+                    }
+                    if fourth {
+                        let limit = migration_page_limit(guard, log)?;
+                        let previous = scalar(guard, "PRAGMA main.max_page_count", FOURTH_BUDGET)?;
+                        if limit < previous {
+                            previous_limit = Some(previous);
+                            set_pragma(guard, "main.max_page_count", limit, FOURTH_BUDGET)?;
+                        }
+                    }
+                }
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             }
             if meta.level < layout::FORM_LEVEL {
@@ -806,7 +945,11 @@ fn migrate(
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
-    )
+    );
+    if let Some(previous) = previous_limit {
+        set_pragma(connection, "main.max_page_count", previous, FOURTH_BUDGET)?;
+    }
+    result
 }
 
 fn up_to_date(current: usize, steps: &[&str], meta: Meta) -> bool {
@@ -850,7 +993,11 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
 /// `admit` returns the main file's path, which is empty for a database with no file. A readback of
 /// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left
 /// the connection idle among them.
-fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError> {
+fn admit(
+    connection: &Connection,
+    full: &mut bool,
+    share: &mut Option<Share>,
+) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";
     const NAME: &str = "read the store file's name";
@@ -880,6 +1027,10 @@ fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError>
     let sync = ready.and_then(|()| {
         check_attachment(connection.db_name(2))?;
         let main = PathBuf::from(connection.path().ok_or(OpenError::setting(NAME))?);
+        if share.is_none() && !main.as_os_str().is_empty() {
+            let found = fs::symlink_metadata(&main).map_err(OpenError::io(FILE_METADATA))?;
+            *share = Some(Share::take(&found));
+        }
         preflight(&main)?;
         // The engine reads the file through the descriptor the caller opened, and `preflight` reads the entry
         // that stands at the name; the unix VFS compares the two by inode.
@@ -927,7 +1078,12 @@ fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError>
 fn hold(connection: &Connection) -> Result<bool, OpenError> {
     let keep = connection.db_config(NO_CHECKPOINT);
     let held = connection.set_db_config(NO_CHECKPOINT, true);
-    held.and(keep).map_err(OpenError::engine(HOLD_LOG))
+    let keep = held.and(keep).map_err(OpenError::engine(HOLD_LOG))?;
+    connection
+        .set_db_config(STABLE_PLANS, true)
+        .map_err(OpenError::engine(PLANS))?;
+    connection.set_prepared_statement_cache_capacity(KEPT);
+    Ok(keep)
 }
 
 /// The log's length, 0 where its metadata reads `NotFound`.
@@ -945,15 +1101,9 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// A metadata error other than an absent entry counts as a log that stands.
-fn stands(main: &Path) -> bool {
-    !main.as_os_str().is_empty()
-        && !matches!(fs::symlink_metadata(sidecar(main, "-wal")), Err(error) if absent(&error))
-}
-
-/// `Ok(true)` means `first_byte` read a byte from the WAL. Where `first_byte` read none and `stood` holds, `gate`
-/// syncs the empty log through the descriptor that `first_byte` opened.
-fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> {
+/// `Ok(true)` means `first_byte` read a byte from the WAL. Where `first_byte` read none, `gate` syncs the empty log
+/// through the descriptor that `first_byte` opened.
+fn gate(main: &Path, sync: SyncDir<'_>) -> Result<bool, OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(false);
     }
@@ -961,8 +1111,8 @@ fn gate(main: &Path, stood: bool, sync: SyncDir<'_>) -> Result<bool, OpenError> 
     match regular(&wal)? {
         Some(found) if shared(main, &found) => Err(OpenError::NotRegularFile),
         Some(_) => {
-            let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
-            if stood && !holds {
+            let (log, holds) = first_byte(&wal, false).map_err(OpenError::io(SYNC_LOG))?;
+            if !holds {
                 sync(&log).map_err(OpenError::io(SYNC_LOG))?;
             }
             Ok(holds)
@@ -982,7 +1132,8 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
 }
 
 /// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
-/// `sync` takes precedence over the error from `truncate`.
+/// `sync` takes precedence over the error from `truncate`. An error from `rewrite` returns before `truncate` and
+/// before that `sync`.
 fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
@@ -991,10 +1142,139 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => return Err(OpenError::io(EMPTY_LOG)(error)),
     }
-    let (log, holds) = first_byte(&wal).map_err(OpenError::io(SYNC_LOG))?;
+    let (log, holds) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
+    if holds {
+        rewrite(connection, main, &log, sync)?;
+    }
     let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
     synced.and(emptied)
+}
+
+fn rewrite(
+    connection: &Connection,
+    main: &Path,
+    log: &File,
+    sync: SyncDir<'_>,
+) -> Result<(), OpenError> {
+    const HELD: OpenError = OpenError::Failed {
+        step: EMPTY_LOG,
+        class: ErrorClass::Busy,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    let engine = OpenError::engine(EMPTY_LOG);
+    let page: i64 = scalar(connection, "PRAGMA main.page_size", EMPTY_LOG)?;
+    let frame = u64::try_from(page).unwrap_or(0).saturating_add(24);
+    let require = |kept: bool| kept.then_some(()).ok_or(OpenError::setting(EMPTY_LOG));
+    let begun = match connection.execute_batch("BEGIN IMMEDIATE") {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Err(HELD),
+        begun => begun.map_err(&engine),
+    };
+    let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
+    let locked = begun.and(require(state == Ok(TransactionState::Write)));
+    let written = locked.and_then(|()| compare(main, log, frame, sync));
+    let roll = || match connection.is_autocommit() {
+        true => Ok(()),
+        false => connection.execute_batch("ROLLBACK"),
+    };
+    let rolled = roll().or_else(|error| roll().or(Ok(())).and(Err(error)));
+    let idle = require(connection.is_autocommit());
+    written.and(rolled.map_err(engine)).and(idle)
+}
+
+/// `compare` bounds the rewrite by the admitted frame count at byte 16 of the engine's index header, and syncs
+/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31.
+fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    const REFUSED: OpenError = OpenError::setting(COMPARE);
+    let header = index_header(main).map_err(|_| REFUSED)?;
+    let word = |at: usize| u32::from_ne_bytes(header.as_chunks::<4>().0[at / 4]);
+    let (frames, copied) = (word(16), word(96));
+    let sealed =
+        checksum([0, 0], &header[..40], cfg!(target_endian = "big")) == [word(40), word(44)];
+    if header[..48] != header[48..96] || header[12] == 0 || !sealed || word(0) != 3_007_000 {
+        return Err(REFUSED);
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+    let end = u64::from(frames).saturating_mul(frame).saturating_add(32);
+    let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
+    if copied > frames || length < end {
+        return Err(REFUSED);
+    }
+    let salts = &header[32..40];
+    let written = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
+    let Some(sum) = written else {
+        return Err(REFUSED);
+    };
+    if sum != [word(24), word(28)] {
+        return Err(REFUSED);
+    }
+    sync(log).map_err(OpenError::io(SYNC_LOG))
+}
+
+/// `index_header` reads the header through the index descriptor held by the store file's `SHARES` entry.
+fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
+    let found = fs::symlink_metadata(main)?;
+    let index = sidecar(main, "-shm");
+    let mut list = shares();
+    let key = (found.dev(), found.ino());
+    let entry = list.get_mut(&key).ok_or(ErrorKind::NotFound)?;
+    let named = Some(fs::symlink_metadata(&index)?).filter(fs::Metadata::is_file);
+    let named = named.ok_or(ErrorKind::NotFound)?;
+    let held = match &mut entry.index {
+        Some(held) => held,
+        empty => empty.insert(File::open(&index)?),
+    };
+    let at = held.metadata()?;
+    if (at.dev(), at.ino()) != (named.dev(), named.ino()) {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let mut header = [0; 100];
+    held.read_exact_at(&mut header, 0)?;
+    Ok(header)
+}
+
+/// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
+/// offset. If `header[16..24]` differs from `*salts`, `rewrite_prefix` returns `Ok(None)` before writing.
+fn rewrite_prefix(
+    log: &impl FileExt,
+    end: u64,
+    frame: u64,
+    salts: &[u8],
+) -> std::io::Result<Option<[u32; 2]>> {
+    let mut header = [0; 32];
+    log.read_exact_at(&mut header, 0)?;
+    if header[16..24] != *salts {
+        return Ok(None);
+    }
+    log.write_all_at(&header, 0)?;
+    let big = header[3] & 1 == 1;
+    let mut sum = checksum([0, 0], &header[..24], big);
+    let frame = usize::try_from(frame).unwrap_or(PIECE);
+    let span = (PIECE / frame).max(1) * frame;
+    let mut piece = vec![0; span];
+    for at in (32..end).step_by(span) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(span));
+        log.read_exact_at(&mut piece, at)?;
+        for each in piece.chunks_exact(frame) {
+            sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
+        }
+        log.write_all_at(&piece, at)?;
+    }
+    Ok(Some(sum))
+}
+
+fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
+    for pair in bytes.as_chunks::<4>().0.as_chunks::<2>().0 {
+        let [one, two] = [pair[0], pair[1]].map(|word| match big {
+            true => u32::from_be_bytes(word),
+            false => u32::from_le_bytes(word),
+        });
+        sum[0] = sum[0].wrapping_add(one).wrapping_add(sum[1]);
+        sum[1] = sum[1].wrapping_add(two).wrapping_add(sum[0]);
+    }
+    sum
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
@@ -1013,8 +1293,8 @@ fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
 
 /// The boolean records whether the WAL held data at read time; the returned handle lets callers sync the same
 /// file.
-fn first_byte(wal: &Path) -> std::io::Result<(File, bool)> {
-    let log = File::open(wal)?;
+fn first_byte(wal: &Path, write: bool) -> std::io::Result<(File, bool)> {
+    let log = OpenOptions::new().read(true).write(write).open(wal)?;
     let read = log.read_at(&mut [0], 0)?;
     Ok((log, read > 0))
 }
@@ -1065,8 +1345,7 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
         return Ok(());
     }
     let user = run_user().map_err(OpenError::io(OWNER))?;
-    let found =
-        fs::symlink_metadata(main).map_err(OpenError::io("read the store file's metadata"))?;
+    let found = fs::symlink_metadata(main).map_err(OpenError::io(FILE_METADATA))?;
     // The `unix` VFS follows a symbolic link at the name, so a link to the connection's own 0-byte file passes
     // the moved-file check.
     if !found.is_file() {
@@ -1090,10 +1369,6 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
 }
 
 /// A log reads as absent on `NotFound` alone, and any other error on its metadata is refused at the check's step.
-/// The engine alone judges a log's frames, so a length inside a page is refused as damage, with or without a log
-/// beside it, also where the engine's recovery could rebuild the page from the log. Where the log is absent or
-/// empty, the main file holds every page of the store, so a length short of the page count shows a file that lost
-/// its tail; the engine counts a part page at the end as a page.
 fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
     const STEP: &str = "check the store file's length";
     if main.as_os_str().is_empty() {
@@ -1203,8 +1478,79 @@ fn run_user() -> std::io::Result<u32> {
 /// after its 32-byte header. It counts frames at the engine's smallest frame, a 512-byte page and its 24-byte
 /// header, so the count is never below the engine's.
 fn bounded(log: &fs::Metadata) -> Result<(), OpenError> {
-    if log.len().saturating_sub(32) / 536 > MAX_FRAMES {
+    if log.len() >= admitted() + FRAME {
         return Err(OpenError::setting(LOG_LENGTH));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+const fn frames() -> u64 {
+    MAX_FRAMES
+}
+
+#[cfg(test)]
+fn frames() -> u64 {
+    FRAMES.with(std::cell::Cell::get)
+}
+
+fn admitted() -> u64 {
+    LOG_HEADER + FRAME * frames()
+}
+
+/// SQLite's `walFrames` overwrites a page's earlier spill in the same transaction. It appends
+/// the last commit frame even if its page already spilled, and can repeat that frame to reach
+/// the next sector boundary. The page-number limit covers allocations throughout the transaction,
+/// including pages freed again before commit.
+fn migration_page_limit(connection: &Connection, log: u64) -> Result<i64, OpenError> {
+    let (pages, size): (u32, u32) = connection
+        .query_row(
+            "SELECT page_count, page_size FROM pragma_page_count(), pragma_page_size()",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(OpenError::engine(FOURTH_BUDGET))?;
+    let frame = u64::from(size) + 24;
+    // The bundled Unix VFS reports 4096 outside QNX. SQLite caps the VFS result at MAX_SECTOR_SIZE.
+    let sector: u64 = if cfg!(target_os = "nto") { 65536 } else { 4096 };
+    let overhead = log + LOG_HEADER + (1 + (sector - 1).div_ceil(frame)) * frame;
+    let admitted = admitted();
+    let budget = overhead + u64::from(pages) * frame;
+    if budget > admitted {
+        return Err(OpenError::LogBudget {
+            step: FOURTH_BUDGET,
+            budget,
+            admitted,
+        });
+    }
+    Ok(((admitted - overhead) / frame).cast_signed())
+}
+
+/// `step_peak` returns the third step's peak log size in bytes and whether `secure_delete` equals 1 or
+/// `auto_vacuum` is nonzero.
+fn step_peak(connection: &Connection, current: usize) -> Result<(u64, bool), OpenError> {
+    let schema_frames = if current == 1 { 64 } else { 0 };
+    let read = connection.query_row(PEAK, [schema_frames], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get(1)?))
+    });
+    let (peak, unbudgeted) = read.map_err(OpenError::engine(BUDGET))?;
+    Ok((peak.cast_unsigned(), unbudgeted))
+}
+
+/// `step_room` rejects the third step with `OpenError::setting(BUDGET)` when `secure_delete` equals 1 or
+/// `auto_vacuum` is nonzero. Otherwise, `step_room` returns `OpenError::LogBudget` when
+/// `log + LOG_HEADER + peak > admitted()`.
+fn step_room((peak, unbudgeted): (u64, bool), log: u64) -> Result<(), OpenError> {
+    if unbudgeted {
+        return Err(OpenError::setting(BUDGET));
+    }
+    let (budget, admitted) = (log + LOG_HEADER + peak, admitted());
+    if budget > admitted {
+        return Err(OpenError::LogBudget {
+            step: BUDGET,
+            budget,
+            admitted,
+        });
     }
     Ok(())
 }
@@ -1225,6 +1571,34 @@ fn owner_only(path: &Path, found: &fs::Metadata) -> Result<(), OpenError> {
         return Err(OpenError::setting(OPEN_FILE));
     }
     Ok(())
+}
+
+fn index_owner_only(index: &Path, found: &fs::Metadata, owner: u32) -> Result<(), OpenError> {
+    #[cfg(test)]
+    tests::INDEX_REPAIR_CALLS.set(tests::INDEX_REPAIR_CALLS.get() + 1);
+    let held = match fs::symlink_metadata(index) {
+        Ok(held) => held,
+        Err(error) if absent(&error) => return Ok(()),
+        Err(error) => return Err(OpenError::io("read a store file's metadata")(error)),
+    };
+    if repair_mode(found, &held, owner)? {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set the index's mode"))?;
+    }
+    Ok(())
+}
+
+fn repair_mode(found: &fs::Metadata, held: &fs::Metadata, owner: u32) -> Result<bool, OpenError> {
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if !same || !held.is_file() || held.uid() != owner || found.uid() != owner {
+        Err(OpenError::setting(OPEN_FILE))
+    } else if held.len() == 0 {
+        Ok(true)
+    } else if held.permissions().mode() & 0o777 == OWNER_FILE {
+        Ok(false)
+    } else {
+        Err(OpenError::setting(OPEN_FILE))
+    }
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

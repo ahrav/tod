@@ -137,7 +137,7 @@ mod acceptance {
             /// `MODE_BITS` lists each group and other permission bit separately.
             const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
 
-            fn seed() -> u64 {
+            pub(super) fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
                     Err(std::env::VarError::NotPresent) => 0,
                     Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
@@ -274,6 +274,29 @@ mod acceptance {
             fn engine_open(path: &Path) -> Connection {
                 Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                     .expect("open a compartment's file without the create flag")
+            }
+
+            /// `repaged` rewrites the closed compartment's file at `path` in pages of `page` bytes through a plain
+            /// connection, with its rows, its header's numbers and its mode kept, for a case whose figures stand at
+            /// that page size.
+            fn repaged(path: &Path, page: i64) {
+                let plain = engine_open(path);
+                let mode: String = plain
+                    .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+                    .expect("leave the write-ahead log");
+                assert_eq!(mode, "delete", "the file leaves the write-ahead log");
+                plain
+                    .execute_batch(&format!("PRAGMA page_size = {page}; VACUUM;"))
+                    .expect("rewrite the file's pages");
+                let mode: String = plain
+                    .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                    .expect("return to the write-ahead log");
+                assert_eq!(mode, "wal", "the file returns to the write-ahead log");
+                let found: i64 = plain
+                    .query_one("PRAGMA page_size", [], |row| row.get(0))
+                    .expect("read the page size back");
+                assert_eq!(found, page, "the file is rewritten at {page}-byte pages");
+                plain.close().expect("close the plain connection");
             }
 
             /// A caller of `adopt` checks the file length before its first schema load because that load
@@ -1057,6 +1080,7 @@ mod acceptance {
                     }
                 }
                 let path = file_of(&root, home);
+                repaged(&path, 1024);
                 let mut file = fs::read(&path).expect("read the closed compartment file");
                 let found: Vec<usize> = file
                     .windows(target.len())
@@ -1163,6 +1187,162 @@ mod acceptance {
                 assert_eq!(
                     rows(&root, home),
                     model_rows(others.iter().chain([&target, &empty, &tiny, &large]))
+                );
+                dir.finish();
+            }
+
+            #[test]
+            fn a_flipped_byte_on_the_stores_512_byte_pages_is_refused_and_repaired() {
+                let mut draws = Draws::new(19);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(200, 400);
+                let target = draws.bytes(len);
+                let offset = draws.within(0, len - 1);
+                let mask = u8::try_from(draws.within(1, 255)).expect("a mask fits a byte");
+                let hash = hash_of(&target);
+                let large_len = draws.within(1_024, 9_000);
+                let large = draws.bytes(large_len);
+                let key = hash_of(&large);
+                let dir = fresh_case("a_flipped_byte_on_the_stores_512_byte_pages");
+                let root = made_store(&dir, dir.join("root"), &[home]);
+                {
+                    let store = create(&dir, &root);
+                    for bytes in [&target, &large] {
+                        assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                    }
+                }
+                let path = file_of(&root, home);
+                let mut file = fs::read(&path).expect("read the closed compartment file");
+                assert_eq!(
+                    u16::from_be_bytes([file[16], file[17]]),
+                    512,
+                    "the store builds the file at 512-byte pages"
+                );
+                let found: Vec<usize> = file
+                    .windows(target.len())
+                    .enumerate()
+                    .filter(|(_, window)| *window == target.as_slice())
+                    .map(|(at, _)| at)
+                    .collect();
+                assert_eq!(
+                    found.len(),
+                    1,
+                    "the payload of {len} bytes stands once, whole, on its row's page"
+                );
+                file[found[0] + offset] ^= mask;
+                fs::write(&path, &file).expect("write the flipped byte");
+                let store = open(&root);
+                let refused = store
+                    .get(home, &hash)
+                    .expect_err("a row whose bytes do not match the hash gives no bytes");
+                assert_eq!(
+                    refused.kind(),
+                    PortErrorKind::Refused,
+                    "a row whose bytes do not match the hash is refused"
+                );
+                assert_no_path(refused.detail(), &dir);
+                assert_eq!(store.fault(), None, "a refused row quarantines nothing");
+                let mut flipped = target.clone();
+                flipped[offset] ^= mask;
+                let kept = |key: &ContentHash| -> Vec<u8> {
+                    engine_open(&path)
+                        .query_row(
+                            "SELECT data FROM blob WHERE hash = ?1",
+                            [&key.as_bytes()[..]],
+                            |row| row.get(0),
+                        )
+                        .expect("the refused row stays")
+                };
+                assert_eq!(
+                    kept(&hash),
+                    flipped,
+                    "the refusal leaves the damaged bytes as they were"
+                );
+                assert_eq!(
+                    store.put(home, &target),
+                    Ok(hash),
+                    "the put repairs the row"
+                );
+                assert_eq!(store.get(home, &hash), Ok(Some(target.clone())));
+                drop(store);
+                let mut changed = large.clone();
+                changed[large_len - 1] ^= mask;
+                let updated = engine_open(&path)
+                    .execute(
+                        "UPDATE blob SET data = ?2 WHERE hash = ?1",
+                        params![&key.as_bytes()[..], &changed],
+                    )
+                    .expect("replace the row's bytes through the case's own connection");
+                assert_eq!(updated, 1, "the case replaces one row's bytes");
+                let store = open(&root);
+                assert_eq!(
+                    kind(store.get(home, &key)),
+                    PortErrorKind::Refused,
+                    "a payload of {large_len} bytes whose last byte changed on a continued page is refused"
+                );
+                assert_eq!(
+                    kept(&key),
+                    changed,
+                    "the refusal leaves the continued pages as they were"
+                );
+                assert_eq!(store.put(home, &large), Ok(key), "the put repairs the row");
+                assert_eq!(store.get(home, &key), Ok(Some(large.clone())));
+                drop(store);
+                let store = open(&root);
+                for bytes in [&target, &large] {
+                    assert_eq!(
+                        store.get(home, &hash_of(bytes)),
+                        Ok(Some(bytes.clone())),
+                        "a fresh handle reads each repaired row"
+                    );
+                }
+                drop(store);
+                assert_eq!(rows(&root, home), model_rows([&target, &large]));
+                let empty = Vec::new();
+                let tiny = draws.bytes(1);
+                let len = draws.within(65_536, 131_072);
+                let long = draws.bytes(len);
+                let mut first = long.clone();
+                first[0] ^= mask;
+                let mut last = long.clone();
+                last[len - 1] ^= mask;
+                let store = open(&root);
+                for bytes in [&empty, &tiny, &long] {
+                    assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                }
+                drop(store);
+                for (original, damaged) in [
+                    (&empty, &[mask][..]),
+                    (&empty, target.as_slice()),
+                    (&tiny, &[tiny[0] ^ mask][..]),
+                    (&tiny, &[][..]),
+                    (&long, first.as_slice()),
+                    (&long, last.as_slice()),
+                    (&long, &long[..len - 1]),
+                    (&long, &long[..1]),
+                    (&long, &[][..]),
+                ] {
+                    let key = hash_of(original);
+                    assert_eq!(
+                        engine_open(&path)
+                            .execute(
+                                "UPDATE blob SET data = ?2 WHERE hash = ?1",
+                                params![&key.as_bytes()[..], damaged],
+                            )
+                            .expect("replace the payload"),
+                        1
+                    );
+                    let store = open(&root);
+                    assert_eq!(kind(store.get(home, &key)), PortErrorKind::Refused);
+                    assert_eq!(kept(&key), damaged);
+                    assert_eq!(store.put(home, original), Ok(key));
+                    assert_eq!(store.get(home, &key), Ok(Some(original.clone())));
+                    drop(store);
+                    assert_eq!(open(&root).get(home, &key), Ok(Some(original.clone())));
+                }
+                assert_eq!(
+                    rows(&root, home),
+                    model_rows([&target, &large, &empty, &tiny, &long])
                 );
                 dir.finish();
             }
@@ -3977,6 +4157,305 @@ mod acceptance {
                 );
                 assert_eq!(open(&root).put(home, &bytes), Ok(hash));
                 assert_eq!(rows(&root, home), model_rows([&bytes]));
+                dir.finish();
+            }
+        }
+
+        mod another_owner {
+            use std::fs::{self, OpenOptions};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            use std::path::{Path, PathBuf};
+            use std::process::{Command, Stdio};
+
+            use rusqlite::{Connection, OpenFlags};
+            use tod_blob_fs::{Durability, FsBlobStore, OpenError};
+            use tod_core::port_error::{PortError, PortErrorKind};
+            use tod_core::ports::blob_store::BlobStore;
+            use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+            use crate::engine_mutex::waived_arm;
+            use crate::scratch::{Scratch, listing};
+
+            use super::repeated_payload_stored_once::seed;
+
+            const CASE: &str =
+                "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused";
+            const CHILD: &str = "TOD_BLOB_FS_OTHER_OWNER_ROOT";
+            const PARENT_MOUNTS: &str = "TOD_BLOB_FS_OTHER_OWNER_PARENT_MOUNTS";
+            const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+            const OTHER: &str = "/etc/passwd";
+            const EMPTY: &str = "/proc/version";
+            const PAYLOAD: &[u8] = b"the payload of a compartment of this process's user";
+            const OWNER: &str = "refuse a file of another owner";
+
+            fn compartment(draw: u128) -> CompartmentId {
+                let scope = ScopeId::mint(Timestamp::from_millis(11), draw).expect("an id");
+                CompartmentId::of(scope)
+            }
+
+            fn file_of(root: &Path, at: CompartmentId) -> PathBuf {
+                let hex: String = at
+                    .scope()
+                    .to_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                root.join(hex + ".db")
+            }
+
+            fn log_of(root: &Path, at: CompartmentId) -> PathBuf {
+                let mut name = file_of(root, at).into_os_string();
+                name.push("-wal");
+                PathBuf::from(name)
+            }
+
+            fn refused() -> PortError {
+                let error = OpenError::Unsupported { check: OWNER };
+                PortError::new(
+                    PortErrorKind::Refused,
+                    &format!("the compartment's file: {error}"),
+                )
+            }
+
+            fn reads(store: &FsBlobStore, at: CompartmentId) {
+                assert_eq!(
+                    store.get(at, &ContentHash::of(PAYLOAD)),
+                    Ok(Some(PAYLOAD.to_vec()))
+                );
+            }
+
+            fn ran(program: &str, args: &[&std::ffi::OsStr]) -> bool {
+                Command::new(program)
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }
+
+            fn foreign(found: &fs::Metadata, own: u32) -> bool {
+                found.is_file() && found.uid() != own && found.mode() & 0o077 != 0
+            }
+
+            fn bind(source: &str, target: &Path) {
+                let bound = ran(
+                    "mount",
+                    &["--bind".as_ref(), source.as_ref(), target.as_ref()],
+                );
+                assert!(bound, "bind {source} over {}", target.display());
+            }
+
+            fn unmount(target: &Path) {
+                assert!(
+                    ran("umount", &[target.as_ref()]),
+                    "unmount {}",
+                    target.display()
+                );
+            }
+
+            fn mounts() -> std::ffi::OsString {
+                fs::read_link("/proc/self/ns/mnt")
+                    .expect("read this process's mount namespace")
+                    .into_os_string()
+            }
+
+            fn handed(named: &std::ffi::OsStr) -> PathBuf {
+                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the base");
+                let resolved = fs::canonicalize(named).expect("resolve the child's root");
+                let map =
+                    fs::read_to_string("/proc/self/uid_map").expect("read the child's user map");
+                let fields = map.split_whitespace().collect::<Vec<_>>();
+                let mapped = !fields.is_empty() && fields != ["0", "0", "4294967295"];
+                let parent = std::env::var_os(PARENT_MOUNTS).expect("the parent's mount namespace");
+                let own = mounts();
+                assert!(
+                    resolved.starts_with(&base) && resolved != base && mapped && own != parent,
+                    "refused handoff: the root {named:?} beneath {base:?} in a mapped user namespace, with the mount namespace {own:?} apart from the parent's {parent:?}"
+                );
+                PathBuf::from(named)
+            }
+
+            fn child(root: &Path, [file, logged]: [CompartmentId; 2]) {
+                let store = FsBlobStore::open(root).expect("open the store in the namespace");
+                let own = fs::symlink_metadata(root).expect("read the root").uid();
+                let main = file_of(root, file);
+                bind(OTHER, &main);
+                let found = fs::symlink_metadata(&main).expect("read the bound file");
+                assert!(
+                    foreign(&found, own),
+                    "a file of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(store.get(file, &ContentHash::of(PAYLOAD)), Err(refused()));
+                assert_eq!(store.put(file, b"refused"), Err(refused()));
+                let caller = Connection::open_with_flags(&main, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .expect("open the caller's connection");
+                assert_eq!(
+                    store.adopt(file, caller),
+                    Err(OpenError::Unsupported { check: OWNER })
+                );
+                assert_eq!(store.fault(), None);
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the refusals"
+                );
+                unmount(&main);
+                reads(&store, file);
+                let log = log_of(root, logged);
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&log)
+                    .expect("make an empty log");
+                bind(OTHER, &log);
+                let found = fs::symlink_metadata(&log).expect("read the bound log");
+                assert!(
+                    foreign(&found, own),
+                    "a log of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(store.get(logged, &ContentHash::of(PAYLOAD)), Err(refused()));
+                assert_eq!(store.put(logged, b"refused"), Err(refused()));
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the log's refusals"
+                );
+                unmount(&log);
+                reads(&store, logged);
+                let empty = fs::symlink_metadata(EMPTY)
+                    .is_ok_and(|found| foreign(&found, own) && found.len() == 0);
+                if !empty {
+                    eprintln!("passed over: {EMPTY} is no empty file of another owner");
+                    return;
+                }
+                drop(store);
+                let store = FsBlobStore::open(root).expect("open a second handle in the namespace");
+                bind(EMPTY, &main);
+                let found = fs::symlink_metadata(&main).expect("read the bound empty file");
+                assert!(
+                    foreign(&found, own) && found.len() == 0,
+                    "an empty file of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(
+                    store.get(file, &ContentHash::of(PAYLOAD)),
+                    Err(refused()),
+                    "the owner answers ahead of the file's length"
+                );
+                let caller = Connection::open_with_flags(&main, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .expect("open the caller's connection on the empty file");
+                assert_eq!(
+                    store.adopt(file, caller),
+                    Err(OpenError::Unsupported { check: OWNER }),
+                    "on adopt the owner answers ahead of the length bound"
+                );
+                assert_eq!(store.fault(), None);
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the empty file's refusals"
+                );
+                unmount(&main);
+                reads(&store, file);
+                if fs::symlink_metadata(&log).is_err() {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&log)
+                        .expect("make an empty log again");
+                }
+                bind(EMPTY, &log);
+                let found = fs::symlink_metadata(&log).expect("read the bound empty log");
+                assert!(
+                    foreign(&found, own) && found.len() == 0,
+                    "an empty log of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(
+                    store.get(logged, &ContentHash::of(PAYLOAD)),
+                    Err(refused()),
+                    "an empty log of another owner"
+                );
+                assert_eq!(store.put(logged, b"refused"), Err(refused()));
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the empty log's refusals"
+                );
+                unmount(&log);
+                reads(&store, logged);
+            }
+
+            #[test]
+            fn a_file_or_a_log_of_another_owner_is_refused() {
+                let seed = seed();
+                let compartments = [compartment(14), compartment(15)];
+                if let Some(named) = std::env::var_os(CHILD) {
+                    child(&handed(&named), compartments);
+                    return;
+                }
+                let dir = Scratch::new(
+                    Path::new(env!("CARGO_TARGET_TMPDIR")),
+                    "another-owner",
+                    Some(seed),
+                );
+                let root = dir.made_dir(dir.join("root"));
+                dir.made_file(root.join("LAYOUT"));
+                for at in compartments {
+                    dir.made_database(file_of(&root, at));
+                }
+                let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+                dir.made_dir(&root);
+                for at in compartments {
+                    assert_eq!(store.put(at, PAYLOAD), Ok(ContentHash::of(PAYLOAD)));
+                }
+                drop(store);
+                let before = listing(&root);
+                let own = fs::symlink_metadata(&*dir)
+                    .expect("read the case's directory")
+                    .uid();
+                let other = fs::symlink_metadata(OTHER).is_ok_and(|found| foreign(&found, own));
+                let probe = [
+                    NAMESPACE.map(std::ffi::OsStr::new).as_slice(),
+                    &["true".as_ref()],
+                ]
+                .concat();
+                if other && ran("unshare", &probe) {
+                    let run = Command::new("unshare")
+                        .args(NAMESPACE)
+                        .arg(std::env::current_exe().expect("the test binary"))
+                        .args([CASE, "--exact", "--nocapture", "--test-threads=1"])
+                        .env(CHILD, &root)
+                        .env(PARENT_MOUNTS, mounts())
+                        .stdin(Stdio::null())
+                        .output()
+                        .expect("run the child");
+                    let out = String::from_utf8_lossy(&run.stdout);
+                    assert!(
+                        run.status.success() && out.contains("test result: ok. 1 passed"),
+                        "the case in the namespace: {out}\n{}",
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    for line in String::from_utf8_lossy(&run.stderr).lines() {
+                        if line.starts_with("passed over: ") {
+                            eprintln!("{line}");
+                        }
+                    }
+                    assert!(
+                        listing(&root) == before,
+                        "the root as found around the child"
+                    );
+                } else {
+                    waived_arm!(
+                        "other-owner",
+                        "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused: a file of another owner at a compartment's names: the host gives no user namespace with a mount or no file of another owner to bind"
+                    );
+                }
+                let store = FsBlobStore::open(&root).expect("open the store");
+                for at in compartments {
+                    reads(&store, at);
+                }
+                drop(store);
                 dir.finish();
             }
         }

@@ -1,7 +1,9 @@
 use tod_core::machines;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
-use tod_core::records::{Alert, Key, Note, ScopeId, Task, TaskId, TaskState, Timestamp};
-use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND};
+use tod_core::records::{
+    Alert, FencingToken, Key, Note, ScopeId, Task, TaskId, TaskState, Timestamp,
+};
+use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND, rest_ms};
 
 use crate::gate::expect_of;
 use crate::{Kernel, KernelError, Plan, commit_error, unavailable};
@@ -13,13 +15,16 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
-/// The restart alert of `task` at the token it holds: the one alert that `claim` writes and `status` lists for a
-/// stand at the bound.
+/// The alert token is the fencing token minus the grants above `RESTART_BOUND`, floored at zero.
 pub(crate) fn restart_alert(task: &Task) -> Alert {
+    let excess = task.grants_since_step.saturating_sub(RESTART_BOUND);
+    let token = task.fencing_token.get().checked_sub(u64::from(excess));
     Alert::RestartBound {
         task: task.id,
         onset: task.created_at,
-        token: task.fencing_token,
+        token: token
+            .and_then(FencingToken::new)
+            .unwrap_or(FencingToken::INITIAL),
     }
 }
 
@@ -33,6 +38,20 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
         .ok_or(KernelError::OutOfRange)
 }
 
+/// A task with `grants_since_step >= RESTART_BOUND` rests through the deadline
+/// `lease_expires_at + rest_ms(grants_since_step)`. If `lease_expires_at` is `None` or the sum exceeds `u64::MAX`,
+/// the task rests for every `now`.
+fn resting(task: &Task, now: Timestamp) -> bool {
+    if task.grants_since_step < RESTART_BOUND {
+        return false;
+    }
+    let end = task.lease_expires_at.map(|expiry| {
+        let rest = rest_ms(task.grants_since_step);
+        expiry.as_millis().saturating_add(rest)
+    });
+    end.is_none_or(|end| now.as_millis() <= end)
+}
+
 impl Kernel {
     /// `claim` returns `LeaseHeld` while another worker's lease is live by the store's clock, up to and at its
     /// expiry. Each grant raises the fencing token. If the raised token would reach `u64::MAX`, `claim` returns
@@ -41,11 +60,11 @@ impl Kernel {
     /// `claim` answers the first of these that holds: a failed read of the store's scope row, or a row out of the
     /// store's shape, `Unavailable`; a pause time on that row, `Paused`; an absent task, `NotFound`; a done or
     /// cancelled task, `IllegalTransition`; half a lease, `NotLeased`; a failed clock read, `Unavailable`; another
-    /// worker's live lease, `LeaseHeld`; a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`; then
-    /// the two `OutOfRange` checks of the token and the expiry. A grant stores the count plus one. Past a lease's
+    /// worker's live lease, `LeaseHeld`; when `resting(task, now)` returns `true`, `RestartBound`; then
+    /// the two `OutOfRange` checks of the token and the expiry. Past a lease's
     /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
     ///
-    /// A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`. A note's commit that answers
+    /// A note's commit that answers
     /// `Unavailable` can have applied, and a later refusal of the stand then finds the note. A refusal that finds
     /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
     /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim
@@ -82,7 +101,7 @@ impl Kernel {
             {
                 return Err(KernelError::LeaseHeld);
             }
-            if held.grants_since_step >= RESTART_BOUND {
+            if resting(&held, now) {
                 return self.refuse_at_restart_bound(unpaused, &held, version, now);
             }
             let token = held
@@ -95,19 +114,12 @@ impl Kernel {
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
             held.fencing_token = token;
-            held.grants_since_step += 1;
+            held.grants_since_step = held.grants_since_step.saturating_add(1);
             let put = unpaused.put(Record::Task(held), Expect::Version(version));
             Ok(Plan::Commit(put, Ok(Lease::new(task, token, expires_at))))
         })?
     }
 
-    /// The refusal of `held` at the bound, whose commit starts from `unpaused`, the check of the store's row.
-    /// For a stand (one task at one fencing token), a refusal that finds the note absent puts the restart alert's
-    /// text into the task's compartment and commits the alert's note, expected absent, under a check of the
-    /// task's version, so a step that commits inside the call conflicts the note's commit and the next attempt
-    /// reads the count the step set. Finding an existing note ends the refusal before commit. A failed blob put
-    /// or note lookup is
-    /// `Unavailable`, and an id past the id range `OutOfRange`.
     fn refuse_at_restart_bound(
         &self,
         unpaused: Transaction,
