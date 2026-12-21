@@ -1,7 +1,19 @@
 //! `Content` holds the bytes of one connector read, and its debug text shows their count alone.
 
 use std::fmt;
+use std::sync::Arc;
 
+use crate::ports::connector::{Answer, Connector, Read};
+
+/// Rust permits reads of `Content.0` only within the defining module and its descendants. Rust reports E0616 for a
+/// read elsewhere:
+///
+/// ```compile_fail,E0616
+/// use tod_core::retention::Content;
+///
+/// let content = Content::new(b"token".to_vec());
+/// let bytes: &Vec<u8> = &content.0;
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Content(Vec<u8>);
 
@@ -28,9 +40,169 @@ impl fmt::Debug for Content {
     }
 }
 
+/// At registration, the host declares the most it may retain from each connector answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    Durable,
+    ReferenceOnly,
+    Transient,
+}
+
+/// When [`HeldAnswer::bytes`] withholds content, `Withheld::asked` records the caller's requested use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Keep,
+    Turn,
+}
+
+/// [`HeldAnswer::bytes`] returns `Some(Err(Withheld { declaration, asked }))` when the answer has content and
+/// `declaration` is `ReferenceOnly` or `Transient`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Withheld {
+    pub declaration: Retention,
+    pub asked: Use,
+}
+
+/// Every answer from `Registered::read` carries the registration's `Retention`.
+pub struct Registered {
+    connector: Arc<dyn Connector>,
+    retention: Retention,
+}
+
+impl Registered {
+    #[must_use]
+    pub fn new(connector: Arc<dyn Connector>, retention: Retention) -> Self {
+        Self {
+            connector,
+            retention,
+        }
+    }
+
+    #[must_use]
+    pub const fn retention(&self) -> Retention {
+        self.retention
+    }
+
+    #[must_use]
+    pub fn read(&self, read: &Read) -> HeldAnswer {
+        let answer = self.connector.read(read);
+        HeldAnswer {
+            answer,
+            retention: self.retention,
+        }
+    }
+}
+
+impl fmt::Debug for Registered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registered")
+            .field("connector", &format_args!("dyn Connector"))
+            .field("retention", &self.retention)
+            .finish()
+    }
+}
+
+/// [`Registered::read`] returns a `HeldAnswer`. Rust permits `HeldAnswer` struct literals only within the defining
+/// module and its descendants, and a literal elsewhere fails at compile time with E0451:
+///
+/// ```compile_fail,E0451
+/// use tod_core::ports::connector::{Answer, Freshness};
+/// use tod_core::records::{Locator, Timestamp};
+/// use tod_core::retention::{Content, HeldAnswer, Retention};
+///
+/// let at = Timestamp::from_millis(0);
+/// let content = Content::new(b"token".to_vec());
+/// let reference = Locator::new("res").unwrap();
+/// let answer = Answer::whole(reference, at, Freshness::Unstated, None, None, content);
+/// let held = HeldAnswer { answer, retention: Retention::Durable };
+/// ```
+pub struct HeldAnswer {
+    answer: Answer,
+    retention: Retention,
+}
+
+impl HeldAnswer {
+    #[must_use]
+    pub const fn answer(&self) -> &Answer {
+        &self.answer
+    }
+
+    #[must_use]
+    pub fn bytes(&self, asked: Use) -> Option<Result<&[u8], Withheld>> {
+        let content = self.answer.content()?;
+        match self.retention {
+            Retention::Durable => Some(Ok(&content.0)),
+            declaration @ (Retention::ReferenceOnly | Retention::Transient) => {
+                Some(Err(Withheld { declaration, asked }))
+            }
+        }
+    }
+}
+
+impl fmt::Debug for HeldAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldAnswer")
+            .field("answer", &self.answer)
+            .field("retention", &self.retention)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Content;
+    use std::sync::Arc;
+
+    use super::{Content, Registered, Retention, Use, Withheld};
+    use crate::ports::connector::{Fault, InMemoryConnector, Read};
+    use crate::records::{ConnectorName, Locator, Timestamp};
+
+    #[test]
+    fn the_one_function_hands_bytes_under_durable_alone() {
+        let resource = Locator::new("res/one").unwrap();
+        let connector = Arc::new(InMemoryConnector::new(
+            ConnectorName::new("scripted").unwrap(),
+        ));
+        connector.hold(
+            resource.clone(),
+            Timestamp::from_millis(5),
+            b"left tok-7".to_vec(),
+        );
+        let read = Read {
+            resource,
+            window: None,
+        };
+        for declaration in [
+            Retention::Durable,
+            Retention::ReferenceOnly,
+            Retention::Transient,
+        ] {
+            let held = Registered::new(connector.clone(), declaration).read(&read);
+            for asked in [Use::Keep, Use::Turn] {
+                let want = match declaration {
+                    Retention::Durable => Ok(&b"left tok-7"[..]),
+                    Retention::ReferenceOnly | Retention::Transient => {
+                        Err(Withheld { declaration, asked })
+                    }
+                };
+                assert_eq!(
+                    held.bytes(asked),
+                    Some(want),
+                    "{declaration:?} for {asked:?}"
+                );
+                let text = format!("{:?}", held.bytes(asked));
+                let named =
+                    declaration == Retention::Durable || text.contains(&format!("{declaration:?}"));
+                assert!(named, "the text of {text} names {declaration:?}");
+            }
+        }
+        connector.fail(Fault::Denied);
+        let denied = Registered::new(connector, Retention::Transient).read(&read);
+        assert_eq!(
+            denied.bytes(Use::Turn),
+            None,
+            "a denied answer gives no bytes and no Withheld"
+        );
+    }
 
     #[test]
     fn a_content_prints_its_length_alone() {
