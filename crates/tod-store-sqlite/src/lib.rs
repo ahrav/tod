@@ -13,7 +13,8 @@
 //! to `failed`, which quarantines at `Phase::Checkpoint`; or when `open` or `from_connection` could not open
 //! the store directory's handle or its sync failed, as `open` states. `fault()` names the first fault, `Phase` lists
 //! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads,
-//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
+//! off the damage, and its reads and `now` return what other handles commit later; `quarantine` clears `counted`,
+//! so the handle's next `pending_event_summary` reads the pending index again. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body is above
 //! its kind's level. With a valid key, a read that decodes a body above its kind's level returns `Refused` and
@@ -142,8 +143,17 @@ struct Inner {
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    /// `counted` maps source bytes to pending-event counts.
+    counted: BTreeMap<Vec<u8>, Counted>,
+    stamp: Option<i64>,
     /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
+}
+
+/// `times` counts one source's pending events by timestamp; `total` is their sum.
+struct Counted {
+    times: BTreeMap<u64, u64>,
+    total: u64,
 }
 
 /// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
@@ -711,6 +721,8 @@ impl SqliteStore {
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
+                counted: BTreeMap::new(),
+                stamp: None,
                 _share: None,
             }),
             clock,
