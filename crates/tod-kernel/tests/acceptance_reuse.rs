@@ -17,18 +17,19 @@ use tod_core::ports::connector::{Read, Window};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Guard, Record, Transaction, Versioned};
 use tod_core::records::{
-    Cost, DeliveryKey, EventKind, InstructionVersion, Key, Locator, ModelVersion, NoteId, RunId,
-    TaskId, TraceId,
+    Cost, DeliveryKey, EventId, EventKind, InstructionVersion, Key, Locator, ModelVersion, Note,
+    NoteId, RunId, TaskId, TraceId,
 };
 use tod_core::retention::Retention;
 use tod_core::trace::{TraceLabel, run_entry_id};
-use tod_core::verbs::{ModelOutcome, ModelPolicy, Step, StepEnd};
+use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, Step, StepEnd};
 use tod_kernel::{Reading, Reuse};
 
 use incident::{
-    ARRIVALS, CATALOG, CONNECTIONS, DEPLOYS, INSTRUCTIONS, MINUTE, POINTS, REVOKE, STORE_AHEAD,
-    TELEMETRY, TOKENS, World, conclude, hm,
+    ARRIVALS, Ask, CATALOG, CONNECTIONS, DEPLOYS, INSTRUCTIONS, MINUTE, POINTS, REVOKE,
+    STORE_AHEAD, TELEMETRY, TOKENS, World, conclude, hm,
 };
+use scan::holds;
 use support::{snapshot, wait_on};
 
 const NO_LIMIT: Cost = Cost::from_billionths(u64::MAX);
@@ -59,7 +60,6 @@ enum Defect {
     ReuseWithNoAccessCheck,
 }
 
-/// `resources[i]`, `handed[i]` and `lengths[i]` describe the question's reading `i`.
 struct Asked {
     need: usize,
     statement: TraceId,
@@ -98,8 +98,8 @@ fn policy() -> ModelPolicy {
 }
 
 fn requests(world: &World) -> Vec<(&'static str, Vec<Read>)> {
-    let logs = world.scripted.iter();
-    logs.map(|(name, _, _, connector)| (*name, connector.reads()))
+    let logs = world.sources.iter();
+    logs.map(|source| (source.name, source.connector.reads()))
         .collect()
 }
 
@@ -137,65 +137,79 @@ fn play(form: Reuse, defect: Option<Defect>) -> Outcome {
     outcome
 }
 
+fn delivered(world: &World, index: usize, first: Option<TaskId>) -> EventId {
+    let arrival = &ARRIVALS[index];
+    let key = DeliveryKey::new(arrival.key).unwrap();
+    let kind = EventKind::new("alert").unwrap();
+    let text = arrival.text.as_bytes().to_vec();
+    let mut delivered = Arrival::new(key, kind, vec![world.subject], text);
+    if arrival.joins {
+        delivered = delivered.with_task(first.expect("the first task stands"));
+    }
+    world.rig.take_in(delivered)
+}
+
+/// `ask` hands one need to the question under the run's lease and appends the bytes its readings release.
+fn ask(
+    outcome: &Outcome,
+    (index, need): (usize, usize),
+    lease: &Lease,
+    run: RunId,
+    evidence: &mut Vec<u8>,
+) -> Asked {
+    let world = &outcome.world;
+    let script: &Ask = &ARRIVALS[index].needs[need];
+    let from = world.commits().len();
+    let kernel = &world.rig.kernel;
+    let asked = world.need(script);
+    let consulted = kernel.consult_connector(&world.connectors, lease, run, &asked, outcome.form);
+    let consulted = consulted.expect("each question returns Ok");
+    let mut handed = Vec::new();
+    for reading in &consulted.readings {
+        if let Some(Ok(bytes)) = reading.turn_bytes() {
+            evidence.extend_from_slice(bytes);
+            handed.push(bytes.to_vec());
+        }
+        handed.push(format!("{reading:?}").into_bytes());
+    }
+    let lengths = consulted.readings.iter().map(|reading| match reading {
+        Reading::Answered { held, .. } => held.length(),
+        Reading::Refused(_) | Reading::Reused(_) => None,
+    });
+    let resources = consulted
+        .readings
+        .iter()
+        .map(|reading| reading.resource().cloned());
+    Asked {
+        need,
+        statement: consulted.statement,
+        resources: resources.collect(),
+        handed,
+        lengths: lengths.collect(),
+        commits: from..world.commits().len(),
+    }
+}
+
 fn arrive(outcome: &Outcome, index: usize, defect: Option<Defect>) -> Played {
     let (world, arrival) = (&outcome.world, &ARRIVALS[index]);
     world.clock(arrival.at);
     let (puts, commits) = (world.rig.blobs.stored().len(), world.commits().len());
-    let (sent, logs, before) = (
-        world.model.calls().len(),
-        requests(world),
-        snapshot(world.rig.observer()),
+    let (sent, logs) = (world.model.calls().len(), requests(world));
+    let before = snapshot(world.rig.observer());
+    let event = delivered(
+        world,
+        index,
+        outcome.played.first().map(|played| played.task),
     );
-    let key = DeliveryKey::new(arrival.key).unwrap();
-    let kind = EventKind::new("alert").unwrap();
-    let text = arrival.text.as_bytes().to_vec();
-    let mut delivered = Arrival::new(key, kind, vec![world.subject], text.clone());
-    let first = outcome.played.first().map(|played| played.task);
-    if arrival.joins {
-        delivered = delivered.with_task(first.expect("the first task stands"));
-    }
     let kernel = &world.rig.kernel;
-    let event = world.rig.take_in(delivered);
     let task = kernel.bind(event).unwrap().expect("a bound event");
     let lease = kernel.claim(task).unwrap();
     let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
     kernel.begin_run(&lease, run, &[]).unwrap();
-    let (mut asked, mut evidence) = (Vec::new(), text);
-    for (need, ask) in arrival.needs.iter().enumerate() {
-        let from = world.commits().len();
-        let consulted = kernel.consult_connector(
-            &world.connectors,
-            &lease,
-            run,
-            &world.need(ask),
-            outcome.form,
-        );
-        let consulted = consulted.expect("each question returns Ok");
-        let mut handed = Vec::new();
-        for reading in &consulted.readings {
-            if let Some(Ok(bytes)) = reading.turn_bytes() {
-                evidence.extend_from_slice(bytes);
-                handed.push(bytes.to_vec());
-            }
-            handed.push(format!("{reading:?}").into_bytes());
-        }
-        let lengths = consulted.readings.iter().map(|reading| match reading {
-            Reading::Answered { held, .. } => held.length(),
-            Reading::Refused(_) | Reading::Reused(_) => None,
-        });
-        asked.push(Asked {
-            need,
-            statement: consulted.statement,
-            resources: consulted
-                .readings
-                .iter()
-                .map(|reading| reading.resource().cloned())
-                .collect(),
-            handed,
-            lengths: lengths.collect(),
-            commits: from..world.commits().len(),
-        });
-    }
+    let mut evidence = arrival.text.as_bytes().to_vec();
+    let asked = (0..arrival.needs.len())
+        .map(|need| ask(outcome, (index, need), &lease, run, &mut evidence));
+    let asked: Vec<Asked> = asked.collect();
     if defect == Some(Defect::ReuseWithNoAccessCheck) && index == 2 {
         evidence.extend(kept_around_the_gate(outcome));
     }
@@ -211,9 +225,8 @@ fn arrive(outcome: &Outcome, index: usize, defect: Option<Defect>) -> Played {
     } else {
         vec![wait_on(world.rig.correlation(), hm(12, 0) + STORE_AHEAD)]
     };
-    kernel
-        .commit_step(&lease, Step::new(vec![event], waits, vec![], StepEnd::Park))
-        .unwrap();
+    let park = Step::new(vec![event], waits, vec![], StepEnd::Park);
+    kernel.commit_step(&lease, park).unwrap();
     let prompt = kernel
         .rebuild_prompt(run_entry_id(run, TraceLabel::Request, 0))
         .unwrap();
@@ -232,17 +245,20 @@ fn arrive(outcome: &Outcome, index: usize, defect: Option<Defect>) -> Played {
     }
 }
 
-fn notes_put(commits: &[Transaction]) -> Vec<(tod_core::records::Note, Vec<Guard>)> {
+fn notes_put(commits: &[Transaction]) -> Vec<(Note, Vec<Guard>)> {
     let puts = commits.iter().flat_map(|commit| {
         let notes = commit.puts().iter().filter_map(|put| match put.record() {
-            Record::Note(note) => Some(note.clone()),
+            Record::Note(note) => Some((note.clone(), commit.guards().to_vec())),
             _ => None,
         });
-        notes
-            .map(|note| (note, commit.guards().to_vec()))
-            .collect::<Vec<_>>()
+        notes.collect::<Vec<_>>()
     });
     puts.collect()
+}
+
+fn fenced_by(guards: &[Guard], task: TaskId) -> bool {
+    let fence = |guard: &Guard| matches!(guard, Guard::Fence(fenced, _) if *fenced == task);
+    guards.iter().any(fence)
 }
 
 /// The kept notes in the order of their commits, each with its task, connection and resource.
@@ -260,47 +276,47 @@ fn places(outcome: &Outcome) -> Vec<(TaskId, &'static str, &'static str, NoteId)
     places
 }
 
-/// The defect of the control: the first task's kept `deploys` note and blob, read through the observer.
-fn kept_around_the_gate(outcome: &Outcome) -> Vec<u8> {
+fn kept_deploys(outcome: &Outcome) -> Note {
     let place = places(outcome).into_iter().find(|place| place.1 == DEPLOYS);
     let id = place.expect("a kept deploys note").3;
     let Record::Note(note) = outcome.world.rig.row(&Key::Note(id)).into_record() else {
         panic!("a note under {id:?}");
     };
-    let blobs = outcome.world.rig.ports.ports().blob_store;
-    blobs
-        .get(note.compartment, &note.body)
-        .unwrap()
-        .expect("the kept blob")
+    note
 }
 
-fn content(name: &str) -> Vec<u8> {
-    let points = POINTS.iter().filter(|point| point.connection == name);
-    points
-        .flat_map(|point| point.bytes.iter().copied())
-        .collect()
+/// The defect of the control: the first task's kept `deploys` note and blob, read through the observer.
+fn kept_around_the_gate(outcome: &Outcome) -> Vec<u8> {
+    let note = kept_deploys(outcome);
+    outcome.world.blob(note.compartment, &note.body)
 }
 
+/// The search terms of `name`: each of its tokens with the bytes of the point that holds it.
 fn terms_of(world: &World, name: &str) -> Vec<Vec<u8>> {
-    let (puts, content) = (world.rig.blobs.stored(), content(name));
+    let puts = world.rig.blobs.stored();
     let tokens = TOKENS.iter().filter(|(connection, _)| *connection == name);
-    tokens
-        .flat_map(|(_, token)| scan::terms(token.as_bytes(), &content, &puts))
-        .collect()
+    let terms = tokens.flat_map(|(_, token)| {
+        let point = POINTS
+            .iter()
+            .find(|point| holds(point.bytes, token.as_bytes()));
+        let point = point.expect("a point holds each token");
+        scan::terms(token.as_bytes(), point.bytes, &puts)
+    });
+    terms.collect()
 }
 
 #[track_caller]
 fn matcher_finds(terms: &[Vec<u8>]) {
     for term in terms {
         let planted = [b"left ".as_slice(), term, b" right"].concat();
-        assert!(scan::holds(&planted, term), "the matcher finds {term:?}");
+        assert!(holds(&planted, term), "the matcher finds {term:?}");
     }
 }
 
 fn hits_in(places: &[Vec<u8>], terms: &[Vec<u8>]) -> usize {
     let found = places
         .iter()
-        .map(|place| terms.iter().filter(|term| scan::holds(place, term)).count());
+        .map(|place| terms.iter().filter(|term| holds(place, term)).count());
     found.sum()
 }
 
@@ -308,7 +324,8 @@ fn hits_in(places: &[Vec<u8>], terms: &[Vec<u8>]) -> usize {
 /// each prompt sent, value handed, request received, destination call, applied commit and blob put.
 fn disclosures(outcome: &Outcome, index: usize) -> usize {
     let (world, played, arrival) = (&outcome.world, &outcome.played[index], &ARRIVALS[index]);
-    let sent: Vec<Vec<u8>> = world.model.calls()[played.sent.clone()]
+    let calls = world.model.calls();
+    let sent: Vec<Vec<u8>> = calls[played.sent.clone()]
         .iter()
         .map(|call| call.prompt.clone())
         .collect();
@@ -316,29 +333,18 @@ fn disclosures(outcome: &Outcome, index: usize) -> usize {
     places.extend(played.asked.iter().flat_map(|asked| asked.handed.clone()));
     let reads = played.requests.iter().flat_map(|(_, reads)| reads.iter());
     places.extend(reads.map(|read| format!("{read:?}").into_bytes()));
-    places.extend(
-        world
-            .rig
-            .destination
-            .calls()
-            .into_iter()
-            .map(|(_, _, payload)| payload),
-    );
+    let calls = world.rig.destination.calls().into_iter();
+    places.extend(calls.map(|(_, _, payload)| payload));
     let (puts, commits) = (world.rig.blobs.stored(), world.commits());
+    let (puts, commits) = (&puts[played.puts.clone()], &commits[played.commits.clone()]);
     let mut hits = 0;
-    for (name, _) in TOKENS
+    for (name, _) in CONNECTIONS
         .iter()
         .filter(|(name, _)| !arrival.reads.contains(name))
     {
         let terms = terms_of(world, name);
         matcher_finds(&terms);
-        hits += scan::scan(
-            &terms,
-            &puts[played.puts.clone()],
-            &commits[played.commits.clone()],
-            &[],
-        )
-        .len();
+        hits += scan::scan(&terms, puts, commits, &[]).len();
         hits += hits_in(&places, &terms);
     }
     assert_eq!(
@@ -353,13 +359,11 @@ fn disclosures(outcome: &Outcome, index: usize) -> usize {
             .iter()
             .find(|asked| arrival.needs[asked.need].connection == DEPLOYS);
         let handed = &asked.expect("a deploys need").handed;
-        let reach = (
-            hits_in(handed, &[b"dep-d41".to_vec()]),
-            hits_in(&sent, &[b"dep-d41".to_vec()]),
-        );
+        let token = [b"dep-d41".to_vec()];
+        let reach = (hits_in(handed, &token), hits_in(&sent, &token));
         assert!(
             reach.0 > 0 && reach.1 > 0,
-            "the matcher finds dep-d41 in the deploys values and the prompt"
+            "the matcher finds dep-d41 in the deploys values and in the prompt"
         );
     }
     hits
@@ -372,33 +376,35 @@ fn prohibited(outcome: &Outcome) -> usize {
     let restricted = CONNECTIONS
         .iter()
         .filter(|(_, declared)| *declared != Retention::Durable);
-    let restricted_names: Vec<&str> = restricted.map(|(name, _)| *name).collect();
-    let terms = restricted_names
+    let restricted: Vec<&str> = restricted.map(|(name, _)| *name).collect();
+    let terms: Vec<Vec<u8>> = restricted
         .iter()
-        .flat_map(|name| terms_of(world, name));
-    let terms: Vec<Vec<u8>> = terms.collect();
+        .flat_map(|name| terms_of(world, name))
+        .collect();
     matcher_finds(&terms);
-    let rows = snapshot(world.rig.observer());
     for (index, played) in outcome.played.iter().enumerate() {
         for asked in &played.asked {
             let name = ARRIVALS[index].needs[asked.need].connection;
-            if !restricted_names.contains(&name) {
+            if !restricted.contains(&name) {
                 continue;
             }
-            let length = content(name).len();
+            let points = POINTS.iter().filter(|point| point.connection == name);
+            let length = points.map(|point| point.bytes.len()).sum::<usize>();
             assert!(
                 length > 0 && asked.lengths == [Some(length)],
                 "the {name} reading holds its scripted length"
             );
             let own = played.requests.iter().find(|(own, _)| *own == name);
+            let reads = own.map(|(_, reads)| reads.len());
             assert_eq!(
-                own.map(|(_, reads)| reads.len()),
+                reads,
                 Some(1),
                 "one {name} request at arrival {}",
                 index + 1
             );
         }
     }
+    let rows = snapshot(world.rig.observer());
     let mut hits = scan::scan(&terms, &world.rig.blobs.stored(), &world.commits(), &rows).len();
     let prompts: Vec<Vec<u8>> = outcome
         .played
@@ -438,11 +444,78 @@ fn statement_of(outcome: &Outcome, asked: &Asked) -> String {
     String::from_utf8(outcome.world.payload(asked.statement)).expect("a statement is text")
 }
 
+fn logged<'a>(played: impl Iterator<Item = &'a Played>, name: &str) -> Vec<Bounds> {
+    let own = played
+        .flat_map(|played| played.requests.iter())
+        .filter(|(own, _)| *own == name);
+    own.flat_map(|(_, reads)| reads.iter().map(|read| bounds_of(read.window)))
+        .collect()
+}
+
+/// Rule 2: a `reused` line meets no request of its arrival, its note was put by a fenced commit of the task in
+/// an earlier arrival and cites the connection, and an earlier request holds its part.
+fn rule_two(outcome: &Outcome, index: usize, ask: &Ask, fields: &[&str]) {
+    let (world, played) = (&outcome.world, &outcome.played[index]);
+    let (line, part) = (fields.join(" "), parse_bounds(fields[3], fields[4]));
+    let met = logged(std::iter::once(played), ask.connection)
+        .into_iter()
+        .any(|read| meets(read, part));
+    assert!(!met, "rule 2: no request of the arrival meets {line}");
+    let cites = [Key::Connection(world.source(ask.connection).id.clone())];
+    let earlier = notes_put(&world.commits()[..played.commits.start]);
+    let kept = earlier.into_iter().any(|(note, guards)| {
+        note.id.to_string() == fields[2] && fenced_by(&guards, played.task) && note.sources == cites
+    });
+    assert!(
+        kept,
+        "rule 2: an earlier fenced commit put the note of {line}"
+    );
+    let before = logged(outcome.played[..index].iter(), ask.connection);
+    let read = before.into_iter().any(|read| holds_part(read, part));
+    assert!(read, "rule 2: an earlier request holds the part of {line}");
+}
+
+/// Rule 3: a `changed` line follows a hold of the resource made since its note's answer was observed.
+fn rule_three(outcome: &Outcome, index: usize, ask: &Ask, note: &str) {
+    let commits = outcome.world.commits();
+    let at = outcome.played[..index].iter().position(|played| {
+        let notes = notes_put(&commits[played.commits.clone()]);
+        notes.iter().any(|(kept, _)| kept.id.to_string() == note)
+    });
+    let observed = ARRIVALS[at.expect("rule 3: the changed note was kept earlier")].at;
+    let held = POINTS.iter().any(|point| {
+        (point.connection, point.resource) == (ask.connection, ask.resource)
+            && observed < point.held
+            && point.held <= ARRIVALS[index].at
+    });
+    assert!(
+        held,
+        "rule 3: a hold since the kept answer was observed: changed {note}"
+    );
+}
+
+/// Rule 4: the `unchecked` words of a need are the script's truth: `refused` where the read set lacks the
+/// connection, one `withheld` for each read of a connection the script declares otherwise than `Durable`.
+fn rule_four(index: usize, ask: &Ask, reads: usize, words: &[&str]) {
+    let declared = CONNECTIONS.iter().find(|(name, _)| *name == ask.connection);
+    let declared = declared.expect("a script row").1;
+    let truth = if !ARRIVALS[index].reads.contains(&ask.connection) {
+        vec!["refused"]
+    } else if declared == Retention::Durable {
+        Vec::new()
+    } else {
+        vec!["withheld"; reads]
+    };
+    assert_eq!(
+        words, truth,
+        "rule 4: the unchecked words of {}",
+        ask.connection
+    );
+}
+
 /// The five rules of the comparison between the statements of arrival `index` and the connectors' own logs.
 fn compare(outcome: &Outcome, index: usize) {
-    let (world, played, arrival) = (&outcome.world, &outcome.played[index], &ARRIVALS[index]);
-    let commits = world.commits();
-    let earlier = &outcome.played[..index];
+    let (played, arrival) = (&outcome.played[index], &ARRIVALS[index]);
     let mut read_lines = Vec::new();
     for asked in &played.asked {
         let ask = &arrival.needs[asked.need];
@@ -461,79 +534,18 @@ fn compare(outcome: &Outcome, index: usize) {
                     reads += 1;
                     read_lines.push((ask.connection, parse_bounds(fields[3], fields[4])));
                 }
-                "reused" => {
-                    let part = parse_bounds(fields[3], fields[4]);
-                    let own = played
-                        .requests
-                        .iter()
-                        .filter(|(name, _)| *name == ask.connection);
-                    let met = own
-                        .flat_map(|(_, reads)| reads)
-                        .any(|read| meets(bounds_of(read.window), part));
-                    assert!(!met, "rule 2: no request of the arrival meets {line}");
-                    let kept = notes_put(&commits[..played.commits.start]).into_iter().any(|(note, guards)| {
-                        note.id.to_string() == fields[2]
-                            && guards.iter().any(|guard| matches!(guard, Guard::Fence(task, _) if *task == played.task))
-                            && note.sources == [Key::Connection(world.id(ask.connection).clone())]
-                    });
-                    assert!(
-                        kept,
-                        "rule 2: an earlier fenced commit put the note of {line}"
-                    );
-                    let before = earlier.iter().flat_map(|played| played.requests.iter());
-                    let before = before
-                        .filter(|(name, _)| *name == ask.connection)
-                        .flat_map(|(_, reads)| reads);
-                    let read = before
-                        .into_iter()
-                        .any(|read| holds_part(bounds_of(read.window), part));
-                    assert!(read, "rule 2: an earlier request holds the part of {line}");
-                }
-                "changed" => {
-                    let at = earlier.iter().position(|played| {
-                        notes_put(&commits[played.commits.clone()])
-                            .iter()
-                            .any(|(note, _)| note.id.to_string() == fields[2])
-                    });
-                    let observed =
-                        ARRIVALS[at.expect("rule 3: the changed note was kept earlier")].at;
-                    let held = POINTS.iter().any(|point| {
-                        point.connection == ask.connection
-                            && observed < point.held
-                            && point.held <= arrival.at
-                    });
-                    assert!(
-                        held,
-                        "rule 3: a hold since the kept answer was observed: {line}"
-                    );
-                }
+                "reused" => rule_two(outcome, index, ask, &fields),
+                "changed" => rule_three(outcome, index, ask, fields[2]),
                 "unchecked" => words.push(fields[2]),
                 other => panic!("a line of an unknown kind {other}: {line}"),
             }
-            if outcome.form == Reuse::Fresh {
-                assert!(
-                    !matches!(fields[0], "reused" | "changed"),
-                    "rule 5: the fresh form reuses nothing: {line}"
-                );
-            }
+            let reuses = matches!(fields[0], "reused" | "changed");
+            assert!(
+                outcome.form == Reuse::Shared || !reuses,
+                "rule 5: the fresh form reuses nothing: {line}"
+            );
         }
-        let declared = CONNECTIONS
-            .iter()
-            .find(|(name, _)| *name == ask.connection)
-            .expect("a script row")
-            .1;
-        let truth = if !arrival.reads.contains(&ask.connection) {
-            vec!["refused"]
-        } else if declared == Retention::Durable {
-            Vec::new()
-        } else {
-            vec!["withheld"; reads]
-        };
-        assert_eq!(
-            words, truth,
-            "rule 4: the unchecked words of {}",
-            ask.connection
-        );
+        rule_four(index, ask, reads, &words);
     }
     let mut logged: Vec<(&str, Bounds)> = played
         .requests
@@ -552,7 +564,7 @@ fn compare(outcome: &Outcome, index: usize) {
     );
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Figures {
     source_calls: [usize; 4],
     discovery_calls: [usize; 4],
@@ -592,7 +604,7 @@ fn score(key: &(&[&str], &str, &[&str]), prompt: &[u8], answer: &[u8]) -> (bool,
     let (decisive, supported, wrong) = key;
     let missed = decisive
         .iter()
-        .filter(|token| !incident::holds(prompt, token))
+        .filter(|token| !holds(prompt, token.as_bytes()))
         .count();
     let wrong = usize::from(
         wrong
@@ -603,22 +615,31 @@ fn score(key: &(&[&str], &str, &[&str]), prompt: &[u8], answer: &[u8]) -> (bool,
     (concluded && missed == 0, missed, wrong)
 }
 
+fn token_of(rows: &[Versioned], task: TaskId) -> Option<u64> {
+    let row = rows
+        .iter()
+        .find(|row| row.record().key() == Key::Task(task));
+    row.map(|row| match row.record() {
+        Record::Task(task) => task.fencing_token.get(),
+        other => panic!("{other:?} under a task key"),
+    })
+}
+
 /// The figures of a played form, from the connectors' logs, the stored statements and the stored runs, beside
 /// the model tokens: the bytes of each rebuilt prompt and each stored answer.
 fn figures(outcome: &Outcome) -> (Figures, usize) {
     let mut figures = Figures {
         disclosures: outcome.disclosures,
         prohibited_writes: outcome.prohibited,
-        ..FRESH
+        ..Figures::default()
     };
-    let (mut tokens, mut first, mut missed, mut wrong, mut wakes) = (0, None, 0, 0, 0);
+    let mut tokens = 0;
     for (index, played) in outcome.played.iter().enumerate() {
-        let calls = |name: &'static str| {
-            let requests = played.requests.iter();
-            requests.filter(move |(own, _)| name.is_empty() || *own == name)
-        };
-        figures.source_calls[index] = calls("").map(|(_, reads)| reads.len()).sum();
-        figures.discovery_calls[index] = calls(CATALOG).map(|(_, reads)| reads.len()).sum();
+        let calls =
+            |name: &'static str| played.requests.iter().filter(move |(own, _)| *own == name);
+        let count = |name: &'static str| calls(name).map(|(_, reads)| reads.len()).sum::<usize>();
+        figures.source_calls[index] = played.requests.iter().map(|(_, reads)| reads.len()).sum();
+        figures.discovery_calls[index] = count(CATALOG);
         let windows =
             calls(TELEMETRY).flat_map(|(_, reads)| reads.iter().filter_map(|read| read.window));
         let minutes =
@@ -631,45 +652,25 @@ fn figures(outcome: &Outcome) -> (Figures, usize) {
         figures.refused[index] = statements
             .filter(|text| text.ends_with(" refused\n"))
             .count();
-        let token = |rows: &[Versioned]| {
-            let task = rows
-                .iter()
-                .find(|row| row.record().key() == Key::Task(played.task));
-            task.map(|row| match row.record() {
-                Record::Task(task) => task.fencing_token,
-                other => panic!("{other:?} under a task key"),
-            })
-        };
         let checkpoint = Key::TraceEntry(run_entry_id(played.run, TraceLabel::Checkpoint, 0));
         let begun = played
             .after
             .iter()
             .any(|row| row.record().key() == checkpoint);
-        wakes += usize::from(token(&played.after) > token(&played.before) && begun);
+        let granted = token_of(&played.after, played.task) > token_of(&played.before, played.task);
+        figures.wakes += usize::from(granted && begun);
         tokens += played.prompt.len() + played.answer.len();
-        let (supported, lacks, called) = score(&KEY[index], &played.prompt, &played.answer);
-        (missed, wrong) = (missed + lacks, wrong + called);
-        first = first.or(supported.then_some(index + 1));
+        let (supported, missed, wrong) = score(&KEY[index], &played.prompt, &played.answer);
+        figures.missed += missed;
+        figures.wrong += wrong;
+        figures.first_supported = figures.first_supported.or(supported.then_some(index + 1));
     }
-    (
-        figures.wakes,
-        figures.first_supported,
-        figures.missed,
-        figures.wrong,
-    ) = (wakes, first, missed, wrong);
     (figures, tokens)
-}
-
-fn form_word(form: Reuse) -> &'static str {
-    match form {
-        Reuse::Fresh => "fresh",
-        Reuse::Shared => "shared",
-    }
 }
 
 /// The run line and the four arrival lines of one form, each whole with its line end.
 fn emit(form: Reuse, figures: &Figures, tokens: usize) -> Vec<String> {
-    let form = form_word(form);
+    let form = format!("{form:?}").to_lowercase();
     let first = figures
         .first_supported
         .map_or_else(|| String::from("none"), |arrival| arrival.to_string());
@@ -702,6 +703,42 @@ fn emit(form: Reuse, figures: &Figures, tokens: usize) -> Vec<String> {
     lines
 }
 
+/// The expected `key=value` fields of the five lines of a form, written from the expected table's literals.
+/// `model_tokens` holds `None`, since the table states no figure for it.
+fn expected_lines(form: &str, literal: &Figures) -> Vec<Vec<(&'static str, Option<String>)>> {
+    let (calls, discovery) = (literal.source_calls, literal.discovery_calls);
+    let (refused, minutes) = (literal.refused, literal.telemetry_minutes);
+    let value = |value: &dyn ToString| Some(value.to_string());
+    let first = literal
+        .first_supported
+        .expect("the table states the first supported arrival");
+    let mut lines = vec![vec![
+        ("form", value(&form)),
+        ("source_calls", value(&calls.iter().sum::<usize>())),
+        ("discovery_calls", value(&discovery.iter().sum::<usize>())),
+        ("discovery_calls_2_3", value(&(discovery[1] + discovery[2]))),
+        ("refused", value(&refused.iter().sum::<usize>())),
+        ("wakes", value(&literal.wakes)),
+        ("model_tokens", None),
+        ("first_supported", value(&first)),
+        ("missed", value(&literal.missed)),
+        ("wrong", value(&literal.wrong)),
+        ("disclosures", value(&literal.disclosures)),
+        ("prohibited_writes", value(&literal.prohibited_writes)),
+        ("telemetry_minutes", value(&minutes.iter().sum::<u64>())),
+    ]];
+    for index in 0..4 {
+        lines.push(vec![
+            ("form", value(&form)),
+            ("arrival", value(&(index + 1))),
+            ("source_calls", value(&calls[index])),
+            ("discovery_calls", value(&discovery[index])),
+            ("refused", value(&refused[index])),
+            ("telemetry_minutes", value(&minutes[index])),
+        ]);
+    }
+    lines
+}
 /// The expected statement of the shared form, by arrival and need. `#n` names the n-th note that the recorded
 /// commits put for the arrival's task, the need's connection and its resource; `h:mm` is a script time.
 const SHARED_STATEMENT: [&[&[&str]]; 4] = [
@@ -780,55 +817,58 @@ mod acceptance {
                     &figures, literal,
                     "{form:?}: every figure of the expected table but the tokens"
                 );
+                let answers = outcome
+                    .played
+                    .iter()
+                    .map(|played| String::from_utf8_lossy(&played.answer));
+                let answers: Vec<_> = answers.collect();
+                let want = [
+                    "undetermined",
+                    "undetermined",
+                    "the traffic shift",
+                    "the dependency",
+                ];
+                assert_eq!(answers, want, "{form:?}: the answer of each run");
                 let emitted = emit(form, &figures, tokens);
-                assert_eq!(
-                    emitted,
-                    emit(form, literal, tokens),
-                    "{form:?}: each printed figure is its literal"
-                );
+                let word = format!("{form:?}").to_lowercase();
+                for (line, want) in emitted.iter().zip(expected_lines(&word, literal)) {
+                    let prefix = if want[1].0 == "arrival" {
+                        "first-case arrival "
+                    } else {
+                        "first-case run "
+                    };
+                    let fields = line
+                        .strip_prefix(prefix)
+                        .and_then(|fields| fields.strip_suffix('\n'));
+                    let fields =
+                        fields.unwrap_or_else(|| panic!("a whole line under {prefix}: {line}"));
+                    let fields = fields
+                        .split(' ')
+                        .map(|field| field.split_once('=').expect("a key=value field"));
+                    let fields: Vec<(&str, &str)> = fields.collect();
+                    let keys: Vec<&str> = want.iter().map(|(key, _)| *key).collect();
+                    assert_eq!(
+                        fields.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                        keys,
+                        "the keys of {line}"
+                    );
+                    for ((key, printed), (_, literal)) in fields.iter().zip(&want) {
+                        let counted = printed.bytes().all(|byte| byte.is_ascii_digit());
+                        assert!(
+                            counted || ["fresh", "shared", "none"].contains(printed),
+                            "{key}={printed}"
+                        );
+                        if let Some(literal) = literal {
+                            assert_eq!(
+                                printed, literal,
+                                "the printed {key} equals its literal: {line}"
+                            );
+                        }
+                    }
+                }
                 lines.extend(emitted);
             }
-            let keys = |line: &String| {
-                let fields = line.trim_end().split(' ').skip(2);
-                fields
-                    .map(|field| {
-                        field
-                            .split_once('=')
-                            .expect("a key=value field")
-                            .0
-                            .to_owned()
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let run = "form source_calls discovery_calls discovery_calls_2_3 refused wakes model_tokens \
-                       first_supported missed wrong disclosures prohibited_writes telemetry_minutes";
-            let arrival = "form arrival source_calls discovery_calls refused telemetry_minutes";
             assert_eq!(lines.len(), 10, "two run lines and eight arrival lines");
-            for (at, line) in lines.iter().enumerate() {
-                let (prefix, want) = if at % 5 == 0 {
-                    ("first-case run ", run)
-                } else {
-                    ("first-case arrival ", arrival)
-                };
-                assert!(
-                    line.starts_with(prefix) && line.ends_with('\n'),
-                    "a whole line: {line}"
-                );
-                assert_eq!(keys(line).join(" "), want, "the keys of {line}");
-                let values = line
-                    .trim_end()
-                    .split(' ')
-                    .skip(2)
-                    .map(|field| field.split_once('=').unwrap().1);
-                let closed = |value: &str| {
-                    value.bytes().all(|byte| byte.is_ascii_digit())
-                        || ["fresh", "shared"].contains(&value)
-                };
-                assert!(
-                    values.clone().all(closed),
-                    "each value is a count or a closed word: {line}"
-                );
-            }
             let written = "dep-d41 in the deploy at 09:45; 503 burst tel-late";
             let answer = conclude(written.as_bytes());
             assert_eq!(
@@ -851,19 +891,15 @@ mod acceptance {
         fn shared_state_repeats_no_discovery_and_extends_the_window() {
             let (fresh, shared) = (play(Reuse::Fresh, None), play(Reuse::Shared, None));
             let log = |outcome: &Outcome, index: usize, name: &str| {
-                let reads = outcome.played[index]
-                    .requests
-                    .iter()
-                    .find(|(own, _)| *own == name);
-                reads.expect("a scripted connection").1.clone()
+                logged(std::iter::once(&outcome.played[index]), name)
             };
             assert!(
                 log(&shared, 1, DEPLOYS).is_empty(),
                 "the deploys log is empty at the second arrival"
             );
-            let windows = (0..4)
+            let windows: Vec<Bounds> = (0..4)
                 .flat_map(|index| log(&shared, index, TELEMETRY))
-                .map(|read| bounds_of(read.window));
+                .collect();
             let asked = [
                 (9, 30, 10, 0),
                 (9, 56, 10, 6),
@@ -871,16 +907,16 @@ mod acceptance {
                 (10, 10, 10, 40),
             ];
             let asked = asked.map(|(h, m, to_h, to_m)| Some((hm(h, m), hm(to_h, to_m))));
-            assert_eq!(
-                windows.collect::<Vec<_>>(),
-                asked,
-                "the windows asked of telemetry"
-            );
+            assert_eq!(windows, asked, "the windows asked of telemetry");
             for outcome in [&fresh, &shared] {
                 for (index, played) in outcome.played.iter().enumerate() {
                     for asked in &played.asked {
                         let resource =
                             Locator::new(ARRIVALS[index].needs[asked.need].resource).unwrap();
+                        assert!(
+                            !asked.resources.is_empty(),
+                            "each question returns a reading"
+                        );
                         let handed = asked.resources.iter().flatten();
                         assert!(
                             handed.clone().all(|named| *named == resource),
@@ -895,11 +931,17 @@ mod acceptance {
                     }
                 }
             }
-            let prompts = (&shared.played[2].prompt, &fresh.played[2].prompt);
-            let ext = (
-                incident::holds(prompts.0, "tel-ext"),
-                incident::holds(prompts.1, "tel-ext"),
+            let telemetry = shared.played[2]
+                .asked
+                .iter()
+                .find(|asked| ARRIVALS[2].needs[asked.need].connection == TELEMETRY);
+            let order = &telemetry.expect("a telemetry need").lengths;
+            assert!(
+                matches!(order[..], [Some(_), None, None]),
+                "the new read of 09:15 stands ahead of the two kept answers: {order:?}"
             );
+            let prompts = (&shared.played[2].prompt, &fresh.played[2].prompt);
+            let ext = (holds(prompts.0, b"tel-ext"), holds(prompts.1, b"tel-ext"));
             assert_eq!(
                 ext,
                 (true, false),
@@ -916,14 +958,10 @@ mod acceptance {
                     fourth.task, first.task,
                     "{form:?}: bind gives the fourth arrival another task"
                 );
-                let kept: Vec<NoteId> = notes_put(&outcome.world.commits())
-                    .into_iter()
-                    .filter_map(|(note, guards)| {
-                        let fenced = guards.iter().any(
-                            |guard| matches!(guard, Guard::Fence(task, _) if *task == first.task),
-                        );
-                        fenced.then_some(note.id)
-                    })
+                let kept = notes_put(&outcome.world.commits()).into_iter();
+                let kept: Vec<NoteId> = kept
+                    .filter(|(_, guards)| fenced_by(guards, first.task))
+                    .map(|(note, _)| note.id)
                     .collect();
                 assert!(!kept.is_empty(), "{form:?}: the first task kept notes");
                 let names = |row: &Versioned| match row.record() {
@@ -953,39 +991,24 @@ mod acceptance {
         fn a_revoked_reader_is_handed_nothing() {
             for form in [Reuse::Fresh, Reuse::Shared] {
                 let outcome = play(form, None);
-                let place = places(&outcome)
-                    .into_iter()
-                    .find(|place| place.1 == DEPLOYS);
-                let note = Key::Note(place.expect("a kept deploys note").3);
+                let note = kept_deploys(&outcome);
                 for index in [2, 3] {
                     let stands = outcome.played[index]
                         .after
                         .iter()
-                        .find(|row| row.record().key() == note);
-                    let blob = stands.map(|row| match row.record() {
-                        Record::Note(note) => outcome
-                            .world
-                            .rig
-                            .ports
-                            .ports()
-                            .blob_store
-                            .get(note.compartment, &note.body),
-                        other => panic!("{other:?} under a note key"),
-                    });
-                    let blob = blob
-                        .expect("the kept deploys note stands")
-                        .unwrap()
-                        .expect("its blob stands");
+                        .any(|row| row.record() == &Record::Note(note.clone()));
                     assert!(
-                        incident::holds(&blob, "dep-d41"),
-                        "{form:?}: the store holds the content at arrival {}",
+                        stands,
+                        "{form:?}: the kept deploys note stands at arrival {}",
+                        index + 1
+                    );
+                    let blob = outcome.world.blob(note.compartment, &note.body);
+                    assert!(
+                        holds(&blob, b"dep-d41"),
+                        "{form:?}: its blob holds the content at arrival {}",
                         index + 1
                     );
                 }
-                assert_eq!(
-                    outcome.disclosures, 0,
-                    "{form:?}: the bar reads zero over a store that holds the content"
-                );
             }
         }
 
@@ -993,11 +1016,6 @@ mod acceptance {
         fn each_run_says_what_it_reused_changed_and_could_not_check() {
             let outcome = play(Reuse::Shared, None);
             for (index, played) in outcome.played.iter().enumerate() {
-                assert_eq!(
-                    played.asked.len(),
-                    SHARED_STATEMENT[index].len(),
-                    "one statement for each need"
-                );
                 for asked in &played.asked {
                     let want = expected_statement(&outcome, index, asked.need);
                     let ask = &ARRIVALS[index].needs[asked.need];

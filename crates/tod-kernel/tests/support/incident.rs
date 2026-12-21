@@ -8,12 +8,13 @@ use tod_core::ports::model_access::{
 use tod_core::ports::record_store::{Record, Transaction};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName,
-    ConnectorVersion, ContentHash, CorrelationId, Cost, Locator, ModelVersion, ScopeId, Subject,
-    SubjectId, SubjectKind, Timestamp, WorkerId,
+    ConnectorVersion, ContentHash, CorrelationId, Cost, Key, Locator, ModelVersion, PayloadRef,
+    ScopeId, Subject, SubjectId, SubjectKind, Timestamp, TraceId, WorkerId,
 };
 use tod_core::retention::{Registered, Retention};
 use tod_kernel::{Connectors, Kernel, Need};
 
+use super::scan::holds;
 use super::support::{Hooked, Rig, locked, tracker};
 
 pub const MINUTE: u64 = 60_000;
@@ -54,112 +55,104 @@ pub struct Point {
     pub bytes: &'static [u8],
 }
 
-const fn point(
-    connection: &'static str,
-    resource: &'static str,
-    at: u64,
-    held: u64,
-    bytes: &'static [u8],
-) -> Point {
+pub const POINTS: [Point; 13] = [
     Point {
-        connection,
-        resource,
-        at,
-        held,
-        bytes,
-    }
-}
-
-pub const POINTS: [Point; 12] = [
-    point(
-        CATALOG,
-        "resolve",
-        hm(8, 0),
-        hm(8, 0),
-        b"resolve: checkout in iad-prod maps to the board checkout-main; ",
-    ),
-    point(
-        CATALOG,
-        "dependencies",
-        hm(8, 0),
-        hm(8, 0),
-        b"dependencies: checkout calls payments and inventory; ",
-    ),
-    point(
-        CATALOG,
-        "channels",
-        hm(8, 0),
-        hm(8, 0),
-        b"channels: the team thread checkout-oncall; ",
-    ),
-    point(
-        DEPLOYS,
-        SERVICE,
-        hm(9, 45),
-        hm(9, 46),
-        b"deploy dep-d41 of checkout at 09:45; ",
-    ),
-    point(
-        TELEMETRY,
-        SERVICE,
-        hm(9, 20),
-        hm(9, 21),
-        b"errors begin tel-onset; ",
-    ),
-    point(
-        TELEMETRY,
-        SERVICE,
-        hm(9, 40),
-        hm(9, 41),
-        b"503 rate holds tel-w1; ",
-    ),
-    point(
-        TELEMETRY,
-        SERVICE,
-        hm(9, 58),
-        hm(10, 3),
-        b"a late 503 burst tel-late; ",
-    ),
-    point(
-        TELEMETRY,
-        SERVICE,
-        hm(10, 3),
-        hm(10, 4),
-        b"latency rises tel-ext; ",
-    ),
-    point(
-        TELEMETRY,
-        SERVICE,
-        hm(10, 30),
-        hm(10, 38),
-        b"dependency timeouts tel-w4; ",
-    ),
-    point(
-        TRAFFIC,
-        SERVICE,
-        hm(9, 20),
-        hm(9, 21),
-        b"traffic moves to iad traffic-jump; ",
-    ),
-    point(
-        CHANGES,
-        "traffic-policy",
-        hm(9, 10),
-        hm(9, 11),
-        b"the policy change body chg-body; ",
-    ),
-    point(
-        CHANNEL,
-        "thread/checkout",
-        hm(9, 50),
-        hm(9, 51),
-        b"a teammate reports a traffic shift chan-1; ",
-    ),
+        connection: CATALOG,
+        resource: "resolve",
+        at: hm(8, 0),
+        held: hm(8, 0),
+        bytes: b"resolve: checkout in iad-prod maps to the board checkout-main; ",
+    },
+    Point {
+        connection: CATALOG,
+        resource: "dependencies",
+        at: hm(8, 0),
+        held: hm(8, 0),
+        bytes: b"dependencies: checkout calls payments and inventory; ",
+    },
+    Point {
+        connection: CATALOG,
+        resource: "channels",
+        at: hm(8, 0),
+        held: hm(8, 0),
+        bytes: b"channels: the team thread checkout-oncall; ",
+    },
+    Point {
+        connection: DEPLOYS,
+        resource: SERVICE,
+        at: hm(9, 45),
+        held: hm(9, 46),
+        bytes: b"deploy dep-d41 of checkout at 09:45; ",
+    },
+    Point {
+        connection: DEPLOYS,
+        resource: SERVICE,
+        at: hm(10, 20),
+        held: hm(10, 21),
+        bytes: b"deploy dep-d52 of checkout at 10:20; ",
+    },
+    Point {
+        connection: TELEMETRY,
+        resource: SERVICE,
+        at: hm(9, 20),
+        held: hm(9, 21),
+        bytes: b"errors begin tel-onset; ",
+    },
+    Point {
+        connection: TELEMETRY,
+        resource: SERVICE,
+        at: hm(9, 40),
+        held: hm(9, 41),
+        bytes: b"503 rate holds tel-w1; ",
+    },
+    Point {
+        connection: TELEMETRY,
+        resource: SERVICE,
+        at: hm(9, 58),
+        held: hm(10, 3),
+        bytes: b"a late 503 burst tel-late; ",
+    },
+    Point {
+        connection: TELEMETRY,
+        resource: SERVICE,
+        at: hm(10, 3),
+        held: hm(10, 4),
+        bytes: b"latency rises tel-ext; ",
+    },
+    Point {
+        connection: TELEMETRY,
+        resource: SERVICE,
+        at: hm(10, 30),
+        held: hm(10, 38),
+        bytes: b"dependency timeouts tel-w4; ",
+    },
+    Point {
+        connection: TRAFFIC,
+        resource: SERVICE,
+        at: hm(9, 20),
+        held: hm(9, 21),
+        bytes: b"traffic moves to iad traffic-jump; ",
+    },
+    Point {
+        connection: CHANGES,
+        resource: "traffic-policy",
+        at: hm(9, 10),
+        held: hm(9, 11),
+        bytes: b"the policy change body chg-body; ",
+    },
+    Point {
+        connection: CHANNEL,
+        resource: "thread/checkout",
+        at: hm(9, 50),
+        held: hm(9, 51),
+        bytes: b"a teammate reports a traffic shift chan-1; ",
+    },
 ];
 
-/// The tokens the two bars search for, by connection.
-pub const TOKENS: [(&str, &str); 3] = [
+/// The tokens the two bars search for, by connection. Each token stands in one point's bytes.
+pub const TOKENS: [(&str, &str); 4] = [
     (DEPLOYS, "dep-d41"),
+    (DEPLOYS, "dep-d52"),
     (CHANGES, "chg-body"),
     (CHANNEL, "chan-1"),
 ];
@@ -205,7 +198,6 @@ const REVOKED: &[&str] = &[CATALOG, TELEMETRY, TRAFFIC, CHANGES, CHANNEL];
 
 /// The script time of the commit that takes `deploys` from the tasks' read set.
 pub const REVOKE: u64 = hm(10, 10);
-
 pub const ARRIVALS: [Arrival; 4] = [
     Arrival {
         at: hm(10, 0),
@@ -275,16 +267,10 @@ pub const ANSWERS: [(&[&str], &[&str], &str); 4] = [
     (&[], &[], "undetermined"),
 ];
 
-pub fn holds(prompt: &[u8], token: &str) -> bool {
-    prompt
-        .windows(token.len())
-        .any(|window| window == token.as_bytes())
-}
-
 pub fn conclude(prompt: &[u8]) -> &'static str {
     let row = ANSWERS.iter().find(|(with, without, _)| {
-        with.iter().all(|token| holds(prompt, token))
-            && !without.iter().any(|token| holds(prompt, token))
+        with.iter().all(|token| holds(prompt, token.as_bytes()))
+            && !without.iter().any(|token| holds(prompt, token.as_bytes()))
     });
     row.expect("the last row matches every prompt").2
 }
@@ -315,17 +301,19 @@ impl ModelAccess for Double {
     }
 }
 
+pub struct Source {
+    pub name: &'static str,
+    pub id: ConnectionId,
+    pub compartment: CompartmentId,
+    pub connector: Arc<InMemoryConnector>,
+}
+
 pub struct World {
     pub rig: Rig,
     pub model: Arc<InMemoryModelAccess>,
     pub applied: Arc<Mutex<Vec<Transaction>>>,
     pub connectors: Connectors,
-    pub scripted: Vec<(
-        &'static str,
-        ConnectionId,
-        CompartmentId,
-        Arc<InMemoryConnector>,
-    )>,
+    pub sources: Vec<Source>,
     pub subject: SubjectId,
     held: Mutex<u64>,
 }
@@ -343,15 +331,13 @@ impl World {
             inner: model.clone(),
         });
         rig.kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
-        let (mut connectors, mut scripted) = (Connectors::default(), Vec::new());
+        let (mut connectors, mut sources) = (Connectors::default(), Vec::new());
         for (name, declared) in CONNECTIONS {
             let apart = ScopeId::mint(rig.at(), rig.draw()).unwrap();
             let (id, compartment) = (ConnectionId::new(name).unwrap(), CompartmentId::of(apart));
             let connector = ConnectorName::new(name).unwrap();
-            let (version, manifest) = (
-                ConnectorVersion::new("1").unwrap(),
-                ContentHash::of(b"a manifest"),
-            );
+            let version = ConnectorVersion::new("1").unwrap();
+            let manifest = ContentHash::of(b"a manifest");
             let mut row = Connection::new(
                 id.clone(),
                 connector.clone(),
@@ -363,14 +349,20 @@ impl World {
             );
             row.state = ConnectionState::Admitted;
             rig.put(Record::Connection(row));
-            let source = Arc::new(InMemoryConnector::new(connector));
+            let connector = Arc::new(InMemoryConnector::new(connector));
             let declared = if durable == Some(name) {
                 Retention::Durable
             } else {
                 declared
             };
-            assert!(connectors.register(id.clone(), Registered::new(source.clone(), declared)));
-            scripted.push((name, id, compartment, source));
+            let registered = Registered::new(connector.clone(), declared);
+            assert!(connectors.register(id.clone(), registered));
+            sources.push(Source {
+                name,
+                id,
+                compartment,
+                connector,
+            });
         }
         let kind = SubjectKind::new("service").unwrap();
         let subject = SubjectId::mint(rig.at(), rig.draw()).unwrap();
@@ -390,63 +382,41 @@ impl World {
             model,
             applied,
             connectors,
-            scripted,
+            sources,
             subject,
             held: Mutex::new(0),
         };
-        let mut scope = world
-            .rig
-            .scope_record(world.rig.scope, None, &[world.rig.scope]);
+        let rig = &world.rig;
+        let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
         scope.authority = world.authority(ALL);
         scope.budget = Budget::capped_at(Cost::from_billionths(CAP));
-        world.rig.put(Record::Scope(scope));
+        rig.put(Record::Scope(scope));
         world
     }
 
-    pub fn connector(&self, name: &str) -> &Arc<InMemoryConnector> {
-        &self.entry(name).3
-    }
-
-    pub fn id(&self, name: &str) -> &ConnectionId {
-        &self.entry(name).1
-    }
-
-    fn entry(
-        &self,
-        name: &str,
-    ) -> &(
-        &'static str,
-        ConnectionId,
-        CompartmentId,
-        Arc<InMemoryConnector>,
-    ) {
-        let entry = self.scripted.iter().find(|entry| entry.0 == name);
-        entry.expect("a scripted connection")
+    pub fn source(&self, name: &str) -> &Source {
+        let source = self.sources.iter().find(|source| source.name == name);
+        source.expect("a scripted connection")
     }
 
     /// The tasks' scope reads its own compartment and the compartment of each connection of `reads`.
     fn authority(&self, reads: &[&str]) -> Authority {
         let own = Authority::empty().with_read(CompartmentId::of(self.rig.scope));
         let authority = reads.iter().fold(own, |authority, name| {
-            authority.with_read(self.entry(name).2)
+            authority.with_read(self.source(name).compartment)
         });
         authority.with_publish(tracker())
     }
 
     /// The revoke puts the stored scope row with the read set of `REVOKED` and its goal version raised by one.
     pub fn revoke(&self) {
-        let Record::Scope(mut scope) = self
-            .rig
-            .row(&tod_core::records::Key::Scope(self.rig.scope))
-            .into_record()
+        let Record::Scope(mut scope) = self.rig.row(&Key::Scope(self.rig.scope)).into_record()
         else {
             panic!("the tasks' scope row");
         };
         scope.authority = self.authority(REVOKED);
-        scope.goal_version = scope
-            .goal_version
-            .successor()
-            .expect("a goal version below the bound");
+        let raised = scope.goal_version.successor();
+        scope.goal_version = raised.expect("a goal version below the bound");
         self.rig.put(Record::Scope(scope));
     }
 
@@ -460,12 +430,12 @@ impl World {
         {
             let resource = Locator::new(point.resource).unwrap();
             let at = Timestamp::from_millis(point.at);
-            self.connector(point.connection)
-                .hold(resource, at, point.bytes.to_vec());
+            let connector = &self.source(point.connection).connector;
+            connector.hold(resource, at, point.bytes.to_vec());
         }
         *held = script;
-        for (_, _, _, connector) in &self.scripted {
-            connector.set_clock(Timestamp::from_millis(script));
+        for source in &self.sources {
+            source.connector.set_clock(Timestamp::from_millis(script));
         }
         let store = Timestamp::from_millis(script + STORE_AHEAD);
         self.rig.ports.record_store().set(store);
@@ -478,35 +448,33 @@ impl World {
             .window
             .map(|(from, to)| Window::new(at(from), at(to)).expect("a window in order"));
         Need {
-            connection: self.id(ask.connection).clone(),
+            connection: self.source(ask.connection).id.clone(),
             read: Read {
                 resource: Locator::new(ask.resource).unwrap(),
                 window,
             },
-            allowance: ask.allowance * MINUTE,
+            allowance_ms: ask.allowance * MINUTE,
         }
     }
 
     pub fn commits(&self) -> Vec<Transaction> {
         locked(&self.applied).clone()
     }
-}
 
-impl World {
-    /// The stored payload of the trace entry at `id`, read through the observer and the unlogged blob store.
-    pub fn payload(&self, id: tod_core::records::TraceId) -> Vec<u8> {
-        let row = self
-            .rig
-            .row(&tod_core::records::Key::TraceEntry(id))
-            .into_record();
-        let Record::TraceEntry(entry) = row else {
+    /// The blob at `hash` in `compartment`, read through the unlogged blob store.
+    pub fn blob(&self, compartment: CompartmentId, hash: &ContentHash) -> Vec<u8> {
+        let blobs = self.rig.ports.ports().blob_store;
+        let bytes = blobs.get(compartment, hash).unwrap();
+        bytes.expect("the blob stands")
+    }
+
+    pub fn payload(&self, id: TraceId) -> Vec<u8> {
+        let Record::TraceEntry(entry) = self.rig.row(&Key::TraceEntry(id)).into_record() else {
             panic!("a trace entry under {id:?}");
         };
-        let tod_core::records::PayloadRef::Stored(hash) = entry.payload_ref else {
+        let PayloadRef::Stored(hash) = entry.payload_ref else {
             panic!("a stored payload");
         };
-        let blobs = self.rig.ports.ports().blob_store;
-        let bytes = blobs.get(entry.compartment, &hash).unwrap();
-        bytes.expect("the payload's blob stands")
+        self.blob(entry.compartment, &hash)
     }
 }

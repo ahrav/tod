@@ -13,11 +13,11 @@ kept read is a note that cites its connection over a stored form of version 1"
 | Name | What it is |
 |---|---|
 | `Kernel::consult_connector` | the question; in the core and the kernel "question" already names a run's question to a person |
-| `Need` | the connection, the read and the allowance for late arrivals, a count of milliseconds in a `u64` |
+| `Need` | the connection, the read and `allowance_ms`, the allowance for late arrivals as a count of milliseconds in a `u64` |
 | `Reuse` | the switch: `Fresh` reads the source for the whole question, `Shared` walks the task's kept notes first |
 | `Consulted` | what the question returns: its readings and the id of its statement entry |
 | `Reading::Reused(Kept)` | the arm of a kept answer that a question handed on |
-| `Kept` | the stored values of a kept answer (its note's id, reference, observation time, window and revision) and the content's bytes from the task's blob; its debug text shows the bytes' count |
+| `Kept` | the stored values of a kept answer (its note's id, reference, observation time, window and revision) and the content's bytes from the task's blob; its debug text shows the note's id and the bytes' count |
 | `Reading::turn_bytes` | the bytes for a model turn: a new answer's through `HeldAnswer::bytes` with `Use::Turn`, a kept answer's from its blob |
 | `Reading::resource` | the resource a reading names: a new answer's reference or a kept answer's stored reference |
 
@@ -44,6 +44,9 @@ the lease, the run, the need and the switch: five arguments beside the receiver,
 5. The reader reuses a blob only under the version line `tod kept read v1` and the form word `answer`, with every
    field of version 1 read by its rule. A kept notice, a blob of another version or form word, and a blob whose
    fields do not read are not reused: the question reads the source for that part as though no note stood there.
+   The reader reads each decimal field by the standard parse of a `u64`, which also takes a leading `+` or leading
+   zeros that the keep never writes; a blob reaches the reader only by the hash of a note at a kept-read id, and the
+   keep is the one writer of such a note.
 6. The cover arithmetic takes the parts of the question that the served kept answers hold; each missing part is read
    through `Kernel::read_connector`, with that read's own checks, in ascending order of its start, one call for
    each. A refused call writes `unchecked <connection> refused` in its place, and the kept parts already taken are
@@ -111,8 +114,8 @@ statement by that id.
 
 1. The version line `tod reuse v1`.
 2. `reused <connection> <note> <from> <to>` for each maximal contiguous part a kept answer took, in window order.
-3. `read <connection> <note or -> <from> <to>` for each call made, in window order; the note's id where the answer was
-   kept, `-` where it was not.
+3. `read <connection> <note or -> <from> <to>` for each call made, in window order; the id of the note the call was
+   kept as, a kept answer or a kept notice, and `-` where the call kept no note.
 4. `changed <connection> <note>`, at most once: it names the newest kept answer that the reader accepted in the walk,
    and stands where that answer states a revision and a call of the question returned an answer, not `Behind`, that
    states another.
@@ -129,7 +132,8 @@ and fixed words alone: no content, no resource text, no revision text and no sta
 line words, the six `unchecked` words, these alphabets and this order. The label `reuse` is one text for every payload
 version.
 
-One literal example, which the unit case `connectors::tests::a_statement_has_a_known_form` holds: a question on the
+One literal example, whose lines the unit case `connectors::tests::a_statement_has_a_known_form` writes through the
+statement's writer as a question writes them: a question on the
 connection `telemetry` over `[34200000, 36360000)` (09:30 to 10:06) with an allowance of 240000 (four minutes), where
 a served kept note holds `[34200000, 36000000)` observed at 36000000 and states the revision `telemetry@2`, and the
 call for the rest answers whole with `telemetry@4` and is kept. The case writes the two notes' ids as the kept-read ids
@@ -210,6 +214,8 @@ the expected table.
   reads its missing part again, a newer read is returned and not kept, and `changed` compares with the kept answer at
   the highest position. A kept note whose blob is lost ends every later question with `Reuse::Shared` for that task,
   connection and resource; a question with `Reuse::Fresh` still works.
+- **The run.** The question takes its run from the caller and checks no checkpoint of it, as `Kernel::record_trace`
+  copies a context as given; a statement names the run the caller named.
 
 ## What a standing decision gains
 

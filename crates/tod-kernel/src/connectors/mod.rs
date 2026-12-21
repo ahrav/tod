@@ -90,7 +90,7 @@ impl Reading {
     }
 }
 
-/// `Kept` represents `bytes` in debug output by their length alone.
+/// The debug text of `Kept` shows its note's id and the count of its bytes.
 pub struct Kept {
     pub note: NoteId,
     pub reference: Locator,
@@ -113,7 +113,7 @@ impl fmt::Debug for Kept {
 pub struct Need {
     pub connection: ConnectionId,
     pub read: Read,
-    pub allowance: u64,
+    pub allowance_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +151,7 @@ const WORDS: [&str; 6] = [
 struct Consult {
     readings: Vec<(Option<Timestamp>, Reading)>,
     newest: Option<(NoteId, Revision)>,
-    reused: Vec<(Option<Timestamp>, NoteId, Option<Window>)>,
+    reused: Vec<(NoteId, Option<Window>)>,
     read: Vec<(Option<NoteId>, Option<Window>)>,
     changed: Option<NoteId>,
     unchecked: Vec<Unchecked>,
@@ -161,16 +161,16 @@ impl Consult {
     fn reuse(&mut self, walked: Vec<Option<Kept>>, need: &Need) -> Vec<Option<Window>> {
         let newest = walked.iter().rev().flatten().next();
         self.newest = newest.and_then(|kept| Some((kept.note, kept.revision.clone()?)));
-        let (taken, missing) = cover(need.read.window, need.allowance, &walked);
+        let (taken, missing) = cover(need.read.window, need.allowance_ms, &walked);
         for (parts, kept) in taken.into_iter().zip(walked) {
             let (Some(first), Some(kept)) = (parts.first(), kept) else {
                 continue;
             };
             let note = kept.note;
-            (self.reused).extend(parts.iter().map(|part| (start(*part), note, *part)));
+            self.reused.extend(parts.iter().map(|part| (note, *part)));
             self.readings.push((start(*first), Reading::Reused(kept)));
         }
-        self.reused.sort_by_key(|(from, _, _)| *from);
+        self.reused.sort_by_key(|(_, part)| start(*part));
         missing
     }
 
@@ -194,7 +194,7 @@ impl Consult {
     fn finish(mut self, connection: &ConnectionId) -> (Vec<Reading>, Vec<u8>) {
         let name = connection.as_str();
         let mut text = format!("{STATEMENT_LINE}\n");
-        for (_, note, part) in self.reused {
+        for (note, part) in self.reused {
             text += &format!("reused {name} {note} {}\n", bounds(part));
         }
         for (kept, part) in self.read {
@@ -228,8 +228,9 @@ impl Kernel {
             Err(refusal) => consult.call(Reading::Refused(refusal), None),
             Ok(registered) => {
                 let shared = reuse == Reuse::Shared && registered.retention() == Retention::Durable;
-                let walked = shared.then(|| self.walk_kept(&task, need));
-                for part in consult.reuse(walked.transpose()?.unwrap_or_default(), need) {
+                let walked = shared.then(|| self.walk_kept(&task, need)).transpose()?;
+                let missing = consult.reuse(walked.unwrap_or_default(), need);
+                for part in missing {
                     let mut read = need.read.clone();
                     read.window = part;
                     let reading =
@@ -545,7 +546,7 @@ mod tests {
         let kept = kept_note_id(task, &connection, &resource, 3);
         let read = kept_note_id(task, &connection, &resource, 4);
         let consult = Consult {
-            reused: vec![(None, kept, span(34_200_000, 35_760_000))],
+            reused: vec![(kept, span(34_200_000, 35_760_000))],
             read: vec![(Some(read), span(35_760_000, 36_360_000))],
             changed: Some(kept),
             ..Consult::default()
