@@ -64,7 +64,11 @@ pub mod witness {
     pub const NAMED_STORED: &str = "step.named_stored";
     pub const BIND_HELD: &str = "authority.bind_held";
     pub const SEND_DENIED: &str = "authority.send_denied";
-    pub const STEP_TOO_LARGE: &str = "bound.step_too_large";
+    pub const STEP_TOO_LARGE: [&str; 3] = [
+        "bound.park_too_large",
+        "bound.step_too_large",
+        "bound.named_too_large",
+    ];
     pub const STEP_OTHER: &str = "bound.step_other";
 }
 
@@ -519,7 +523,7 @@ pub(crate) struct Held {
 fn over_the_bound(
     ctx: &mut SlotContext,
     held: &Held,
-    row: usize,
+    (form, row): (usize, usize),
     (handled, wait, then): (Vec<EventId>, Option<WaitRequest>, StepEnd),
 ) -> Result<Did, Failure> {
     let task = held.lease.task;
@@ -530,7 +534,7 @@ fn over_the_bound(
         let verb = step_verb(&step);
         match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
             Some(Err(KernelError::TooLarge)) => {
-                ctx.count(witness::STEP_TOO_LARGE);
+                ctx.count(witness::STEP_TOO_LARGE[form]);
                 windowed(&KernelError::TooLarge, ctx.window(Stage::Cut)).map(Some)
             }
             Some(Err(error)) => {
@@ -594,7 +598,7 @@ impl Run {
             if bulk && self.bulk[0] && held.view.waits().any(open) {
                 self.bulk[0] = false;
                 let step = (Vec::new(), None, StepEnd::Park);
-                return over_the_bound(ctx, &held, MAX_ROWS, step);
+                return over_the_bound(ctx, &held, (0, MAX_ROWS), step);
             }
             return waits::park(ctx, &held, rows);
         };
@@ -618,7 +622,7 @@ impl Run {
         if let Some((form, then)) = then {
             self.bulk[form] = false;
             let wait = wait.map(|wait| waits::request(ctx, &wait, false));
-            return over_the_bound(ctx, &held, row, (vec![event.id], wait, then));
+            return over_the_bound(ctx, &held, (form, row), (vec![event.id], wait, then));
         }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
