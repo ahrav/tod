@@ -146,7 +146,7 @@ too.
 | `available` | state | `false`: every call answers `Unavailable`, never an empty result; `true` lifts it |
 | `restart` | state | every binding ends: a request under an earlier binding answers `Ended` |
 | `source_down` | fault | the source's cover is `Unavailable` beside the other sources' hits, and a Read of it is `Unavailable` |
-| `source_part` | fault | the source's cover is `Part`, and its hits are hits of the plain Find at the same limit: the scripted provider searches the first half of the source's plain matches in key order, rounded down, and drops the plain Find's hits of the other half |
+| `source_part` | fault | the source's cover is `Part`, and its hits are hits of the plain Find at the same limit: the scripted provider searches the first half of the source's plain matches, rounded down, in key order and for `tod` in the order the candidates were sent, and drops the plain Find's hits of the other half |
 | `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that changes what the principal reads, with the freshness `Behind(view)`, so a key that a `delete` or a record the principal does not read took from it answers at its earlier revision until `clear`; a write that changes nothing the principal reads, and a `hide`, move neither the state nor the view |
 | `hold_reply` | the factory's hook | the factory moves its reading of the clock past the call's deadline inside the next call, so `accept` gives `Late` |
 | `clear` | the end of faults | lifts every fault and the held reply; lifts no state |
@@ -186,8 +186,8 @@ The form of every file:
   `name`, `workspace` and an optional `id`; a principal with no `id` is the user at its workspace's root scope, and one
   with an `id` is a child scope of that root), `sources`, `entries` (each with the keys of the stage word `record`) and
   `candidates` (each `name`, `record` with `claim` and `version`, and `text`). A case file holds `format`, `contract`
-  and `cases`. Every file states `sources` and `organization`, which describe the set and which no rule of the suite
-  reads. A key that the step list below marks may be left out, and every other key is required.
+  and `cases`. `records.json` states `sources`, and each workspace its `organization`; both describe the set, and no rule of the
+  suite reads them. A key that the step list below marks may be left out, and every other key is required.
 - A name is 1 to 64 of `a` to `z`, `0` to `9` and `-`. An id is 32 lowercase hex digits. A workspace id and a
   principal id are two kinds; a user at a root scope holds the same 16 bytes in both, and `a-harness-2` is a child
   scope of `a1` with an id of its own. A key left out means absent; the files hold no `null`.
