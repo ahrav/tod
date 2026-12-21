@@ -1310,6 +1310,53 @@ fn a_failed_threshold_checkpoint_whose_busy_timeout_restore_fails_still_marks_th
 }
 
 #[test]
+fn a_failed_threshold_checkpoint_whose_busy_timeout_restore_fails_closes_its_handle_where_no_lowered_commit_marked_the_file()
+ {
+    let mut case = case("unmarked-behind-restore");
+    let (_, mut first, second) = pair(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        first.append(&name, &arrival(key)).expect("append");
+    }
+    first.threshold = 1;
+    first.threshold_sql = failing(&first);
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = Arc::clone(&reads);
+    first
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                        && seen.fetch_add(1, Ordering::Relaxed) + 1 == 3 =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            },
+        ))
+        .expect("install the authorizer");
+    assert_eq!(
+        (
+            first.append(&name, &arrival("c")),
+            first.is_dead(),
+            reads.load(Ordering::Relaxed)
+        ),
+        (Ok(at(BASE + 3)), true, 3),
+        "with no lowered commit on the file, the append's threshold checkpoint fails and its restore's read of the busy timeout is denied"
+    );
+    assert_eq!(
+        second.append(&name, &arrival("d")),
+        Ok(at(BASE + 4)),
+        "the file carries no mark, and the second handle appends"
+    );
+    drop((first, second));
+    case.remove();
+}
+
+#[test]
 fn a_failed_commit_of_a_handle_that_lowered_nothing_closes_the_handle_whose_acks_were_lowered() {
     let mut case = case("marked-by-another-handle");
     let (dir, kernel, mut producer) = pair(&mut case);

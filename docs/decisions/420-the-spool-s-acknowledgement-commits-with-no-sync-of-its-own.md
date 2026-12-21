@@ -406,6 +406,17 @@ of a plain open's join released,
 the log and the index gone behind the joined handle's close, and with the clause `sole ||` out of the lock's
 match it reads the sole open's road answer `Ok(())` beside the shared handle.
 
+*The third mutation step.* The mutation tool read the one production line of the second review's fix: the arm of
+`checkpoint` that answers the failed checkpoint where a patient checkpoint's statement failed and the restore of
+the busy timeout failed too. Of its two mutants that build, the one that takes the condition on `patient` out of
+that arm passed every case. The threshold leg of the landed case makes a lowered acknowledgement, so the file is
+marked and the handle closes by either answer of `checkpoint`. One more case of `unsynced.rs`, which now holds
+thirty-five, shown red once by that plant:
+`a_failed_threshold_checkpoint_whose_busy_timeout_restore_fails_closes_its_handle_where_no_lowered_commit_marked_the_file`.
+With no lowered commit on the file, an append's threshold checkpoint fails and the restore's read of the busy
+timeout is denied: the append answers its position, the handle reads closed, the busy timeout was read three
+times, and the second handle appends. Under the plant the handle stays open.
+
 *The landed cases of the package `tod`.* With the service's three sites in the sole mode, nineteen landed cases
 turned red, each by point 2 or point 5. The lead ruled that they move, as a closed list, and said that the
 panel's seats had not seen them by name. Seven cases of `endpoints.rs` read what they need through the health
@@ -534,7 +545,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the thirty-four cases passing and the trace below repeated.
+A change of the engine's version lands only with the thirty-five cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
