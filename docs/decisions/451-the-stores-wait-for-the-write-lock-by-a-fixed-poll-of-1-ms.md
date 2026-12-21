@@ -56,19 +56,21 @@ crate's function with the same value.
 
 ## What a caller sees
 
-Only an own connection changes. There a held lock is asked for every 1 ms; the bound of 5 s counts from the
-engine's first call of the handler in that step of its statement; at the bound the call gives the answer that #19,
-#291 and #292 state for a call whose lock wait gives up, `Unavailable` with `fault()` none, and a put's detail reads
-`begin the write failed: busy error, code 5`; `PRAGMA busy_timeout` reads 0; and a waiting handle wakes every 1 ms,
-which the measurement read as 0.20 in 100 of a processor against 0.02 under the engine's timeout. An adopted
-connection keeps its caller's timeout. No public item, port, statement, write or sync changes.
+On an own connection, the handler sleeps 1 ms between retries and measures its 5-second wait from its first call
+in the statement step. `PRAGMA busy_timeout` reads 0. If a put exhausts its wait at `BEGIN IMMEDIATE`, it returns
+`Unavailable` with `fault()` none and the detail `begin the write failed: busy error, code 5`. If the log has reached
+its byte bound and the checkpoint exhausts its wait before `BEGIN IMMEDIATE`, the kind and fault are the same, but
+the detail is `copy the compartment's log failed: busy error, code 5`. The measurement read 0.20 in 100 of a processor
+for a waiting handle against 0.02 under the engine's timeout. An adopted connection keeps its caller's timeout.
+No public item, port, statement, write or sync changes.
 
 ## A limit: a compile under a held lock
 
 The engine also sets the count to 0 at each checkpoint call and inside the compile of a `PRAGMA`, ahead of that
-compile's schema read. A compile of any other statement reads the count that the last step left. A busy lock met in
-such a compile is judged against the clock of the handle's last wait, and behind a wait that gave up it answers busy
-at once.
+compile's schema read. A compile of any other statement inherits the count from the last step. At zero the handler
+starts a new wait; at a positive count it uses the previous start time. When the handler gives up, SQLite sets the
+count to -1. Until the count resets, SQLite returns busy on a lock conflict without calling the handler or reading
+its clock.
 
 On an own connection of either store the first statement behind the installation is a `PRAGMA`: `synchronous` in the
 record store, and `mmap_size` and then `synchronous` in the blob store. The compile of `synchronous` reads the
