@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,16 @@ struct Listed {
     regular: bool,
 }
 
+/// Escapes a name's bytes, so each fault stays on one line and distinct names print apart.
+fn escaped(name: &OsStr) -> String {
+    name.as_encoded_bytes().escape_ascii().to_string()
+}
+
+/// The walk skips entries whose root-relative path equals `target` or `.git`.
+fn left_out(path: &str) -> bool {
+    path == "target" || path == ".git"
+}
+
 fn walk(root: &Path) -> (Vec<Listed>, Vec<String>) {
     let (mut listed, mut faults) = (Vec::new(), Vec::new());
     let mut dirs = vec![(root.to_path_buf(), String::new())];
@@ -73,13 +84,13 @@ fn walk(root: &Path) -> (Vec<Listed>, Vec<String>) {
                     continue;
                 }
             };
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = escaped(&entry.file_name());
             let path = if prefix.is_empty() {
                 name
             } else {
                 format!("{prefix}/{name}")
             };
-            if path == "target" || path == ".git" {
+            if left_out(&path) {
                 continue;
             }
             match entry.file_type() {
@@ -97,42 +108,55 @@ fn walk(root: &Path) -> (Vec<Listed>, Vec<String>) {
     (listed, faults)
 }
 
-/// `report` lists traversal errors first, then one line per violation, including one per matching `languages.toml` line.
-fn report(root: &Path, listed: &[Listed], mut faults: Vec<String>) -> Vec<String> {
-    for entry in listed {
-        if python_by_name(&entry.path) {
-            faults.push(format!("{}: a Python file by its name", entry.path));
-            continue;
-        }
-        if !entry.regular {
-            continue;
-        }
-        let hook = entry.file.file_name() == Some("pre-commit".as_ref());
-        let (mut bytes, limit) = (Vec::new(), if hook { u64::MAX } else { 256 });
-        let read =
-            fs::File::open(&entry.file).and_then(|file| file.take(limit).read_to_end(&mut bytes));
-        if let Err(error) = read {
-            faults.push(format!("{}: cannot be read: {error}", entry.path));
-            continue;
-        }
-        let head = &bytes[..bytes.len().min(256)];
-        if python_by_shebang(head.split(|&byte| byte == b'\n').next().unwrap_or_default()) {
-            faults.push(format!("{}: a Python file by its first line", entry.path));
-        }
-        if hook && !hook_in_form(&bytes) {
-            faults.push(format!(
-                "{}: a hook that is not sh within 20 lines",
-                entry.path
-            ));
-        }
+/// `report` keeps the walk's faults, adds one for a root with no regular `languages.toml`, then each entry's read fault or `faults_of` lines in list order.
+fn report(listed: &[Listed], mut faults: Vec<String>) -> Vec<String> {
+    if !listed
+        .iter()
+        .any(|entry| entry.path == "languages.toml" && entry.regular)
+    {
+        faults.push("languages.toml: no regular file at the root".to_owned());
     }
-    match fs::read(root.join("languages.toml")) {
-        Ok(bytes) => faults.extend(
-            python_in_languages(&String::from_utf8_lossy(&bytes))
+    for entry in listed {
+        let mut bytes = Vec::with_capacity(256);
+        if entry.regular && !python_by_name(&entry.path) {
+            let whole = entry.path == "languages.toml"
+                || entry.file.file_name() == Some("pre-commit".as_ref());
+            let limit = if whole { u64::MAX } else { 256 };
+            let read = fs::File::open(&entry.file)
+                .and_then(|file| file.take(limit).read_to_end(&mut bytes));
+            if let Err(error) = read {
+                faults.push(format!("{}: cannot be read: {error}", entry.path));
+                continue;
+            }
+        }
+        faults.extend(faults_of(&entry.path, entry.regular.then_some(&bytes)));
+    }
+    faults
+}
+
+/// The caller supplies `Some(bytes)` for regular files and `None` for other entry kinds.
+fn faults_of(path: &str, content: Option<&[u8]>) -> Vec<String> {
+    if python_by_name(path) {
+        return vec![format!("{path}: a Python file by its name")];
+    }
+    let Some(bytes) = content else {
+        return Vec::new();
+    };
+    let mut faults = Vec::new();
+    let head = &bytes[..bytes.len().min(256)];
+    if python_by_shebang(head.split(|&byte| byte == b'\n').next().unwrap_or_default()) {
+        faults.push(format!("{path}: a Python file by its first line"));
+    }
+    if path.rsplit('/').next() == Some("pre-commit") && !hook_in_form(bytes) {
+        faults.push(format!("{path}: a hook that is not sh within 20 lines"));
+    }
+    if path == "languages.toml" {
+        let numbers = python_in_languages(&String::from_utf8_lossy(bytes));
+        faults.extend(
+            numbers
                 .into_iter()
                 .map(|number| format!("languages.toml: line {number} declares Python")),
-        ),
-        Err(error) => faults.push(format!("languages.toml: cannot be read: {error}")),
+        );
     }
     faults
 }
@@ -145,15 +169,19 @@ fn the_tree_holds_no_python_file() {
         .unwrap();
     let (listed, faults) = walk(root);
     let paths: Vec<&str> = listed.iter().map(|entry| entry.path.as_str()).collect();
-    let report = report(root, &listed, faults);
+    let report = report(&listed, faults);
     assert!(
         report.is_empty(),
-        "Python stands in the tree:\n{}",
+        "The tree fails the checks of no_python:\n{}",
         report.join("\n")
     );
     assert!(
         paths.contains(&"crates/tod/tests/no_python.rs"),
         "the walk misses crates/tod/tests/no_python.rs"
+    );
+    assert!(
+        paths.contains(&".githooks/pre-commit"),
+        "the walk misses .githooks/pre-commit"
     );
     let left_out: Vec<&str> = paths
         .iter()
@@ -186,6 +214,7 @@ fn each_rule_refuses_its_row() {
         ("#!/bin/sh python", false),
         ("#![forbid(unsafe_code)]", false),
         ("python", false),
+        ("#!/usr/bin/ENV\tpython3 -u", true),
     ];
     for (line, refused) in shebangs {
         assert_eq!(
@@ -203,10 +232,62 @@ fn each_rule_refuses_its_row() {
         r#"extensions = [".rs", ".copy"]"#,
         r#"shebangs = ["sh", "bash"]"#,
         r#"# shebangs = ["python3"]"#,
+        " \t# python",
+        r#"extensions = [".pyc"]"#,
     ];
     assert_eq!(python_in_languages(&languages.join("\n")), [1, 2, 3, 4, 5]);
     let hook = |first: &str, lines: usize| format!("{first}{}", "\n#".repeat(lines - 1));
     assert!(!hook_in_form(hook("#!/bin/bash", 2).as_bytes()));
     assert!(!hook_in_form(hook("#!/bin/sh", 21).as_bytes()));
     assert!(hook_in_form(hook("#!/bin/sh", 20).as_bytes()));
+    let ended = |lines: usize| format!("#!/bin/sh{}", "\n".repeat(lines));
+    assert!(!hook_in_form(ended(21).as_bytes()));
+    assert!(hook_in_form(ended(20).as_bytes()));
+    let long = format!("#!/usr/bin/env{}python3", " ".repeat(250));
+    type Row<'a> = (&'a str, Option<&'a [u8]>, &'a [&'a str]);
+    let entries: [Row; 9] = [
+        (
+            "scratch/a.IpYnB",
+            Some(b"#!/usr/bin/python3"),
+            &["scratch/a.IpYnB: a Python file by its name"],
+        ),
+        (
+            "scratch/link.py",
+            None,
+            &["scratch/link.py: a Python file by its name"],
+        ),
+        ("scratch/b", None, &[]),
+        (
+            "scratch/b",
+            Some(b"#!/usr/bin/env -S python3 -B\n"),
+            &["scratch/b: a Python file by its first line"],
+        ),
+        ("scratch/b", Some(long.as_bytes()), &[]),
+        ("scratch/b", Some(b"#!/bin/sh\n#!/usr/bin/python3"), &[]),
+        (
+            "scratch/pre-commit",
+            Some(b"#!/bin/bash"),
+            &["scratch/pre-commit: a hook that is not sh within 20 lines"],
+        ),
+        (
+            "languages.toml",
+            Some(b"x = 1\n[kinds.python]"),
+            &["languages.toml: line 2 declares Python"],
+        ),
+        ("scratch/languages.toml", Some(b"[kinds.python]"), &[]),
+    ];
+    for (path, content, lines) in entries {
+        assert_eq!(faults_of(path, content), lines, "the faults of {path}");
+    }
+    assert_eq!(
+        faults_of("pre-commit", Some(b"#!/usr/bin/python3")),
+        [
+            "pre-commit: a Python file by its first line",
+            "pre-commit: a hook that is not sh within 20 lines"
+        ]
+    );
+    assert_eq!(escaped("a\nb\"c.PY".as_ref()), r#"a\nb\"c.PY"#);
+    assert!(python_by_name(&escaped("a\nb\"c.PY".as_ref())));
+    assert!(left_out("target") && left_out(".git"));
+    assert!(!left_out("scratch/sub/target") && !left_out("crates/.git"));
 }
