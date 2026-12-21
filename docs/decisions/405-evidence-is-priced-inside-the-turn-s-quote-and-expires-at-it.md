@@ -1,0 +1,58 @@
+# Evidence is priced inside the turn's quote and expires at its call's deadline
+Area: Kernel verbs
+
+Ticket 405 gives `Retriever::gather` its items as evidence and adds one model turn that takes them. Both stand
+behind the kernel's feature `retrieval`.
+
+## Evidence
+
+An `Item` is a Tod record (its key, its row version and the claim's statement) or a portable memory of a durable
+provider source (its source, key, revision, provenance and content). Each carries the deadline of the call that
+gathered it. Its `Debug` text names a record by its key and version and a memory by its source, key and
+revision; `Item::bytes` gives the statement or the content.
+
+A caller that needs Tod's records names a subject in its query. `Whole` is whole over what the query asked: the
+sources it named and, where it names a subject, Tod's source.
+
+Where the provider's part leaves Tod's source without an accepted cover that is whole or a part and not behind,
+the kept claims are served by the fallback: after the ranked items, in key order, up to the limit. Tod's source
+then holds the gap that names the cause, and each such item is a kept claim of the subject that no Find matched
+to the query's text; a caller tells such an item by that gap. Ranked items stand first, up to the limit, and the
+fallback's follow, up to the limit, so a caller that sets a limit of n is ready for up to 2n items; `more` is true
+where the Find said so or more candidates were kept than the limit. A gap `Part` on Tod's source stands beside
+ranked items that a Find matched: it names a sixty-fifth kept claim or a partial cover.
+
+A memory whose Read answered `Changed` is read once more under the revision that now stands. The text that such
+a refresh hands on was ranked by no Find.
+
+## One turn with evidence
+
+`evidence_turn(kernel, lease, run, policy, own, evidence, limit)` reads the store's clock once. Where the reading
+has passed the deadline of one item, it answers `EvidenceTurn::Expired` and calls nothing, writes nothing and
+sends nothing. Otherwise it joins `own` and then each item's bytes, in the order given, with nothing between
+them, and passes the joined bytes as the appended part of one `Kernel::model_call` with the caller's limit. It
+returns that call's answer as `EvidenceTurn::Model` or its error as it is. The consumer has no other route to the
+model port and makes no reservation of its own.
+
+Inside `model_call` the quote covers the instruction, the run's stored history and the appended part, and it
+stands before the reservation, so evidence is priced before any spend is held. A quote above the limit answers
+`ModelOutcome::OverLimit` with nothing written and nothing sent. That answer comes after the Reads and after the
+`exposed` commit, and the turn trims nothing: content has no bound in contract version 1, and the turn's limit
+is the one bound on it. Evidence that entered a run's history is quoted again by each later turn of that run.
+
+## The window between gather and the turn
+
+The deadline of a call is at most a third of the lease term, 10,000 ms, after one reading of the store's clock.
+The turn judges that deadline and, as every turn does, the chain's read of the task's own compartment. It does
+not judge again the gate's read of a Tod record of another compartment or of a flagged claim, the host's
+retention class, the provider's own access rule or the switch: a change of one of those inside the window still
+reaches the prompt, the stored input and the run's history (limit L8). The deadline bounds the age of the gate's
+reread at the use; it does not close the window. An evidence value names no task, so the turn trusts its host
+caller that the items were gathered under the lease it passes (limit L21).
+
+## Replay
+
+A replay is `Kernel::rebuild_prompt` over the run's request entry. It reads the record store and the blob store
+and asks no provider, so a prompt rebuilt with the provider unavailable or the host's switch off equals the prompt
+that was sent. A stored turn names no source, key or revision for its evidence, and nothing records where the
+caller's bytes end (limit L20).
