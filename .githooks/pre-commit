@@ -8,13 +8,13 @@ l=$(git -c core.quotePath=false diff --cached --raw --no-abbrev --no-renames --d
   while IFS='	' read -r h p; do
     case $(printf '%s' "${p%\"}" | tr A-Z a-z) in *.py | *.pyi | *.pyw | *.ipynb)
       printf '%s: a Python file by its name\n' "$p" >&2; s=1; continue ;; esac
-    set -- $h
-    f=$(git cat-file blob "$4" 2>/dev/null | head -c 256 | head -n 1 | tr 'A-Z\000' 'a-z_')
+    set -- $h; [ "$2" = 160000 ] && continue
+    f=$(exec 3>&1; line=$({ git cat-file blob "$4"; printf '%s:' "$?" >&3; } | head -c 256 | head -n 1 | tr 'A-Z\000' 'a-z_'); printf '%s' "$line")
+    case $f in 0:*|141:*) f=${f#*:} ;; *) printf '%s: cannot read staged blob\n' "$p" >&2; s=1; continue ;; esac
     case $f in '#!'*) set -- ${f#??} ;; *) continue ;; esac
     [ "${1##*/}" = env ] || set -- "$1"
     for a in "$@"; do
       case ${a##*/} in python*) printf '%s: a Python file by its first line\n' "$p" >&2; s=1; break ;; esac
     done
-  done
-  exit $s
+  done; exit $s
 }
