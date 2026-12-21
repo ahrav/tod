@@ -253,8 +253,8 @@ fn a_row_that_moves_between_the_gate_read_and_the_row_read_is_read_again() {
     assert_eq!(now.1, kept.1 + 1, "the hook moved the row once");
     assert_eq!(result, Ok(whole(vec![record_item(&now, &text)], false)));
     assert_eq!(
-        found(&world)[0].version,
-        now.1,
+        (found(&world)[0].version, found(&world)[0].text.as_str()),
+        (now.1, text.as_str()),
         "the candidate holds the moved row"
     );
 }
