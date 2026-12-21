@@ -215,7 +215,14 @@ device's log, and a power loss then loses an accepted delivery.
   path that already runs its statement; `append` runs its `COMMIT` through `execute_batch`, as
   `Transaction::commit` does. No changed line reads `cfg(test)`, no library is preloaded and no dependency is
   added. The authorizer recorder `levels` holds the cases of another code; the crate holds no helper of the name
-  `denying`.
+  `denying`. By the rule of `408-the-three-stores-keep-their-statements-compiled.md` each of the three texts, a
+  transaction statement and two pragmas, stays compiled at each use, as the default branch compiles it, and on
+  the tree that holds the default branch at `9a3d1ce3` a spool handle keeps that entry's 6 texts (the range read
+  of a source, the two inserts of an append, the batch read, and the update and the delete of an
+  acknowledgement), which the landed cases
+  `the_kept_statements_of_an_adopted_spool_run_with_no_compile_past_their_first_use` and
+  `the_kept_statements_of_an_opened_spool_run_with_no_compile_past_their_first_use` each print as "the trace
+  showed 6 data texts" there as on the default branch: the remedy adds none.
 - *Entry 161.* `copy` goes on dropping the answer of a failed threshold checkpoint in every case but one:
   `lowered` stands and the error's primary code is the engine's I/O error. The table "What it replaces and
   narrows" names each landed sentence that this condition narrows; no line of their files changes.
