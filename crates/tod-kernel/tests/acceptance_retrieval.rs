@@ -4701,9 +4701,15 @@ fn recovery_and_rollback_body(defect: bool) {
         assert_eq!(delivered, Ok(confirmed), "the copy is delivered");
     }
     assert_eq!(
-        effects(&world),
-        (1, 1, 1),
-        "{DOCUMENT}: row 5: one operation row, one deliver call and one held write"
+        world.rig.ports.destination().writes(&tracker()).len(),
+        1,
+        "{DOCUMENT}: row 5: one held write"
+    );
+    let (rows, delivered, _) = effects(&world);
+    assert_eq!(
+        (rows, delivered),
+        (1, 1),
+        "row 5: one operation row and one deliver call"
     );
     let behind = (&further, &*further_retriever);
     let gather = |row: &str| gather_behind_restart(&world, behind, &query, row);
@@ -4854,9 +4860,15 @@ fn recovery_and_rollback_body(defect: bool) {
         &r1, &again, &r2, &r3, &r4, &off, &r6, &r7, &back, &r8, &r9, &recorded,
     ];
     assert_eq!(
-        effects(&world),
-        (1, 1, 1),
-        "{DOCUMENT}: the end: one operation row, one deliver call and one held write"
+        world.rig.ports.destination().writes(&tracker()).len(),
+        1,
+        "{DOCUMENT}: the end: one held write"
+    );
+    let (rows, delivered, _) = effects(&world);
+    assert_eq!(
+        (rows, delivered),
+        (1, 1),
+        "the end: one operation row and one deliver call"
     );
     assert!(
         distinct(&ids(&world)),
