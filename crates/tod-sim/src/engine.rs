@@ -43,7 +43,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, grounds,
-    opens, registration,
+    opens, registration, woke,
 };
 use crate::world::World;
 
@@ -1226,6 +1226,9 @@ impl Run {
         let (_, mut tally) = point_tally(&point);
         if let Some(mark) = &rules.admitted {
             tally = tally.join(admitted(mark, &after));
+        }
+        if let Some(before) = before.as_deref() {
+            tally = tally.join(woke(before, &after));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
