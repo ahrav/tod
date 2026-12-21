@@ -364,7 +364,9 @@ its bytes.
   the two. The case
   `an_older_spool_main_file_laid_beside_the_log_of_a_newer_life_and_then_a_start` of `crates/tod/tests/serve.rs`
   lays that shape on a spool whose three changed pages all stand in the log: the start comes up `healthy`, the
-  spool reads the newer life's positions and each delivery has one event.
+  spool reads the newer life's positions and each delivery has one event. Here nothing is lost. No case builds a
+  spool whose tables span more pages than the log's frames hold; there the start either refuses by its read of
+  the positions or passes over a mix of two lives.
 - A deployment with a producer in a process of its own opens every handle in the shared mode and pays the sync
   of each acknowledgement. It gets a ticket of its own when it enters the design.
 
@@ -403,6 +405,18 @@ file in the process join through the entry; each connection of such an entry kee
 lowers behind a synced commit of its handle. `Lock` says what `admit_as` does with the directory handle it is
 given: `Shared` turns its lock shared and the connection keeps it, `Kept` leaves the lock as taken with the
 connection, and `Sole` gives the handle to the entry.
+
+*A trace of three cases.* One run each of three cases of `unsynced.rs` on the builder's host, under `strace -f
+-y -s 0 -e trace=fdatasync,fsync,pwrite64`, of the crate's unit-test binary with SHA-256
+`eb9795ea8a957a69d545e25024e55020808d34e93bfc916e69b9bea60bc6f22a`. In the shared handle's case each of the two
+advancing acknowledgements reads three frames written to the log and one sync of the log behind them, as each of
+the three appends does, and the last close reads a sync of the log, three pages written to the main file and
+that file's sync. In the case of the statements' order, on a handle of the sole mode, the first acknowledgement
+reads three frames and one sync, the second three frames and no sync ahead of the append's frames and their sync,
+and the third three frames and no sync ahead of the threshold checkpoint's sync of the log. In the case of a
+kernel's handle beside a producer's, both of the sole mode, each of the producer's four appends and the kernel's
+first acknowledgement read one sync, the kernel's next two acknowledgements read six frames and no sync, and the
+close of both handles reads no sync and no write. A trace of the burst bench at the head is pending.
 
 *Lines.* The mode changes 103 lines of `crates/tod-intake-spool/src/lib.rs` and 14 lines of the three files of
 `crates/tod`, 117 under the stop of 220 that the lead set. Against the default branch at `9a3d1ce3` `lib.rs` reads
