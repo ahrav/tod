@@ -17,13 +17,13 @@ use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, KernelError};
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
-use crate::ports::{Verb, hold};
+use crate::ports::{Found, Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    sized, step_verb,
+    found, settled, sized, step_verb,
 };
 use crate::slot::{Attempt, SlotContext};
 
@@ -601,6 +601,9 @@ impl Run {
                     let answer = fenced(ctx, verb, |kernel, lease| {
                         kernel.request_effect(lease, effect)
                     });
+                    if matches!(answer, Some(Ok(_))) {
+                        found(ctx, Found::Sent)?;
+                    }
                     answer.map(|answer| answer.map(|_| ()))
                 }
             };
@@ -667,6 +670,7 @@ impl Run {
                 kernel.dispatch(lease, operation)
             });
             hold(&self.sending, SENDING).remove(&operation);
+            settled(ctx, sent.as_ref())?;
             let error = sent.and_then(Result::err);
             if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
                 ctx.count(witness::SEND_DENIED);

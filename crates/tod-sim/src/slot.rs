@@ -8,14 +8,14 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, EventId, EventStatus, EvidenceRef, Key, Link, Origin,
-    Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WaitState,
-    WorkerId,
+    ClaimState, CompartmentId, CorrelationId, EventId, EventStatus, EvidenceRef, FencingToken, Key,
+    Link, Operation, OperationState, Origin, Scope, ScopeId, Serves, SourceId, Task, TaskId,
+    TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -323,6 +323,10 @@ impl SlotContext {
 
     pub fn window(&self, stage: Stage) -> Option<Window> {
         self.shared.engine.window(self.slot, stage)
+    }
+
+    pub fn found(&self) -> Option<Option<Found>> {
+        self.shared.engine.found(self.slot)
     }
 }
 
@@ -776,6 +780,40 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
         }
     }
     tally
+}
+
+fn fenced(held: &Task, token: FencingToken) -> bool {
+    let granted = (1..u64::MAX).contains(&token.get());
+    held.fencing_token == token && granted && held.lease_holder.is_some() && held.is_well_formed()
+}
+
+/// `found` reports the outcome that `view` records for `verb` when `task` passes the fence check for `token`.
+#[must_use]
+pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Found> {
+    use OperationState::{Confirmed, Failed, Intended, Unknown};
+    let held = view.task(task)?;
+    if !fenced(held, token) {
+        return None;
+    }
+    match verb {
+        Verb::RequestEffect(to) => {
+            let sent = |stored: &Operation| {
+                stored.task == task && stored.destination == *to && stored.state != Intended
+            };
+            view.operations().any(sent).then_some(Found::Sent)
+        }
+        Verb::RegisterWait(id) => {
+            let stored = view.wait(*id).filter(|stored| stored.task == task);
+            stored.map(|stored| Found::Stored(stored.state))
+        }
+        Verb::Dispatch(id) => {
+            let own =
+                |stored: &&Operation| stored.task == task && stored.compartment == held.compartment;
+            let state = view.operation(*id).filter(own)?.state;
+            matches!(state, Confirmed | Failed | Unknown).then_some(Found::Settled(state))
+        }
+        _ => None,
+    }
 }
 
 fn settles(

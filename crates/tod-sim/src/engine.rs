@@ -33,8 +33,8 @@ use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
+    Reading, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -42,8 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, grounds,
-    opens, registration, woke,
+    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, found,
+    grounds, opens, registration, woke,
 };
 use crate::world::World;
 
@@ -153,6 +153,15 @@ impl Acks {
     }
 }
 
+struct Sought {
+    task: TaskId,
+    token: FencingToken,
+    verb: Verb,
+    last: Option<Found>,
+    fresh: Option<Found>,
+    reads: Vec<Reading>,
+}
+
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
 struct StaleWatch {
     holder: SlotId,
@@ -205,6 +214,10 @@ struct Core {
     /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a bind, a dispatch or a
     /// finishing step then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
+    sought: BTreeMap<SlotId, Sought>,
+    /// `last_version` records the store's maximum version sampled after `judge` builds the snapshot stored in
+    /// `last`.
+    last_version: u64,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -486,6 +499,8 @@ fn launch(
         paths: Paths::default(),
         lost_send: None,
         windows: BTreeMap::new(),
+        sought: BTreeMap::new(),
+        last_version: 0,
         granted: None,
         lost_answer: None,
         stale: None,
@@ -1188,10 +1203,15 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
+        let version = self.world.host().record_store().max_version();
         let (before, ordinal, paths, mut open) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
+            core.last_version = version;
+            for sought in core.sought.values_mut() {
+                sought.last = found(&after, sought.task, sought.token, &sought.verb);
+            }
             let open = std::mem::take(&mut core.windows);
             (before, core.snapshots, core.paths.clone(), open)
         };
@@ -1420,6 +1440,25 @@ impl Engine for Run {
         Some(held.window)
     }
 
+    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+        let mut core = self.core();
+        if !core.flights.contains_key(&slot) {
+            return;
+        }
+        let Some(sought) = core.sought.get_mut(&slot) else {
+            return;
+        };
+        let reading = read();
+        if !sought.reads.contains(&reading) {
+            sought.fresh = sought.last;
+            sought.reads.push(reading);
+        }
+    }
+
+    fn found(&self, slot: SlotId) -> Option<Option<Found>> {
+        self.core().sought.get(&slot).map(|sought| sought.fresh)
+    }
+
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
         if self.fail_at_bound() {
             return Grant::Crash;
@@ -1596,6 +1635,9 @@ impl Engine for Run {
         let applied = call.method == Method::Commit && *outcome == Outcome::Done;
         let acked = call.method == Method::Ack && *outcome == Outcome::Done;
         let changed = applied || acked || call.method == Method::Deliver;
+        if applied || matches!(call.method, Method::Deliver | Method::Lookup) {
+            self.core().sought.remove(&slot);
+        }
         let puts: &[Key] = match &call.keys {
             Keys::Puts(puts) => puts,
             _ => &[],
@@ -1896,10 +1938,36 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        let seeks = matches!(
+            verb,
+            Verb::RequestEffect(_) | Verb::RegisterWait(_) | Verb::Dispatch(_)
+        );
+        let sought = lease.filter(|_| seeks && self.oracle == Oracle::On);
+        let sought = sought.map(|lease| {
+            let version = self.world.host().record_store().max_version();
+            let held = {
+                let core = self.core();
+                core.last.clone().filter(|_| core.last_version == version)
+            };
+            let state = held.unwrap_or_else(|| Arc::new(self.world.snapshot()));
+            let last = found(&state, lease.task, lease.token, verb);
+            Sought {
+                task: lease.task,
+                token: lease.token,
+                verb: verb.clone(),
+                last,
+                fresh: last,
+                reads: Vec::new(),
+            }
+        });
         let mut core = self.core();
         core.windows.remove(&slot);
         if !held.is_empty() {
             core.windows.insert(slot, held);
+        }
+        core.sought.remove(&slot);
+        if let Some(sought) = sought {
+            core.sought.insert(slot, sought);
         }
         let flight = Flight {
             mark: Mark {
