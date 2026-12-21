@@ -4,17 +4,19 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::identity::Identity;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, Binding, BindingId, Candidate, Content, Entry, FindAnswer,
-    FindRequest, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey, Offer, Provenance,
-    ReadAnswer, ReadRequest, Refusal, Reply, Retrieval, Revision, Served, SourceName, VERSION,
+    FindRequest, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey, Offer, Operation,
+    Provenance, ReadAnswer, ReadRequest, Refusal, Reply, Retrieval, Revision, Served, SourceName,
+    VERSION,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -57,6 +59,8 @@ pub enum Twist {
     OtherVersion,
     Refuse(Refusal),
     RejectFind,
+    ReadOnly,
+    NoSource,
     FindVersion,
     AddHit(Hit),
     Twice,
@@ -99,8 +103,10 @@ impl Wrapper {
         let mut held = locked(&self.held);
         let on = |twist: &Twist| match twist {
             Twist::EarlierBind
+            | Twist::NoSource
             | Twist::OtherIdentity(_)
             | Twist::OtherVersion
+            | Twist::ReadOnly
             | Twist::Refuse(_) => "bind",
             Twist::RejectRead | Twist::Serve(_) | Twist::OldView(_) => "read",
             _ => "find",
@@ -139,6 +145,19 @@ impl Retrieval for Wrapper {
             Twist::OtherIdentity(other) => Some(BindAnswer::Bound(offer(request, *other, VERSION))),
             Twist::OtherVersion => Some(BindAnswer::Bound(offer(request, request.identity, 2))),
             Twist::Refuse(refusal) => Some(BindAnswer::Refused(refusal.clone())),
+            Twist::ReadOnly => {
+                let id = BindingId::new("b-read").unwrap();
+                let read = BTreeSet::from([Operation::Read]);
+                let ends = request.call.deadline;
+                let offer = Offer::new(request, id, VERSION, &request.sources, &read, ends);
+                Some(BindAnswer::Bound(offer.unwrap()))
+            }
+            Twist::NoSource => {
+                let id = BindingId::new("b-none").unwrap();
+                let (none, ends) = (BTreeSet::new(), request.call.deadline);
+                let offer = Offer::new(request, id, VERSION, &none, &request.operations, ends);
+                Some(BindAnswer::Bound(offer.unwrap()))
+            }
             twist => unreachable!("{twist:?} twists a Find"),
         };
         locked(&self.held).fired.push(twist);
@@ -230,6 +249,8 @@ impl Retrieval for Wrapper {
 
 pub const TOKEN: &str = "qzvkt";
 
+pub const DEADLINE_MS: u64 = 10_000;
+
 thread_local! {
     static TEXTS: std::cell::RefCell<BTreeMap<(String, MemoryKey, Revision), String>> =
         std::cell::RefCell::default();
@@ -274,6 +295,7 @@ pub struct World {
     pub store: Arc<Hooked>,
     pub blobs: Arc<Blobs>,
     pub kernel: Kernel,
+    pub clock: Arc<InMemoryClock>,
     pub other: Arc<Kernel>,
     pub provider: Arc<InMemoryRetrieval>,
     pub wrapper: Arc<Wrapper>,
@@ -316,6 +338,8 @@ impl World {
             let puts = commit.puts().iter().map(|put| put.record().clone());
             locked(&log).extend(puts);
         });
+        let clock = Arc::new(InMemoryClock::new(rig.at()));
+        ports.clock = clock.clone();
         let kernel = Kernel::new(ports.clone(), WorkerId::mint(rig.at(), rig.draw()).unwrap());
         let other = Arc::new(rig.other_worker());
         let lease = rig.leased_task("task-1");
@@ -330,6 +354,7 @@ impl World {
             store,
             blobs,
             kernel,
+            clock,
             other,
             provider,
             wrapper,
@@ -357,7 +382,7 @@ impl World {
 
     pub fn query(&self, sources: &[&str]) -> GatherQuery {
         let sources = sources.iter().map(|source| name(source)).collect();
-        GatherQuery::new(TOKEN, 8, 10_000, sources, None, None).unwrap()
+        GatherQuery::new(TOKEN, 8, DEADLINE_MS, sources, None, None).unwrap()
     }
 
     pub fn record(&self, source: &str, key: &str, text: &str) -> (MemoryKey, Revision) {
@@ -399,19 +424,80 @@ fn word(logged: &Logged) -> &'static str {
     }
 }
 
+#[track_caller]
+fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
+    for old in before
+        .iter()
+        .filter(|row| matches!(row.record(), Record::TraceEntry(_)))
+    {
+        assert!(
+            after.contains(old),
+            "the call preserves each old trace and its version: {old:?}"
+        );
+    }
+    after
+        .iter()
+        .filter_map(|row| match row.record() {
+            Record::TraceEntry(entry) if !before.contains(row) => Some(entry.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn old_trace() -> Versioned {
+    let world = World::new();
+    snapshot(world.rig.observer())
+        .into_iter()
+        .find(|row| matches!(row.record(), Record::TraceEntry(_)))
+        .expect("an existing trace")
+}
+
+#[test]
+#[should_panic(expected = "the call preserves each old trace and its version")]
+fn snapshot_comparison_rejects_a_missing_old_trace() {
+    added_traces(&[old_trace()], &[]);
+}
+
+#[test]
+#[should_panic(expected = "the call preserves each old trace and its version")]
+fn snapshot_comparison_rejects_a_changed_trace_version() {
+    let old = old_trace();
+    let rewritten = Versioned::new(old.record().clone(), old.version() + 1);
+    added_traces(&[old], &[rewritten]);
+}
+
 impl World {
-    pub fn on_call(&self, operation: &'static str, step: impl FnOnce() + Send + 'static) {
+    /// `on_call` runs `step` once, inside the first call of `operation`, and counts that run.
+    pub fn on_call(
+        &self,
+        operation: &'static str,
+        step: impl FnOnce() + Send + 'static,
+    ) -> Arc<AtomicUsize> {
         let provider = Arc::downgrade(&self.provider);
         let step = Mutex::new(Some(step));
+        let count = Arc::new(AtomicUsize::new(0));
+        let runs = count.clone();
         let ran = move || {
             let last = provider.upgrade().and_then(|held| held.requests().pop());
             if last.as_ref().map(word) == Some(operation)
                 && let Some(step) = locked(&step).take()
             {
                 step();
+                runs.fetch_add(1, Ordering::SeqCst);
             }
         };
         self.provider.on_call(Box::new(ran));
+        count
+    }
+
+    /// `peer` lets `call_as` compare the store against a snapshot taken after `step` returns.
+    pub fn peer(&self, step: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+        let (start, hand) = (self.start(), self.hand());
+        move || {
+            start();
+            step();
+            hand();
+        }
     }
 
     pub fn take_lease(&self) -> impl FnOnce() + Send + 'static {
@@ -505,13 +591,7 @@ impl World {
             (models, sends),
             "{rule}"
         );
-        let mut entries = self.rig.trace_entries();
-        let old = |entry: &TraceEntry| {
-            let at =
-                |row: &Versioned| matches!(row.record(), Record::TraceEntry(held) if held == entry);
-            before.iter().any(at)
-        };
-        entries.retain(|entry| !old(entry));
+        let entries = added_traces(&before, &after);
         let partial = matches!(result, Ok(Gathered::Partial { .. }));
         assert_eq!(
             entries.len(),
@@ -519,7 +599,7 @@ impl World {
             "one gap entry for each Partial"
         );
         let puts = locked(&self.blobs.puts)[from..].to_vec();
-        if result.is_ok() {
+        if !self.blobs.refusing.load(Ordering::SeqCst) {
             assert_eq!(
                 puts.len(),
                 entries.len(),

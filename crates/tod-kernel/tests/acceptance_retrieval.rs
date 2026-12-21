@@ -948,8 +948,8 @@ fn every_read_is_preceded_by_the_lease_the_switch_the_identity_and_the_home_rule
             Record::Scope(rig.scope_record(rig.scope, Some(other), &[rig.scope])),
         );
         match row {
-            0 => world.on_call("find", narrow),
-            1 => world.on_call("find", moved),
+            0 => drop(world.on_call("find", narrow)),
+            1 => drop(world.on_call("find", moved)),
             _ => changed_at_first_read(&world, narrow),
         }
         let (result, _) = hooked(&world, &world.on(), &world.query(&["memo"]));
@@ -2065,8 +2065,8 @@ fn learned(form: u8, with: bool, control: bool) -> (Learned, Vec<CorrelationId>)
     let query = GatherQuery::new(TOKEN, 8, 10_000, sources, session, Some(cast1.subject)).unwrap();
     let clock = first.rig.worker_store();
     match form {
-        2 => first.on_call("find", move || clock.advance(10_001)),
-        3 => first.on_call("bind", move || clock.advance(10_001)),
+        2 => drop(first.on_call("find", move || clock.advance(10_001))),
+        3 => drop(first.on_call("bind", move || clock.advance(10_001))),
         _ => {}
     }
     let theirs = gather_as(&first, &tod(&first), &cast1.t1, &query).unwrap();
