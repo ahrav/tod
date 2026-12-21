@@ -142,9 +142,10 @@ mod conformance {
     mod connector {
         use super::refuses;
         use tod_core::ports::connector::{
-            Answer, Connector, Cover, Freshness, InMemoryConnector, Read, Stage, conformance,
+            Answer, Connector, Cover, Freshness, InMemoryConnector, Read, Revision, Stage, Window,
+            conformance,
         };
-        use tod_core::records::ConnectorName;
+        use tod_core::records::{ConnectorName, Timestamp};
         use tod_core::retention::Content;
 
         struct Wrong<F> {
@@ -293,6 +294,83 @@ mod conformance {
                     empty(&answer, read)
                 } else {
                     answer
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_an_empty_whole_answer_without_its_window() {
+            let rule = "a window that holds nothing reads whole with content of no byte";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let nothing = answer.content().is_some_and(Content::is_empty);
+                match answer.cover() {
+                    Cover::Whole(freshness) if nothing => {
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (revision, content) =
+                            (answer.revision().cloned(), Content::new(Vec::new()));
+                        Answer::whole(reference, observed, freshness, None, revision, content)
+                    }
+                    Cover::Whole(_) | Cover::Part(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_read_one_millisecond_past_the_window_asked() {
+            let rule = "a read of a window holds the points inside it alone, in time order";
+            suite_over(rule, |inner, read| {
+                let Some(asked) = read.window else {
+                    return inner.read(read);
+                };
+                let to = Timestamp::from_millis(asked.to().as_millis() + 1);
+                let (resource, window) = (read.resource.clone(), Window::new(asked.from(), to));
+                let answer = inner.read(&Read { resource, window });
+                match answer.cover() {
+                    Cover::Whole(freshness) => {
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (window, revision) = (Some(asked), answer.revision().cloned());
+                        let content = answer.content().cloned().expect("a whole holds a content");
+                        Answer::whole(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Part(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_that_states_a_window_outside_the_one_asked() {
+            let rule = "a source in part answers part with a stated window inside the one asked";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Part(freshness) => {
+                        let stated = answer.window().expect("a part of a window states a window");
+                        let from = Timestamp::from_millis(stated.from().as_millis() - 1);
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (window, revision) =
+                            (Window::new(from, stated.to()), answer.revision().cloned());
+                        let content = answer.content().cloned().expect("a part holds a content");
+                        Answer::part(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => answer,
+                }
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_revision_that_holds_the_token() {
+            let rule = "no reference and no stated revision holds the suite's token";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                match answer.cover() {
+                    Cover::Whole(freshness) => {
+                        let (reference, observed) = (answer.reference().clone(), answer.observed());
+                        let (window, revision) = (answer.window(), Revision::new("canary1z").ok());
+                        let content = answer.content().cloned().expect("a whole holds a content");
+                        Answer::whole(reference, observed, freshness, window, revision, content)
+                    }
+                    Cover::Part(_) | Cover::Denied | Cover::Unavailable => answer,
                 }
             });
         }
