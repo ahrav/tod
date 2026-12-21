@@ -122,7 +122,7 @@ pub const POINTS: [Point; 13] = [
     Point {
         connection: TELEMETRY,
         resource: SERVICE,
-        at: hm(10, 30),
+        at: hm(10, 35),
         held: hm(10, 38),
         bytes: b"dependency timeouts tel-w4; ",
     },
@@ -421,7 +421,7 @@ impl World {
     }
 
     /// `clock` sets each connector's clock to `script` and both stores' clocks `STORE_AHEAD` above it, and holds
-    /// each point whose `held` time lies before `script` and after the last call's time.
+    /// each point whose `held` time falls in the half-open interval `[last call's time, script)`.
     pub fn clock(&self, script: u64) {
         let mut held = locked(&self.held);
         for point in POINTS

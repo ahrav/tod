@@ -97,6 +97,7 @@ pub struct Kept {
     pub note: NoteId,
     pub reference: Locator,
     pub observed: Timestamp,
+    /// `window` records the stored answer's stated bounds.
     pub window: Option<Window>,
     pub revision: Option<Revision>,
     bytes: Vec<u8>,
@@ -115,12 +116,15 @@ impl fmt::Debug for Kept {
 pub struct Need {
     pub connection: ConnectionId,
     pub read: Read,
+    /// The usable window of a kept answer ends at the earlier of its end time and
+    /// `observed.as_millis().saturating_sub(allowance_ms)` milliseconds.
     pub allowance_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reuse {
     Fresh,
+    /// `Reuse::Shared` enables sharing only when `registered.retention() == Retention::Durable`.
     Shared,
 }
 
@@ -140,14 +144,16 @@ enum Unchecked {
     Withheld,
 }
 
-const WORDS: [&str; 6] = [
-    "part",
-    "stale",
-    "denied",
-    "unavailable",
-    "refused",
-    "withheld",
-];
+const fn word(unchecked: Unchecked) -> &'static str {
+    match unchecked {
+        Unchecked::Part => "part",
+        Unchecked::Stale => "stale",
+        Unchecked::Denied => "denied",
+        Unchecked::Unavailable => "unavailable",
+        Unchecked::Refused => "refused",
+        Unchecked::Withheld => "withheld",
+    }
+}
 
 #[derive(Default)]
 struct Consult {
@@ -160,37 +166,42 @@ struct Consult {
 }
 
 impl Consult {
-    fn reuse(&mut self, walked: Vec<Option<Kept>>, need: &Need) -> Vec<Option<Window>> {
-        let newest = walked.iter().rev().flatten().next();
-        self.newest = newest.and_then(|kept| Some((kept.note, kept.revision.clone()?)));
+    fn reuse(&mut self, walked: Vec<Kept>, need: &Need) -> Vec<Option<Window>> {
+        self.newest = walked
+            .last()
+            .and_then(|kept| Some((kept.note, kept.revision.clone()?)));
         let (taken, missing) = cover(need.read.window, need.allowance_ms, &walked);
-        for (parts, kept) in taken.into_iter().zip(walked) {
-            let (Some(first), Some(kept)) = (parts.first(), kept) else {
-                continue;
-            };
-            let note = kept.note;
-            self.reused.extend(parts.iter().map(|part| (note, *part)));
-            self.readings.push((start(*first), Reading::Reused(kept)));
+        for (parts, kept) in taken
+            .into_iter()
+            .zip(walked)
+            .filter(|(parts, _)| !parts.is_empty())
+        {
+            self.reused
+                .extend(parts.iter().map(|part| (kept.note, *part)));
+            self.readings.push((start(parts[0]), Reading::Reused(kept)));
         }
         self.reused.sort_by_key(|(_, part)| start(*part));
         missing
     }
 
-    fn call(&mut self, reading: Reading, part: Option<Window>) {
-        if let Reading::Answered { held, kept, .. } = &reading {
-            let words = words(held);
-            if let Some((note, revision)) = &self.newest
-                && !words.contains(&Unchecked::Stale)
-                && held.revision().is_some_and(|stated| stated != revision)
-            {
-                self.changed = Some(*note);
+    fn call(&mut self, reading: Reading, part: Option<Window>) -> Result<(), KernelError> {
+        match &reading {
+            Reading::Answered { held, kept, .. } => {
+                let words = words(held);
+                if let Some((note, revision)) = &self.newest
+                    && !words.contains(&Unchecked::Stale)
+                    && held.revision().is_some_and(|stated| stated != revision)
+                {
+                    self.changed = Some(*note);
+                }
+                self.read.push((*kept, part));
+                self.unchecked.extend(words);
             }
-            self.read.push((*kept, part));
-            self.unchecked.extend(words);
-        } else {
-            self.unchecked.push(Unchecked::Refused);
+            Reading::Refused(_) => self.unchecked.push(Unchecked::Refused),
+            Reading::Reused(_) => return Err(KernelError::Unavailable),
         }
         self.readings.push((start(part), reading));
+        Ok(())
     }
 
     fn finish(mut self, connection: &ConnectionId) -> (Vec<Reading>, Vec<u8>) {
@@ -206,8 +217,8 @@ impl Consult {
         if let Some(note) = self.changed {
             text += &format!("changed {name} {note}\n");
         }
-        for word in self.unchecked {
-            text += &format!("unchecked {name} {}\n", WORDS[word as usize]);
+        for unchecked in self.unchecked {
+            text += &format!("unchecked {name} {}\n", word(unchecked));
         }
         self.readings.sort_by_key(|(from, _)| *from);
         let readings = self.readings.into_iter().map(|(_, reading)| reading);
@@ -216,6 +227,11 @@ impl Consult {
 }
 
 impl Kernel {
+    /// # Errors
+    ///
+    /// If `task.exposed` is false, `consult_connector` returns `Err(KernelError::Unavailable)` before
+    /// `admitted_entry`. Blob validation reports `TraceError::MissingPart(index)` for an absent blob and
+    /// `TraceError::PartMismatch(index)` for a hash mismatch.
     pub fn consult_connector(
         &self,
         connectors: &Connectors,
@@ -230,7 +246,7 @@ impl Kernel {
         }
         let mut consult = Consult::default();
         match self.admitted_entry(connectors, task.id, &need.connection)? {
-            Err(refusal) => consult.call(Reading::Refused(refusal), None),
+            Err(refusal) => consult.call(Reading::Refused(refusal), None)?,
             Ok(registered) => {
                 let shared = reuse == Reuse::Shared && registered.retention() == Retention::Durable;
                 let walked = shared.then(|| self.walk_kept(&task, need)).transpose()?;
@@ -240,7 +256,7 @@ impl Kernel {
                     read.window = part;
                     let reading =
                         self.read_connector(connectors, lease, &need.connection, &read)?;
-                    consult.call(reading, part);
+                    consult.call(reading, part)?;
                 }
             }
         }
@@ -255,18 +271,23 @@ impl Kernel {
         })
     }
 
-    fn walk_kept(&self, task: &Task, need: &Need) -> Result<Vec<Option<Kept>>, KernelError> {
+    fn walk_kept(&self, task: &Task, need: &Need) -> Result<Vec<Kept>, KernelError> {
         let mut walked = Vec::new();
+        let cited = [Key::Connection(need.connection.clone())];
         for position in 0..POSITIONS {
             let id = kept_note_id(task.id, &need.connection, &need.read.resource, position);
             let note = match self.read(task.id, &Key::Note(id)) {
-                Ok(Record::Note(note)) => note,
+                Ok(Record::Note(note)) if note.sources == cited => note,
                 Ok(_) => return Err(KernelError::Unavailable),
                 Err(KernelError::Denied(DenialKind::Read)) => break,
                 Err(error) => return Err(error),
             };
             let blob = self.verified_blob(note.compartment, usize::from(position), note.body);
-            walked.push(kept_answer(id, &blob.map_err(kind_only)?));
+            walked.extend(kept_answer(
+                id,
+                &need.read.resource,
+                blob.map_err(kind_only)?,
+            ));
         }
         Ok(walked)
     }
@@ -410,32 +431,31 @@ fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
     [head.as_bytes(), content.unwrap_or_default()].concat()
 }
 
+/// The first vector groups covered parts by index in `walked`.
 type Taken = (Vec<Vec<Option<Window>>>, Vec<Option<Window>>);
 
-fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Option<Kept>]) -> Taken {
+fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Kept]) -> Taken {
     let mut taken = vec![Vec::new(); walked.len()];
     let Some(asked) = asked else {
-        let unwindowed =
-            |kept: &Option<Kept>| kept.as_ref().is_some_and(|kept| kept.window.is_none());
-        let Some(newest) = walked.iter().rposition(unwindowed) else {
+        let Some(newest) = walked.iter().rposition(|kept| kept.window.is_none()) else {
             return (taken, vec![None]);
         };
         taken[newest].push(None);
         return (taken, Vec::new());
     };
     let mut free = vec![(asked.from().as_millis(), asked.to().as_millis())];
-    let stated = walked.iter().enumerate().filter_map(|(position, kept)| {
-        let kept = kept.as_ref()?;
-        Some((position, kept.window?, kept.observed))
-    });
+    let stated = walked
+        .iter()
+        .enumerate()
+        .filter_map(|(position, kept)| Some((position, kept.window?, kept.observed)));
     for (position, window, observed) in stated.rev() {
         let cut = observed.as_millis().saturating_sub(allowance_ms);
         let usable = (window.from().as_millis(), cut.min(window.to().as_millis()));
         let mut left = Vec::new();
         for (from, to) in free {
             let (cut_from, cut_to) = (from.max(usable.0), to.min(usable.1));
-            if cut_from < cut_to {
-                taken[position].push(span(cut_from, cut_to));
+            if let Some(part) = span(cut_from, cut_to) {
+                taken[position].push(Some(part));
                 let sides = [(from, cut_from), (cut_to, to)].into_iter();
                 left.extend(sides.filter(|(from, to)| from < to));
             } else {
@@ -444,8 +464,8 @@ fn cover(asked: Option<Window>, allowance_ms: u64, walked: &[Option<Kept>]) -> T
         }
         free = left;
     }
-    let missing = free.into_iter().map(|(from, to)| span(from, to));
-    (taken, missing.collect())
+    let missing = free.into_iter().filter_map(|(from, to)| span(from, to));
+    (taken, missing.map(Some).collect())
 }
 
 fn span(from: u64, to: u64) -> Option<Window> {
@@ -480,8 +500,8 @@ fn words(held: &HeldAnswer) -> Vec<Unchecked> {
     words
 }
 
-fn kept_answer(note: NoteId, blob: &[u8]) -> Option<Kept> {
-    let mut blob = Blob(blob);
+fn kept_answer(note: NoteId, resource: &Locator, mut stored: Vec<u8>) -> Option<Kept> {
+    let mut blob = Blob(&stored);
     (blob.line("")? == VERSION_LINE && blob.line("")? == "answer").then_some(())?;
     let observed = Timestamp::from_millis(blob.line("observed ")?.parse().ok()?);
     (blob.line("")? == "freshness unstated").then_some(())?;
@@ -490,15 +510,19 @@ fn kept_answer(note: NoteId, blob: &[u8]) -> Option<Kept> {
         Some((from, to)) => Some(span(from.parse().ok()?, to.parse().ok()?)?),
         None => (window == "none").then_some(None)?,
     };
-    let reference = Locator::new(blob.sized("reference ")??).ok()?;
+    let reference = Locator::new(blob.sized("reference ")??)
+        .ok()
+        .filter(|kept| kept == resource)?;
     let revision = blob.sized("revision ")?.map(Revision::new);
+    let head = stored.len() - blob.0.len();
+    stored.drain(..head);
     Some(Kept {
         note,
         reference,
         observed,
         window,
         revision: revision.transpose().ok()?,
-        bytes: blob.0.to_vec(),
+        bytes: stored,
     })
 }
 
@@ -532,7 +556,7 @@ mod tests {
     use tod_core::records::{ConnectionId, Locator, TaskId, Timestamp};
 
     use super::kept_note_id;
-    use super::{Consult, span};
+    use super::{Consult, Kept, Unchecked, cover, span};
 
     #[test]
     fn a_kept_note_id_has_a_known_answer() {
@@ -569,5 +593,44 @@ mod tests {
             changed telemetry 01a3185c5000e181782e0a63196ba75a\n";
         let text = String::from_utf8(payload).expect("a statement is text");
         assert_eq!(text, want, "the statement of the literal example");
+        let consult = Consult {
+            changed: Some(kept),
+            unchecked: vec![Unchecked::Part, Unchecked::Withheld],
+            ..Consult::default()
+        };
+        let (_, payload) = consult.finish(&telemetry);
+        let want = "tod reuse v1\n\
+            changed telemetry 01a3185c5000e181782e0a63196ba75a\n\
+            unchecked telemetry part\n\
+            unchecked telemetry withheld\n";
+        let text = String::from_utf8(payload).expect("a statement is text");
+        assert_eq!(text, want, "changed stands ahead of the unchecked words");
+    }
+
+    #[test]
+    fn a_cut_that_leaves_nothing_takes_no_part() {
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
+        let connection = ConnectionId::new("tracker").expect("a connection id");
+        let reference = Locator::new("deploys\napi").expect("a resource");
+        let note = kept_note_id(task, &connection, &reference, 0);
+        let kept = Kept {
+            note,
+            reference,
+            observed: Timestamp::from_millis(150),
+            window: span(100, 200),
+            revision: None,
+            bytes: Vec::new(),
+        };
+        let asked = span(100, 200);
+        for allowance_ms in [50, 200] {
+            let (taken, missing) = cover(asked, allowance_ms, std::slice::from_ref(&kept));
+            let whole = (vec![Vec::new()], vec![asked]);
+            assert_eq!(
+                (taken, missing),
+                whole,
+                "a cut at or below the window's start leaves the whole question missing"
+            );
+        }
     }
 }

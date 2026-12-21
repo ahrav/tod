@@ -268,14 +268,26 @@ fn fenced_by(guards: &[Guard], task: TaskId) -> bool {
 }
 
 /// The kept notes in the order of their commits, each with its task, connection and resource.
-fn places(outcome: &Outcome) -> Vec<(TaskId, &'static str, &'static str, NoteId)> {
+struct Place {
+    task: TaskId,
+    connection: &'static str,
+    resource: &'static str,
+    note: NoteId,
+}
+
+fn places(outcome: &Outcome) -> Vec<Place> {
     let commits = outcome.world.commits();
     let mut places = Vec::new();
     for (index, played) in outcome.played.iter().enumerate() {
         for asked in &played.asked {
             let ask = &ARRIVALS[index].needs[asked.need];
             for (note, _) in notes_put(&commits[asked.commits.clone()]) {
-                places.push((played.task, ask.connection, ask.resource, note.id));
+                places.push(Place {
+                    task: played.task,
+                    connection: ask.connection,
+                    resource: ask.resource,
+                    note: note.id,
+                });
             }
         }
     }
@@ -283,8 +295,10 @@ fn places(outcome: &Outcome) -> Vec<(TaskId, &'static str, &'static str, NoteId)
 }
 
 fn kept_deploys(outcome: &Outcome) -> Note {
-    let place = places(outcome).into_iter().find(|place| place.1 == DEPLOYS);
-    let id = place.expect("a kept deploys note").3;
+    let place = places(outcome)
+        .into_iter()
+        .find(|place| place.connection == DEPLOYS);
+    let id = place.expect("a kept deploys note").note;
     let Record::Note(note) = outcome.world.rig.row(&Key::Note(id)).into_record() else {
         panic!("a note under {id:?}");
     };
@@ -493,9 +507,9 @@ fn rule_two(outcome: &Outcome, index: usize, ask: &Ask, fields: &[&str]) {
         "rule 2: an earlier fenced commit put the note of {line}"
     );
     let place = (played.task, ask.connection, ask.resource);
-    let named = places(outcome)
-        .into_iter()
-        .any(|kept| (kept.0, kept.1, kept.2) == place && kept.3.to_string() == fields[2]);
+    let named = places(outcome).into_iter().any(|kept| {
+        (kept.task, kept.connection, kept.resource) == place && kept.note.to_string() == fields[2]
+    });
     assert!(
         named,
         "rule 2: the note of {line} was kept for the need's resource"
@@ -519,8 +533,8 @@ fn rule_three(outcome: &Outcome, index: usize, ask: &Ask, note: &str) {
     let observed = ARRIVALS[at.expect("rule 3: the changed note was kept earlier")].at;
     let held = POINTS.iter().any(|point| {
         (point.connection, point.resource) == (ask.connection, ask.resource)
-            && observed < point.held
-            && point.held <= ARRIVALS[index].at
+            && observed <= point.held
+            && point.held < ARRIVALS[index].at
     });
     assert!(
         held,
@@ -781,8 +795,8 @@ fn expected_statement(outcome: &Outcome, index: usize, need: usize) -> String {
     let place = (task, ask.connection, ask.resource);
     let own = places(outcome)
         .into_iter()
-        .filter(|kept| (kept.0, kept.1, kept.2) == place);
-    let own: Vec<String> = own.map(|kept| kept.3.to_string()).collect();
+        .filter(|kept| (kept.task, kept.connection, kept.resource) == place);
+    let own: Vec<String> = own.map(|kept| kept.note.to_string()).collect();
     let mut text = String::from("tod reuse v1\n");
     for template in SHARED_STATEMENT[index][need] {
         let mut words = template.split(' ');
@@ -900,14 +914,24 @@ mod acceptance {
                 .iter()
                 .find(|asked| ARRIVALS[2].needs[asked.need].connection == TELEMETRY);
             let order = &telemetry.expect("a telemetry need").reused;
-            let kept = places(&shared)
-                .into_iter()
-                .filter(|place| (place.0, place.1) == (shared.played[0].task, TELEMETRY));
-            let kept: Vec<NoteId> = kept.map(|place| place.3).collect();
+            let kept = places(&shared).into_iter().filter(|place| {
+                (place.task, place.connection) == (shared.played[0].task, TELEMETRY)
+            });
+            let kept: Vec<NoteId> = kept.map(|place| place.note).collect();
             assert_eq!(
                 order[..],
                 [None, Some(kept[0]), Some(kept[1])],
                 "the new read of 09:15, then the first and the second kept answer"
+            );
+            let second = shared.played[1]
+                .asked
+                .iter()
+                .find(|asked| ARRIVALS[1].needs[asked.need].connection == TELEMETRY);
+            let order = &second.expect("a telemetry need").reused;
+            assert_eq!(
+                order[..],
+                [Some(kept[0]), None],
+                "the first kept answer of 09:30, then the new read of 09:56"
             );
             let prompts = (&shared.played[2].prompt, &fresh.played[2].prompt);
             let ext = (holds(prompts.0, b"tel-ext"), holds(prompts.1, b"tel-ext"));
@@ -916,6 +940,31 @@ mod acceptance {
                 (true, false),
                 "the shared prompt of the third run holds tel-ext and the fresh one lacks it"
             );
+            let notes: Vec<NoteId> = places(&shared)
+                .into_iter()
+                .filter(|place| place.connection == TELEMETRY)
+                .map(|place| place.note)
+                .collect();
+            assert!(!notes.is_empty(), "the shared play keeps telemetry notes");
+            for id in notes {
+                let row = shared.world.rig.row(&Key::Note(id)).into_record();
+                let Record::Note(note) = row else {
+                    panic!("a note under {id:?}");
+                };
+                let blob = shared.world.blob(note.compartment, &note.body);
+                let text = String::from_utf8_lossy(&blob);
+                let observed = text.lines().find_map(|line| line.strip_prefix("observed "));
+                let observed: u64 = observed.expect("an observed line").parse().unwrap();
+                assert!(
+                    ARRIVALS.iter().any(|arrival| arrival.at == observed),
+                    "the stored observation is an arrival's time on the connectors' clock"
+                );
+                let created = note.created_at.as_millis();
+                assert!(
+                    created > observed && created - observed == STORE_AHEAD,
+                    "the note's creation time stands above its observation: {created}, {observed}"
+                );
+            }
         }
 
         #[test]

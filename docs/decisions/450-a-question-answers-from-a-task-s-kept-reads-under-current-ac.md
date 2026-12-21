@@ -37,15 +37,19 @@ the lease, the run, the need and the switch: five arguments beside the receiver,
 3. Under `Reuse::Shared` and a list entry whose `Registered::retention` reads `Durable`, the walk reads the kept note of
    each position from 0 upward through `Kernel::read`. The gate serves a note only where the task's chain reads the
    note's compartment and the cited connection's compartment at that moment. Its one denial value, which it also
-   returns for an absent row, reads as an absent note and ends the walk: positions hold no gap. Every other error of
-   the gate's read ends the question with that error.
+   returns for an absent row, reads as an absent note and ends the walk: positions hold no gap. A served note whose
+   sources are other than the one key of the asked connection ends the question in `KernelError::Unavailable`, as a
+   record of another kind at a note's key does, so every handed note is one whose citation the gate judged. Every
+   other error of the gate's read ends the question with that error.
 4. For each served note the reader takes the blob through the kernel's `verified_blob` with the note's position as the
    index. An absent blob ends the question in `KernelError::Trace(TraceError::MissingPart(position))`, a blob that
    fails its hash in `PartMismatch(position)`, and a failed get in the port's error with its kind alone and an empty
    detail, as the model path returns it. The question then makes no call and writes no statement entry.
 5. The reader reuses a blob only under the version line `tod kept read v1` and the form word `answer`, with every
-   field of version 1 read by its rule. A kept notice, a blob of another version or form word, and a blob whose
-   fields do not read are not reused: the question reads the source for that part as though no note stood there.
+   field of version 1 read by its rule, and only where the stored reference equals the resource asked, byte for byte.
+   A kept notice, a blob of another version or form word, a blob whose fields do not read and a blob whose stored
+   reference differs from the resource asked are not reused: the question reads the source for that part as though no
+   note stood there, and such a blob takes no part in `changed`.
    The reader reads each decimal field by the standard parse of an unsigned integer, which also takes a leading `+`
    or leading zeros that the keep never writes; a blob reaches the reader only by the hash of a note at a kept-read
    id, and the keep is the one writer of such a note.
@@ -72,7 +76,8 @@ A kept answer is a copy of a source's complete answer in the task's own compartm
 - **Its cover** is its stated window cut at its stated observation time less the allowance. Where the cover holds a
   part of the question, that part is reused; where it holds none, the answer stands for nothing and the source is
   read; where it holds part, the rest is read. A kept answer is handed whole, with its own stated window: the host
-  cuts no content, so a handed answer can hold points outside the question.
+  cuts no content, so a handed answer can hold points outside the question, and a kept reading can overlap a new
+  read of the same question beside it. The statement's `reused` lines name the parts the question took.
 - **Never reused:** an answer that is not complete (none is kept), a notice, a transient read (none is kept), a model's
   answer or any conclusion.
 
@@ -215,7 +220,12 @@ the expected table.
 - **L21.** The kept set of one resource in one task is bounded at eight positions. At the bound each later question
   reads its missing part again, a newer read is returned and not kept, and `changed` compares with the kept answer at
   the highest position that the reader accepts. A kept note whose blob is lost ends every later question with
-  `Reuse::Shared` for that task, connection and resource; a question with `Reuse::Fresh` still works.
+  `Reuse::Shared` for that task, connection and resource; a question with `Reuse::Fresh` still works. A shared
+  question at the bound walks and loads the blob of every kept note whether or not one takes a part, so a window past
+  the kept cover pays the walk beside the same call a fresh question makes. A shared question makes one call for each
+  maximal missing part: where a kept window stands strictly inside the asked window, it makes two calls where a fresh
+  question makes one, and keeps a note for each while a position stands free. The shared form makes fewer calls only
+  where the kept cover holds a prefix or a suffix of the question, as in the first case's script.
 - **The run.** The question takes its run from the caller and checks no checkpoint of it, as `Kernel::record_trace`
   copies a context as given; a statement names the run the caller named.
 
