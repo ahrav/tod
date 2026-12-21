@@ -1795,3 +1795,280 @@ fn an_off_state_answers_ahead_of_the_rows_of_the_identity() {
         );
     }
 }
+
+#[test]
+fn a_second_enable_leaves_the_switch_on_and_a_disable_of_an_off_switch_leaves_it_off() {
+    let world = World::new();
+    let query = world.query(&["memo"]);
+    let retriever = world.retriever(true);
+    let off = Ok(lacking(&[("memo", OFF)]));
+    let whole = Ok(Gathered::Whole {
+        items: vec![],
+        more: false,
+    });
+    retriever.disable();
+    assert_eq!(
+        world.call(&retriever, &query).result,
+        off,
+        "a disable of a switch that never stood on"
+    );
+    assert_eq!(world.logged(), Vec::<&str>::new(), "no request leaves");
+    retriever.enable();
+    retriever.enable();
+    assert_eq!(
+        world.call(&retriever, &query).result,
+        whole,
+        "a second enable"
+    );
+    assert_eq!(world.logged(), ["bind", "find"]);
+    retriever.disable();
+    retriever.disable();
+    assert_eq!(
+        world.call(&retriever, &query).result,
+        off,
+        "a second disable"
+    );
+    assert_eq!(
+        world.logged(),
+        ["bind", "find"],
+        "no request leaves behind the second disable"
+    );
+    retriever.enable();
+    assert_eq!(
+        world.call(&retriever, &query).result,
+        whole,
+        "one enable behind two disables"
+    );
+    assert_eq!(world.logged(), ["bind", "find", "bind", "find"]);
+}
+
+#[test]
+fn a_disable_inside_a_call_answers_ahead_of_a_clock_fault() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
+        let world = World::new();
+        let retriever = std::sync::Arc::new(world.on());
+        let (held, store) = (retriever.clone(), world.store.clone());
+        let ran = world.on_call(operation, move || {
+            held.disable();
+            store.fail_next_clock(tod_core::port_error::PortErrorKind::Unavailable);
+        });
+        let query = world.query(&["memo"]);
+        let (entries, puts) = (
+            world.rig.trace_entries().len(),
+            world.blobs.puts.lock().unwrap().len(),
+        );
+        let answer = retriever.gather(&world.kernel, &world.lease, world.run, &query);
+        assert!(
+            matches!(answer, Err(KernelError::Trace(_))),
+            "{operation}: the fault meets the write of the gap entry: {answer:?}"
+        );
+        assert_eq!(ran.load(SeqCst), 1, "the hook ran inside the {operation}");
+        assert_eq!(world.logged(), logged, "{operation}");
+        let payloads = world.blobs.puts.lock().unwrap()[puts..].to_vec();
+        let [(_, payload)] = &payloads[..] else {
+            panic!("{operation}: one payload put: {payloads:?}")
+        };
+        assert_eq!(
+            String::from_utf8_lossy(payload),
+            format!(
+                "retrieval-gap 1\n{}memo unavailable switched-off\n",
+                bind_line(&world)
+            ),
+            "{operation}: the switch answered ahead of the clock"
+        );
+        assert_eq!(
+            world.rig.trace_entries().len(),
+            entries,
+            "{operation}: no entry"
+        );
+    }
+}
+
+#[test]
+fn a_task_moved_under_another_principal_inside_a_call_is_denied() {
+    for (operation, logged) in [("bind", &["bind"][..]), ("find", &["bind", "find"])] {
+        let world = World::new();
+        let rig = &world.rig;
+        let _ = world.record("memo", "key-pzqxv", TOKEN);
+        let child = tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        rig.put(Record::Scope(rig.scope_record(
+            child,
+            Some(rig.scope),
+            &[rig.scope],
+        )));
+        let mut task = rig.task(world.lease.task).0;
+        task.scope = child;
+        let chain = rig.row(&Key::Scope(rig.scope)).version();
+        let moved = support::peer_put(rig, Record::Task(task));
+        world.on_call(operation, world.peer(moved));
+        let retriever = world.on();
+        let query = world.query(&["memo"]);
+        let called = world.call(&retriever, &query);
+        assert_eq!(
+            called.result,
+            Ok(lacking(&[("memo", GapKind::Denied)])),
+            "{operation}: the task row moved and the chain's row stands"
+        );
+        assert_eq!(world.logged(), logged, "{operation}");
+        assert_eq!(
+            called.payloads,
+            [format!(
+                "retrieval-gap 1\n{}memo denied\n",
+                bind_line(&world)
+            )],
+            "{operation}: the bind line names the identity the Bind sent"
+        );
+        assert_eq!(
+            rig.row(&Key::Scope(rig.scope)).version(),
+            chain,
+            "{operation}: the chain's row stands at the version the call read"
+        );
+        let now = world.kernel.identity(world.lease.task).unwrap();
+        assert_eq!(now.workspace(), world.identity.workspace(), "{operation}");
+        assert_ne!(
+            now.principal(),
+            world.identity.principal(),
+            "{operation}: the task stands under another principal"
+        );
+        let theirs = world.record_as(now, "memo", "key-zvxqp", TOKEN);
+        let next = world.call(&retriever, &query).result;
+        let whole = Gathered::Whole {
+            items: vec![item("memo", &theirs)],
+            more: false,
+        };
+        assert_eq!(
+            next,
+            Ok(whole),
+            "{operation}: the next call binds as the principal the task stands under"
+        );
+        assert!(
+            !format!("{:?}{next:?}", called.result).contains("key-pzqxv"),
+            "{operation}: no key of the first principal stands"
+        );
+    }
+}
+
+#[test]
+fn the_identity_is_derived_once_and_once_more_for_a_row_that_moved_as_it_stood() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let chain_reads = |world: &World, sources: &[&str]| {
+        let key = Key::Scope(world.rig.scope);
+        let before = world.store.reads(&key);
+        let called = world.call(&world.on(), &world.query(sources));
+        (called.result, world.store.reads(&key) - before)
+    };
+    let world = World::new();
+    let transient = GapKind::Withheld(Retention::Transient);
+    let (result, derived) = chain_reads(&world, &["temp"]);
+    assert_eq!(
+        result,
+        Ok(lacking(&[("temp", transient)])),
+        "a call that sends no request derives the identity once"
+    );
+    assert!(derived > 0, "the derivation reads the chain's row");
+    let world = World::new();
+    let key = world.record("memo", "key-1", TOKEN);
+    let whole = Ok(Gathered::Whole {
+        items: vec![item("memo", &key)],
+        more: false,
+    });
+    let (result, reads) = chain_reads(&world, &["memo"]);
+    assert_eq!(result, whole, "no row moved");
+    assert_eq!(
+        reads,
+        3 * derived + 2,
+        "one derivation, one read of the chain's row behind the Bind and behind the Find, and one derivation ahead of the Read and behind the Read that gave content"
+    );
+    for operation in ["bind", "find"] {
+        for (task_row, check) in [(true, 1), (false, 2)] {
+            let world = World::new();
+            let rig = &world.rig;
+            let _ = world.record("memo", "key-1", TOKEN);
+            let row = match task_row {
+                true => Record::Task(rig.task(world.lease.task).0),
+                false => rig.row(&Key::Scope(rig.scope)).into_record(),
+            };
+            let at = rig.row(&row.key()).version();
+            let rewrite = support::peer_put(rig, row.clone());
+            let ran = world.on_call(operation, world.peer(rewrite));
+            let (result, reads) = chain_reads(&world, &["memo"]);
+            let row_name = if task_row { "task" } else { "scope" };
+            assert_eq!(
+                result, whole,
+                "{operation}: the {row_name} row rewritten as it stood leaves the identity"
+            );
+            assert_eq!(ran.load(SeqCst), 1, "{operation}: the rewrite ran");
+            assert_eq!(
+                rig.row(&row.key()).version(),
+                at + 1,
+                "{operation}: the {row_name} row moved to its next version"
+            );
+            assert_eq!(
+                reads,
+                4 * derived + check,
+                "{operation}: one more derivation for the {row_name} row that moved, and no other"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reference_only_source_under_a_part_cover_holds_its_part_and_its_withheld_hit() {
+    let world = World::new();
+    let _ = world.record("refs", "key-rqzvx", TOKEN);
+    let _ = world.record("refs", "key-rzqxv", TOKEN);
+    world
+        .provider
+        .fault(world.identity.workspace(), name("refs"), Fault::Part);
+    let called = world.call(&world.on(), &world.query(&["refs"]));
+    let reference = GapKind::Withheld(Retention::ReferenceOnly);
+    assert_eq!(
+        called.result,
+        Ok(lacking(&[("refs", GapKind::Part), ("refs", reference)])),
+        "one source holds each of its two gaps"
+    );
+    let lines = "refs part\nrefs withheld reference-only\n";
+    assert_eq!(
+        called.payloads,
+        [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
+    );
+    assert_eq!(world.logged(), ["bind", "find"]);
+}
+
+#[test]
+fn a_kind_judged_behind_the_bind_stands_on_the_sources_of_the_bind_alone() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (late, kind, words) in [
+        (false, OFF, "unavailable switched-off"),
+        (true, DROPPED, "unavailable dropped"),
+    ] {
+        let world = World::new();
+        let retriever = std::sync::Arc::new(world.on());
+        let (held, clock) = (retriever.clone(), world.rig.worker_store());
+        let ran = world.on_call("bind", move || match late {
+            true => clock.advance(DEADLINE_MS + 1),
+            false => held.disable(),
+        });
+        let called = world.call(&retriever, &world.query(&["memo", "temp", "unlisted"]));
+        let transient = GapKind::Withheld(Retention::Transient);
+        let gaps = [
+            ("memo", kind),
+            ("temp", transient),
+            ("unlisted", GapKind::Rejected),
+        ];
+        assert_eq!(
+            called.result,
+            Ok(lacking(&gaps)),
+            "{words}: a source that the Bind did not name keeps its own gap alone"
+        );
+        assert_eq!(ran.load(SeqCst), 1, "{words}: the hook ran inside the Bind");
+        assert_eq!(world.logged(), ["bind"], "{words}");
+        let lines = format!("memo {words}\ntemp withheld transient\nunlisted rejected\n");
+        assert_eq!(
+            called.payloads,
+            [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))],
+            "{words}"
+        );
+    }
+}

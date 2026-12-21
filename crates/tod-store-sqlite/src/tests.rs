@@ -1487,7 +1487,7 @@ mod adapter {
         Timestamp, Trigger, Wait, WaitState,
     };
 
-    use super::{clock, connect, fresh, remove, subject};
+    use super::{clock, connect, fresh, live, remove, subject};
     use crate::{ErrorClass, FILE_NAME, Phase, SqliteStore};
 
     const AT: u64 = 1_700_000_000_000;
@@ -2998,6 +2998,128 @@ mod adapter {
         assert_eq!(store.fault(), None);
         drop(store);
         remove(&dir);
+    }
+
+    fn header(store: &SqliteStore) -> [i64; 2] {
+        let inner = store.raw();
+        let read = |sql: &str| {
+            live(&inner)
+                .query_row(sql, [], |row| row.get(0))
+                .expect(sql)
+        };
+        [
+            read("PRAGMA main.data_version"),
+            read("PRAGMA main.schema_version"),
+        ]
+    }
+
+    #[test]
+    fn a_handle_compares_the_catalog_at_least_once_in_1_024_commits() {
+        let (dir, store) = store_with("window", subject(1));
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        sql(
+            &dir,
+            "UPDATE meta SET clock_mark = clock_mark + 1 WHERE id = 1",
+        );
+        let conflict = || Err(CommitError::Conflict(subject(1).key()));
+        let guarded = |draw| put(subject(draw)).check(subject(1).key(), Expect::Absent);
+        assert_eq!(store.commit(guarded(3)), conflict(), "the third commit");
+        let before = header(&store);
+        let edit = "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+                    WHERE name = 'record_delivery'; PRAGMA writable_schema = OFF;";
+        live(&store.raw()).execute_batch(edit).expect(edit);
+        assert_eq!(header(&store), before, "the edit moves neither value");
+        for count in 1..1_024 {
+            let (transaction, answer) = match count {
+                256 => (guarded(2 + count), conflict()),
+                512 => (put(subject(1)), conflict()),
+                _ => (put(subject(2 + count)), Ok(())),
+            };
+            assert_eq!(
+                store.commit(transaction),
+                answer,
+                "commit {count} behind the edit"
+            );
+        }
+        let last = store.commit(put(subject(2_000)));
+        assert_eq!(
+            last,
+            Err(CommitError::Unavailable),
+            "commit 1,024 behind the edit"
+        );
+        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A trigger added through the handle's own connection moves the schema version alone, and the next commit
+    /// compares the catalog and quarantines the handle.
+    #[test]
+    fn a_trigger_through_the_handle_s_own_connection_quarantines_the_next_commit() {
+        let (dir, store) = store_with("own-trigger", subject(1));
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        let [data, _] = header(&store);
+        let trigger = "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END;";
+        live(&store.raw()).execute_batch(trigger).expect(trigger);
+        assert_eq!(header(&store)[0], data, "the data version stands");
+        assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
+        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
+    fn a_meta_row_moved_through_the_handle_s_own_connection_quarantines_the_next_commit() {
+        let (dir, store) = store_with("own-meta", subject(1));
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        let before = header(&store);
+        let edit = "UPDATE meta SET layout = layout + 1 WHERE id = 1";
+        live(&store.raw()).execute_batch(edit).expect(edit);
+        assert_eq!(header(&store), before, "the edit moves neither value");
+        assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
+        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
+    fn a_summary_beside_a_peer_s_schema_change_leaves_the_next_commit_s_comparison_in() {
+        let edits = [
+            "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END;",
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+             WHERE name = 'record_delivery';",
+        ];
+        let source = SourceId::new("beside").expect("a valid source");
+        let rows = edits
+            .into_iter()
+            .flat_map(|edit| [(edit, false), (edit, true)]);
+        for (edit, behind) in rows {
+            let (dir, store) = store_with("summary-change", subject(1));
+            assert_eq!(store.commit(put(subject(2))), Ok(()));
+            let summary = || {
+                let found = store.pending_event_summary(&source);
+                found
+                    .map(|found| found.count())
+                    .map_err(|error| error.kind())
+            };
+            assert_eq!(summary(), Ok(0), "{edit}: the summary ahead of the edit");
+            sql(&dir, edit);
+            if behind {
+                assert_eq!(summary(), Ok(0), "{edit}: the summary behind the edit");
+            }
+            assert_eq!(
+                store.commit(put(subject(3))),
+                Err(CommitError::Unavailable),
+                "{edit}, a summary behind the edit: {behind}"
+            );
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Meta, ErrorClass::Other, 0)),
+                "{edit}, a summary behind the edit: {behind}"
+            );
+            drop(store);
+            remove(&dir);
+        }
     }
 
     /// Only a busy start that began nothing leaves the handle usable: a lost race on the log's index, code 15,

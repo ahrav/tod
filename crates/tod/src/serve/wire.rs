@@ -245,14 +245,8 @@ fn open(
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
     let opened = setup::set_up_named(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
     let spool = layout.data().join(SPOOL);
-    let producer_directory =
-        std::fs::File::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    producer_directory
-        .try_lock_shared()
-        .map_err(std::io::Error::from)
-        .map_err(refused(Reason::Spool, spool.display()))?;
-    drop(producer_directory);
-    let producer = IntakeSpool::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
+    let producer =
+        IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?;
     Ok((opened, entropy, producer))
 }

@@ -138,6 +138,22 @@ fn child() {
         let (status, _) = first_host(&dir, &clock, support::done_at_first_wait(), || {});
         std::process::exit(i32::from(status));
     }
+    if let Some(length) = role.strip_prefix("spool host ") {
+        let payload = vec![b'x'; length.parse().expect("a payload's length")];
+        let arrivals = ["a", "b", "c"].map(|id| sized(id, &payload));
+        let at_wait = Layout::new(&dir).expect("the root resolves");
+        let mut waits = 0;
+        let wait: Wait = Box::new(move |_| {
+            waits += 1;
+            if waits > 1 {
+                return Woke::Done;
+            }
+            append(&producer(&at_wait), &arrivals);
+            Woke::Again
+        });
+        let (status, _) = first_host(&dir, &clock, wait, || {});
+        std::process::exit(i32::from(status));
+    }
     let adapter = role.strip_prefix("full disk ");
     let adapter = adapter.unwrap_or_else(|| panic!("{role} is no role of this test binary"));
     let arrivals = match adapter {
@@ -330,6 +346,22 @@ fn first_under(case: &Case, script: &str) -> Ran {
     support::ran(shelled(&[], script, &command), "first host")
 }
 
+fn spool_host(case: &Case, length: usize, script: Option<&str>) -> Ran {
+    let role = format!("spool host {length}");
+    let command = support::rerun("child", &role, case.root(), &LINE);
+    let command = match script {
+        Some(script) => shelled(&[], script, &command),
+        None => command,
+    };
+    support::ran(command, "spool host")
+}
+
+fn spool_log(layout: &Layout) -> u64 {
+    let log = format!("{}-wal", tod_intake_spool::FILE_NAME);
+    let log = fs::metadata(layout.data().join(SPOOL).join(log));
+    log.expect("the spool's log stands").len()
+}
+
 fn files(layout: &Layout) -> Vec<(String, u64)> {
     let mut found = Vec::new();
     support::files_under(layout.data(), &mut found);
@@ -496,20 +528,23 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
     let floor = longest(&layout) + MARGIN;
     let payload = vec![b'x'; payload_len(floor)];
     let arrivals = ["a", "b", "c"].map(|id| sized(id, &payload));
-    let kept = producer(&layout);
-    let before = kept.acked(&support::source()).expect("acked");
-    let issued = append(&kept, &arrivals).expect("a position");
-    let log = layout
-        .data()
-        .join(SPOOL)
-        .join(format!("{}-wal", tod_intake_spool::FILE_NAME));
-    let log = fs::metadata(log).expect("the spool's log stands").len();
-    let script = limited(log);
-    let ran = first_under(&case, &script);
+    let before = producer(&layout).acked(&support::source());
+    let before = before.expect("acked");
+    let issued = Position::new(before.get() + 3).expect("a position");
+    let twin = Case::new("serve-limit-spool-twin");
+    set_up(twin.root(), &clock);
+    let unlimited = spool_host(&twin, payload.len(), None);
+    assert_eq!(unlimited.status.code(), Some(0), "{}", text(&unlimited));
+    let log = spool_log(&twin.layout());
+    twin.finish();
+    let script = limited(log - 4_096);
+    let ran = spool_host(&case, payload.len(), Some(&script));
+    let cut = spool_log(&layout);
     let positions = |spool: &IntakeSpool| {
         let acked = spool.acked(&support::source()).expect("acked");
         (acked, spool.last(&support::source()).expect("last"))
     };
+    let kept = producer(&layout);
     let held = positions(&kept);
     let pending = kept.read(&support::source(), before, arrivals.len() + 1);
     let pending = pending.expect("the pending deliveries");
@@ -519,6 +554,11 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
         sizes(&layout)
     );
     ended_first(&case, &ran, ("spool", "dead"));
+    assert_eq!(
+        cut,
+        ((log - 4_096) / BLOCK + 1) * BLOCK,
+        "the host's write to the spool's log stops at the limit, under the {log} bytes of the twin's log"
+    );
     assert_eq!(
         held,
         (before, issued),

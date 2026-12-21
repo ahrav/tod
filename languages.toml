@@ -27,6 +27,7 @@ names = ["lakefile", "lean-toolchain"]
 [kinds.sh]
 extensions = [".sh"]
 shebangs = ["sh", "bash"]
+names = ["pre-commit"]
 
 [kinds.data]
 extensions = [".toml", ".json", ".jsonl", ".yaml", ".yml", ".md", ".txt", ".lock", ".csv", ".svg", ".png"]

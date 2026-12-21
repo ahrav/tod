@@ -14,7 +14,8 @@ adapters and the fixture refusal:
 cargo nextest run --locked -p tod-core conformance::retrieval::
 ```
 
-`cargo test --locked -p tod-core conformance::retrieval::` runs the same ten cases.
+`cargo test --locked -p tod-core conformance::retrieval::` runs the same ten cases. The workspace test run also
+checks the suite itself, including how it handles invalid answers, repeated revision labels and declined controls.
 
 ## The values
 
@@ -152,18 +153,23 @@ too.
 | `hold_reply` | the factory's hook | the factory moves its reading of the clock past the call's deadline inside the next call, so `accept` gives `Late` |
 | `clear` | the end of faults | lifts every fault and the held reply; lifts no state |
 
+Each fault row has a matching plain call under the same binding and state before the fault. Under `lag_stated`, a
+Read that expects the current revision can serve it even when the lagged view predates it. Such content is not
+marked `Behind`; a hidden or deleted key still reads `Missing`.
+
 The controls name a workspace and a source, and a source control takes the candidates' source `tod` as any other.
 A factory that cannot lay a state panics, and the suite names the step. A factory that cannot lay a fault, a held
 reply or `clear` answers `Declined`; the suite then plays nothing more of that case and returns the declined step and
-every later step of it by file, case and step in `Played::not_played`, which the caller asserts. An unplayed row is never counted as
-passed.
+every later step of it by file, case and step in `Played::not_played`, which the caller asserts. The factory's
+`reset_after_decline` restores availability and releases faults and held replies before another case runs. Skipped
+rows stay unplayed.
 
 ## The files
 
 | File | Holds |
 |---|---|
 | `records.json` | three workspaces of two organizations, `a1` and `a2` of `org-a` and `b1` of `org-b`; the principals `a-user-1` and `a-harness-2` of `a1`, `a-user-2` of `a2` and `b-user-1` of `b1`; the sources `notes`, `decisions` and `handoffs`; the seeded entries; the named candidates |
-| `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended` and of a refusal for the version; a stated lag beside a hidden write and beside a `hide`, and after a `delete` and a record the principal does not read; the scene of two principals bound at once under one session name; a Bind that follows an earlier Bind of the same principal; a Find under a binding for `read` alone; and the candidates' source `tod` down |
+| `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended`, of a refusal for the version and of a rejected request; a key recorded again behind its `delete`; a `hide` that leaves the same key text of another source; a taken source behind a restart; a stated lag beside a hidden write and beside a `hide`, and after a `delete` and a record the principal does not read; the scene of two principals bound at once under one session name; a Bind that follows an earlier Bind of the same principal; a Find under a binding for `read` alone; and the candidates' source `tod` down |
 | `cases/hidden-match.json` | the provider's side of shared case 1, the row of a second principal over an entry hidden from it, and the row of a revision beside a hidden write. A revision is compared inside one workspace alone: the first case gives the same Find ahead of and behind the hidden record, and each Read of the third case states its text, revision and provenance in its own workspace |
 | `cases/changed-revision.json` | the provider's side of shared case 2, with and without a project path in the provenance; the row of a Read after its Find; the row of one key in two organizations |
 | `cases/replay-and-fresh.json` | the provider's side of shared case 3 |
@@ -201,7 +207,8 @@ The form of every file:
   distinct ids; a set holds at most 65,535 cases; and each case ends with the provider available and no fault laid.
 - A revision in a file is a label. A `record` step returns the revision the provider made, and the suite sends and
   compares that revision wherever a row names the label under the same workspace, source and key; the newest
-  revision of a label stands. A label that no `record` gave is sent as its own text.
+  revision of a label stands. An unmapped label uses its own text unless that text collides with a revision mapped
+  for the same key. On collision the suite chooses a revision distinct from the mapped values.
 - Each text ends in a made token of eight characters, seven lowercase letters and one digit. The texts one query must match end in that
   query's token, and every other text ends in a token no other text holds. Every query is such a token or a text no
   entry holds, so a matcher by substring, by word or by meaning agrees on which texts hold it. No row asserts an
@@ -228,7 +235,8 @@ step: the suite requires that reply and that binding dropped for this Bind, a ch
   `behind` of a `found`, each then an empty list; `count` of a `found` as stated below; `behind` of a `content`, then
   false; and `under`, `deadline` and `earlier` where a step carries none.
 - `expect` words of a Bind: `bound` (`sources`, `operations`, `version`), `refused_version` (`accepts`, the versions
-  the answer must hold), `refused_scope`, `unavailable`, `rejected`.
+  the answer must hold), `refused_scope`, `unavailable`, `rejected`. A version refusal may list additional supported
+  versions, but none may also appear in the offer.
 - `expect` words of a Find: `found` (`among`, the hits any returned hit is one of; `count`, which a row with a `part` cover may leave out and every other row states; `more`; `covers`, a word
   for each asked source out of `whole`, `part`, `denied` and `unavailable`; `holds`, the hits the answer must hold;
   `behind`, the sources whose freshness is behind, every other source's freshness being not behind), `unavailable`,
@@ -236,7 +244,8 @@ step: the suite requires that reply and that binding dropped for this Bind, a ch
 - `expect` words of a Read: `content` (`text`, `revision`, `provenance`, `behind`), `changed` (a label), `missing`,
   `denied`, `unavailable`, `ended`, `rejected`.
 - `expect` words of any call: `same_as` (an earlier step of the case whose body is equal; of two bindings the version
-  and the granted sources and operations are compared, and the id and the end are not) and `dropped` (`late`).
+  and the granted sources and operations are compared, and the id and the end are not) and `dropped` (`late`). For
+  Find, `same_as` compares the ordered hits, `more`, and the covers for the requested sources, including freshness.
 - A hit is `{"memory": {"source", "key", "revision"}}` or `{"record": {"claim", "version"}}`, the claim as 32 hex
   digits and the version as the record store's row version.
 
@@ -293,8 +302,9 @@ contract versions held at one commit stand under two paths.
 ## What a second repository writes
 
 A reader of the six files that judges `format` first and then `contract`, and a factory over its own provider that
-implements `Factory`: `port` gives the provider, `now` gives the reader's clock, and `stage` lays each stage word or
-answers `Declined` for a fault it cannot lay. The suite sets each call's deadline 1,000 milliseconds (`DEADLINE_MS`)
+implements `Factory`: `port` gives the provider, `now` gives the reader's clock, `stage` lays each stage word or
+answers `Declined` for a fault it cannot lay, and `reset_after_decline` restores the shared provider for the next
+case. The suite sets each call's deadline 1,000 milliseconds (`DEADLINE_MS`)
 past the factory's clock reading at the call, and a `"deadline": "past"` step sets it one millisecond before that
 reading; `Reply::accept` judges the deadline on the factory's clock. The cases of this repository show both: the loader in
 `crates/tod-core/tests/support/retrieval_set.rs` and the factory over the scripted provider beside it.
