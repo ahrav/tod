@@ -1038,7 +1038,6 @@ fn a_read_of_the_record_stores_file_that_ends_short_is_told_or_leaves_the_store_
 /// The `DELIVERY_INDEX` read returns another page's bytes. After the loop, the index by delivery lacks
 /// entries for deliveries the loop accepted, so redelivery produces duplicate stores.
 #[test]
-#[ignore = "run-dependent on main at de9f503f: one run of seven stored no duplicate while the integrity check named pages referenced twice"]
 fn the_index_by_delivery_loses_entries_where_a_read_of_the_record_stores_file_answers_another_pages_bytes()
  {
     let row = Row::looped(
