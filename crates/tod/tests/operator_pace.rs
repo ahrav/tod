@@ -11130,20 +11130,22 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
     fs::rename(data(root), &retired).expect("data is moved away");
     let mut lay_us: BTreeMap<&str, u64> = BTreeMap::new();
     for tool in ["cp", "tar", "rsync"] {
-        let from = Instant::now();
-        let whole = lay_by(tool, &tree_of("unpaused"), &archive_of("unpaused"), root).status();
-        let micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let told = against(&unpaused, &prints(&data(root)));
-        println!(
-            "{label}: b: a whole laying by {tool}: ok={} took {micros} us; differ={:?} absent={:?} \
-             extra={:?}",
-            whole.is_ok_and(|status| status.success()),
-            told.differ,
-            told.absent,
-            told.extra
-        );
-        lay_us.insert(tool, micros);
-        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        for nth in 0..3 {
+            let from = Instant::now();
+            let whole = lay_by(tool, &tree_of("unpaused"), &archive_of("unpaused"), root).status();
+            let micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let told = against(&unpaused, &prints(&data(root)));
+            println!(
+                "{label}: b: a whole laying by {tool}, number {nth}: ok={} took {micros} us; \
+                 differ={:?} absent={:?} extra={:?}",
+                whole.is_ok_and(|status| status.success()),
+                told.differ,
+                told.absent,
+                told.extra
+            );
+            lay_us.insert(tool, micros);
+            fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+        }
     }
     fs::rename(&retired, data(root)).expect("the retired data is laid back");
     let from_us = knob("TOD_LAYING_FROM_US", 400);
@@ -11232,12 +11234,18 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
                     }
                     let output = child.wait_with_output().expect("the word ends");
                     let laid_out = laying.wait_with_output().expect("the laying ends");
-                    let full = present.iter().filter(|stamp| {
+                    let in_part = present.iter().filter(|stamp| {
                         let whole =
                             |file: &(String, u64, u64)| file.0 == stamp.0 && file.1 == stamp.1;
-                        reference.iter().any(whole)
+                        !reference.iter().any(whole)
                     });
-                    let full = full.count();
+                    let in_part: Vec<String> = in_part
+                        .map(|stamp| format!("{}={}", stamp.0, stamp.1))
+                        .collect();
+                    let full = present.len() - in_part.len();
+                    let first_out = String::from_utf8_lossy(&output.stdout);
+                    let first_out: String =
+                        first_out.lines().take(2).collect::<Vec<_>>().join(" / ");
                     let told = against(reference, &prints(&data(root)));
                     let retired_same = stamps(&retired) == retired_before;
                     lifted(&entry);
@@ -11252,7 +11260,7 @@ fn a_word_continued_while_a_tool_still_lays_the_copy_is_read_with_a_start_the_co
                          stood={stood} share={share} laying={laying_stood} present={} full={full} \
                          of={} hung={hung} code={:?} out_lines={} err={err:?} touched={touched:?} \
                          laying_ok={} laying_err={lay_err:?} differ={:?} absent={:?} extra={:?} \
-                         retired_same={retired_same} {}",
+                         retired_same={retired_same} {} in_part={in_part:?} first_out={first_out:?}",
                         present.len(),
                         reference.len(),
                         output.status.code(),
