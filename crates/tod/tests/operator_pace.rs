@@ -12234,6 +12234,8 @@ fn one_more_life(
 
 type AtomicCount = std::sync::atomic::AtomicU64;
 
+static WORD_SPANS: Mutex<Vec<(String, u128, u128, bool)>> = Mutex::new(Vec::new());
+
 fn status_until(
     root: &Path,
     gap: Duration,
@@ -12286,6 +12288,13 @@ fn status_until(
             "{word}{flight} code={:?} err={first:?}",
             output.status.code()
         );
+        let span = (
+            format!("{word} code={:?}", output.status.code()),
+            began,
+            ended,
+            in_flight,
+        );
+        WORD_SPANS.lock().expect("the spans").push(span);
         *tally.lock().expect("the tally").entry(key).or_default() += 1;
         waited(gap);
     }
@@ -12498,6 +12507,9 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                 let (base, mark) = (Instant::now(), AtomicCount::new(0));
                 let flown = AtomicCount::new(0);
                 let first = if gap.is_zero() { 0 } else { turn };
+                if std::env::var_os("TOD_LOOP_COLD").is_some() {
+                    out_of_cache(&[&data(root), &tree]);
+                }
                 let mut held_word = None;
                 if held_arm {
                     let word = says[turn % says.len()];
@@ -12620,6 +12632,39 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                 same += u64::from(equal);
                 flight_differs += u64::from(!equal && in_flight);
                 alike += u64::from(!equal && by_sizes);
+                let spans = std::mem::take(&mut *WORD_SPANS.lock().expect("the spans"));
+                if std::env::var_os("TOD_LOOP_SPANS").is_some() {
+                    let at = u128::from(mark.load(Ordering::SeqCst));
+                    let mut lengths: Vec<u128> = spans.iter().map(|span| span.2 - span.1).collect();
+                    lengths.sort_unstable();
+                    let flying = spans.iter().filter(|span| span.3);
+                    let flying: Vec<String> = flying
+                        .map(|(word, began, ended, _)| {
+                            format!(
+                                "{word} us={} began_us_ahead_of_the_entry={} ended_us_behind_it={}",
+                                ended - began,
+                                at - began,
+                                ended - at
+                            )
+                        })
+                        .collect();
+                    println!(
+                        "{label}: s: arm={arm} tool={tool} round={round} equal={equal} words={} us min, \
+                         median, max={:?}; in flight at the entry: {flying:?}; the cached pages of \
+                         the record store as the root stands: {}",
+                        spans.len(),
+                        (
+                            lengths.first(),
+                            lengths.get(lengths.len() / 2),
+                            lengths.last()
+                        ),
+                        said_by(&format!(
+                            "fincore --noheadings -o PAGES {}/records/store.db",
+                            shown(&retired)
+                        ))
+                        .trim()
+                    );
+                }
                 if !equal || (arm == "bare" && start_equal) {
                     let Up {
                         came,
@@ -14568,11 +14613,11 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         "each store's main file as the root stands beside the logs of copy-1".to_owned(),
         newer,
     ));
-    let only: Option<usize> = std::env::var("TOD_LIVES_ROW")
+    let only: Option<Vec<usize>> = std::env::var("TOD_LIVES_ROW")
         .ok()
-        .and_then(|row| row.parse().ok());
+        .map(|rows| rows.split(',').filter_map(|row| row.parse().ok()).collect());
     for (nth, (what, lines)) in rows.iter().enumerate() {
-        if only.is_some_and(|only| only != nth) {
+        if only.as_ref().is_some_and(|only| !only.contains(&nth)) {
             continue;
         }
         laid(&entry, "file");
@@ -14580,6 +14625,11 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let laying: Vec<bool> = lines.iter().map(|line| shell(line)).collect();
         let (brief, told) = told_under(&data(root));
         lifted(&entry);
+        let word_first = std::env::var_os("TOD_LIVES_STATUS_FIRST").map(|_| {
+            let said = binary(root, &["status"]);
+            let reads = told_under(&data(root)).0;
+            format!("{said}; the reads behind it: {reads}")
+        });
         let Up {
             came,
             told: start,
@@ -14631,7 +14681,8 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             .filter(|path| path.extension().is_some_and(|end| end == "db"));
         let checks: Vec<String> = mains.map(|main| checked(main)).collect();
         println!(
-            "{label}: row {nth}: {what}: laid={laying:?}; the reads: {brief}; the start: came={came} \
+            "{label}: row {nth}: {what}: laid={laying:?}; the reads: {brief}; a status on the laid root \
+             ahead of the start: {word_first:?}; the start: came={came} \
              accepted={accepted:?} (the root as it stands: {at_3}); one new arrival answered and \
              rested: {arrival:?}; a repeat of the third life's new keys, answered and rested: {again:?}; the service ended {ended}; the three lives' {} keys behind the stop: {named}; the new key: \
              {new}; quick_check of each main file: {checks:?}; the start said: {start}; the pairs: \
@@ -14907,11 +14958,15 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             word_of(&old_tod, "status", &data(root), &shown)
         ));
         let copy = held.root().join("copy");
-        let line = format!("cp -a {} {}", data(root).display(), copy.display());
+        let by = match std::env::var("TOD_REDEPLOY_COPY_BY").as_deref() {
+            Ok("bytes") => "cp -a --reflink=never",
+            _ => "cp -a",
+        };
+        let line = format!("{by} {} {}", data(root).display(), copy.display());
         let copied = timed_line(&line);
         let list = sizes_under(&copy);
         say(format!(
-            "the copy by `cp -a`: {copied:?}; its list: {} files, {} bytes",
+            "the copy by `{by}`: {copied:?}; its list: {} files, {} bytes",
             list.len(),
             list.iter().map(|file| file.1).sum::<u64>()
         ));
@@ -14961,12 +15016,12 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
         ));
         let retired = held.root().join("retired-data");
         fs::rename(data(root), &retired).expect("data is moved away");
-        let line = format!("cp -a {} {}", copy.display(), data(root).display());
+        let line = format!("{by} {} {}", copy.display(), data(root).display());
         let laid_copy = timed_line(&line);
         let same = sizes_under(&data(root)) == list;
         lifted(&entry);
         say(format!(
-            "data moved away; the copy laid by `cp -a`: {laid_copy:?}; names and sizes equal the \
+            "data moved away; the copy laid by `{by}`: {laid_copy:?}; names and sizes equal the \
              copy's list: {same}; the entry taken away; layout {:?}",
             layout()
         ));
