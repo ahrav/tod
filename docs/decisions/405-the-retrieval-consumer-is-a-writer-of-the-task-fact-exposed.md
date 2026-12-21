@@ -46,7 +46,9 @@ nothing more. Facts only rise, and the gate's read is not changed.
   match, the gate's decisions and the statements still apply. Otherwise the consumer rereads the kept claims
   through the gate. A revoked claim gives `Denied`; a changed version gives `Stale`. Neither goes to the provider.
   If the authority or a retained claim changes during this second pass, the call returns `Contended`. These
-  checks establish a snapshot before the send; they do not lock the store while the provider runs. The final
+  checks establish a snapshot before the send. The window that stays runs from that check to the provider's
+  receipt of the Find: a claim revoked, rewritten or disputed inside it still goes out as a candidate in that
+  Find, and the reread after the Find keeps it out of the result with `Denied` or `Stale`. The final
   reread still checks each selected key before use. The walk serves each key of the subject's index entry, denied and
   unverified keys included, until a sixty-fifth claim would be kept, and it runs before the call's deadline is
   read, so no count of keys and no deadline bounds it (limit L11). The deadline bounds the Bind: a Bind reply
