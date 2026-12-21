@@ -144,15 +144,16 @@ pub fn wire(
     let region = args.region().as_str().to_owned();
     let home = layout.client().to_path_buf();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started =
-        open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy, producer)| {
+    let started = open(&layout, store_clock, &clock, stops, fns, &mut health).and_then(
+        |(opened, entropy, producer)| {
             let client = layout.client().display();
             layout
                 .make_client()
                 .map_err(refused(Reason::Listener, client))?;
             let listener = bound(args, &reader, &reads.references)?;
             Ok((opened, entropy, listener, producer))
-        });
+        },
+    );
     match started {
         Ok((opened, entropy, listener, producer)) => Some(Wired {
             layout,
@@ -237,6 +238,7 @@ fn open(
     clock: &Arc<OsClock>,
     stops: &Stops,
     fns: HostFns,
+    health: &mut HealthFile,
 ) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Refusal> {
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
@@ -251,7 +253,7 @@ fn open(
         .map_err(refused(Reason::Spool, spool.display()))?;
     drop(producer_directory);
     let producer = IntakeSpool::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    registered_in(layout.data(), &opened, &BTreeSet::new())?;
+    registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?;
     Ok((opened, entropy, producer))
 }
 
@@ -264,7 +266,7 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
     let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
     let fns = super::host::HostFns::system();
     let opened = super::setup::judge(&data, uid, &clock, lease, fns)?;
-    registered_in(&data, &opened, &Publish::new())?;
+    registered_in(&data, &opened, &Publish::new(), None)?;
     Ok(opened)
 }
 
@@ -273,13 +275,14 @@ type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let data = Path::new(super::layout::DATA);
-    registered_in(data, opened, publish).map_err(|refusal| refusal.reason())
+    registered_in(data, opened, publish, None).map_err(|refusal| refusal.reason())
 }
 
 fn registered_in(
     data: &Path,
     opened: &Opened,
     publish: &Publish,
+    health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
     use super::health::{Reason, Refusal};
     use super::setup;
@@ -333,7 +336,7 @@ fn registered_in(
             format!("the acknowledged position {acked} stands above the stored cursor {stored}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
-    held(opened, &source, (acked, stored), data)?;
+    held(opened, &source, (acked, stored), data, health)?;
     Ok(compartment)
 }
 
@@ -356,10 +359,20 @@ fn held(
     source: &SourceId,
     (acked, cursor): (u64, u64),
     data: &Path,
+    mut health: Option<&mut super::health::HealthFile>,
 ) -> Result<(), super::health::Refusal> {
     use super::health::{Reason, Refusal, refused_at};
     let spool = data.join(super::layout::SPOOL);
     let (mut after, mut at) = (Position::START, acked);
+    let range = cursor.saturating_sub(acked);
+    let mut walked = |done| {
+        if let Some(health) = &mut health {
+            health.walked(done, range);
+        }
+    };
+    if range > 0 {
+        walked(0);
+    }
     while at < cursor {
         let count = usize::try_from(cursor - at).map_or(COMMIT_BOUND, |n| n.min(COMMIT_BOUND));
         let batch = opened.spool.read(source, after, count);
@@ -386,6 +399,7 @@ fn held(
             }
         }
         after = batch.position();
+        walked(at - acked);
     }
     Ok(())
 }

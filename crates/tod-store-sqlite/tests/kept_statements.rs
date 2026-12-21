@@ -95,7 +95,7 @@ fn key_of(kind: RecordKind, draw: u128) -> Key {
     }
 }
 
-fn entries(draw: u128) -> [IndexEntry; 13] {
+fn entries(draw: u128) -> [IndexEntry; 14] {
     let (task, subject) = (
         task(draw).id,
         SubjectId::mint(at(AT), draw).expect("a subject"),
@@ -115,6 +115,7 @@ fn entries(draw: u128) -> [IndexEntry; 13] {
         IndexEntry::WaitTask(task),
         IndexEntry::ClaimableFrom(time),
         IndexEntry::OpenWaitDeadline(time),
+        IndexEntry::AtRestartBound(time),
         IndexEntry::Source,
     ]
 }
@@ -185,7 +186,11 @@ fn drive(store: &SqliteStore, draw: u128) {
         }
     }
     let through = at(AT + u64::try_from(draw).expect("a small draw"));
-    for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
+    for index in [
+        DueIndex::ClaimableFrom,
+        DueIndex::OpenWaitDeadline,
+        DueIndex::AtRestartBound,
+    ] {
         let earlier = key_of(RecordKind::Event, draw);
         let starts = [None, Some(key_of(index.kind(), draw)), Some(earlier)];
         for after in starts.map(|key| key.map(|key| (through, key))) {

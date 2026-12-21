@@ -14,7 +14,7 @@ use tod_core::records::{
     Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
-use tod_kernel::KernelError;
+use tod_kernel::{DenialKind, KernelError};
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
 use crate::ports::{Verb, hold};
@@ -57,6 +57,8 @@ pub mod witness {
     pub const RECEIPT_AGAIN: &str = "fault.receipt_again";
     /// A step returns `Ok` after naming a previously stored intent.
     pub const NAMED_STORED: &str = "step.named_stored";
+    pub const BIND_HELD: &str = "authority.bind_held";
+    pub const SEND_DENIED: &str = "authority.send_denied";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -326,6 +328,9 @@ impl Host {
         };
         attempt(ctx, Attempt("bind", at, 0), |ctx| {
             let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            if matches!(bound, Ok(None)) {
+                ctx.count(witness::BIND_HELD);
+            }
             bound.err().map(|error| classify(&error, false)).transpose()
         })
     }
@@ -657,6 +662,9 @@ impl Run {
             });
             hold(&self.sending, SENDING).remove(&operation);
             let error = sent.and_then(Result::err);
+            if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
+                ctx.count(witness::SEND_DENIED);
+            }
             error.map(|error| classify(&error, false)).transpose()
         })
     }
@@ -746,11 +754,11 @@ mod tests {
     };
     use crate::scenarios::tasks::{I2, I2_SHAPE};
     use crate::world::World;
-    use crate::world::testing::{A, B, Rig, START, arrival, rig, source};
+    use crate::world::testing::{A, B, Rig, START, arrival, rig, source, to};
     use tod_core::ports::entropy::InMemoryEntropy;
-    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
-    use tod_core::records::{DeliveryKey, WorkerId};
+    use tod_core::records::{Authority, DeliveryKey, Scope, ScopeId, WorkerId};
     use tod_kernel::Kernel;
 
     /// A plan of one goal-serving task with one effect row at the first destination. With `closing` the plan
@@ -1408,6 +1416,88 @@ mod tests {
         assert_eq!(binds(&rig), 1);
         assert_eq!(host.bind(&mut slot), Ok(Did::Idle), "the event is bound");
         assert_eq!((binds(&rig), bound(&world)), (1, task));
+        rig.engine.release();
+    }
+
+    fn move_scope(slot: &SlotContext, id: ScopeId, edit: impl FnOnce(&mut Scope)) {
+        let key = Key::Scope(id);
+        let held = slot.store().get(&key).expect("a read");
+        let version = held.as_ref().map(Versioned::version);
+        let expect = version.map_or(Expect::Absent, Expect::Version);
+        let mut scope = match held.map(Versioned::into_record) {
+            Some(Record::Scope(scope)) => scope,
+            _ => Scope::store(slot.world().store_time()),
+        };
+        edit(&mut scope);
+        let put = Transaction::new().put(Record::Scope(scope), expect);
+        slot.store().commit(put).expect("the scope row's commit");
+    }
+
+    #[test]
+    fn a_bind_held_by_a_paused_store_is_counted_and_a_bind_that_stores_a_task_is_not() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let row = Row::new(delivery(0, 0), RowKind::Effect(destination(0)));
+        let expected = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+        let mut host = Host::new(plan(expected, None));
+        world.push(0, arrival("t0r0"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.map(|taken| taken.stored.len()), Ok(1));
+        let held = |slot: &SlotContext| slot.counters().get(witness::BIND_HELD).copied();
+        let bound = |world: &World| {
+            let snapshot = world.snapshot();
+            event_at(&snapshot, &delivery(0, 0)).and_then(|event| event.task)
+        };
+        let at = world.store_time();
+        move_scope(&slot, ScopeId::STORE, |store| store.paused_at = Some(at));
+        assert_eq!(host.bind(&mut slot), Ok(Did::Acted));
+        assert_eq!((held(&slot), bound(&world)), (Some(1), None));
+        move_scope(&slot, ScopeId::STORE, |store| store.paused_at = None);
+        assert_eq!(host.bind(&mut slot), Ok(Did::Acted));
+        assert!(bound(&world).is_some());
+        assert_eq!(held(&slot), Some(1), "the bind that stores the task");
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_send_denied_by_a_pause_or_a_missing_grant_is_counted_and_a_send_that_commits_is_not() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let expected = ExpectedWork::new(vec![planned]);
+        let mut run = Run::new(plan(expected.clone(), None), Sending::default());
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
+        assert_eq!(ask(&mut run, &mut slot, Some(event)), Ok(Did::Acted));
+        let denied = |slot: &SlotContext| slot.counters().get(witness::SEND_DENIED).copied();
+        let states = |world: &World| -> Vec<OperationState> {
+            let held = world.task_operations(task);
+            held.iter().map(|held| held.state).collect()
+        };
+        let scope = world.task(task).expect("the bound task").scope;
+        let Some(Record::Scope(granted)) = world.read(&Key::Scope(scope)) else {
+            panic!("the scope row of the task");
+        };
+        let at = world.store_time();
+        let pause = move |row: &mut Scope| row.paused_at = Some(at);
+        let narrow = |row: &mut Scope| row.authority = Authority::empty().with_publish(to(1));
+        type Edit = Box<dyn FnOnce(&mut Scope)>;
+        let edits: [(u64, Edit); 2] = [(1, Box::new(pause)), (2, Box::new(narrow))];
+        for (count, edit) in edits {
+            move_scope(&slot, scope, edit);
+            assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted), "denial {count}");
+            let read = (denied(&slot), states(&world));
+            assert_eq!(read, (Some(count), vec![Intended]), "denial {count}");
+            let back = granted.clone();
+            move_scope(&slot, scope, move |row| *row = back);
+        }
+        assert_eq!(run.dispatch(&mut slot), Ok(Did::Acted));
+        let read = (denied(&slot), states(&world));
+        assert_eq!(read, (Some(2), vec![Confirmed]), "the send that commits");
         rig.engine.release();
     }
 

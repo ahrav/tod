@@ -1,16 +1,19 @@
 //! `commit` executes each `Transaction` as one SQL transaction. `get`, `scan` and the five indexed reads that
 //! return records decode each stored body, check its key and version and, for an indexed read, that the record
-//! holds the entry the read selected it by. The pending summary uses the index alone to count matching rows and
-//! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE`, a `Pass::Held` of `checkpoint` and a busy NOOP
+//! holds the entry the read selected it by. The pending summary caches the count and earliest `pending_since`
+//! in `counted` and rereads the pending index when the version returned by `DATA_VERSION` differs from the cached
+//! stamp. A busy `BEGIN IMMEDIATE`, a `Pass::Held` of `checkpoint` and a busy NOOP
 //! reading leave the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
 //! meets, makes the handle refuse every later commit, as does a failed directory sync at `open` or
 //! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
-//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
+//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate"
+//! and "Ports".
 //!
 //! When `log_length` returns at least `bound` bytes before the write, `commit` requires a complete `TRUNCATE` checkpoint; on `Pass::Held` it returns `CommitError::Unavailable` before `apply` starts the write, and the handle stays usable.
 
+use std::collections::btree_map::Entry;
 use std::time::{Duration, Instant};
 
 use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
@@ -27,41 +30,40 @@ use tod_core::records::{
 };
 
 use crate::error::{ErrorClass, Fault, Phase, extended_code};
-use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
+use crate::{Counted, Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
-    pending_event_task, wait_task, claimable_from, open_wait_deadline, pending_compartment) VALUES (:kind, :key, 1, \
+    pending_event_task, wait_task, claimable_from, open_wait_deadline, pending_compartment, at_restart_bound) \
+    VALUES (:kind, :key, 1, \
     :body, :delivery, :pending_source, :pending_since, :pending_correlation, :open_wait_task, :operation_task, \
     :owner_link_to, :result_of, :child_of, :pending_event_task, :wait_task, :claimable_from, :open_wait_deadline, \
-    :pending_compartment) ON CONFLICT (kind, key) DO NOTHING";
+    :pending_compartment, :at_restart_bound) ON CONFLICT (kind, key) DO NOTHING";
 const UPDATE: &str = "UPDATE main.record SET version = :version, body = :body, delivery = :delivery, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
-    pending_compartment = :pending_compartment \
+    pending_compartment = :pending_compartment, at_restart_bound = :at_restart_bound \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer'";
 const UPDATE_KEPT: &str = "UPDATE main.record SET version = :version, body = :body, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
-    pending_compartment = :pending_compartment \
+    pending_compartment = :pending_compartment, at_restart_bound = :at_restart_bound \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer' \
-    AND delivery IS :delivery";
+    AND delivery IS :delivery AND pending_source IS :was_source AND pending_since IS :was_since";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
 const ROW: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 AND key = ?2";
 const SCAN: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 ORDER BY key";
 const BY_DELIVERY: &str = "SELECT key, version, body FROM main.record INDEXED BY record_delivery \
     WHERE delivery = ?1 AND kind = ?2 ORDER BY key LIMIT 1";
-/// `pending_since` holds a time above `i64::MAX` as its two's-complement value, so the least time is the least
-/// value of 0 or more where one exists, and the least value otherwise.
-/// A matched row whose time is no integer leaves the statement with no row.
-const SUMMARY: &str = "SELECT count(*), min(CASE WHEN pending_since >= 0 THEN pending_since END), \
-    min(pending_since) FROM main.record INDEXED BY record_pending_source \
-    WHERE pending_source = ?1 AND kind = ?2 \
-    HAVING count(*) = count(CASE WHEN typeof(pending_since) = 'integer' THEN 1 END)";
+/// `pending_event_summary` reinterprets each integer `pending_since` as `u64`; a `pending_since` of another
+/// storage class reaches `damaged`, which quarantines the handle and answers `Unavailable`.
+const PENDING_TIMES: &str = "SELECT pending_since FROM main.record INDEXED BY record_pending_source \
+    WHERE pending_source = ?1 AND kind = ?2";
+const DATA_VERSION: &str = "PRAGMA main.data_version";
 /// Each paged statement stands as a pair, chosen by `paged`: the first page, with no key predicate, and the
 /// continuation, with an exclusive key bound. Both bind the same values, so the first form leaves its key
 /// parameter unused and keeps the limit as its largest index.
@@ -85,10 +87,9 @@ const PENDING_OF: [&str; 2] = [
      INDEXED BY record_pending_source WHERE pending_source = ?1 AND kind = ?2 AND key > ?3 \
      ORDER BY key LIMIT ?4",
 ];
-/// The named parameters of the twelve entry columns in `IndexEntry`'s order; each column is the name past the
-/// colon, and its index is `record_` and the column. A put binds each of them, null where the record holds no
-/// entry of that column.
-const ENTRY_PARAMS: [&str; 12] = [
+/// `ENTRY_PARAMS` follows `IndexEntry` order. Each `:column` names the `record_column` index. A put binds SQL
+/// `NULL` for each missing entry.
+const ENTRY_PARAMS: [&str; 13] = [
     ":delivery",
     ":pending_source",
     ":pending_correlation",
@@ -101,6 +102,7 @@ const ENTRY_PARAMS: [&str; 12] = [
     ":wait_task",
     ":claimable_from",
     ":open_wait_deadline",
+    ":at_restart_bound",
 ];
 /// The page of `IndexEntry::Source`, which every cursor holds, answered from the primary key. It binds the same
 /// five values as a column's page, so `?1` stands unused and `?2` to `?5` keep their roles.
@@ -126,7 +128,7 @@ const HELD: [i32; 2] = [SQLITE_BUSY, SQLITE_INTERRUPT];
 
 /// `entries` follows `ENTRY_PARAMS` order.
 struct Columns {
-    entries: [Option<Vec<u8>>; 12],
+    entries: [Option<Vec<u8>>; 13],
     pending_since: Option<i64>,
     pending_compartment: Option<[u8; 16]>,
 }
@@ -151,18 +153,21 @@ fn column(entry: &IndexEntry) -> Option<(&'static str, Vec<u8>)> {
         IndexEntry::WaitTask(task) => (":wait_task", task.to_bytes().into()),
         IndexEntry::ClaimableFrom(at) => (DUE_CLAIMABLE, time(*at)),
         IndexEntry::OpenWaitDeadline(at) => (DUE_DEADLINE, time(*at)),
+        IndexEntry::AtRestartBound(at) => (DUE_RESTART, time(*at)),
         IndexEntry::Source => return None,
     })
 }
 
 const DUE_CLAIMABLE: &str = ":claimable_from";
 const DUE_DEADLINE: &str = ":open_wait_deadline";
+const DUE_RESTART: &str = ":at_restart_bound";
 
 /// The named parameter of `index`'s time column.
 const fn due_column(index: DueIndex) -> &'static str {
     match index {
         DueIndex::ClaimableFrom => DUE_CLAIMABLE,
         DueIndex::OpenWaitDeadline => DUE_DEADLINE,
+        DueIndex::AtRestartBound => DUE_RESTART,
     }
 }
 
@@ -193,6 +198,8 @@ struct Encoded {
     bytes: Vec<u8>,
     body: Vec<u8>,
     columns: Columns,
+    /// `was` holds the pending row's `(pending_source, pending_since)` pair.
+    was: Option<(Vec<u8>, i64)>,
 }
 
 impl Encoded {
@@ -220,14 +227,28 @@ impl Encoded {
             pending_compartment,
         };
         let key = put.key();
+        let was = match record {
+            Record::Event(event) => {
+                let source = event.delivery_id.source().as_str().as_bytes().to_vec();
+                Some((source, event.created_at.as_millis().cast_signed()))
+            }
+            _ => None,
+        };
         Ok(Self {
             bytes: key.to_bytes(),
             key,
             expect: put.expect(),
             body,
             columns,
+            was,
         })
     }
+}
+
+enum Change<'a> {
+    Added(&'a [u8], u64),
+    Handled(&'a [u8], u64),
+    Unknown,
 }
 
 /// After `BEGIN IMMEDIATE`, a transaction refusal leaves the handle usable; an engine fault quarantines it.
@@ -346,6 +367,7 @@ impl SqliteStore {
 impl Inner {
     fn quarantine(&mut self, fault: Fault) {
         self.fault.get_or_insert(fault);
+        self.counted.clear();
         if let Some(connection) = &self.connection {
             connection.set_prepared_statement_cache_capacity(0);
         }
@@ -441,12 +463,12 @@ impl Inner {
     }
 
     /// `commit` validates the transaction and encodes its puts before `apply` takes the write lock.
-    fn apply(
+    fn apply<'a>(
         &mut self,
         transaction: &Transaction,
-        puts: &[Encoded],
+        puts: &'a [Encoded],
         mark: i64,
-    ) -> Result<(), CommitError> {
+    ) -> Result<Vec<Change<'a>>, CommitError> {
         let Some(connection) = &self.connection else {
             return Err(CommitError::Unavailable);
         };
@@ -468,17 +490,43 @@ impl Inner {
                         &self.schema,
                     )
                 })
-                .and_then(|()| {
+                .and_then(|changes| {
                     connection
                         .execute_kept(RAISE_MARK, [mark])
                         .map_err(engine_stop(Phase::ClockMark))?;
                     connection
                         .execute_batch("COMMIT")
                         .map_err(engine_stop(Phase::Commit))?;
-                    boundary(connection, true, Phase::Commit)
+                    boundary(connection, true, Phase::Commit).map(|()| changes)
                 }),
         };
         judged.map_err(|stop| self.stop(stop))
+    }
+
+    fn adjust(&mut self, changes: Vec<Change<'_>>) {
+        for change in changes {
+            match change {
+                Change::Unknown => self.counted.clear(),
+                Change::Added(source, at) => {
+                    if let Some(counted) = self.counted.get_mut(source) {
+                        *counted.times.entry(at).or_default() += 1;
+                        counted.total += 1;
+                    }
+                }
+                Change::Handled(source, at) => {
+                    let counted = self.counted.get_mut(source);
+                    if let Some(counted) = counted
+                        && let Entry::Occupied(mut held) = counted.times.entry(at)
+                    {
+                        *held.get_mut() -= 1;
+                        if *held.get() == 0 {
+                            held.remove();
+                        }
+                        counted.total -= 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Rolls back an open transaction, keeps the first fault, and returns the caller's result. A refusal stands
@@ -671,13 +719,13 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
 /// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
 /// in this transaction holds the binary's form level.
-fn judge(
+fn judge<'a>(
     connection: &Connection,
     guards: &[Guard],
-    puts: &[Encoded],
+    puts: &'a [Encoded],
     handle: Meta,
     schema: &[layout::SchemaRow],
-) -> Result<(), Stop> {
+) -> Result<Vec<Change<'a>>, Stop> {
     let meta = |row: &Row<'_>| {
         let mark = matches!(row.get_ref(2)?, ValueRef::Integer(mark) if mark >= 0);
         Ok((
@@ -723,7 +771,8 @@ fn judge(
             }
         }
     }
-    puts.iter().try_for_each(|put| put_row(connection, put))
+    let changes = puts.iter().map(|put| put_row(connection, put));
+    changes.filter_map(Result::transpose).collect()
 }
 
 /// Under `Absent` an insert that changes no row on a held key conflicts. Under `Version(n)` an update of the
@@ -731,7 +780,7 @@ fn judge(
 /// and conflicts. The layout's exception to the port's successor rule: a matching put on a row whose stored
 /// version is `i64::MAX`, the largest the layout's signed column holds, answers `Conflict`, though the port's
 /// unsigned range has a successor. A held row whose version is damaged is damage at the put.
-fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
+fn put_row<'a>(connection: &Connection, put: &'a Encoded) -> Result<Option<Change<'a>>, Stop> {
     let conflict = || Stop::Refused(CommitError::Conflict(put.key.clone()));
     let (kind, columns) = (put.key.kind().code(), &put.columns);
     let mut row: Vec<(&str, &dyn ToSql)> = named_params! {
@@ -748,8 +797,18 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
             .zip(&columns.entries)
             .map(|(name, value)| (*name, value as &dyn ToSql)),
     );
-    let changed = match put.expect {
-        Expect::Absent => connection.execute_kept(INSERT, row.as_slice()),
+    let pair = put
+        .was
+        .as_ref()
+        .map(|(source, at)| (source.as_slice(), at.cast_unsigned()));
+    let pending = columns.pending_since.is_some();
+    let (changed, change) = match put.expect {
+        Expect::Absent => {
+            let added = pair
+                .filter(|_| pending)
+                .map(|(source, at)| Change::Added(source, at));
+            (connection.execute_kept(INSERT, row.as_slice()), added)
+        }
         Expect::Version(held) => {
             let versions = i64::try_from(held)
                 .ok()
@@ -759,11 +818,17 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
                 return Err(conflict());
             };
             row.extend_from_slice(named_params! { ":version": next, ":held": held });
+            let was_source = put.was.as_ref().map(|(source, _)| source);
+            let was_since = put.was.as_ref().map(|(_, at)| at);
+            let was = named_params! { ":was_source": was_source, ":was_since": was_since };
+            let named = row.len();
+            row.extend_from_slice(was);
             let kept = connection
                 .execute_kept(UPDATE_KEPT, row.as_slice())
                 .map_err(engine_stop(Phase::Put))?;
             if kept > 0 {
-                return Ok(());
+                let handled = pair.filter(|_| !pending);
+                return Ok(handled.map(|(source, at)| Change::Handled(source, at)));
             }
             if !put
                 .expect
@@ -771,16 +836,18 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
             {
                 return Err(conflict());
             }
-            connection.execute_kept(UPDATE, row.as_slice())
+            row.truncate(named);
+            let full = connection.execute_kept(UPDATE, row.as_slice());
+            (full, Some(Change::Unknown))
         }
-    }
-    .map_err(engine_stop(Phase::Put))?;
+    };
+    let changed = changed.map_err(engine_stop(Phase::Put))?;
     if changed == 0 {
         // A held row whose version cell is damaged is damage, never a conflict.
         version_of(connection, &put.key, Phase::Put)?;
         return Err(conflict());
     }
-    Ok(())
+    Ok(change)
 }
 
 /// The `after` bound of a paged read: the key's bytes, or a zero-length value, since a null matches no row.
@@ -832,16 +899,36 @@ impl RecordStore for SqliteStore {
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
         let mut inner = self.settled();
-        let bound = params![source.as_str().as_bytes(), RecordKind::Event.code()];
-        let read = inner.idle()?.query_row_kept(SUMMARY, bound, |row| {
-            let low = row.get::<_, Option<i64>>(1)?;
-            Ok((row.get::<_, i64>(0)?, low.or(row.get(2)?)))
-        });
-        let (count, oldest) = read.map_err(|error| inner.read_error(&error))?;
-        let oldest = oldest.map(|at| Timestamp::from_millis(at.cast_unsigned()));
-        let summary = usize::try_from(count)
+        let version = inner
+            .idle()?
+            .query_row(DATA_VERSION, [], |row| row.get::<_, i64>(0));
+        let version = version.map_err(|error| inner.read_error(&error))?;
+        if inner.stamp != Some(version) {
+            inner.counted.clear();
+        }
+        let source = source.as_str().as_bytes();
+        if !inner.counted.contains_key(source) {
+            let bound = params![source, RecordKind::Event.code()];
+            let mut times = inner.read(PENDING_TIMES, bound, |row| match row.get_ref(0) {
+                Ok(ValueRef::Integer(at)) => Ok(at.cast_unsigned()),
+                _ => Err(Bad::Damaged),
+            })?;
+            times.sort_unstable();
+            let total = times.len() as u64;
+            let runs = times
+                .chunk_by(u64::eq)
+                .map(|run| (run[0], run.len() as u64));
+            let times = runs.collect();
+            inner.stamp = Some(version);
+            inner
+                .counted
+                .insert(source.to_vec(), Counted { times, total });
+        }
+        let counted = &inner.counted[source];
+        let oldest = counted.times.keys().next().copied();
+        let summary = usize::try_from(counted.total)
             .ok()
-            .and_then(|count| PendingSummary::new(count, oldest));
+            .and_then(|count| PendingSummary::new(count, oldest.map(Timestamp::from_millis)));
         summary.ok_or_else(|| inner.damaged())
     }
 
@@ -992,7 +1079,8 @@ impl RecordStore for SqliteStore {
         if length >= inner.bound {
             inner.room()?;
         }
-        inner.apply(&transaction, &encoded, mark)?;
+        let changes = inner.apply(&transaction, &encoded, mark)?;
+        inner.adjust(changes);
         if length >= LONG {
             inner.copy()?;
         }

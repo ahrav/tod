@@ -50,6 +50,7 @@ pub enum Closing {
 /// goal-serving tasks where `goal_pair` holds. With `cancel` the first finding-serving task is the cancel set
 /// of one. With `probe` the scenario holds one slot beside the plan's slots, which probes the source's intake
 /// health; the plan draws the same tasks with it and without it.
+/// Enabling `operator` adds one `Operator` slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
@@ -57,6 +58,7 @@ pub struct Shape {
     pub goal_pair: bool,
     pub cancel: bool,
     pub probe: bool,
+    pub operator: bool,
     pub waits: Waits,
     pub profile: Profile,
 }
