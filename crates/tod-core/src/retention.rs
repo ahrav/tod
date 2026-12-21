@@ -6,6 +6,8 @@ use std::sync::Arc;
 use crate::ports::connector::{Answer, Connector, Cover, Read, Revision, Window};
 use crate::records::{Locator, Timestamp};
 
+/// `Content` holds the bytes of one connector read. `Debug` formats the byte count as `Content(N bytes)`.
+///
 /// Rust permits reads of `Content.0` only within the defining module and its descendants. Rust reports E0616 for a
 /// read elsewhere:
 ///

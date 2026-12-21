@@ -73,7 +73,7 @@ pub enum Cover {
     /// What the source held inside the window asked, or the whole resource for a read with no window.
     Whole(Freshness),
     /// What the source held inside the stated window, which lies inside the window asked; the rest of the window
-    /// asked is the gap.
+    /// asked is the gap. For a read with no window, `Part` states only that the content is partial.
     Part(Freshness),
     /// The source refused the read.
     Denied,
@@ -186,14 +186,14 @@ impl Answer {
 }
 
 pub trait Connector: Send + Sync {
-    /// 1. Each call reads `read.resource` once.
+    /// 1. Each call reads `read.resource` once and delivers its outcome through the returned `Answer` alone.
     /// 2. Every answer carries `read.resource` as its reference and the connector's observation time.
     /// 3. An empty source answers `Whole` with an empty content, an outage `Unavailable`, and a denial by the
     ///    source `Denied`.
     /// 4. An answer under `Denied` or `Unavailable` carries the reference and the observation time alone.
     /// 5. A connector that knows its view was behind states `Behind`.
     /// 6. The reference identifies the resource asked, and the revision identifies the source's state.
-    #[must_use]
+    #[must_use = "an answer dropped unread drops a denial or an outage"]
     fn read(&self, read: &Read) -> Answer;
 }
 
@@ -319,17 +319,17 @@ impl Connector for InMemoryConnector {
 fn first_half(window: Window) -> Window {
     let span = window.to.as_millis() - window.from.as_millis();
     let to = Timestamp::from_millis(window.from.as_millis() + (span - span / 2));
-    Window { to, ..window }
+    Window::new(window.from, to).expect("a span of at least 1 ms has a half of at least 1 ms")
 }
 
 /// The suite panics at the first broken rule. `stage` places a point, the clock's time or a fault behind
 /// `connector`, and a later fault replaces the one held. Distinct `run` values give distinct resource names and
-/// tokens.
+/// tokens. The suite stages `Fault::Down` through `stage`.
 pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
     let at = Timestamp::from_millis;
     let resource =
         |name: &str| Locator::new(&format!("suite-{run}-{name}")).expect("a short locator");
-    let token = format!("canary{run}z");
+    let token = format!("canary:{run}z");
     let bytes = |text: &str| format!("{text}:{token}").into_bytes();
     let content =
         |texts: &[&str]| Content::new(texts.iter().flat_map(|text| bytes(text)).collect());
@@ -347,10 +347,8 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
             window,
         })
     };
-    let (whole, clock) = (
-        Cover::Whole(Freshness::Unstated),
-        at(run.saturating_add(1_000)),
-    );
+    let offset = run.min(u64::MAX - 2_000);
+    let (whole, clock) = (Cover::Whole(Freshness::Unstated), at(offset + 1_000));
     stage(Stage::Clock(clock));
     point("held", 20, "a");
     point("held", 10, "c");
@@ -383,41 +381,46 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         (whole, Some(&content(&["b", "c"]))),
         "a read of a window holds the points inside it alone, in time order"
     );
-    let empty = ask("edges", Some(window(300, 400)));
+    let nothing = window(300, 400);
+    let empty = ask("edges", Some(nothing));
     assert_eq!(
-        (empty.cover(), empty.content()),
-        (whole, Some(&Content::new(Vec::new()))),
+        (empty.cover(), empty.window(), empty.content()),
+        (whole, Some(nothing), Some(&Content::new(Vec::new()))),
         "a window that holds nothing reads whole with content of no byte"
     );
-    let later = at(run.saturating_add(2_000));
+    let later = at(offset + 2_000);
     stage(Stage::Clock(later));
     stage(Stage::Fault(Fault::InPart));
     let part = ask("edges", Some(asked));
-    let parts = [
-        Cover::Part(Freshness::Behind),
-        Cover::Part(Freshness::Unstated),
-    ];
-    let inside = part.window().is_some_and(|stated| asked.holds(&stated));
     let message = "a source in part answers part with a stated window inside the one asked";
-    assert!(parts.contains(&part.cover()) && inside, "{message}");
-    let stated = part.window().unwrap_or(asked);
+    assert_eq!(part.cover(), Cover::Part(Freshness::Unstated), "{message}");
+    let stated = part
+        .window()
+        .filter(|stated| asked.holds(stated))
+        .expect(message);
     let within: Vec<&str> = [(100, "b"), (199, "c")]
         .into_iter()
-        .filter(|&(time, _)| stated.holds(&window(time, time + 1)))
+        .filter(|&(time, _)| stated.from() <= at(time) && at(time) < stated.to())
         .map(|(_, text)| text)
         .collect();
     let message = "a part holds the points inside its stated window alone";
     assert_eq!(part.content(), Some(&content(&within)), "{message}");
     point("lagged", 10, "first");
     point("lagged", 30, "second");
+    point("lagged", 40, "outside");
     point("lagged", 20, "third");
     stage(Stage::Fault(Fault::Lag));
-    let lagged = ask("lagged", Some(window(10, 31)));
+    let lag = window(10, 31);
+    let lagged = ask("lagged", Some(lag));
     let message = "a stated lag answers whole and behind";
     assert_eq!(lagged.cover(), Cover::Whole(Freshness::Behind), "{message}");
     let message = "a stated lag holds the state before the last hold";
     let before = content(&["first", "second"]);
-    assert_eq!(lagged.content(), Some(&before), "{message}");
+    assert_eq!(
+        (lagged.window(), lagged.content()),
+        (Some(lag), Some(&before)),
+        "{message}"
+    );
     for (fault, cover, message) in [
         (
             Fault::Denied,
@@ -443,14 +446,13 @@ pub fn conformance(connector: &dyn Connector, stage: &dyn Fn(Stage), run: u64) {
         let expected = (&resource("edges"), later, cover, None, None, None);
         assert_eq!(readings, expected, "{message}");
     }
-    let asked_at = [
-        ("held", clock),
-        ("edges", clock),
-        ("edges", clock),
-        ("edges", later),
-        ("lagged", later),
-    ];
-    for (answer, (name, time)) in [held, edges, empty, part, lagged].into_iter().zip(asked_at) {
+    for (answer, name, time) in [
+        (held, "held", clock),
+        (edges, "edges", clock),
+        (empty, "edges", clock),
+        (part, "edges", later),
+        (lagged, "lagged", later),
+    ] {
         let stated = (answer.reference(), answer.observed());
         let message = "every answer states the reference asked and the time staged";
         assert_eq!(stated, (&resource(name), time), "{message}");
@@ -496,6 +498,19 @@ mod tests {
         }
         assert_eq!(Revision::new(""), Err(TextError::Empty));
         assert_eq!(Revision::new(&"r".repeat(257)), Err(TextError::TooLong));
+        let wide = "é".repeat(128);
+        let stated = Revision::new(&wide).map(|revision| (revision.as_str() == wide, wide.len()));
+        assert_eq!(
+            stated,
+            Ok((true, 256)),
+            "128 two-byte characters fill 256 bytes"
+        );
+        let over = format!("{wide}r");
+        assert_eq!(
+            Revision::new(&over),
+            Err(TextError::TooLong),
+            "the bound counts bytes"
+        );
     }
 
     #[test]

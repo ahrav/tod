@@ -1,3 +1,7 @@
+#[path = "support/retrieval_set.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the loader")]
+mod retrieval_set;
+
 mod conformance {
     mod blob_store {
         use tod_core::ports::blob_store::{InMemoryBlobStore, conformance};
@@ -281,9 +285,20 @@ mod conformance {
 
         #[test]
         fn in_memory() {
-            for run in [1, 2] {
-                let connector = scripted();
-                conformance(&connector, &stage(&connector), run);
+            for run in [1, u64::MAX] {
+                let connector = InMemoryConnector::new(ConnectorName::new("canary1z").unwrap());
+                let previous = std::cell::Cell::new(at(0));
+                let apply = stage(&connector);
+                conformance(
+                    &connector,
+                    &|event| {
+                        if let Stage::Clock(time) = &event {
+                            assert!(previous.replace(*time) < *time, "staged clock must advance");
+                        }
+                        apply(event);
+                    },
+                    run,
+                );
             }
             let faults = [Fault::Denied, Fault::Down, Fault::InPart, Fault::Lag];
             for fault in [None].into_iter().chain(faults.map(Some)) {
@@ -340,6 +355,17 @@ mod conformance {
             connector.hold(locator("r"), at(5), b"c".to_vec());
             let message = "one more hold states another revision";
             assert_eq!(revision("r").as_deref(), Some("scripted@2"), "{message}");
+            let windowed = connector.read(&read("r", Some((6, 11))));
+            let stated = (
+                windowed.revision().map(Revision::as_str),
+                windowed.content(),
+            );
+            let message = "a read of a window states the count of every hold";
+            assert_eq!(
+                stated,
+                (Some("scripted@2"), Some(&Content::new(b"a".to_vec()))),
+                "{message}"
+            );
             let connector = scripted();
             for (time, text) in [(20, "a"), (30, "d"), (20, "b"), (25, "c")] {
                 connector.hold(locator("r"), at(time), text.as_bytes().to_vec());
@@ -354,6 +380,9 @@ mod conformance {
             let half = (part, Window::new(at(10), at(26)), held(b"abc"));
             let message = "in part, a read states the first half of its window, rounded up";
             assert_eq!(readings(Some((10, 41))), half, "{message}");
+            let even = (part, Window::new(at(10), at(25)), held(b"ab"));
+            let message = "in part, an even span states its exact half, open at its end";
+            assert_eq!(readings(Some((10, 40))), even, "{message}");
             let message = "in part, a window of one millisecond is stated whole";
             assert_eq!(
                 readings(Some((20, 21))).1,
@@ -2490,6 +2519,823 @@ mod conformance {
                     "a killed handle answers the six indexed reads after another handle's commit";
                 assert_eq!(reads(&worker), expected, "{rule}");
             }
+        }
+    }
+
+    mod retrieval {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+        use tod_core::identity::{Identity, WorkspaceId};
+        use tod_core::ports::record_store::PageLimit;
+        use tod_core::ports::retrieval::fixture::{Expect, Set, Stage, Step};
+        use tod_core::ports::retrieval::{
+            BindAnswer, BindRequest, Binding, Call, Candidate, Content, Cover, Entry, Fault,
+            FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, Logged, MemoryKey,
+            Operation, Provenance, Query, ReadAnswer, ReadRequest, Refusal, Reply, Retrieval,
+            Revision, SourceName, conformance,
+        };
+        use tod_core::records::{
+            Authority, Budget, ClaimId, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId,
+            Statement, Timestamp,
+        };
+
+        use crate::retrieval_set::{Bindings, FILES, Scripted, directory, layout, load, only};
+
+        #[test]
+        fn in_memory() {
+            let set = load();
+            let factory = Scripted::new();
+            assert!(
+                factory.provider.requests().is_empty(),
+                "SP-4 row 1: a new adapter's log is empty"
+            );
+            let played = conformance(&factory, &set);
+            assert_eq!(
+                played.not_played,
+                Vec::<String>::new(),
+                "SP-7 row 1: every row is played"
+            );
+            let calls = set.steps().filter(|step| step.is_call()).count();
+            assert!(
+                played.accepted.len() > 1,
+                "RC-3 row 4: the play takes bindings"
+            );
+            assert_eq!(
+                played.calls.len(),
+                calls,
+                "SP-7 row 1: the suite plays every call step"
+            );
+            let log = factory.provider.requests();
+            assert_eq!(
+                log.len(),
+                calls,
+                "SP-4 rows 1 and 2: the log holds each call, refused ones among them"
+            );
+            for accepted in &played.accepted {
+                assert!(
+                    accepted.ends > accepted.accepted_at,
+                    "RC-3 row 4: a binding ends after the reading that took it"
+                );
+            }
+            assert!(
+                played
+                    .accepted
+                    .windows(2)
+                    .all(|pair| pair[0].ends <= pair[1].ends),
+                "RC-3 row 4"
+            );
+            the_log_holds_requests_alone(&set, &log);
+            the_set_keeps_its_form(&set);
+            every_word_is_used(&set);
+            a_key_reads_equal_in_two_workspaces();
+            the_match_rule_and_the_hook();
+        }
+
+        type Reads = Arc<Mutex<Vec<(WorkspaceId, ReadRequest, ReadAnswer)>>>;
+
+        struct Watched {
+            provider: Arc<InMemoryRetrieval>,
+            bindings: Bindings,
+            reads: Reads,
+        }
+
+        impl Retrieval for Watched {
+            fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+                self.bindings.bind(&*self.provider, request)
+            }
+
+            fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+                self.provider.find(request)
+            }
+
+            fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+                let reply = self.provider.read(request);
+                if let Some(binding) = self.bindings.get(&request.binding)
+                    && let Ok(answer) =
+                        reply
+                            .clone()
+                            .accept(&request.call, request.call.deadline, &binding)
+                {
+                    let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+                    reads.push((binding.identity().workspace(), request.clone(), answer));
+                }
+                reply
+            }
+        }
+
+        fn a_key_reads_equal_in_two_workspaces() {
+            let case = "a-revision-ignores-a-hidden-write";
+            let set = only(FILES[2], Some(case));
+            let reads = Reads::default();
+            let watched = Arc::clone(&reads);
+            let factory = Scripted::wrapped(|provider, _| {
+                Arc::new(Watched {
+                    provider,
+                    bindings: Bindings::default(),
+                    reads: watched,
+                })
+            });
+            let played = conformance(&factory, &set);
+            assert_eq!(played.not_played, Vec::<String>::new(), "{case}");
+            let reads = reads.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut paired: BTreeMap<&Revision, (BTreeSet<WorkspaceId>, Vec<&ReadAnswer>)> =
+                BTreeMap::new();
+            for (workspace, read, answer) in reads.iter() {
+                let (workspaces, answers) = paired.entry(&read.expected).or_default();
+                workspaces.insert(*workspace);
+                answers.push(answer);
+            }
+            let equal = paired.values().all(|(workspaces, answers)| {
+                workspaces.len() == 2 && answers.windows(2).all(|pair| pair[0] == pair[1])
+            });
+            assert!(
+                reads.len() == 5 && paired.len() == 2 && equal,
+                "RC-8 row 2: the scripted provider counts revisions for each key, so in {case} a \
+                 key with equal histories in two workspaces reads equal there, also after a \
+                 hidden write beside it in one of them: {paired:?}"
+            );
+        }
+
+        fn the_log_holds_requests_alone(set: &Set, log: &[Logged]) {
+            let queried: BTreeSet<&str> = log
+                .iter()
+                .filter_map(|request| match request {
+                    Logged::Find(find) => Some(find.query.as_str()),
+                    Logged::Bind(_) | Logged::Read(_) => None,
+                })
+                .collect();
+            let tokens = set.tokens();
+            for request in log {
+                let text = format!("{request:?}");
+                assert!(!text.contains("/srv/project"), "RC-16 row 3: {text}");
+                let held = tokens.iter().find(|token| {
+                    !queried.contains(token.as_str()) && text.contains(token.as_str())
+                });
+                assert_eq!(held, None, "SP-4 row 5: {text}");
+            }
+        }
+
+        fn the_set_keeps_its_form(set: &Set) {
+            let mut files = FILES.map(str::to_owned).to_vec();
+            files.sort();
+            assert_eq!(
+                layout(&directory()),
+                files,
+                "SP-11 row 1: the directory holds the six files"
+            );
+            assert_eq!(
+                (set.records.format, set.records.contract),
+                (1, 1),
+                "SP-11 row 2"
+            );
+            for (name, file) in &set.files {
+                assert_eq!((file.format, file.contract), (1, 1), "SP-11 row 2: {name}");
+            }
+            the_layout_refuses_strays(&files);
+            let mut missing = Vec::new();
+            for (name, file) in &set.files {
+                for case in &file.cases {
+                    let mut plain: Vec<&Step> = Vec::new();
+                    let mut faulted = false;
+                    for (at, step) in case.steps.iter().enumerate() {
+                        let fault = matches!(
+                            step.stage,
+                            Some(
+                                Stage::SourceDown(_)
+                                    | Stage::SourcePart(_)
+                                    | Stage::LagStated(_)
+                                    | Stage::HoldReply
+                            )
+                        );
+                        let call = case.steps.get(at + 1).is_some_and(|next| next.is_call());
+                        let clear = case
+                            .steps
+                            .get(at + 2)
+                            .is_some_and(|last| last.stage == Some(Stage::Clear));
+                        assert!(
+                            !fault || (call && clear),
+                            "one call and then clear follow a fault: {name} {} {}",
+                            case.id,
+                            step.id
+                        );
+                        if fault {
+                            let next = &case.steps[at + 1];
+                            if !plain.iter().any(|prior| {
+                                prior.bind == next.bind
+                                    && prior.find == next.find
+                                    && prior.read == next.read
+                                    && prior.under == next.under
+                                    && prior.deadline == next.deadline
+                            }) {
+                                missing.push(format!("{name} {} {}", case.id, step.id));
+                            }
+                            faulted = true;
+                        } else if step.stage == Some(Stage::Clear) {
+                            faulted = false;
+                        } else if step.stage.is_some() {
+                            plain.clear();
+                        } else if !faulted {
+                            plain.push(step);
+                        }
+                    }
+                }
+            }
+            assert!(
+                missing.is_empty(),
+                "faults without a prior matching plain call in the same state: {missing:?}"
+            );
+            let texts: Vec<&str> = set.texts().collect();
+            let tokens = set.tokens();
+            for token in &tokens {
+                let shape =
+                    token.len() == 8 && token.bytes().filter(u8::is_ascii_digit).count() == 1;
+                assert!(
+                    shape
+                        && token
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                    "SP-11 row 4: {token}"
+                );
+                for text in texts.iter().filter(|text| text.contains(token.as_str())) {
+                    assert!(
+                        text.ends_with(token.as_str()),
+                        "SP-11 row 4: {text} holds {token}"
+                    );
+                }
+            }
+            for step in set.steps() {
+                if let Some(find) = &step.find {
+                    let query = find.query.as_str();
+                    let held = texts.iter().any(|text| text.contains(query));
+                    assert!(
+                        tokens.contains(query) || !held,
+                        "SP-11 row 4: the query {query}"
+                    );
+                }
+            }
+            for (name, text) in crate::retrieval_set::texts() {
+                let digits = text
+                    .as_bytes()
+                    .windows(12)
+                    .any(|run| run.iter().all(u8::is_ascii_digit));
+                assert!(!digits, "SP-11 row 6: {name} holds twelve digits in a row");
+                for (at, _) in text.match_indices("path=") {
+                    assert!(text[at + 5..].starts_with("/srv/"), "SP-11 row 6: {name}");
+                }
+                assert!(!text.contains('@'), "SP-11 row 6: {name} holds an address");
+            }
+        }
+
+        fn the_layout_refuses_strays(files: &[String]) {
+            let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("retrieval-layout-{}", std::process::id()));
+            let _fresh = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("cases/more")).expect("the copy's folders make");
+            for name in files.iter().map(String::as_str).chain(["README.md"]) {
+                std::fs::write(root.join(name), "{}").expect("the copy's file writes");
+            }
+            assert_eq!(
+                layout(&root),
+                files,
+                "SP-11 row 1: the copy holds the six files"
+            );
+            let nested = root.join("cases/more/outcomes.json");
+            std::fs::write(&nested, "{}").expect("the nested file writes");
+            assert_ne!(layout(&root), files, "SP-11 row 1: a nested file counts");
+            std::fs::remove_file(&nested).expect("the nested file goes");
+            #[cfg(unix)]
+            {
+                let linked = root.join(FILES[0]);
+                std::fs::remove_file(&linked).expect("the records file goes");
+                std::os::unix::fs::symlink(root.join(FILES[1]), &linked).expect("the link makes");
+                assert_ne!(
+                    layout(&root),
+                    files,
+                    "SP-11 row 1: a link is no file of the set"
+                );
+                let read = std::panic::catch_unwind(|| crate::retrieval_set::texts_in(&root));
+                let refused = read.expect_err("SP-11 row 1: the loader refuses a linked file");
+                let message = refused
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(
+                    message.contains("SP-11 row 1: the directory holds the six files"),
+                    "SP-11 row 1: the loader judges the layout before it reads: {message}"
+                );
+            }
+            std::fs::remove_dir_all(&root).expect("the copy goes");
+        }
+
+        fn every_word_is_used(set: &Set) {
+            let mut words = BTreeSet::new();
+            for step in set.steps() {
+                let call = [
+                    (step.bind.is_some(), "bind"),
+                    (step.find.is_some(), "find"),
+                    (step.read.is_some(), "read"),
+                ];
+                let call = call
+                    .iter()
+                    .find(|(held, _)| *held)
+                    .map_or("stage", |(_, call)| *call);
+                if let Some(stage) = &step.stage {
+                    words.insert(stage_word(stage).to_owned());
+                }
+                match &step.expect {
+                    Some(Expect::Found(found)) => {
+                        words.extend(
+                            found
+                                .covers
+                                .values()
+                                .map(|cover| format!("cover {cover:?}")),
+                        );
+                        if !found.behind.is_empty() {
+                            words.insert("cover behind".to_owned());
+                        }
+                        if !found.holds.is_empty() {
+                            words.insert("found holds".to_owned());
+                        }
+                    }
+                    Some(Expect::Content(content)) if content.behind => {
+                        words.insert("content behind".to_owned());
+                    }
+                    Some(_) | None => {}
+                }
+                if let Some(expect) = &step.expect {
+                    words.insert(format!("{call} {}", expect_word(expect)));
+                }
+            }
+            let stages = "record delete hide take_source available restart source_down source_part lag_stated hold_reply clear";
+            let binds = "bound refused_version refused_scope unavailable rejected same_as";
+            let finds = "found unavailable ended rejected same_as dropped";
+            let reads = "content changed missing denied unavailable ended rejected same_as dropped";
+            let covers = "cover Whole,cover Part,cover Denied,cover Unavailable,cover behind,content behind,found holds";
+            let expected = stages
+                .split(' ')
+                .map(str::to_owned)
+                .chain(covers.split(',').map(str::to_owned));
+            let calls = [("bind", binds), ("find", finds), ("read", reads)];
+            let expected = expected.chain(calls.iter().flat_map(|(call, words)| {
+                words.split(' ').map(move |word| format!("{call} {word}"))
+            }));
+            for word in expected {
+                assert!(words.contains(&word), "SP-12: no step uses {word}");
+            }
+        }
+
+        fn stage_word(stage: &Stage) -> &'static str {
+            match stage {
+                Stage::Record(_) => "record",
+                Stage::Delete(_) => "delete",
+                Stage::Hide(_) => "hide",
+                Stage::TakeSource(_) => "take_source",
+                Stage::Available(_) => "available",
+                Stage::Restart => "restart",
+                Stage::SourceDown(_) => "source_down",
+                Stage::SourcePart(_) => "source_part",
+                Stage::LagStated(_) => "lag_stated",
+                Stage::HoldReply => "hold_reply",
+                Stage::Clear => "clear",
+            }
+        }
+
+        fn expect_word(expect: &Expect) -> &'static str {
+            match expect {
+                Expect::Bound(_) => "bound",
+                Expect::RefusedVersion(_) => "refused_version",
+                Expect::RefusedScope => "refused_scope",
+                Expect::Found(_) => "found",
+                Expect::Content(_) => "content",
+                Expect::Changed(_) => "changed",
+                Expect::Missing => "missing",
+                Expect::Denied => "denied",
+                Expect::Unavailable => "unavailable",
+                Expect::Ended => "ended",
+                Expect::Rejected => "rejected",
+                Expect::SameAs(_) => "same_as",
+                Expect::Dropped(_) => "dropped",
+            }
+        }
+
+        fn the_match_rule_and_the_hook() {
+            let id = ScopeId::mint(Timestamp::from_millis(1), 7).expect("an id");
+            let budget = Budget::capped_at(Cost::from_billionths(0));
+            let root = Scope::new(
+                id,
+                Authority::empty(),
+                budget,
+                CompartmentId::of(id),
+                Timestamp::from_millis(1),
+            );
+            let who = Identity::of_chain([&root]).expect("a root scope");
+            let name = |text: &str| SourceName::new(text).expect("a name");
+            let key = |text: &str| MemoryKey::new(text).expect("a key");
+            let provider = Arc::new(InMemoryRetrieval::default());
+            let record = |source: &str, at: &str, text: &str| {
+                provider.record(Entry {
+                    workspace: who.workspace(),
+                    source: name(source),
+                    key: key(at),
+                    content: Content::new(text.as_bytes().to_vec()),
+                    readers: BTreeSet::from([who.principal()]),
+                    provenance: Provenance::new("made by the case").expect("a provenance"),
+                })
+            };
+            for (source, at, text) in [
+                ("notes", "b-one", "qq once"),
+                ("notes", "a-three", "qq qq qq"),
+                ("notes", "c-none", "zz"),
+                ("notes", "d-one", "qq again"),
+                ("decisions", "a-one", "qq here"),
+            ] {
+                assert_eq!(
+                    record(source, at, text).as_str(),
+                    "r1",
+                    "SP-5: a count for each key"
+                );
+            }
+            let mut draws = 0;
+            let mut call = || {
+                draws += 1;
+                let id = CorrelationId::mint(Timestamp::from_millis(0), draws).expect("an id");
+                Call {
+                    id,
+                    deadline: Timestamp::from_millis(100),
+                }
+            };
+            let asked = BindRequest {
+                call: call(),
+                identity: who,
+                sources: [name("notes"), name("decisions")].into(),
+                operations: [Operation::Find, Operation::Read].into(),
+                session: None,
+                versions: [1].into(),
+            };
+            let now = Timestamp::from_millis(100);
+            let binding: Binding = match provider.bind(&asked).accept(&asked.call, now) {
+                Ok(BindAnswer::Bound(binding)) => {
+                    asked.take(binding).expect("a binding within its request")
+                }
+                Ok(BindAnswer::Refused(refusal)) => panic!("{refusal:?}"),
+                Err(dropped) => panic!("{dropped:?}"),
+            };
+            let claim =
+                |draw| Key::Claim(ClaimId::mint(Timestamp::from_millis(1), draw).expect("an id"));
+            let (claim, lesser) = if claim(9) > claim(3) {
+                (claim(9), claim(3))
+            } else {
+                (claim(3), claim(9))
+            };
+            let candidate = |key: &Key, version| Candidate {
+                key: key.clone(),
+                version,
+                text: Statement::new("qq record").expect("a text"),
+            };
+            let mut sent = vec![Logged::Bind(asked.clone())];
+            let mut find = |sources: &[&str], candidates: Vec<Candidate>| {
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: sources.iter().map(|source| name(source)).collect(),
+                    candidates,
+                    limit: PageLimit::new(8).expect("a limit"),
+                };
+                sent.push(Logged::Find(request.clone()));
+                match provider.find(&request).accept(&request.call, now, &binding) {
+                    Ok(FindAnswer::Found(found)) => found.hits,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let memory = |source: &str, at: &str| {
+                Hit::Memory(
+                    name(source),
+                    key(at),
+                    Revision::new("r1").expect("a revision"),
+                )
+            };
+            let one = [
+                memory("notes", "a-three"),
+                memory("notes", "b-one"),
+                memory("notes", "d-one"),
+            ];
+            assert_eq!(
+                find(&["notes"], Vec::new()),
+                one,
+                "SP-5 row 1: more occurrences first, then key bytes"
+            );
+            let two = vec![
+                memory("notes", "a-three"),
+                Hit::Record(claim.clone(), 4),
+                Hit::Record(lesser.clone(), 2),
+                memory("notes", "b-one"),
+                memory("notes", "d-one"),
+                memory("decisions", "a-one"),
+            ];
+            assert_eq!(
+                find(
+                    &["notes", "decisions"],
+                    vec![candidate(&claim, 4), candidate(&lesser, 2)]
+                ),
+                two,
+                "SP-5 row 2: candidates as sent, then sources as asked"
+            );
+            let third = Key::Claim(ClaimId::mint(Timestamp::from_millis(1), 5).expect("an id"));
+            let sent_three = vec![
+                candidate(&claim, 4),
+                candidate(&lesser, 2),
+                candidate(&third, 1),
+            ];
+            assert_eq!(
+                find(&["notes", "decisions"], sent_three),
+                [&two[..3], &[Hit::Record(third, 1)], &two[3..]].concat(),
+                "SP-5 row 2: every candidate stands ahead of the sources at equal counts"
+            );
+            let three = vec![
+                memory("notes", "a-three"),
+                memory("decisions", "a-one"),
+                memory("notes", "b-one"),
+                memory("notes", "d-one"),
+            ];
+            assert_eq!(
+                find(&["decisions", "notes"], Vec::new()),
+                three,
+                "SP-5 row 3: the request's order turns the tie"
+            );
+            assert_eq!(
+                provider.requests(),
+                sent,
+                "SP-4 row 1: the log holds each request in call order"
+            );
+            let mut limited = |fault: Option<Fault>| {
+                if let Some(fault) = fault {
+                    provider.fault(who.workspace(), name("notes"), fault);
+                }
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: vec![name("notes"), name("decisions")],
+                    candidates: Vec::new(),
+                    limit: PageLimit::new(2).expect("a limit"),
+                };
+                let answer = provider.find(&request).accept(&request.call, now, &binding);
+                provider.clear_faults();
+                match answer {
+                    Ok(FindAnswer::Found(found)) => (found.hits, found.more),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let (plain, part) = (limited(None), limited(Some(Fault::Part)));
+            assert_eq!(
+                (plain, part),
+                (
+                    (
+                        vec![memory("notes", "a-three"), memory("notes", "b-one")],
+                        true
+                    ),
+                    (vec![memory("notes", "a-three")], true)
+                ),
+                "RC-14 row 2: at a binding limit a part's hits are hits of the plain Find"
+            );
+            let mut bounded = |count: u128| {
+                let candidates = (0..count).map(|n| Candidate {
+                    key: Key::Claim(
+                        ClaimId::mint(Timestamp::from_millis(1), 100 + n).expect("an id"),
+                    ),
+                    version: 1,
+                    text: Statement::new("qq bulk").expect("a text"),
+                });
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: Vec::new(),
+                    candidates: candidates.collect(),
+                    limit: PageLimit::new(1).expect("a limit"),
+                };
+                provider.find(&request).accept(&request.call, now, &binding)
+            };
+            assert!(
+                matches!(bounded(64), Ok(FindAnswer::Found(_)))
+                    && bounded(65) == Ok(FindAnswer::Rejected),
+                "RC-7 row 3: a Find takes at most 64 candidates"
+            );
+
+            let runs = Arc::new(AtomicUsize::new(0));
+            let before = provider.requests().len();
+            let (watched, counted) = (Arc::downgrade(&provider), Arc::clone(&runs));
+            provider.on_call(Box::new(move || {
+                let provider = Weak::upgrade(&watched).expect("the provider stands");
+                let run = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(
+                    provider.requests().len(),
+                    before + run,
+                    "SP-4 row 3: the call in flight is logged"
+                );
+                provider.delete(
+                    who.workspace(),
+                    SourceName::new("notes").expect("a name"),
+                    MemoryKey::new("b-one").expect("a key"),
+                );
+            }));
+            let read = ReadRequest {
+                call: call(),
+                binding: binding.id().clone(),
+                source: name("notes"),
+                key: key("b-one"),
+                expected: Revision::new("r1").expect("a revision"),
+            };
+            let answer = provider.read(&read).accept(&read.call, now, &binding);
+            assert_eq!(
+                answer,
+                Ok(ReadAnswer::Missing),
+                "SP-4 row 3: the answer reads the state the hook left"
+            );
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                1,
+                "SP-4 row 3: the hook runs once in each call"
+            );
+            let later = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&later);
+            provider.on_call(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+            let _ = provider.read(&ReadRequest {
+                call: call(),
+                ..read
+            });
+            assert_eq!(
+                (runs.load(Ordering::SeqCst), later.load(Ordering::SeqCst)),
+                (1, 1),
+                "SP-4 row 4"
+            );
+            let mixed = BindRequest {
+                call: call(),
+                sources: [name("notes"), SourceName::tod()].into(),
+                ..asked.clone()
+            };
+            let granted = match provider.bind(&mixed).accept(&mixed.call, now) {
+                Ok(BindAnswer::Bound(offer)) => {
+                    mixed.take(offer).map(|bound| bound.sources().clone())
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                granted,
+                Some(BTreeSet::from([name("notes")])),
+                "the scripted provider grants a Bind that asks for tod its memory sources alone"
+            );
+            let mut lagged = || {
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: vec![name("notes")],
+                    candidates: Vec::new(),
+                    limit: PageLimit::new(8).expect("a limit"),
+                };
+                match provider.find(&request).accept(&request.call, now, &binding) {
+                    Ok(FindAnswer::Found(found)) => found,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let behind = |found: &Found| {
+                let cover = found.covers.get(&name("notes"));
+                matches!(cover, Some(Cover::Whole(Freshness::Behind(_))))
+            };
+            provider.fault(who.workspace(), name("notes"), Fault::Lag);
+            let (first, second) = (lagged(), lagged());
+            provider.clear_faults();
+            let plain = lagged();
+            assert!(
+                behind(&first) && behind(&second) && !behind(&plain),
+                "the scripted provider lays a fault on every call until clear_faults"
+            );
+            provider.fault(who.workspace(), name("notes"), Fault::Lag);
+            provider.hide(who, name("notes"), key("d-one"));
+            let hidden = lagged();
+            record("notes", "d-one", "qq written again");
+            assert_eq!(
+                lagged(),
+                hidden,
+                "the scripted provider moves neither the lagged answer nor its view for a write of \
+                 a key after its hide"
+            );
+            provider.clear_faults();
+            let view = |found: &Found| found.covers.get(&name("notes")).cloned();
+            provider.fault(who.workspace(), name("notes"), Fault::Lag);
+            let earlier = view(&lagged());
+            record("notes", "e-new", "qq new");
+            assert_ne!(
+                view(&lagged()),
+                earlier,
+                "the scripted provider names another view after a write that its principal sees"
+            );
+            provider.fault(who.workspace(), name("notes"), Fault::Part);
+            let part = ReadRequest {
+                call: call(),
+                binding: binding.id().clone(),
+                source: name("notes"),
+                key: key("a-three"),
+                expected: Revision::new("r1").expect("a revision"),
+            };
+            let served = provider.read(&part).accept(&part.call, now, &binding);
+            assert!(
+                matches!(served, Ok(ReadAnswer::Content(_))),
+                "the scripted provider serves a Read of a source in part: {served:?}"
+            );
+            let far = ScopeId::mint(Timestamp::from_millis(1), 8).expect("an id");
+            let far = Scope::new(
+                far,
+                Authority::empty(),
+                Budget::capped_at(Cost::from_billionths(0)),
+                CompartmentId::of(far),
+                Timestamp::from_millis(1),
+            );
+            let far = Identity::of_chain([&far]).expect("a root scope");
+            provider.record(Entry {
+                workspace: far.workspace(),
+                source: name("notes"),
+                key: key("a-far"),
+                content: Content::new(b"qq far".to_vec()),
+                readers: BTreeSet::from([far.principal()]),
+                provenance: Provenance::new("made by the case").expect("a provenance"),
+            });
+            provider.fault(who.workspace(), name("notes"), Fault::Down);
+            provider.restart();
+            let mut bound = |identity: Identity| {
+                let request = BindRequest {
+                    call: call(),
+                    identity,
+                    ..asked.clone()
+                };
+                match provider.bind(&request).accept(&request.call, now) {
+                    Ok(BindAnswer::Bound(offer)) => {
+                        request.take(offer).expect("a binding within its request")
+                    }
+                    other => panic!("{other:?}"),
+                }
+            };
+            let (near, far) = (bound(who), bound(far));
+            let mut cover = |binding: &Binding| {
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: vec![name("notes")],
+                    candidates: Vec::new(),
+                    limit: PageLimit::new(8).expect("a limit"),
+                };
+                match provider.find(&request).accept(&request.call, now, binding) {
+                    Ok(FindAnswer::Found(found)) => view(&found),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let covers = (cover(&near), cover(&far));
+            provider.clear_faults();
+            assert_eq!(
+                covers,
+                (
+                    Some(Cover::Unavailable),
+                    Some(Cover::Whole(Freshness::Unstated))
+                ),
+                "the scripted provider keeps a fault over restart and lays it on the named \
+                 workspace's source alone"
+            );
+            let turned = Arc::downgrade(&provider);
+            provider.on_call(Box::new(move || {
+                let provider = Weak::upgrade(&turned).expect("the provider stands");
+                provider.set_available(false);
+            }));
+            let out = BindRequest {
+                call: call(),
+                ..asked.clone()
+            };
+            let refused = provider.bind(&out).accept(&out.call, now);
+            provider.set_available(true);
+            let asked = FindRequest {
+                call: call(),
+                binding: near.id().clone(),
+                query: Query::new("qq").expect("a query"),
+                sources: vec![name("notes")],
+                candidates: Vec::new(),
+                limit: PageLimit::new(8).expect("a limit"),
+            };
+            let out = provider.find(&asked).accept(&asked.call, now, &near);
+            provider.set_available(true);
+            assert_eq!(
+                (refused, out),
+                (
+                    Ok(BindAnswer::Refused(Refusal::Unavailable)),
+                    Ok(FindAnswer::Unavailable)
+                ),
+                "SP-4 row 3: a Bind's and a Find's answer read the state the hook left"
+            );
         }
     }
 
