@@ -12935,6 +12935,41 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
         "{label}: c: the document by s: {seen:?}; the alerts by s: {told_alerts:?}; the status at the \
          end: {last:?}"
     );
+    let ids_of = |lines: &[String]| -> Vec<String> {
+        let restarts = lines
+            .iter()
+            .filter(|line| line.starts_with("alert kind=restarts "));
+        let named = restarts.filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix("subject="))
+        });
+        named.map(str::to_owned).collect()
+    };
+    let mut early = String::new();
+    if std::env::var_os("TOD_STUCK_REPEAT_FIRST").is_some() {
+        let all: Vec<&String> = first.iter().chain(&held_ids).collect();
+        let sent =
+            |id: &&&String| matches!(side.call(&post("/v1/intake", &event(id))), Ok((202, _)));
+        let count = all.iter().filter(sent).count();
+        let (from, mut seen) = (Instant::now(), Vec::<(u64, String)>::new());
+        while from.elapsed() < Duration::from_secs(knob("TOD_STUCK_AFTER_S", 100)) {
+            let line = format!("{} restart_alerts={}", read(), ids_of(&status()).len());
+            if seen.last().is_none_or(|last| last.1 != line) {
+                seen.push((from.elapsed().as_secs(), line));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        early = format!(
+            "ahead of any cancel a repeat of each of the {} keys: answered_202={count}; the document \
+             and the count of restart alerts by s behind it: {seen:?};",
+            all.len()
+        );
+    }
+    let ids = if early.is_empty() {
+        ids
+    } else {
+        ids_of(&status())
+    };
     let mut cancelled = Vec::new();
     for id in &ids {
         let said = word_through(&side, "cancel", Some(id));
@@ -12964,7 +12999,7 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
         *states.entry(state).or_default() += 1;
     }
     println!(
-        "{label}: d: the restart alerts named {} tasks; a cancel of each through the endpoint: \
+        "{label}: d: {early} the restart alerts then named {} tasks; a cancel of each through the endpoint: \
          {cancelled:?}; the document behind them: {behind}; the alerts behind them: {status_behind:?}; \
          a repeat of each of the {} keys: answered_202={repeats} rested={rested}; the document: \
          {at_the_end}; the status: {status_at_the_end:?}; the service ended {ended}; the paused life: \
