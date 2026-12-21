@@ -37,16 +37,39 @@ pub(super) fn wall_micros() -> u64 {
     })
 }
 
+const JUMP: &str = "jump";
+
+/// The play's one step of every clock: `(at, by)` in milliseconds, read from the file `jump` of `dir`. Where the
+/// directory holds no such file, no clock steps.
+pub(super) fn jump(dir: &Path) -> (u64, u64) {
+    let text = std::fs::read_to_string(dir.join(JUMP)).unwrap_or_default();
+    let mut numbers = text.split_whitespace().map(|word| word.parse().ok());
+    match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(at), Some(by)) => (at, by),
+        _ => (u64::MAX, 0),
+    }
+}
+
+pub(super) fn lay_jump(dir: &Path, (at, by): (u64, u64)) {
+    std::fs::write(dir.join(JUMP), format!("{at} {by}\n")).expect("the jump's file is written");
+}
+
+/// The milliseconds a clock of the play stands ahead of its start, `elapsed` wall milliseconds into the play.
+pub(super) fn ahead(elapsed: u64, (at, by): (u64, u64)) -> u64 {
+    AHEAD + elapsed + if elapsed >= at { by } else { 0 }
+}
+
 pub(super) fn seat(dir: &Path, epoch: u64, ports: &Ports) -> (Set, Arc<AtomicBool>) {
     let made = set(LAY, &Store::Kept(dir.to_path_buf()), ports);
     let backed = made.gate.backed().expect("a gate over the kernel");
     let clock = backed.world().shelf.clock();
     let stop = Arc::new(AtomicBool::new(false));
     let ticking = Arc::clone(&stop);
+    let step = jump(dir);
     std::thread::spawn(move || {
         let mut told = 0_u64;
         while !ticking.load(Ordering::SeqCst) {
-            let now = AHEAD + wall_micros().saturating_sub(epoch) / 1_000;
+            let now = ahead(wall_micros().saturating_sub(epoch) / 1_000, step);
             if now > told {
                 clock.advance(now - told);
                 told = now;
@@ -305,6 +328,8 @@ pub fn child(role: &str, dir: &Path, numbers: [u64; 7], ports: &Ports) {
         "locker" => locks(dir, numbers),
         "inside" => super::inside::acts(dir, numbers, ports),
         "next" => super::inside::follows(dir, numbers, ports),
+        "later" => super::later::follows(dir, numbers, ports),
+        "taker" => super::later::takes(dir, numbers, ports),
         _ => writes(dir, numbers[0], numbers[2], ports),
     }
 }

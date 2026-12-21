@@ -41,7 +41,15 @@ use super::crew::{
 use super::{LAY, second_lease};
 
 pub const KINDS: [&str; 3] = ["model", "effect", "tool"];
-pub const PLACES: [&str; 6] = ["read", "send", "reply", "commit", "held", "provision"];
+pub const PLACES: [&str; 7] = [
+    "read",
+    "send",
+    "reply",
+    "commit",
+    "held",
+    "provision",
+    "rebuild",
+];
 /// The calls that the places `send` and `reply` stall at: one for each verb.
 const LEAVES: [&str; 3] = [MODEL_CALL, DELIVER, SUBMIT];
 const NONE: u64 = u64::MAX;
@@ -51,8 +59,9 @@ const REPLY: u64 = 2;
 const COMMIT: u64 = 3;
 const IN_HELD: u64 = 4;
 const AT_PROVISION: u64 = 5;
-const SOCKET: &str = "backend.sock";
-const BLOBS: &str = "blobs";
+pub(super) const REBUILD: u64 = 6;
+pub(super) const SOCKET: &str = "backend.sock";
+pub(super) const BLOBS: &str = "blobs";
 
 struct Shared {
     file: FsBlobStore,
@@ -152,6 +161,7 @@ struct Watch {
     /// polling and a 500 ms delay.
     lag: Option<u64>,
     open: Mutex<Option<(u64, &'static str, u64)>>,
+    called: AtomicU64,
 }
 
 impl Watch {
@@ -222,6 +232,9 @@ impl Tap for Watch {
             self.stall("provision");
         }
         let open = (self.millis(), self.holder(), self.micros());
+        if port == MODEL_CALL {
+            self.called.store(open.2, Ordering::SeqCst);
+        }
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = Some(open);
     }
 
@@ -245,7 +258,7 @@ impl Tap for Watch {
 
 /// `rows` reads the task row's token, version, state and two facts, the scope's settled spend and holds, and
 /// the store's trace entries, operations, waits and notes.
-fn rows(observer: &Arc<dyn RecordStore>, task: TaskId, scope: ScopeId) -> String {
+pub(super) fn rows(observer: &Arc<dyn RecordStore>, task: TaskId, scope: ScopeId) -> String {
     let read = |key: RowKey| observer.get(&key).ok().flatten();
     let held = read(RowKey::Task(task)).map(|row| (row.version(), row.into_record()));
     let held = match held {
@@ -287,7 +300,7 @@ fn rows(observer: &Arc<dyn RecordStore>, task: TaskId, scope: ScopeId) -> String
     )
 }
 
-fn outcome(answer: Result<ModelOutcome, KernelError>) -> String {
+pub(super) fn outcome(answer: Result<ModelOutcome, KernelError>) -> String {
     match answer {
         Ok(ModelOutcome::Answered { charge, .. }) => {
             format!("Answered, charged {}", charge.billionths())
@@ -303,10 +316,14 @@ fn outcome(answer: Result<ModelOutcome, KernelError>) -> String {
 /// The holder's child: `kind` indexes `KINDS`, `place` indexes `PLACES`, and `bound` is the longest stall in
 /// milliseconds. When `shared` is nonzero, the holder uses `dir/sink.jsonl` and waits `lag` microseconds after
 /// polling ends.
-pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], ports: &Ports) {
+pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, turns]: [u64; 7], ports: &Ports) {
     let (made, stop) = seat(dir, epoch, ports);
     let backed = made.gate.backed().expect("a gate over the kernel");
-    let counted = Arc::new(Counted::over(backed.world().shelf.open(), Arc::default()));
+    let cost = Arc::<Mutex<retrieval_wire::gate::counted::Cost>>::default();
+    let counted = Arc::new(Counted::over(
+        backed.world().shelf.open(),
+        Arc::clone(&cost),
+    ));
     let (task, scope, observer, mut wired) = {
         let world = backed.world();
         let store: Arc<dyn RecordStore> = counted.clone();
@@ -327,6 +344,7 @@ pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], p
         place: AtomicU64::new(NONE),
         lag: (shared != 0).then_some(lag),
         open: Mutex::new(None),
+        called: AtomicU64::new(0),
     });
     let tap = || -> Arc<dyn Tap> { watch.clone() };
     wired.entropy = Arc::new(InMemoryEntropy::new(41));
@@ -391,6 +409,56 @@ pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], p
     } else {
         watch.place.store(place, Ordering::SeqCst);
     }
+    let entered = Arc::new(AtomicU64::new(0));
+    if place == REBUILD {
+        let limit = Cost::from_billionths(u64::MAX);
+        let (watching, mark) = (Arc::clone(&watch), Arc::clone(&entered));
+        let hook = move |committed: &Transaction| {
+            if committed.puts().iter().any(|put| leaves(put.record())) {
+                mark.store(watching.micros(), Ordering::SeqCst);
+            }
+        };
+        counted.hooks().after_commit = Some(Box::new(hook));
+        let (mut answered, mut started) = (0_u64, 0_u64);
+        for turn in 0..turns {
+            started = watch.micros();
+            let asked = kernel.model_call(&lease, run, &policy(), b"Answer in one line.\n", limit);
+            answered += u64::from(matches!(asked, Ok(ModelOutcome::Answered { .. })));
+            if turn == 0 || turn + 1 == turns {
+                println!("turn\t{}\t{}", turn + 1, outcome(asked));
+            }
+        }
+        let entry = entered.swap(0, Ordering::SeqCst);
+        let ahead_of_entry = entry.saturating_sub(started);
+        let span = watch.called.load(Ordering::SeqCst).saturating_sub(entry);
+        println!(
+            "turns\t{answered}\t{}\t{ahead_of_entry}\t{span}",
+            watch.millis()
+        );
+        let spent = {
+            let cost = cost.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut gets, mut commits, mut nanos) = (0_u64, 0_u64, [0_u64; 3]);
+            for (tally, span) in cost.by.iter().zip(&cost.nanos) {
+                gets += tally.gets;
+                commits += tally.commits;
+                nanos[0] += span.gets;
+                nanos[1] += span.pages;
+                nanos[2] += span.commits;
+            }
+            let [in_gets, in_pages, in_commits] = nanos.map(|nanos| nanos / 1_000);
+            format!("{gets}\t{in_gets}\t{in_pages}\t{commits}\t{in_commits}")
+        };
+        println!("spent\t{spent}");
+        let term = lease.expires_at.as_millis().saturating_sub(START + AHEAD) * 1_000;
+        let due = (term + bound + lag).saturating_sub(ahead_of_entry + span / 2);
+        while watch.micros() + 2_000 < due {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        while watch.micros() < due {
+            std::hint::spin_loop();
+        }
+        println!("due\t{due}\t{}\t{term}", watch.micros());
+    }
     let began = watch.millis();
     let answer = match (verb, prepared) {
         ("model", Ok(_)) => {
@@ -410,6 +478,10 @@ pub fn acts(dir: &Path, [epoch, kind, place, bound, shared, lag, _]: [u64; 7], p
     };
     let (ended, state) = (watch.millis(), watch.holder());
     println!("verb\t{answer}\t{began}\t{ended}\t{state}");
+    if place == REBUILD {
+        let (entry, called) = (entered.load(Ordering::SeqCst), &watch.called);
+        println!("entry\t{entry}\t{}", called.load(Ordering::SeqCst));
+    }
     println!("rows\t{}", rows(&observer, task, scope));
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(20));
@@ -448,6 +520,7 @@ pub fn follows(dir: &Path, [epoch, _, _, _, _, lag, _]: [u64; 7], ports: &Ports)
         place: AtomicU64::new(NONE),
         lag: Some(lag),
         open: Mutex::new(None),
+        called: AtomicU64::new(0),
     });
     wired.entropy = Arc::new(InMemoryEntropy::new(43));
     wired.destination = Arc::new(Tapped(sink(dir), watch.clone()));

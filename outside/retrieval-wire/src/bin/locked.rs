@@ -25,6 +25,8 @@ mod crew;
 mod crowd;
 #[path = "locked/inside.rs"]
 mod inside;
+#[path = "locked/later.rs"]
+mod later;
 
 const EDGES: [u64; 11] = [
     2_500, 3_000, 4_000, 6_000, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
@@ -393,6 +395,50 @@ fn main() {
         println!("{line}");
         return;
     }
+    if let [mode, root, turns, more @ ..] = all.as_slice()
+        && mode == "rebuild"
+    {
+        let turns = turns.parse().unwrap_or(300);
+        let word = |at: usize, or: u64| {
+            more.get(at)
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(or)
+        };
+        let (past, claim) = (word(0, 1_300), word(1, 1_300));
+        let (follow, early) = (word(2, 0), word(3, 0));
+        println!("{}", later::REBUILT_HEAD);
+        let line = later::rebuilt(Path::new(root), [turns, past, claim, follow, early], &ports);
+        println!("{line}");
+        return;
+    }
+    if let [mode, root, place, seconds, more @ ..] = all.as_slice()
+        && mode == "later"
+    {
+        let value = |name: &str| more.iter().find_map(|word| word.strip_prefix(name));
+        let one = |name: &str, or: u64| {
+            let parsed = value(name).and_then(|text| text.parse().ok());
+            parsed.unwrap_or(or)
+        };
+        let jump = value("jump=").and_then(|text| text.split_once(','));
+        let jump = jump.map_or((0, 0), |(at, by)| {
+            (at.parse().unwrap_or(0), by.parse().unwrap_or(0))
+        });
+        let place = inside::PLACES.iter().position(|name| name == place);
+        let lay = later::Lay {
+            place: place.unwrap_or(5) as u64,
+            seconds: seconds.parse().unwrap_or(60),
+            lag_micros: one("lag=", 0),
+            ahead_millis: one("ahead=", 0),
+            behind_millis: one("behind=", 0),
+            job_millis: one("job=", 1_000),
+            calls: one("calls=", 1),
+            jump,
+            held_job: usize::try_from(one("hold=", 0)).unwrap_or(0),
+        };
+        println!("{}", later::HEAD);
+        println!("{}", later::later(Path::new(root), &lay, &ports));
+        return;
+    }
     if let [mode, root, writers, verb, place, seconds, more @ ..] = all.as_slice()
         && mode == "inside"
     {
@@ -483,7 +529,7 @@ fn main() {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] [lock=<milliseconds behind the run's start at which a further connection takes the write lock>,<milliseconds it holds the lock>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply|commit|held|provision> <the longest stall, seconds> [shared=<the old holder's lag behind the taking, microseconds>,<the next holder's lag behind its claim, microseconds>] [backend=<the old holder's lag behind the taking, microseconds>,<0 for a next holder whose run hangs, or n for one tool call n - 1 milliseconds behind the next holder's run's start>] | locked clock <directory> <calls> [label] [model|effect|tool] [far]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell] | locked crowd <directory> <writers> <puts|passes|puts+seeker> <pause, microseconds> <period, microseconds> <seconds> | locked crew <directory> <writers> <the seeker's pause, microseconds, or none> <the holder's pause, microseconds> <seconds> [asks=<milliseconds between two requests of the holder's run>] [kind=wake|step|model] [stall=<the run's age, milliseconds>,<the length, milliseconds>] [seekers=<count>] [lock=<milliseconds behind the run's start at which a further connection takes the write lock>,<milliseconds it holds the lock>] | locked inside <directory> <writers> <model|effect|tool> <read|send|reply|commit|held|provision> <the longest stall, seconds> [shared=<the old holder's lag behind the taking, microseconds>,<the next holder's lag behind its claim, microseconds>] [backend=<the old holder's lag behind the taking, microseconds>,<0 for a next holder whose run hangs, or n for one tool call n - 1 milliseconds behind the next holder's run's start>] | locked clock <directory> <calls> [label] [model|effect|tool] [far] | locked later <directory> <read|send|reply|commit|held|provision> <the longest stall, seconds> [lag=<the old holder's lag behind the taking, microseconds>] [ahead=<milliseconds a Start waits before the backend takes it>] [behind=<milliseconds a Start's reply waits>] [job=<milliseconds from a job's acceptance to its finish>] [calls=<tool calls of the next holder's runs>] [jump=<milliseconds into the play>,<milliseconds every clock steps forward>] [hold=<the place, from 1, of the job that finishes one second behind the jump>] | locked rebuild <directory> <turns of the run ahead of the call> [microseconds from the lease's term to the other worker's first try] [microseconds its claim is taken to last] [1 for a model call of the other worker's own half a second behind its claim] [1 for a worker that asks its claim every 200 microseconds from the play's start]"
         ),
     }
 }

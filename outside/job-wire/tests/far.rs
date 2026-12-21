@@ -1,9 +1,10 @@
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use job_wire::backend::{Ask, Backend, Reply};
-use job_wire::far::{ask_bytes, ask_of, line, reply_bytes, reply_of, serve};
+use job_wire::far::{Pace, ask_bytes, ask_of, line, reply_bytes, reply_of, serve, serve_paced};
 use job_wire::{BOUND, WireCompute, WireSandbox};
 use tod_core::ports::compute::Compute;
 use tod_core::ports::sandbox::{COMMAND_V1, Sandbox, Submitted};
@@ -162,4 +163,65 @@ fn two_provisions_at_once_for_one_owner_make_two_instances() {
         assert_eq!(thread.join().expect("the thread ends"), (0, true));
     }
     assert_eq!(backend.instances().len(), 2);
+}
+
+fn paced(pace: Pace) -> (Backend, PathBuf) {
+    let backend = Backend::start();
+    backend.set_clock(START);
+    let path = socket();
+    let listener = UnixListener::bind(&path).expect("the socket binds");
+    serve_paced(&backend, listener, BOUND, pace);
+    (backend, path)
+}
+
+/// How many instances of the task the second connection lists 100 ms into the first connection's `provision`,
+/// and how many once that `provision` returned.
+fn listed_inside_a_provision(pace: Pace) -> (usize, usize) {
+    let (backend, path) = paced(pace);
+    let (maker, _) = pair(&path);
+    let (other, _) = pair(&path);
+    let until = Timestamp::from_millis(START + 60_000);
+    let making = std::thread::spawn(move || maker.provision(task(1), until).is_ok());
+    std::thread::sleep(Duration::from_millis(100));
+    let inside = other.held(task(1)).expect("a list").len();
+    assert!(
+        making.join().expect("the thread ends"),
+        "the provision ends"
+    );
+    let behind = other.held(task(1)).expect("a list").len();
+    assert_eq!(backend.instances().len(), 1);
+    (inside, behind)
+}
+
+#[test]
+fn a_start_held_ahead_is_listed_at_the_wait_s_end_and_one_held_behind_at_once() {
+    let wait = Duration::from_millis(400);
+    let ahead = Pace {
+        ahead: wait,
+        behind: Duration::ZERO,
+    };
+    assert_eq!(listed_inside_a_provision(ahead), (0, 1));
+    let behind = Pace {
+        ahead: Duration::ZERO,
+        behind: wait,
+    };
+    assert_eq!(listed_inside_a_provision(behind), (1, 1));
+}
+
+#[test]
+fn a_held_start_of_one_connection_delays_no_other_connection() {
+    let pace = Pace {
+        ahead: Duration::from_millis(400),
+        behind: Duration::ZERO,
+    };
+    let (_backend, path) = paced(pace);
+    let (maker, _) = pair(&path);
+    let (other, _) = pair(&path);
+    let until = Timestamp::from_millis(START + 60_000);
+    let making = std::thread::spawn(move || maker.provision(task(1), until).is_ok());
+    std::thread::sleep(Duration::from_millis(50));
+    let began = Instant::now();
+    assert_eq!(other.held(task(2)).expect("a list").len(), 0);
+    assert!(began.elapsed() < Duration::from_millis(200));
+    assert!(making.join().expect("the thread ends"));
 }

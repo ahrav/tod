@@ -213,12 +213,28 @@ fn receive(stream: &mut UnixStream) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn answer(mut stream: UnixStream, line: &Line, bound: Duration) {
+/// How long the server holds a `Start` request: `ahead` before the backend takes it, so the instance stands at
+/// the wait's end, and `behind` between the backend's answer and the reply, so the instance is listed while its
+/// maker still waits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pace {
+    pub ahead: Duration,
+    pub behind: Duration,
+}
+
+fn answer(mut stream: UnixStream, line: &Line, bound: Duration, pace: Pace) {
     while let Ok(body) = receive(&mut stream) {
         let Some(ask) = ask_of(&body) else { break };
+        let start = matches!(ask, Ask::Start { .. });
+        if start {
+            std::thread::sleep(pace.ahead);
+        }
         let Ok(reply) = line.ask(ask, bound) else {
             break;
         };
+        if start {
+            std::thread::sleep(pace.behind);
+        }
         if send(&mut stream, &reply_bytes(&reply)).is_err() {
             break;
         }
@@ -226,11 +242,16 @@ fn answer(mut stream: UnixStream, line: &Line, bound: Duration) {
 }
 
 pub fn serve(backend: &Backend, listener: UnixListener, bound: Duration) {
+    serve_paced(backend, listener, bound, Pace::default());
+}
+
+/// Each connection has a thread of its own, so one connection's held `Start` delays no other connection.
+pub fn serve_paced(backend: &Backend, listener: UnixListener, bound: Duration, pace: Pace) {
     let line = backend.line();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
             let line = line.clone();
-            std::thread::spawn(move || answer(stream, &line, bound));
+            std::thread::spawn(move || answer(stream, &line, bound, pace));
         }
     });
 }
