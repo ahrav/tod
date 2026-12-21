@@ -404,7 +404,9 @@ locked handle until its last `Share` drops; while it does and the lock file stan
 file in the process join through the entry; each connection of such an entry keeps `HOLD` set, and `ack` on it
 lowers behind a synced commit of its handle. `Lock` says what `admit_as` does with the directory handle it is
 given: `Shared` turns its lock shared and the connection keeps it, `Kept` leaves the lock as taken with the
-connection, and `Sole` gives the handle to the entry.
+connection, and `Sole` gives the handle to the entry. A third place where the source says less than the code
+does: the rustdoc of `joined` keeps its base wording, which names the open under the shared lock alone, and the
+function also opens the connection of a join through the sole owner's entry, as point 3 has it.
 
 *A trace of three cases.* One run each of three cases of `unsynced.rs` on the builder's host, under `strace -f
 -y -s 0 -e trace=fdatasync,fsync,pwrite64`, of the crate's unit-test binary with SHA-256
