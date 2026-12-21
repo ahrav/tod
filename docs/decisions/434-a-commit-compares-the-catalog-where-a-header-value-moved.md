@@ -3,8 +3,9 @@ Area: SQLite record store
 
 This entry replaces a sentence of `37-one-contract-transaction-is-one-sql-transaction.md`, narrows a sentence of
 that entry and one of `37-the-closing-round-s-declines-on-the-record-store.md` to a commit that compares the
-catalog, and completes three sentences of `408-the-three-stores-keep-their-statements-compiled.md`, each quoted
-below. Every other line of those entries stands. The change is the optimization that follows #408: the
+catalog, completes three sentences of `408-the-three-stores-keep-their-statements-compiled.md` and completes two
+sentences of `415-the-record-store-keeps-the-pending-figures-of-asked-sources.md`, each quoted below. Every
+other line of those entries stands. The change is the optimization that follows #408: the
 measurement that #434 cites read the comparison's cost behind the kept statements of #408.
 
 ## The replaced sentence
@@ -107,13 +108,44 @@ the lane's base stands in `419-the-tasks-at-the-restart-bound-are-a-third-due-en
 - "A commit prepares the same text through the cache by `layout::holds_kept`" (lines 92 to 93): this holds where
   a commit compares.
 
+## The summary's read of the data version
+
+#415 landed ahead of this entry: `pending_event_summary` reads `PRAGMA main.data_version` ahead of its count, and
+this entry's branch took the default branch with it. The summary's read and the commit's are one kept statement.
+This entry completes two sentences of `415-the-record-store-keeps-the-pending-figures-of-asked-sources.md`:
+
+- "It reads the data version: one statement that reads no row of a table, compiled at each use as
+  `408-the-three-stores-keep-their-statements-compiled.md` rules for a pragma." (lines 28 to 29): the summary
+  reads it through `query_row_kept`, as a commit does, so a connection holds one compiled statement of the text
+  `DATA_VERSION`, and the first commit or summary on the connection compiles it. A later summary compiles
+  nothing. A quarantined handle keeps no statement, so its summary compiles the read at each use, as each of its
+  reads does.
+- "No function of the handle but the summary reads the data version." (line 41): a commit reads it too, inside
+  its transaction and behind the `meta` row. Each of the two reads takes the engine's value at its own moment.
+
+The summary's four steps, their order and their answers stand as #415 has them. One thing moves with the kept
+statement: an error that rises where the engine compiles the read, an authorizer's `Deny` among them, can rise
+only at the statement's first use on the connection. Two landed cases held the compile at each summary:
+
+- `a_denied_read_of_the_data_version_answers_unavailable_and_the_next_summary_counts` of
+  `tests/pending_figures.rs` failed the read at the handle's second summary through an authorizer that answered
+  `Deny` for the pragma, and the engine asks an authorizer where it compiles a statement. Its set-up now fails
+  the read where it runs: a progress handler of the case's connection interrupts the statement while the case's
+  flag is set. Every line and expectation behind the set-up stands: the summary of a handle that keeps figures
+  answers `Unavailable`, the handle holds no fault, and the next summary counts the peer's commit.
+- `each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use` of `tests/kept_statements.rs` moves
+  by an exact equality: it reads the run counters of the data version's statement as 1 to 12, the ten commits
+  and the two summaries of its trace on one statement, where it read 1 to 10 for the commits; the schema
+  version's stay 1 to 10.
+
 ## What a caller sees
 
 - Every commit runs the two reads, and a commit that leaves the comparison out runs no read of the catalog.
 - An authorizer of a connection handed to `SqliteStore::from_connection`, which that function's rustdoc asks a
-  caller to hand over without one, is asked about each of the two reads where the engine compiles it, at the
-  handle's first commit and behind an expiry; one that answers `Deny` or `Ignore` for either fails that commit
-  with a fault at `Phase::Meta`, where a commit before this entry compiled neither.
+  caller to hand over without one, is asked about each of the two reads where the engine compiles it: the schema
+  version at the handle's first commit, the data version at its first commit or its first summary, and each
+  behind an expiry. One that answers `Deny` or `Ignore` for either at a commit fails that commit with a fault at
+  `Phase::Meta`, where a commit before this entry compiled neither.
 - An edit of the catalog through the store's own connection that moves neither value quarantines the handle
   after at most 1,023 further commits, where before this entry the next commit did.
 
@@ -180,7 +212,4 @@ changes.
   and it comes forward with a measurement that shows such a read on their commit paths.
 - A bound other than 1,024: the bound costs one comparison in 1,024 commits, which the independent measurement
   reads as under 0.006 microseconds a commit, and it moves with a ruling of the decision panel.
-- #415 reads the same text `PRAGMA main.data_version` in `pending_event_summary`. The ticket of the two that
-  lands second makes the two reads one kept text, states the count of kept texts against its base, and says
-  whether one stored value serves the commit's comparison and the summary or why two stay.
 - The deferred sync of the empty chunk's commit is another matter, refuted as built, and no part of this entry.

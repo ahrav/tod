@@ -924,7 +924,7 @@ impl RecordStore for SqliteStore {
         let mut inner = self.settled();
         let version = inner
             .idle()?
-            .query_row(DATA_VERSION, [], |row| row.get::<_, i64>(0));
+            .query_row_kept(DATA_VERSION, [], |row| row.get::<_, i64>(0));
         let version = version.map_err(|error| inner.read_error(&error))?;
         if inner.stamp != Some(version) {
             inner.counted.clear();

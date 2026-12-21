@@ -249,9 +249,16 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
         let expected: Vec<i32> = (1..=uses).collect();
         assert_eq!(*counted, expected, "the run counters of {sql}");
     }
-    for sql in COMMIT_READS {
+    let commits = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let both = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    for (sql, uses) in COMMIT_READS.into_iter().zip([&both[..], &commits[..]]) {
         let counted = runs.get(sql).map(Vec::as_slice);
-        assert_eq!(counted, Some(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]), "{sql}");
+        assert_eq!(
+            counted,
+            Some(uses),
+            "{sql}: the data version ran 10 times for the commits and runs 12 with the two summaries, \
+             the schema version 10 as before"
+        );
     }
     let first = runs
         .iter()
