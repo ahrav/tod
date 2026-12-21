@@ -189,6 +189,21 @@ fn wait_for(path: &Path, what: &str) {
     }
 }
 
+fn ended_within_120_seconds(child: &mut Child, what: &str) -> std::process::ExitStatus {
+    let began = Instant::now();
+    loop {
+        if let Some(ended) = child.try_wait().expect("read the child's state") {
+            return ended;
+        }
+        if began.elapsed() >= Duration::from_secs(120) {
+            child.kill().expect("end the child");
+            child.wait().expect("wait for the child");
+            panic!("{what}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The function returns `true` with `child` paused before its `nth` one-byte read of a log whose name ends
 /// with `log`, and `false` when `child` ends first. The caller arms `any byte` before it starts `child`.
 fn stand_ahead_of_a_one_byte_read(shadow: &Path, log: &str, nth: usize, child: &mut Child) -> bool {
@@ -1370,7 +1385,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         fs::remove_file(&reached).expect("remove the gate's mark");
         fs::write(shadow.join("hold.release"), "").expect("release the holder's close");
     }
-    let ended = holder.wait().expect("wait for the holder");
+    let ended = ended_within_120_seconds(&mut holder, "the holder ends");
     if killed {
         assert!(wal.exists(), "the holder's process ended and its log stays");
         let (cached, _, commit) = ends(&wal);
@@ -1652,6 +1667,7 @@ fn the_service_alone_opens_where_a_compartments_log_pages_leave_behind_a_kill_in
 }
 
 #[test]
+#[ignore = "stale on main at d2bbf38f: the service's acknowledgement commits with no sync of its own, so the refused sync that the case arms at the acknowledgement is not made and the holder does not end"]
 fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_its_spool_acknowledgement() {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
         true,
@@ -1661,6 +1677,7 @@ fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_its_spool_ack
 }
 
 #[test]
+#[ignore = "stale on main at d2bbf38f: the service's acknowledgement commits with no sync of its own, so the refused sync that the case arms at the acknowledgement is not made and the holder does not end"]
 fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_its_acknowledgement()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(

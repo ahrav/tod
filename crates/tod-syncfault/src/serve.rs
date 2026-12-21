@@ -90,12 +90,15 @@ pub fn serve(args: &[&str]) -> ExitCode {
     });
     let count = notes.with_extension("waits");
     let (hold, held) = (notes.with_extension("hold"), notes.with_extension("held"));
+    let world = PathBuf::from(root);
     let wait = Box::new(move |_period: Duration| {
         let seen = counted.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = fs::write(&count, seen.to_string());
+        take_feed(&world);
         std::thread::sleep(Duration::from_millis(10));
         while hold.exists() {
             let _ = fs::write(&held, seen.to_string());
+            take_feed(&world);
             std::thread::sleep(Duration::from_millis(2));
         }
         if stop.exists() {
@@ -154,15 +157,29 @@ pub fn feed(args: &[&str]) -> ExitCode {
         return ExitCode::from(2);
     };
     let layout = Layout::new(&PathBuf::from(root)).expect("the root's layout");
-    let spool = match IntakeSpool::open(&layout.data().join(SPOOL)) {
-        Ok(spool) => spool,
-        Err(error) => {
-            println!("FEED\topen\tERR\t{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let length = std::env::var("SYNCFAULT_FEED_BODY").ok();
     let body = "b".repeat(length.and_then(|text| text.parse().ok()).unwrap_or(1));
+    let dir = layout.data().join(SPOOL);
+    let held = fs::File::open(&dir)
+        .is_ok_and(|dir| matches!(dir.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+    let (lines, failed) = if held {
+        through_the_owner(Path::new(root), ids, &body)
+    } else {
+        match IntakeSpool::open(&dir) {
+            Ok(spool) => appended(&spool, ids, &body),
+            Err(error) => (format!("FEED\topen\tERR\t{error}\n"), true),
+        }
+    };
+    print!("{lines}");
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn appended(spool: &IntakeSpool, ids: &[&str], body: &str) -> (String, bool) {
+    let mut lines = String::new();
     let mut failed = false;
     for id in ids {
         let envelope = format!(
@@ -172,16 +189,69 @@ pub fn feed(args: &[&str]) -> ExitCode {
         let kind = EventKind::new("feed.mail").expect("an event kind");
         let arrival = Arrival::new(key, kind, Vec::new(), envelope.into_bytes());
         match spool.append(&source(), &arrival) {
-            Ok(position) => println!("FEED\t{id}\tOK\t{position:?}"),
+            Ok(position) => lines.push_str(&format!("FEED\t{id}\tOK\t{position:?}\n")),
             Err(error) => {
                 failed = true;
-                println!("FEED\t{id}\tERR\t{error:?}");
+                lines.push_str(&format!("FEED\t{id}\tERR\t{error:?}\n"));
             }
         }
     }
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+    (lines, failed)
+}
+
+fn request(root: &Path) -> PathBuf {
+    root.with_extension("feed")
+}
+
+fn answer(root: &Path) -> PathBuf {
+    root.with_extension("fed")
+}
+
+/// `through_the_owner` writes the body and the ids to `ROOT.feed` and waits up to 60 seconds for the lines
+/// that the process running `serve` over `root` writes to `ROOT.fed`.
+fn through_the_owner(root: &Path, ids: &[&str], body: &str) -> (String, bool) {
+    let (request, answer) = (request(root), answer(root));
+    let _ = fs::remove_file(&answer);
+    let staged = request.with_extension("feed-staged");
+    let text = format!("{body}\n{}\n", ids.join("\n"));
+    let asked = fs::write(&staged, text).and_then(|()| fs::rename(&staged, &request));
+    if let Err(error) = asked {
+        return (format!("FEED\task\tERR\t{error}\n"), true);
     }
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(60) {
+        if let Ok(lines) = fs::read_to_string(&answer) {
+            let failed = lines.contains("\tERR\t");
+            return (lines, failed);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (
+        "FEED\tanswer\tERR\tno answer inside 60 seconds\n".to_owned(),
+        true,
+    )
+}
+
+/// `take_feed` appends the arrivals that `ROOT.feed` names through a handle of this process and writes one
+/// line for each to `ROOT.fed`.
+fn take_feed(root: &Path) {
+    let request = request(root);
+    let Ok(text) = fs::read_to_string(&request) else {
+        return;
+    };
+    let mut asked = text.lines();
+    let body = asked.next().unwrap_or("b");
+    let ids: Vec<&str> = asked.collect();
+    let spool = Layout::new(root)
+        .map_err(|error| format!("{error:?}"))
+        .and_then(|layout| {
+            IntakeSpool::open(&layout.data().join(SPOOL)).map_err(|error| error.to_string())
+        });
+    let (lines, _) = match spool {
+        Ok(spool) => appended(&spool, &ids, body),
+        Err(error) => (format!("FEED\topen\tERR\t{error}\n"), true),
+    };
+    let staged = answer(root).with_extension("fed-staged");
+    let _ = fs::remove_file(&request);
+    let _ = fs::write(&staged, lines).and_then(|()| fs::rename(&staged, answer(root)));
 }
