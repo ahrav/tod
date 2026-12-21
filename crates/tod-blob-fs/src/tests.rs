@@ -93,6 +93,26 @@ fn busy_timeout(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
     pragma(store, compartment, "busy_timeout")
 }
 
+/// `held_briefly` acquires the compartment's write lock before returning, so a writer on another connection meets
+/// a held lock until the worker rolls back after sleeping for at least 100 ms.
+fn held_briefly(path: &Path) -> std::thread::JoinHandle<()> {
+    let holder = open_file(path).expect("open a further connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("give the write lock back");
+    })
+}
+
+fn set_wait(entry: &mut crate::Compartment, wait: std::time::Duration) {
+    entry.wait = Some(wait);
+    crate::write::poll(&mut entry.connection, wait).expect("install the handler");
+}
+
 #[test]
 fn adopt_sets_the_synchronous_level_of_the_marker() {
     for (durability, level) in [(Durability::Full, 2), (Durability::NoSync, 1)] {
@@ -8531,7 +8551,10 @@ mod first_use {
         use tod_core::records::{CompartmentId, ContentHash};
 
         use super::super::scratch::Scratch;
-        use super::super::{busy_timeout, numbered, owner_only_files, plain_file, repaged, stored};
+        use super::super::{
+            busy_timeout, held_briefly, numbered, owner_only_files, plain_file, repaged, set_wait,
+            stored,
+        };
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
             insert, log_len, made_store, marks, no_wait, open, peer, peer_between, pragma,
@@ -8790,7 +8813,9 @@ mod first_use {
                 5000,
                 "the pass puts the busy timeout back"
             );
+            let held = held_briefly(&path);
             put(n);
+            held.join().expect("the holder gives the lock back");
             let log = saved(&sidecar(&path, "-wal"));
             let (_, frames, mark) = reading(&third);
             reader
@@ -8831,6 +8856,78 @@ mod first_use {
                 "an image whose mark stands at the reader's snapshot lacks the three payloads of the early pass"
             );
             drop((replayed, early, store, reader, third));
+            dir.finish();
+        }
+
+        #[test]
+        fn a_lazily_opened_compartment_waits_for_a_held_lock_and_answers_busy_at_its_wait() {
+            const WAIT: Duration = Duration::from_millis(50);
+            const BEGIN_BUSY: &str = "begin the write failed: busy error, code 5";
+            let at = compartment(141);
+            let (dir, root) = stored("a_lazily_opened_compartment_waits", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            assert_eq!(
+                store.get(at, &ContentHash::of(STORED)),
+                Ok(Some(STORED.to_vec())),
+                "a get opens the compartment"
+            );
+            assert_eq!(
+                log_len(&path),
+                0,
+                "the lazy open stands beside a log with no bytes"
+            );
+            let first = numbered(0, 1_000);
+            let held = held_briefly(&path);
+            assert_eq!(
+                store.put(at, &first),
+                Ok(ContentHash::of(&first)),
+                "the first put meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            set_wait(
+                store
+                    .lock()
+                    .open
+                    .get_mut(&at)
+                    .expect("the compartment is open"),
+                WAIT,
+            );
+            let holder = open_file(&path).expect("open a further connection");
+            holder
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            let (release, released) = mpsc::channel::<()>();
+            let holding = thread::spawn(move || {
+                let _ = released.recv_timeout(Duration::from_secs(5));
+                holder
+                    .execute_batch("ROLLBACK")
+                    .expect("give the write lock back");
+            });
+            let second = numbered(1, 1_000);
+            for call in ["the put", "the same put again"] {
+                let began = Instant::now();
+                let answer = store.put(at, &second);
+                let waited = began.elapsed();
+                let error = answer.expect_err(call);
+                assert_eq!(
+                    (error.kind(), error.detail()),
+                    (PortErrorKind::Unavailable, BEGIN_BUSY),
+                    "{call}"
+                );
+                assert_eq!(store.fault(), None, "{call} quarantines nothing");
+                assert!(waited >= WAIT, "{call} waits {WAIT:?}: {waited:?}");
+            }
+            release
+                .send(())
+                .expect("tell the holder to give the lock back");
+            holding.join().expect("the holder gives the lock back");
+            assert_eq!(
+                store.put(at, &second),
+                Ok(ContentHash::of(&second)),
+                "the same put passes"
+            );
+            drop(store);
             dir.finish();
         }
 
@@ -10217,6 +10314,7 @@ mod first_use {
                     used: false,
                     page,
                     close: None,
+                    wait: None,
                     share: None,
                 };
                 assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");

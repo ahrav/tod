@@ -147,6 +147,28 @@ fn connect(dir: &std::path::Path) -> Connection {
     connection
 }
 
+/// `held_briefly` acquires the write lock before returning, so a writer on another connection meets a held lock
+/// until the worker rolls back after sleeping for at least 100 ms.
+fn held_briefly(dir: &std::path::Path) -> std::thread::JoinHandle<()> {
+    let holder = connect(dir);
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("give the write lock back");
+    })
+}
+
+fn set_wait(store: &SqliteStore, wait: std::time::Duration) {
+    let mut inner = store.raw();
+    inner.wait = Some(wait);
+    let connection = inner.connection.as_mut().expect("a live connection");
+    super::store::poll(connection, wait).expect("install the handler");
+}
+
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
 
 type State = (Vec<layout::SchemaRow>, i64, (i64, i64, i64, i64));
@@ -452,6 +474,7 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
         .expect("set the cache size, the page limit and the checkpoint size");
     let handed = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     assert_eq!(settings(&handed), [30, -1234, 54321, 77]);
+    assert_eq!(handed.raw().wait, None, "the adopted handle's wait");
     drop((opened, handed));
     remove(&dir);
 }
@@ -5412,7 +5435,8 @@ mod directory_sync {
         use rusqlite::ffi::{SQLITE_AUTH, SQLITE_BUSY, SQLITE_INTERRUPT};
 
         use super::super::{
-            SECOND_STEP, after_steps, clock, connect, fresh, layout, live, remove, subject,
+            SECOND_STEP, after_steps, clock, connect, fresh, held_briefly, layout, live, remove,
+            subject,
         };
         use super::{closed_store, log};
         use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
@@ -5805,7 +5829,9 @@ mod directory_sync {
             assert_eq!(len(&dir), Some(0), "the open emptied the log");
             assert!(holds(&store, 3), "the new handle reads record B");
             peer.commit(put(4)).expect("the peer commits");
+            let held = held_briefly(&dir);
             store.commit(put(5)).expect("the new handle commits");
+            held.join().expect("the holder gives the lock back");
             for (name, handle) in [("the peer", &peer), ("the new handle", &store)] {
                 for draw in 1..=5 {
                     assert!(holds(handle, draw), "{name} reads record {draw}");
@@ -7190,7 +7216,7 @@ mod directory_sync {
                 assert!(found.is_file() && found.nlink() == 1, "one name; {on}");
                 let gate = crate::gate(&main, &sync).map(drop);
                 assert_eq!(gate, Err(OpenError::NotRegularFile), "the gate; {on}");
-                let step = crate::empty_log(&mut connection, &main, &sync);
+                let step = crate::empty_log(&mut connection, &main, &sync, None);
                 assert_eq!(step, Err(OpenError::NotRegularFile), "the step; {on}");
                 assert_eq!(*calls.borrow(), 0, "no sync; {on}");
                 assert_eq!(
@@ -7632,8 +7658,8 @@ mod directory_sync {
         use std::os::unix::fs::{FileExt, MetadataExt};
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-        use std::time::{Duration, UNIX_EPOCH};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant, UNIX_EPOCH};
 
         use rusqlite::Connection;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -7647,7 +7673,9 @@ mod directory_sync {
             NoteId, ScopeId, SourceId, SubjectId, Timestamp,
         };
 
-        use super::super::{clock, connect, fresh, layout, live, remove, subject};
+        use super::super::{
+            clock, connect, fresh, held_briefly, layout, live, remove, set_wait, subject,
+        };
         use super::open_empties_the_log::{
             behind_the_end, busy, bytes, holds, image, len, logged_store, put, read_live, read_log,
             refusing, write_image, zero,
@@ -7790,7 +7818,9 @@ mod directory_sync {
                 "the busy timeout stands"
             );
             let draw = draws.len() as u128 + 1;
+            let held = held_briefly(&dir);
             assert_eq!(store.commit(one(draw)), Ok(()), "the next commit");
+            held.join().expect("the holder gives the lock back");
             draws.push(draw);
             let saved = read_log(&dir, u64::MAX);
             let (_, count, mark) = reading(&third);
@@ -7832,6 +7862,55 @@ mod directory_sync {
             drop((image, store, peer, third));
             remove(&control);
             remove(&copy);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_handle_of_open_waits_for_a_held_lock_and_answers_busy_at_its_wait() {
+            const WAIT: Duration = Duration::from_millis(50);
+            let dir = closed_store("waits");
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            let held = held_briefly(&dir);
+            assert_eq!(
+                store.commit(put(2)),
+                Ok(()),
+                "the first commit meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            set_wait(&store, WAIT);
+            let holder = connect(&dir);
+            holder
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            let (release, released) = mpsc::channel::<()>();
+            let holding = std::thread::spawn(move || {
+                let _ = released.recv_timeout(Duration::from_secs(5));
+                holder
+                    .execute_batch("ROLLBACK")
+                    .expect("give the write lock back");
+            });
+            for (call, bound) in [
+                ("the commit", None),
+                ("the same commit again", None),
+                ("the commit at the bound", Some(1)),
+            ] {
+                if let Some(bound) = bound {
+                    store.raw().bound = bound;
+                }
+                let began = Instant::now();
+                let answer = store.commit(put(3));
+                let waited = began.elapsed();
+                assert_eq!(answer, Err(CommitError::Unavailable), "{call}");
+                assert_eq!(store.fault(), None, "{call} quarantines nothing");
+                assert!(waited >= WAIT, "{call} waits {WAIT:?}: {waited:?}");
+            }
+            release
+                .send(())
+                .expect("tell the holder to give the lock back");
+            holding.join().expect("the holder gives the lock back");
+            assert_eq!(store.commit(put(3)), Ok(()), "the same commit passes");
+            assert!(holds(&store, 3), "the handle reads the record");
+            drop(store);
             remove(&dir);
         }
 
