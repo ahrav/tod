@@ -225,6 +225,9 @@ impl Kernel {
         reuse: Reuse,
     ) -> Result<Consulted, KernelError> {
         let (task, _) = self.running(lease)?;
+        if !task.exposed {
+            return Err(KernelError::Unavailable);
+        }
         let mut consult = Consult::default();
         match self.admitted_entry(connectors, task.id, &need.connection)? {
             Err(refusal) => consult.call(Reading::Refused(refusal), None),

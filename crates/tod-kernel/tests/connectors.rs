@@ -1159,6 +1159,26 @@ fn a_question_checks_the_connection_before_any_walk() {
             assert_eq!(connector.reads().len(), 1, "{what}: no call");
         }
     }
+    let rig = &world.rig;
+    let (bound, _) = rig.task(world.lease.task);
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let row = Task::new(id, Serves::Goal, bound.scope, bound.compartment, rig.at());
+    rig.put(Record::Task(row));
+    let lease = rig.kernel.claim(id).unwrap();
+    let (entries, run) = (
+        reuse_entries(&world),
+        RunId::mint(rig.at(), rig.draw()).unwrap(),
+    );
+    let unexposed = need(&world.connection, &read);
+    let ended = rig
+        .kernel
+        .consult_connector(&connectors, &lease, run, &unexposed, Reuse::Shared);
+    let ended = (ended.err(), connector.reads().len(), reuse_entries(&world));
+    let want = (Some(KernelError::Unavailable), 1, entries);
+    assert_eq!(
+        ended, want,
+        "a task that lacks exposed ends the question with no call and no entry"
+    );
 }
 
 #[test]

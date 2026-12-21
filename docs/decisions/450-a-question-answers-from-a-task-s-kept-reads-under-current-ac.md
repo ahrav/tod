@@ -27,7 +27,9 @@ the lease, the run, the need and the switch: five arguments beside the receiver,
 ## The order of the question
 
 1. The lease is judged by `Kernel::running`, under both values of the switch. A lost lease ends the question in the
-   kernel's lease error, with no statement entry.
+   kernel's lease error, with no statement entry. A task row whose `exposed` is false then ends the question in
+   `KernelError::Unavailable`, as it ends the source read at its entry, so a kept answer's content leaves the question
+   only for a task that holds the fact.
 2. `admitted_entry`, the function of the source read that holds its steps 2 to 4, reads the connection's row through
    `Kernel::read`, requires `Admitted` and looks up the list entry, under both values of the switch and ahead of any
    walk. Each of its refusals ends the question with that refusal as its one reading and the statement
