@@ -14,6 +14,7 @@ use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 use rusqlite::auto_extension::register_auto_extension;
+use rusqlite::hooks::Wal;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags, ffi};
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
@@ -1386,14 +1387,17 @@ fn no_commit_behind_the_end_of_a_second_process_that_added_a_trigger_answers_ok_
         let mut child = Command::new(&exe)
             .args(["--exact", PEER, "--nocapture"])
             .env(PEER_FILE, records.join(FILE_NAME))
-            .env(PEER_SQL, TRIGGER)
+            .env(PEER_SQL, format!("PRAGMA busy_timeout = 60000; {TRIGGER}"))
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("start the second process");
         for draw in 1_u128..20_000 {
             let ended = child.try_wait().expect("read the second process");
             let added = ended.is_some_and(|status| status.success());
+            if ended.is_some() && !added {
+                break;
+            }
             let before = COMPARED.get();
             let answer = store.commit(put(draw));
             commits += 1;
@@ -1403,7 +1407,7 @@ fn no_commit_behind_the_end_of_a_second_process_that_added_a_trigger_answers_ok_
                     !added,
                     "{name} {round}: draw {draw} committed behind the second process's trigger"
                 );
-                std::thread::sleep(Duration::from_micros(200));
+                std::thread::sleep(Duration::from_micros(500));
                 continue;
             }
             assert_eq!(
@@ -1420,8 +1424,12 @@ fn no_commit_behind_the_end_of_a_second_process_that_added_a_trigger_answers_ok_
                 break;
             }
         }
-        let ended = child.wait().expect("the second process's end");
-        assert!(ended.success(), "{name} {round}: the second process");
+        let ended = child.wait_with_output().expect("the second process's end");
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert!(
+            ended.status.success(),
+            "{name} {round}: the second process: {said}"
+        );
         let fault = store
             .fault()
             .map(|fault| (fault.phase(), fault.class(), fault.code()));
@@ -1432,6 +1440,50 @@ fn no_commit_behind_the_end_of_a_second_process_that_added_a_trigger_answers_ok_
         );
     }
     tally.note = format!("rounds=20 commits={commits} comparisons={comparisons}");
+}
+
+/// `from_connection` preserves the caller's WAL hook. SQLite invokes the hook after each WAL commit on that
+/// connection.
+#[test]
+fn a_trigger_added_by_a_peer_ahead_of_the_checkpoint_of_the_handles_log_hook_quarantines_the_next_commit()
+ {
+    let name = "own-log-hook";
+    let (records, mut connection) = connection_of(name);
+    let added = Arc::new(AtomicBool::new(false));
+    let (done, file) = (Arc::clone(&added), records.join(FILE_NAME));
+    let hook = move |log: &mut Wal, frames: c_int| {
+        if frames >= 100 && !done.swap(true, Ordering::SeqCst) {
+            Connection::open(&file)?.execute_batch(TRIGGER)?;
+            log.checkpoint()?;
+        }
+        Ok(())
+    };
+    connection
+        .wal_hook(Some(hook))
+        .expect("install the log hook");
+    let (store, mut row) = adopt(name, connection);
+    let mut draw = 10_u128;
+    while !added.load(Ordering::SeqCst) {
+        assert_eq!(
+            row.commit(&store, put(draw)),
+            Ok(()),
+            "{name}: commit {draw}"
+        );
+        draw += 1;
+        assert!(draw < 3_000, "{name}: the hook ran within 3,000 commits");
+    }
+    row.note = format!("commits-ahead={}", row.commits.len());
+    refused(&mut row, &records, &store);
+    let last = row.commits.len();
+    let comparing = match form() {
+        Form::Every => (1..last).collect(),
+        Form::Versions => vec![1, last - 1],
+    };
+    assert_eq!(
+        row.comparing(),
+        comparing,
+        "{name}: the commits that compared"
+    );
 }
 
 fn opened(name: &str) -> (PathBuf, SqliteStore, Row) {
