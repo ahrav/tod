@@ -5,6 +5,7 @@ pub mod operator;
 pub mod reviewer;
 pub mod tasks;
 pub mod waits;
+pub mod worker;
 
 use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::Record;
@@ -207,6 +208,10 @@ fn live_progress(world: &World, task: TaskId, planned: &PlannedTask, first: &Eve
         }
     }
     progress
+}
+
+pub(crate) fn held_back(world: &World, task: TaskId, planned: &PlannedTask, first: &Event) -> bool {
+    live_progress(world, task, planned, first) == RowState::Passed
 }
 
 /// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
