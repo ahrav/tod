@@ -4,6 +4,7 @@ pub mod desk;
 pub mod factory;
 pub mod kept;
 pub mod link;
+pub mod relay;
 pub mod remote;
 pub mod routed;
 pub mod scene;

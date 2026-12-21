@@ -76,6 +76,7 @@ flaws! {
     AnAdapterReadsMissingAsDenied => "C10",
     AnAdapterSendsEachSourceOnce => "rule rejected-request",
     AnAdapterSpeaksItsOwnVersion => "C19",
+    AnAdapterStatesItsOwnGrants => "C3 scope; the Bind row",
     AnAdapterStatesItsOwnParty => "C2",
     AnAdapterStatesItsOwnRequestId => "accepting a reply: a binding of an earlier Bind",
     AnAdapterTakesABindingOfAnotherParty => "C2",

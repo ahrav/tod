@@ -25,9 +25,14 @@ pub struct Scene {
 
 pub fn told(result: &Result<Gathered, KernelError>) -> String {
     let listed = |items: &[tod_kernel::Item]| {
-        let named = |item: &tod_kernel::Item| {
-            let (source, key) = (item.source.as_str(), item.key.as_str());
-            format!("{source}:{key}@{}", item.revision.as_str())
+        let named = |item: &tod_kernel::Item| match item {
+            tod_kernel::Item::Record { key, version, .. } => format!("tod:{key:?}@{version}"),
+            tod_kernel::Item::Memory {
+                source,
+                key,
+                revision,
+                ..
+            } => format!("{}:{}@{}", source.as_str(), key.as_str(), revision.as_str()),
         };
         items.iter().map(named).collect::<Vec<_>>().join(",")
     };
@@ -47,7 +52,7 @@ pub fn told(result: &Result<Gathered, KernelError>) -> String {
 pub fn query(text: &str, limit: usize, deadline_ms: u64, sources: &[&str]) -> GatherQuery {
     let named = |name: &&str| SourceName::new(name).expect("a source name");
     let sources = sources.iter().map(named).collect();
-    GatherQuery::new(text, limit, deadline_ms, sources, None).expect("a query of the kernel's form")
+    GatherQuery::new(text, limit, deadline_ms, sources, None, None).expect("a query of the kernel's form")
 }
 
 pub fn entry(identity: Identity, source: &str, key: &str, text: &str) -> Entry {

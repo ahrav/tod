@@ -79,6 +79,12 @@ impl<T: Transport> Wired<T> {
                     _ => None,
                 });
                 let operations: BTreeSet<Operation> = operations.collect();
+                let own = self.is(Flaw::AnAdapterStatesItsOwnGrants);
+                let (sources, operations) = if own {
+                    (request.sources.clone(), request.operations.clone())
+                } else {
+                    (sources, operations)
+                };
                 let ends = Timestamp::from_millis(body.long()?);
                 let identity = request.identity;
                 let asked = [

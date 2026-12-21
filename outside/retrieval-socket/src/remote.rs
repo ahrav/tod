@@ -22,24 +22,24 @@ pub struct Remote {
     control: Mutex<UnixStream>,
 }
 
-fn started(program: &Path, dir: &Path) -> (Child, UnixStream) {
+pub(crate) fn started(program: &Path, dir: &Path, control: &str) -> (Child, UnixStream) {
     let child = Command::new(program).arg(dir).stdout(Stdio::null()).spawn();
-    let mut child = child.expect("the provider program starts");
+    let mut child = child.expect("the program starts");
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(10) {
-        if let Ok(control) = UnixStream::connect(dir.join("control.sock")) {
+        if let Ok(control) = UnixStream::connect(dir.join(control)) {
             return (child, control);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
     let _ = child.kill();
     let _ = child.wait();
-    panic!("the provider listens inside ten seconds");
+    panic!("the program listens inside ten seconds");
 }
 
 impl Remote {
     pub fn start(program: &Path, dir: &Path) -> Self {
-        let (child, control) = started(program, dir);
+        let (child, control) = started(program, dir, "control.sock");
         Self {
             dir: dir.to_owned(),
             program: program.to_owned(),
@@ -58,7 +58,7 @@ impl Remote {
 
     pub fn again(&mut self) {
         let _ = self.child.wait();
-        let (child, control) = started(&self.program, &self.dir);
+        let (child, control) = started(&self.program, &self.dir, "control.sock");
         (self.child, self.control) = (child, Mutex::new(control));
     }
 

@@ -34,10 +34,21 @@ pub fn heard(
         }
     };
     let named = |item: &Item| {
-        let made = labels.get(&(workspace, item.source.clone(), item.key.clone()));
-        let place = made.and_then(|made| made.iter().position(|known| *known == item.revision));
+        let Item::Memory {
+            source,
+            key,
+            revision,
+            content,
+            ..
+        } = item
+        else {
+            return format!("{item:?}");
+        };
+        let made = labels.get(&(workspace, source.clone(), key.clone()));
+        let place = made.and_then(|made| made.iter().position(|known| known == revision));
         let label = place.map_or_else(|| "unknown".to_owned(), |place| (place + 1).to_string());
-        format!("{}:{}@{label}", item.source.as_str(), item.key.as_str())
+        let text = String::from_utf8_lossy(content.as_bytes());
+        format!("{}:{}@{label}={text}", source.as_str(), key.as_str())
     };
     Heard {
         kind: kind.to_owned(),
