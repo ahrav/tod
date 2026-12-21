@@ -113,12 +113,6 @@ fn every_dev_seed_passes_and_restores_each_move() {
         let text = off.failure_text().unwrap_or_default();
         assert_eq!(off.failure, None, "seed {seed}, the oracle off: {text}");
         assert_eq!(off.digest(), report.digest(), "seed {seed}");
-        assert_eq!(off.witnesses, report.witnesses, "seed {seed}");
-        let sized = count(BIND_TOO_LARGE) + count(MARK_TOO_LARGE) + count(FINISH_TOO_LARGE);
-        assert!(
-            sized == 0 || count(SPANNED) > 0,
-            "seed {seed}: {sized} size refusals in a run with no span, where LADDERS gives 58 scopes under one hung row and 64 behind a span"
-        );
     }
 }
 
@@ -187,6 +181,12 @@ fn every_dev_seed_of_the_span_case_passes_and_takes_each_hung_row_back() {
         let text = off.failure_text().unwrap_or_default();
         assert_eq!(off.failure, None, "seed {seed}, the oracle off: {text}");
         assert_eq!(off.digest(), report.digest(), "seed {seed}");
+        assert_eq!(off.witnesses, report.witnesses, "seed {seed}");
+        let sized = count(BIND_TOO_LARGE) + count(MARK_TOO_LARGE) + count(FINISH_TOO_LARGE);
+        assert!(
+            sized == 0 || count(SPANNED) > 0,
+            "seed {seed}: {sized} size refusals in a run with no span, where LADDERS gives 58 scopes under one hung row and 64 behind a span"
+        );
     }
 }
 

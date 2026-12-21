@@ -2169,6 +2169,8 @@ mod tests {
             let finished = finished.map_err(|failure| (failure.id, failure.detail));
             let sized = slot.counters().get(FINISH_TOO_LARGE).copied().unwrap_or(0);
             assert_eq!((finished, sized), (answer, counted), "{label}");
+            let unproven = slot.counters().get(FINISH_UNPROVEN).copied();
+            assert_eq!(unproven, None, "{label}");
             let done = world.task(task).map(|held| held.state) == Some(TaskState::Done);
             assert_eq!(done, depth == 62, "{label}");
         }

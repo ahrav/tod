@@ -351,7 +351,7 @@ mod tests {
     use crate::roles::{Did, Role, claim};
     use crate::scenarios::authority::LADDERS;
     use crate::slot::{Phase, SlotContext, grounds};
-    use crate::world::testing::{A, START, arrival, fixture, rig, rig_with, source, to};
+    use crate::world::testing::{A, Rig, START, arrival, fixture, rig, rig_with, source, to};
     use crate::world::{Fixture, World};
     use tod_kernel::KernelError;
 
@@ -753,6 +753,12 @@ mod tests {
         root.expect("the root").id
     }
 
+    fn last_pick(rig: &Rig) -> (u64, u64) {
+        let (_, kind, value) = rig.decisions().last().copied().expect("a pick");
+        assert_eq!(kind, KIND_OPERATE);
+        (value >> 32, value & u64::from(u32::MAX))
+    }
+
     #[test]
     fn a_ladder_operator_hangs_one_row_and_takes_it_back_at_its_next_step() {
         let rig = rig_with(laddered(&[3, 2]));
@@ -775,9 +781,12 @@ mod tests {
             let row = rows.iter().position(|id| *id == differ[0].id);
             let row = row.expect("a row of the ladder operator");
             assert_eq!(differ[0].parent, Some(ladders[row][0]), "hang {n}");
+            let ordinal = u64::try_from(2 * row).expect("an ordinal");
+            assert_eq!(last_pick(&rig), (2, ordinal), "hang {n}");
             hangs[row] += 1;
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
             assert_eq!(granted(&world), before, "restore {n}");
+            assert_eq!(last_pick(&rig), (1, ordinal + 1), "restore {n}");
         }
         assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
         assert!(
@@ -990,15 +999,76 @@ mod tests {
             if spanned(&slot) == spans {
                 continue;
             }
+            assert_eq!(last_pick(&rig), (2, 4), "step {step}: the span");
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "step {step}");
             let [first, second] = parents(&world);
             assert_eq!(first, under, "step {step}: row 0 comes back first");
             assert_ne!(second, under, "step {step}: row 1 still hangs");
+            assert_eq!(last_pick(&rig), (1, 1), "step {step}: the restore of row 0");
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "step {step}");
             assert_eq!(parents(&world), [under, under], "step {step}");
+            assert_eq!(last_pick(&rig), (1, 3), "step {step}: the restore of row 1");
         }
         assert_eq!(spanned(&slot), Some(u64::from(MOVES)));
         assert_eq!(operator.spans, 0);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn behind_a_hang_of_row_0_the_fault_phase_offers_a_span_and_the_liveness_phase_the_restore_alone()
+     {
+        for (phase, offered) in [(Phase::Fault, 2), (Phase::Liveness, 1)] {
+            let rig = rig_with(laddered(&[3, 2]));
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let mut operator = Operator::on_span();
+            open_bind(&world, &mut slot);
+            let before = granted(&world);
+            let top = world.ladders()[0][0];
+            let own = own_scope(&world);
+            assert!(Operator::put(&mut slot, own, Form::Hang(top), &[]));
+            assert_eq!(rig.decisions(), [], "{phase:?}");
+            slot.set_phase(phase);
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "{phase:?}");
+            assert_eq!(last_pick(&rig).0, offered, "{phase:?}");
+            if phase == Phase::Liveness {
+                assert_eq!(last_pick(&rig), (1, 1), "the restore of row 0");
+                assert_eq!(granted(&world), before);
+                assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+                assert_eq!(slot.counters().get(witness::SPANNED), None);
+                assert_eq!(operator.spans, MOVES);
+            }
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn while_a_task_runs_and_no_bind_or_send_is_open_a_ladder_operator_hangs_by_its_late_count() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_span();
+        operator.spans = 0;
+        let (work, _) = planned(&rig, &mut slot);
+        let idle = "no bind or send is open and no task runs";
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "{idle}");
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+        let before = granted(&world);
+        for n in 0..MOVES {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "hang {n}");
+            let now = granted(&world);
+            let differ = now.iter().zip(&before).filter(|(now, was)| now != was);
+            assert_eq!(differ.count(), 1, "hang {n}: one row hangs");
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
+            assert_eq!(granted(&world), before, "restore {n}");
+        }
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
+        assert_eq!((operator.left, operator.late), (2 * MOVES, 0));
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        let hangs = count(witness::HUNG[0]) + count(witness::HUNG[1]);
+        assert_eq!(hangs, u64::from(MOVES));
+        assert_eq!(count(witness::UNHUNG), u64::from(MOVES));
         rig.engine.release();
     }
 }

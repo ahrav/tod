@@ -1695,6 +1695,10 @@ mod tests {
             assert!(!size(2).holds(&looped));
             assert!(walk(2).holds(&looped));
             assert!(!walk(3).holds(&looped));
+            let ill = admitting(|scopes| scopes[0].scope = root());
+            assert!(!size(1).holds(&ill));
+            assert!(walk(1).holds(&ill));
+            assert!(!walk(2).holds(&ill));
         }
 
         #[test]
