@@ -21,3 +21,7 @@ retrieval = []
 [[test]]
 name = "retrieval"
 required-features = ["retrieval"]
+
+[[test]]
+name = "acceptance_retrieval"
+required-features = ["retrieval"]

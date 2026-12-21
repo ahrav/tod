@@ -38,11 +38,7 @@ fn holding(items: Vec<Item>, pairs: &[(&str, GapKind)]) -> Gathered {
 }
 
 fn item(source: &str, (key, revision): &(MemoryKey, Revision)) -> Item {
-    Item {
-        source: name(source),
-        key: key.clone(),
-        revision: revision.clone(),
-    }
+    retrieval::memory(source, key, revision)
 }
 
 #[track_caller]
@@ -146,7 +142,7 @@ fn an_unavailable_provider_answers_the_bind_and_no_find_follows() {
         matches!(called.result, Ok(Gathered::Whole { .. })),
         "the next call reaches the provider"
     );
-    assert_eq!(world.logged(), ["bind", "bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "bind", "find", "read"]);
 }
 
 #[test]
@@ -205,7 +201,7 @@ fn authority_is_current_after_each_provider_call() {
         let world = World::new();
         let rig = &world.rig;
         let denied = rig.scope_record(rig.scope, None, &[]);
-        let revoke = support::peer_put(rig, Record::Scope(denied));
+        let revoke = world.peer_put(Record::Scope(denied));
         world.on_call(operation, world.peer(revoke));
         let called = world.call(&world.on(), &world.query(&["memo"]));
         assert_eq!(called.result, Ok(lacking(&[("memo", GapKind::Denied)])));
@@ -385,7 +381,7 @@ fn before_the_bind_an_unresolved_chain_or_a_task_away_from_home_is_denied_with_n
     let rig = &world.rig;
     let mut root = rig.scope_record(rig.scope, None, &[]);
     root.parent = Some(tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap());
-    rig.put(Record::Scope(root));
+    world.put(Record::Scope(root));
     let gaps = partial(&world, &world.on(), &world.query(&["memo", "unlisted"]));
     let denied = [("memo", GapKind::Denied), ("unlisted", GapKind::Denied)];
     assert_eq!(
@@ -402,7 +398,7 @@ fn before_the_bind_an_unresolved_chain_or_a_task_away_from_home_is_denied_with_n
     );
     let world = World::new();
     let rig = &world.rig;
-    rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+    world.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
     assert!(
         world.kernel.identity(world.lease.task).is_ok(),
         "the identity stands"
@@ -426,7 +422,7 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
     let world = World::new();
     let rig = &world.rig;
     let child = tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap();
-    rig.put(Record::Scope(rig.scope_record(
+    world.put(Record::Scope(rig.scope_record(
         child,
         Some(rig.scope),
         &[child, rig.scope],
@@ -434,8 +430,8 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
     let mut task = rig.task(world.lease.task).0;
     task.scope = child;
     task.compartment = tod_core::records::CompartmentId::of(child);
-    rig.put(Record::Task(task));
-    rig.put(Record::Scope(rig.scope_record(
+    world.put(Record::Task(task));
+    world.put(Record::Scope(rig.scope_record(
         rig.scope,
         None,
         &[rig.scope, child],
@@ -459,7 +455,7 @@ fn a_task_in_a_compartment_of_its_own_is_offered_no_portable_memory() {
 #[test]
 fn a_gap_entry_stands_in_the_task_s_compartment_with_the_task_s_scope() {
     let world = World::new();
-    let (lease, child) = world.rig.leased_apart();
+    let (lease, child) = world.leased_apart();
     let run = tod_core::records::RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
     world.rig.kernel.begin_run(&lease, run, &[]).unwrap();
     let task = world.rig.task(lease.task).0;
@@ -539,7 +535,8 @@ fn a_reference_only_source_is_found_and_its_hits_are_withheld() {
         called.result,
         Ok(holding(vec![item("memo", &durable)], &withheld))
     );
-    let [Logged::Bind(bind), Logged::Find(find)] = &world.provider.requests()[..] else {
+    let [Logged::Bind(bind), Logged::Find(find), Logged::Read(_)] = &world.provider.requests()[..]
+    else {
         panic!()
     };
     assert_eq!(bind.sources, BTreeSet::from([name("memo"), name("refs")]));
@@ -566,7 +563,7 @@ fn the_bind_states_the_identity_the_sources_left_the_operations_the_session_and_
     let world = World::new();
     let session = SessionName::new("session-1").unwrap();
     let sources = vec![name("memo"), name("refs")];
-    let query = GatherQuery::new(TOKEN, 8, 7_000, sources, Some(session.clone())).unwrap();
+    let query = GatherQuery::new(TOKEN, 8, 7_000, sources, Some(session.clone()), None).unwrap();
     world.rig.observer().advance(1_234);
     let at = tod_core::ports::record_store::RecordStore::now(world.rig.observer()).unwrap();
     let clock = world.rig.worker_store();
@@ -756,7 +753,13 @@ fn a_source_the_binding_did_not_grant_is_denied_and_not_asked() {
         called.result,
         Ok(holding(items, &[("refs", GapKind::Denied)]))
     );
-    let [Logged::Bind(_), Logged::Find(find)] = &world.provider.requests()[..] else {
+    let [
+        Logged::Bind(_),
+        Logged::Find(find),
+        Logged::Read(_),
+        Logged::Read(_),
+    ] = &world.provider.requests()[..]
+    else {
         panic!()
     };
     assert_eq!(find.sources, [name("memo"), name("notes")]);
@@ -767,7 +770,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
     let world = World::new();
     let first = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN}"));
     let _ = world.record("memo", "key-2", TOKEN);
-    let query = GatherQuery::new(TOKEN, 1, 10_000, vec![name("memo")], None).unwrap();
+    let query = GatherQuery::new(TOKEN, 1, 10_000, vec![name("memo")], None, None).unwrap();
     let called = world.call(&world.on(), &query);
     let want = Gathered::Whole {
         items: vec![item("memo", &first)],
@@ -783,7 +786,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
         called.entries.is_empty() && called.puts == 0,
         "a Whole writes no gap entry"
     );
-    let empty = GatherQuery::new("zqqxj", 8, 10_000, vec![name("memo")], None).unwrap();
+    let empty = GatherQuery::new("zqqxj", 8, 10_000, vec![name("memo")], None, None).unwrap();
     let called = world.call(&world.on(), &empty);
     assert_eq!(
         called.result,
@@ -796,7 +799,7 @@ fn a_whole_find_gives_its_items_and_more_and_writes_no_gap_entry() {
         called.entries.is_empty(),
         "an empty whole answer writes no gap entry"
     );
-    assert_eq!(world.logged(), ["bind", "find", "bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "find", "read", "bind", "find"]);
 }
 
 #[test]
@@ -827,7 +830,8 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         called.payloads,
         [format!("retrieval-gap 1\n{}memo part\n", bind_line(&world))]
     );
-    let [Logged::Bind(sent), Logged::Find(_)] = &world.provider.requests()[..] else {
+    let [Logged::Bind(sent), Logged::Find(_), Logged::Read(_)] = &world.provider.requests()[..]
+    else {
         panic!()
     };
     assert_eq!(
@@ -870,7 +874,7 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
         let rig = &world.rig;
         let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
         scope.budget = Budget::capped_at(cap);
-        rig.put(Record::Scope(scope));
+        world.put(Record::Scope(scope));
         world.record("memo", "key-1", TOKEN);
         world.record("memo", "key-2", TOKEN);
         if part {
@@ -885,7 +889,10 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
         }
 
         let step = result.whole().map(|items| {
-            let key = items[0].key.as_str().as_bytes();
+            let Item::Memory { key, .. } = &items[0] else {
+                panic!("a memory item")
+            };
+            let key = key.as_str().as_bytes();
             let answer = world
                 .kernel
                 .model_call(&world.lease, world.run, &policy, key, cap)
@@ -952,7 +959,11 @@ fn a_stated_lag_is_stale_and_no_key_of_it_is_used() {
             bind_line(&world)
         )]
     );
-    assert_eq!(world.logged(), ["bind", "find"], "no confirming Find");
+    assert_eq!(
+        world.logged(),
+        ["bind", "find", "read"],
+        "no confirming Find"
+    );
 }
 
 #[test]
@@ -1017,12 +1028,13 @@ fn each_failed_cover_and_each_failed_find_gives_its_gap() {
             called.payloads,
             [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))]
         );
+        let read = (!on.contains(&"notes")).then_some("read");
         assert_eq!(
             world.logged(),
-            ["bind", "find"],
+            ["bind", "find"].into_iter().chain(read).collect::<Vec<_>>(),
             "row {at}: one Bind and one Find"
         );
-        let [Logged::Bind(_), Logged::Find(find)] = &world.provider.requests()[..] else {
+        let [Logged::Bind(_), Logged::Find(find), ..] = &world.provider.requests()[..] else {
             panic!()
         };
         assert_eq!(
@@ -1064,7 +1076,14 @@ fn a_reply_that_breaks_its_request_is_dropped_whole_and_its_planted_key_stands_n
         let _ = world.record("memo", "key-1", TOKEN);
         let _ = world.record("memo", "key-2", TOKEN);
         world.wrapper.twist(twist.clone());
-        let query = GatherQuery::new(TOKEN, limit, 10_000, vec![name("memo"), name("refs")], None);
+        let query = GatherQuery::new(
+            TOKEN,
+            limit,
+            10_000,
+            vec![name("memo"), name("refs")],
+            None,
+            None,
+        );
         let called = world.call(&world.on(), &query.unwrap());
         assert_eq!(
             called.result,
@@ -1094,14 +1113,14 @@ fn an_asked_source_left_unreported_is_unavailable_while_the_other_keys_are_used(
         "no key of notes"
     );
     assert_eq!(world.wrapper.fired(), [Twist::Unreported(name("notes"))]);
-    assert_eq!(world.logged(), ["bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "find", "read"]);
 }
 
 #[test]
 fn two_principals_of_one_workspace_get_their_own_keys() {
     let world = World::new();
     let rig = &world.rig;
-    let (second, child) = rig.leased_apart();
+    let (second, child) = world.leased_apart();
     let id = second.task;
     let run = tod_core::records::RunId::mint(rig.at(), rig.draw()).unwrap();
     rig.kernel.begin_run(&second, run, &[]).unwrap();
@@ -1170,7 +1189,7 @@ fn a_query_is_built_inside_its_bounds_or_not_at_all() {
     let sources = || vec![name("memo")];
     let long = "q".repeat(4_097);
     let built = |text: &str, limit, deadline, sources| {
-        GatherQuery::new(text, limit, deadline, sources, None).is_some()
+        GatherQuery::new(text, limit, deadline, sources, None, None).is_some()
     };
     assert!(!built("", 8, 10_000, sources()) && !built(&long, 8, 10_000, sources()));
     assert!(built("q", 8, 10_000, sources()) && built(&long[1..], 8, 10_000, sources()));
@@ -1274,7 +1293,8 @@ fn no_manifest_enables_the_feature_and_the_module_stands_behind_it() {
         for line in text.lines().filter(|line| line.contains("retrieval")) {
             let defined = line.trim() == "retrieval = []"
                 || line.contains("required-features")
-                || line.trim() == "name = \"retrieval\"";
+                || line.trim() == "name = \"retrieval\""
+                || line.trim() == "name = \"acceptance_retrieval\"";
             assert!(defined, "{}: {line}", path.display());
         }
         for line in text.lines().filter(|line| line.contains("tod-kernel")) {
@@ -1371,15 +1391,15 @@ fn a_failed_read_of_the_identity_returns_the_stores_error_and_sends_nothing() {
 fn the_home_rule_reads_its_rows_again_when_a_peer_commits_between_them() {
     let world = World::new();
     let rig = &world.rig;
-    let (second, child) = rig.leased_apart();
+    let (second, child) = world.leased_apart();
     let run = tod_core::records::RunId::mint(rig.at(), rig.draw()).unwrap();
     rig.kernel.begin_run(&second, run, &[]).unwrap();
-    rig.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+    world.put(Record::Scope(rig.scope_record(rig.scope, None, &[])));
     let denying = rig.scope_record(child, Some(rig.scope), &[]);
     let reading = rig.scope_record(rig.scope, None, &[rig.scope]);
     let (child_put, root_put) = (
-        support::peer_put(rig, Record::Scope(denying)),
-        support::peer_put(rig, Record::Scope(reading)),
+        world.peer_put(Record::Scope(denying)),
+        world.peer_put(Record::Scope(reading)),
     );
     let swap = world.peer(move || {
         child_put();
@@ -1417,7 +1437,7 @@ fn a_wired_switch_left_off_stands_ahead_of_the_class_and_the_chain() {
     let rig = &world.rig;
     let mut root = rig.scope_record(rig.scope, None, &[]);
     root.parent = Some(tod_core::records::ScopeId::mint(rig.at(), rig.draw()).unwrap());
-    rig.put(Record::Scope(root));
+    world.put(Record::Scope(root));
     let called = world.call(&retriever, &world.query(&["memo"]));
     assert_eq!(called.result, Ok(lacking(&[("memo", OFF)])), "not Denied");
     assert_eq!(
@@ -1433,7 +1453,7 @@ fn a_partial_keeps_the_more_its_find_states_and_the_items_keep_the_rank_order() 
     let first = world.record("memo", "key-1", &format!("{TOKEN} {TOKEN}"));
     let _ = world.record("memo", "key-2", TOKEN);
     let sources = vec![name("memo"), name("temp")];
-    let query = GatherQuery::new(TOKEN, 1, 10_000, sources, None).unwrap();
+    let query = GatherQuery::new(TOKEN, 1, 10_000, sources, None, None).unwrap();
     let called = world.call(&world.on(), &query);
     let transient = GapKind::Withheld(Retention::Transient);
     let want = Gathered::Partial {
@@ -1581,7 +1601,7 @@ fn a_reply_behind_the_deadline_is_dropped_and_one_at_the_deadline_is_taken() {
             1,
             "the clock moved inside the {operation}"
         );
-        assert_eq!(world.logged(), ["bind", "find"], "{operation}");
+        assert_eq!(world.logged(), ["bind", "find", "read"], "{operation}");
     }
 }
 
@@ -1606,7 +1626,7 @@ fn a_binding_that_grants_no_source_gets_no_find_and_each_source_is_denied() {
         matches!(called.result, Ok(Gathered::Whole { .. })),
         "the provider's own binding grants both sources"
     );
-    assert_eq!(world.logged(), ["bind", "bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "bind", "find", "read"]);
 }
 
 #[test]
@@ -1621,7 +1641,7 @@ fn one_key_under_two_sources_is_two_hits() {
         Ok(Gathered::Whole { items, more: false }),
         "one key text under two sources is no hit twice"
     );
-    assert_eq!(world.logged(), ["bind", "find"]);
+    assert_eq!(world.logged(), ["bind", "find", "read", "read"]);
 }
 
 #[test]
@@ -1732,7 +1752,7 @@ fn a_hit_under_a_denied_or_an_unavailable_cover_is_not_used_and_the_reply_is_kep
                 bind_line(&world)
             )]
         );
-        assert_eq!(world.logged(), ["bind", "find"], "{words}");
+        assert_eq!(world.logged(), ["bind", "find", "read"], "{words}");
         assert_eq!(world.wrapper.fired(), [Twist::AddHit(hit)], "{words}");
         let text = format!("{:?}{:?}{}", called.result, called.payloads, world.stores());
         assert!(
@@ -1957,8 +1977,8 @@ fn the_identity_is_derived_once_and_once_more_for_a_row_that_moved_as_it_stood()
     assert_eq!(result, whole, "no row moved");
     assert_eq!(
         reads,
-        derived + 2,
-        "one derivation, then one read of the chain's row behind each provider call"
+        3 * derived + 2,
+        "one derivation, one read of the chain's row behind the Bind and behind the Find, and one derivation ahead of the Read and behind the Read that gave content"
     );
     for operation in ["bind", "find"] {
         for (task_row, check) in [(true, 1), (false, 2)] {
@@ -1986,7 +2006,7 @@ fn the_identity_is_derived_once_and_once_more_for_a_row_that_moved_as_it_stood()
             );
             assert_eq!(
                 reads,
-                2 * derived + check,
+                4 * derived + check,
                 "{operation}: one more derivation for the {row_name} row that moved, and no other"
             );
         }
