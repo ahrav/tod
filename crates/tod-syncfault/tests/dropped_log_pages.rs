@@ -1149,6 +1149,7 @@ struct Root {
     /// The lines of the harness's dump that hold an error or a failed integrity check.
     damage: Vec<String>,
     events: usize,
+    word: Option<i32>,
 }
 
 fn held(notes: &Path, word: &str) -> usize {
@@ -1161,6 +1162,7 @@ enum Opener {
     /// The service pauses after its connection recovers the record store.
     Service,
     Status,
+    Unadvised,
     Refused,
     Alone,
     /// The service opens alone and pauses before its open's one-byte read of the record store's log,
@@ -1412,6 +1414,13 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         fs::write(shadow.join("hold.arm"), "any byte").expect("arm the gate");
         let mut first = match opener {
             Opener::Status => tod("status"),
+            Opener::Unadvised => {
+                let mut unadvised = tod("status");
+                unadvised
+                    .env("SYNCFAULT_ADVICE", "keep")
+                    .stderr(std::process::Stdio::piped());
+                unadvised
+            }
             Opener::Refused => {
                 let mut refused = serve("later");
                 refused
@@ -1435,8 +1444,16 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         fs::write(shadow.join("hold.release"), "").expect("release the later start");
     }
     let mut labels = vec!["later", "further"];
-    if opener == Opener::Status {
-        start.wait().expect("wait for tod status");
+    let mut word = None;
+    if matches!(opener, Opener::Status | Opener::Unadvised) {
+        word = start.wait().expect("wait for tod status").code();
+        println!("WORD\t{word:?}");
+        if let Some(mut told) = start.stderr.take() {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut told, &mut text).expect("read the word's text");
+            println!("WITNESS\t{}", text.trim());
+            SAID.with_borrow_mut(|lines| lines.push(text));
+        }
         start = serve("further").spawn().expect("start the service");
         labels.remove(0);
     }
@@ -1489,6 +1506,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         opened,
         refused,
         answered: status.status.success(),
+        word,
         said,
         damage,
         events,
@@ -1661,6 +1679,15 @@ fn the_service_opens_where_tod_status_opened_first_and_the_device_holds_the_firs
         true,
         Opener::Status,
     ));
+}
+
+#[test]
+fn the_service_opens_where_the_logs_pages_leave_under_a_tod_status_whose_advice_evicts_nothing_behind_a_kill_inside_its_failed_commit()
+ {
+    let root = behind_a_service_whose_commit_failed(true, true, Opener::Unadvised);
+    refused_at_the_comparison("records/store.db-wal");
+    assert_eq!(root.word, Some(1), "the status word's exit status");
+    opens_whole_with_no_pause(&root);
 }
 
 #[test]

@@ -1043,7 +1043,7 @@ fn the_index_by_delivery_loses_entries_where_a_read_of_the_record_stores_file_an
  {
     let row = Row::looped(
         "read-faults-records-other",
-        &format!("{DELIVERY_INDEX} other 1 once"),
+        &format!("{DELIVERY_INDEX} next 1 once"),
     );
     assert_eq!(row.log.len(), 1, "{:?}", row.log);
     let judged = row.judged();
@@ -1057,11 +1057,11 @@ fn the_index_by_delivery_loses_entries_where_a_read_of_the_record_stores_file_an
 }
 
 #[test]
-#[ignore = "void on main at 99558568: the index's root is page 2, so the arm hands back the file's first page, the engine answers code 11 at the read and the loop ends with stores; an index page's bytes in the root's place are not made"]
+#[ignore = "fails on main at 99558568: a whole read of the record store's file that returns the next page's bytes at the root of the index by delivery leaves that index without the entries of 60 deliveries, each of them is stored a second time when it arrives again, and the loop stays healthy"]
 fn a_read_of_the_record_stores_file_that_answers_another_pages_bytes_leaves_the_store_whole() {
     let row = Row::looped(
         "read-faults-records-other-red",
-        &format!("{DELIVERY_INDEX} other 1 once"),
+        &format!("{DELIVERY_INDEX} next 1 once"),
     );
     assert_eq!(row.log.len(), 1, "{:?}", row.log);
     let judged = row.judged();
@@ -1185,14 +1185,15 @@ fn the_loop_idles_healthy_and_quiet_where_reads_of_the_compartments_file_fail_fo
 }
 
 #[test]
-#[ignore = "void on main at 99558568: green by the status word's refusal of the harness's root (the registration names another compartment, grant or publish set); the loop stays healthy and quiet, with unread at 2 in the document"]
+#[ignore = "fails on main at 99558568: where each put of a compartment fails at a read, the loop idles with healthy in the health file and quiet in the document, whose count of unread deliveries stands at 2; the status word refuses the harness's root and is left out of the reading"]
 fn reads_of_the_compartments_file_that_fail_for_good_are_told_by_a_line() {
     let row = Row::looped("read-faults-blobs-rest-red", "BLOBS eio 1 rest");
     assert!(!row.log.is_empty());
     let said = word(&row.root, "status");
+    let refused_the_root = said.contains("the registration names another");
     let told = row.ended_with_stores()
         || !row.said("document\t").contains("\"state\":\"quiet\"")
-        || !said.starts_with("status Some(0)");
+        || !(said.starts_with("status Some(0)") || refused_the_root);
     println!(
         "WITNESS\tended_with_stores={}\t{}\t{said}\t{:?}",
         row.ended_with_stores(),

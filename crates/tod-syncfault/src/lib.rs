@@ -113,7 +113,8 @@
 //! underlying `pread` result. `zero` returns 0. `cut` answers as `short`, and the next `pread` through that
 //! descriptor at the offset where that result ended returns 0. `other` requests the byte count at the
 //! offset one count below the call's offset, or one count above it for a call whose offset is smaller than
-//! the count, and returns the underlying read result. `flip:K` returns the underlying read result and, where
+//! the count, and returns the underlying read result. `next` requests the byte count at the offset one count
+//! above the call's offset and returns the underlying read result. `flip:K` returns the underlying read result and, where
 //! that result exceeds `K`, inverts bit 1 of byte `K` of the caller's buffer. `log` in the directory holds one line for
 //! each changed call: the process id, the file's name, the offset, the requested count, the call's number
 //! and the answer. A fifth word `trace` in `arm` adds a line for each counted call that passes.
@@ -908,12 +909,16 @@ fn selected_read(
             note(number, &format!("{kind} {got}"));
             Some((got, errno))
         }
-        "other" => {
+        "other" | "next" => {
             let span = off_t::try_from(count).ok()?;
-            let from = if at >= span { at - span } else { at + span };
+            let from = if kind == "other" && at >= span {
+                at - span
+            } else {
+                at + span
+            };
             let got = read(count, from);
             let errno = unsafe { *libc::__errno_location() };
-            note(number, &format!("other {got}"));
+            note(number, &format!("{kind} {got}"));
             Some((got, errno))
         }
         flip if flip.starts_with("flip:") => {
