@@ -56,7 +56,10 @@ All of it stands in `crates/tod-intake-spool/src/lib.rs`. *The level* is the con
 The *lowering* is `PRAGMA synchronous = NORMAL`. The *set-back* is the crate's function `full`, which runs
 `PRAGMA synchronous = FULL` and then the *read-back*, `PRAGMA synchronous`, and answers an error unless that reads
 2. An acknowledgement *advances* where its position stands above the acknowledged one and at or below the source's
-last; a *repeat* is one at or below the acknowledged position.
+last; a *repeat* is one at or below the acknowledged position. The lowering, the set-back's statement and the
+read-back are pragmas and stay compiled at each use, the first two through `execute_batch` and the third through
+`query_row`, by the rule of `408-the-three-stores-keep-their-statements-compiled.md`; the default branch at
+`9a3d1ce3` gave none of the three the kept form, so each keeps the form it had ahead of the merge.
 
 - *Two marks.* `IntakeSpool` holds two `AtomicBool` fields, each `false` from `admit`, the one constructor, also for
   the handle that `create` returns. `synced` says that a commit of this handle at `FULL` has passed: `append` and
