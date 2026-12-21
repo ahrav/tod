@@ -68,7 +68,12 @@ still meets the cursor's version that its chunk wrote.
 *The lost list.* A seeking pass keeps one `TakeIn` across its rounds. The rest of the take-in ends by copying the
 list into the worker (`self.lost.clone_from(&done.lost)`), so behind a pass the worker's list holds the keys of
 every round, each once, and `Worker::take_lost` answers that list. An event whose payload is lost stays pending,
-so each rest of a pass meets it again, and `lose` keeps its key once.
+so each rest of a pass meets it again, and `lose` keeps its key once. A rest can also name a key that no later
+rest of the pass names (the walk of open calls rests behind its short page, and a payload that reads absent at
+one rest can answer at the next), so the ticket's sentence that a case of the list needs a key of a single round
+and has none is amended by the lead's ruling of 21 December: the case
+`the_lost_list_behind_a_pass_of_two_rests_holds_each_round_s_keys_once` holds one such key beside a key that both
+rests name, and it fails where a pass keeps one `TakeIn` a round.
 
 *`Worker::take_in` keeps its order of calls for any number of sources:* for each source the loop `intake_into`
 to the page and then that source's pending page, then the due page and the walk. A round's rest is the same
