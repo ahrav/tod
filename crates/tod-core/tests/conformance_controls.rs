@@ -964,6 +964,9 @@ mod conformance {
             });
         }
 
+        /// `planted` returns a `Set` containing only the selected case from `cases/outcomes.json` after replacing
+        /// the selected step member. `place` holds the case's id, a space and the step's id. `plant` holds a
+        /// JSON pointer under the step, `=`, and the JSON value that replaces the member.
         fn planted(place: &str, plant: &str) -> Set {
             let (case, at) = place.split_once(' ').expect("a case and a step");
             let (member, value) = plant.split_once('=').expect("a member and its value");
@@ -1234,6 +1237,21 @@ mod conformance {
             refuses(
                 "cases/outcomes.json bind-refused-for-scope s3: the factory declines a state",
                 || drop(conformance(&factory, &set)),
+            );
+        }
+
+        #[test]
+        fn suite_reads_a_label_recorded_twice_as_its_newest_revision() {
+            let set = planted(
+                "lag-beside-a-hidden-write s1",
+                r#"/stage/record/revision="1""#,
+            );
+            refuses(
+                &row(
+                    Rule::LagIsStated,
+                    "cases/outcomes.json lag-beside-a-hidden-write f1",
+                ),
+                || drop(conformance(&Scripted::new(), &set)),
             );
         }
     }
