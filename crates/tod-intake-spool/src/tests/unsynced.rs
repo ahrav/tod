@@ -2557,3 +2557,118 @@ fn a_sole_owner_s_last_close_opens_the_log_by_its_name_behind_a_complete_truncat
         case.remove();
     }
 }
+
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_length(log: &File) {
+    let length = log.metadata().expect("the log's metadata").len();
+    SYNCED.with_borrow_mut(|lengths| lengths.push(length));
+}
+
+fn passing_sync(log: &File) -> std::io::Result<()> {
+    note_length(log);
+    log.sync_all()
+}
+
+fn failing_sync(log: &File) -> std::io::Result<()> {
+    note_length(log);
+    Err(std::io::Error::other("a refused sync"))
+}
+
+#[test]
+fn a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_a_lowered_file() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    type LogSync = fn(&File) -> std::io::Result<()>;
+    let name = source("producer");
+    let rows: [(_, _, LogSync, _); 3] = [
+        ("lowered-passing", true, passing_sync, false),
+        ("lowered-failing", true, failing_sync, true),
+        ("unlowered-failing", false, failing_sync, false),
+    ];
+    for (row, acks, sync, marked) in rows {
+        let mut case = case(&format!("sole-close-sync-counted-{row}"));
+        let (dir, mut owner) = owned(&mut case);
+        for key in ["a", "b", "c"] {
+            owner.append(&name, &arrival(key)).expect("append");
+        }
+        let answer = acks.then(|| owner.ack(&name, at(BASE + 1)));
+        assert_eq!(
+            (answer, file_lowered(&dir)),
+            (acks.then_some(Ok(())), acks),
+            "{row}: the file holds a lowered commit where the owner acknowledged"
+        );
+        let seen = Arc::new(Mutex::new(None));
+        let (inside, spool_dir, truncate) = (Arc::clone(&seen), dir.clone(), owner.truncate_sql);
+        let trace = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(statement, _) = event
+                && statement.sql() == truncate
+            {
+                *inside.lock().expect("the record's lock") = Some(IntakeSpool::open(&spool_dir));
+            }
+        };
+        owner
+            .lock()
+            .as_mut()
+            .expect("a live connection")
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace))
+            .expect("install the trace");
+        owner.log_sync = sync;
+        let stood = log_length(&dir) > 32;
+        drop(owner);
+        let found = seen.lock().expect("the record's lock").take();
+        let joined = found.expect("the last close ran its checkpoint");
+        let joined = joined.expect("a plain open joins inside the close");
+        assert_eq!(
+            (stood, SYNCED.take(), file_faulted(&dir)),
+            (true, vec![0], marked),
+            "{row}: the log held frames ahead of the drop, the close called the handle's sync one time, on the log \
+             at 0 bytes, and the file is marked where that sync fails beside a lowered commit"
+        );
+        drop(joined);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_sole_owner_s_last_close_syncs_the_emptied_log_where_the_restore_of_the_busy_timeout_fails() {
+    let mut case = case("sole-close-sync-restore-refused");
+    let (dir, mut owner) = owned(&mut case);
+    lower(&owner);
+    assert!(file_lowered(&dir), "the file holds a lowered commit");
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = Arc::clone(&reads);
+    owner
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                        && counter.fetch_add(1, Ordering::Relaxed) == 1 =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            },
+        ))
+        .expect("install the authorizer");
+    owner.log_sync = passing_sync;
+    let stood = log_length(&dir) > 32;
+    drop(owner);
+    assert_eq!(
+        (
+            stood,
+            reads.load(Ordering::Relaxed),
+            SYNCED.take(),
+            log_length(&dir)
+        ),
+        (true, 2, vec![0], 0),
+        "the log held frames ahead of the drop, the authorizer counted two reads of the busy timeout, the \
+         checkpoint's and the restore's, of which it denied the second, the close called the handle's sync one \
+         time, on the log at 0 bytes, and the log stands empty"
+    );
+    case.remove();
+}
