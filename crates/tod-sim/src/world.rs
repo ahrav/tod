@@ -20,7 +20,7 @@ use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
 use crate::ports::{
-    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Verb, hold, wired,
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Verb, hold, wired_over,
 };
 
 pub const JUDGES: &str = "judges";
@@ -124,6 +124,8 @@ const NAMES: &str = "the world's names";
 pub struct World {
     #[cfg(test)]
     pub(crate) snapshot_builds: Option<Arc<std::sync::atomic::AtomicU64>>,
+    #[cfg(feature = "twin")]
+    mirror: Option<Arc<crate::twin::Mirror>>,
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
@@ -176,6 +178,8 @@ impl World {
     pub fn try_new(seed: u64, start: Timestamp, fixture: Fixture) -> Result<Self, CommitError> {
         let host = InMemoryPorts::new(seed).worker();
         host.record_store().set(start);
+        #[cfg(feature = "twin")]
+        let mirror = crate::twin::Mirror::from_env(host.ports().record_store);
         let entropy = host.ports().entropy;
         let scope = || ScopeId::mint(start, entropy.next_u128());
         let judges = (fixture.links > 0).then(|| scope().ok_or(CommitError::Invalid));
@@ -267,6 +271,14 @@ impl World {
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
+            #[cfg(feature = "twin")]
+            let setup = match &mirror {
+                Some(mirror) => {
+                    mirror.commit(setup)?;
+                    continue;
+                }
+                None => setup,
+            };
             host.record_store().commit(setup)?;
         }
         let names = Names {
@@ -281,6 +293,8 @@ impl World {
         Ok(Self {
             #[cfg(test)]
             snapshot_builds: None,
+            #[cfg(feature = "twin")]
+            mirror,
             host,
             fixture,
             subjects,
@@ -527,7 +541,13 @@ impl World {
         let worker = worker.expect("the slot's clock lies inside the time range of an id");
         let names = Arc::clone(&self.names);
         let engine = Arc::new(Watch { engine, names });
-        let (ports, gate) = wired(slot, Arc::clone(&adapters), engine, self.no_cause);
+        let store = adapters.ports().record_store;
+        #[cfg(feature = "twin")]
+        let store = match &self.mirror {
+            Some(mirror) => mirror.seat(store),
+            None => store,
+        };
+        let (ports, gate) = wired_over(slot, Arc::clone(&adapters), engine, self.no_cause, store);
         let seat = Seat { adapters, offset };
         hold(&self.seats, "the world's seats").insert(slot, seat);
         (ports, gate, worker)
