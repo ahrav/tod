@@ -5581,7 +5581,7 @@ mod directory_sync {
                 .expect("read the record table");
         }
 
-        fn commit_frame(connection: &Connection) {
+        pub(super) fn commit_frame(connection: &Connection) {
             connection
                 .execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
                 .expect("commit a frame");
@@ -11532,6 +11532,253 @@ mod directory_sync {
             assert!(holds(&store, 1) && holds(&store, 2), "both records read");
             drop(store);
             remove(&dir);
+        }
+    }
+
+    mod a_pair_of_two_lives {
+        use std::collections::BTreeSet;
+        use std::fs::{self, File};
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        use rusqlite::Connection;
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+
+        use super::super::{clock, connect, remove, subject};
+        use super::open_empties_the_log::{commit_frame, put, write_image};
+        use super::{closed_store, log};
+        use crate::{FILE_NAME, SqliteStore, read_pair, uncovered, walk};
+
+        const PAGE: usize = 4_096;
+        const FRAME: usize = PAGE + 24;
+
+        const fn frame(n: usize) -> usize {
+            32 + n * FRAME
+        }
+
+        struct Files {
+            main: Vec<u8>,
+            log: Vec<u8>,
+            index: Vec<u8>,
+        }
+
+        impl Files {
+            fn of(dir: &Path) -> Self {
+                let read = |end| fs::read(dir.join(format!("{FILE_NAME}{end}"))).expect("a file");
+                Self {
+                    main: read(""),
+                    log: read("-wal"),
+                    index: read("-shm"),
+                }
+            }
+
+            fn pass(&mut self, n: usize) {
+                let (header, image) = self.log[frame(n)..frame(n + 1)].split_at(24);
+                let page = u32::from_be_bytes(header[..4].try_into().expect("four bytes"));
+                let at = (usize::try_from(page).expect("a page's number") - 1) * PAGE;
+                let stands = &mut self.main[at..at + PAGE];
+                assert!(stands != image, "frame {n} holds another image");
+                stands.copy_from_slice(image);
+            }
+        }
+
+        fn image(main: &[u8], log: &[u8], index: &[u8]) -> std::path::PathBuf {
+            let files = [("", main), ("-wal", log), ("-shm", index)];
+            let files = files.map(|(end, bytes)| (format!("{FILE_NAME}{end}"), bytes.to_vec()));
+            write_image("pair", &files)
+        }
+
+        fn answer(main: &[u8], log: &[u8], index: &[u8]) -> Option<&'static str> {
+            let dir = image(main, log, index);
+            let read = read_pair(&dir.join(FILE_NAME));
+            remove(&dir);
+            read
+        }
+
+        fn held(dir: &Path) -> Connection {
+            let connection = connect(dir);
+            connection
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            connection
+        }
+
+        fn grow(store: &SqliteStore) {
+            for from in [100, 200, 300, 400] {
+                let puts = (from..from + 64).fold(Transaction::new(), |puts, draw| {
+                    puts.put(subject(draw), Expect::Absent)
+                });
+                store.commit(puts).expect("commit the records");
+            }
+        }
+
+        fn main_of(dir: &Path) -> Vec<u8> {
+            fs::read(dir.join(FILE_NAME)).expect("the main file")
+        }
+
+        fn older_main() -> (Vec<u8>, Files) {
+            let dir = closed_store("pair-grown");
+            let older = main_of(&dir);
+            let store = SqliteStore::open(&dir, clock()).expect("the store opens");
+            grow(&store);
+            drop(store);
+            assert!(!log(&dir).exists(), "a clean close removes the log");
+            let more = (main_of(&dir).len() - older.len()) / PAGE;
+            assert!(more >= 8, "the main file grew by {more} pages");
+            let writer = SqliteStore::from_connection(held(&dir), clock()).expect("the writer");
+            writer.commit(put(1_000)).expect("commit one record more");
+            drop(writer);
+            let files = Files::of(&dir);
+            let frames = (files.log.len() - 32) / FRAME;
+            assert!(0 < frames && frames < more, "{frames} frames, {more} pages");
+            remove(&dir);
+            (older, files)
+        }
+
+        fn lives(marks: u16, again: bool) -> (Files, Files) {
+            let dir = closed_store("pair-marks");
+            let older = main_of(&dir);
+            let first = held(&dir);
+            for _ in 0..marks {
+                commit_frame(&first);
+            }
+            drop(first);
+            let first = Files::of(&dir);
+            assert!(first.main == older, "no pass of the first life");
+            let frames = frame(usize::from(marks));
+            assert_eq!(first.log.len(), frames, "a frame for each mark");
+            let second = held(&dir);
+            let pass = second.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+                Ok([row.get::<_, u16>(0)?, row.get(1)?, row.get(2)?])
+            });
+            assert_eq!(pass.expect("the second life's pass"), [0, marks, marks]);
+            if again {
+                commit_frame(&second);
+            }
+            drop(second);
+            let second = Files::of(&dir);
+            remove(&dir);
+            assert_eq!(second.main.len(), older.len(), "the file's size is kept");
+            assert_eq!(second.log.len(), first.log.len(), "each frame stands");
+            assert_eq!(second.log[..32] != first.log[..32], again, "a log anew");
+            (first, second)
+        }
+
+        #[test]
+        fn a1_cover_tells_an_older_main_file_that_lacks_pages_its_log_counts() {
+            let (older, files) = older_main();
+            assert_eq!(answer(&older, &files.log, &files.index), Some("cover"));
+        }
+
+        #[test]
+        fn a2_index_tells_an_older_main_file_that_lacks_frames_its_index_counts_as_copied() {
+            let (first, second) = lives(3, false);
+            let read = answer(&first.main, &first.log, &second.index);
+            assert_eq!(read, Some("index"));
+        }
+
+        #[test]
+        fn a3_tail_tells_an_older_main_file_that_lacks_a_left_over_frames_page() {
+            let (first, second) = lives(3, true);
+            let read = |index: &[u8]| answer(&first.main, &second.log, index);
+            assert_eq!(read(&second.index), Some("tail"));
+            assert_eq!(read(&second.index[..100]), Some("tail"), "a short index");
+            let (first, mut four) = lives(4, true);
+            four.log.copy_within(16..24, frame(1) + 8);
+            let read = answer(&first.main, &four.log, &four.index);
+            assert_eq!(read, Some("tail"), "behind a frame of the header's salts");
+        }
+
+        #[test]
+        fn a4_a_pair_that_one_life_left_is_told_by_no_read() {
+            let read = |files: &Files| answer(&files.main, &files.log, &files.index);
+            let (first, mut second) = lives(3, false);
+            assert_eq!(read(&first), None, "a kill at rest");
+            assert_eq!(read(&second), None, "a kill between a pass and a commit");
+            second.index[96..100].copy_from_slice(&2_u32.to_ne_bytes());
+            assert_eq!(read(&second), None, "a kill inside a second pass");
+            let (_, mut anew) = lives(4, true);
+            assert_eq!(read(&anew), None, "a kill behind a log that started anew");
+            anew.pass(0);
+            assert_eq!(read(&anew), None, "a kill inside the next pass");
+            let (_, mut cut) = lives(4, true);
+            cut.log[frame(3) + 4..frame(3) + 8].fill(0);
+            cut.pass(2);
+            assert_eq!(read(&cut), None, "a left-over frame that no commit covers");
+            let (_, mut mixed) = lives(4, true);
+            mixed.log[frame(3) + 12] ^= 1;
+            mixed.pass(2);
+            assert_eq!(read(&mixed), None, "a frame of a third pair of salts");
+            let (_, mut old) = lives(4, true);
+            let salt = u32::from_be_bytes(old.log[16..20].try_into().expect("four bytes"));
+            let salt = salt.wrapping_sub(2).to_be_bytes();
+            for n in 1..4 {
+                old.log[frame(n) + 8..frame(n) + 12].copy_from_slice(&salt);
+            }
+            old.pass(2);
+            assert_eq!(read(&old), None, "frames of two generations before");
+            let dir = closed_store("pair-covered");
+            let older = main_of(&dir);
+            let writer = SqliteStore::from_connection(held(&dir), clock()).expect("the writer");
+            grow(&writer);
+            drop(writer);
+            let files = Files::of(&dir);
+            remove(&dir);
+            assert!(files.main == older, "no pass of the writer");
+            assert_eq!(read(&files), None, "the log names each page past the end");
+        }
+
+        #[test]
+        fn a5_cover_leaves_the_lock_page_out() {
+            for (size, pages, last) in [(4_096, 262_144, 262_146), (512, 2_097_152, 2_097_154)] {
+                let named = BTreeSet::from([u64::from(last)]);
+                assert!(!uncovered(size, pages, last, &named), "pages of {size}");
+            }
+        }
+
+        #[test]
+        fn a6_a_link_at_the_logs_name_and_a_short_main_file_are_silence() {
+            let (older, files) = older_main();
+            let dir = image(&older, &files.log, &files.index);
+            let (name, moved) = (log(&dir), dir.join("moved-log"));
+            fs::rename(&name, &moved).expect("move the log");
+            symlink(&moved, &name).expect("a link at the log's name");
+            assert_eq!(read_pair(&dir.join(FILE_NAME)), None, "a link");
+            fs::rename(&moved, &name).expect("move the log back over the link");
+            remove(&dir);
+            let short = answer(&older[..50], &files.log, &files.index);
+            assert_eq!(short, None, "a main file of 50 bytes");
+        }
+
+        #[test]
+        fn a7_a_log_of_more_frames_than_the_bound_is_not_walked() {
+            let (first, _) = lives(3, false);
+            let dir = image(&first.main, &first.log, &first.index);
+            let file = File::open(log(&dir)).expect("the log");
+            let valid = |bound| walk(&file, 4_096, bound).map(|walked| walked.valid.frames.len());
+            assert_eq!([valid(2), valid(3)], [None, Some(3)]);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a8_tail_leaves_out_a_first_left_over_frame_whose_header_was_cut() {
+            let (_, mut anew) = lives(3, true);
+            let named = u32::from_be_bytes(
+                anew.log[frame(1)..frame(1) + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            );
+            assert_ne!(named, 1, "the marks name another page");
+            let pages = u32::try_from(anew.main.len() / PAGE).expect("a count");
+            let cut = [1_u32.to_be_bytes(), pages.to_be_bytes()].concat();
+            anew.log[frame(1)..frame(1) + 8].copy_from_slice(&cut);
+            assert_ne!(
+                anew.log[frame(2) + 4..frame(2) + 8],
+                [0; 4],
+                "a commit behind it"
+            );
+            assert_eq!(answer(&anew.main, &anew.log, &anew.index), None);
         }
     }
 }
