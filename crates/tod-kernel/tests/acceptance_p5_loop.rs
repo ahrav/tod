@@ -6894,6 +6894,27 @@ mod acceptance {
             assert_eq!(fx.did(), PassKind::Idle);
             assert_eq!(claimable_pages(&fx), pages + 1);
             assert_eq!(fx.store.reads(&key), read, "the next walk passes the task");
+
+            let mut fx = Fixture::new(limits(200, LONG, 8), 0, &[]);
+            parks_first(&fx, tod_seed(), 1);
+            let (task, _) = standing(&fx, 0);
+            assert_eq!(fx.did(), PassKind::Idle);
+            assert_eq!(notes(&fx), 1, "the task is refused at the bound");
+            let end = START - 2 + tod_core::verbs::rest_ms(RESTART_BOUND);
+            fx.at(end + 1 - START);
+            let (claimed, waits) = to_park(&mut fx, 1, 1);
+            assert_eq!(
+                claimed, task,
+                "behind the rest the walk's claim call is granted"
+            );
+            let parks = PassKind::Ended(EndCause::Parked);
+            assert_eq!(stepped(&mut fx, 1), parks);
+            settle(&fx, "done", waits[0]);
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "the walk of parked tasks claims a task whose entry the set still holds"
+            );
         }
 
         #[test]
@@ -7011,6 +7032,10 @@ mod acceptance {
             }
             assert_eq!(fx.did(), PassKind::Idle);
             assert_eq!(notes(&fx), 2, "both are refused at the bound");
+            assert!(
+                fx.worker.midway(),
+                "the second source's scan alone stands between two pages"
+            );
             fx.own.clock().set(Timestamp::from_millis(START + 1));
             fx.rig.ports.intake().push(&second, arrival("second-2"));
             let took = fx.worker.take_in();

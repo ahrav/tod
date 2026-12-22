@@ -474,13 +474,16 @@ The cases named N stand in the same module, as does P1, which the probe added; S
 - N2, `a_cancelled_task_leaves_the_resting_set_and_its_event_is_retired_at_the_fourth_pass`: a task with a pending goal
   event is refused, passed by none, one or two further walks and then cancelled. Each time the event reads `Pending`
   behind the next three passes and `Handled` behind the fourth. Beside a parked task whose claim ends three passes, two
-  of them under the store's pause, no walk starts, and the next walk still passes the standing task.
+  of them under the store's pause, no walk starts, and the next walk still passes the standing task. A known task that
+  is granted behind its rest, parks and is settled is claimed from the kept list by the next pass, while the set still
+  holds its entry.
 - N3, `a_take_reads_on_past_the_goal_events_of_resting_tasks_to_the_completion_behind_them`, at a page of one: the
   second pass reads three pending pages and settles the wait of a resting task. A take-in over two arrivals reads four
   pending pages and stores one arrival. At a page of two, a take stops at a page of one event passed and one taken. At
   a page of 31, the take of a pass's second round passes a full page of goal events and binds the arrival that the
   round's chunk stored, and the round's claim grants its task. With two sources at a page of one, the second source's
-  scan reads on past its two passed pages and binds the arrival behind them.
+  scan reads on past its two passed pages and binds the arrival behind them; the pass ahead reads mid-way by that
+  source's scan alone.
 - N4, `a_pass_reads_64_pages_of_resting_tasks_and_64_of_their_events_and_midway_ends_at_64`, at a page of one: over 65
   known tasks a pass reads 64 claimable and 64 pending pages with no claim call and reads mid-way. The next reads two
   and one and does not. With the first of them stood anew, the page with its claim call leaves the bound of 64 to the
