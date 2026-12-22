@@ -256,6 +256,7 @@ struct Row {
     whole: bool,
     flipped: bool,
     durable: bool,
+    refused: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -332,11 +333,13 @@ fn rows(store: &str, fault: Fault) -> Vec<Row> {
             .iter()
             .all(|sum| sum.ends_with(" absent=0"));
         let durable = durable.ends_with(" absent=0");
+        let refused = said.contains("compare the log with the engine's index");
         found.push(Row {
             event,
             whole,
             flipped,
             durable,
+            refused,
         });
     }
     found
@@ -385,8 +388,8 @@ fn changed(store: &str, arm: &str) -> Vec<usize> {
         "a 32-byte read at the log's start takes the changed byte"
     );
     assert!(
-        rows.iter().any(|row| row.event == "pwrite db-wal 0 32"),
-        "the pass writes the log's header"
+        rows.iter().any(|row| row.refused),
+        "the first-use step refuses the header at its comparison"
     );
     lost(&rows)
 }
@@ -432,21 +435,18 @@ fn rows_of_the_blob_store_under_a_live_header_that_stays_changed() {
 }
 
 #[test]
-#[ignore = "fails on main at 99558568: the first-use step writes the log's header back as read and syncs it, the next recovery admits no frame, and a stop ahead of the store file's sync leaves 40 of 70 acknowledged commits absent or a store file that no open admits"]
 fn record_store_reads_every_commit_behind_a_stop_inside_its_first_use_pass_over_a_header_read_with_its_sum_changed()
  {
     assert_eq!(changed("records", RECORDS), [0_usize; 0]);
 }
 
 #[test]
-#[ignore = "fails on main at 99558568: the first-use step writes the log's header back as read and syncs it, the next recovery admits no frame, and a stop ahead of the spool file's sync leaves 40 of 70 acknowledged deliveries absent or a spool file that no open admits"]
 fn spool_reads_every_delivery_behind_a_stop_inside_its_first_use_pass_over_a_header_read_with_its_sum_changed()
  {
     assert_eq!(changed("spool", SPOOL), [0_usize; 0]);
 }
 
 #[test]
-#[ignore = "fails on main at 99558568: the first-use step writes the log's header back as read ahead of the frames and writes its sum anew behind them, and a kill between the two writes leaves 40 of 70 acknowledged payloads absent in the live files"]
 fn blob_store_reads_every_payload_behind_a_stop_inside_its_first_use_pass_over_a_header_read_with_its_sum_changed()
  {
     assert_eq!(changed("blobs", BLOBS), [0_usize; 0]);
@@ -485,7 +485,6 @@ fn at_every_read(store: &str, log: &str) -> bool {
 }
 
 #[test]
-#[ignore = "fails on main at 99558568: the engine's recovery admits no frame of a log whose header reads with its sum changed, the first-use step compares nothing at a count of 0 and empties the log, and 40 of 75 acknowledged puts are absent"]
 fn each_store_reads_every_put_where_each_read_of_the_log_header_returns_its_sum_changed() {
     let stores = [
         ("records", "store.db-wal"),
@@ -540,7 +539,6 @@ fn rows_of_each_store_at_a_count_of_0_under_a_header_read_that_fails_or_ends_sho
 }
 
 #[test]
-#[ignore = "fails on main at f653f19e: the engine's recovery admits no frame of a log whose header reads with its sum changed, the first-use step makes no read of the header at a count of 0 and empties the log, and 40 of 75 acknowledged puts are absent"]
 fn each_store_keeps_its_log_at_a_count_of_0_where_the_header_read_fails_or_ends_short() {
     for (store, log, nth) in STEP_READS {
         for answer in ["eio", "zero", "cut"] {
@@ -584,7 +582,7 @@ fn at_the_engine_s_read(store: &str, log: &str, nth: usize) -> bool {
 }
 
 #[test]
-#[ignore = "fails on main at f653f19e: the engine's recovery admits no frame where its one read of the log's header returns a byte changed, the first-use step empties the log at that count of 0, and 40 of 75 acknowledged puts are absent"]
+#[ignore = "fails on main at d0e1fdb8: the engine's recovery admits no frame where its one read of the log's header returns a byte changed, the first-use step reads the header whole at that count of 0 and empties the log, and 40 of 75 acknowledged puts are absent"]
 fn each_store_reads_every_put_where_the_engine_s_read_of_the_log_header_returns_one_byte_changed() {
     let whole = ENGINE_READS.map(|(store, log, nth)| at_the_engine_s_read(store, log, nth));
     assert_eq!(whole, [true; 3]);
