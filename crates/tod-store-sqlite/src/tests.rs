@@ -147,6 +147,28 @@ fn connect(dir: &std::path::Path) -> Connection {
     connection
 }
 
+/// `held_briefly` acquires the write lock before returning, so a writer on another connection meets a held lock
+/// until the worker rolls back after sleeping for at least 100 ms.
+fn held_briefly(dir: &std::path::Path) -> std::thread::JoinHandle<()> {
+    let holder = connect(dir);
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("give the write lock back");
+    })
+}
+
+fn set_wait(store: &SqliteStore, wait: std::time::Duration) {
+    let mut inner = store.raw();
+    inner.wait = Some(wait);
+    let connection = inner.connection.as_mut().expect("a live connection");
+    super::store::poll(connection, wait).expect("install the handler");
+}
+
 type Row = (i64, Vec<u8>, i64, Vec<u8>);
 
 type State = (Vec<layout::SchemaRow>, i64, (i64, i64, i64, i64));
@@ -437,9 +459,14 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     };
     let opened = SqliteStore::open(&dir, clock()).expect("open");
     assert_eq!(
+        opened.raw().wait,
+        Some(std::time::Duration::from_millis(5_000)),
+        "the returned handle's wait, where its busy timeout read 5000"
+    );
+    assert_eq!(
         settings(&opened)[0],
-        5000,
-        "the returned handle's busy timeout"
+        0,
+        "the returned handle's busy timeout reads 0 under the handler"
     );
     let connection = connect(&dir);
     connection
@@ -452,6 +479,7 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
         .expect("set the cache size, the page limit and the checkpoint size");
     let handed = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     assert_eq!(settings(&handed), [30, -1234, 54321, 77]);
+    assert_eq!(handed.raw().wait, None, "the adopted handle's wait");
     drop((opened, handed));
     remove(&dir);
 }
@@ -2702,6 +2730,63 @@ mod adapter {
     }
 
     #[test]
+    fn an_open_waits_a_reader_out_at_the_pass_ahead_of_a_pending_step() {
+        use rusqlite::config::DbConfig;
+        use rusqlite::{MAIN_DB, TransactionState};
+
+        const HELD: std::time::Duration = std::time::Duration::from_millis(100);
+        let dir = layout_2_subjects("step-beside-a-reader", 200);
+        let writer = connect(&dir);
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        let second = "UPDATE record SET version = 2 WHERE key = ?1";
+        let changed = writer.execute(second, [subject(7).key().to_bytes()]);
+        assert_eq!(changed.expect("commit a second version"), 1);
+        drop(writer);
+        assert!(log_bytes(&dir) > 32, "the log holds the commit");
+        let reader = connect(&dir);
+        reader.execute_batch("BEGIN").expect("begin the reader");
+        reader
+            .query_row("SELECT count(*) FROM record", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("the reader's first read");
+        assert_eq!(
+            reader.transaction_state(Some(MAIN_DB)),
+            Ok(TransactionState::Read),
+            "the reader holds a read of the log"
+        );
+        let taken = std::time::Instant::now();
+        let reading = std::thread::spawn(move || {
+            std::thread::sleep(HELD);
+            reader.execute_batch("COMMIT").expect("end the reader");
+        });
+        let answer = SqliteStore::open(&dir, clock());
+        let waited = taken.elapsed();
+        reading.join().expect("the reader ends");
+        let store = answer.expect("the pass ahead of the pending step waits the reader out");
+        assert!(
+            waited >= HELD,
+            "the open answers behind the reader's end, {HELD:?} behind its read: {waited:?}"
+        );
+        assert_eq!(log_bytes(&dir), 0, "the open emptied the log");
+        let layout = super::state(&connect(&dir));
+        assert_eq!(
+            (layout.1, (layout.2).1),
+            (4, 4),
+            "the open ran the pending steps"
+        );
+        assert_eq!(
+            store.raw().wait,
+            Some(std::time::Duration::from_millis(5_000)),
+            "the handle's wait"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
     fn the_third_step_s_log_stands_under_its_budget_where_the_fill_and_the_index_builds_write() {
         use rusqlite::params;
         use tod_core::records::{SubjectId, encode};
@@ -4261,7 +4346,12 @@ fn create_returns_a_handle_with_the_engine_settings() {
             .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
             .expect("read the setting")
     };
-    assert_eq!((read("synchronous"), read("busy_timeout")), (2, 5000));
+    assert_eq!(
+        inner.wait,
+        Some(std::time::Duration::from_millis(5_000)),
+        "create's handle's wait, where its busy timeout read 5000"
+    );
+    assert_eq!((read("synchronous"), read("busy_timeout")), (2, 0));
     let mode: String = live(&inner)
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("read the journal mode");
@@ -5412,7 +5502,8 @@ mod directory_sync {
         use rusqlite::ffi::{SQLITE_AUTH, SQLITE_BUSY, SQLITE_INTERRUPT};
 
         use super::super::{
-            SECOND_STEP, after_steps, clock, connect, fresh, layout, live, remove, subject,
+            SECOND_STEP, after_steps, clock, connect, fresh, held_briefly, layout, live, remove,
+            subject,
         };
         use super::{closed_store, log};
         use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore};
@@ -5805,7 +5896,9 @@ mod directory_sync {
             assert_eq!(len(&dir), Some(0), "the open emptied the log");
             assert!(holds(&store, 3), "the new handle reads record B");
             peer.commit(put(4)).expect("the peer commits");
+            let held = held_briefly(&dir);
             store.commit(put(5)).expect("the new handle commits");
+            held.join().expect("the holder gives the lock back");
             for (name, handle) in [("the peer", &peer), ("the new handle", &store)] {
                 for draw in 1..=5 {
                     assert!(holds(handle, draw), "{name} reads record {draw}");
@@ -7190,7 +7283,7 @@ mod directory_sync {
                 assert!(found.is_file() && found.nlink() == 1, "one name; {on}");
                 let gate = crate::gate(&main, &sync).map(drop);
                 assert_eq!(gate, Err(OpenError::NotRegularFile), "the gate; {on}");
-                let step = crate::empty_log(&mut connection, &main, &sync);
+                let step = crate::empty_log(&mut connection, &main, &sync, None);
                 assert_eq!(step, Err(OpenError::NotRegularFile), "the step; {on}");
                 assert_eq!(*calls.borrow(), 0, "no sync; {on}");
                 assert_eq!(
@@ -7632,8 +7725,8 @@ mod directory_sync {
         use std::os::unix::fs::{FileExt, MetadataExt};
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-        use std::time::{Duration, UNIX_EPOCH};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant, UNIX_EPOCH};
 
         use rusqlite::Connection;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -7647,7 +7740,9 @@ mod directory_sync {
             NoteId, ScopeId, SourceId, SubjectId, Timestamp,
         };
 
-        use super::super::{clock, connect, fresh, layout, live, remove, subject};
+        use super::super::{
+            clock, connect, fresh, held_briefly, layout, live, remove, set_wait, subject,
+        };
         use super::open_empties_the_log::{
             behind_the_end, busy, bytes, holds, image, len, logged_store, put, read_live, read_log,
             refusing, write_image, zero,
@@ -7785,12 +7880,19 @@ mod directory_sync {
                 "the store file keeps its bytes"
             );
             assert_eq!(
+                store.raw().wait,
+                Some(Duration::from_millis(5_000)),
+                "the handle's wait stands, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 setting(&store, "busy_timeout"),
-                5_000,
-                "the busy timeout stands"
+                0,
+                "the busy timeout reads 0 behind the held-back pass"
             );
             let draw = draws.len() as u128 + 1;
+            let held = held_briefly(&dir);
             assert_eq!(store.commit(one(draw)), Ok(()), "the next commit");
+            held.join().expect("the holder gives the lock back");
             draws.push(draw);
             let saved = read_log(&dir, u64::MAX);
             let (_, count, mark) = reading(&third);
@@ -7836,6 +7938,84 @@ mod directory_sync {
         }
 
         #[test]
+        fn a_handle_of_create_or_open_waits_for_a_held_lock_and_answers_busy_at_its_wait() {
+            const WAIT: Duration = Duration::from_millis(50);
+            let made = fresh("waits-create");
+            let created = SqliteStore::create(&made, clock()).expect("create");
+            let held = held_briefly(&made);
+            assert_eq!(
+                created.commit(put(1)),
+                Ok(()),
+                "the created handle's first commit meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            drop(created);
+            remove(&made);
+            let dir = closed_store("waits");
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            let held = held_briefly(&dir);
+            assert_eq!(
+                store.commit(put(2)),
+                Ok(()),
+                "the first commit meets the lock"
+            );
+            held.join().expect("the holder gives the lock back");
+            set_wait(&store, WAIT);
+            assert_eq!(store.commit(put(4)), Ok(()), "a second commit into the log");
+            let two = len(&dir);
+            store.raw().bound = 1;
+            assert_eq!(
+                store.commit(put(5)),
+                Ok(()),
+                "the commit behind a whole pass at the bound"
+            );
+            store.raw().bound = crate::store::BOUND;
+            assert!(
+                len(&dir) < two,
+                "the whole pass emptied the log of two commits ahead of the third's frames"
+            );
+            let holder = connect(&dir);
+            holder
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            let (release, released) = mpsc::channel::<()>();
+            let holding = std::thread::spawn(move || {
+                let _ = released.recv_timeout(Duration::from_secs(5));
+                holder
+                    .execute_batch("ROLLBACK")
+                    .expect("give the write lock back");
+            });
+            for (call, bound) in [
+                ("the commit", None),
+                ("the same commit again", None),
+                ("the commit at the bound", Some(1)),
+                (
+                    "the commit behind the pass at the bound",
+                    Some(crate::store::BOUND),
+                ),
+            ] {
+                if let Some(bound) = bound {
+                    store.raw().bound = bound;
+                }
+                assert!(len(&dir) >= Some(1), "the log holds bytes ahead of {call}");
+                let began = Instant::now();
+                let answer = store.commit(put(3));
+                let waited = began.elapsed();
+                assert_eq!(answer, Err(CommitError::Unavailable), "{call}");
+                assert_eq!(store.fault(), None, "{call} quarantines nothing");
+                assert!(waited >= WAIT, "{call} waits {WAIT:?}: {waited:?}");
+            }
+            release
+                .send(())
+                .expect("tell the holder to give the lock back");
+            holding.join().expect("the holder gives the lock back");
+            assert_eq!(store.commit(put(3)), Ok(()), "the same commit passes");
+            assert!(holds(&store, 3), "the handle reads the record");
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
         fn a_failed_pass_is_the_commit_s_answer() {
             for denied in ["FULL", "NOOP"] {
                 let dir = closed_store("failed-pass");
@@ -7863,9 +8043,22 @@ mod directory_sync {
                     "the log keeps its frames and gains the commit's; {leg}"
                 );
                 assert_eq!(
+                    store.raw().wait,
+                    Some(Duration::from_millis(5_000)),
+                    "the handle's wait stands behind the failed pass, where the busy timeout read 5000; {leg}"
+                );
+                assert_eq!(
                     setting(&store, "busy_timeout"),
-                    5_000,
-                    "the busy timeout stands behind the failed pass; {leg}"
+                    0,
+                    "the busy timeout reads 0 behind the failed pass; {leg}"
+                );
+                let held = held_briefly(&dir);
+                let waited = live(&store.raw()).execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+                held.join().expect("the holder gives the lock back");
+                assert_eq!(
+                    waited,
+                    Ok(()),
+                    "behind the failed pass the handle's wait of 5,000 ms outlasts the peer's hold, so the statement that takes the write lock waits and succeeds; it runs on the handle's connection because the quarantined handle refuses its next commit; {leg}"
                 );
                 let answer = store.commit(put(3));
                 assert_eq!(
@@ -7942,8 +8135,7 @@ mod directory_sync {
             let dir = closed_store("bound");
             let store = SqliteStore::open(&dir, clock()).expect("open");
             store.raw().bound = bound;
-            let zeroed = live(&store.raw()).busy_timeout(Duration::ZERO);
-            zeroed.expect("a zero busy timeout");
+            set_wait(&store, Duration::ZERO);
             store.commit(put(2)).expect("the first commit into the log");
             let behind = behind_the_end(&dir);
             let peer = connect(&dir);
@@ -8021,9 +8213,22 @@ mod directory_sync {
             );
             assert!(!holds(&store, draw), "the refused commit wrote nothing");
             assert_eq!(
+                store.raw().wait,
+                Some(Duration::from_millis(5_000)),
+                "the handle's wait stands behind the failed pass, where the busy timeout read 5000"
+            );
+            assert_eq!(
                 setting(&store, "busy_timeout"),
-                5_000,
-                "the busy timeout stands behind the failed pass"
+                0,
+                "the busy timeout reads 0 behind the failed pass"
+            );
+            let held = held_briefly(&dir);
+            let waited = live(&store.raw()).execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+            held.join().expect("the holder gives the lock back");
+            assert_eq!(
+                waited,
+                Ok(()),
+                "behind the failed pass the handle's wait of 5,000 ms outlasts the peer's hold, so the statement that takes the write lock waits and succeeds; it runs on the handle's connection because the quarantined handle refuses its next commit"
             );
             assert_eq!(
                 store.commit(put(draw)),
@@ -9977,6 +10182,43 @@ mod directory_sync {
             remove(&dir);
         }
 
+        #[test]
+        fn a_log_header_that_fails_its_own_checksum_is_refused_with_no_byte_written_and_opens_whole_behind_it()
+         {
+            for (leg, byte, ahead) in [
+                ("byte 24 at the stop", 24, false),
+                ("byte 31 at the stop", 31, false),
+                ("byte 24 ahead of the call", 24, true),
+            ] {
+                let dir = logged_store("header-sum");
+                let main = read_live(&dir.join(FILE_NAME));
+                let old = read_log(&dir, 32);
+                let mut changed = old.clone();
+                changed[byte] ^= 1;
+                let call = if ahead {
+                    write_over(&dir, &changed);
+                    stopped(&dir, || {})
+                } else {
+                    let at = dir.clone();
+                    stopped(&dir, move || write_over(&at, &changed))
+                };
+                let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
+                refused(&dir, call, &main);
+                assert_eq!(
+                    time.ok(),
+                    Some(fixed()),
+                    "the log's time has not moved; {leg}"
+                );
+                write_over(&dir, &old);
+                let store = SqliteStore::open(&dir, clock()).expect("the later open");
+                sound(&store);
+                whole(&store, subject(1));
+                whole(&store, subject(2));
+                drop(store);
+                remove(&dir);
+            }
+        }
+
         fn entry(dir: &Path) -> Option<(usize, bool)> {
             let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
             let key = (found.dev(), found.ino());
@@ -10183,7 +10425,10 @@ mod directory_sync {
             fs::create_dir(&dir).expect("make the store directory");
             let main = dir.join(FILE_NAME);
             File::create(&main).expect("make the store file");
-            fs::write(log(&dir), [1; 64]).expect("make the log");
+            let mut made = [1; 64];
+            made[24..28].fill(0x0c);
+            made[28..32].fill(0x14);
+            fs::write(log(&dir), made).expect("make the log");
             let file = File::open(log(&dir)).expect("open the log");
             let syncs = std::cell::Cell::new(0);
             let sync = |_: &File| {
@@ -10280,6 +10525,7 @@ mod directory_sync {
             ] {
                 let mut bytes = [0; 64];
                 bytes[..4].copy_from_slice(&first);
+                bytes[24..32].copy_from_slice(&[0, 0, 0, 5, 0, 0, 0, 8]);
                 bytes[32..36].copy_from_slice(&first.map(|byte| byte * 2));
                 bytes[40..56].fill(0xff);
                 bytes[56..60].copy_from_slice(&first.map(|byte| byte * 3));
@@ -10291,6 +10537,88 @@ mod directory_sync {
                 let back = fs::read(&path).ok();
                 assert_eq!(back, Some(bytes.to_vec()), "the bytes written back; {leg}");
             }
+            remove(&dir);
+        }
+
+        #[test]
+        fn at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes()
+         {
+            let dir = fresh("unread-header");
+            fs::create_dir(&dir).expect("make the store directory");
+            let main = dir.join(FILE_NAME);
+            File::create(&main).expect("make the store file");
+            let mut made = [1; 64];
+            made[24..28].fill(0x0c);
+            made[28..32].fill(0x14);
+            fs::write(log(&dir), made).expect("make the log");
+            fs::write(shm(&dir), index_bytes(1, VERSION, 0)).expect("write the index");
+            let found = fs::symlink_metadata(&main).expect("read the store file");
+            let share = crate::Share::take(&found);
+            let file = File::options().write(true).open(log(&dir));
+            let file = file.expect("open the log for writes alone");
+            let syncs = std::cell::Cell::new(0);
+            let sync = |_: &File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let (step, class, code) = ("sync the store's log", ErrorClass::Io, 9);
+            assert_eq!(
+                (crate::compare(&main, &file, 4_120, &sync), syncs.get()),
+                (Err(OpenError::Failed { step, class, code }), 0),
+                "a descriptor opened for writes alone: the system's error, and no sync"
+            );
+            assert_eq!(
+                fs::read(log(&dir)).ok(),
+                Some(made.to_vec()),
+                "the log keeps its bytes"
+            );
+            let reads = File::open(log(&dir)).expect("open the log for reads");
+            assert_eq!(
+                (crate::compare(&main, &reads, 4_120, &sync), syncs.get()),
+                (Ok(()), 0),
+                "a readable descriptor over the whole header: a pass, and no sync"
+            );
+            let mut zeroed = made;
+            zeroed[24..32].fill(0);
+            assert_eq!(&zeroed[32..], &made[32..], "the frame bytes stay unchanged");
+            let mut changed = made;
+            changed[24] ^= 1;
+            let refusal = Err(OpenError::Failed {
+                step: COMPARE,
+                class: ErrorClass::Other,
+                code: 0,
+            });
+            for (leg, header) in [
+                ("a stored checksum of zeros", zeroed),
+                ("byte 24 changed", changed),
+            ] {
+                fs::write(log(&dir), header).expect("change the log header");
+                assert_eq!(
+                    (
+                        crate::compare(&main, &reads, 4_120, &sync),
+                        syncs.get(),
+                        fs::read(log(&dir)).ok()
+                    ),
+                    (refusal.clone(), 0, Some(header.to_vec())),
+                    "a readable descriptor over a changed header, {leg}: the refusal, no sync, and the log's bytes \
+                     kept"
+                );
+            }
+            let failed = Err(OpenError::Failed { step, class, code });
+            for (length, answer) in [(32, failed), (31, Ok(()))] {
+                file.set_len(length).expect("cut the log");
+                assert_eq!(
+                    (
+                        crate::compare(&main, &file, 4_120, &sync),
+                        syncs.get(),
+                        fs::read(log(&dir)).ok()
+                    ),
+                    (answer, 0, Some(changed[..length as usize].to_vec())),
+                    "a log of {length} bytes through a descriptor opened for writes alone: the system's error where \
+                     the step reads the header, else a pass; no sync, and the log's bytes kept"
+                );
+            }
+            drop((file, reads, share));
             remove(&dir);
         }
 

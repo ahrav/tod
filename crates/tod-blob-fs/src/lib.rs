@@ -256,6 +256,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use tod_core::records::CompartmentId;
@@ -321,6 +322,9 @@ struct Compartment {
     /// nonempty WAL. `first_use` restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
     /// checkpoint.
     close: Option<bool>,
+    /// The lazy-open path passes `BUSY_TIMEOUT` to `write::poll` and records `Some(BUSY_TIMEOUT)` in `wait`; `adopt`
+    /// records `None`.
+    wait: Option<Duration>,
     /// Fields drop in declaration order, so `connection` closes before `share` drops.
     share: Option<file::Share>,
 }

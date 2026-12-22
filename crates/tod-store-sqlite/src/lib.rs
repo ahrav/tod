@@ -148,6 +148,9 @@ struct Inner {
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
+    /// `create` and `open` set `wait` to `BUSY_TIMEOUT`, matching the handler timeout `open_file` configures via
+    /// `store::poll`; `from_connection` leaves `wait` at `None`.
+    wait: Option<Duration>,
     main: Option<PathBuf>,
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
@@ -217,7 +220,8 @@ impl SqliteStore {
     /// Makes a new store at `dir`, whose parent must exist, and returns its handle.
     ///
     /// In order, `create` makes `dir` with mode 0700, creates `store.db` empty with mode 0600, syncs and closes
-    /// it, opens the existing file read-write, sets a 5-second busy timeout, `synchronous=FULL` and
+    /// it, opens the existing file read-write, installs a busy handler through `store::poll` with a 5-second
+    /// wait, sets `synchronous=FULL` and
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row for the resulting layout, and sets
@@ -333,7 +337,7 @@ impl SqliteStore {
             schema.map(|schema| (meta, schema)),
             sync,
         )
-        .map(|store| store.owning(share))
+        .map(|store| store.owning(share).waiting(BUSY_TIMEOUT))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -384,11 +388,12 @@ impl SqliteStore {
     /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
-    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `busy_timeout(BUSY_TIMEOUT)` installs for `open`.
+    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `open_file` installs for `open` through `store::poll` with the wait `BUSY_TIMEOUT`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
@@ -498,9 +503,18 @@ impl SqliteStore {
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, sync))
-            .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
+            .and_then(|filled| {
+                validate(
+                    &mut connection,
+                    layout::STEPS,
+                    &path,
+                    filled,
+                    sync,
+                    Some(BUSY_TIMEOUT),
+                )
+            });
         Self::settle(connection, clock, false, true, Some(&path), checked, sync)
-            .map(|store| store.synced(held, sync).owning(share))
+            .map(|store| store.synced(held, sync).owning(share).waiting(BUSY_TIMEOUT))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -591,10 +605,10 @@ impl SqliteStore {
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
-    /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, and at a frame count above 0 where `copied > frames || length < end`.
+    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `frames == 0` and `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
-    /// During `from_connection`, if `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
+    /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -642,7 +656,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate(&mut connection, steps, &main, filled, sync)
+            validate(&mut connection, steps, &main, filled, sync, None)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync).owning(share))
@@ -699,6 +713,11 @@ impl SqliteStore {
         self
     }
 
+    fn waiting(self, wait: Duration) -> Self {
+        self.raw().wait = Some(wait);
+        self
+    }
+
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
     /// Where that open or the sync failed, the handle is quarantined at `DirectorySync`.
     fn synced(self, held: std::io::Result<File>, sync: SyncDir<'_>) -> Self {
@@ -727,6 +746,7 @@ impl SqliteStore {
                 fault: None,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
+                wait: None,
                 main,
                 counted: BTreeMap::new(),
                 stamp: None,
@@ -771,6 +791,7 @@ fn validate(
     main: &Path,
     filled: bool,
     sync: SyncDir<'_>,
+    wait: Option<Duration>,
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
     const TEMPORARY: &str = "check the temporary schema";
     const TEMPORARY_OBJECTS: &str = "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)";
@@ -806,12 +827,12 @@ fn validate(
     if !up_to_date(current, steps, meta) {
         if let Some(budget) = early {
             budget?;
-            empty_log(connection, main, sync)?;
+            empty_log(connection, main, sync, wait)?;
         }
         (meta, schema) = migrate(connection, steps, main)?;
     }
     if filled {
-        empty_log(connection, main, sync)?;
+        empty_log(connection, main, sync, wait)?;
     }
     Ok((meta, schema))
 }
@@ -1134,7 +1155,12 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
 /// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
 /// `sync` takes precedence over the error from `truncate`. An error from `rewrite` returns before `truncate` and
 /// before that `sync`.
-fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
+fn empty_log(
+    connection: &mut Connection,
+    main: &Path,
+    sync: SyncDir<'_>,
+    wait: Option<Duration>,
+) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
         Ok(found) if found.is_file() && !shared(main, &found) => {}
@@ -1146,7 +1172,11 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     if holds {
         rewrite(connection, main, &log, sync)?;
     }
-    let emptied = if holds { truncate(connection) } else { Ok(()) };
+    let emptied = if holds {
+        truncate(connection, wait)
+    } else {
+        Ok(())
+    };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
     synced.and(emptied)
 }
@@ -1183,7 +1213,9 @@ fn rewrite(
 }
 
 /// `compare` bounds the rewrite by the admitted frame count at byte 16 of the engine's index header, and syncs
-/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31.
+/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31. At a count of 0,
+/// `compare` performs a read-only check: it accepts logs shorter than 32 bytes; for logs of at least 32 bytes,
+/// it reads the first 32 bytes and returns `REFUSED` where `whole_header` refuses them.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
     let header = index_header(main).map_err(|_| REFUSED)?;
@@ -1194,11 +1226,17 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     if header[..48] != header[48..96] || header[12] == 0 || !sealed || word(0) != 3_007_000 {
         return Err(REFUSED);
     }
+    let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
     if frames == 0 {
-        return Ok(());
+        if length < 32 {
+            return Ok(());
+        }
+        let mut head = [0; 32];
+        log.read_exact_at(&mut head, 0)
+            .map_err(OpenError::io(SYNC_LOG))?;
+        return whole_header(&head).then_some(()).ok_or(REFUSED);
     }
     let end = u64::from(frames).saturating_mul(frame).saturating_add(32);
-    let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
     if copied > frames || length < end {
         return Err(REFUSED);
     }
@@ -1236,7 +1274,8 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
 }
 
 /// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
-/// offset. If `header[16..24]` differs from `*salts`, `rewrite_prefix` returns `Ok(None)` before writing.
+/// offset. If `header[16..24]` differs from `*salts` or `whole_header` refuses `header`, `rewrite_prefix` returns
+/// `Ok(None)` before writing.
 fn rewrite_prefix(
     log: &impl FileExt,
     end: u64,
@@ -1245,7 +1284,7 @@ fn rewrite_prefix(
 ) -> std::io::Result<Option<[u32; 2]>> {
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0)?;
-    if header[16..24] != *salts {
+    if header[16..24] != *salts || !whole_header(&header) {
         return Ok(None);
     }
     log.write_all_at(&header, 0)?;
@@ -1265,6 +1304,13 @@ fn rewrite_prefix(
     Ok(Some(sum))
 }
 
+/// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
+/// of bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+fn whole_header(header: &[u8; 32]) -> bool {
+    let stored = |at: usize| u32::from_be_bytes(header.as_chunks::<4>().0[at / 4]);
+    checksum([0, 0], &header[..24], header[3] & 1 == 1) == [stored(24), stored(28)]
+}
+
 fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
     for pair in bytes.as_chunks::<4>().0.as_chunks::<2>().0 {
         let [one, two] = [pair[0], pair[1]].map(|word| match big {
@@ -1278,8 +1324,8 @@ fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
-fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
-    match store::checkpoint(connection, store::TRUNCATE, true) {
+fn truncate(connection: &mut Connection, wait: Option<Duration>) -> Result<(), OpenError> {
+    match store::checkpoint(connection, store::TRUNCATE, true, wait) {
         Ok(store::Pass::Whole(0, 0)) => Ok(()),
         Ok(store::Pass::Whole(..)) => Err(OpenError::setting(EMPTY_LOG)),
         Ok(store::Pass::Held) => Err(OpenError::Failed {
@@ -1401,12 +1447,11 @@ fn open_file(path: &Path) -> Result<Connection, OpenError> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection =
+    let mut connection =
         Connection::open_with_flags(path, flags).map_err(OpenError::engine(OPEN_FILE))?;
     hold(&connection)?;
     writable(&connection, OPEN_FILE)?;
-    connection
-        .busy_timeout(BUSY_TIMEOUT)
+    store::poll(&mut connection, BUSY_TIMEOUT)
         .map_err(OpenError::engine("set the busy timeout"))?;
     Ok(connection)
 }

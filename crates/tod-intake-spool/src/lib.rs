@@ -142,6 +142,11 @@ impl Kept for Connection {}
 /// Calls that use the same connection run one at a time. The busy timeout starts after the call acquires the
 /// handle and begins waiting for the engine's lock. Use a separate handle per producer thread to avoid waiting
 /// for the handle.
+/// On drop, a handle claims `entry.gate` when `entry.owned()` is true, `entry.closing` equals `entry.shares`,
+/// `entry.faulted` is false and `entry.gate` is `None`, and then runs `checkpoint` with `truncate_sql`,
+/// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes. Where `checkpoint` answers
+/// `Ok(Checkpoint::Complete)`, `IntakeSpool::drop` opens the log by path and calls `sync_all`; either failure
+/// sets `entry.faulted` where `entry.lowered` is set.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -187,6 +192,9 @@ struct Indexed {
     faulted: bool,
     gate: Option<std::thread::ThreadId>,
     sole: Option<File>,
+    /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
+    /// `Share::drop` releases them.
+    closing: usize,
 }
 
 impl Indexed {
@@ -200,7 +208,8 @@ impl Indexed {
     }
 }
 
-struct Share((u64, u64));
+/// The file's key and whether `IntakeSpool::drop` counted this share into `entry.closing`.
+struct Share((u64, u64), bool);
 
 impl Share {
     fn take(path: &Path) -> Option<Self> {
@@ -209,7 +218,7 @@ impl Share {
         let file = (found.dev(), found.ino());
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
         list.entry(file).or_default().shares += 1;
-        Some(Self(file))
+        Some(Self(file, false))
     }
 
     fn with<T>(&self, read: impl FnOnce(&mut Indexed) -> T) -> T {
@@ -240,6 +249,7 @@ impl Drop for Share {
     fn drop(&mut self) {
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = list.get_mut(&self.0) {
+            entry.closing -= usize::from(self.1);
             entry.shares -= 1;
             if entry.shares == 0 {
                 drop(list.remove(&self.0));
@@ -287,6 +297,45 @@ impl std::fmt::Debug for IntakeSpool {
         f.debug_struct("IntakeSpool")
             .field("base", &self.base)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for IntakeSpool {
+    fn drop(&mut self) {
+        let mut slot = self.lock();
+        let Some(connection) = slot.as_mut() else {
+            return;
+        };
+        let Some(share) = connection.indexed.as_mut() else {
+            return;
+        };
+        let file = share.0;
+        let (sole, last) = share.with(|entry| {
+            let sole = entry.owned();
+            entry.closing += usize::from(sole);
+            let last =
+                sole && entry.closing == entry.shares && !entry.faulted && entry.gate.is_none();
+            if last {
+                entry.gate = Some(std::thread::current().id());
+            }
+            (sole, last)
+        });
+        // Set ahead of the return below, so that `Share::drop` takes off `closing` each share this step counted.
+        share.1 = sole;
+        if !last {
+            return;
+        }
+        // `_gate` releases the gate when this function returns, before the fields drop and the connection closes.
+        let _gate = Gate(Some(file));
+        let answer = checkpoint(connection, self.truncate_sql, false);
+        if let Ok(Checkpoint::Complete) = answer
+            && let Err(_) = File::open(sidecar(&self.path, "-wal")).and_then(|log| log.sync_all())
+        {
+            connection.file(|entry| entry.faulted = entry.faulted || entry.lowered);
+        }
+        if let Ok(Checkpoint::Failed(error)) | Err(error) = answer {
+            connection.file(|entry| entry.meets(&error));
+        }
     }
 }
 
@@ -545,7 +594,8 @@ impl IntakeSpool {
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
-    /// When `compare` detects a log/index header mismatch or `index_header(share, path)` returns `None`, the open
+    /// When `compare` detects a log/index header mismatch, `whole_header` rejects the log header, or
+    /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
@@ -1529,7 +1579,12 @@ fn compare(
     }
     (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
     if frames == 0 {
-        return Ok(());
+        if log.metadata().map_err(&io)?.len() < 32 {
+            return Ok(());
+        }
+        let mut header = [0; 32];
+        log.read_exact_at(&mut header, 0).map_err(&io)?;
+        return whole_header(&header).then_some(()).ok_or(MISMATCH);
     }
     let end = 32 + frames * frame;
     if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
@@ -1537,7 +1592,7 @@ fn compare(
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if header[16..24] != index[32..40] {
+    if header[16..24] != index[32..40] || !whole_header(&header) {
         return Err(MISMATCH);
     }
     log.write_all_at(&header, 0).map_err(&io)?;
@@ -1584,6 +1639,15 @@ fn index_header(share: Option<&Share>, path: &Path) -> Option<[u8; 100]> {
     let mut header = [0; 100];
     entry.index.as_ref()?.read_exact_at(&mut header, 0).ok()?;
     Some(header)
+}
+
+/// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
+/// of bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+fn whole_header(header: &[u8; 32]) -> bool {
+    let stored = |at: usize| {
+        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    checksum(header[3] & 1 == 1, (0, 0), &header[..24]) == (stored(24), stored(28))
 }
 
 /// `checksum` continues the checksum from (`first`, `second`) over complete 8-byte chunks of `bytes`.
