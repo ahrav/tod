@@ -243,7 +243,10 @@ impl Root {
                 |row| row.get(0),
             )
             .expect("the schema's row");
-        format!("store.db@{}", (page - 1) * 4096)
+        let size: i64 = connection
+            .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+            .expect("the copy's page size");
+        format!("store.db@{}", (page - 1) * size)
     }
 
     fn file(&self, store: &str) -> PathBuf {
@@ -483,8 +486,9 @@ fn faults(opened: &Opened) -> String {
 /// The loop takes `feed` deliveries of `size` letters at its second idle wait and ends at its tenth. With
 /// `armed_first` the fault stands ahead of the appends, and behind them otherwise.
 /// Makes the row's fault. A line `tail STORE BYTES` shortens that store's main file by `BYTES` through the
-/// `truncate` command, a line `page STORE FROM TO` writes the 4,096 bytes at offset `FROM` of that store's
-/// main file over the bytes at offset `TO`, and every other line becomes the file `arm` of the read fault.
+/// `truncate` command, a line `page STORE FROM TO` writes one page at offset `FROM` of that store's main file
+/// over the bytes at offset `TO`, using the page size from the file header, and every other line becomes the
+/// file `arm` of the read fault.
 fn strike(dir: &Path, root: &Root, line: &str) {
     let words: Vec<&str> = line.split(' ').collect();
     if let ["page", store, from, to] = words[..] {
@@ -495,7 +499,15 @@ fn strike(dir: &Path, root: &Root, line: &str) {
             .write(true)
             .open(root.file(store));
         let file = file.expect("open the store's file");
-        let mut page = [0_u8; 4096];
+        let mut length = [0_u8; 2];
+        file.read_exact_at(&mut length, 16)
+            .expect("read the header's page size");
+        // The header stores a page size of 65,536 bytes as 1.
+        let length = match u16::from_be_bytes(length) {
+            1 => 65_536,
+            length => usize::from(length),
+        };
+        let mut page = vec![0_u8; length];
         file.read_exact_at(&mut page, offset(from))
             .expect("read the page");
         file.write_all_at(&page, offset(to))

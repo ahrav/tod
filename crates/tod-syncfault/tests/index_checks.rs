@@ -1,13 +1,14 @@
 //! The cases check which engine check reports a record store whose index lacks a row.
 //!
-//! `damaged` pairs the first commit's WAL with a database file containing both commits. On reopen, reads use
-//! the WAL's page versions where available.
+//! `damaged` writes the first cancel's store image with the `record_claimable_from` root page from the second
+//! cancel. The table then holds the child task as claimable, and the index holds no entry for it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use rusqlite::Connection;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{Task, TaskId, TaskState};
 use tod_store_sqlite::SqliteStore;
@@ -52,15 +53,35 @@ fn damaged(name: &str) -> PathBuf {
     let printed = harness(&["root", text(&root)]);
     let task: TaskId = printed.trim().parse().expect("a task id");
     let records = root.join("records");
-    let log = records.join("store.db-wal");
-    let store = SqliteStore::open(&records, Arc::new(tod_store_sqlite::system_clock))
-        .expect("open the record store");
-    cancel(&store, |held| held.id == task);
-    let first = fs::read(&log).expect("read the log behind the first commit");
-    cancel(&store, |held| held.parent_task == Some(task));
-    drop(store);
-    assert!(!log.exists(), "the close removes the log");
-    fs::write(&log, first).expect("put the first commit's log back");
+    let (file, log) = (records.join("store.db"), records.join("store.db-wal"));
+    let cancelled = |pick: &dyn Fn(&Task) -> bool| {
+        let store = SqliteStore::open(&records, Arc::new(tod_store_sqlite::system_clock))
+            .expect("open the record store");
+        cancel(&store, pick);
+        drop(store);
+        assert!(!log.exists(), "the close removes the log");
+        fs::read(&file).expect("read the store file")
+    };
+    let mut first = cancelled(&|held| held.id == task);
+    let second = cancelled(&|held| held.parent_task == Some(task));
+    assert_eq!(
+        first.len(),
+        second.len(),
+        "the second cancel keeps the file's length"
+    );
+    let probe = dir.join("probe.db");
+    fs::write(&probe, &second).expect("write the copy");
+    let connection = Connection::open(&probe).expect("open the copy");
+    let number = |sql: &str| -> usize {
+        let read: i64 = connection.query_row(sql, [], |row| row.get(0)).expect(sql);
+        usize::try_from(read).expect("a page number or a page size")
+    };
+    let size = number("PRAGMA main.page_size");
+    let page =
+        number("SELECT rootpage FROM main.sqlite_schema WHERE name = 'record_claimable_from'");
+    let at = (page - 1) * size;
+    first[at..at + size].copy_from_slice(&second[at..at + size]);
+    fs::write(&file, first).expect("write the damaged store file");
     root
 }
 

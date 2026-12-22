@@ -341,12 +341,6 @@ fn a_main_file_write_may_be_refused(store: &str, call: usize) -> (Case, bool) {
     (case, refused)
 }
 
-fn a_main_file_write_is_refused(store: &str, call: usize) -> Case {
-    let (case, refused) = a_main_file_write_may_be_refused(store, call);
-    assert!(refused, "the volume refused no write at number {call}");
-    case
-}
-
 fn the_call_answers_an_error(store: &str, calls: &[usize]) {
     let mut refused = 0;
     for &call in calls {
@@ -367,9 +361,38 @@ fn the_call_answers_an_error(store: &str, calls: &[usize]) {
     );
 }
 
+fn store_file(dir: &Path) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = store_file(&path) {
+                return Some(found);
+            }
+        } else if entry.file_name() == "store.db" {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The library numbers writes and allocations that end past a tracked file's last 4,096-byte block. For a
+/// record store whose page size differs from 4,096 bytes, `every_put_is_read` passes over a `call` that the
+/// volume did not reach, and requires that the volume reached one.
 fn every_put_is_read(store: &str, calls: &[usize]) {
+    let mut refused = 0;
     for &call in calls {
-        let case = a_main_file_write_is_refused(store, call);
+        let (case, met) = a_main_file_write_may_be_refused(store, call);
+        if !met {
+            let header = store_file(&case.dir.join("world")).and_then(|file| fs::read(file).ok());
+            let page = header
+                .and_then(|bytes| Some(u16::from_be_bytes([*bytes.get(16)?, *bytes.get(17)?])));
+            assert!(
+                store == "records" && page.is_some_and(|page| page != 4_096),
+                "the volume refused no write at number {call}"
+            );
+            continue;
+        }
+        refused += 1;
         let image = case.image();
         let held = case.present(store, &image);
         assert!(
@@ -386,6 +409,10 @@ fn every_put_is_read(store: &str, calls: &[usize]) {
             "the live files behind refused write {call}: {held}"
         );
     }
+    assert!(
+        refused > 0,
+        "the volume refused no write of the store's file"
+    );
 }
 
 #[test]

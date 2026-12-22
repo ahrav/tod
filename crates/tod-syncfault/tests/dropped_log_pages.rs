@@ -850,7 +850,10 @@ const ONE_FRAME: Dead = Dead {
 
 fn first_frame(log: &Path) -> Vec<u8> {
     let bytes = fs::read(log).unwrap_or_default();
-    bytes.get(32..32 + 24 + 4096).unwrap_or_default().to_vec()
+    let page = bytes.get(8..12).map_or(0, |size| {
+        u32::from_be_bytes([size[0], size[1], size[2], size[3]]) as usize
+    });
+    bytes.get(32..32 + 24 + page).unwrap_or_default().to_vec()
 }
 
 fn a_second_process_commits_beside_a_holder(
