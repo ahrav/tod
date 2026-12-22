@@ -15719,7 +15719,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                 }
                 std::thread::sleep(Duration::from_micros(draw(3_000)));
             } else if kind != "write" {
-                std::thread::sleep(Duration::from_millis(100 + draw(1_900)));
+                std::thread::sleep(Duration::from_millis(
+                    100 + draw(knob("TOD_TELL_LIFE_MS", 1_900).max(1)),
+                ));
             }
             let mut process = process;
             let mut kind = kind;
