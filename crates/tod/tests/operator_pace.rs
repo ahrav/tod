@@ -15771,8 +15771,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                         ))
                         .or_default() += 1;
                 }
-                if store == "records" && prefixes && pair.state() != "all-laid" && pair.commits > 0
-                {
+                if store == "records" && prefixes && pair.same < pair.logged && pair.commits > 0 {
                     let beside = data(root).ancestors().nth(4).unwrap_or(root).to_path_buf();
                     let scratch = beside.join(format!("prefixes-{}", std::process::id()));
                     let main = data(root).join(&pair.name);
