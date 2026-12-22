@@ -621,6 +621,7 @@ pub fn judge(root: &Path) -> Vec<String> {
     let mut events: BTreeMap<String, (u64, bool, Option<String>)> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let (mut tasks, mut lines) = (0_u64, Vec::new());
+    let (mut spend, mut waits, mut states) = ((0_u64, 0_usize, 0_u64, 0_u64), BTreeMap::new(), BTreeMap::new());
     for kind in RecordKind::ALL {
         for row in &opened.records.scan(kind).expect("the store scans") {
             match row.record() {
@@ -631,9 +632,15 @@ pub fn judge(root: &Path) -> Vec<String> {
                 }
                 Record::Task(task) => {
                     tasks += 1;
+                    *states.entry(format!("{:?}", task.state)).or_insert(0_u64) += 1;
                     if task.state == TaskState::Done {
                         done.insert(format!("{:?}", task.id));
                     }
+                }
+                Record::Wait(wait) => *waits.entry(format!("{:?}", wait.state)).or_insert(0_u64) += 1,
+                Record::Spend(row) => {
+                    let held = row.holds.iter().map(|hold| hold.amount.billionths()).sum::<u64>();
+                    spend = (spend.0 + 1, spend.1 + row.holds.len(), spend.2 + held, spend.3 + row.settled.billionths());
                 }
                 Record::Note(note) => {
                     let body = opened.blobs.get(note.compartment, &note.body).ok().flatten();
@@ -668,6 +675,10 @@ pub fn judge(root: &Path) -> Vec<String> {
         unread.len()
     ));
     lines.extend(absent.iter().take(20).map(|id| format!("absent {id}")));
+    lines.push(format!(
+        "judge spend rows={} holds={} held={} settled={} waits={waits:?} tasks={states:?}",
+        spend.0, spend.1, spend.2, spend.3
+    ));
     let holds = absent.is_empty() && open == 0 && twice == 0;
     lines.push(format!("judge holds={holds}"));
     lines
