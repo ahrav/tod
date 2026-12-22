@@ -3,7 +3,7 @@ mod support;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use tod::serve::Host;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{self, Stepped, Woke};
 use tod::serve::stop::Stop;
+use tod_core::ports::record_store::RecordKind;
 use tod_core::verbs::LEASE_TERM_MS;
 use tod_kernel::{EndCause, PassKind};
 
@@ -231,9 +232,7 @@ mod every_start_calls_the_connections_writer {
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::entropy::InMemoryEntropy;
-    use tod_core::ports::record_store::{
-        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
-    };
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::records::{
         CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName, ConnectorVersion,
         ContentHash, ScopeId, Timestamp,
@@ -403,5 +402,85 @@ mod every_start_calls_the_connections_writer {
         );
         drop(records);
         case.finish();
+    }
+}
+
+mod the_built_binary {
+    use super::*;
+    use tod_reference_reader::Fault;
+
+    const DEPLOYED: [&str; 13] = [
+        "serve",
+        "--mode",
+        "shadow",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "8443",
+        "--destination",
+        "private",
+        "--region",
+        "test-1",
+        "--secret",
+        "name",
+    ];
+    const NAMES: [&str; 3] = ["TOD_TLS_KEY", "TOD_TLS_CERT", "TOD_FRONT_CERT"];
+
+    fn ran(case: &Case, words: &[&str], given: &[&str]) -> (Option<i32>, String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.args(words).current_dir(case.root());
+        for name in NAMES {
+            command.env_remove(name);
+        }
+        for name in given {
+            command.env(name, "-");
+        }
+        let ran = support::ran_with(command, "tod", "");
+        let text = |bytes| String::from_utf8(bytes).expect("UTF-8");
+        (ran.status.code(), text(ran.stdout), text(ran.stderr))
+    }
+
+    #[test]
+    fn the_deployment_s_line_with_no_usable_reference_ends_unhealthy_with_listener_at_status_1() {
+        let refused = format!("the key reference: {}", Fault::Reference.word());
+        let rows = [
+            (&[][..], "the key reference: absent"),
+            (&NAMES[1..], "the key reference: absent"),
+            (&NAMES[..1], "the chain reference: absent"),
+            (&NAMES[..2], refused.as_str()),
+        ];
+        for (given, found) in rows {
+            let case = Case::new("deploy-binary");
+            let line = format!("tod serve: listener: {found}\n");
+            assert_eq!(ran(&case, &DEPLOYED, given), (Some(1), String::new(), line));
+            let layout = case.layout();
+            assert_eq!(support::status(&layout), support::unhealthy("listener"));
+            assert_eq!(support::health(&layout)["region"], "test-1");
+            let clock = StoreClock::at(tod_store_sqlite::system_clock().as_millis());
+            let records = support::open_records(&layout, &clock);
+            let stored = support::rows(&records, RecordKind::Connection);
+            assert_eq!(stored.len(), 2, "the start called the connections writer");
+            drop(records);
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn every_other_line_of_serve_reads_status_2_and_its_usage_line_and_creates_no_path() {
+        let live = DEPLOYED.map(|word| if word == "shadow" { "live" } else { word });
+        let any = DEPLOYED.map(|word| if word == "127.0.0.1" { "0.0.0.0" } else { word });
+        let twice = [&["serve"], &DEPLOYED[..]].concat();
+        let more = [&DEPLOYED[..], &["--verbose", "1"]].concat();
+        for words in [&["serve"][..], &DEPLOYED[..12], &live, &any, &twice, &more] {
+            let case = Case::new("deploy-usage");
+            let usage = format!("{}\n", tod::serve::args::USAGE);
+            assert_eq!(
+                ran(&case, words, &[]),
+                (Some(2), String::new(), usage),
+                "{words:?}"
+            );
+            assert_eq!(support::listing(case.root()), [], "{words:?}");
+            case.finish();
+        }
     }
 }

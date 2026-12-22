@@ -653,11 +653,14 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 4] = [
+    const READS: [(&str, &str); 7] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_REGION\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -712,7 +715,7 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(
-            counts, [1; 4],
+            counts, [1; 7],
             "each read of the list stands once in its file"
         );
         let read = READS[0].1;
@@ -790,7 +793,11 @@ mod sv_02_args_refused_line {
             "src/main.rs",
         ];
         assert_eq!(files, expected.map(at), "{reads:?}");
-        assert_eq!(counts, [2, 0, 0, 0], "a second read in its file counts");
+        assert_eq!(
+            counts,
+            [2, 0, 0, 0, 0, 0, 0],
+            "a second read in its file counts"
+        );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");

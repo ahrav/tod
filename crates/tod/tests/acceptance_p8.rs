@@ -2384,21 +2384,6 @@ mod acceptance {
                     OsString::from(root),
                     OsString::from_vec(vec![0xc3; 32]),
                 ],
-                words(&[
-                    "serve",
-                    "--mode",
-                    "shadow",
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    "8443",
-                    "--destination",
-                    "private",
-                    "--region",
-                    "r1",
-                    "--secret",
-                    "name",
-                ]),
             ];
             for line in lines {
                 let (code, out, err) = tod(line.clone());

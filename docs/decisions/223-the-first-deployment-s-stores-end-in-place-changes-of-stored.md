@@ -1,0 +1,53 @@
+# The first deployment's stores end in-place changes of stored shapes
+Area: Stored form
+
+This is the end event that "One end event" of `190-each-record-kind-has-its-own-stored-form-level.md` asks for. It
+stands in the commit that gives the binary the word `serve`. From that commit a built binary can start the service, and
+the stores that the first deployment's service makes are the first that outlive a test run. Each region's host of that
+deployment holds its own stores.
+
+From this commit a stored shape changes only by a level raise that is read before it is written. That entry's three
+clauses, which held "until the first store that outlives a test run", end here:
+
+- "(a) The reader and the writer of a raise land in one change." A release that reads a raised level now stands on every
+  host that opens the store before a release writes that level.
+- "(b) The level 2 shapes of the two kinds may change in place, as the level 1 shapes of the ten other kinds may today".
+  No stored shape of any kind changes in place, that of `Connection` among them.
+- "(c) A variant appended to a stored enum, a new variant of `Key` among them, joins every record that holds it with no
+  raise, and a new kind enters at level 1". An appended variant raises each kind that holds the enum. The level at which
+  a new kind enters, and what a new variant of `Key` costs the kinds that hold keys, stay the decision panel's question
+  Q15, at the first new kind after this event.
+
+The golden constants of `crates/tod-core/src/records/form/tests.rs` are frozen from this commit: the table `GOLDENS` at
+each kind's level, `LEVEL_1_GOLDENS` and the by-hand lists. A raise adds the goldens of the new level and moves the old
+ones to a frozen reader's table with their text unedited. No test at one head sees the order of two commits, so the
+review of a change that touches this file holds the rule.
+
+## The task and the run of a trace entry stay required
+
+Question OQ9 of issue #209 asked whether `task` and `run` of `TraceEntry` become options before this event. The lead
+ruled on 22 December that both stay required, and this event takes effect with `TraceEntry` as it stands. The type texts
+of both fields are sealed under the contract of the first milestone. The kernel builds an entry outside its tests in two
+places, each through `TraceEntry::new`, which takes a task and a run. Work ahead of a task stands in its `Event` and in
+the spool. A later change costs one level raise of `TraceEntry`.
+
+## What stays as it is
+
+The layouts of the record store, the blob store and the spool move by the rules of their own entries, such as
+`36-layout-steps-under-user-version.md`. This entry speaks of record bodies alone.
+
+## The texts this ends or narrows
+
+Each quoted text keeps its bytes where it stands.
+
+- `190-each-record-kind-has-its-own-stored-form-level.md`: the three clauses above, and "may change beside a decision
+  entry until the end event, and are frozen from it". They are frozen.
+- `34-the-rules-that-keep-stored-bytes-stable.md`: "The rules bind from the first store that outlives a test run, the
+  first deployment's. Until then the level stays 1, and a golden changes only beside an entry of this file that says
+  why." The rules bind from this commit.
+- `174-one-stored-bit-on-the-task-turns-a-park-behind-a-settlement.md`: "no store outlives a test run yet, the binary
+  crate opens none, and no entry of this directory records a deployment". The binary can make such a store. This entry
+  records the event and no deployment that has run.
+- `136-scope-gains-four-fields-in-its-level-1-shape.md`: "a field that a ticket adds to `Scope` before the first
+  deployment stands behind the last field of the record's own". A field added from here on stands behind
+  `schema_version`, as the rules that keep stored bytes stable have it.
