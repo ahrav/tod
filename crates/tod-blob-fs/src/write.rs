@@ -41,6 +41,21 @@ pub(crate) const LOG_BOUND: u64 = 1 << 28;
 /// engine takes, so the first put that reads the log's length after the crossing opens the gate.
 pub(crate) const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
+
+pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Result<()> {
+    let mut began = Instant::now();
+    connection.busy_handler(Some(move |count| {
+        if count == 0 {
+            began = Instant::now();
+        }
+        let waiting = began.elapsed() < wait;
+        if waiting {
+            thread::sleep(PAUSE);
+        }
+        waiting
+    }))
+}
+
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
@@ -127,7 +142,7 @@ impl FsBlobStore {
         let length = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
             .map_or(0, |found| found.len());
         if length >= bound {
-            match pass(&mut entry.connection, TRUNCATE, true) {
+            match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
                 Ok(Pass::Whole(..)) => {}
                 Ok(Pass::Held) => return Err(busy(COPY).usable()),
                 Err(error) if busy_class(&error) => {
@@ -179,7 +194,7 @@ impl FsBlobStore {
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
             let pass_at = entry.pass_at(threshold);
             let connection = &mut entry.connection;
-            let copied = copy(connection, pass_at);
+            let copied = copy(connection, pass_at, entry.wait);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
         Ok(())
@@ -203,7 +218,7 @@ impl FsBlobStore {
         let step = if held {
             let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
             rewrite(&entry.connection, &log, index, sync, failed)
-                .and_then(|()| empty(&mut entry.connection))
+                .and_then(|()| empty(&mut entry.connection, entry.wait))
         } else {
             Ok(())
         };
@@ -278,10 +293,14 @@ pub(crate) fn quarantined(fault: Fault) -> PortError {
 }
 
 /// `threshold` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
-fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
+fn copy(
+    connection: &mut Connection,
+    threshold: u64,
+    own: Option<Duration>,
+) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
         Ok((0, frames, mark)) if due(frames, mark, threshold) => {
-            pass(connection, FULL, false).map(drop)
+            pass(connection, FULL, false, own).map(drop)
         }
         reading => reading.map(drop),
     };
@@ -304,8 +323,14 @@ enum Pass {
 }
 
 /// A non-busy `statement` error takes precedence over an error restoring or reading back the busy timeout.
-fn pass(connection: &mut Connection, statement: &str, patient: bool) -> rusqlite::Result<Pass> {
-    let wait = timeout(connection)?;
+fn pass(
+    connection: &mut Connection,
+    statement: &str,
+    patient: bool,
+    own: Option<Duration>,
+) -> rusqlite::Result<Pass> {
+    let read = timeout(connection)?;
+    let wait = own.unwrap_or(read);
     let began = Instant::now();
     let interrupt = connection.get_interrupt_handle();
     let handler = move |_| {
@@ -340,9 +365,11 @@ fn pass(connection: &mut Connection, statement: &str, patient: bool) -> rusqlite
             }
         }
     });
-    let restored = connection
-        .busy_timeout(wait)
-        .and_then(|()| timeout(connection));
+    let restored = match own {
+        Some(wait) => poll(connection, wait),
+        None => connection.busy_timeout(read),
+    };
+    let restored = restored.and_then(|()| timeout(connection));
     match answered {
         Err(error) if !busy_class(&error) => Err(error),
         answered => restored.and(answered),
@@ -419,9 +446,10 @@ fn rewrite(
 /// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
 /// is 0, or its checksum over its first 40 bytes in the host's byte order differs from its stored checksum, and, at an admitted frame count
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
-/// the log and index headers have different salts, or the running checksum over the admitted frames differs from
-/// `aFrameCksum`. `compare` writes each piece from the buffer it checksummed and calls `sync` after verifying
-/// `aFrameCksum`.
+/// the log and index headers have different salts, `whole_header` rejects the log header, or the running checksum
+/// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
+/// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
+/// checksummed and calls `sync` after verifying `aFrameCksum`.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
@@ -442,7 +470,12 @@ pub(crate) fn compare(
         return Err(refused());
     }
     if admitted == 0 {
-        return Ok(());
+        if log.metadata().map_err(&failed)?.len() < 32 {
+            return Ok(());
+        }
+        let mut head = [0; 32];
+        log.read_exact_at(&mut head, 0).map_err(&failed)?;
+        return whole_header(&head).then_some(()).ok_or_else(refused);
     }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
@@ -451,13 +484,12 @@ pub(crate) fn compare(
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != *salts {
+    if head[16..24] != *salts || !whole_header(&head) {
         return Err(refused());
     }
     log.write_all_at(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
-    let seed = checksum(big, (0, 0), &head[..24]);
-    let mut sum = seed;
+    let mut sum = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;
     let mut buffer = vec![0; piece];
     for at in (32..end).step_by(piece) {
@@ -472,12 +504,15 @@ pub(crate) fn compare(
     if sum != frame_cksum {
         return Err(refused());
     }
-    let stored = [seed.0, seed.1].map(u32::to_be_bytes);
-    if head[24..] != *stored.as_flattened() {
-        head[24..].copy_from_slice(stored.as_flattened());
-        log.write_all_at(&head, 0).map_err(&failed)?;
-    }
     sync(log).map_err(failed)
+}
+
+/// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
+/// of bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+fn whole_header(head: &[u8; 32]) -> bool {
+    let stored =
+        |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    checksum(head[3] & 1 == 1, (0, 0), &head[..24]) == (stored(24), stored(28))
 }
 
 /// `checksum` implements SQLite's `walChecksumBytes`.
@@ -498,8 +533,8 @@ pub(crate) fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[
 }
 
 /// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.
-fn empty(connection: &mut Connection) -> Result<(), Failure> {
-    let passed = pass(connection, TRUNCATE, true);
+fn empty(connection: &mut Connection, own: Option<Duration>) -> Result<(), Failure> {
+    let passed = pass(connection, TRUNCATE, true, own);
     let released = || {
         connection
             .release_memory()
