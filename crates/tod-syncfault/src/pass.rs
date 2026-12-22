@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::port_error::PortErrorKind;
@@ -291,6 +292,101 @@ fn next(log: &Path) -> u64 {
     numbered(log).map_or(base, |last| (last + 1).max(base))
 }
 
+/// For zero-based `u64` call index `n`, the clock returns `base + n * stride` milliseconds, capped at `u64::MAX`.
+fn stepping(base: u64, stride: u64) -> tod_store_sqlite::HostClock {
+    let calls = AtomicU64::new(0);
+    Arc::new(move || {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        Timestamp::from_millis(base.saturating_add(n.saturating_mul(stride)))
+    })
+}
+
+fn records_on(dir: &Path, clock: tod_store_sqlite::HostClock) -> Result<SqliteStore, String> {
+    let path = dir.join("records");
+    let found = if path.exists() {
+        SqliteStore::open(&path, clock)
+    } else {
+        SqliteStore::create(&path, clock)
+    };
+    let found = found.map_err(|error| format!("{error:?}"))?;
+    match found.fault() {
+        Some(fault) => Err(format!("{fault:?}")),
+        None => Ok(found),
+    }
+}
+
+/// `timed` logs `T\tn\tREADING` when `store.now()` succeeds and `C\tn\tOK` when the corresponding subject commit
+/// succeeds.
+fn timed(dir: &Path, log: &Path, count: u64, clock: tod_store_sqlite::HostClock) -> ExitCode {
+    let from = next(log);
+    let store = match records_on(dir, clock) {
+        Ok(store) => store,
+        Err(error) => {
+            line(log, &format!("O\tERR\t{error}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    line(log, "O\tOK");
+    for n in from..from + count {
+        let at = match store.now() {
+            Ok(at) => at.as_millis(),
+            Err(error) => {
+                line(log, &format!("T\t{n}\tERR\t{error:?}"));
+                return ExitCode::FAILURE;
+            }
+        };
+        line(log, &format!("T\t{n}\t{at}"));
+        let put = Transaction::new().put(subject(u128::from(n) + 1), Expect::Absent);
+        if let Err(error) = store.commit(put) {
+            line(log, &format!("C\t{n}\tERR\t{error:?}"));
+            return ExitCode::FAILURE;
+        }
+        line(log, &format!("C\t{n}\tOK"));
+    }
+    ExitCode::SUCCESS
+}
+
+fn timed_check(dir: &Path, log: &Path) -> ExitCode {
+    let store = match records_on(dir, stepping(0, 0)) {
+        Ok(store) => store,
+        Err(error) => {
+            println!("OPEN\tERR\t{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let first = match store.now() {
+        Ok(at) => at.as_millis(),
+        Err(error) => {
+            println!("NOW\tERR\t{error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let held = Held::Records(store);
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let mut readings = std::collections::BTreeMap::new();
+    let (mut stored, mut acked, mut absent) = (0, 0, 0);
+    for fields in text.lines().map(|line| line.split('\t').collect::<Vec<_>>()) {
+        let number = fields.get(1).and_then(|n| n.parse::<u64>().ok());
+        match (fields.as_slice(), number) {
+            (["T", _, at], Some(n)) => {
+                let at: u64 = at.parse().unwrap_or(0);
+                readings.insert(n, at);
+                if held.present(n) {
+                    stored = stored.max(at);
+                }
+            }
+            (["C", _, "OK"], Some(n)) => {
+                acked = acked.max(readings.get(&n).copied().unwrap_or(0));
+                absent += u64::from(!held.present(n));
+            }
+            _ => {}
+        }
+    }
+    let under = first < stored;
+    println!("CLOCK\tfirst={first}\tstored={stored}\tacked={acked}\tunder={under}\tabsent={absent}");
+    ExitCode::SUCCESS
+}
+
 pub fn run(args: &[&str]) -> ExitCode {
     match args {
         ["puts", store, dir, log, count] => {
@@ -482,6 +578,13 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
         }
+        ["timed", dir, log, count, base, stride] => {
+            let count: u64 = count.parse().expect("a count");
+            let base: u64 = base.parse().expect("a base in milliseconds");
+            let stride: u64 = stride.parse().expect("a stride in milliseconds");
+            timed(Path::new(dir), Path::new(log), count, stepping(base, stride))
+        }
+        ["timed-check", dir, log] => timed_check(Path::new(dir), Path::new(log)),
         ["check", store, dir, log] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let store = match held(store, &dir) {
@@ -503,7 +606,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass places records|blobs|spool DIR LOG COUNT | pass road records|blobs|spool DIR LOG AHEAD | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass check records|blobs|spool DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass places records|blobs|spool DIR LOG COUNT | pass road records|blobs|spool DIR LOG AHEAD | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass timed DIR LOG COUNT BASE STRIDE | pass timed-check DIR LOG | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
