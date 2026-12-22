@@ -9434,11 +9434,23 @@ fn tried(root: &Path, side: &Side) -> Tried {
     tried_within(root, side, 60_000)
 }
 
+static START_TRACED: AtomicBool = AtomicBool::new(false);
+
 fn tried_within(root: &Path, side: &Side, limit_ms: u128) -> Tried {
     let shown = root.display().to_string();
     let (lines, said) = (side.lines(), side.text("err").len());
     let from = Instant::now();
     let mut process = plain(root, side);
+    if let Some(dir) = std::env::var_os("TOD_START_TRACE").filter(|_| START_TRACED.load(Ordering::SeqCst))
+    {
+        let _ = fs::create_dir_all(&dir);
+        let to = Path::new(&dir).join(format!("start-{}.strace", now_ms()));
+        let mut trace = Command::new("strace");
+        trace.args(["-f", "-ttt", "-T", "-o"]).arg(to);
+        trace.arg("-p").arg(process.id().to_string());
+        trace.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = trace.spawn();
+    }
     let (mut up, mut end) = (None, None);
     while up.is_none() && end.is_none() {
         let at = from.elapsed().as_millis();
@@ -12902,12 +12914,14 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     );
                 }
                 if !equal || (arm == "bare" && start_equal) {
+                    START_TRACED.store(true, Ordering::SeqCst);
                     let Up {
                         came,
                         told: start,
                         accepted,
                         tried,
                     } = up_over(root, &side);
+                    START_TRACED.store(false, Ordering::SeqCst);
                     tried.stop();
                     let scan = if came { named_events(root, &ids) } else { None };
                     let held = |[_, found, handled, held]: [usize; 4]| {
