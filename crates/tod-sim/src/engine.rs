@@ -1744,11 +1744,14 @@ impl Engine for Run {
         }
         let mut late = None;
         for id in &pass.unbound {
-            if pass.faulted || !left.contains(id) {
+            if !left.contains(id) {
                 core.late.remove(&(slot, *id));
                 continue;
             }
             if !read {
+                if let Some(held) = core.late.get_mut(&(slot, *id)).filter(|_| pass.faulted) {
+                    held.0 = 0;
+                }
                 continue;
             }
             let held = core.late.entry((slot, *id));
