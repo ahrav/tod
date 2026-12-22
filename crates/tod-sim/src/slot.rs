@@ -2724,6 +2724,13 @@ mod tests {
             (passed.passed, passed.refused, refused.refused) = (true, true, true);
             let unproven = ("admitted.finish", Concern::Key(Key::Task(task())));
             let windows = [
+                (
+                    Some(Window {
+                        passed: true,
+                        refused: false,
+                    }),
+                    vec![],
+                ),
                 (Some(passed), vec![]),
                 (Some(refused), vec![unproven.clone()]),
                 (Some(Window::default()), vec![unproven]),
@@ -2825,7 +2832,12 @@ mod tests {
             for state in [Dispatched, Confirmed, Failed, Unknown] {
                 cases.push((plain(state), &send, Some(Sent)));
             }
-            for state in [WaitState::Open, WaitState::Completed, WaitState::TimedOut] {
+            for state in [
+                WaitState::Open,
+                WaitState::Completed,
+                WaitState::TimedOut,
+                WaitState::Cancelled,
+            ] {
                 cases.push((stored(wait(state)), &register, Some(Stored(state))));
             }
             for state in [Confirmed, Failed, Unknown] {

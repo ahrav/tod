@@ -1154,9 +1154,16 @@ fn dispatched_behind(
     use tod_core::records::EffectKind;
     use tod_core::verbs::EffectRequest;
 
+    use crate::ports::Engine;
     use crate::roles::settled;
     let seen: Arc<Mutex<Option<Dispatched>>> = Arc::default();
     let sink = Arc::clone(&seen);
+    let engine = Arc::new(Mutex::new(std::sync::Weak::<crate::engine::Run>::new()));
+    let hooks = Hooks {
+        run: Some(Arc::clone(&engine)),
+        ..Hooks::default()
+    };
+    let mut dispatch = None;
     let (mut acts, mut sent) = (0, None);
     let role = holder(move |ctx, _, lease| {
         acts += 1;
@@ -1198,24 +1205,34 @@ fn dispatched_behind(
                 });
                 let watched = ctx.found();
                 let judged = settled(ctx, id, &answer);
-                let idle = ctx.call(Verb::CancelTask(lease.task), None, |_| Ok(()));
-                idle.expect("a verb that calls no port");
-                *hold(&sink, "seen") = Some((answer, watched, judged, ctx.found()));
+                dispatch = Some((answer, watched, judged));
+                assert_eq!(
+                    ctx.found(),
+                    watched,
+                    "dispatch is the only verb in this step"
+                );
                 Some(Ok(None))
             }
             5 => {
                 let verb = Verb::CancelTask(lease.task);
-                let result = ctx.call(verb, None, |kernel| kernel.cancel_task(lease.task));
+                let (answer, watched, judged) =
+                    dispatch.take().expect("dispatch precedes cancellation");
+                let result = ctx.call(verb, None, |kernel| {
+                    let run = hold(&engine, "engine").upgrade().expect("live run");
+                    *hold(&sink, "seen") = Some((answer, watched, judged, run.found(SlotId(0))));
+                    kernel.cancel_task(lease.task)
+                });
                 Some(taken(result))
             }
             _ => None,
         }
     });
-    let report = run(
+    let (report, _) = execute(
         calm(scenario(vec![vec![pump(), role]], one_arrival())),
         CASE,
         0,
         Oracle::On,
+        hooks,
     );
     let seen = hold(&seen, "seen").take();
     (report, seen)
