@@ -3083,6 +3083,175 @@ fn early_round(round: u64, senders: u64, feed_ms: u64) -> (u64, u64) {
 }
 
 #[test]
+fn a_replacement_spool_at_the_ranges_end_under_the_unit_takes_new_keys_and_repeats() {
+    let label = "end";
+    let Some(kept) = std::env::var_os("TOD_END_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    if !manager() {
+        return;
+    }
+    let (case, held) = (Case::new("end-root"), Case::new("end-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let by_reference = format!(
+        "cp -a --reflink=always {}/var {}/",
+        kept.display(),
+        root.display()
+    );
+    assert!(
+        shell(&by_reference),
+        "{label}: the kept root is copied by reference"
+    );
+    binary_at(
+        &data(root),
+        "end: a: the binary on the copy of the kept root",
+    );
+    let settings: Vec<String> = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .iter()
+    .map(|setting| (*setting).to_owned())
+    .collect();
+    let range_lines = || -> Vec<String> {
+        let said = word_through(&side, "status", None);
+        let lines = said.map(|said| said.out).unwrap_or_default();
+        let named = |line: &String| line.contains("range=") || line.starts_with("alert ");
+        lines.into_iter().filter(named).collect()
+    };
+    let names_the_end = || {
+        let by_status = range_lines()
+            .iter()
+            .any(|line| line.contains("range=ended"));
+        let accepted = health_through(&side).ok().and_then(|read| read.accepted);
+        (by_status, accepted == Some(RANGE))
+    };
+    let up = |hint: &str| {
+        let (lines, from) = (side.lines(), now_ms());
+        let unit = Unit::service(hint, &settings, root, &side);
+        let came = comes_inside(Duration::from_secs(60), || {
+            side.lines() > lines && health_through(&side).is_ok()
+        });
+        println!(
+            "{label}: the unit {hint}: up={came} {} ms behind its start; the unit {}; the health file \
+             {}; the status's range and alert lines: {:?}; the rule that names the end (by the \
+             status, by the document): {:?}; the document: {}",
+            now_ms() - from,
+            state_of(&unit.show()),
+            health_of(root),
+            range_lines(),
+            names_the_end(),
+            document_line(&side)
+        );
+        unit
+    };
+    let unit = up("end");
+    let (began, each_ms) = (now_ms(), knob("TOD_END_EACH_MS", 1_000));
+    let (mut ids, mut answers) = (Vec::new(), Vec::new());
+    for nth in 0..knob("TOD_END_POSTS", 16) {
+        wait_until(began + nth * each_ms);
+        let id = format!("b37-end-{nth}");
+        let answered = side.call(&post("/v1/intake", &event(&id)));
+        let code = answered.map_or_else(
+            |cause| cause,
+            |(code, body)| format!("{code}/{}", body.len()),
+        );
+        if code.starts_with("202") {
+            ids.push(id.clone());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        answers.push(format!(
+            "t={:.1} s {id}: {code}; 0.3 s on the rule (status, document): {:?}",
+            (now_ms() as f64 - began as f64) / 1_000.0,
+            names_the_end()
+        ));
+    }
+    let rested = rests(&side, Duration::from_secs(60));
+    println!(
+        "{label}: b: the posts to the end: {answers:#?}; at rest {rested}; the status's range and \
+         alert lines: {:?}; the document: {}",
+        range_lines(),
+        document_line(&side)
+    );
+    let took = unit.stop();
+    drop(unit);
+    println!("{label}: c: the unit's stop at the end: {took} ms");
+    binary_at(
+        &data(root),
+        "end: c: the binary on the stopped root at the end",
+    );
+    let before = rows(root, &ids);
+    println!(
+        "{label}: c: the keys answered 202 to the end, {}: rows {}",
+        ids.len(),
+        before.line()
+    );
+    spool_told(root, "end: d: ahead of the replacement");
+    let from = now_ms();
+    replaced(root, "end: d");
+    println!(
+        "{label}: d: the replacement made and laid in {} ms",
+        now_ms() - from
+    );
+    spool_told(root, "end: d: behind the replacement");
+    binary_at(
+        &data(root),
+        "end: d: the binary on the stopped root behind the replacement",
+    );
+    let unit = up("end-again");
+    let mut new_ids = Vec::new();
+    let mut new_answers: BTreeMap<String, u64> = BTreeMap::new();
+    for nth in 0..knob("TOD_END_NEW", 8) {
+        let id = format!("b37-new-{nth}");
+        let answered = side.call(&post("/v1/intake", &event(&id)));
+        let code = answered.map_or_else(|cause| cause, |(code, _)| code.to_string());
+        if code == "202" {
+            new_ids.push(id);
+        }
+        *new_answers.entry(code).or_default() += 1;
+    }
+    let repeats = posted(&side, &ids[..ids.len().min(4)]);
+    let rested = rests(&side, Duration::from_secs(60));
+    println!(
+        "{label}: e: behind the replacement: new keys answered {new_answers:?}; repeats of keys handled \
+         ahead of it answered {repeats:?}; at rest {rested}; the status's range and alert lines: {:?}; \
+         the rule that names the end (status, document): {:?}; the document: {}",
+        range_lines(),
+        names_the_end(),
+        document_line(&side)
+    );
+    let took = unit.stop();
+    let state = state_of(&unit.show());
+    drop(unit);
+    binary_at(
+        &data(root),
+        "end: f: the binary on the stopped root at rest",
+    );
+    spool_told(root, "end: f: at rest");
+    let all: Vec<String> = ids.iter().chain(&new_ids).cloned().collect();
+    let rows = rows(root, &all);
+    println!(
+        "{label}: f: the last stop {took} ms; the unit {state}; the keys answered 202, {} ahead of the \
+         replacement and {} behind it: rows {}",
+        ids.len(),
+        new_ids.len(),
+        rows.line()
+    );
+    assert!(
+        rows.faults.iter().all(|count| *count == 0) && rows.events >= all.len(),
+        "{label}: the rows: {}",
+        rows.line()
+    );
+    case.finish();
+    held.finish();
+}
+
+#[test]
 fn a_replacement_made_inside_a_feed_leaves_what_the_old_spool_held_unread() {
     if !range_cases() {
         return;
