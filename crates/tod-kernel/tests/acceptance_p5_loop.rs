@@ -7954,6 +7954,41 @@ mod acceptance {
                 assert_eq!((read, fx.rig.wait(awaited).state), expected);
             }
 
+            #[test]
+            fn a_held_wait_of_a_gone_call_is_left_open_by_the_walk_of_open_calls() {
+                let (mut fx, _) = counted();
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("call");
+                let request = ToolRequest::new(vec![COMMAND_V1, 7]);
+                let job = fx.rig.kernel.run_tool(&lease, request).unwrap();
+                let park = tod_core::verbs::Step::new(vec![], vec![], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                let deadline = fx.rig.wait(job).deadline;
+                let due = deadline.as_millis() - START;
+                fx.at(due - 31_000);
+                fx.worker.take_in();
+                fx.at(due);
+                let compute = fx.rig.ports.compute();
+                compute.reap(deadline);
+                assert_eq!(compute.live(), [], "the instance ended at its limit");
+                push(&fx, "seen", 64);
+                super::arrive(&fx, "answer", job);
+                let walks = fx.store.due_reads(DueIndex::OpenWaitDeadline);
+                fx.did();
+                let walks = fx.store.due_reads(DueIndex::OpenWaitDeadline) - walks;
+                let read = (fx.rig.wait(job).state, walks);
+                assert_eq!(read, (WaitState::Open, 2), "the due page, then the walk's");
+                fx.did();
+                let key = DeliveryKey::new("answer").unwrap();
+                let delivery = DeliveryId::new(fx.rig.source.clone(), key);
+                let row = fx.rig.observer().event_by_delivery(&delivery).unwrap();
+                let Some(Record::Event(answer)) = row.map(Versioned::into_record) else {
+                    panic!("the second pass stores the answer");
+                };
+                let ended = (fx.rig.wait(job).state, answer.status);
+                assert_eq!(ended, (WaitState::Completed, EventStatus::Handled));
+            }
+
             struct Draws(u64);
 
             impl Draws {

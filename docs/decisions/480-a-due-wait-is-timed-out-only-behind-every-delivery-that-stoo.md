@@ -54,7 +54,8 @@ due sight. It is stored as before where the take ended with an unreadable source
    that is not unread. The note is made once: later appends and later answers do not move it. It leaves when the wait's
    timeout is stored, and where the settlement answers that the wait is settled already.
 3. *At a due sight* the timeout is stored where every source is unread, or has no position in the wait's note, or has
-   reached the noted one. Else the wait stays `Open`, and the due walk goes on to the next row.
+   reached the noted one. Else the wait stays `Open`, and the due walk goes on to the next row. The walk of open calls behind
+   it cancels no wait at or past its deadline.
 4. *A failed call* makes no note. No timeout is stored at any due sight of a read of the due page whose call of `last`
    failed, also not for a wait whose note is reached. The hold behind a failed call lasts that one read of the due page:
    the answers are a local value and no field of the worker, and the next read with a due sight asks again.
@@ -86,14 +87,8 @@ The figures are an outside seat's reads of its scratch form over its own patch o
 read over the form of entry 472, and no case of this entry holds them.
 
 **(a) A failed read.** A wait whose pass meets a failed read of the take-in is timed out as before: 21 of the sweep's
-2,219 waits. The same failed read can also cost a later pass. A source that is unread at a wait's first due sight has no
-position in the note, by the hold's second and third steps, so it never holds that wait. Two states follow, read from the
-code with no row of a run:
-
-- With two sources, the first unread at the first due sight and the second's position not yet reached, the wait is held for
-  the second alone. A later pass with no failed read times it out while the first source's answer stands unread.
-- With one source, unread at the first due sight, a timeout whose commit fails leaves a note with no position. The next
-  sight stores the timeout with no look at the source.
+2,219 waits. With one source, unread at the first due sight, a timeout whose commit fails leaves a note with no position,
+and the next sight stores the timeout with no look at the source.
 
 **(b) A `last` that fails while the reads answer.** A wait never answered stays `Open` while every call fails, and an idle
 pass then makes 20 record store calls for 16. The stored failure stands until the source's next good check, which a later
@@ -135,12 +130,19 @@ wait's timeout has no bound in that schedule. No case observes the constant.
 **(f) A worker built anew** between passes notes anew. The seat's sweep lost no wait there, where the default branch lost
 612 of 1,841.
 
-**(g) The walk of open calls meets a held wait.** The walk stands behind the due page in the same take. Where a parked tool
-call's wait is due and held, its instance has ended at its limit and `held` no longer lists it, the walk finds no stored
-completion and cancels the wait, with its answer unread. Before this entry the due page stored the timeout first, so the
-answer was lost there as well. Limit 5 of `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md` lets such a wait end
-`Cancelled` or `TimedOut` by which pass comes first, and the hold makes the first of them more frequent. The limit is read
-from the code, and no row of a run stands behind it.
+**(g) A parked tool call whose instance has ended.** The walk of open calls stands behind the due page in the same take. It
+cancelled a parked call's wait where the call's instance had ended at its limit and `held` listed it no more, so it could
+cancel a held wait with its answer unread. Now it leaves a wait at or past its deadline to the due walk (case N8). What
+that gives up: such a wait stays `Open` for as long as the hold stands, so where its source's take ends ahead of its commit
+pass after pass it is limit (d) for this wait as well, where the walk would have ended it `Cancelled`. A waking pass of the
+task still cancels such a wait, with its answer unread.
+
+**(h) A source with no position in the note.** A source that is unread at a wait's first due sight has no position in the
+wait's note, by the hold's second and third steps. With two sources, the first unread at that sight and the second's
+position not yet reached, the wait is held for the second alone. A later pass with no failed read then times it out while
+the first source's answer stands unread. No shipped host wires two sources. The state is read from the code. The cure, a
+note that takes each missing source's position once at the first sight at which the source reads, is a row of the kernel's
+list and moves up when a host wires a second source.
 
 ## The landed sentences this entry makes false or narrows
 
@@ -215,12 +217,19 @@ deliveries, and a holder behind the loss of its lease, are each a ticket of its 
 
 **Of `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md`.**
 
+- Line 40, a row of its table: "| the task holds no instance whose limit is the wait's deadline, the search finds no pending
+  completion of the wait and, in the walk, the same take-in deferred no completion of it | the wait is cancelled; nothing is
+  submitted |". Now the walk's cancel also needs a wait ahead of its deadline.
 - Line 126: "Eligibility is no promise of a visit ahead of the deadline: a take-in settles its due waits ahead of the walk,
   and the walk reads one page a take-in, so one worker can time such a call out inside that window before its walk reaches
-  the call's page." Now a take-in leaves a held wait `Open` ahead of the walk, which can cancel it, as limit (g) says.
+  the call's page." Now a take-in leaves a held wait `Open` ahead of the walk, and the walk leaves it to a later due page.
 - Line 292: "Under the store's pause no walk visits a call: a parked call waits for the first take-in behind the resume, and
   the due walk, which runs under the pause, times it out where its deadline comes first." Now it times the call out there
   once the takes have reached the wait's note.
+- Line 299, its second sentence: "An instance that has ended at its limit and that `held` no longer lists is a lost instance
+  to the rule: its call's wait is cancelled where a walk or a waking pass meets it ahead of the due walk's timeout, so a wait
+  at or past its deadline ends `Cancelled` or `TimedOut` by which pass comes first." Now a walk leaves a wait at or past its
+  deadline to the due walk, which ends it `Completed` or `TimedOut`. A waking pass still cancels it.
 
 **Of `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`**, line 132: "The `source=` line keeps its
 bytes: its `last_failure_kind` is the kernel's stored failure of a read, which a producer's failed append is not, and a
@@ -297,6 +306,10 @@ The new cases stand beside it in `claim_behind_each_chunk` of `crates/tod-kernel
   order once more with a failed read of the other source.
 - N7, `a_later_round_settles_a_wait_by_the_answer_at_its_second_source`: a wait that is not due, whose answer the second
   source's chunk of a later round stores. It judges a ground of entry 461 and passes ahead of this change too.
+- N8, `a_held_wait_of_a_gone_call_is_left_open_by_the_walk_of_open_calls`: a parked tool call's wait, due and held, its
+  instance ended at its limit, the walk's period over, and the answer behind 64 repeats. The wait is `Open` behind the first
+  pass, whose walk reads its page, and `Completed` by the answer behind the second. Ahead of the walk's clause it ends
+  `Cancelled` in the first pass.
 
 ## What waits
 

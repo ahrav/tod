@@ -126,6 +126,8 @@ impl Worker {
         std::mem::take(&mut self.lost)
     }
 
+    /// `walk_open_calls` cancels a gone call's wait only when `now < wait.deadline`. From the deadline on,
+    /// `settle_due_page` settles the wait.
     fn walk_open_calls(
         &mut self,
         deferred: &[Event],
@@ -152,7 +154,9 @@ impl Worker {
         let last = rows.len() < page.get();
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
-            let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
+            let seen = |judged: &Wait| {
+                judged.deadline <= now || deferrals_for(deferred, judged).next().is_some()
+            };
             if self.kernel.serve_parked(&wait, seen) == Err(PayloadMissing) {
                 lose(done, Key::Wait(wait.correlation_id));
             }
