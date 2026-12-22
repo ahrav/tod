@@ -188,6 +188,8 @@ struct Passing {
     owed: Option<(TaskId, FencingToken, Timestamp)>,
     /// The lease's task, token and stored expiry where more than `RENEW_FROM_MS` of the term remains at the start.
     spared: Option<(TaskId, FencingToken, Timestamp)>,
+    /// The lease's task, token and stored expiry at the pass's start.
+    held: Option<(TaskId, FencingToken, Timestamp)>,
     lease: Option<(TaskId, FencingToken)>,
     kept: Vec<(TaskId, FencingToken)>,
     woken: Vec<(TaskId, FencingToken, Timestamp)>,
@@ -1595,6 +1597,7 @@ impl Engine for Run {
                     due,
                     owed,
                     spared: spared.filter(|held| unsure != Some((held.0, held.1))),
+                    held,
                     lease,
                     kept,
                     woken,
@@ -1632,6 +1635,9 @@ impl Engine for Run {
         let spared = spared
             .and_then(|(task, token, expiry)| Some((task, stored(task, token)?, expiry)))
             .map(|(task, moved, expiry)| (task, moved, expiry, moved != Some(expiry)));
+        let answered = pass.held.is_some_and(|(task, token, expiry)| {
+            stored(task, token).is_some_and(|moved| moved > Some(expiry))
+        });
         let state = |task, token: FencingToken| {
             let held = self.world.task(task)?;
             Some((held.state, held.fencing_token == token))
@@ -1715,7 +1721,7 @@ impl Engine for Run {
             None => core.unsure.remove(&slot),
         };
         let took = core.took.entry(slot).or_default();
-        let plain = took.runs && !pass.faulted && !renewed && !ended;
+        let plain = took.runs && !pass.faulted && !ended && (!renewed || answered);
         let behind = pass
             .now
             .zip(took.at)
@@ -1795,7 +1801,7 @@ impl Engine for Run {
         if let Some(behind) = take_in.filter(|_| pass.rounds == 0) {
             let id = FailureId::Clause("take_in.late".to_owned());
             let detail = format!(
-                "a pass of a held run that no fault met and that made no renewal read no intake, {behind} ms of store time after its worker last took in"
+                "a pass of a held run that no fault met, with no renewal or a stored one, read no intake, {behind} ms of store time after its worker last took in"
             );
             self.fail(Failure { id, detail });
         }

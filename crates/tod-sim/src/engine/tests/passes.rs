@@ -352,6 +352,8 @@ enum Held {
     Taken,
     Renewing,
     Soon,
+    Renewed,
+    RenewedTaken,
 }
 
 fn held(leg: Held) -> Report {
@@ -371,7 +373,9 @@ fn held(leg: Held) -> Report {
         let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
         let task = bound.expect("a bind").expect("a new task");
         let claimed = ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
-        let lease = claimed.expect("a claim");
+        let mut lease = claimed.expect("a claim");
+        let mark = Some((task, lease.token));
+        let stores = matches!(leg, Held::Renewed | Held::RenewedTaken);
         let store = ctx.ports().record_store;
         let unmarked = Kernel::new(ctx.ports(), ctx.worker());
         let pass = |ctx: &mut SlotContext, takes: bool, renewed: bool, did: PassKind| {
@@ -385,15 +389,33 @@ fn held(leg: Held) -> Report {
         };
         pass(ctx, true, false, PassKind::Idle);
         pass(ctx, false, false, PassKind::Started);
-        let rest = TAKE_IN_BY_MS - u64::from(leg == Held::Soon);
+        let rest = if stores {
+            LEASE_TERM_MS - RENEW_BY_MS
+        } else {
+            TAKE_IN_BY_MS - u64::from(leg == Held::Soon)
+        };
         let at = run.world.store_time().as_millis() + rest;
         run.move_store(Timestamp::from_millis(at));
-        pass(
-            ctx,
-            leg == Held::Taken,
-            leg == Held::Renewing,
-            PassKind::Quiet,
-        );
+        if stores {
+            ctx.marked(Vec::new(), mark, Vec::new(), |_| {
+                store.now().expect("the store's clock");
+                lease = unmarked.renew(&lease).expect("a renewal");
+                if leg == Held::RenewedTaken {
+                    unmarked.intake(&source(0), 1).expect("an empty chunk");
+                }
+                WorkerPass {
+                    renewed: true,
+                    did: PassKind::Quiet,
+                }
+            });
+        } else {
+            pass(
+                ctx,
+                leg == Held::Taken,
+                leg == Held::Renewing,
+                PassKind::Quiet,
+            );
+        }
         let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
         unmarked.commit_step(&lease, step).expect("the finish");
         Ok(Did::Acted)
@@ -414,4 +436,10 @@ fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
         assert_eq!(clause(&report), None, "{spared:?}: {:?}", report.failure);
         assert_eq!(report.witnesses.get(witness::TAKE_IN), None, "{spared:?}");
     }
+    let renewed = held(Held::Renewed);
+    assert_eq!(clause(&renewed).as_deref(), Some("take_in.late"));
+    let both = held(Held::RenewedTaken);
+    assert_eq!(clause(&both), None, "{:?}", both.failure);
+    assert_eq!(both.witnesses.get(witness::TAKE_IN), Some(&1));
+    assert_eq!(both.witnesses.get(witness::RENEWAL), Some(&1));
 }
