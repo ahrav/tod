@@ -313,7 +313,7 @@ fn first_use_keeps_each_acknowledged_rewrite_after_a_copy_of_the_devices_frames(
 }
 
 #[test]
-#[ignore = "finding 115: first use truncates the WAL behind a copy of the device's frames"]
+#[ignore = "fails on main at e50ddda5: a second connection copies the device's frames into the store file ahead of first use; first use answers the comparison's refusal and truncates nothing, and the read behind it answers the engine's code 11"]
 fn first_use_keeps_each_subject_after_a_copy_of_the_devices_frames_of_another_page() {
     let (base, _second) = copied_after_eviction("device-two", true, &[LOW, HIGH]);
     assert_ne!(pages(&base.device)[5], pages(&base.cached)[5]);
