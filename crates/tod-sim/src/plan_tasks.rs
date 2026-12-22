@@ -196,6 +196,16 @@ impl TaskPlan {
     /// the task is stored.
     #[must_use]
     pub fn arrivals(&self) -> Vec<Push> {
+        self.pushes(false)
+    }
+
+    /// Starting with a task's third row, each arrival also waits until the store holds the preceding row's event.
+    #[must_use]
+    pub fn arrivals_in_turn(&self) -> Vec<Push> {
+        self.pushes(true)
+    }
+
+    fn pushes(&self, in_turn: bool) -> Vec<Push> {
         let mut pushes = Vec::new();
         for (task, planned) in self.tasks.iter().enumerate() {
             let finding = planned.finding;
@@ -208,9 +218,13 @@ impl TaskPlan {
                 }),
             });
             for row in 1..planned.rows.len() {
+                let behind = (in_turn && row > 1).then(|| delivery(task, row - 1));
                 pushes.push(Push {
                     source: 0,
-                    ready: Box::new(move |view| stored_task(view, task).is_some()),
+                    ready: Box::new(move |view| {
+                        let stored = |row: &DeliveryId| view.world.unique_event(row).is_some();
+                        stored_task(view, task).is_some() && behind.as_ref().is_none_or(stored)
+                    }),
                     content: Box::new(move |view| {
                         let id = stored_task(view, task).expect("the task is stored");
                         arrival(task, row, Vec::new()).with_task(id)
