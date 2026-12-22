@@ -14,16 +14,26 @@ handle and a process that a signal ends drops nothing. A kill stays a kill.
 - The handler swaps one atomic flag to true and, where the flag read false before, writes one byte to the pipe. Both
   acts are safe inside a signal handler. One process writes at most one byte, so its write finds room. The thread reads
   the byte, calls `wake` once and ends. A child that is forked and has not yet called exec shares the pipe and the
-  handler. A signal to that child can use the byte, so the thread ends early, and the write of the service's own
-  handler then fails with `EPIPE`. The flag is set all the same. An idle loop then reads it at the end of its period.
-- On Linux the handler reads the thread's `errno` first and writes it back last, so a write that fails changes no error
-  that the interrupted code is about to read. On another Unix the handler leaves `errno` as its write left it.
+  handler. A signal to that child can use the byte, so the thread ends early. Once every read end of the pipe is closed, the
+  write of the service's own handler fails with `EPIPE`, since the Rust runtime sets `SIGPIPE` to be ignored before `main`.
+  The flag is set all the same. An idle loop then reads it at the end of its period. A host that calls `on_stop` under the
+  default action of `SIGPIPE` ends at that write, before its loop reads the flag, and the doc comment of `on_stop` asks each
+  host to ignore the signal.
+- The handler reads the thread's `errno` first and writes it back last, so a write that fails changes no error that the
+  interrupted code is about to read. It does so on Linux, Android, FreeBSD, NetBSD, OpenBSD and Apple's systems, by the
+  accessor that each C library has. On another Unix the handler leaves `errno` as its write left it. The case of it runs on
+  Linux alone.
 - A signal that the kernel hands to a worker of the listener interrupts its send. Linux answers `EINTR` there in spite of
   `SA_RESTART`, since each socket of the listener has a send timeout. The listener therefore writes again after such an
   answer, each time under the time that the connection's own deadline leaves. `an_interrupted_write_goes_on_until_its_deadline`
   of `crates/tod-listener-https/tests/listener.rs` holds it for the handshake and for the answer.
-- The module holds four unsafe expressions: the zeroed value of `libc::sigaction`, the call of `libc::sigaction`, and
-  the read and the write of `errno`. The write to the pipe goes through the standard library's `PipeWriter`.
+- A receive under the same timeout is interrupted in the same way, and the listener's `Timed::read` hands that error on. Two
+  callers ask again: `complete_io` of rustls 0.23.49, the version that the lock file holds, and `read_head`. Each new read
+  stands under the time that the connection's deadline leaves. `an_interrupted_read_goes_on_until_its_deadline` of the same file
+  holds it for the handshake and for the rest of a body, so a version of rustls that hands the error on turns it red.
+- The module holds five unsafe expressions in the build of one target: the zeroed value of `libc::sigaction`, the call of
+  `libc::sigaction`, the call of the accessor of `errno`, and the read and the write of `errno`. The write to the pipe goes
+  through the standard library's `PipeWriter`.
 - `tod::serve::Host` gains the field `stop_asked`, the function that reads the flag. `run::run` calls it at the top of
   each pass, ahead of the first one too, and returns 0 where it reads true. The condition of the loop's idle wait
   stands as it was.
@@ -68,6 +78,7 @@ In `crates/tod/tests/deploy_contract.rs`:
 - `a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period`: the pair of `run::waking`. That a wait
   stands until its wake is read by `a_wait_with_no_period_stands_until_a_wake_reaches_it`, a unit case of
   `crates/tod/src/serve/run.rs`, over a channel with no room, which takes a wake only while a wait receives.
+  `a_wait_with_no_period_ends_where_every_wake_is_dropped`, beside it, reads the wait behind the drop of the last wake.
 - `the_host_s_own_values_open_the_two_ends_of_one_pipe_and_no_other_descriptor`: a child compares its table of
   descriptors around `Host::system`. Both ends close on exec.
 - `the_host_s_own_read_wait_ends_a_read_that_stands_at_its_deadline`: a child runs `Host::system` with a deadline of 0 and
@@ -146,8 +157,8 @@ Each quoted text keeps its bytes where it stands.
   and `nowait`", and "the modules `cache` and `nowait` stand under `#[allow(unsafe_code)]`, each under its own". The
   modules are four, `cache`, `dumps`, `nowait` and `signals`, each under its own attribute.
 - The same file: "`crates/tod-host-os/src/nowait.rs` holds `unsafe` too, one block, the third library file of the
-  workspace that does." `crates/tod-host-os/src/signals.rs` is the fourth, with four blocks, and
-  `crates/tod-host-os/src/dumps.rs` the fifth, with two.
+  workspace that does." `crates/tod-host-os/src/signals.rs` is the fourth, with five blocks in the build of one target, and
+  `crates/tod-host-os/src/dumps.rs` the fifth, with three.
 - The same file's reading of the crate's role in `216-tod-host-os-joins-the-workspace-eleven-crates.md`, which quotes
   the manifest's `description`: the description also names the stop signals and their one handler, and the end of core dumps.
 - SV-30 of the catalog `docs/properties/tod-serve-first-deployment.md` at the commit `91bc08de`: "the stop signal ends the

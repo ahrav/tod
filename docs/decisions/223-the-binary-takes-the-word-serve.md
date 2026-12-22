@@ -35,15 +35,28 @@ exits with the entry's status" holds behind both set-ups: one that fails ends th
 
 ## The process writes no core file
 
-The process holds the listener's private key in memory for its life. `forbid` sets the soft and the hard limit of
-`RLIMIT_CORE` to 0. The kernel does not apply that limit to a `core_pattern` that names a program, so on Linux `forbid`
-also clears the process's dumpable flag, which stops a dump of either kind. It runs ahead of the first read of a reference.
+The process holds the listener's private key in memory for its life, and the platform's client holds it while it reads it.
+`forbid` makes two settings, one for each. It runs ahead of the first read of a reference.
 
-- The platform's client inherits the limit and not the flag, since exec sets the flag anew. A crash of the client while it
-  holds the key can still reach a collector that a `core_pattern` names. The host's own setting is the guard there.
+- On Linux it clears the process's dumpable flag. The kernel then dumps the service's own process neither to a file nor to
+  a program or socket that `core_pattern` names. Exec sets the flag anew, so the client runs without this guard.
+- On Linux it sets the soft and the hard limit of `RLIMIT_CORE` to 1 byte, and the client inherits both. Linux passes over a
+  limit of 0 where `core_pattern` names a program, and starts that program. At a soft limit of exactly 1 byte it starts none
+  and writes no file. The builder read both on Linux 6.18.65 with a process of its own: at 0 the host's collector ran, and at 1
+  it did not, and the kernel's log said "RLIMIT_CORE is set to 1, aborting core".
+- A process without the privilege cannot raise a hard limit of 0. A start that finds one leaves both limits at 0 and goes on, by
+  the lead's ruling of 22 December. A crash of the client while it holds the key can then reach a collector that does not judge
+  the limit itself.
+- A `core_pattern` that names a socket reads no limit. The host's own setting is the client's guard there.
+- On another Unix both limits are 0.
 - Without the flag the kernel gives the process's files under `/proc` to root. A user who is not root can no longer trace the
-  process or list its descriptors. The process reads its own entries as before, and the health file, the word `status` and
-  what the unit's manager reads stay as they were.
+  process or list its descriptors. The service itself still opens the entries that every user may read, such as `status`,
+  `stat`, `limits` and `mountinfo`, and its own `fd` and `fdinfo`. An entry that its owner alone may read, such as `environ`,
+  `io`, `auxv` or `mem`, refuses the service itself where it runs as another user than root with no override of file
+  permissions.
+- The health file and what the unit's manager reads stay as they were. The word that `tod status` prints for the process of a
+  health file rests on `/proc/<id>/stat`, which another process reads as before where `/proc` is mounted without `hidepid`. Under
+  `hidepid` a user who is neither root nor in the group that the mount names reads a live service as `-` or as `gone`.
 - The entry itself sets neither. A caller of `serve::entry`, such as a test host, keeps its own settings.
 
 ## What this asks of the deployment's unit
@@ -53,14 +66,14 @@ The deployment's unit stands outside this repository. Three of its settings rest
 - A stop timeout of 60 seconds, by the bound in `223-a-stop-signal-ends-the-service-at-the-top-of-its-next-pass.md`.
 - `KillMode=mixed`, so that the stop signal reaches the service's process alone and a stop inside the start does not end the
   platform's client under a read. At the timeout the manager still ends every process of the unit.
-- `LimitCORE=0`, as a second layer over the service's own setting. It holds from the process's first instruction and for each
-  process of the unit.
+- `LimitCORE=1`, for the reason above. A unit with `LimitCORE=0` hands the start a hard limit of 0, and the client then keeps
+  that limit. The setting holds from the process's first instruction and for each process of the unit.
 
 ## What no repository test reads
 
-`main`'s own lines on the healthy path, the three names of the environment and the call of the entry: "their first reading
-is a host-run line of PR8's deployment of its own head, ahead of its merge", in the words of issue #209. A healthy start of
-the built binary calls the platform's client, which no test may do.
+`main`'s own lines on the healthy path, the three names of the environment and the call of the body that the entry also
+runs: "their first reading is a host-run line of PR8's deployment of its own head, ahead of its merge", in the words of
+issue #209. A healthy start of the built binary calls the platform's client, which no test may do.
 
 The cases read a part of it. `the_deployment_s_line_with_no_usable_reference_ends_unhealthy_with_listener_at_status_1` of
 `crates/tod/tests/deploy_contract.rs` starts the built binary with a reference that the reader refuses ahead of its child.
@@ -74,12 +87,18 @@ release of standard output.
   with a key's value outside UTF-8. Each ends at status 1 with its one line and an empty standard output, `unhealthy` with
   `listener`, and both connection records stored.
 - `every_other_line_of_serve_reads_status_2_and_its_usage_line_and_creates_no_path`: six wrong lines through the built binary.
-- `stop_signals_that_cannot_be_set_up_end_a_start_at_status_1_and_a_wrong_line_at_2` also reads the core limit and the owner
-  of the process's own entry under `/proc` behind each start. A start that ends at the stop signals has both limits at 0 and
-  root as the owner, so the setting stands ahead of the entry. A wrong line leaves both as they were.
+- `stop_signals_that_cannot_be_set_up_end_a_start_at_status_1_and_a_wrong_line_at_2` also reads the core limit and the
+  dumpable flag of its child ahead of each start and behind it. A start that ends at the stop signals has both limits at 1 byte and
+  the flag cleared, so the setting stands ahead of the entry. A wrong line leaves both as they were.
+- `a_start_whose_core_dumps_cannot_be_ended_ends_at_status_1_and_touches_no_path`, a unit case of `crates/tod/src/serve.rs`,
+  hands the private body of `serve::start` a setting that fails. It reads the one line, status 1 and an empty root, and for a wrong
+  line the usage line at status 2.
 - `forbid_ends_the_core_limit_and_the_dumpable_flag_of_the_process`, in `crates/tod-host-os/tests/dumps.rs`, reads both
-  values back from the kernel. The children of the two cases that send a stop signal, and of the case with a request in
-  service, call `forbid` ahead of the entry, so a healthy start runs with the flag cleared.
+  values back from the kernel, over a hard limit above 1 byte and over one of 0. A program that the process then executes has both
+  limits at 1 byte and its flag set. No case makes a dump.
+- The children of the three cases that send a stop signal, and of the case of a read at its deadline, call `forbid` ahead of
+  the entry, so a healthy start runs with the flag cleared. In the case of a stop behind a pass the parent reads the child's
+  health file while the child lives, and finds the child's id and the word `live`.
 - `line_hands_every_word_behind_serve_on`, a unit case of `crates/tod/src/cli.rs`.
 - The closed list of `the_sources_read_the_environment_by_the_closed_list_alone`, in `crates/tod/tests/serve.rs` and
   `crates/tod/tests/serve_parts.rs`, gains the three names and holds seven reads of `src/main.rs`.

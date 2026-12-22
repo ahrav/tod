@@ -374,15 +374,31 @@ fn served(args: &args::Args, root: &Path, host: Host, references: References, cl
     status
 }
 
+/// `start` runs the service over `root` and returns the process's exit status.
+///
+/// If `args::parse` fails, `start` returns 2 before it calls `forbid`. If `forbid` or `Host::system` fails, `start`
+/// returns 1 before it accesses `root`. Otherwise it returns the status of `served`. `start` undoes neither the
+/// changes of `forbid` nor the signal handlers of `Host::system` when it returns.
+///
 /// `values` holds `TOD_TLS_KEY`, `TOD_TLS_CERT`, and `TOD_FRONT_CERT`, in that order. `None` denotes an unset
-/// reference.
+/// reference. `start` replaces each invalid UTF-8 sequence of a value with U+FFFD.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -> u8 {
+    start_under(tod_host_os::dumps::forbid, words, root, values)
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn start_under(
+    forbid: fn() -> std::io::Result<()>,
+    words: Vec<OsString>,
+    root: &Path,
+    values: [Option<OsString>; 3],
+) -> u8 {
     let Ok(args) = args::parse(words) else {
         return usage();
     };
-    if let Err(error) = tod_host_os::dumps::forbid() {
+    if let Err(error) = forbid() {
         return said(rooted("the core dumps", error));
     }
     let host = match Host::system() {
@@ -393,4 +409,66 @@ pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -
     let [key, chain, anchor] = values.map(named);
     let references = References { key, chain, anchor };
     served(&args, root, host, references, Path::new(CLIENT_PROGRAM))
+}
+
+#[cfg(all(test, feature = "host-os", feature = "listener-https"))]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{STARTED, args, start_under};
+    use crate::stores::Scratch;
+
+    const CASE: &str = "serve::tests::a_start_whose_core_dumps_cannot_be_ended_ends_at_status_1_and_touches_no_path";
+    const CHILD: &str = "core-dumps-child";
+    const LINE: [&str; 8] = [
+        "--mode",
+        "shadow",
+        "--port",
+        "0",
+        "--destination",
+        "private",
+        "--region",
+        "test-1",
+    ];
+
+    #[test]
+    fn a_start_whose_core_dumps_cannot_be_ended_ends_at_status_1_and_touches_no_path() {
+        let mut role = std::env::args_os().skip_while(|arg| arg != CHILD).skip(1);
+        if let Some(root) = role.next() {
+            let refused = || Err(std::io::Error::other("the case's own refusal"));
+            let words: Vec<OsString> = role.collect();
+            let status = start_under(refused, words, Path::new(&root), [None, None, None]);
+            std::process::exit(i32::from(status));
+        }
+        let binary = std::env::current_exe().expect("the test binary");
+        let within = binary.parent().expect("the test binary's directory");
+        let refused = "tod serve: root: the core dumps: the case's own refusal\n".to_owned();
+        let usage = format!("{}\n", args::USAGE);
+        for (words, status, line) in [(&LINE[..], 1, refused), (&LINE[2..], 2, usage)] {
+            let case = Scratch::new(within, "serve-core-dumps").expect("a new directory");
+            let ran = Command::new(&binary)
+                .args([
+                    "--exact",
+                    CASE,
+                    "--nocapture",
+                    "--test-threads=1",
+                    "--",
+                    CHILD,
+                ])
+                .arg(case.path())
+                .args(words)
+                .output()
+                .expect("the child runs");
+            assert_eq!(ran.status.code(), Some(status), "{ran:?}");
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            let out = String::from_utf8_lossy(&ran.stdout);
+            assert!(!out.contains(STARTED), "no start line: {out}");
+            let mut left = std::fs::read_dir(case.path()).expect("the root");
+            assert!(left.next().is_none(), "no path is touched");
+            let named = [case.path().to_path_buf()];
+            case.remove(&[], &named).expect("the root is removed");
+        }
+    }
 }

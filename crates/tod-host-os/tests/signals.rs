@@ -129,19 +129,27 @@ mod the_pipe {
             .collect()
     }
 
-    fn reads(end: &Path) -> bool {
+    fn mode(end: &Path) -> i32 {
         let info = end.to_string_lossy().replace("/fd/", "/fdinfo/");
         let info = fs::read_to_string(info).expect("the descriptor's flags");
         let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
         let flags = flags.and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok());
-        flags.expect("the flags") & libc::O_ACCMODE == libc::O_RDONLY
+        flags.expect("the flags") & libc::O_ACCMODE
     }
 
     fn ends(before: &BTreeSet<PathBuf>) -> [PathBuf; 2] {
-        let made: Vec<PathBuf> = pipes().difference(before).cloned().collect();
-        let (read, write): (Vec<_>, Vec<_>) = made.into_iter().partition(|end| reads(end));
-        let ends: Result<[PathBuf; 2], _> = [read, write].concat().try_into();
-        ends.expect("one read end and one write end")
+        let now = pipes();
+        let made = now.difference(before).map(|end| (mode(end), end.clone()));
+        let made: BTreeSet<(i32, PathBuf)> = made.collect();
+        let mut ends = made.iter();
+        match [ends.next(), ends.next(), ends.next()] {
+            [
+                Some((libc::O_RDONLY, read)),
+                Some((libc::O_WRONLY, write)),
+                None,
+            ] => [read.clone(), write.clone()],
+            _ => panic!("one read end and one write end, each by its access mode: {made:?}"),
+        }
     }
 
     #[test]
@@ -186,12 +194,12 @@ mod the_pipe {
         // SAFETY: `libc::__errno_location` returns a pointer to the calling thread's `errno`, valid for the thread's
         // life.
         let errno = unsafe { libc::__errno_location() };
-        // SAFETY: `errno` points to the `errno` of this thread, on which `raise` runs the handler.
-        let left = unsafe {
-            errno.write(libc::E2BIG);
-            assert_eq!(raise(SIGNALS[0].0), 0, "the signal is sent");
-            errno.read()
-        };
+        // SAFETY: `errno` points to the `errno` of this thread.
+        unsafe { errno.write(libc::E2BIG) };
+        let sent = raise(SIGNALS[0].0);
+        // SAFETY: `errno` points to the `errno` of this thread, on which `raise` ran the handler.
+        let left = unsafe { errno.read() };
+        assert_eq!(sent, 0, "the signal is sent");
         assert_eq!(left, libc::E2BIG, "the handler keeps errno");
         assert!(stopped(), "the handler set the flag");
     }

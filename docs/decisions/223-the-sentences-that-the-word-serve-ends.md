@@ -20,7 +20,7 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   the four operator commands as before, and the built binary answers `serve --mode shadow ...` with status 2 and its
   existing usage line, which one more line of `usage_errors_print_nothing` and of `every_other_line_is_usage` holds." The
   built binary starts the service for that line, and both guards left. The service stays library code of the package, and
-  `main` calls `serve::start`, which calls the one entry.
+  `main` calls `serve::start`, which parses the words once and runs the body that the entry also runs behind its own parse.
 - `216-how-each-part-of-72-s-blocking-condition-is-met.md`, "the word `serve` enters with PR8 of issue #209", and
   `220-load-concurrent-is-the-binary-s-first-command-that-steps-a-w.md`, "the word `serve` still enters there". It has
   entered. That file's conditions hold for it: `serve` steps its worker through `Stepper::step` alone.
@@ -37,7 +37,8 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   `tod resume <root>` and `tod cancel <root> <task id>`" gains the word `serve`, as `load`, `drill` and `version` joined.
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "`main` reads the three names from the environment
   from PR8 on; at this head the entry takes them as `tod::serve::References` from its caller." `main` reads them, and
-  `serve::start` is that caller. The same file says of the deadline of 5 seconds "which `main` passes from PR8 on" and of the
+  `serve::start` hands them to the body that the entry also runs. The same file says of the deadline of 5 seconds "which
+  `main` passes from PR8 on" and of the
   client's path "which PR8's `main` passes". `Host::system` sets the first and `serve::start` passes the second.
 - `220-a-load-s-directory-under-tmpdir-or-var-tmp.md`: "`main` reads one name from the environment, `TMPDIR`", which
   `381-a-command-on-a-held-root-goes-through-the-named-front.md` narrowed to "`main` reads four names". `main` reads seven:
@@ -51,14 +52,15 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   process also holds the two ends of that pipe, so a start under a limit of open files meets the limit two descriptors
   earlier than the entry alone does. The shadow case's closed list of descriptors holds what the wiring builds. These two
   stand beside it, and `the_host_s_own_values_open_the_two_ends_of_one_pipe_and_no_other_descriptor` holds that
-  `Host::system` opens no third.
+  `Host::system` leaves no third open.
 - `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "`main` converts the one `Exit` of each arm once", as
   `220-the-sentences-of-decision-71-that-the-command-load-ends.md` has it "of either arm". The arm of `serve` has no
   `Exit`: `main` ends with the status that `serve::start` answers.
 - `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`: "so a test host on another file system runs every
-  case of the service". Three cases of `crates/tod/tests/deploy_contract.rs` read the host's own file system: the two that
-  send a stop signal and the one of the built binary's start. They need
+  case of the service". Five cases of `crates/tod/tests/deploy_contract.rs` read the host's own file system: the three that
+  send a stop signal, the one of a read that stands at its deadline and the one of the built binary's start. They need
   `CARGO_TARGET_TMPDIR` on XFS, as the cases of `load` do.
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "None of them reaches a file" holds for what the
-  service writes, and for a core file of the service's process, which `serve::start` rules out. It does not hold for a dump
-  of the platform's client that a `core_pattern` hands to a program, as `223-the-binary-takes-the-word-serve.md` states.
+  service writes, and for a core file of the service's process, which `serve::start` rules out. For a dump of the platform's
+  client it holds where the start finds a hard core limit of 1 byte or more and `core_pattern` names a file or a program, as
+  `223-the-binary-takes-the-word-serve.md` states.

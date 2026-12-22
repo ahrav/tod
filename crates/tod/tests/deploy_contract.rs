@@ -4,7 +4,6 @@ mod support;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +32,9 @@ fn child() {
         assert_eq!(host.read_deadline, tod::serve::READ_DEADLINE);
         let woke = (host.wait)(Duration::ZERO);
         assert_eq!(woke, Woke::Again, "a period with no wake ends the wait");
+        let before = core();
         let status = tod::serve::start(words, &dir, [None, None, None]);
-        println!("@core {}", core());
+        println!("@core {before} then {}", core());
         std::process::exit(i32::from(status));
     }
     if role == "descriptors" {
@@ -54,12 +54,23 @@ fn child() {
     std::process::exit(i32::from(status));
 }
 
-fn core() -> String {
+unsafe extern "C" {
+    fn prctl(option: i32, ...) -> i32;
+}
+
+fn limits() -> [String; 2] {
     let limits = std::fs::read_to_string("/proc/self/limits").expect("the process's limits");
     let core = limits.lines().find(|line| line.starts_with("Max core"));
-    let core: Vec<&str> = core.expect("the core limit").split_whitespace().collect();
-    let owner = std::fs::metadata("/proc/self/status").expect("the process's own entry");
-    format!("{} owner {}", core.join(" "), owner.uid())
+    let mut core = core.expect("the core limit").split_whitespace().skip(4);
+    [(); 2].map(|()| core.next().expect("a limit").to_owned())
+}
+
+fn core() -> String {
+    const PR_GET_DUMPABLE: i32 = 3;
+    // SAFETY: With `PR_GET_DUMPABLE`, `prctl` takes no further argument.
+    let dumpable = unsafe { prctl(PR_GET_DUMPABLE) };
+    let [soft, hard] = limits();
+    format!("soft {soft} hard {hard} dumpable {dumpable}")
 }
 
 fn start_until_idle(case: &Case, clock: &StoreClock, delivered: &[&str]) {
@@ -149,6 +160,7 @@ mod the_stop_signal {
 
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use tod::operator::Process;
     use tod_reference_reader::Fault;
 
     const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
@@ -245,6 +257,12 @@ mod the_stop_signal {
             let (mut child, address) = started(&case, &keys, "busy");
             child.line(support::OUT, "@stepped");
             assert_eq!(support::status(&layout), support::healthy());
+            let beside = tod::serve::health::beside(layout.data()).expect("the health file");
+            assert_eq!(
+                (beside.pid, beside.process),
+                (Some(child.id()), Process::Live),
+                "another process reads a process that is not dumpable"
+            );
             for id in ["a", "b", "c"] {
                 post(address, &client, id);
             }
@@ -346,7 +364,11 @@ mod the_stop_signal {
             (path, (target, flags.expect("the flags")))
         });
         let mut held: Held = held.collect();
-        held.retain(|_, (target, _)| !target.starts_with("/proc"));
+        let (all, own) = (held.len(), format!("/proc/{}/fd", std::process::id()));
+        held.retain(|path, (target, _)| {
+            target.as_path() != Path::new(&own) || std::fs::symlink_metadata(path).is_ok()
+        });
+        assert_eq!(all - held.len(), 1, "the enumeration's own is closed");
         held
     }
 
@@ -402,10 +424,17 @@ mod the_stop_signal {
         let found = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
         let refused = format!("tod serve: root: the stop signals: {found}\n");
         let usage = format!("{}\n", tod::serve::args::USAGE);
-        let forbidden = "Max core file size 0 0 bytes owner 0".to_owned();
+        let [soft, hard] = limits();
+        assert!(
+            !matches!(hard.as_str(), "0" | "1"),
+            "the case needs a hard core limit above 1 byte: {hard}"
+        );
+        let held = format!("soft {soft} hard {hard} dumpable 1");
+        let forbidden = format!("{held} then soft 1 hard 1 dumpable 0");
+        let kept = format!("{held} then {held}");
         for (words, status, line, policy) in [
             (&LINE[..], 1, refused, forbidden),
-            (&LINE[2..], 2, usage, core()),
+            (&LINE[2..], 2, usage, kept),
         ] {
             let case = Case::new("deploy-stop-second");
             let command = support::rerun("child", "second", case.root(), words);
