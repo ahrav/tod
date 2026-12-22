@@ -348,7 +348,8 @@ The new cases stand beside it in `claim_behind_each_chunk` of `crates/tod-kernel
   each pass, no call of `last` ahead of the deadline, then `Open`, `Open` and `TimedOut` with one call a pass. Two take-ins
   over 100 repeats read `Open` and `TimedOut`. A timeout whose commit fails keeps the note: behind 100 more repeats the next
   take-in stores it. A wait that falls due at a pass's second read is held there for its answer. A wait on the due walk's
-  second page, behind 64 due waits, is held there too: `Open`, `Open`, `Completed` over three take-ins.
+  second page, behind 64 due waits, is held there too: `Open`, `Open`, `Completed` over three take-ins. So is a wait whose
+  due sight finds an event that a peer binds to another task ahead of the settlement, which refuses it: `Open`, `Completed`.
 - N6, `a_due_wait_is_held_for_the_one_source_of_two_that_holds_its_answer`: once for each order of the two sources, and each
   order once more with a failed read of the other source. In a last leg the other source has reached a position above
   the one noted at the answer's source: `Open`, then `Completed`, so each noted position is compared with its own source.

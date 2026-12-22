@@ -8106,6 +8106,30 @@ mod acceptance {
                 }
                 let states = [WaitState::Open, WaitState::Open, WaitState::Completed];
                 assert_eq!(read, states, "on the due walk's second page");
+
+                let (mut fx, _) = counted();
+                handled(&mut fx, "seen");
+                let (other, _) = waiting(&fx, "other", LONG);
+                let awaited = due_wait(&fx);
+                let side = SourceId::new("side").unwrap();
+                let (compartment, at) = (CompartmentId::of(fx.rig.scope), fx.rig.at());
+                let cursor =
+                    SourceCursor::new(side.clone(), STALE_AFTER_MS, fx.rig.scope, compartment, at);
+                fx.rig.put(Record::SourceCursor(cursor));
+                let done = arrival("done").with_correlation_id(awaited);
+                fx.rig.ports.intake().push(&side, done);
+                let offered = fx.rig.kernel.intake(&side, 8).unwrap().stored[0];
+                let mut moved = fx.rig.event(offered);
+                moved.task = Some(other);
+                let rebound = peer_put(&fx.rig, Record::Event(moved));
+                fx.store.before_get(Key::Wait(awaited), rebound);
+                push(&fx, "seen", 100);
+                super::arrive(&fx, "answer", awaited);
+                for expected in [WaitState::Open, WaitState::Completed] {
+                    fx.worker.take_in();
+                    let state = fx.rig.wait(awaited).state;
+                    assert_eq!(state, expected, "behind a refused offer");
+                }
             }
 
             #[test]
