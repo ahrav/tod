@@ -1633,9 +1633,9 @@ mod tests {
             wait.state = state;
             Record::Wait(wait)
         };
-        let event = |n: u128, bound: bool, names: Option<u128>, status| {
+        let event_of = |from, n: u128, bound: bool, names: Option<u128>, status| {
             let arrival = arrival(&format!("k{n}"));
-            let delivery = DeliveryId::new(source(0), arrival.key().clone());
+            let delivery = DeliveryId::new(source(from), arrival.key().clone());
             let (kind, hash) = (arrival.kind().clone(), ContentHash::of(b"payload"));
             let event = EventId::mint(START, n).expect("a time inside the id range");
             let mut event = Event::new(event, delivery, kind, hash, scope, home, START);
@@ -1644,48 +1644,61 @@ mod tests {
             event.status = status;
             Record::Event(event)
         };
+        let event = |n, bound, names, status| event_of(0, n, bound, names, status);
         let unbound = |n| event(n, false, None, EventStatus::Pending);
         let later = Timestamp::from_millis(START.as_millis() + 1);
         let open = |n, deadline| wait(n, WaitState::Open, deadline);
         let settled = |n| wait(n, WaitState::Completed, START);
         let names = |n, wait| event(n, true, Some(wait), EventStatus::Pending);
-        let rows: [(&str, Vec<Record>, usize); 9] = [
-            ("nothing stored", vec![], 0),
-            ("one unbound event", vec![unbound(10)], 4),
-            ("five unbound events", (10..15).map(unbound).collect(), 6),
+        let rows: [(&str, Vec<Record>, usize, usize); 10] = [
+            ("nothing stored", vec![], 0, 2),
+            ("one unbound event", vec![unbound(10)], 4, 4),
+            ("five unbound events", (10..15).map(unbound).collect(), 6, 6),
+            (
+                "an unbound event of another source",
+                vec![event_of(1, 10, false, None, EventStatus::Pending)],
+                0,
+                2,
+            ),
             (
                 "a handled event",
                 vec![event(10, false, None, EventStatus::Handled)],
                 0,
+                2,
             ),
             (
                 "an event bound to a task",
                 vec![event(10, true, None, EventStatus::Pending)],
                 0,
+                4,
             ),
             (
                 "an event that names an open wait",
                 vec![names(10, 20), open(20, later)],
+                4,
                 4,
             ),
             (
                 "an event that names a settled wait",
                 vec![names(10, 20), settled(20)],
                 0,
+                4,
             ),
             (
                 "three due waits",
                 (20..23).map(|n| open(n, START)).collect(),
+                2,
                 2,
             ),
             (
                 "four due waits",
                 (20..24).map(|n| open(n, START)).collect(),
                 4,
+                4,
             ),
         ];
         let page = PageLimit::new(4).expect("a page of four rows");
-        for (what, records, sweeps) in rows {
+        for (what, records, sweeps, untaken) in rows {
             let world = World::new(5, START, fixture());
             let puts = records.into_iter();
             let puts = puts.fold(Transaction::new(), |t, row| t.put(row, Expect::Absent));
@@ -1694,7 +1707,7 @@ mod tests {
             world.push(1, arrival("b1"));
             assert_eq!(world.sweeps(&source(0), page), sweeps, "{what}, beta");
             world.push(0, arrival("a1"));
-            assert!(world.sweeps(&source(0), page) >= 2, "{what}, untaken");
+            assert_eq!(world.sweeps(&source(0), page), untaken, "{what}, untaken");
         }
     }
 }

@@ -297,10 +297,16 @@ mod tests {
 
     #[test]
     fn a_worker_s_plan_takes_the_pump_the_bind_the_settlement_and_the_run_from_its_slots() {
-        for state in ["untaken", "unbound", "completed", "bound"] {
+        let states = [
+            ("an untaken arrival", false, false, false),
+            ("an unbound event", false, true, false),
+            ("a completion", true, true, false),
+            ("a bound task", false, true, true),
+        ];
+        for (state, completes, stored, binds) in states {
             for (worker, did) in [(false, Did::Acted), (true, Did::Idle)] {
                 let mut stage = Stage::new();
-                if state == "completed" {
+                if completes {
                     let done = arrival(completion(0, 0).key().as_str());
                     let done = done.with_correlation_id(correlation(0, 0));
                     stage.rig.shared.world.push(0, done);
@@ -308,12 +314,12 @@ mod tests {
                     stage.arrive(0);
                 }
                 let host = stage.host();
-                if state != "untaken" {
+                if stored {
                     let taken = host.intake(&source(), 1).expect("an intake");
                     let [event] = taken.stored[..] else {
                         panic!("one stored event: {taken:?}");
                     };
-                    if state == "bound" {
+                    if binds {
                         assert!(matches!(host.bind(event), Ok(Some(_))));
                     }
                 }

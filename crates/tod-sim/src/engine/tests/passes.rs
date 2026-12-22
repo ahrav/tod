@@ -83,11 +83,12 @@ fn a_rested_slot_gains_credit_again_behind_a_pass_that_is_not_slack() {
         };
         assert_eq!(pass(1, PassKind::Quiet), 16);
         assert_eq!(pass(1, PassKind::Quiet), 16, "a rested slot");
-        read(kernel);
-        assert_eq!(credit(), 16, "a read outside the marks");
         assert_eq!(pass(0, PassKind::Ended(EndCause::PeerGone)), 16);
         assert_eq!(pass(1, PassKind::Quiet), 32, "the rest was lifted");
         assert_eq!(pass(0, PassKind::Started), 58, "a run's start");
+        assert_eq!(pass(0, PassKind::Ended(EndCause::PeerGone)), 58);
+        read(kernel);
+        assert_eq!(credit(), 58, "a read outside the marks");
     });
 }
 
