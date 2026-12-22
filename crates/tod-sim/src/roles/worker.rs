@@ -11,10 +11,10 @@ use tod_kernel::{PassKind, RunLimits, Worker};
 
 use crate::plan_tasks::{RowPlan, TaskPlan, delivery, request, source};
 use crate::report::Failure;
-use crate::roles::tasks::{event_at, open_wait, operation_at, ordinal};
+use crate::roles::tasks::{event_at, operation_at, ordinal};
 use crate::roles::waits::request_in;
 use crate::roles::{Did, Role, RowState, handled, live_progress};
-use crate::slot::{SlotContext, Stamp};
+use crate::slot::{SlotContext, Stamp, open_wait};
 use crate::world::World;
 
 const PAGE: PageLimit = PageLimit::new(4).expect("the bound admits a page of 4");

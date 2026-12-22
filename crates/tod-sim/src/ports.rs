@@ -374,8 +374,8 @@ pub enum PassMark {
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
-/// for the `TooLarge` ground, and `Cut` for the `Size` ground's answer ahead of the call's last read, where
-/// `refused` holds that answer and `passed` its negation.
+/// for the `TooLarge` ground, and `Cut` for the `Size` ground's answer at the call's last new reading ahead of
+/// its last read. For `Cut`, `refused` holds that answer and `passed` its negation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Protected,
