@@ -15295,7 +15295,8 @@ impl Pair {
              page_step_read={:?} plain_read_us={} state={} => \
              size={size} cover={cover} counter={counter} index={index} tail={tail} step={step} \
              page_step={} leaf_step_read={:?} fourth_by_engine={} fourth_by_images={} \
-             held_as_of_a_commit_at_frames={:?} fourth_as_of_a_commit_by_images={}",
+             held_as_of_a_commit_at_frames={:?} fourth_as_of_a_commit_by_images={} \
+             fourth_ruled_by_engine={} fourth_ruled_by_images={}",
             self.name,
             self.page,
             self.main_pages,
@@ -15325,7 +15326,9 @@ impl Pair {
             self.fourth(self.page_step.as_ref()),
             self.fourth(self.leaf_step.as_ref()),
             self.as_of,
-            self.fourth_as_of(self.leaf_step.as_ref())
+            self.fourth_as_of(self.leaf_step.as_ref()),
+            self.fourth_ruled(self.page_step.as_ref()),
+            self.fourth_ruled(self.leaf_step.as_ref())
         )
     }
 
@@ -15347,6 +15350,19 @@ impl Pair {
             Some(step) if step.ended.is_none() && step.behind == 0 => "passed-by-its-verdict",
             Some(_) if self.as_of.is_some() => "passed-as-of-one-commit",
             Some(_) => "refused-as-of-no-commit",
+        }
+    }
+
+    fn fourth_ruled(&self, step: Option<&Step>) -> &'static str {
+        match step {
+            None => "not-read",
+            Some(step) if step.odd > 0 && self.same == 0 => "refused-by-its-verdict",
+            Some(step) if step.odd == 0 && step.ended.is_none() && step.behind == 0 => {
+                "passed-by-its-verdict"
+            }
+            Some(_) if self.same == 0 => "refused-with-no-last-image-held",
+            Some(_) if self.prefix => "passed-by-the-page-order-rule",
+            Some(_) => "refused-by-the-page-order-rule",
         }
     }
 
@@ -15411,6 +15427,72 @@ fn ended_by_kill(mut process: std::process::Child) {
     let _ = process.wait();
 }
 
+fn aimed(root: &Path, side: &Side, nth: u64) -> std::process::Child {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut command = Command::new("strace");
+    command
+        .args(["-f", "-qq", "-o", "/dev/null", "-e", "trace=pwrite64", "-P"])
+        .arg(data(root).join("records/store.db"))
+        .arg("-e")
+        .arg(format!("inject=pwrite64:signal=KILL:when={nth}"))
+        .arg(exe)
+        .args(words())
+        .envs(given(side))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(file(side, "out"))
+        .stderr(file(side, "err"));
+    command.spawn().expect("the tracer runs")
+}
+
+fn prefixes_of(main: &Path, scratch: &Path, from: usize, engine: bool) -> Vec<(usize, Pair)> {
+    use std::os::unix::fs::FileExt;
+
+    let _ = fs::remove_dir_all(scratch);
+    let dir = scratch.join("records");
+    let copy = dir.join("store.db");
+    let mut laid = fs::create_dir_all(&dir).is_ok();
+    for end in ["", "-wal", "-shm"] {
+        let (source, target) = (main.display(), copy.display());
+        laid = laid && shell(&format!("cp --reflink=always {source}{end} {target}{end}"));
+    }
+    let log = fs::read(format!("{}-wal", copy.display())).unwrap_or_default();
+    let page = pair_plain(&copy, scratch).page;
+    let Some(size) = usize::try_from(page)
+        .ok()
+        .filter(|size| laid && *size >= 512)
+    else {
+        return Vec::new();
+    };
+    let (order, _, _) = committed(&log, page);
+    let last: BTreeMap<u32, usize> = order.into_iter().collect();
+    let read = |written: usize| {
+        let mut pair = timed_plain(&copy, scratch);
+        pair.leaf_step = leafed(&copy, page);
+        let leaf = pair.leaf_step.as_ref();
+        if engine || leaf.is_some_and(|step| step.odd > 0 || step.ended.is_some()) {
+            pair.page_step = stepped_by(&copy, page, &scratch.join("step"), true);
+        }
+        (written, pair)
+    };
+    let mut told = Vec::new();
+    let Ok(file) = File::options().write(true).open(&copy) else {
+        return told;
+    };
+    for (nth, (number, at)) in last.iter().enumerate() {
+        if nth >= from {
+            told.push(read(nth));
+        }
+        let place = (u64::from(*number) - 1) * page;
+        if file.write_all_at(&log[*at..*at + size], place).is_err() {
+            return told;
+        }
+    }
+    told.push(read(last.len()));
+    let _ = fs::remove_dir_all(scratch);
+    told
+}
+
 #[test]
 fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_service() {
     let label = "tell";
@@ -15467,10 +15549,27 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut said: BTreeMap<String, u64> = BTreeMap::new();
     let mut refused = Vec::new();
+    let repeats = knob("TOD_TELL_REPEATS", 0);
+    let aim_writes = knob("TOD_TELL_AIM_WRITES", 0);
+    let aim_limit = Duration::from_secs(knob("TOD_TELL_AIM_LIMIT_S", 40));
+    let no_pass = std::env::var_os("TOD_TELL_NO_PASS").is_some();
+    let each = knob("TOD_TELL_LINES", 40).max(1);
+    let prefixes = std::env::var_os("TOD_TELL_PREFIXES").is_some();
+    let prefix_engine = std::env::var_os("TOD_TELL_PREFIX_ENGINE").is_some();
+    let mut ruled: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut odd_pairs, mut ruled_refused) = (Vec::new(), Vec::new());
+    let mut prefix_tally: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut prefix_odd, mut prefix_refused) = (Vec::new(), Vec::new());
+    let (mut prefix_logs, mut prefix_states, mut prefix_odd_logs) = (0_u64, 0_u64, 0_u64);
     let rested = std::thread::scope(|scope| {
         let feed = || {
             while !halt.load(Ordering::SeqCst) {
-                let id = format!("tell-{}", next.fetch_add(1, Ordering::SeqCst));
+                let nth = next.fetch_add(1, Ordering::SeqCst);
+                let id = if repeats > 0 {
+                    format!("tell-r-{}", nth % repeats)
+                } else {
+                    format!("tell-{nth}")
+                };
                 if matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _))) {
                     answered.lock().expect("the answered ids").push(id);
                     std::thread::sleep(gap);
@@ -15483,8 +15582,19 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             .map(|_| scope.spawn(feed))
             .collect();
         for nth in 0..stops {
-            let process = start(root, &side);
-            let kind = ["term", "kill", "pass"][usize::try_from(nth % 3).expect("a kind")];
+            let kind = if aim_writes > 0 {
+                "write"
+            } else if no_pass {
+                ["term", "kill"][usize::try_from(nth % 2).expect("a kind")]
+            } else {
+                ["term", "kill", "pass"][usize::try_from(nth % 3).expect("a kind")]
+            };
+            let aim = 1 + draw(aim_writes.max(1));
+            let process = if kind == "write" {
+                aimed(root, &side, aim)
+            } else {
+                start(root, &side)
+            };
             let from = Instant::now();
             let reader_ms = knob("TOD_TELL_READER_MS", 0);
             let reader = ((kind == "pass" || std::env::var_os("TOD_TELL_READER_ALL").is_some())
@@ -15513,13 +15623,27 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     std::thread::sleep(Duration::from_micros(200));
                 }
                 std::thread::sleep(Duration::from_micros(draw(3_000)));
-            } else {
+            } else if kind != "write" {
                 std::thread::sleep(Duration::from_millis(100 + draw(1_900)));
+            }
+            let mut process = process;
+            let mut kind = kind;
+            if kind == "write" {
+                let gone =
+                    |process: &mut std::process::Child| matches!(process.try_wait(), Ok(Some(_)));
+                while from.elapsed() < aim_limit && !gone(&mut process) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if from.elapsed() >= aim_limit {
+                    kind = "write-not-reached";
+                    let _ = support::signal(process.id(), support::SIGTERM);
+                }
+                let _ = process.wait();
             }
             let ran = from.elapsed().as_millis();
             if kind == "term" {
                 ended_by_term(process);
-            } else {
+            } else if kind != "write" && kind != "write-not-reached" {
                 ended_by_kill(process);
             }
             drop(reader);
@@ -15612,6 +15736,83 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                             pair.prefix, pair.same, pair.met, pair.page_step
                         ));
                     }
+                    let ruled_engine = pair.fourth_ruled(pair.page_step.as_ref());
+                    let ruled_images = pair.fourth_ruled(Some(leaf));
+                    *ruled
+                        .entry(format!(
+                            "{kind} {state} engine: built={by_engine} ruled={ruled_engine}; \
+                             images: built={by_images} ruled={ruled_images}"
+                        ))
+                        .or_default() += 1;
+                    let engine_odd = pair.page_step.as_ref().is_some_and(|step| step.odd > 0);
+                    if engine_odd || leaf.odd > 0 {
+                        odd_pairs.push(format!(
+                            "stop {nth} {kind} aim={aim} at {ran} ms: {}",
+                            pair.line()
+                        ));
+                    }
+                    if ruled_engine.starts_with("refused") || ruled_images.starts_with("refused") {
+                        ruled_refused.push(format!(
+                            "stop {nth} {kind} aim={aim} at {ran} ms: {}",
+                            pair.line()
+                        ));
+                    }
+                }
+                if store == "records" {
+                    let rows = match &pair.leaf_step {
+                        None => "no-first-commit-read",
+                        Some(leaf) if leaf.rows == 0 => "0",
+                        Some(_) => "1-or-more",
+                    };
+                    *said
+                        .entry(format!(
+                            "records first_commit_rows={rows} left_over_frames={}",
+                            pair.tail_frames > 0
+                        ))
+                        .or_default() += 1;
+                }
+                if store == "records" && prefixes && pair.state() != "all-laid" && pair.commits > 0
+                {
+                    let beside = data(root).ancestors().nth(4).unwrap_or(root).to_path_buf();
+                    let scratch = beside.join(format!("prefixes-{}", std::process::id()));
+                    let main = data(root).join(&pair.name);
+                    let from_page = if pair.prefix { pair.same } else { 0 };
+                    let states = prefixes_of(&main, &scratch, from_page, prefix_engine);
+                    prefix_logs += u64::from(!states.is_empty());
+                    let mut any_odd = false;
+                    for (written, state) in &states {
+                        let leaf = state.leaf_step.as_ref();
+                        let (built, by_rule) = (state.fourth(leaf), state.fourth_ruled(leaf));
+                        prefix_states += 1;
+                        *prefix_tally
+                            .entry(format!("images: built={built} ruled={by_rule}"))
+                            .or_default() += 1;
+                        let told = || {
+                            format!(
+                                "stop {nth} {kind}: {written} of {} pages written in page order: \
+                                 laid_as_the_last_copy={} laid_in_page_order={} images={leaf:?} \
+                                 built={built} ruled={by_rule} engine={:?} engine_built={} \
+                                 engine_ruled={}",
+                                state.logged,
+                                state.same,
+                                state.prefix,
+                                state.page_step,
+                                state.fourth(state.page_step.as_ref()),
+                                state.fourth_ruled(state.page_step.as_ref())
+                            )
+                        };
+                        if leaf.is_some_and(|leaf| leaf.odd > 0) {
+                            any_odd = true;
+                            prefix_odd.push(told());
+                        }
+                        let engine_refused = state
+                            .fourth_ruled(state.page_step.as_ref())
+                            .starts_with("refused");
+                        if by_rule.starts_with("refused") || engine_refused {
+                            prefix_refused.push(told());
+                        }
+                    }
+                    prefix_odd_logs += u64::from(any_odd);
                 }
                 *tally
                     .entry(format!("{kind} {store} {}", pair.state()))
@@ -15639,8 +15840,11 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                 if pair.verdicts().iter().any(|told| *told) {
                     refused.push(format!("stop {nth} {kind} at {ran} ms: {}", pair.line()));
                 }
-                if nth < 3 || nth % 40 == 0 {
-                    println!("{label}: stop {nth} {kind} at {ran} ms: {}", pair.line());
+                if nth < 3 || nth % each == 0 {
+                    println!(
+                        "{label}: stop {nth} {kind} aim={aim} at {ran} ms: {}",
+                        pair.line()
+                    );
                 }
             }
         }
@@ -15656,7 +15860,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         ended_by_term(process);
         rested
     });
-    let ids = answered.into_inner().expect("the answered ids");
+    let mut ids = answered.into_inner().expect("the answered ids");
+    ids.sort();
+    ids.dedup();
     let rows = rows(root, &ids);
     println!(
         "{label}: {stops} stops of a fed service, each followed by a read of each store's main file \
@@ -15696,6 +15902,26 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         "{label}: rows of the record table in the page images of the log's first commit, by stop: \
          {}; stops whose first commit holds no such row: {none}",
         spread(&mut leaf_rows)
+    );
+    let shown = |lines: &[String]| lines.iter().take(60).cloned().collect::<Vec<_>>();
+    println!(
+        "{label}: the fourth read's answer as built and as ruled, by stop, state and form: \
+         {ruled:#?}; pairs with an odd row in a form: {} {:#?}; pairs that the ruled form refuses: \
+         {} {:#?}",
+        odd_pairs.len(),
+        shown(&odd_pairs),
+        ruled_refused.len(),
+        shown(&ruled_refused)
+    );
+    println!(
+        "{label}: each prefix of a log's pages written in page order into a copy of the pair: logs \
+         {prefix_logs}, states read {prefix_states}, logs with an odd row at a prefix \
+         {prefix_odd_logs}; answers of the form with file reads: {prefix_tally:#?}; states with \
+         an odd row: {} {:#?}; states that the ruled form refuses: {} {:#?}",
+        prefix_odd.len(),
+        shown(&prefix_odd),
+        prefix_refused.len(),
+        shown(&prefix_refused)
     );
     let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
     assert!(sound, "{label}: the rows: {}", rows.line());
