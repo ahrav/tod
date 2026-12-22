@@ -81,7 +81,8 @@ each signal in a child of its own and reads the registered action back: of the f
 empty behind two later signals. `a_write_that_fails_in_the_handler_leaves_the_thread_s_errno` lets the handler write to a
 pipe with no reader. The cases of the service that send a signal send SIGTERM and SIGINT.
 
-`crates/tod/tests/serve_kill.rs` keeps `the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recovers`.
+`crates/tod/tests/serve_kill.rs` holds `sigterm_ends_a_child_with_no_stop_handler_and_the_next_start_recovers`,
+which stood as `the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recovers` before this ticket.
 Its host is the fixtures' own, which registers no handler, so the case holds SIGTERM as a kill of such a host. The
 service's own answer to the signal is held by the cases above, which run `Host::system`.
 

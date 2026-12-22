@@ -383,7 +383,7 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
 }
 
 #[test]
-fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recovers() {
+fn sigterm_ends_a_child_with_no_stop_handler_and_the_next_start_recovers() {
     let case = Case::new("serve-kill-term");
     let (mut child, _stand_in) = started(&case, "term");
     let line = child.line(support::OUT, TOKEN);
