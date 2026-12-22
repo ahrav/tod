@@ -446,9 +446,10 @@ fn rewrite(
 /// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
 /// is 0, or its checksum over its first 40 bytes in the host's byte order differs from its stored checksum, and, at an admitted frame count
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
-/// the log and index headers have different salts, or the running checksum over the admitted frames differs from
-/// `aFrameCksum`. `compare` writes each piece from the buffer it checksummed and calls `sync` after verifying
-/// `aFrameCksum`.
+/// the log and index headers have different salts, `whole_header` rejects the log header, or the running checksum
+/// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
+/// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
+/// checksummed and calls `sync` after verifying `aFrameCksum`.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
@@ -469,7 +470,12 @@ pub(crate) fn compare(
         return Err(refused());
     }
     if admitted == 0 {
-        return Ok(());
+        if log.metadata().map_err(&failed)?.len() < 32 {
+            return Ok(());
+        }
+        let mut head = [0; 32];
+        log.read_exact_at(&mut head, 0).map_err(&failed)?;
+        return whole_header(&head).then_some(()).ok_or_else(refused);
     }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
@@ -478,13 +484,12 @@ pub(crate) fn compare(
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != *salts {
+    if head[16..24] != *salts || !whole_header(&head) {
         return Err(refused());
     }
     log.write_all_at(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
-    let seed = checksum(big, (0, 0), &head[..24]);
-    let mut sum = seed;
+    let mut sum = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;
     let mut buffer = vec![0; piece];
     for at in (32..end).step_by(piece) {
@@ -499,12 +504,15 @@ pub(crate) fn compare(
     if sum != frame_cksum {
         return Err(refused());
     }
-    let stored = [seed.0, seed.1].map(u32::to_be_bytes);
-    if head[24..] != *stored.as_flattened() {
-        head[24..].copy_from_slice(stored.as_flattened());
-        log.write_all_at(&head, 0).map_err(&failed)?;
-    }
     sync(log).map_err(failed)
+}
+
+/// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
+/// of bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+fn whole_header(head: &[u8; 32]) -> bool {
+    let stored =
+        |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    checksum(head[3] & 1 == 1, (0, 0), &head[..24]) == (stored(24), stored(28))
 }
 
 /// `checksum` implements SQLite's `walChecksumBytes`.
