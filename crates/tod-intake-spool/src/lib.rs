@@ -87,6 +87,9 @@ const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
 const LOG_SYNC: &str = "sync the spool's log";
 const COMPARE: &str = "compare the log with the engine's index";
+/// Cache pages of 4,096, 16,384 and 65,536 bytes each divide `BLOCK`, so a write that ends at a multiple of `BLOCK`
+/// preserves the dirty state of each page in the next block.
+const BLOCK: usize = 1 << 16;
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -1595,24 +1598,45 @@ fn compare(
     if header[16..24] != index[32..40] || !whole_header(&header) {
         return Err(MISMATCH);
     }
-    log.write_all_at(&header, 0).map_err(&io)?;
     let big = header[3] & 1 == 1;
-    let mut sum = checksum(big, (0, 0), &header[..24]);
+    let start = checksum(big, (0, 0), &header[..24]);
     let most = ((1 << 20) / frame).max(1) * frame;
     let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
-    let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
-    let mut at = 32;
+    let (mut buffer, each) = (vec![0; BLOCK + size(end - 32)], size(frame));
+    let (mut sum, mut sums, mut at) = (start, Vec::new(), 32);
     while at < end {
-        let bytes = &mut piece[..size(end - at)];
+        let bytes = &mut buffer[..size(end - at)];
         log.read_exact_at(bytes, at).map_err(&io)?;
         for one in bytes.chunks(each) {
             sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
         }
-        log.write_all_at(bytes, at).map_err(&io)?;
+        sums.push(sum);
         at += bytes.len() as u64;
     }
     if sum != (word(24), word(28)) {
         return Err(MISMATCH);
+    }
+    buffer[..32].copy_from_slice(&header);
+    let (mut sum, mut at, mut held) = (start, 32, 32);
+    for judged in sums {
+        let bytes = &mut buffer[held..held + size(end - at)];
+        log.read_exact_at(bytes, at).map_err(&io)?;
+        for one in bytes.chunks_mut(each) {
+            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
+            one[8..16].copy_from_slice(&index[32..40]);
+            one[16..20].copy_from_slice(&sum.0.to_be_bytes());
+            one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+        }
+        if sum != judged {
+            return Err(MISMATCH);
+        }
+        at += bytes.len() as u64;
+        held += bytes.len();
+        let ready = if at == end { held } else { held - held % BLOCK };
+        log.write_all_at(&buffer[..ready], at - held as u64)
+            .map_err(&io)?;
+        buffer.copy_within(ready..held, 0);
+        held -= ready;
     }
     sync(log).map_err(&io)
 }

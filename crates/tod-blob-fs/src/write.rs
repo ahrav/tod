@@ -59,6 +59,9 @@ pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Res
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
+/// Cache pages of 4,096, 16,384 and 65,536 bytes each divide `BLOCK`, so a write that ends at a multiple of `BLOCK`
+/// preserves the dirty state of each page in the next block.
+const BLOCK: usize = 1 << 16;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -413,7 +416,7 @@ const fn busy(step: &'static str) -> Fault {
     }
 }
 
-/// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
+/// A write of the admitted frames marks the log's pages dirty, so the sync writes the pages that an earlier failed
 /// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
 /// write.
 fn rewrite(
@@ -448,8 +451,8 @@ fn rewrite(
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
 /// the log and index headers have different salts, `whole_header` rejects the log header, or the running checksum
 /// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
-/// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
-/// checksummed and calls `sync` after verifying `aFrameCksum`.
+/// at least 32 bytes and `whole_header` rejects its first 32. At an admitted frame count above 0, `compare` calls
+/// `sync` after `write_prefix` returns `Ok(())`.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
@@ -487,24 +490,64 @@ pub(crate) fn compare(
     if head[16..24] != *salts || !whole_header(&head) {
         return Err(refused());
     }
-    log.write_all_at(&head, 0).map_err(&failed)?;
+    write_prefix(log, &head, end, frame, salts, frame_cksum, &failed)?;
+    sync(log).map_err(failed)
+}
+
+/// `write_prefix` returns an error before its first write if the final running checksum differs from `frame_cksum`. It
+/// then reads each piece again, lays `salts` at bytes 8 to 15 and the running checksum at bytes 16 to 23 of each frame,
+/// and returns an error before writing a piece whose checksum differs from the one of its first read. Every write starts
+/// at a multiple of `BLOCK`, and every write but the last ends at one.
+pub(crate) fn write_prefix(
+    log: &impl FileExt,
+    head: &[u8; 32],
+    end: u64,
+    frame: usize,
+    salts: &[u8],
+    frame_cksum: (u32, u32),
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<(), Failure> {
+    let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
     let big = head[3] & 1 == 1;
-    let mut sum = checksum(big, (0, 0), &head[..24]);
+    let start = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;
-    let mut buffer = vec![0; piece];
+    let size = |at: u64| usize::try_from(end - at).map_or(piece, |left| left.min(piece));
+    let mut buffer = vec![0; BLOCK + piece];
+    let (mut sum, mut sums) = (start, Vec::new());
     for at in (32..end).step_by(piece) {
-        let left = usize::try_from(end - at).map_or(piece, |left| left.min(piece));
-        let read = &mut buffer[..left];
+        let read = &mut buffer[..size(at)];
         log.read_exact_at(read, at).map_err(&failed)?;
         for frame in read.chunks_exact(frame) {
             sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
         }
-        log.write_all_at(read, at).map_err(&failed)?;
+        sums.push(sum);
     }
     if sum != frame_cksum {
         return Err(refused());
     }
-    sync(log).map_err(failed)
+    buffer[..32].copy_from_slice(head);
+    let (mut sum, mut held) = (start, 32);
+    for (at, judged) in (32..end).step_by(piece).zip(sums) {
+        let from = at - held as u64;
+        let read = &mut buffer[held..held + size(at)];
+        log.read_exact_at(read, at).map_err(&failed)?;
+        for each in read.chunks_exact_mut(frame) {
+            sum = checksum(big, checksum(big, sum, &each[..8]), &each[24..]);
+            each[8..16].copy_from_slice(salts);
+            each[16..20].copy_from_slice(&sum.0.to_be_bytes());
+            each[20..24].copy_from_slice(&sum.1.to_be_bytes());
+        }
+        if sum != judged {
+            return Err(refused());
+        }
+        held += size(at);
+        let last = from + held as u64 == end;
+        let ready = if last { held } else { held - held % BLOCK };
+        log.write_all_at(&buffer[..ready], from).map_err(&failed)?;
+        buffer.copy_within(ready..held, 0);
+        held -= ready;
+    }
+    Ok(())
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

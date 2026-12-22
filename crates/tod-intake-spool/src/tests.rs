@@ -6165,6 +6165,7 @@ pub(super) mod recorded {
             const { std::cell::Cell::new(None) };
         pub(crate) static CHANGE: std::cell::Cell<Option<(u64, Change)>> =
             const { std::cell::Cell::new(None) };
+        pub(crate) static SPARED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// `CHANGE` arms the read at its offset: `Flip(at)` flips the low bit of byte `at` of the bytes read, and
@@ -6184,6 +6185,13 @@ pub(super) mod recorded {
         }
     }
 
+    fn change(offset: u64) -> Option<(u64, Change)> {
+        let change = CHANGE.get().filter(|armed| armed.0 == offset)?;
+        let spared = SPARED.get();
+        SPARED.set(spared.saturating_sub(1));
+        (spared == 0).then_some(change)
+    }
+
     pub(crate) trait FileExt {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
@@ -6193,7 +6201,7 @@ pub(super) mod recorded {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             let call = super::lock_at("read");
             fault("read", offset)?;
-            let change = CHANGE.get().filter(|armed| armed.0 == offset);
+            let change = change(offset);
             if let Some((_, Change::End)) = change
                 && buf.len() > 16
             {
@@ -6258,10 +6266,21 @@ fn positioned() -> Vec<(&'static str, u64, usize)> {
 fn pieces(end: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
     let frame = page + 24;
     let most = (1 << 20) / frame * frame;
-    let mut calls = vec![("read", 0, 32), ("write", 0, 32)];
-    for at in (32..end).step_by(usize::try_from(most).expect("a piece")) {
-        let length = usize::try_from((end - at).min(most)).expect("a piece");
-        calls.extend([("read", at, length), ("write", at, length)]);
+    let length = |from: u64, to: u64| usize::try_from(to - from).expect("a piece");
+    let starts = (32..end).step_by(length(0, most));
+    let reads = starts.map(|at| ("read", at, length(at, end.min(at + most))));
+    let mut calls = vec![("read", 0, 32)];
+    calls.extend(reads.clone());
+    let mut from = 0;
+    for read in reads {
+        let reached = end.min(read.1 + most);
+        let to = if reached == end {
+            end
+        } else {
+            reached / 65_536 * 65_536
+        };
+        calls.extend([read, ("write", from, length(from, to))]);
+        from = to;
     }
     calls
 }
@@ -9864,9 +9883,9 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     assert_eq!(
         written,
         [vec![("BEGIN", 0, 0)], under_lock(pieces(frames, 4_096))].concat(),
-        "from the directory's sync to the log's sync: BEGIN, then the header's read and write and each piece of \
-         whole frames read and written back at its own offset with the write lock held ahead of each call, and \
-         nothing of the zeros past them"
+        "from the directory's sync to the log's sync: BEGIN, then the header's read, each piece of whole \
+         frames read, and each piece read again ahead of a write that ends at a block's bound or at the frames' \
+         end, with the write lock held ahead of each call, and nothing of the zeros past them"
     );
     let (_, acked, mut deliveries) = second_commit(false);
     deliveries.extend(std::iter::repeat_n(large, 5));
@@ -10068,7 +10087,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             opened(true, false),
             Err(failed.clone()),
             vec![],
-            vec![("read", 0, 32)],
+            pieces(extent, 8_192)[..4].to_vec(),
             "a descriptor that refuses writes",
         ),
         (
@@ -12525,8 +12544,8 @@ fn a_first_open_passes_a_long_log_and_writes_each_piece_of_whole_frames_back_onc
     assert_eq!(
         (logged, positioned()),
         (Some(before), pieces(length, 4_096)),
-        "the log's bytes at the step's sync are those of before the open, and the step reads and writes the \
-         header, then each piece of whole frames once"
+        "the log's bytes at the step's sync are those of before the open, and the step reads the header \
+         once and each piece of whole frames twice, and writes each byte once"
     );
     drop(handle);
     case.remove();
@@ -13774,7 +13793,7 @@ fn a_first_open_passes_a_log_whose_checksum_words_stand_in_the_other_byte_order(
     case.remove();
 }
 
-fn failed_piece(call: &'static str, code: i32, made: usize) {
+fn failed_piece(call: &'static str, at: u64, code: i32, made: usize) {
     let mut case = case("failed-piece");
     let (dir, _) = long_log(&mut case);
     let most = (1 << 20) / 4_120 * 4_120;
@@ -13783,7 +13802,7 @@ fn failed_piece(call: &'static str, code: i32, made: usize) {
         length > 32 + 2 * most,
         "the log holds more than two pieces of whole frames"
     );
-    recorded::FAULT.set(Some((call, 32 + most, code)));
+    recorded::FAULT.set(Some((call, at, code)));
     let open = stepped(&dir, false, || {}, |_| {});
     recorded::FAULT.set(None);
     let failed = OpenError::Failed {
@@ -13796,15 +13815,15 @@ fn failed_piece(call: &'static str, code: i32, made: usize) {
             Err(failed),
             vec![("BEGIN", 0), ("ROLLBACK", 0)],
             vec![("directory", length)],
-            pieces(32 + 2 * most, 4_096)[..made].to_vec()
+            pieces(length, 4_096)[..made].to_vec()
         ),
-        "a failed {call} of the second piece: the answer at the log's step with the system's code, no sync of \
+        "a failed {call} at {at}: the answer at the log's step with the system's code, no sync of \
          the log and no checkpoint statement, and the positioned calls made ahead of the failed one"
     );
     assert_eq!(
         files(&dir),
         before,
-        "a failed {call} of the second piece: the file and the log keep their bytes"
+        "a failed {call} at {at}: the file and the log keep their bytes"
     );
     let open = stepped(&dir, false, || {}, |_| {});
     drop(passed_open(
@@ -13819,12 +13838,13 @@ fn failed_piece(call: &'static str, code: i32, made: usize) {
 
 #[test]
 fn a_failed_read_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the_systems_code() {
-    failed_piece("read", 5, 4);
+    failed_piece("read", 1_046_512, 5, 2);
 }
 
 #[test]
-fn a_failed_write_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the_systems_code() {
-    failed_piece("write", 28, 5);
+fn a_failed_write_of_a_block_of_judged_frames_refuses_the_open_at_the_logs_step_with_the_systems_code()
+ {
+    failed_piece("write", 983_040, 28, 8);
 }
 
 #[test]
@@ -13844,6 +13864,94 @@ fn a_first_open_makes_no_positioned_call_at_the_end_of_the_admitted_frames() {
     );
     drop(handle);
     case.remove();
+}
+
+const SECOND: u64 = 1_046_512;
+
+fn four_pieces(case: &mut Scratch) -> (PathBuf, (Vec<u8>, Vec<u8>), u64) {
+    let (dir, _) = long_log(case);
+    let (before, length) = (files(&dir), log_length(&dir));
+    assert_eq!(
+        (length - 32).div_ceil(1_046_480),
+        4,
+        "the log's frames span four pieces: {length}"
+    );
+    (dir, before, length)
+}
+
+fn changed_piece(at: u64, spared: u32, made: usize) {
+    let mut case = case("changed-piece");
+    let (dir, before, length) = four_pieces(&mut case);
+    recorded::CHANGE.set(Some((at, recorded::Change::Flip(24))));
+    recorded::SPARED.set(spared);
+    let open = stepped(&dir, false, || {}, |_| {});
+    recorded::CHANGE.set(None);
+    let last = usize::try_from(length - 3_139_472).expect("the last piece");
+    let calls = [
+        ("read", 0, 32),
+        ("read", 32, 1_046_480),
+        ("read", SECOND, 1_046_480),
+        ("read", 2_092_992, 1_046_480),
+        ("read", 3_139_472, last),
+        ("read", 32, 1_046_480),
+        ("write", 0, 983_040),
+        ("read", SECOND, 1_046_480),
+    ];
+    let leg = format!("a page byte of the piece at {at} changed behind {spared} reads of it");
+    assert_eq!(
+        positioned(),
+        calls[..made],
+        "{leg}: the step's calls up to its refusal"
+    );
+    refused_open(&dir, open, (&before.0, &before.1), &long_reads(3), &leg);
+    case.remove();
+}
+
+#[test]
+fn a_first_open_refuses_a_changed_page_byte_of_a_later_piece_and_writes_nothing() {
+    changed_piece(SECOND, 0, 5);
+}
+
+#[test]
+fn a_first_open_lays_each_frames_salts_and_stored_checksum_over_changed_ones() {
+    let mut case = case("laid-frames");
+    let (dir, before, length) = four_pieces(&mut case);
+    let mut changed = before.1.clone();
+    for frame in [32, SECOND, length - 4_120] {
+        let frame = usize::try_from(frame).expect("a frame's offset");
+        changed[frame + 8] ^= 1;
+        changed[frame + 16] ^= 1;
+    }
+    let log = log_of(&dir);
+    let open = stepped(&dir, false, || {}, once(move || overwrite(&log, &changed)));
+    let logged = open.logged.clone();
+    let handle = passed_open(&dir, open, length, &long_reads(3), "three changed frames");
+    assert!(
+        logged == Some(before.1),
+        "the log's bytes at the step's sync are those of before the change"
+    );
+    let mut writes = positioned();
+    writes.retain(|(call, _, _)| *call == "write");
+    let last = usize::try_from(length - 3_080_192).expect("the last write");
+    assert_eq!(
+        writes,
+        [
+            ("write", 0, 983_040),
+            ("write", 983_040, 1_048_576),
+            ("write", 2_031_616, 1_048_576),
+            ("write", 3_080_192, last),
+        ],
+        "the step's four writes of the log"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_first_open_refuses_a_page_byte_that_changed_behind_its_first_read_ahead_of_that_pieces_write()
+{
+    changed_piece(SECOND, 1, 8);
+    changed_piece(32, 1, 6);
 }
 
 type Profiled = Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;

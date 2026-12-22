@@ -6651,7 +6651,7 @@ mod first_use {
                 ),
                 ("first salt", Some(edited(32, &[live[32] ^ 1])), false),
                 ("second salt", Some(edited(36, &[live[36] ^ 1])), false),
-                ("sum", Some(edited(24, &[live[24] ^ 1])), true),
+                ("sum", Some(edited(24, &[live[24] ^ 1])), false),
             ] {
                 log.set_modified(past).expect("set the log's time");
                 let Err(failure) = crate::write::compare(&log, header, page, &sync, failed) else {
@@ -6672,7 +6672,7 @@ mod first_use {
                 assert_eq!(
                     time() == Some(past),
                     !written,
-                    "{leg}: only a refusal behind the header's salts has written the log back"
+                    "{leg}: the refusal has written no byte of the log"
                 );
                 assert!(
                     fs::read(sidecar(&watched.path, "-wal")).expect("read the log") == before,
@@ -6702,6 +6702,113 @@ mod first_use {
             let Watched { dir, store, .. } = watched;
             drop(store);
             dir.finish();
+        }
+
+        #[test]
+        fn the_second_pass_lays_salts_and_sums_in_whole_blocks_and_refuses_a_piece_that_changed() {
+            use std::cell::{Cell, RefCell};
+
+            struct Halves {
+                bytes: Vec<u8>,
+                changed: Option<usize>,
+                served: Cell<usize>,
+                rest: Cell<bool>,
+                writes: RefCell<Vec<(u64, usize)>>,
+                written: RefCell<Vec<u8>>,
+            }
+            impl FileExt for Halves {
+                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    let rest = self.rest.replace(!self.rest.get());
+                    let served = if rest { bytes.len() } else { bytes.len() / 2 };
+                    let from = usize::try_from(at).expect("an offset");
+                    bytes[..served].copy_from_slice(&self.bytes[from..from + served]);
+                    let changed = self.changed.and_then(|byte| byte.checked_sub(from));
+                    if let Some(byte) = changed.filter(|byte| *byte < served) {
+                        self.served.set(self.served.get() + 1);
+                        bytes[byte] ^= u8::from(self.served.get() == 2);
+                    }
+                    Ok(served)
+                }
+
+                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+                    self.writes.borrow_mut().push((at, bytes.len()));
+                    self.written.borrow_mut().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+            }
+            const FRAME: usize = 512 + 24;
+            let checksum = |sum, bytes: &[u8]| crate::write::checksum(false, sum, bytes);
+            let salts = [1, 2, 3, 4, 5, 6, 7, 8];
+            let mut laid = vec![0; 32 + 3_913 * FRAME];
+            laid[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            laid[16..24].copy_from_slice(&salts);
+            let mut sum = checksum((0, 0), &laid[..24]);
+            laid[24..28].copy_from_slice(&sum.0.to_be_bytes());
+            laid[28..32].copy_from_slice(&sum.1.to_be_bytes());
+            let head: [u8; 32] = laid[..32].try_into().expect("a header of 32 bytes");
+            let mut read = laid.clone();
+            let frames = laid[32..].as_chunks_mut::<FRAME>().0.iter_mut();
+            let reads = read[32..].as_chunks_mut::<FRAME>().0;
+            for (number, (frame, read)) in (1_u32..).zip(frames.zip(reads)) {
+                frame[..4].copy_from_slice(&number.to_be_bytes());
+                for word in frame[24..].as_chunks_mut::<4>().0 {
+                    *word = number.to_be_bytes();
+                }
+                read.copy_from_slice(frame);
+                read[8..24].fill(0xff);
+                sum = checksum(checksum(sum, &frame[..8]), &frame[24..]);
+                frame[8..16].copy_from_slice(&salts);
+                frame[16..20].copy_from_slice(&sum.0.to_be_bytes());
+                frame[20..24].copy_from_slice(&sum.1.to_be_bytes());
+            }
+            let end = laid.len() as u64;
+            let second = 32 + 1_956 * FRAME;
+            assert_eq!(
+                (laid.len() - 32).div_ceil(1_956 * FRAME),
+                3,
+                "the log's frames span three pieces"
+            );
+            let failed = |error: std::io::Error| -> crate::error::Failure {
+                panic!("the log's I/O fails: {error}")
+            };
+            for (changed, refusal, writes) in [
+                (
+                    None,
+                    None,
+                    vec![(0, 983_040), (983_040, 1_048_576), (2_031_616, 65_784)],
+                ),
+                (
+                    Some(second + 24),
+                    Some("compare the log with the engine's index"),
+                    vec![(0, 983_040)],
+                ),
+            ] {
+                let file = Halves {
+                    bytes: read.clone(),
+                    changed,
+                    served: Cell::new(0),
+                    rest: Cell::new(false),
+                    writes: RefCell::default(),
+                    written: RefCell::default(),
+                };
+                let answer =
+                    crate::write::write_prefix(&file, &head, end, FRAME, &salts, sum, failed);
+                let refused = answer
+                    .err()
+                    .and_then(|failure| failure.fault)
+                    .map(|fault| fault.step);
+                assert_eq!(refused, refusal, "the answer; changed: {changed:?}");
+                assert_eq!(
+                    file.writes.take(),
+                    writes,
+                    "the writes; changed: {changed:?}"
+                );
+                let written = file.written.take();
+                assert!(
+                    written == laid[..written.len()],
+                    "each byte written is the log's, with each frame's salts and stored sum laid; changed: {changed:?}"
+                );
+            }
         }
 
         #[test]
@@ -7250,6 +7357,72 @@ mod first_use {
                     Ok(ContentHash::of(last))
                 );
                 assert_eq!(log_len(&watched.path), 0, "the first use empties the log");
+                let Watched {
+                    dir,
+                    root,
+                    at,
+                    store,
+                    ..
+                } = watched;
+                drop(store);
+                let [p0, p1, p2, p3] = [0, 1, 2, 3].map(|n| payloads[n].as_slice());
+                let named = [STORED, p0, p1, p2, p3];
+                assert_eq!(
+                    later(&root, at, &named),
+                    held(&named, &[true; 5]),
+                    "a later handle reads every payload"
+                );
+                dir.finish();
+            }
+
+            #[test]
+            fn the_comparison_lays_each_frames_salts_and_stored_checksum_over_changed_ones() {
+                let (watched, payloads) = long("the_comparison_lays_each_frames_salts", 476);
+                let frame = frame(&watched.path);
+                let before = files(&watched.path)[1].clone();
+                let end = 32 + admitted(&watched) * frame;
+                assert_eq!(end, before.len(), "the log ends at its admitted frames");
+                assert_eq!(frame, 536, "the log's frames hold pages of 512 bytes");
+                assert!(
+                    end > 32 + 4 * 1_048_416,
+                    "the log spans five pieces or more: {end} bytes"
+                );
+                let across = 32 + (983_040 - 32) / frame * frame;
+                assert!(
+                    (across + 24..across + frame).contains(&983_040),
+                    "the frame at {across} runs across the first write's end"
+                );
+                let mut changed = before.clone();
+                for frame in [32, across, 32 + 1_048_416, end - frame] {
+                    changed[frame + 8] ^= 1;
+                    changed[frame + 16] ^= 1;
+                }
+                overwrite(&watched.path, &changed);
+                let log = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(sidecar(&watched.path, "-wal"))
+                    .expect("open the log");
+                let syncs = std::cell::Cell::new(0);
+                let sync = |_: &File| {
+                    syncs.set(syncs.get() + 1);
+                    Ok(())
+                };
+                let failed = |error: std::io::Error| -> crate::error::Failure {
+                    panic!("the log's I/O fails: {error}")
+                };
+                let page = u32::try_from(frame - 24).expect("a page size");
+                let index = Some(index_header(&watched));
+                assert!(
+                    crate::write::compare(&log, index, page, &sync, failed).is_ok(),
+                    "the comparison passes"
+                );
+                assert_eq!(syncs.get(), 1, "the comparison syncs the log once");
+                assert!(
+                    files(&watched.path)[1] == before,
+                    "the log's bytes are those of before the change"
+                );
+                drop(log);
                 let Watched {
                     dir,
                     root,
@@ -11575,7 +11748,7 @@ mod first_use {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn beside_a_log_just_past_two_pieces_the_second_write_takes_four_write_calls() {
+        fn beside_a_log_just_past_two_pieces_the_second_write_takes_three_write_calls() {
             const PIECE: u64 = 1 << 20;
             const FRAME: u64 = 1_024 + 24;
             let peer = peer("beside_a_log_just_past_two_pieces", 154, Durability::Full);
@@ -11620,8 +11793,8 @@ mod first_use {
                     .get(1)
                     .zip(marks.first())
                     .map(|(end, start)| (end.0 - start.0, end.1 - start.1)),
-                Some((log, 4)),
-                "between BEGIN and ROLLBACK the thread writes {log} bytes in four calls, the header and then whole frames in three pieces: {marks:?}"
+                Some((log, 3)),
+                "between BEGIN and ROLLBACK the thread writes {log} bytes in three calls, two that end at a block's bound and the rest: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
@@ -11688,9 +11861,9 @@ mod first_use {
                     .get(1)
                     .zip(marks.first())
                     .map(|(end, start)| end - start),
-                Some(6),
-                "between BEGIN and ROLLBACK the thread makes six read calls: the first mark's own, the index \
-                 header, the log's header and three pieces, each read once: {marks:?}"
+                Some(9),
+                "between BEGIN and ROLLBACK the thread makes nine read calls: the first mark's own, the index \
+                 header, the log's header and three pieces, each read twice: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");

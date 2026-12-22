@@ -2357,8 +2357,8 @@ fn a_last_close_whose_checkpoint_a_reader_holds_leaves_the_log_s_bytes_and_loses
             Ok(at(BASE + 1)),
             0
         ),
-        "behind the reader's close the next first open, a sole one, reads and writes the log's header and frames \
-         once and empties the log, and the deliveries above the acknowledged position read back"
+        "behind the reader's close the next first open, a sole one, reads the log's header once \
+         and its frames twice, writes both back once and empties the log, and the deliveries above the acknowledged position read back"
     );
     drop(opened);
     case.remove();
