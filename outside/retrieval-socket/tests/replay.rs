@@ -315,3 +315,51 @@ fn a_taking_inside_the_reads_ends_the_call_and_the_next_holder_reads_again() {
     assert!(bench.model.requests().is_empty());
     assert_eq!(bench.spend(own), (0, 0));
 }
+
+#[test]
+fn an_earlier_reply_ahead_of_a_read_s_own_is_passed_over_and_the_turn_holds_both_items() {
+    let bench = bench("crossed");
+    let lease = bench.places[0].lease.clone();
+    bench.remote.arm(
+        retrieval_socket::served::EARLIER_AHEAD,
+        retrieval_port::frames::READ,
+        0,
+    );
+    let crossed = bench.gather(0, &query("qzvkt", 8, DEADLINE, &["notes"]));
+    assert_eq!(told(&crossed), "whole [notes:k1@r1,notes:k2@r1] more=false");
+    let turned = turn(&bench, &lease, bench.places[0].run, &items(&crossed));
+    let billed: u64 = bench.model.billed().iter().sum();
+    assert_eq!(charge(&turned), billed);
+    let [request] = &bench.model.requests()[..] else {
+        panic!("one request at the model provider")
+    };
+    assert_eq!(request.data, b"own qzown qzvkt one qzvkt two ");
+}
+
+#[test]
+fn a_reference_only_source_is_found_and_not_read_and_no_blob_holds_its_text() {
+    let bench = bench("restricted");
+    let own = people()[0].principal().scope();
+    let text = "qzvkt reference-zqvxc ";
+    let laid = Staging::Record(entry(people()[0], "handoffs", "h1", text));
+    bench.remote.lay(&laid);
+    let _ = bench.blobs.taken();
+    let before = bench.remote.log().len();
+    let result = bench.gather(0, &query("qzvkt", 8, DEADLINE, &["handoffs"]));
+    eprintln!("restricted: {}", told(&result));
+    assert_eq!(
+        told(&result),
+        "partial [] more=false gaps: handoffs withheld reference-only"
+    );
+    let served: Vec<u8> = bench.remote.log()[before..]
+        .iter()
+        .map(|(tag, _)| *tag)
+        .collect();
+    eprintln!("restricted: the provider served the frames {served:?}");
+    assert_eq!(served, [BIND, FIND], "a Bind and a Find, and no Read");
+    let puts = bench.blobs.taken();
+    eprintln!("restricted: blob puts {puts:?}");
+    assert!(puts.iter().all(|put| !put.contains("reference-zqvxc")));
+    assert!(bench.model.requests().is_empty());
+    assert_eq!(bench.spend(own), (0, 0));
+}
