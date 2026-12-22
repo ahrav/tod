@@ -16,6 +16,7 @@ use KernelError::{Contended, NotCorrelated, NotFound, PayloadMissing, Unavailabl
 pub(super) enum Ahead {
     Intake,
     Chunks,
+    LaterChunks,
 }
 
 impl Worker {
@@ -29,9 +30,9 @@ impl Worker {
     }
 
     /// `take_chunks` attempts one chunk per source paired with a `Some` slot. `Ok(true)` keeps the slot open for
-    /// another chunk; every other result clears it. `take_chunks` returns the total count of stored events and
-    /// duplicates across attempted chunks.
-    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>]) -> usize {
+    /// another chunk; every other result clears it. `take_chunks` adds each chunk's stored event count to
+    /// `done.stored` and returns the total count of stored events and duplicates across attempted chunks.
+    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
         let mut consumed = 0;
         for ((source, _), slot) in self.sources.iter().zip(open) {
             let Some(taking) = slot else { continue };
@@ -39,6 +40,7 @@ impl Worker {
             if taking.take(&self.kernel, source, &mut intake) != Ok(true) {
                 *slot = None;
             }
+            done.stored += intake.stored.len();
             consumed += intake.stored.len() + intake.duplicates;
         }
         consumed
@@ -87,7 +89,9 @@ impl Worker {
         });
         let stale = stale.map(|(wait, _)| wait.correlation_id);
         let _ = self.settle_due_page(&deferred, stale, done);
-        let _ = self.walk_open_calls(&deferred, done);
+        if ahead != Ahead::LaterChunks {
+            let _ = self.walk_open_calls(&deferred, done);
+        }
         self.lost.clone_from(&done.lost);
     }
 
