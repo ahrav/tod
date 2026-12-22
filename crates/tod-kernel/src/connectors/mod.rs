@@ -3,6 +3,8 @@
 //! kept note, its id and its stored form.
 //! `docs/decisions/450-a-question-answers-from-a-task-s-kept-reads-under-current-ac.md` specifies the question, the
 //! reuse rule and the statement entry.
+//! `docs/decisions/476-a-source-read-judges-its-lease-once-more-behind-the-connecto.md` specifies the lease check after
+//! the connector call.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -307,6 +309,7 @@ impl Kernel {
             Err(refusal) => return Ok(Reading::Refused(refusal)),
         };
         let held = registered.read(read);
+        self.running(lease)?;
         let (kept, withheld) = self.keep(lease, &task, connection, read, &held)?;
         Ok(Reading::Answered {
             held,

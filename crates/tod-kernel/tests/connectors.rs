@@ -1955,6 +1955,66 @@ fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
     }
 }
 
+struct During<F, C>(F, C);
+
+impl<F: Fn() + Send + Sync, C: Connector> Connector for During<F, C> {
+    fn read(&self, read: &Read) -> Answer {
+        (self.0)();
+        self.1.read(read)
+    }
+}
+
+#[test]
+fn a_claim_inside_the_call_ends_the_read_with_nothing_put() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let (held, peer) = (world.lease.clone(), world.rig.other_worker());
+    let clock = world.rig.worker_store();
+    let claim = move || {
+        clock.set(at(held.expires_at.as_millis() + 1));
+        let claimed = peer.claim(held.task);
+        claimed.expect("a second worker's claim behind the expiry");
+    };
+    let during = During(claim, WholeStating(Freshness::Unstated, read.window));
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(during), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let owed = world.owed();
+    let writes = world.read(&connectors, &world.connection, &read);
+    let ended = (writes.reading.err(), writes.puts.len(), writes.applied);
+    assert_eq!(
+        ended,
+        (Some(KernelError::LeaseLost), 0, owed),
+        "the read ends with no blob put and no commit behind the gate's fact"
+    );
+}
+
+#[test]
+fn a_cancel_inside_the_call_ends_the_question_with_no_statement() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let (task, peer) = (world.lease.task, world.rig.other_worker());
+    let cancel = move || peer.cancel_task(task).expect("the task is cancelled");
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(During(cancel, PartBehind)), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let (owed, asked) = (world.owed(), need(&world.connection, &read));
+    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let (puts, applied) = (world.rig.blobs.stored().len(), world.commits().len());
+    let kernel = &world.rig.kernel;
+    let consulted = kernel.consult_connector(&connectors, &world.lease, run, &asked, Reuse::Fresh);
+    let ended = (
+        consulted.err(),
+        world.rig.blobs.stored().len() - puts,
+        world.commits().split_off(applied),
+    );
+    assert_eq!(
+        ended,
+        (Some(KernelError::TaskCancelled), 0, owed),
+        "the question ends with no blob put, no statement and no commit behind the gate's fact"
+    );
+}
+
 #[test]
 fn a_served_note_out_of_place_ends_the_question() {
     let world = World::new();
