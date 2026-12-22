@@ -8133,8 +8133,7 @@ fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
     {
         on.push("range-an-eighth-left");
     }
-    let refused = look.word(&["sources", "0", "append_failure_kind"]) == "refused";
-    let by_document = look.accepted() == Some(RANGE) && refused;
+    let by_document = look.accepted() == Some(RANGE);
     let by_status = look.spool.contains("range=ended");
     if by_document || by_status {
         on.push("range-ended");
