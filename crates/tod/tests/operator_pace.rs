@@ -14362,6 +14362,8 @@ struct Pair {
     tail_met: usize,
     tail_other: usize,
     step: Option<Step>,
+    plain_us: u128,
+    page_step: Option<Step>,
 }
 
 /// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
@@ -14410,9 +14412,80 @@ fn first_commit_end(log: &[u8], page: u64) -> Option<usize> {
 }
 
 fn stepped(main: &Path, page: u64, scratch: &Path) -> Option<Step> {
+    stepped_by(main, page, scratch, false)
+}
+
+/// `leaf_rowids` collects rowids from a table leaf page image (type `0x0d`) until it meets an unreadable
+/// cell pointer or varint, or a rowid above `i64::MAX`. `first` marks the image of page 1, whose b-tree
+/// header follows the 100-byte file header.
+fn leaf_rowids(image: &[u8], first: bool) -> Vec<i64> {
+    let base = if first { 100 } else { 0 };
+    if image.get(base) != Some(&0x0d) {
+        return Vec::new();
+    }
+    let word = |at: usize| {
+        let two = image.get(at..at + 2).and_then(|two| two.try_into().ok());
+        two.map(u16::from_be_bytes).map(usize::from)
+    };
+    let varint = |at: &mut usize| -> Option<u64> {
+        let mut value = 0_u64;
+        for nth in 0..9 {
+            let byte = u64::from(*image.get(*at)?);
+            *at += 1;
+            if nth == 8 {
+                return Some((value << 8) | byte);
+            }
+            value = (value << 7) | (byte & 0x7f);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    };
+    let mut ids = Vec::new();
+    for nth in 0..word(base + 3).unwrap_or(0) {
+        let Some(mut at) = word(base + 8 + 2 * nth) else {
+            break;
+        };
+        let id = varint(&mut at).and_then(|_| varint(&mut at));
+        let Some(id) = id.and_then(|id| i64::try_from(id).ok()) else {
+            break;
+        };
+        ids.push(id);
+    }
+    ids
+}
+
+/// `stepped_by` compares the `record` rows of the main file with the rows behind the first WAL commit. With
+/// `pages_only` it compares only the rows whose rowid stands in a table leaf page image of that commit's
+/// frames.
+fn stepped_by(main: &Path, page: u64, scratch: &Path, pages_only: bool) -> Option<Step> {
     let log = fs::read(format!("{}-wal", main.display())).ok()?;
     let end = first_commit_end(&log, page)?;
     let from = Instant::now();
+    let size = usize::try_from(page).ok()?;
+    let mut ids: Vec<i64> = Vec::new();
+    let mut at = 32;
+    while pages_only && at + 24 + size <= end {
+        let image = &log[at + 24..at + 24 + size];
+        ids.extend(leaf_rowids(image, big_word(&log, at) == 1));
+        at += 24 + size;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+    let only = if pages_only {
+        format!("b.rowid IN ({}) AND ", list.join(","))
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(CASE WHEN a.version IS NULL THEN b.version > 1 \
+         ELSE b.version > a.version + 1 END), 0), \
+         coalesce(sum(a.version IS NOT NULL AND b.version < a.version), 0) \
+         FROM main.record AS b LEFT JOIN alone.record AS a ON a.kind = b.kind AND a.key = b.key \
+         WHERE {only}a.version IS NOT b.version"
+    );
     fs::create_dir_all(scratch).ok()?;
     let (alone, with) = (scratch.join("alone.db"), scratch.join("with.db"));
     let copy = |to: &Path| {
@@ -14424,15 +14497,7 @@ fn stepped(main: &Path, page: u64, scratch: &Path) -> Option<Step> {
     let read = || -> rusqlite::Result<(i64, i64, i64)> {
         let db = rusqlite::Connection::open(&with)?;
         db.execute("ATTACH DATABASE ?1 AS alone", [alone.display().to_string()])?;
-        db.query_row(
-            "SELECT count(*), coalesce(sum(CASE WHEN a.version IS NULL THEN b.version > 1 \
-             ELSE b.version > a.version + 1 END), 0), \
-             coalesce(sum(a.version IS NOT NULL AND b.version < a.version), 0) \
-             FROM main.record AS b LEFT JOIN alone.record AS a ON a.kind = b.kind AND a.key = b.key \
-             WHERE a.version IS NOT b.version",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        db.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
     };
     let mut step = Step::default();
     if laid {
@@ -14548,13 +14613,23 @@ fn committed(log: &[u8], page: u64) -> (Vec<(u32, usize)>, u64, u64) {
 
 /// `pair_of` reads a store's main file, its log and its index with no engine: the header of the main
 /// file, the log's committed frames, and the main file's copy of each page that the log holds.
-fn pair_of(main: &Path, under: &Path) -> Pair {
+fn timed_plain(main: &Path, under: &Path) -> Pair {
+    let from = Instant::now();
     let mut pair = pair_plain(main, under);
-    let asked = std::env::var_os("TOD_STEP_READ").is_some();
-    if asked && pair.page >= 512 && main.ends_with("records/store.db") {
-        let beside = under.ancestors().nth(4).unwrap_or(under);
-        let scratch = beside.join(format!("step-{}", std::process::id()));
+    pair.plain_us = from.elapsed().as_micros();
+    pair
+}
+
+fn pair_of(main: &Path, under: &Path) -> Pair {
+    let mut pair = timed_plain(main, under);
+    let records = pair.page >= 512 && main.ends_with("records/store.db");
+    let beside = under.ancestors().nth(4).unwrap_or(under);
+    let scratch = beside.join(format!("step-{}", std::process::id()));
+    if records && std::env::var_os("TOD_STEP_READ").is_some() {
         pair.step = stepped(main, pair.page, &scratch);
+    }
+    if records && std::env::var_os("TOD_STEP_PAGES").is_some() {
+        pair.page_step = stepped_by(main, pair.page, &scratch, true);
     }
     pair
 }
@@ -14721,8 +14796,10 @@ impl Pair {
             "{}: page={} main_pages={} head_pages={} counter={} log_bytes={} frames={} commits={} \
              last_pages={} logged_pages={} counters_of_page_1={:?} past_the_end_absent={} \
              in_main={} laid_as_the_last_copy={} index_copied={:?} not_as_copied={} \
-             tail_frames={} tail_pages_in_main={} tail_pages_as_neither={} step_read={:?} state={} => \
-             size={size} cover={cover} counter={counter} index={index} tail={tail} step={step}",
+             tail_frames={} tail_pages_in_main={} tail_pages_as_neither={} step_read={:?} \
+             page_step_read={:?} plain_read_us={} state={} => \
+             size={size} cover={cover} counter={counter} index={index} tail={tail} step={step} \
+             page_step={}",
             self.name,
             self.page,
             self.main_pages,
@@ -14743,19 +14820,29 @@ impl Pair {
             self.tail_met,
             self.tail_other,
             self.step,
-            self.state()
+            self.page_step,
+            self.plain_us,
+            self.state(),
+            self.page_step_odd()
         )
+    }
+
+    fn page_step_odd(&self) -> bool {
+        self.page_step.as_ref().is_some_and(|step| step.odd > 0)
     }
 
     fn brief(&self) -> String {
         let told = self.verdicts();
         let names = ["size", "cover", "counter", "index", "tail", "step"];
-        let said: Vec<&str> = names
+        let mut said: Vec<&str> = names
             .iter()
             .zip(told)
             .filter(|(_, said)| *said)
             .map(|(name, _)| *name)
             .collect();
+        if self.page_step_odd() {
+            said.push("pagestep");
+        }
         let store = self.name.split('/').next().unwrap_or("");
         format!(
             "{store}={}",
@@ -14769,13 +14856,31 @@ impl Pair {
 }
 
 fn pairs_under(data: &Path) -> Vec<Pair> {
+    pairs_by(data, pair_of)
+}
+
+fn pairs_by(data: &Path, read: fn(&Path, &Path) -> Pair) -> Vec<Pair> {
     let mut found = Vec::new();
     support::files_under(data, &mut found);
     found.sort();
     let mains = found
         .iter()
         .filter(|path| path.extension().is_some_and(|end| end == "db"));
-    mains.map(|main| pair_of(main, data)).collect()
+    mains.map(|main| read(main, data)).collect()
+}
+
+fn spread(values: &mut [u128]) -> String {
+    values.sort_unstable();
+    let last = values.len().saturating_sub(1);
+    let at = |tenths: usize| values.get((values.len() * tenths / 10).min(last));
+    format!(
+        "count={} least={:?} median={:?} ninth_decile={:?} most={:?}",
+        values.len(),
+        values.first(),
+        at(5),
+        at(9),
+        values.last()
+    )
 }
 
 /// `checked` runs the engine's `quick_check` on a scratch copy's main file through a read-only connection
@@ -14802,10 +14907,29 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     }
     let (case, held) = (Case::new("tell-root"), Case::new("tell-side"));
     let root = case.root();
+    if let Some(kept) = std::env::var_os("TOD_TELL_ROOT").map(PathBuf::from) {
+        let by_reference = format!(
+            "cp -a --reflink=always {}/var {}/",
+            kept.display(),
+            root.display()
+        );
+        assert!(
+            shell(&by_reference),
+            "{label}: the kept root is copied by reference"
+        );
+        let d = data(root).display().to_string();
+        let read = timed_line(&format!("find {d} -type f -exec cat {{}} + > /dev/null"));
+        println!(
+            "{label}: the kept root copied by reference; each file read once: {read:?}; this build's \
+             status on the stopped root: {}",
+            binary(root, &["status"])
+        );
+    }
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
     let stops = knob("TOD_TELL_STOPS", 200);
+    let (mut read_us, mut page_ms, mut page_refused) = (Vec::new(), Vec::new(), Vec::new());
     let mut seed = knob("TOD_TELL_SEED", 28);
     let mut draw = |below: u64| {
         seed = seed
@@ -14858,8 +14982,30 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                 ended_by_kill(process);
             }
             let pairs = pairs_under(&data(root));
+            read_us.push(pairs.iter().map(|pair| pair.plain_us).sum::<u128>());
             for pair in &pairs {
                 let store = pair.name.split('/').next().unwrap_or("").to_owned();
+                if let Some(step) = &pair.page_step {
+                    page_ms.push(step.ms);
+                    let read = if step.ended.is_some() {
+                        "ended-in-an-error"
+                    } else if step.odd > 0 {
+                        "odd"
+                    } else if step.behind > 0 {
+                        "rows-behind-the-main-file"
+                    } else if step.changed > 0 {
+                        "rows-changed"
+                    } else {
+                        "no-row-changed"
+                    };
+                    *said
+                        .entry(format!("{store} page_step_read={read}"))
+                        .or_default() += 1;
+                    if step.odd > 0 {
+                        page_refused
+                            .push(format!("stop {nth} {kind} at {ran} ms: {}", pair.line()));
+                    }
+                }
                 *tally
                     .entry(format!("{kind} {store} {}", pair.state()))
                     .or_default() += 1;
@@ -14915,6 +15061,14 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         "{label}: answered_202={} rested={rested}; rows {}",
         ids.len(),
         rows.line()
+    );
+    println!(
+        "{label}: the plain reads of the three stores' pairs at each stop, in microseconds: {}; the \
+         read of the first commit's pages, in milliseconds: {}; pairs that it refused: {} \
+         {page_refused:#?}",
+        spread(&mut read_us),
+        spread(&mut page_ms),
+        page_refused.len()
     );
     let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
     assert!(sound, "{label}: the rows: {}", rows.line());
@@ -14995,12 +15149,15 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             let _ = comes_inside(Duration::from_secs(10), || rests_at(taken_in));
         }
         let at_a_pass = std::env::var_os("TOD_LIVES_KILL_AT_PASS").is_some();
+        let no_tail = std::env::var_os("TOD_LIVES_NO_TAIL").is_some();
         if tag == "third-life" && kill && at_a_pass && !ids.is_empty() {
             let main = data(root).join("records/store.db");
             let mut met = None;
-            for nth in 0..3_000_usize {
+            for nth in 0..6_000_usize {
                 let pair = pair_plain(&main, &data(root));
-                if pair.frames >= 900 && pair.copied == Some(pair.frames) {
+                let valid = 32 + pair.frames as u64 * (pair.page + 24);
+                let whole = !no_tail || pair.log_bytes == valid;
+                if pair.frames >= 900 && pair.copied == Some(pair.frames) && whole {
                     met = Some(pair.line());
                     break;
                 }
@@ -15183,6 +15340,29 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             );
         }
         let (brief, told) = told_under(&data(root));
+        if std::env::var_os("TOD_LIVES_TIME_READS").is_some() {
+            let dropped = shell(&format!(
+                "sync; find {d} -type f -exec dd if={{}} iflag=nocache count=0 status=none \\;"
+            ));
+            for state in ["out of the page cache", "read again at once"] {
+                let from = Instant::now();
+                let pairs = pairs_by(&data(root), timed_plain);
+                let all = from.elapsed().as_micros();
+                let each: Vec<String> = pairs
+                    .iter()
+                    .map(|pair| {
+                        format!(
+                            "{}: {} us, log {} bytes, {} frames, {} left-over frames",
+                            pair.name, pair.plain_us, pair.log_bytes, pair.frames, pair.tail_frames
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{label}: row {nth}: the plain reads of each store's pair, the files {state} \
+                     (dropped={dropped}): {all} us in all; {each:?}"
+                );
+            }
+        }
         lifted(&entry);
         let word_first = std::env::var_os("TOD_LIVES_STATUS_FIRST").map(|_| {
             let said = binary(root, &["status"]);
