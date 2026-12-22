@@ -100,7 +100,26 @@ fn a_windowed_read_answered_whole_with_no_window() {
         Ask(None, Reuse::Shared),
     ];
     for flaw in [None, Some(Flaw::WholeStatesNoWindow)] {
-        both("no-window", flaw, &rows, &steps);
+        let lines = both("no-window", flaw, &rows, &steps);
+        let wanted: &[&str] = match flaw {
+            None => &[
+                "stored n1: window 100 200 | a;b;",
+                "ask None Shared: 1 calls",
+                "  statement: read telemetry n2 - -",
+                "ask Some((120, 180)) Shared: 0 calls",
+                "  statement: reused telemetry n1 120 180",
+            ],
+            Some(_) => &[
+                "  statement: read telemetry n1 100 200",
+                "stored n1: window none | a;b;",
+                "ask None Shared: 0 calls",
+                "  reused n1 window=none observed=400000 revision=w3 bytes=\"a;b;\"",
+                "  statement: reused telemetry n1 - -",
+                "ask Some((120, 180)) Shared: 1 calls",
+                "  statement: read telemetry n3 120 180",
+            ],
+        };
+        holds(&lines, wanted);
     }
     let rows = [(100, "a;"), (150, "b;")];
     let steps = [
@@ -110,7 +129,21 @@ fn a_windowed_read_answered_whole_with_no_window() {
         Ask(None, Reuse::Shared),
     ];
     for flaw in [None, Some(Flaw::WholeResourceStatesNoWindow)] {
-        both("whole-resource", flaw, &rows, &steps);
+        let lines = both("whole-resource", flaw, &rows, &steps);
+        let wanted: &[&str] = match flaw {
+            None => &[
+                "ask None Shared: 1 calls",
+                "  statement: read telemetry n2 - -",
+                "  statement: changed telemetry n1",
+            ],
+            Some(_) => &[
+                "stored n1: window none | a;b;",
+                "ask None Shared: 0 calls",
+                "  reused n1 window=none observed=400000 revision=w2 bytes=\"a;b;\"",
+                "  statement: reused telemetry n1 - -",
+            ],
+        };
+        holds(&lines, wanted);
     }
 }
 
@@ -128,6 +161,56 @@ fn a_whole_answer_that_states_a_wider_window_than_the_one_asked() {
     ];
     let wide = [Flaw::WidensLongWindows, Flaw::StatesAWiderWindowThanItRead];
     for flaw in [None].into_iter().chain(wide.map(Some)) {
-        both("wider", flaw, &rows, &steps);
+        let lines = both("wider", flaw, &rows, &steps);
+        let wanted: &[&str] = match flaw {
+            None => &[
+                "stored n1: window 70000 130000 | b;",
+                "ask Some((140000, 170000)) Shared: 1 calls",
+                "ask Some((60000, 180000)) Shared: 3 calls",
+            ],
+            Some(Flaw::WidensLongWindows) => &[
+                "  statement: read telemetry n1 70000 130000",
+                "stored n1: window 60000 180000 | b;c;",
+                "ask Some((140000, 170000)) Shared: 0 calls",
+                "  statement: reused telemetry n1 140000 170000",
+                "ask Some((60000, 180000)) Shared: 0 calls",
+            ],
+            Some(_) => &[
+                "  statement: read telemetry n1 70000 130000",
+                "stored n1: window 60000 180000 | b;",
+                "ask Some((140000, 170000)) Shared: 0 calls",
+                "  reused n1 window=60000..180000 observed=400000 revision=w3 bytes=\"b;\"",
+                "  statement: reused telemetry n1 140000 170000",
+                "  statement: reused telemetry n1 60000 180000",
+            ],
+        };
+        holds(&lines, wanted);
+    }
+}
+
+#[test]
+fn a_question_with_no_window_takes_the_newest_kept_answer_that_states_none() {
+    use Step::Ask;
+    let rows = [(100, "a;"), (150, "b;"), (250, "c;")];
+    let steps = [
+        Ask(Some((100, 200)), Reuse::Shared),
+        Ask(Some((120, 180)), Reuse::Shared),
+        Ask(None, Reuse::Shared),
+    ];
+    let lines = both("newest", Some(Flaw::WholeStatesNoWindow), &rows, &steps);
+    let wanted = [
+        "ask None Shared: 0 calls",
+        "  reused n2 window=none observed=400000 revision=w3 bytes=\"b;\"",
+        "  statement: reused telemetry n2 - -",
+    ];
+    holds(&lines, &wanted);
+}
+
+fn holds(lines: &[String], wanted: &[&str]) {
+    for line in wanted {
+        assert!(
+            lines.iter().any(|held| held == line),
+            "no line reads: {line}"
+        );
     }
 }

@@ -1,7 +1,9 @@
 //! The kernel's source read and question over `SourceConnector`, alone and under each flaw that the suite passes.
 
+use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 
+use connector_wire::connector::SourceConnector;
 use connector_wire::flaw::Flaw;
 use connector_wire::source::Mode;
 use connector_wire::world::{Told, World, asked};
@@ -9,6 +11,25 @@ use tod_core::retention::Retention;
 use tod_kernel::Reuse;
 
 const API: &str = "deploys/api";
+const ROWS: [(u64, &str); 3] = [(100, "a;"), (150, "b;"), (250, "c;")];
+
+thread_local! {
+    static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn say(line: String) {
+    eprintln!("{line}");
+    SAID.with(|said| said.borrow_mut().push(line));
+}
+
+fn said(lines: &[&str]) {
+    SAID.with(|said| {
+        for line in lines {
+            let held = said.borrow().iter().any(|held| held == line);
+            assert!(held, "no line reads: {line}");
+        }
+    });
+}
 
 fn world(flaw: Option<Flaw>, class: Retention, rows: &[(u64, &str)]) -> World {
     let world = World::with(None, flaw, class);
@@ -19,36 +40,52 @@ fn world(flaw: Option<Flaw>, class: Retention, rows: &[(u64, &str)]) -> World {
     world
 }
 
-fn read(world: &World, resource: &str, window: Option<(u64, u64)>) -> String {
-    world
-        .read(&asked(resource, window))
-        .expect("the source read returns a reading")
+fn read(world: &World, label: &str, resource: &str, window: Option<(u64, u64)>) {
+    let reading = world.read(&asked(resource, window));
+    say(format!(
+        "{label}: {}",
+        reading.expect("the source read returns a reading")
+    ));
 }
 
-fn ask(world: &World, resource: &str, window: Option<(u64, u64)>, reuse: Reuse) -> Told {
+fn ask(world: &World, label: &str, resource: &str, window: Option<(u64, u64)>, reuse: Reuse) {
+    let before = world.source.queries().len();
     let told = world.ask(asked(resource, window), 0, reuse);
-    told.expect("the question returns its readings")
+    let Told {
+        readings,
+        statement,
+    } = told.expect("the question returns its readings");
+    let calls = world.source.queries().len() - before;
+    say(format!("{label}: {calls} queries"));
+    for reading in readings {
+        say(format!("{label}: {reading}"));
+    }
+    say(format!("{label}: statement {}", statement.join(" | ")));
 }
 
-fn show(label: &str, told: &Told) {
-    eprintln!("{label}: readings {:?}", told.readings);
-    eprintln!("{label}: statement {:?}", told.statement);
+fn later(world: &World, label: &str, resource: &str, window: Option<(u64, u64)>) {
+    world.source.set(Mode::Up);
+    ask(
+        world,
+        &format!("{label} later"),
+        resource,
+        window,
+        Reuse::Shared,
+    );
 }
-
-const ROWS: [(u64, &str); 3] = [(100, "a;"), (150, "b;"), (250, "c;")];
 
 #[test]
 fn the_five_ends_over_the_connector() {
-    for class in [
+    let classes = [
         Retention::Durable,
         Retention::ReferenceOnly,
         Retention::Transient,
-    ] {
-        let world = world(None, class, &ROWS);
-        eprintln!("{class:?} window: {}", read(&world, API, Some((100, 200))));
-        eprintln!("{class:?} whole: {}", read(&world, API, None));
-        eprintln!("{class:?} empty: {}", read(&world, API, Some((300, 400))));
-        eprintln!("{class:?} missing: {}", read(&world, "deploys/none", None));
+    ];
+    for class in classes {
+        let w = world(None, class, &ROWS);
+        read(&w, &format!("{class:?} window"), API, Some((100, 200)));
+        read(&w, &format!("{class:?} whole"), API, None);
+        read(&w, &format!("{class:?} empty"), API, Some((300, 400)));
         let modes = [
             Mode::Cut,
             Mode::Lagging,
@@ -58,59 +95,53 @@ fn the_five_ends_over_the_connector() {
             Mode::Garbled,
         ];
         for mode in modes {
-            world.source.set(mode);
-            eprintln!(
-                "{class:?} {mode:?}: {}",
-                read(&world, API, Some((100, 200)))
-            );
-            show(
-                &format!("{class:?} {mode:?} asked"),
-                &ask(&world, API, Some((0, 50)), Reuse::Shared),
-            );
+            w.source.set(mode);
+            let label = format!("{class:?} {mode:?}");
+            ask(&w, &label, API, Some((0, 50)), Reuse::Shared);
         }
-        world.source.set(Mode::Up);
-        show(
-            &format!("{class:?} shared window"),
-            &ask(&world, API, Some((100, 200)), Reuse::Shared),
-        );
-        show(
-            &format!("{class:?} shared whole"),
-            &ask(&world, API, None, Reuse::Shared),
-        );
-        show(
-            &format!("{class:?} shared wider"),
-            &ask(&world, API, Some((50, 300)), Reuse::Shared),
-        );
+        w.source.set(Mode::Up);
+        let label = format!("{class:?} shared");
+        ask(&w, &label, API, Some((100, 200)), Reuse::Shared);
+        ask(&w, &label, API, None, Reuse::Shared);
         if class != Retention::Transient {
-            eprintln!("{class:?} n1 stored: {:?}", world.stored("n1"));
+            say(format!(
+                "{class:?} n1 stored: {}",
+                w.stored("n1").join(" | ")
+            ));
         }
-        eprintln!("{class:?} source queries: {}", world.source.queries().len());
     }
-}
-
-fn later(world: &World, label: &str, resource: &str, window: Option<(u64, u64)>) {
-    world.source.set(Mode::Up);
-    let before = world.source.queries().len();
-    let told = ask(world, resource, window, Reuse::Shared);
-    let calls = world.source.queries().len() - before;
-    show(
-        &format!("{label} later question, {calls} source queries"),
-        &told,
-    );
+    said(&[
+        "Durable window: answered Whole(Unstated) window=100..200 observed=1000 revision=w3 kept=n1 bytes=\"a;b;\"",
+        "Durable whole: answered Whole(Unstated) window=none observed=1000 revision=w3 kept=n2 bytes=\"a;b;c;\"",
+        "Durable empty: answered Whole(Unstated) window=300..400 observed=1000 revision=w3 kept=n3 bytes=\"\"",
+        "Durable Cut: statement read telemetry - 0 50 | unchecked telemetry part",
+        "Durable Lagging: statement read telemetry - 0 50 | unchecked telemetry stale",
+        "Durable CutAndLagging: statement read telemetry - 0 50 | unchecked telemetry part | unchecked telemetry stale",
+        "Durable Refuses: statement read telemetry - 0 50 | unchecked telemetry denied",
+        "Durable Down: statement read telemetry - 0 50 | unchecked telemetry unavailable",
+        "Durable Garbled: statement read telemetry - 0 50 | unchecked telemetry unavailable",
+        "Durable shared: statement reused telemetry n1 100 200",
+        "Durable shared: statement reused telemetry n2 - -",
+        "Durable n1 stored: tod kept read v1 | answer | observed 1000 | freshness unstated | window 100 200 | reference 11 deploys/api | revision 2 w3 | a;b;",
+        "ReferenceOnly shared: statement read telemetry n4 100 200 | unchecked telemetry withheld",
+        "ReferenceOnly n1 stored: tod kept read v1 | notice | observed 1000 | freshness unstated | window 100 200 | reference 11 deploys/api | revision 2 w3",
+        "Transient shared: answered Whole(Unstated) window=none observed=1000 revision=w3 kept=- bytes=withheld(Transient)",
+        "Transient shared: statement read telemetry - - - | unchecked telemetry withheld",
+    ]);
 }
 
 #[test]
-fn the_host_over_each_green_flaw() {
+fn a_wrong_complete_answer_is_kept_and_reused_with_no_query() {
     let durable = |flaw| world(Some(flaw), Retention::Durable, &ROWS);
     let w = durable(Flaw::TruncatedGivenWhole);
     w.source.set(Mode::Cut);
-    eprintln!("TruncatedGivenWhole: {}", read(&w, API, None));
-    later(&w, "TruncatedGivenWhole", API, None);
+    read(&w, "cut", API, None);
+    later(&w, "cut", API, None);
 
     let w = durable(Flaw::LagUnstatedWithNoWindow);
     w.source.set(Mode::Lagging);
-    eprintln!("LagUnstatedWithNoWindow: {}", read(&w, API, None));
-    later(&w, "LagUnstatedWithNoWindow", API, None);
+    read(&w, "lag", API, None);
+    later(&w, "lag", API, None);
 
     let w = world(
         Some(Flaw::LagUnstatedOnAnEmptyView),
@@ -118,105 +149,122 @@ fn the_host_over_each_green_flaw() {
         &[(150, "b;")],
     );
     w.source.set(Mode::Lagging);
-    eprintln!(
-        "LagUnstatedOnAnEmptyView: {}",
-        read(&w, API, Some((100, 200)))
-    );
-    later(&w, "LagUnstatedOnAnEmptyView", API, Some((100, 200)));
+    read(&w, "empty lag", API, Some((100, 200)));
+    later(&w, "empty lag", API, Some((100, 200)));
 
     let w = durable(Flaw::GarbledReadsAsEmpty);
     w.source.set(Mode::Garbled);
-    eprintln!("GarbledReadsAsEmpty: {}", read(&w, API, Some((100, 200))));
-    later(&w, "GarbledReadsAsEmpty", API, Some((100, 200)));
+    read(&w, "garbled", API, Some((100, 200)));
+    later(&w, "garbled", API, Some((100, 200)));
 
     let w = durable(Flaw::ReadsByPrefix);
     w.source
         .write("deploys/api-internal", 120, b"secret;".to_vec());
-    eprintln!("ReadsByPrefix: {}", read(&w, API, Some((100, 200))));
-    eprintln!("ReadsByPrefix n1 stored: {:?}", w.stored("n1"));
-    later(&w, "ReadsByPrefix", API, Some((100, 200)));
-
-    let w = durable(Flaw::FoldsCase);
-    eprintln!("FoldsCase: {}", read(&w, "Deploys/API", Some((100, 200))));
-    eprintln!("FoldsCase n1 stored: {:?}", w.stored("n1"));
-
-    let w = durable(Flaw::TrimsTheReference);
-    for round in 1..=9 {
-        eprintln!(
-            "TrimsTheReference read {round}: {}",
-            read(&w, "deploys/api/", Some((100, 200)))
-        );
-    }
-    later(&w, "TrimsTheReference", "deploys/api/", Some((100, 200)));
-
-    let w = durable(Flaw::StopsCallingBehindAnOutage);
-    w.source.set(Mode::Down);
-    eprintln!("StopsCallingBehindAnOutage down: {}", read(&w, API, None));
-    later(&w, "StopsCallingBehindAnOutage", API, None);
-
-    for flaw in [
-        None,
-        Some(Flaw::RevisionIsConstant),
-        Some(Flaw::RevisionNamesTheCall),
-    ] {
-        let w = world(flaw, Retention::Durable, &ROWS);
-        eprintln!("{flaw:?} first: {}", read(&w, API, Some((100, 200))));
-        later(
-            &w,
-            &format!("{flaw:?} no write between"),
-            API,
-            Some((100, 300)),
-        );
-        w.source.write(API, 320, b"d;".to_vec());
-        later(
-            &w,
-            &format!("{flaw:?} one write between"),
-            API,
-            Some((100, 400)),
-        );
-    }
+    read(&w, "prefix", API, Some((100, 200)));
+    later(&w, "prefix", API, Some((100, 200)));
 
     let w = world(Some(Flaw::TruncatesLongContent), Retention::Durable, &[]);
     w.source.write(API, 100, vec![b'x'; 5_000]);
-    let told = read(&w, API, None);
-    eprintln!(
-        "TruncatesLongContent: {} bytes in the reading's text",
-        told.len()
-    );
-    eprintln!(
-        "TruncatesLongContent n1 stored: {} bytes in its last line",
-        w.stored("n1").last().map_or(0, String::len)
-    );
+    let _ = w.read(&asked(API, None));
+    let kept = w.stored("n1").last().map_or(0, String::len);
+    say(format!("long: {kept} bytes kept"));
 
-    for flaw in [None, Some(Flaw::RevisionIsADigest)] {
+    said(&[
+        "cut: answered Whole(Unstated) window=none observed=1000 revision=w3 kept=n1 bytes=\"a;b;\"",
+        "cut later: 0 queries",
+        "cut later: reused n1 window=none observed=1000 revision=w3 bytes=\"a;b;\"",
+        "cut later: statement reused telemetry n1 - -",
+        "lag: answered Whole(Unstated) window=none observed=1000 revision=w2 kept=n1 bytes=\"a;b;\"",
+        "lag later: 0 queries",
+        "lag later: statement reused telemetry n1 - -",
+        "empty lag: answered Whole(Unstated) window=100..200 observed=1000 revision=w0 kept=n1 bytes=\"\"",
+        "empty lag later: 0 queries",
+        "empty lag later: reused n1 window=100..200 observed=1000 revision=w0 bytes=\"\"",
+        "garbled: answered Whole(Unstated) window=100..200 observed=1000 revision=none kept=n1 bytes=\"\"",
+        "garbled later: 0 queries",
+        "garbled later: statement reused telemetry n1 100 200",
+        "prefix: answered Whole(Unstated) window=100..200 observed=1000 revision=w4 kept=n1 bytes=\"a;secret;b;\"",
+        "prefix later: 0 queries",
+        "prefix later: reused n1 window=100..200 observed=1000 revision=w4 bytes=\"a;secret;b;\"",
+        "long: 4096 bytes kept",
+    ]);
+}
+
+#[test]
+fn the_statement_under_a_wrong_revision_a_cut_reference_and_a_silent_connector() {
+    let plays = [
+        (None, "right"),
+        (Some(Flaw::RevisionIsConstant), "constant"),
+        (Some(Flaw::RevisionNamesTheCall), "call"),
+    ];
+    for (flaw, label) in plays {
+        let w = world(flaw, Retention::Durable, &ROWS);
+        read(&w, label, API, Some((100, 200)));
+        later(&w, &format!("{label} no write"), API, Some((100, 300)));
+        w.source.write(API, 320, b"d;".to_vec());
+        later(&w, &format!("{label} one write"), API, Some((100, 400)));
+    }
+    let w = world(Some(Flaw::TrimsTheReference), Retention::Durable, &[]);
+    w.source.write("deploys/api/", 150, b"b;".to_vec());
+    for round in 1..=9 {
+        let label = format!("trimmed {round}");
+        read(&w, &label, "deploys/api/", Some((100, 200)));
+    }
+    later(&w, "trimmed", "deploys/api/", Some((100, 200)));
+
+    let w = world(
+        Some(Flaw::StopsCallingBehindAnOutage),
+        Retention::Durable,
+        &ROWS,
+    );
+    w.source.set(Mode::Down);
+    read(&w, "silent", API, None);
+    later(&w, "silent", API, None);
+
+    let w = world(
+        Some(Flaw::PartAndLagStatesPartAlone),
+        Retention::Durable,
+        &ROWS,
+    );
+    w.source.set(Mode::CutAndLagging);
+    ask(&w, "part and lag", API, Some((100, 200)), Reuse::Fresh);
+
+    for (flaw, label) in [(None, "counter"), (Some(Flaw::RevisionIsADigest), "digest")] {
         for body in ["a;", "z;"] {
             let w = world(flaw, Retention::ReferenceOnly, &[(100, body)]);
-            eprintln!(
-                "{flaw:?} notice of {body:?}: {} {:?}",
-                read(&w, API, None),
-                w.stored("n1")
-            );
+            let _ = w.read(&asked(API, None));
+            let stored = w.stored("n1");
+            say(format!(
+                "{label} notice of {body}: {}",
+                stored.last().map_or("", String::as_str)
+            ));
         }
     }
+    said(&[
+        "right no write later: statement reused telemetry n1 100 200 | read telemetry n2 200 300",
+        "right one write later: statement reused telemetry n1 100 200 | reused telemetry n2 200 300 | read telemetry n3 300 400 | changed telemetry n2",
+        "constant one write later: statement reused telemetry n1 100 200 | reused telemetry n2 200 300 | read telemetry n3 300 400",
+        "call no write later: statement reused telemetry n1 100 200 | read telemetry n2 200 300 | changed telemetry n1",
+        "trimmed 8: answered Whole(Unstated) window=100..200 observed=1000 revision=w1 kept=n8 bytes=\"b;\"",
+        "trimmed 9: answered Whole(Unstated) window=100..200 observed=1000 revision=w1 kept=- bytes=\"b;\"",
+        "trimmed later: 1 queries",
+        "trimmed later: statement read telemetry - 100 200",
+        "silent later: 0 queries",
+        "silent later: statement read telemetry - - - | unchecked telemetry unavailable",
+        "part and lag: statement read telemetry - 100 200 | unchecked telemetry part",
+        "counter notice of a;: revision 2 w1",
+        "counter notice of z;: revision 2 w1",
+        "digest notice of a;: revision 16 089c0d07b5453af5",
+        "digest notice of z;: revision 16 08f78d07b592c022",
+    ]);
+}
 
-    let w = durable(Flaw::PartAndLagStatesPartAlone);
-    w.source.set(Mode::CutAndLagging);
-    show(
-        "PartAndLagStatesPartAlone",
-        &ask(&w, API, Some((100, 200)), Reuse::Fresh),
-    );
-
-    let w = durable(Flaw::ReadsTwice);
-    eprintln!(
-        "ReadsTwice: {} and {} source queries",
-        read(&w, API, None),
-        w.source.queries().len()
-    );
-
-    for after in [false, true] {
+#[test]
+fn two_guesses_decide_what_a_later_question_reuses() {
+    for (after, label) in [(false, "ahead"), (true, "behind")] {
         let (source, clock) = Default::default();
         let make = |source, clock| {
-            let connector = connector_wire::connector::SourceConnector::new(source, clock, None);
+            let connector = SourceConnector::new(source, clock, None);
             if after {
                 connector.observing_after_the_reply()
             } else {
@@ -227,16 +275,26 @@ fn the_host_over_each_green_flaw() {
         w.source.write(API, 100, b"a;".to_vec());
         w.clock.store(1_000, Ordering::SeqCst);
         w.source.takes(w.clock.clone(), 500);
-        eprintln!(
-            "observed after the reply {after}: {}",
-            read(&w, API, Some((0, 2_000)))
-        );
+        read(&w, label, API, Some((0, 2_000)));
         w.source.write(API, 1_200, b"late;".to_vec());
-        later(
-            &w,
-            &format!("observed after the reply {after}"),
-            API,
-            Some((0, 1_500)),
-        );
+        later(&w, label, API, Some((0, 1_500)));
     }
+    let w = world(None, Retention::Durable, &ROWS);
+    read(&w, "missing", "deploys/web", None);
+    w.source.write("deploys/web", 500, b"first;".to_vec());
+    later(&w, "missing", "deploys/web", None);
+    ask(&w, "missing fresh", "deploys/web", None, Reuse::Fresh);
+    said(&[
+        "ahead: answered Whole(Unstated) window=0..2000 observed=1000 revision=w1 kept=n1 bytes=\"a;\"",
+        "ahead later: 1 queries",
+        "ahead later: statement reused telemetry n1 0 1000 | read telemetry n2 1000 1500 | changed telemetry n1",
+        "behind: answered Whole(Unstated) window=0..2000 observed=1500 revision=w1 kept=n1 bytes=\"a;\"",
+        "behind later: 0 queries",
+        "behind later: statement reused telemetry n1 0 1500",
+        "missing: answered Whole(Unstated) window=none observed=1000 revision=none kept=n1 bytes=\"\"",
+        "missing later: 0 queries",
+        "missing later: statement reused telemetry n1 - -",
+        "missing fresh: answered Whole(Unstated) window=none observed=1000 revision=w1 kept=n2 bytes=\"first;\"",
+        "missing fresh: statement read telemetry n2 - -",
+    ]);
 }
