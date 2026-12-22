@@ -1,3 +1,4 @@
+use model_wire::wire::Outcome;
 use retrieval_socket::served::{HOLD, REJECT};
 
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +17,8 @@ pub enum Lay {
     Hook(Act),
     TurnAt(u64),
     Between(Act),
+    Model(Outcome),
+    Limit(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -74,5 +77,21 @@ pub fn cells(deadline: u64) -> Vec<Cell> {
         let name = format!("{name} between the call's return and the turn");
         cells.push(cell(name, 0, Lay::Between(act)));
     }
+    let models = [
+        ("the model provider answers 529", Outcome::Status(529)),
+        ("the model provider answers 500", Outcome::Status(500)),
+        ("the model provider gives no reply", Outcome::Silent),
+        ("the model provider replies 150 ms late", Outcome::Late(150)),
+        ("the model provider fills the output limit", Outcome::Fill),
+        (
+            "the model provider overruns the output limit",
+            Outcome::Overrun,
+        ),
+    ];
+    for (name, outcome) in models {
+        cells.push(cell(name.to_owned(), 0, Lay::Model(outcome)));
+    }
+    let name = "the caller's limit of 1 billionth";
+    cells.push(cell(name.to_owned(), 0, Lay::Limit(1)));
     cells
 }

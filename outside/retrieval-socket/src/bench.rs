@@ -182,8 +182,18 @@ impl Bench {
         own: &[u8],
         evidence: &[Item],
     ) -> Result<EvidenceTurn, KernelError> {
+        self.turn_within(place, own, evidence, u64::MAX)
+    }
+
+    pub fn turn_within(
+        &self,
+        place: usize,
+        own: &[u8],
+        evidence: &[Item],
+        limit: u64,
+    ) -> Result<EvidenceTurn, KernelError> {
         let place = &self.places[place];
-        let limit = Cost::from_billionths(u64::MAX);
+        let limit = Cost::from_billionths(limit);
         evidence_turn(
             &self.kernel,
             &place.lease,

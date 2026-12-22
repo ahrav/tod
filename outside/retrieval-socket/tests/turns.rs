@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use model_wire::wire::Outcome;
 use retrieval_port::frames::READ;
 use retrieval_port::made::identity;
 use retrieval_socket::bench::{Bench, rehome};
@@ -112,6 +113,29 @@ fn a_rejected_read_leaves_the_gap_rejected_and_the_other_key_s_item() {
     };
     assert_eq!(request.data, b"own qzown qzvkt two ");
     assert_eq!(charge(&turn), bench.model.billed().iter().sum::<u64>());
+}
+
+#[test]
+fn a_fault_behind_evidence_charges_the_hold_and_a_quote_over_the_limit_charges_nothing() {
+    let bench = bench("faulted");
+    let own = people()[0].principal().scope();
+    let result = bench.gather(0, &query("qzvkt", 8, DEADLINE, &["notes"]));
+    let evidence = items(&result.unwrap());
+    let over = bench.turn_within(0, b"own qzown ", &evidence, 1);
+    assert_eq!(over, Ok(EvidenceTurn::Model(ModelOutcome::OverLimit)));
+    assert!(
+        bench.model.requests().is_empty(),
+        "no request behind the limit"
+    );
+    assert_eq!(bench.spend(own), (0, 0));
+    bench.model.next(Outcome::Status(500));
+    let turn = bench.turn(0, b"own qzown ", &evidence).unwrap();
+    let EvidenceTurn::Model(ModelOutcome::Faulted { charge, .. }) = turn else {
+        panic!("a faulted turn, and not {turn:?}")
+    };
+    let billed: u64 = bench.model.billed().iter().sum();
+    assert!(charge.billionths() > billed, "the hold above the bill");
+    assert_eq!(bench.spend(own), (charge.billionths(), 0));
 }
 
 /// When `rehome` moves the task after `gather` returns, `turn` sends the original principal's retrieved items to

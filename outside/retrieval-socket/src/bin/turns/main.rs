@@ -87,7 +87,8 @@ impl Hands {
 
 fn arm(bench: &Bench, dir: &Path, cell: &Cell, said: &Arc<Mutex<String>>) {
     match &cell.lay {
-        Lay::Plain | Lay::TurnAt(_) | Lay::Between(_) => {}
+        Lay::Plain | Lay::TurnAt(_) | Lay::Between(_) | Lay::Limit(_) => {}
+        Lay::Model(outcome) => bench.model.next(outcome.clone()),
         Lay::Armed(kind, value) => {
             (0..cell.read).for_each(|_| bench.remote.arm(0, READ, 0));
             bench.remote.arm(*kind, READ, *value);
@@ -150,7 +151,11 @@ fn play(program: &Path, dir: &Path, cell: &Cell, deadline: u64) -> String {
     };
     let mut entries = bench.blobs.taken();
     let at = began.elapsed();
-    let turn = items.map(|items| bench.turn(0, b"own qzown ", &items));
+    let limit = match cell.lay {
+        Lay::Limit(limit) => limit,
+        _ => u64::MAX,
+    };
+    let turn = items.map(|items| bench.turn_within(0, b"own qzown ", &items, limit));
     let took = began.elapsed().saturating_sub(at);
     let arrived = *arrived.lock().unwrap_or_else(PoisonError::into_inner);
     let arrived = arrived.map_or_else(String::new, |at| ms(at.duration_since(began)));
