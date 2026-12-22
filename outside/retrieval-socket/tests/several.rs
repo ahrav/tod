@@ -42,3 +42,16 @@ fn behind_a_peer_that_reads_no_connection_each_of_four_calls_ends_by_its_deadlin
     );
     assert!(!rows.contains("no return"), "{rows}");
 }
+
+#[test]
+fn behind_a_listener_that_accepts_no_connection_each_of_three_calls_ends_by_its_deadline() {
+    let rows = played("stalled", &["20", "30", "0", "5", "100", "3"]);
+    let dropped = format!("\t30\t{DROPPED}\n");
+    assert_eq!(rows.matches(&dropped).count(), 3, "{rows}");
+    assert_eq!(
+        rows.matches("past the deadline and 100 ms: 0\t").count(),
+        3,
+        "{rows}"
+    );
+    assert!(!rows.contains("no return"), "{rows}");
+}

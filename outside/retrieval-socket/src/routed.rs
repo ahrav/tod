@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -33,6 +33,8 @@ pub struct Routed {
     path: PathBuf,
     clock: Reading,
     pub sending: Sending,
+    pub connecting: Sending,
+    opening: Mutex<Option<mpsc::Receiver<Option<UnixStream>>>>,
     writer: Mutex<Option<UnixStream>>,
     state: Mutex<State>,
     moved: Condvar,
@@ -48,6 +50,8 @@ impl Routed {
             path,
             clock,
             sending: Sending::ByDeadline,
+            connecting: Sending::ByDeadline,
+            opening: Mutex::default(),
             writer: Mutex::default(),
             state: Mutex::default(),
             moved: Condvar::new(),
@@ -75,6 +79,30 @@ impl Routed {
         }
     }
 
+    /// Under `Sending::ByDeadline` one helper thread at a time calls `connect`, and `connected` waits for it until
+    /// `until`. On expiry, `connected` keeps the result receiver in `opening` for the next `Sending::ByDeadline` call.
+    fn connected(&self, until: Timestamp) -> Option<UnixStream> {
+        if self.connecting == Sending::Unbounded {
+            return UnixStream::connect(&self.path).ok();
+        }
+        let mut opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = opening.take().unwrap_or_else(|| {
+            let (made, taken) = mpsc::channel();
+            let path = self.path.clone();
+            std::thread::spawn(move || made.send(UnixStream::connect(path).ok()));
+            taken
+        });
+        while let Some(left) = self.remaining(until) {
+            match made.recv_timeout(left) {
+                Ok(stream) => return stream,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        *opening = Some(made);
+        None
+    }
+
     fn written(&self, frame: &[u8], until: Timestamp) -> bool {
         let Some(mut writer) = self.writer_by(until) else {
             return false;
@@ -85,22 +113,26 @@ impl Routed {
                 .insert(std::thread::current().id(), key);
         }
         for _ in 0..2 {
-            let Some(left) = self.remaining(until) else {
+            if self.remaining(until).is_none() {
                 return false;
-            };
-            let mut state = self.state();
-            if state.closed || writer.is_none() {
-                let made = UnixStream::connect(&self.path).ok();
+            }
+            let closed = self.state().closed;
+            if closed || writer.is_none() {
+                let made = self.connected(until);
                 let pair = made.and_then(|stream| Some((stream.try_clone().ok()?, stream)));
                 let (reader, sender) = pair.unzip();
+                let mut state = self.state();
                 *state = State {
                     reader,
                     awaited: std::mem::take(&mut state.awaited),
                     ..State::default()
                 };
+                drop(state);
                 *writer = sender;
             }
-            drop(state);
+            let Some(left) = self.remaining(until) else {
+                return false;
+            };
             let Some(stream) = writer.as_mut() else {
                 return false;
             };

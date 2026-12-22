@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use retrieval_port::adapter::Wired;
@@ -42,17 +44,51 @@ fn main() {
         "one to four calls at once"
     );
     let sending = [Sending::ByDeadline, Sending::Unbounded][usize::from(form == 1)];
+    let connecting = [Sending::ByDeadline, Sending::Unbounded][usize::from(form == 2)];
     std::fs::create_dir_all(&dir).expect("the play's directory");
     let program = std::env::current_exe().expect("the program's path");
     let remote = Remote::start(&program.with_file_name("provider"), &dir);
     let relay = Relay::start(&program.with_file_name("relay"), &dir);
-    let path = if lay == 1 || lay == 4 {
+    let stalled = dir.join("stalled.sock");
+    let listener = UnixListener::bind(&stalled).expect("the stalled socket binds");
+    let (idle, full) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicBool::new(false)),
+    );
+    if lay == 5 {
+        let (held, stop, path) = (idle.clone(), full.clone(), stalled.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(stream) = UnixStream::connect(&path) else {
+                    return;
+                };
+                held.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(stream);
+            }
+        });
+        let mut queued = 0;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = idle.lock().unwrap_or_else(PoisonError::into_inner).len();
+            if now == queued && now > 4_096 {
+                break;
+            }
+            queued = now;
+        }
+        full.store(true, Ordering::SeqCst);
+        println!("connections that the listener queued and did not accept\t{queued}");
+    }
+    let path = if lay == 5 {
+        stalled
+    } else if lay == 1 || lay == 4 {
         relay.path.clone()
     } else {
         remote.data()
     };
     let mut routed = Routed::new(path, Arc::new(wall));
     routed.sending = sending;
+    routed.connecting = connecting;
     let port: Arc<dyn Retrieval> = Arc::new(Wired::new(routed, Flaw::None));
     let workspace = 0x00a1_0000_0000_0000_0000_0000_0000_00a1_u128;
     let asked = query("qzvkt", 8, deadline, &["notes"]);
@@ -68,10 +104,12 @@ fn main() {
         let retriever = Retriever::new(Some(port.clone()), list());
         retriever.enable();
         let mut desk = Desk::new(Some(store), &[person], 7 + place as u64);
-        println!(
-            "alone\t{place}\t{}",
-            told(&desk.gather(&retriever, 0, &asked))
-        );
+        if lay != 5 {
+            println!(
+                "alone\t{place}\t{}",
+                told(&desk.gather(&retriever, 0, &asked))
+            );
+        }
         desks.push((desk, retriever));
     }
     match lay {
@@ -134,12 +172,19 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Timeout) if !heard => {
                 heard = true;
                 let (waited, standing) = (bound.as_millis(), threads());
-                println!("no return in {waited} ms; threads {standing}; the relay reads again");
-                Knob::open(&dir).hear();
+                println!("no return in {waited} ms; threads {standing}; the peer serves again");
+                if lay == 5 {
+                    let accepting = listener
+                        .try_clone()
+                        .expect("a second handle of the listener");
+                    std::thread::spawn(move || accepting.incoming().for_each(drop));
+                } else {
+                    Knob::open(&dir).hear();
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let waited = bound.as_millis();
-                println!("no return in {waited} ms behind the relay's reading again");
+                println!("no return in {waited} ms behind the peer's serving again");
                 break;
             }
         }
