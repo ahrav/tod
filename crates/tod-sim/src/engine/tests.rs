@@ -1508,13 +1508,12 @@ fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
     assert_eq!(*hold(&seen, "the windows"), [window, window], "{text}");
 }
 
-#[test]
-fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
-    use tod_core::ports::record_store::TRANSACTION_BOUND;
+fn windows_behind_a_park(reads: usize) -> (Vec<[Option<crate::ports::Window>; 2]>, String) {
     use tod_core::records::Key;
     use tod_core::verbs::Step;
 
-    use crate::ports::{Stage, Window};
+    use crate::plan_tasks::BULK;
+    use crate::ports::Stage;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let mut calls = 0;
@@ -1541,14 +1540,16 @@ fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
             then: StepEnd::Park,
             handled: Vec::new(),
             waits: Vec::new(),
-            destinations: vec![to(0); TRANSACTION_BOUND - 1],
+            destinations: vec![to(0); BULK],
         };
         let store = Arc::clone(ctx.store());
         let answer = ctx.call(verb, Some(&lease), |kernel| {
             if calls == 4 {
                 let park = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
                 kernel.commit_step(&lease, park).expect("the park");
-                store.get(&Key::Task(lease.task)).expect("a read");
+                for _ in 0..reads {
+                    store.get(&Key::Task(lease.task)).expect("a read");
+                }
             }
             Ok(())
         });
@@ -1559,12 +1560,20 @@ fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
     let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
     scenario.profile.drawn_crashes = false;
     let report = run(scenario, CASE, 0, Oracle::On);
-    let text = report.failure_text().unwrap_or_default();
+    let windows = hold(&seen, "the windows").clone();
+    (windows, report.failure_text().unwrap_or_default())
+}
+
+#[test]
+fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
+    use crate::ports::Window;
     let window = |passed, refused| Some(Window { passed, refused });
     let unwitnessed = [window(true, false); 2];
-    let parked = [window(false, true), window(true, true)];
-    let expected = [unwitnessed, parked];
-    assert_eq!(*hold(&seen, "the windows"), expected, "{text}");
+    for (reads, cut) in [(1, window(false, true)), (2, window(true, false))] {
+        let (windows, text) = windows_behind_a_park(reads);
+        let expected = [unwitnessed, [cut, window(true, true)]];
+        assert_eq!(windows, expected, "{reads} reads: {text}");
+    }
 }
 
 #[test]
