@@ -25,6 +25,11 @@ const SEEK_PAGES: usize = 4;
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
+const TAKE_IN_MS: u64 = 1_000;
+
+/// `seek` starts a later round while the store's clock stands less than `SEEK_BOUND_MS` past the pass's reading.
+const SEEK_BOUND_MS: u64 = LEASE_TERM_MS / 6;
+
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
 
@@ -165,6 +170,8 @@ pub struct Worker {
     walk_after: Option<(Timestamp, Key)>,
     walk_through: Timestamp,
     walk_ended: Option<Timestamp>,
+    /// The store's clock reading of the worker's last pass that took in.
+    taken_at: Timestamp,
     lost: Vec<Key>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
@@ -217,6 +224,7 @@ impl Worker {
             walk_after: None,
             walk_through: Timestamp::from_millis(0),
             walk_ended: None,
+            taken_at: Timestamp::from_millis(0),
             lost: Vec::new(),
             limits,
             model: None,
@@ -233,7 +241,9 @@ impl Worker {
         self
     }
 
-    /// If `self.kernel.now()` fails, the worker returns a quiet pass and preserves its phase.
+    /// If `self.kernel.now()` fails, the worker returns a quiet pass and preserves its phase. A running pass uses
+    /// its initial clock reading to check the deadline, the renewal and the take-in. After a take-in it reads the
+    /// clock again and rechecks the deadline before polling.
     pub fn pass(&mut self) -> WorkerPass {
         let Ok(now) = self.kernel.now() else {
             return WorkerPass {
@@ -281,10 +291,20 @@ impl Worker {
             Phase::Running {
                 ref lease,
                 run,
+                deadline,
                 ref mut rule,
-                ..
             } => {
-                let did = self.run(lease, run, rule);
+                let did = if take_in_due(now, self.taken_at, lease) {
+                    self.taken_at = now;
+                    self.take_in();
+                    match self.kernel.now() {
+                        Ok(later) if later >= deadline => Err(EndCause::Deadline),
+                        Ok(_) => self.run(lease, run, rule),
+                        Err(_) => Ok(PassKind::Quiet),
+                    }
+                } else {
+                    self.run(lease, run, rule)
+                };
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
                 }
@@ -306,16 +326,31 @@ impl Worker {
     /// round ends the pass before `take`.
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
+        self.taken_at = now;
         let page = self.limits.page.get();
         let mut open = Vec::new();
         open.resize_with(self.sources.len(), || Some(Taking::new(page)));
         let mut done = TakeIn::default();
-        for round in 0_usize.. {
-            if self.take_chunks(&mut open) == 0 && round > 0 {
+        self.take_chunks(&mut open, &mut done);
+        self.take(Ahead::Chunks, &mut done);
+        if let Some(ended) = self.claim(now) {
+            return ended;
+        }
+        let acts = |done: &TakeIn| done.bound + done.settled + done.retired;
+        while open.iter().any(Option::is_some)
+            && let Ok(at) = self.kernel.now()
+            && at.as_millis().saturating_sub(now.as_millis()) < SEEK_BOUND_MS
+        {
+            let (stored, acted) = (done.stored, acts(&done));
+            if self.take_chunks(&mut open, &mut done) == 0 {
                 break;
             }
-            self.take(Ahead::Chunks, &mut done);
-            if let Some(ended) = self.claim(now) {
+            if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
+                self.take(Ahead::LaterChunks, &mut done);
+            }
+            if (acts(&done) > acted || self.claim_after.is_some())
+                && let Some(ended) = self.claim(at)
+            {
                 return ended;
             }
         }
@@ -503,4 +538,8 @@ impl Worker {
 
 const fn renewal_due(now: Timestamp, lease: &Lease) -> bool {
     now.as_millis() >= lease.expires_at.as_millis().saturating_sub(RENEW_AHEAD_MS)
+}
+
+const fn take_in_due(now: Timestamp, taken: Timestamp, lease: &Lease) -> bool {
+    now.as_millis().saturating_sub(taken.as_millis()) >= TAKE_IN_MS && !renewal_due(now, lease)
 }
