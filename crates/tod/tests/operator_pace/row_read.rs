@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{CompartmentId, ContentHash, Note, NoteId, ScopeId, SubjectId, Timestamp};
 use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
@@ -414,6 +414,97 @@ pub(super) fn ahead_of_the_log(main: &Path, page: u64) -> Option<(u64, u64)> {
         }
     }
     Some((read, ahead))
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Views {
+    pub(super) read: u64,
+    pub(super) ahead: u64,
+    pub(super) ended: Option<String>,
+    pub(super) us: u128,
+    pub(super) changed: Vec<String>,
+}
+
+type Stamp = Option<(u64, std::time::SystemTime, u64)>;
+
+fn stamps(main: &Path) -> Vec<(String, Stamp)> {
+    use std::hash::Hasher;
+
+    let stamp = |suffix: &str| {
+        let path = format!("{}{suffix}", main.display());
+        let found = fs::metadata(&path).ok()?;
+        let mut sum = std::collections::hash_map::DefaultHasher::new();
+        if !suffix.is_empty() {
+            sum.write(&fs::read(&path).ok()?);
+        }
+        Some((found.len(), found.modified().ok()?, sum.finish()))
+    };
+    let named = |suffix: &str| (format!("store.db{suffix}"), stamp(suffix));
+    ["", "-wal", "-shm"].map(named).to_vec()
+}
+
+pub(super) fn ahead_by_two_views(main: &Path, scratch: &Path) -> Option<Views> {
+    use rusqlite::types::Value;
+    use rusqlite::{Connection, OpenFlags};
+
+    fs::create_dir_all(scratch).ok()?;
+    let copy = scratch.join("store.db");
+    let mut laid = copied(main, &copy);
+    for suffix in ["-wal", "-shm"] {
+        let from = format!("{}{suffix}", main.display());
+        if Path::new(&from).exists() {
+            let to = format!("{}{suffix}", copy.display());
+            laid &= fs::copy(&from, &to).is_ok();
+        }
+    }
+    let before = stamps(&copy);
+    let from = Instant::now();
+    let kind = i64::from(RecordKind::SourceCursor.code());
+    let rows = |db: &Connection| -> rusqlite::Result<Vec<(Value, i64)>> {
+        let mut query = db.prepare("SELECT key, version FROM record WHERE kind = ?1")?;
+        let rows = query.query_map([kind], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    };
+    let read = || -> rusqlite::Result<(u64, u64)> {
+        let alone = format!("file:{}?immutable=1", copy.display());
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let alone = rows(&Connection::open_with_flags(alone, flags)?)?;
+        let pair = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        pair.execute_batch("PRAGMA query_only = 1")?;
+        let pair = rows(&pair)?;
+        let (mut read, mut ahead) = (0, 0);
+        for (key, version) in &alone {
+            if let Some((_, held)) = pair.iter().find(|(named, _)| named == key) {
+                read += 1;
+                ahead += u64::from(version > held);
+            }
+        }
+        Ok((read, ahead))
+    };
+    let told = if laid {
+        read().map_err(|error| error.to_string())
+    } else {
+        Err("the scratch copies were not laid".to_owned())
+    };
+    let us = from.elapsed().as_micros();
+    let after = stamps(&copy);
+    let moved = before
+        .iter()
+        .zip(&after)
+        .filter(|(before, after)| before != after);
+    let changed = moved.map(|(before, _)| before.0.clone()).collect();
+    let _ = fs::remove_dir_all(scratch);
+    let (read, ahead, ended) = match told {
+        Ok((read, ahead)) => (read, ahead, None),
+        Err(error) => (0, 0, Some(error)),
+    };
+    Some(Views {
+        read,
+        ahead,
+        ended,
+        us,
+        changed,
+    })
 }
 
 pub(super) fn leafed(main: &Path, page: u64) -> Option<Step> {

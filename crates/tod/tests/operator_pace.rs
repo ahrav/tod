@@ -35,7 +35,10 @@ use tod_kernel::PassKind;
 
 use support::Case;
 
-use row_read::{Step, ahead_of_the_log, big_word, committed, leafed, stepped, stepped_by};
+use row_read::{
+    Step, Views, ahead_by_two_views, ahead_of_the_log, big_word, committed, leafed, stepped,
+    stepped_by,
+};
 
 const CHILD: &str = "child";
 
@@ -1781,6 +1784,45 @@ fn binary(root: &Path, words: &[&str]) -> String {
         text(&output.stdout),
         text(&output.stderr)
     )
+}
+
+fn stamped_under(dir: &Path) -> Vec<String> {
+    use std::hash::Hasher;
+
+    let mut lines = Vec::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(next) = open.pop() {
+        let Ok(listed) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in listed.flatten() {
+            let path = entry.path();
+            let Ok(found) = entry.metadata() else {
+                continue;
+            };
+            if found.is_dir() {
+                open.push(path);
+                continue;
+            }
+            let mut sum = std::collections::hash_map::DefaultHasher::new();
+            if path.to_string_lossy().ends_with("-wal") {
+                sum.write(&fs::read(&path).unwrap_or_default());
+            }
+            let name = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            lines.push(format!(
+                "{name} {} {:?} {}",
+                found.len(),
+                found.modified().ok(),
+                sum.finish()
+            ));
+        }
+    }
+    lines.sort();
+    lines
 }
 
 fn traced_status(root: &Path, scratch: &Path) -> String {
@@ -15813,6 +15855,7 @@ struct Pair {
     wrote: Option<(u32, u8)>,
     as_of: Option<usize>,
     ahead: Option<(u64, u64)>,
+    views: Option<Views>,
     built: Option<Option<&'static str>>,
     built_us: u128,
 }
@@ -15879,6 +15922,9 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
     if records && std::env::var_os("TOD_STEP_LEAVES").is_some() {
         pair.leaf_step = leafed(main, pair.page);
         pair.ahead = ahead_of_the_log(main, pair.page);
+    }
+    if records && std::env::var_os("TOD_STEP_VIEWS").is_some() {
+        pair.views = ahead_by_two_views(main, &scratch);
     }
     pair
 }
@@ -16096,7 +16142,8 @@ impl Pair {
              fourth_ruled_by_engine={} fourth_ruled_by_images={} \
              held_above_a_page_not_held={:?} fourth_with_four_passed_over_by_engine={} \
              fourth_with_four_passed_over_by_images={} rows_read_and_ahead_of_the_logs_last_image={:?} \
-             fourth_with_the_row_clause_by_images={} built_read={:?} built_read_us={}",
+             fourth_with_the_row_clause_by_images={} built_read={:?} built_read_us={} \
+             the_clause_by_two_views_of_the_engine={:?}",
             self.name,
             self.page,
             self.main_pages,
@@ -16135,7 +16182,8 @@ impl Pair {
             self.ahead,
             self.fourth_ahead(self.leaf_step.as_ref(), 4),
             self.built,
-            self.built_us
+            self.built_us,
+            self.views
         )
     }
 
@@ -16292,6 +16340,9 @@ fn prefixes_of(main: &Path, scratch: &Path, from: usize, engine: bool) -> Vec<(u
         let mut pair = timed_plain(&copy, scratch);
         pair.leaf_step = leafed(&copy, page);
         pair.ahead = ahead_of_the_log(&copy, page);
+        if std::env::var_os("TOD_STEP_VIEWS").is_some() {
+            pair.views = ahead_by_two_views(&copy, &scratch.join("views"));
+        }
         let leaf = pair.leaf_step.as_ref();
         if engine || leaf.is_some_and(|step| step.odd > 0 || step.ended.is_some()) {
             pair.page_step = stepped_by(&copy, page, &scratch.join("step"), true);
@@ -16391,6 +16442,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let (mut prefix_odd, mut prefix_refused) = (Vec::new(), Vec::new());
     let (mut prefix_logs, mut prefix_states, mut prefix_odd_logs) = (0_u64, 0_u64, 0_u64);
     let mut strays: BTreeMap<String, u64> = BTreeMap::new();
+    let mut views_us: Vec<u64> = Vec::new();
     let mut odd_edges: Vec<String> = Vec::new();
     let mut four_refused: Vec<String> = Vec::new();
     let mut built_tally: BTreeMap<String, u64> = BTreeMap::new();
@@ -16417,6 +16469,33 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         *strays
             .entry(format!(
                 "{place}: rows of the main file ahead of the log's last image: {ahead}"
+            ))
+            .or_default() += 1;
+        if let Some(views) = &pair.views {
+            let told = match (&views.ended, views.ahead) {
+                (Some(error), _) => format!("ended: {error}"),
+                (None, 0) => "none".to_owned(),
+                (None, _) => "some".to_owned(),
+            };
+            *strays
+                .entry(format!(
+                    "{place}: a source's row ahead by the engine's two views: {told}; the reader \
+                     says {ahead}; cursors read {}",
+                    views.read
+                ))
+                .or_default() += 1;
+            *strays
+                .entry(format!(
+                    "{place}: files of the pair that the two views changed: {:?}",
+                    views.changed
+                ))
+                .or_default() += 1;
+            views_us.push(u64::try_from(views.us).unwrap_or(u64::MAX));
+        }
+        *strays
+            .entry(format!(
+                "{place}: the count of rows that the reader read: {}",
+                pair.ahead.map_or(0, |(read, _)| read).min(1)
             ))
             .or_default() += 1;
         *strays
@@ -16875,6 +16954,10 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
          pages are passed over: {strays:#?}"
     );
     println!(
+        "{label}: the engine's two views of a pair, in microseconds: {}",
+        spread(&mut views_us)
+    );
+    println!(
         "{label}: the built read of each pair, by place and store: {built_tally:#?}; the pairs it \
          spoke of: {built_spoke:#?}"
     );
@@ -17274,6 +17357,25 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             println!(
                 "{label}: row {nth}: a traced status on the laid root: {}",
                 traced_status(root, held.root())
+            );
+        }
+        let worded: Vec<usize> = std::env::var("TOD_LIVES_WORDS")
+            .map(|rows| rows.split(',').filter_map(|row| row.parse().ok()).collect())
+            .unwrap_or_default();
+        if worded.contains(&nth) {
+            let before = stamped_under(&data(root));
+            let none = "00000000000000000000000000000001";
+            let said = [
+                binary(root, &["pause"]),
+                binary(root, &["resume"]),
+                binary(root, &["cancel", none]),
+            ];
+            let after = stamped_under(&data(root));
+            let moved: Vec<&String> = after.iter().filter(|line| !before.contains(line)).collect();
+            println!(
+                "{label}: row {nth}: the words pause, resume and cancel on the laid root: {said:?}; \
+                 files under data: {}; those whose length, time or log bytes moved: {moved:?}",
+                after.len()
             );
         }
         let Up {
