@@ -435,6 +435,128 @@ impl Config {
         read.map_or_else(|| "-".to_owned(), |text| text.trim().to_owned())
     }
 
+    /// With `SYNCFAULT_PLACES` set, `places` compares live files ending in `-wal` with their shadow copies at
+    /// `BLOCK` granularity. For each call that covers a block it appends one tab-separated line to `places.log`
+    /// of the shadow directory with these fields: the process id, the event number, the file's name, the first
+    /// and last frame that `ranges` covers, the covered blocks, the blocks that differ, the differing blocks
+    /// that the shadow copy holds whole, the whole blocks that differ at bytes 8 to 23 of frames alone, the
+    /// 512-byte sectors of whole blocks that differ, the sectors that differ at bytes 8 to 23 of frames alone,
+    /// and a list. The list names, for each of the first eight blocks of the ninth field, its offset, the frame
+    /// whose bytes 8 to 23 differ, that frame's page number and commit mark, and the count of commit frames
+    /// from that frame to the last frame.
+    fn places(&self, fid: u64, fd: c_int, ranges: &str, length: u64) {
+        let name = descriptor_name(fd);
+        if std::env::var_os("SYNCFAULT_PLACES").is_none() || !name.ends_with("-wal") {
+            return;
+        }
+        let live = |buffer: &mut [u8], at: u64| {
+            let mut have = 0;
+            while have < buffer.len() {
+                match read_through(fd, &mut buffer[have..], at + have as u64) {
+                    Ok(more) if more > 0 => have += more,
+                    _ => break,
+                }
+            }
+            have
+        };
+        let mut head = [0_u8; 32];
+        if live(&mut head, 0) != head.len() {
+            return;
+        }
+        let word = |bytes: &[u8], at: usize| {
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let frame = u64::from(word(&head, 8)) + 24;
+        if frame == 24 {
+            return;
+        }
+        let copy = fs::File::open(self.shadow.join(format!("data/{fid}"))).ok();
+        let durable = |buffer: &mut [u8], at: u64| {
+            let mut have = 0;
+            while let Some(copy) = copy.as_ref().filter(|_| have < buffer.len()) {
+                match copy.read_at(&mut buffer[have..], at + have as u64) {
+                    Ok(more) if more > 0 => have += more,
+                    _ => break,
+                }
+            }
+            have
+        };
+        let mut covered = std::collections::BTreeSet::new();
+        let (mut low, mut high) = (u64::MAX, 0_u64);
+        for range in ranges.lines() {
+            let mut bounds = range.split(' ').filter_map(|text| text.parse::<u64>().ok());
+            let (Some(at), Some(end)) = (bounds.next(), bounds.next()) else {
+                continue;
+            };
+            let end = end.min(length);
+            if at < end {
+                (low, high) = (low.min(at), high.max(end));
+                covered.extend(at / BLOCK..=(end - 1) / BLOCK);
+            }
+        }
+        if covered.is_empty() {
+            return;
+        }
+        let frame_of = |at: u64| at.saturating_sub(32) / frame + 1;
+        let words = |at: u64| at >= 32 && (8..24).contains(&((at - 32) % frame));
+        let last = frame_of(high - 1);
+        let (mut changed, mut whole, mut equal) = (0_u64, 0_u64, 0_u64);
+        let (mut sectors, mut sectors_equal) = (0_u64, 0_u64);
+        let mut found = String::new();
+        let size = usize::try_from(BLOCK).unwrap_or(4096);
+        let (mut new, mut old) = (vec![0_u8; size], vec![0_u8; size]);
+        for block in &covered {
+            let from = block * BLOCK;
+            let (got, have) = (live(&mut new, from), durable(&mut old, from));
+            if got == have && new[..got] == old[..have] {
+                continue;
+            }
+            changed += 1;
+            if got < size || have < size {
+                continue;
+            }
+            whole += 1;
+            let differ = |from: u64, new: &[u8], old: &[u8]| {
+                let places = new.iter().zip(old).zip(from..);
+                let mut places = places.filter(|((a, b), _)| a != b).map(|(_, at)| at);
+                let first = places.clone().find(|at| words(*at));
+                (places.all(words), first)
+            };
+            for (index, (a, b)) in new.chunks(512).zip(old.chunks(512)).enumerate() {
+                if a != b {
+                    sectors += 1;
+                    sectors_equal += u64::from(differ(from + 512 * index as u64, a, b).0);
+                }
+            }
+            if let (true, Some(at)) = differ(from, &new, &old) {
+                equal += 1;
+                if equal <= 8 {
+                    let number = frame_of(at);
+                    let mut mark = [0_u8; 8];
+                    let (mut commits, mut own) = (0_u64, (0, 0));
+                    for one in number..=last {
+                        if live(&mut mark, 32 + (one - 1) * frame) == mark.len() {
+                            commits += u64::from(word(&mark, 4) != 0);
+                            if one == number {
+                                own = (word(&mark, 0), word(&mark, 4));
+                            }
+                        }
+                    }
+                    found.push_str(&format!(" {from}:{number}:{}:{}:{commits}", own.0, own.1));
+                }
+            }
+        }
+        let (own, number) = (std::process::id(), EVENTS.load(Ordering::SeqCst));
+        let (first, blocks) = (frame_of(low), covered.len());
+        self.append(
+            "places.log",
+            &format!(
+                "{own}\t{number}\t{name}\t{first}\t{last}\t{blocks}\t{changed}\t{whole}\t{equal}\t{sectors}\t{sectors_equal}\t{}\n",
+                found.trim_start()
+            ),
+        );
+    }
+
     fn flush(&self, fid: u64, fd: c_int) {
         let marks = self.shadow.join(format!("dirty/{fid}"));
         let ranges = fs::read_to_string(&marks).unwrap_or_default();
@@ -443,6 +565,7 @@ impl Config {
         let length = fs::metadata(format!("/proc/self/fd/{fd}"))
             .unwrap_or_else(fatal("read the live length"))
             .len();
+        self.places(fid, fd, &ranges, length);
         let copy = OpenOptions::new()
             .read(true)
             .write(true)
