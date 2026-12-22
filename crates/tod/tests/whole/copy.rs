@@ -31,6 +31,7 @@ const LOOP_HOLD: &str = "TOD_WHOLE_LOOP_HOLD";
 const LOOP_STORES: &str = "TOD_WHOLE_LOOP_STORES";
 const LOOP_STOP: &str = "soak.loops.stop";
 const LOCK_MS: &str = "TOD_WHOLE_LOCK_MS";
+const LOCK_STORE: &str = "TOD_WHOLE_LOCK_STORE";
 const ENGINE_FILE: &str = ".db";
 const STORES: &str = "records,blobs,spool";
 
@@ -299,15 +300,23 @@ pub fn backup_loop(root: &Path) -> i32 {
     i32::from(kept > 0)
 }
 
-/// `lock` takes the record store's write lock with `BEGIN IMMEDIATE` from a connection of its own process,
-/// keeps it for `TOD_WHOLE_LOCK_MS` and releases it with `ROLLBACK`, so the store's rows stay as they were.
-/// It waits up to 60 s for the lock and prints one line with the Unix milliseconds of the ask, the grant and
-/// the release. It returns 3 when the lock was not granted.
+/// `lock` takes one store's write lock with `BEGIN IMMEDIATE` from a connection of its own process, keeps it
+/// for `TOD_WHOLE_LOCK_MS` and releases it with `ROLLBACK`, so the store's rows stay as they were. The store is
+/// the record store, or the one `TOD_WHOLE_LOCK_STORE` names (`records`, `blobs` or `spool`). `lock` targets
+/// the first engine file that `engine_files` returns for that store's directory and waits up to 60 s for its
+/// write lock. On success, `lock` prints request, grant, and release times in Unix milliseconds. Acquisition
+/// failure reports a missing engine file or an error and returns 3; rollback failure reports an error in
+/// place of the release time.
 pub fn lock(root: &Path) -> i32 {
     let lasts = Duration::from_millis(number(LOCK_MS).unwrap_or(1_000) as u64);
-    let records = data_of(root).join(RECORDS).join("store.db");
+    let store = std::env::var(LOCK_STORE).unwrap_or_else(|_| RECORDS.to_owned());
+    let (engine, _) = engine_files(&data_of(root).join(&store));
+    let Some(file) = engine.first() else {
+        println!("lock store={store} no engine file");
+        return 3;
+    };
     let asked = unix_ms();
-    let held = source(&records, Duration::from_secs(60)).and_then(|connection| {
+    let held = source(file, Duration::from_secs(60)).and_then(|connection| {
         connection.execute_batch("BEGIN IMMEDIATE")?;
         Ok(connection)
     });
@@ -316,11 +325,11 @@ pub fn lock(root: &Path) -> i32 {
         Ok(held) => {
             std::thread::sleep(lasts);
             let released = held.execute_batch("ROLLBACK").map(|()| unix_ms());
-            println!("lock asked_ms={asked} granted_ms={granted} released={released:?}");
+            println!("lock asked_ms={asked} granted_ms={granted} released={released:?} store={store}");
             i32::from(released.is_err())
         }
         Err(error) => {
-            println!("lock asked_ms={asked} refused_ms={granted} error={error}");
+            println!("lock asked_ms={asked} refused_ms={granted} error={error} store={store}");
             3
         }
     }
