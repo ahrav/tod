@@ -122,11 +122,11 @@ impl SlotContext {
         &self.shared.world
     }
 
-    pub fn shared_world(&self) -> Arc<World> {
+    pub(crate) fn shared_world(&self) -> Arc<World> {
         Arc::clone(&self.shared.world)
     }
 
-    pub fn ports(&self) -> Ports {
+    pub(crate) fn ports(&self) -> Ports {
         self.filled.ports.clone()
     }
 
@@ -138,7 +138,7 @@ impl SlotContext {
     /// itself, with a commit that is no kernel verb, calls it; each call takes its grant from the engine as a
     /// verb's does, outside every verb mark.
     pub fn store(&self) -> &Arc<dyn RecordStore> {
-        &self.filled.store
+        &self.filled.ports.record_store
     }
 
     /// Marks the start of `verb` with `lease`, hands the kernel to `run` and marks the verb's end. The engine
@@ -194,11 +194,11 @@ impl SlotContext {
         probe.map(|probe| (probe.answer, probe.judged))
     }
 
-    pub fn pass(&self, worker: &mut Worker) -> WorkerPass {
+    pub(crate) fn pass(&self, worker: &mut Worker) -> WorkerPass {
         self.marked(|| worker.pass())
     }
 
-    pub fn marked(&self, run: impl FnOnce() -> WorkerPass) -> WorkerPass {
+    pub(crate) fn marked(&self, run: impl FnOnce() -> WorkerPass) -> WorkerPass {
         let engine = &self.shared.engine;
         engine.pass(self.slot, PassMark::Start);
         let pass = run();
@@ -208,7 +208,7 @@ impl SlotContext {
         pass
     }
 
-    pub fn scans(&self, source: &SourceId, page: PageLimit) {
+    pub(crate) fn scans(&self, source: &SourceId, page: PageLimit) {
         self.shared.engine.scans(self.slot, source, page);
     }
 

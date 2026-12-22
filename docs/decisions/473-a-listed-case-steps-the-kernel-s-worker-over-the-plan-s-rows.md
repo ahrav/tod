@@ -39,6 +39,13 @@ A refilled slot gets a new worker, and the role then tells the engine the worker
 reads a minted id or a scan's order. It counts each pass by its kind, `pass.idle`, `pass.claimed`, `pass.started`,
 `pass.quiet`, `pass.relayed` and `pass.ended`.
 
+**The case.** `scenarios::waits::I6_WORKER` is evidence for invariant 6 and stands behind the three landed cases of
+`sim::i6::`. Its run draws the plan of `I6_CRASH_SHAPE`, mixed rows on two slots with drawn crashes and episode 3, sets
+`worker`, builds the `tasks` scenario of that plan and adds one slot that holds a `Stepper` alone. The table `WITNESSES`
+of `tests/tasks.rs` asks `pass.idle`, `pass.claimed`, `pass.started`, `pass.relayed`, `pass.ended` and `pass.swept` at a
+dev seed of the case, and the same test asks each case of `sim::i6::` for a premise of `i6_c`, which the fence gives
+here. A pass in which the slot dies counts its kind and no `pass.swept`.
+
 **The rest.** The kernel's worker polls without end, so the role rests. It makes no pass where the stamp is the one at
 which it last rested, and none where every planned task is stored, at least one is neither `Done` nor `Cancelled`,
 each such task reads `RowState::Passed` and `World::needs_pump` is false. The kernel grants a passed task again by
@@ -54,7 +61,7 @@ that changes it too.
 
 **The terms.** The planned terms of the liveness bound count the verbs of the planned rows, and a worker that polls
 makes calls that no row explains. The engine keeps a credit of port calls for each phase. `liveness::PER_SEEK`, 16, is
-added at the grant of an intake `Read` between pass marks, whatever the grant, where the hold counts that read.
+added at the grant of the first intake `Read` of a pass, whatever the grant, where the hold counts that read.
 `liveness::PER_WAKE`, 26, is added at an end mark with `started`. The liveness bound gains its phase's credit, and the
 run's cap is 1,200 plus the credits of both phases. Both figures were read on the kernel at `c9a37e36`, whose worker
 is that of the default branch at `e50ddda5`:
@@ -71,23 +78,26 @@ that moves a pass's port calls moves them in its own closed list.
 the slot's own: an applied commit, an applied acknowledgement or a delivery of its port call between pass marks, and
 its role step that acted. The count outside is the run's count of changes less those. An end mark with `slack` rests
 the slot at its pair of the count outside and the phase, and an end mark without it lifts the rest. A pass's first
-intake read counts only where the slot is not rested at the start mark's pair, and each further read counts. The engine
-counts the swept passes as the role does: at an end mark with `slack` it reads `World::sweeps` anew for the source and
-the page that `Engine::scans` told it, 0 where none was told, and counts the slot's slack passes in a row at one pair.
-It leaves the slot's rest as it was while that count is at most the sweeps, and past them it rests the slot and drops
-the count. The test `a_swept_pass_s_seeking_round_counts_until_two_sweeps_are_spent` reads the credit behind six slack
-passes beside one stored event at a page of 1: 16, 32, 48, 64, 80 and 80.
+intake read counts where the slot is not rested at the start mark's pair, and no further read of the same pass counts:
+an empty chunk makes 6 port calls, so a kernel that repeated it inside one pass would gain 16 at each turn and never
+reach a bound. The engine counts the swept passes as the role does. At an end mark with `slack` it reads
+`World::sweeps` anew for the source and the page that `Engine::scans` told it, 0 where none was told, and counts the
+slot's slack passes in a row at one pair. A slot that is not rested stays so while that count is at most the sweeps,
+and past them it rests. A rested slot stays rested at its pair. The test
+`a_swept_pass_s_seeking_round_counts_until_two_sweeps_are_spent` reads the credit behind six slack passes beside one
+stored event at a page of 1: 16, 32, 48, 64, 80 and 80.
 
-The failure text of the liveness bound names the credit as its third term, and the cap's text gives the raised cap.
-Both keep their bytes where no pass was credited.
+Where a pass was credited, the failure text of the liveness bound names the credit as its last term: behind the planned
+figure and the intake cost in a run that plans a task and holds an intake cost, and else behind the rest of the bound as
+the planned figure. The cap's text gives the raised cap. Both keep their bytes where no pass was credited.
 
 **The owner-bound arm of `settled`.** The kernel denies an admitted send to the owner only where
 `tod_core::message::read` of the payload does not give the task's id and scope. The arm reads the live store: behind a
 `Denied(Publish)` of an owner-bound operation it reads the payload from the unwrapped host's blob store by the stored
 row's compartment and payload hash, and the row of the operation's task. It leaves the denial unjudged only where both
 stand and the header does not give that task's id and scope. Every other denial goes to the check against
-`Found::Denied`. Three controls hold the arm: the landed one, whose payload holds no header that reads;
-`a_send_to_the_owner_under_another_task_s_header_is_left_unjudged`; and
+`Found::Denied`. Four controls hold the arm: the landed one, whose payload holds no header that reads;
+`a_send_to_the_owner_under_another_task_s_header_is_left_unjudged` and its twin of another scope; and
 `a_wrong_denial_of_a_matching_send_to_the_owner_fails`.
 
 **The rule on predicates.** A predicate that `Run::judge` runs in the scope that stores the snapshot stands under the
@@ -139,7 +149,7 @@ replaced:
 > engine's core in one lock scope, tests their grounds against the snapshot with the lock released, and puts them
 > back in a second scope, so the engine holds no lock across a predicate.
 
-In the entries of issue 28 the cap of 1,200 and the terms of the bound hold for a run that marks no pass. A run that
+In the entries of issue 28 on the bound the cap of 1,200 and the terms of the bound hold for a run that marks no pass. A run that
 marks passes adds the credit of its phase to the bound and the credits of both phases to the cap. In
 `28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`:
 
@@ -147,6 +157,8 @@ marks passes adds the credit of its phase to the bound and the credits of both p
 > that stands unacknowledged when the faults stop and for each arrival the engine pushes later, six for each time a
 > source starts with or returns to a nonempty backlog, and the six of one empty chunk for a caught-up source whose
 > cursor holds a stored read failure at the stop.
+
+> A taskless run keeps the greater of its planned figure and the intake cost plus one.
 
 > The detail names the two terms where the run plans a task and the intake cost is above zero, and keeps its earlier
 > text elsewhere.
@@ -179,6 +191,49 @@ In `28-what-counts-as-liveness-progress.md`:
 > for its tasks' verbs and holds no call of the pump
 > (`28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`).
 
+> A fault-phase step whose last call is the run's 1,200th ends the run with `liveness-bound` there, whatever the step
+> returns, an error among them: no arrival is pushed, the phase does not change and no liveness role runs behind it.
+
+> Where a nested step or claim makes the run's 1,200th call, the suspended call that ordered it is answered with a
+> crash, so it reaches no adapter, and a failure recorded inside the nested frame, by the oracle or by a role, stays the
+> run's failure (C5 of the liveness draft's second delta round).
+
+In `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-idles.md`:
+
+> The bound is checked between steps and at every port call: a call of the fault phase made once the bound is reached,
+> by the step in flight or a step nested in it, takes the plain answer (`Grant::Proceed`, no clock move, no nested step)
+> and draws nothing from the plan, while the run's count of port calls across both phases stands below the run's cap,
+> `liveness::RUN_BOUND`, 1,200, and the run has not failed.
+
+> Such calls count in the phase's calls, so the report's count of the phase's port calls may pass 600 by what the step
+> in flight made, up to the cap: the call that brings the run's count to 1,200 reaches its adapter, and a call made once
+> the count stands there, the suspended call behind a nested step or claim among them, is answered with a crash, and the
+> run fails with `liveness-bound` (`28-the-two-phases-their-loop-and-the-four-constants-of-the-live.md`, under the run's
+> cap).
+
+The fence and the start of a pass's commit reach three more entries, whose sentences name a verb in flight. In
+`28-the-oracle-after-each-change.md`:
+
+> A `Point::Change` runs the three state functions on the new snapshot (`check_state`, so `i1_b` runs after every
+> acknowledgement); where a stored record or its version differs from the snapshot before, the step functions
+> (`check_step`: `i3_c`, `i3_d`, `i6_h` and `i2_a`, so the operation id rule of ticket 24 holds between every two states
+> the rig checks) and, where the calling slot's own verb in flight is fenced, `i6_c` with that verb's lease.
+
+In `24-the-oracle-s-predicates-and-end-conditions.md`:
+
+> The caller decides which differences belong to a fenced verb; the function judges the one it is given.
+
+`i6_c` now also judges a commit between pass marks that carries a fence guard. In
+`194-the-oracle-judges-invariant-11-by-the-rule-fact-paths.md`:
+
+> At each applied commit under a `bind` mark, each task key among the commit's puts is mapped to the event the mark
+> names; a key already mapped keeps its event.
+
+> Outside a judgment the engine makes one key read through the observer's handle at the end mark of a `dispatch` whose
+> own commit marked its operation.
+
+A pass's commit now maps its task as well, and for it the engine reads each event among the commit's put keys.
+
 **Limits.** The figures of this paragraph come from an independent measurement of the same rules on the default branch
 at `e50ddda5`.
 
@@ -191,7 +246,8 @@ at `e50ddda5`.
 - The case sees neither the open-call walk, since the plan holds no tool call, nor the due page's choice.
 - One claimant steps, so the worker's filter of its kept list has no holder in the rig.
 - The owner-bound arm reads the live store's row. Where a commit replaces an `Intended` operation's payload inside a
-  dispatch, that is not the row the kernel read. No listed case sends to the owner.
+  dispatch, that is not the row the kernel read. The arm reads no state of the operation, so a wrong
+  denial of a settled operation whose header does not match is left unjudged too. No listed case sends to the owner.
 - No test and no line of the control fails a build that counts a passing slot's acted role step as a change outside it.
   Under such a build a slot that passes an idle worker at every step gains credit at every step and reaches no bound.
 
@@ -207,7 +263,8 @@ base wording, and this entry says what it would have said. The doc of `Run::judg
 holds the engine's lock while each `Held` and each `Sought` takes the new snapshot, and a predicate called there reads
 the snapshot alone. The doc of `liveness::RUN_BOUND` keeps its base wording: a run that marks passes adds the credits of
 both phases to the figure. `liveness::PER_SEEK` has none: the port calls of a seeking round with nothing to take. The doc
-of `roles::settled` lost its sentence on the owner-bound arm, which the doc of `misaddressed` and the paragraph "The
-owner-bound arm of `settled`" state. `PER_WAKE`, `PassMark`, `Engine::pass`, `Engine::scans`, `TaskPlan.worker` and the
-types of `roles/worker.rs` have no doc comment either: each was refused once or twice, and the paragraphs "The mark",
-"The role" and "The terms" state them.
+of `roles::settled` keeps its first sentence: the check refused each wording of the owner-bound arm beside it, and the
+line on `Ok(state)` and `OutcomeUnknown` as well, so the doc of `misaddressed` and the paragraph "The owner-bound arm of
+`settled`" state the arm. `PER_WAKE`, `PassMark`, `Engine::pass`, `Engine::scans`, `TaskPlan.worker` and the types of
+`roles/worker.rs` have no doc comment, and the docs of `Core.credit` and `Host` say nothing of the liveness bound and of
+`worker`: each was refused once or twice, and the paragraphs "The mark", "The role" and "The terms" state them.

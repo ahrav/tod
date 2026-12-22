@@ -220,6 +220,7 @@ fn stored_with(ctx: &SlotContext, key: &Key, receipt: &Receipt) -> bool {
 /// order in which it tries the three, one draw below six from the slot's workload stream that is recorded under
 /// `KIND_ROLE_ORDER` as a Lehmer code over the list pump, host, run. The step tries them in that order up to the
 /// first that acts, and tries no further role once the slot is dead.
+/// When `plan.worker` is true, `step_noting` reports `Did::Idle` to `tried` for each pump or run turn it reaches.
 pub struct Slot {
     pump: Pump,
     host: Host,

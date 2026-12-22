@@ -1283,40 +1283,64 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
     assert_eq!(later, None, "a start mark drops the slot's watch");
 }
 
-#[test]
-fn a_send_to_the_owner_under_another_task_s_header_is_left_unjudged() {
-    use tod_core::message::{self, OWNER};
+fn readdressed(
+    ctx: &crate::slot::SlotContext,
+    id: tod_core::records::OperationId,
+    to: fn(&mut tod_core::message::Message<'_>),
+) {
+    use tod_core::message;
     use tod_core::ports::record_store::Record;
-    use tod_core::records::{DestinationId, TaskId};
+    let blobs = ctx.world().host().ports().blob_store;
+    host_put(ctx, &Key::Operation(id), |row| {
+        let Record::Operation(operation) = row else {
+            panic!("an operation under its key: {row:?}");
+        };
+        let home = operation.compartment;
+        let stored = blobs.get(home, &operation.payload_hash).expect("a read");
+        let stored = stored.expect("the request's payload");
+        let own = message::read(&stored).expect("the kernel's header");
+        let mut moved = own.clone();
+        to(&mut moved);
+        assert_ne!(moved, own, "another task or scope");
+        let bytes = message::envelope(moved.task, moved.scope, &moved.label, moved.body);
+        operation.payload_hash = blobs.put(home, &bytes).expect("the blob is stored");
+    });
+}
+
+fn left_unjudged(
+    edit: fn(&crate::slot::SlotContext, &tod_core::verbs::Lease, tod_core::records::OperationId),
+) {
+    use tod_core::{message::OWNER, records::DestinationId};
     use tod_kernel::{DenialKind, KernelError};
     let owner = DestinationId::new(OWNER).expect("the owner's destination");
-    let (report, seen) = dispatched_behind(
-        owner,
-        |ctx, lease, id| {
-            let blobs = ctx.world().host().ports().blob_store;
-            host_put(ctx, &Key::Operation(id), |row| {
-                let Record::Operation(operation) = row else {
-                    panic!("an operation under its key: {row:?}");
-                };
-                let home = operation.compartment;
-                let stored = blobs.get(home, &operation.payload_hash).expect("a read");
-                let stored = stored.expect("the request's payload");
-                let own = message::read(&stored).expect("the kernel's header");
-                let other = TaskId::mint(crate::engine::STORE_START, 7).expect("an id");
-                assert_eq!(own.task, lease.task);
-                assert_ne!(own.task, other);
-                let moved = message::envelope(other, own.scope, &own.label, own.body);
-                operation.payload_hash = blobs.put(home, &moved).expect("the blob is stored");
-            });
-        },
-        |kernel, lease, id| kernel.dispatch(lease, id),
-    );
+    let (report, seen) =
+        dispatched_behind(owner, edit, |kernel, lease, id| kernel.dispatch(lease, id));
     passed(&report);
     let (answer, watched, judged, later) = seen.expect("the role dispatched");
     assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
     assert_eq!(watched, Some(None));
     assert_eq!(judged, Ok(()));
     assert_eq!(later, None, "a start mark drops the slot's watch");
+}
+
+#[test]
+fn a_send_to_the_owner_under_another_task_s_header_is_left_unjudged() {
+    left_unjudged(|ctx, _, id| {
+        readdressed(ctx, id, |header| {
+            let other = tod_core::records::TaskId::mint(crate::engine::STORE_START, 7);
+            header.task = other.expect("an id");
+        });
+    });
+}
+
+#[test]
+fn a_send_to_the_owner_under_another_scope_s_header_is_left_unjudged() {
+    left_unjudged(|ctx, _, id| {
+        readdressed(ctx, id, |header| {
+            let other = tod_core::records::ScopeId::mint(crate::engine::STORE_START, 7);
+            header.scope = other.expect("an id");
+        });
+    });
 }
 
 #[test]

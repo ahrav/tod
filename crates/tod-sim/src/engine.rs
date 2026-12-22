@@ -169,13 +169,11 @@ type Pair = (u64, Phase);
 
 #[derive(Default)]
 struct Passes {
-    open: bool,
-    counts: bool,
+    counts: Option<bool>,
     /// Subtracting `own` from `core.changes` keeps the change component of `at` stable when both counters advance
     /// together.
     own: u64,
-    rested: Option<Pair>,
-    slack: Option<(Pair, usize)>,
+    slack: Option<(Pair, Option<usize>)>,
     scans: Option<(SourceId, PageLimit)>,
 }
 
@@ -1211,8 +1209,9 @@ impl Run {
         }
         let acked = positions.first().map_or(0, |(_, acked)| *acked);
         if call.method == Method::Read
-            && let Some(passes) = core.passes.get_mut(&slot).filter(|passes| passes.open)
-            && std::mem::replace(&mut passes.counts, true)
+            && let Some(passes) = core.passes.get_mut(&slot)
+            && let Some(counts) = &mut passes.counts
+            && std::mem::take(counts)
         {
             core.credited(PER_SEEK);
         }
@@ -1567,29 +1566,29 @@ impl Engine for Run {
         self.core().passes.entry(slot).or_default().scans = Some((source.clone(), page));
     }
 
-    /// When a slack end at `at` pushes `row` above `sweeps`, the next start at that pair sets `passes.counts` to
-    /// `false`.
+    /// When a slack end at `at` pushes `nth` above `sweeps`, the next start at that pair sets `passes.counts` to
+    /// `Some(false)`.
     fn pass(&self, slot: SlotId, mark: PassMark) {
         let slack = matches!(mark, PassMark::End { slack: true, .. });
         let scans = self.core().passes.get(&slot).and_then(|p| p.scans.clone());
-        let sweeps = scans.filter(|_| slack);
-        let sweeps = sweeps.map_or(0, |(source, page)| self.world.sweeps(&source, page));
+        let sweeps = scans
+            .filter(|_| slack)
+            .map_or(0, |(source, page)| self.world.sweeps(&source, page));
         let core = &mut *self.core();
         let passes = core.passes.entry(slot).or_default();
         let at = (core.changes.wrapping_sub(passes.own), core.phase);
-        passes.open = mark == PassMark::Start;
+        let earlier = passes.slack.filter(|(pair, _)| *pair == at);
+        let rested = earlier == Some((at, None));
+        passes.counts = (mark == PassMark::Start).then_some(!rested);
         match mark {
-            PassMark::Start => passes.counts = passes.rested != Some(at),
+            PassMark::Start => {}
             PassMark::End { slack: true, .. } => {
-                let earlier = passes.slack.filter(|(pair, _)| *pair == at);
-                let row = 1 + earlier.map_or(0, |(_, row)| row);
-                passes.slack = (row <= sweeps).then_some((at, row));
-                if row > sweeps {
-                    passes.rested = Some(at);
-                }
+                let nth = 1 + earlier.and_then(|(_, nth)| nth).unwrap_or(0);
+                let swept = !rested && nth <= sweeps;
+                passes.slack = Some((at, swept.then_some(nth)));
             }
             PassMark::End { started, .. } => {
-                (passes.rested, passes.slack) = (None, None);
+                passes.slack = None;
                 if started {
                     core.credited(PER_WAKE);
                 }
@@ -1808,7 +1807,7 @@ impl Engine for Run {
                 applied && flight.is_some_and(|f| !f.has_applied),
                 std::mem::take(&mut core.ahead[at]),
                 core.workers[at],
-                core.passes.get(&slot).is_some_and(|passes| passes.open),
+                core.passes.get(&slot).is_some_and(|p| p.counts.is_some()),
             )
         };
         let starts = if passing && applied {
