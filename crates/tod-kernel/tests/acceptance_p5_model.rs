@@ -3273,6 +3273,40 @@ mod acceptance {
                 assert_eq!(spend_of(rig, taken.scope).unwrap(), row, "{rule}");
                 assert!(taken.stand_in().calls().is_empty(), "no turn sent");
             }
+            let input = Key::TraceEntry(run_entry_id(taken.run, TraceLabel::Input, 3));
+            for (name, held) in [("a quote over the cap", false), ("a held id", true)] {
+                let mut version = p5::scope_of(rig, taken.scope).1;
+                if held {
+                    version = set_cap(rig, &taken.observer, taken.scope, ROOMY);
+                    let dying = taken.handle();
+                    let records = dying.records();
+                    records.kill_after(records.commits() + 1);
+                    let answer = dying.call(&taken, &lease, &first_append);
+                    let rule = "a first turn died behind its reservation";
+                    assert!(records.killed(), "{name}: {rule}: {answer:?}");
+                }
+                let note = budget_note(rig, taken.scope, version);
+                let row = spend_of(rig, taken.scope).unwrap();
+                let seen = || {
+                    let tried = store.commit_attempts().len();
+                    let sent = taken.stand_in().calls().len();
+                    (handle.draws.drawn(), tried, handle.blobs.puts().len(), sent)
+                };
+                let (before, faults) = (seen(), store.ran().read_faults);
+                let (armed, key) = (handle.worker.store.clone(), input.clone());
+                store.before_get(Key::Spend(taken.scope), move || {
+                    armed.inner().fail_get_of(key, PortErrorKind::Unavailable);
+                });
+                let answer = handle.call(&taken, &lease, &second_append);
+                let rule = "the reservation's failed read of its input is answered as unavailable";
+                assert_eq!(answer, Err(KernelError::Unavailable), "{name}: {rule}");
+                assert_eq!(store.ran().read_faults, faults + 1, "{name}: {rule}");
+                let rule = "the turn mints no id, tries no commit, puts no blob and sends nothing";
+                assert_eq!(seen(), before, "{name}: {rule}");
+                let rule = "the spend row stands and no alert is noted";
+                assert_eq!(spend_of(rig, taken.scope).unwrap(), row, "{name}: {rule}");
+                assert_eq!(rig.observer().get(&note), Ok(None), "{name}: {rule}");
+            }
         }
 
         #[test]

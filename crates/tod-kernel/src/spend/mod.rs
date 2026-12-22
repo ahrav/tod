@@ -52,7 +52,7 @@ impl Kernel {
     /// `Spend::admit`, `reserve_placed` checks any supplied `input` for an existing `TraceEntry`, and an
     /// existing entry is `Contended` before any write. It returns the scope whose spend row took the hold.
     /// The spend put and the budget note's put each carry an `Expect::Absent` check of the supplied `input`
-    /// entry's key.
+    /// entry's key. The returned hold is the one the commit put.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
@@ -60,7 +60,7 @@ impl Kernel {
         amount: Cost,
         quoted: Option<(ScopeId, CompartmentId)>,
         input: Option<TraceId>,
-    ) -> Result<ScopeId, KernelError> {
+    ) -> Result<(ScopeId, Hold), KernelError> {
         self.attempt(|| {
             let task_key = Key::Task(lease.task);
             let held = self.fetch::<Task>(task_key.clone())?;
@@ -111,7 +111,8 @@ impl Kernel {
                 let current = self.fetch::<Task>(task_key.clone())?;
                 Ok(current.1 == vt || self.reservation_scope(lease, current)? == scope_id)
             };
-            let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
+            let hold = Hold::new(correlation, amount, now);
+            let refusal = match row.admit(scope.budget.cap(), hold.clone()) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
                     // The put takes one store version of the row, and each hold's settle takes one more.
@@ -125,7 +126,7 @@ impl Kernel {
                             return Ok(Plan::Retry);
                         }
                         let put = fenced.put(Record::Spend(grown), expect);
-                        return Ok(Plan::Commit(put, Ok(scope_id)));
+                        return Ok(Plan::Commit(put, Ok((scope_id, hold))));
                     }
                     KernelError::OutOfRange
                 }
@@ -181,20 +182,22 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
-        self.settle_applied(scope, correlation, charge, None)
+        self.settle_applied(scope, correlation, charge, None, None)
             .map(|_| ())
     }
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
     /// matching hold is missing. With `fence`, the commit also carries that lease's fence, and a row that repeats
     /// a `correlation` value among its holds causes settlement to return `KernelError::Contended` before any
-    /// write.
+    /// write. With `own`, a first hold under `correlation` that differs from `own` in its amount or its time counts
+    /// as missing.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
         correlation: CorrelationId,
         charge: Cost,
         fence: Option<&Lease>,
+        own: Option<&Hold>,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
@@ -202,6 +205,11 @@ impl Kernel {
             };
             if fence.is_some() && repeats_an_id(&row.holds) {
                 return Err(KernelError::Contended);
+            }
+            let mut holds = row.holds.iter();
+            let first = holds.find(|held| held.correlation == correlation);
+            if own.is_some() && own != first {
+                return Ok(Plan::Done(false));
             }
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
