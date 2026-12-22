@@ -25,6 +25,12 @@ is the act of the operator who reads the line. A unit that restarts the service 
 handle holds no fault, so the start puts the manifest and commits its record again on the same root. The loop's own exit on a blob fault leaves the same restart. No mark in the
 root holds the next start back. Such a hold would cover both exits and is no part of this ticket.
 
+The case `a_failed_put_ends_the_start_and_the_next_start_on_the_same_root_stores_both_connections` of
+`crates/tod/tests/serve_failed_write.rs` pins this conduct as it stands: a restart on the same root repeats the put and
+the commit. The decision panel settles the conduct ahead of the first deployment, and a later ticket that changes it
+moves this case by name. The case sets a file size limit and rewrites the compartment's file at 65,536-byte pages. At the
+store's 512-byte pages the puts of both manifests fit under the least limit that leaves room for an index file.
+
 ## No start compares a stored connection with the listed value
 
 The writer decides by the presence of a key, and this ticket adds no comparison. The first deployment's head makes its
