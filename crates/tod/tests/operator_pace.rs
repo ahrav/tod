@@ -16354,7 +16354,26 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             sent.iter().filter_map(owed).collect()
         };
         let (mut answers, from) = (BTreeMap::<String, u64>::new(), Instant::now());
-        for id in &owed {
+        let repeat_each = knob("TOD_REDEPLOY_REPEAT_EACH_MS", 0);
+        let repeats_from = now_ms();
+        let check_line = || {
+            format!(
+                "the check 16 s behind the unit's start on the way back: the health file {}; the \
+                 unit {}",
+                health_of(root),
+                state_of(&unit_c.show())
+            )
+        };
+        let mut checked = false;
+        for (nth, id) in owed.iter().enumerate() {
+            let due = repeats_from + nth as u64 * repeat_each;
+            while repeat_each > 0 && now_ms() < due {
+                if !checked && now_ms() >= unit_c_at + 16_000 {
+                    say(check_line());
+                    checked = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let request = post("/v1/intake", &event(id));
             let mut said = String::new();
             for _ in 0..50 {
@@ -16370,18 +16389,16 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             *answers.entry(said).or_default() += 1;
         }
         say(format!(
-            "the sender repeated the {} keys answered 202 behind the copy: answers {answers:?} in \
-             {} ms; the document: {}",
+            "the sender repeated the {} keys answered 202 behind the copy, one each {repeat_each} \
+             ms: answers {answers:?} in {} ms; the document: {}",
             owed.len(),
             from.elapsed().as_millis(),
             document_line(&side)
         ));
-        wait_until(unit_c_at + 16_000);
-        say(format!(
-            "the check 16 s behind the unit's start on the way back: the health file {}; the unit {}",
-            health_of(root),
-            state_of(&unit_c.show())
-        ));
+        if !checked {
+            wait_until(unit_c_at + 16_000);
+            say(check_line());
+        }
         wait_until(unit_c_at + back_s * 1_000);
         halt.store(true, Ordering::SeqCst);
         let fed = sender.join().expect("the sender ends");
