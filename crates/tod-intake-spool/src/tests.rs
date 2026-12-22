@@ -6163,6 +6163,16 @@ pub(super) mod recorded {
     thread_local! {
         pub(crate) static FAULT: std::cell::Cell<Option<(&'static str, u64, i32)>> =
             const { std::cell::Cell::new(None) };
+        pub(crate) static CHANGE: std::cell::Cell<Option<(u64, Change)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// `CHANGE` arms the read at its offset: `Flip(at)` flips the low bit of byte `at` of the bytes read, and
+    /// `End` reads 16 bytes of a read longer than 16 bytes and answers `UnexpectedEof`.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Change {
+        Flip(usize),
+        End,
     }
 
     fn fault(call: &'static str, offset: u64) -> std::io::Result<()> {
@@ -6183,7 +6193,19 @@ pub(super) mod recorded {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             let call = super::lock_at("read");
             fault("read", offset)?;
+            let change = CHANGE.get().filter(|armed| armed.0 == offset);
+            if let Some((_, Change::End)) = change
+                && buf.len() > 16
+            {
+                std::os::unix::fs::FileExt::read_exact_at(self, &mut buf[..16], offset)?;
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
+            if let Some((_, Change::Flip(at))) = change
+                && let Some(byte) = buf.get_mut(at)
+            {
+                *byte ^= 1;
+            }
             super::note((call, offset, buf.len()));
             Ok(())
         }
@@ -10476,6 +10498,42 @@ fn a_first_open_of_a_file_in_the_rollback_journal_mode_runs_no_step() {
 }
 
 #[test]
+fn a_first_open_of_a_rollback_mode_file_beside_a_log_whose_header_fails_its_checksum_is_refused_each_time()
+ {
+    let mut case = case("rollback-changed-log");
+    let (dir, created) = spool(&mut case);
+    created
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    drop(created);
+    let switched = other(&dir, Duration::ZERO);
+    let mode: String = switched
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("leave the log's mode");
+    assert_eq!(mode, "delete", "the file takes the rollback journal mode");
+    drop(switched);
+    let log = log_of(&dir);
+    assert!(super::absent(&log), "no log stands");
+    std::fs::write(&log, [7; 4096]).expect("make a log of 4,096 bytes of 7");
+    std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("set 0600");
+    let before = files(&dir);
+    assert_eq!(
+        (&before.0[18..20], &before.1[..]),
+        (&[1, 1][..], &[7; 4096][..]),
+        "a rollback-mode header beside the made log"
+    );
+    for open in ["the first open", "the second open"] {
+        assert_eq!(
+            (IntakeSpool::open(&dir).map(drop), files(&dir)),
+            (Err(REFUSAL), before.clone()),
+            "{open}: the refusal at the comparison, and the spool file and the log keep their bytes"
+        );
+    }
+    case.remove();
+}
+
+#[test]
 fn an_open_under_the_shared_lock_syncs_no_log_that_its_step_finds_empty() {
     let mut case = case("shared-emptied");
     let (dir, _) = two_commits(&mut case, false);
@@ -10816,9 +10874,17 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
         let leg = format!("shared {shared}, a log of {length} bytes");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take(), positioned()),
-            (1, vec![("directory", length), ("log", 0)], vec![]),
-            "{leg}: the checkpoint statement, the directory's sync and the emptied log's, and no positioned call of \
-             the log"
+            (
+                1,
+                vec![("directory", length), ("log", 0)],
+                if length < 32 {
+                    vec![]
+                } else {
+                    vec![("read", 0, 32)]
+                }
+            ),
+            "{leg}: the checkpoint statement, the directory's sync and the emptied log's, and of the log the header's \
+             read alone where the log holds 32 bytes"
         );
         assert_eq!(log_length(&dir), 0, "{leg}: the open emptied the log");
         assert_eq!(
@@ -12672,12 +12738,16 @@ fn a_first_open_refuses_an_index_whose_name_is_gone_at_the_step_and_the_next_ope
 }
 
 #[test]
-fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_count_of_0() {
+fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_alone_at_a_count_of_0()
+ {
     let mut case = case("index-copies");
     let file = case.database(case.path().join("made.db"));
     std::fs::write(&file, b"made").expect("write the made file");
     let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
-    std::fs::write(&log, vec![5; 32 + 4_120]).expect("write a log of one frame");
+    let mut planted = vec![5; 32 + 4_120];
+    planted[24..28].fill(0x3c);
+    planted[28..32].fill(0x64);
+    std::fs::write(&log, &planted).expect("write a log of one frame");
     let share = super::Share::take(&file).expect("a share of the made file");
     let descriptor = File::options().read(true).write(true).open(&log);
     let descriptor = descriptor.expect("open the log");
@@ -12771,6 +12841,11 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
         header[96..100].copy_from_slice(&copied.to_ne_bytes());
         std::fs::write(&index, &header).expect("write the made index");
         drop(positioned());
+        let read = if answer.is_ok() {
+            vec![("read", 0, 32)]
+        } else {
+            vec![]
+        };
         assert_eq!(
             (
                 super::compare(Some(&share), &file, &descriptor, 4_120, &sync),
@@ -12778,8 +12853,9 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
                 positioned(),
                 std::fs::read(&log).expect("read the log")
             ),
-            (answer, 0, vec![], vec![5; 32 + 4_120]),
-            "{leg}: the answer, with no sync, no positioned call of the log and the log's bytes unchanged"
+            (answer, 0, read, planted.clone()),
+            "{leg}: the answer, with no sync, the header's read alone of the log where the comparison passes and the \
+             log's bytes unchanged"
         );
     }
     let equal = [made(0), made(0), vec![0; 40]].concat();
@@ -12805,9 +12881,90 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
             syncs.replace(0),
             positioned()
         ),
-        (Ok(()), 0, vec![]),
+        (Ok(()), 0, vec![("read", 0, 32)]),
         "a new file at the index's name answers by its own header, where the held descriptor reads copies that differ"
     );
+    drop((descriptor, share));
+    case.remove();
+}
+
+#[test]
+fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_it_fails_its_checksum()
+ {
+    let mut case = case("header-sum-0");
+    let file = case.database(case.path().join("made.db"));
+    std::fs::write(&file, b"made").expect("write the made file");
+    let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
+    let equal = [made(0), made(0), vec![0; 40]].concat();
+    std::fs::write(&index, &equal).expect("write the made index");
+    let mut planted = vec![5; 32 + 4_120];
+    planted[24..28].fill(0x3c);
+    planted[28..32].fill(0x64);
+    let mut changed = planted.clone();
+    changed[24] ^= 1;
+    let mut zeroed = planted.clone();
+    zeroed[24..32].fill(0);
+    std::fs::write(&log, &planted).expect("write a log of one frame");
+    let share = super::Share::take(&file).expect("a share of the made file");
+    let descriptor = File::options().read(true).write(true).open(&log);
+    let descriptor = descriptor.expect("open the log");
+    let syncs = std::cell::Cell::new(0);
+    let sync = |handle: &File| {
+        syncs.set(syncs.get() + 1);
+        handle.sync_all()
+    };
+    let failed = |code| {
+        Err(OpenError::Failed {
+            step: "sync the spool's log",
+            code,
+        })
+    };
+    for (fault, change, answer, leg) in [
+        (Some(("read", 0, 5)), None, failed(5), "a refused read"),
+        (
+            None,
+            Some((0, recorded::Change::End)),
+            failed(0),
+            "a read that ends behind 16 bytes",
+        ),
+    ] {
+        recorded::FAULT.set(fault);
+        recorded::CHANGE.set(change);
+        drop(positioned());
+        let compared = super::compare(Some(&share), &file, &descriptor, 4_120, &sync);
+        recorded::FAULT.set(None);
+        recorded::CHANGE.set(None);
+        assert_eq!(
+            (
+                compared,
+                syncs.replace(0),
+                positioned(),
+                std::fs::read(&log).expect("read the log")
+            ),
+            (answer, 0, vec![], planted.clone()),
+            "{leg} at a count of 0: the system's error, with no sync, no completed call on the log and the log's \
+             bytes unchanged"
+        );
+    }
+    for (bytes, answer, leg) in [
+        (planted, Ok(()), "a whole header"),
+        (changed, Err(REFUSAL), "byte 24 changed"),
+        (zeroed, Err(REFUSAL), "a stored checksum of zeros"),
+    ] {
+        std::fs::write(&log, &bytes).expect("write the log");
+        drop(positioned());
+        assert_eq!(
+            (
+                super::compare(Some(&share), &file, &descriptor, 4_120, &sync),
+                syncs.replace(0),
+                positioned(),
+                std::fs::read(&log).expect("read the log")
+            ),
+            (answer, 0, vec![("read", 0, 32)], bytes),
+            "{leg} at a count of 0: the answer, with no sync, the header's read alone of the log and the log's bytes \
+             unchanged"
+        );
+    }
     drop((descriptor, share));
     case.remove();
 }
@@ -12893,8 +13050,7 @@ fn a_first_open_refuses_a_copied_count_above_the_admitted_count() {
 }
 
 #[test]
-fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_nothing_of_the_log()
-{
+fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_reads_the_header_alone() {
     use std::os::unix::fs::FileExt;
     use std::sync::Mutex;
     let mut case = case("restarted-index");
@@ -12937,13 +13093,102 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_
         (
             vec![("BEGIN", 0), ("ROLLBACK", 0), ("checkpoint", 0), ("log", 0)],
             0,
-            vec![]
+            vec![("read", 0, 32)]
         ),
-        "no sync of the log under the write lock and no positioned call of the log; the checkpoint empties the log"
+        "no sync of the log under the write lock and the header's read alone of the log; the checkpoint empties the log"
     );
     let read = [arrival("first"), arrival("a"), arrival("b")];
     assert_eq!(producer_reads(&handle), read, "the handle's deliveries");
     drop((handle, holder, index));
+    case.remove();
+}
+
+#[test]
+fn a_first_open_refuses_a_log_header_read_with_a_changed_checksum_and_writes_nothing() {
+    for byte in [24, 31] {
+        let mut case = case("changed-read");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        recorded::CHANGE.set(Some((0, recorded::Change::Flip(byte))));
+        let open = stepped(&dir, false, || {}, |_| {});
+        recorded::CHANGE.set(None);
+        let leg = format!("byte {byte} of the header read");
+        assert_eq!(
+            positioned(),
+            [("read", 0, 32)],
+            "{leg}: the step reads the header alone"
+        );
+        let read = [arrival("first"), arrival("a"), arrival("b")];
+        refused_open(&dir, open, (&before.0, &before.1), &read, &leg);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_first_open_at_a_count_of_0_refuses_a_log_header_that_fails_its_checksum_and_answers_a_failed_read()
+ {
+    let mut case = case("changed-header");
+    let (dir, _) = two_commits(&mut case, false);
+    let old = files(&dir).1;
+    let mut changed = old[..32].to_vec();
+    changed[24] ^= 1;
+    overwrite(&log_of(&dir), &changed);
+    let before = files(&dir);
+    let failed = |code| OpenError::Failed {
+        step: "sync the spool's log",
+        code,
+    };
+    let end = Some((0, recorded::Change::End));
+    for (leg, fault, change, answer, calls) in [
+        (
+            "the header's read",
+            None,
+            None,
+            REFUSAL,
+            vec![("read", 0, 32)],
+        ),
+        (
+            "a refused read",
+            Some(("read", 0, 5)),
+            None,
+            failed(5),
+            vec![],
+        ),
+        (
+            "a read that ends behind 16 bytes",
+            None,
+            end,
+            failed(0),
+            vec![],
+        ),
+    ] {
+        recorded::FAULT.set(fault);
+        recorded::CHANGE.set(change);
+        let open = stepped(&dir, false, || {}, |_| {});
+        recorded::FAULT.set(None);
+        recorded::CHANGE.set(None);
+        assert_eq!(
+            (open.opened.map(drop), open.record, positioned()),
+            (Err(answer), vec![("BEGIN", 0), ("ROLLBACK", 0)], calls),
+            "{leg}: the answer, BEGIN and ROLLBACK alone from the step's BEGIN on, and the positioned calls of the log"
+        );
+        assert_eq!(
+            files(&dir),
+            before,
+            "{leg}: the spool file and the log keep their bytes"
+        );
+    }
+    overwrite(&log_of(&dir), &old[..32]);
+    let length = log_length(&dir);
+    let open = stepped(&dir, false, || {}, |_| {});
+    let read = [arrival("first"), arrival("a"), arrival("b")];
+    drop(passed_open(
+        &dir,
+        open,
+        length,
+        &read,
+        "the header written back",
+    ));
     case.remove();
 }
 
