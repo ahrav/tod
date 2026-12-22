@@ -14477,6 +14477,7 @@ struct Pair {
     page_step: Option<Step>,
     leaf_step: Option<Step>,
     prefix: bool,
+    as_of: Option<usize>,
 }
 
 /// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
@@ -15073,6 +15074,32 @@ fn pair_plain(main: &Path, under: &Path) -> Pair {
     for (number, at) in &order {
         images.entry(*number).or_default().push(*at);
     }
+    let mut held_as: BTreeMap<u32, usize> = BTreeMap::new();
+    for (number, ats) in &images {
+        if let Some(laid) = reads(*number) {
+            let as_one = ats
+                .iter()
+                .rev()
+                .find(|at| laid[..] == log[**at..**at + size]);
+            if let Some(at) = as_one {
+                held_as.insert(*number, *at);
+            }
+        }
+    }
+    for (nth, (_, at)) in order.iter().enumerate() {
+        if big_word(&log, *at - 20) == 0 {
+            continue;
+        }
+        let named = images.iter().filter(|(_, ats)| ats[0] <= *at);
+        let mut as_of = named.map(|(number, ats)| {
+            let newest = ats.iter().rev().find(|image| **image <= *at);
+            newest.is_some() && held_as.get(number) == newest
+        });
+        let run = as_of.by_ref().take_while(|held| *held).count();
+        if run > 0 && !as_of.any(|held| held) {
+            pair.as_of = Some(nth + 1);
+        }
+    }
     let mut tail: Vec<(u32, usize, bool)> = Vec::new();
     let mut before: Option<Vec<u8>> = None;
     let mut at = 32 + order.len() * frame;
@@ -15170,7 +15197,8 @@ impl Pair {
              tail_frames={} tail_pages_in_main={} tail_pages_as_neither={} step_read={:?} \
              page_step_read={:?} plain_read_us={} state={} => \
              size={size} cover={cover} counter={counter} index={index} tail={tail} step={step} \
-             page_step={} leaf_step_read={:?} fourth_by_engine={} fourth_by_images={}",
+             page_step={} leaf_step_read={:?} fourth_by_engine={} fourth_by_images={} \
+             held_as_of_a_commit_at_frames={:?} fourth_as_of_a_commit_by_images={}",
             self.name,
             self.page,
             self.main_pages,
@@ -15198,7 +15226,9 @@ impl Pair {
             self.page_step_odd(),
             self.leaf_step,
             self.fourth(self.page_step.as_ref()),
-            self.fourth(self.leaf_step.as_ref())
+            self.fourth(self.leaf_step.as_ref()),
+            self.as_of,
+            self.fourth_as_of(self.leaf_step.as_ref())
         )
     }
 
@@ -15210,6 +15240,16 @@ impl Pair {
             Some(_) if self.same == 0 => "refused-with-no-last-image-held",
             Some(_) if self.prefix => "passed-by-the-page-order-rule",
             Some(_) => "refused-by-the-page-order-rule",
+        }
+    }
+
+    fn fourth_as_of(&self, step: Option<&Step>) -> &'static str {
+        match step {
+            None => "not-read",
+            Some(step) if step.odd > 0 => "refused-by-its-verdict",
+            Some(step) if step.ended.is_none() && step.behind == 0 => "passed-by-its-verdict",
+            Some(_) if self.as_of.is_some() => "passed-as-of-one-commit",
+            Some(_) => "refused-as-of-no-commit",
         }
     }
 
@@ -15348,6 +15388,22 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             let process = start(root, &side);
             let kind = ["term", "kill", "pass"][usize::try_from(nth % 3).expect("a kind")];
             let from = Instant::now();
+            let reader_ms = knob("TOD_TELL_READER_MS", 0);
+            let reader = (kind == "pass" && reader_ms > 0).then(|| {
+                std::thread::sleep(Duration::from_millis(reader_ms));
+                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+                let path = data(root).join("records/store.db");
+                let held = rusqlite::Connection::open_with_flags(path, flags).and_then(|other| {
+                    other.execute_batch("BEGIN")?;
+                    let _: i64 =
+                        other.query_row("SELECT count(*) FROM meta", [], |row| row.get(0))?;
+                    Ok(other)
+                });
+                *said
+                    .entry(format!("a reader beside the service held={}", held.is_ok()))
+                    .or_default() += 1;
+                held.ok()
+            });
             if kind == "pass" {
                 let aim = (1_000 - draw(4)) * frame;
                 let grown = || fs::metadata(&record_log).map_or(0, |meta| meta.len()) >= aim;
@@ -15364,6 +15420,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             } else {
                 ended_by_kill(process);
             }
+            drop(reader);
             let pairs = pairs_under(&data(root));
             let all_us = pairs.iter().map(|pair| pair.plain_us).sum::<u128>();
             read_us.push(u64::try_from(all_us).unwrap_or(u64::MAX));
@@ -15426,13 +15483,18 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     leaf_us.push(u64::try_from(leaf.us).unwrap_or(u64::MAX));
                     let by_engine = pair.fourth(pair.page_step.as_ref());
                     let by_images = pair.fourth(Some(leaf));
+                    let as_of = pair.fourth_as_of(Some(leaf));
                     let state = pair.state();
                     *fourth
                         .entry(format!(
-                            "{kind} {state} engine={by_engine} images={by_images}"
+                            "{kind} {state} engine={by_engine} images={by_images} \
+                             as_of_a_commit={as_of}"
                         ))
                         .or_default() += 1;
-                    if by_engine.starts_with("refused") || by_images.starts_with("refused") {
+                    if by_engine.starts_with("refused")
+                        || by_images.starts_with("refused")
+                        || as_of.starts_with("refused")
+                    {
                         fourth_refused
                             .push(format!("stop {nth} {kind} at {ran} ms: {}", pair.line()));
                     }
@@ -15788,6 +15850,31 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         laid(&entry, "file");
         fs::rename(data(root), &retired).expect("data is moved away");
         let laying: Vec<bool> = lines.iter().map(|line| shell(line)).collect();
+        if std::env::var_os("TOD_LIVES_PATCH_LOWEST").is_some() {
+            use std::os::unix::fs::FileExt;
+
+            let main = data(root).join("records/store.db");
+            let log = fs::read(format!("{}-wal", main.display())).unwrap_or_default();
+            let (order, _, _) = committed(&log, 4_096);
+            let lowest = order.iter().map(|(number, _)| *number).min();
+            let image = order
+                .iter()
+                .rev()
+                .find(|(number, _)| Some(*number) == lowest);
+            let written = image.map(|(number, at)| {
+                let file = fs::OpenOptions::new().write(true).open(&main);
+                let to = (u64::from(*number) - 1) * 4_096;
+                file.and_then(|file| file.write_all_at(&log[*at..*at + 4_096], to))
+                    .is_ok()
+            });
+            let mut pages: Vec<u32> = order.iter().map(|(number, _)| *number).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            println!(
+                "{label}: row {nth}: the log names the pages {pages:?}; the laid main file's page \
+                 {lowest:?} overwritten with the log's last image of it: {written:?}"
+            );
+        }
         if std::env::var_os("TOD_LIVES_DROP_INDEX").is_some() {
             let index = data(root).join("records/store.db-shm");
             println!(
