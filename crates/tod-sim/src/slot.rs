@@ -118,17 +118,25 @@ impl SlotContext {
         self.filled.ports.clone()
     }
 
-    pub fn pass(&mut self, due: Vec<CorrelationId>, worker: &mut Worker) -> WorkerPass {
-        self.marked(due, |_| worker.pass())
+    pub fn pass(
+        &mut self,
+        due: Vec<CorrelationId>,
+        lease: Option<(TaskId, FencingToken)>,
+        kept: Vec<(TaskId, FencingToken)>,
+        worker: &mut Worker,
+    ) -> WorkerPass {
+        self.marked(due, lease, kept, |_| worker.pass())
     }
 
     pub(crate) fn marked(
         &mut self,
         due: Vec<CorrelationId>,
+        lease: Option<(TaskId, FencingToken)>,
+        kept: Vec<(TaskId, FencingToken)>,
         pass: impl FnOnce(&mut Self) -> WorkerPass,
     ) -> WorkerPass {
         let engine = Arc::clone(&self.shared.engine);
-        engine.pass(self.slot, PassMark::Start(due));
+        engine.pass(self.slot, PassMark::Start(due, lease, kept));
         let pass = pass(self);
         let started = pass.did == PassKind::Started;
         let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);

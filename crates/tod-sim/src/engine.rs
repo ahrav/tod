@@ -26,7 +26,7 @@ use tod_core::records::{
     CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
     SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_core::verbs::{IntakeHealth, LEASE_TERM_MS, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
@@ -53,6 +53,8 @@ pub const KIND_LIVENESS_CLOCK: u16 = 0x0302;
 
 pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
+pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
+pub const RENEW_FROM_MS: u64 = LEASE_TERM_MS / 4 * 3;
 
 pub mod witness;
 
@@ -195,6 +197,19 @@ struct Passing {
     failed_read: bool,
     fresh: bool,
     rounds: u32,
+    faulted: bool,
+    /// The lease's task and token with the least expiry that a renewal at the pass's start time gives.
+    owed: Option<(TaskId, FencingToken, Timestamp)>,
+    /// The lease's task, token and stored expiry where more than `RENEW_FROM_MS` of the term remains at the start.
+    spared: Option<(TaskId, FencingToken, Timestamp)>,
+    lease: Option<(TaskId, FencingToken)>,
+    kept: Vec<(TaskId, FencingToken)>,
+    woken: Vec<(TaskId, FencingToken, Timestamp)>,
+    /// `unbound` records IDs of pending events in the slot's scanned source whose `task` and `correlation_id`
+    /// are both `None` at pass start.
+    unbound: Vec<EventId>,
+    pending: usize,
+    position: u64,
 }
 
 /// The engine's state behind its lock.
@@ -259,8 +274,13 @@ struct Core {
     own: BTreeMap<SlotId, u64>,
     /// `rested` stores `(outside(slot), phase)` from the latest pass for `slot` that ended with `slack == true`.
     rested: BTreeMap<SlotId, (u64, Phase)>,
+    /// `swept` pairs `(outside(slot), phase)` at the end of `slot`'s last counted slack pass with the
+    /// consecutive pass count.
     swept: BTreeMap<SlotId, ((u64, Phase), usize)>,
+    /// `unsure` records the task and fencing token held by a slot's last pass if that pass faulted.
+    unsure: BTreeMap<SlotId, (TaskId, FencingToken)>,
     scans: BTreeMap<SlotId, (SourceId, usize)>,
+    late: BTreeMap<(SlotId, EventId), (u32, usize, u64)>,
 }
 
 impl Core {
@@ -546,7 +566,9 @@ fn launch(
         own: BTreeMap::new(),
         rested: BTreeMap::new(),
         swept: BTreeMap::new(),
+        unsure: BTreeMap::new(),
         scans: BTreeMap::new(),
+        late: BTreeMap::new(),
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -1555,12 +1577,49 @@ impl Engine for Run {
 
     fn pass(&self, slot: SlotId, mark: PassMark) {
         let (started, slack) = match mark {
-            PassMark::Start(due) => {
+            PassMark::Start(due, lease, kept) => {
+                let at = self.world.store_time().as_millis();
+                let page = self.core().scans.get(&slot).map(|scan| scan.1);
+                let older = page.map_or(0, |page| kept.len().saturating_sub(page));
+                let woken = kept.iter().skip(older).filter_map(|&(task, token)| {
+                    let held = self.world.task(task)?;
+                    let woken = held.state == TaskState::Pending && held.fencing_token == token;
+                    let expiry = held.lease_expires_at.filter(|_| woken)?;
+                    (at <= expiry.as_millis()).then_some((task, token, expiry))
+                });
+                let woken = woken.collect();
+                let held = lease.and_then(|(task, token)| {
+                    let held = self.world.task(task)?;
+                    let live = held.state == TaskState::Running && held.fencing_token == token;
+                    Some((task, token, held.lease_expires_at.filter(|_| live)?))
+                });
+                let left =
+                    |by: u64| held.filter(|held| at.saturating_add(by) >= held.2.as_millis());
+                let least = Timestamp::from_millis(at.saturating_add(LEASE_TERM_MS));
+                let owed = left(RENEW_BY_MS).map(|(task, token, _)| (task, token, least));
+                let spared = held.filter(|_| left(RENEW_FROM_MS).is_none());
+                let scan = self.core().scans.get(&slot).cloned();
+                let position = scan.as_ref().map(|scan| self.stored_position(&scan.0));
+                let pending = scan.map(|(source, _)| self.world.pending_events(&source));
+                let pending = pending.unwrap_or_default();
+                let free = pending
+                    .iter()
+                    .filter(|event| event.task.is_none() && event.correlation_id.is_none());
+                let unbound = free.map(|event| event.id).collect();
                 let mut core = self.core();
                 core.own.entry(slot).or_default();
                 let outside = core.outside(slot);
+                let unsure = core.unsure.get(&slot).copied();
                 let pass = Passing {
                     due,
+                    owed,
+                    spared: spared.filter(|held| unsure != Some((held.0, held.1))),
+                    lease,
+                    kept,
+                    woken,
+                    unbound,
+                    pending: pending.len(),
+                    position: position.unwrap_or(0),
                     fresh: core.rested.get(&slot) != Some(&(outside, core.phase)),
                     ..Passing::default()
                 };
@@ -1572,15 +1631,62 @@ impl Engine for Run {
         let Some(pass) = self.core().passes.remove(&slot) else {
             return;
         };
+        let stored = |task, token| {
+            let held = self.world.task(task)?;
+            let live = held.state == TaskState::Running && held.fencing_token == token;
+            live.then_some(held.lease_expires_at)
+        };
+        let renewal = pass.owed.filter(|_| !pass.faulted);
+        let renewal = renewal
+            .and_then(|(task, token, least)| Some((task, stored(task, token)?, least)))
+            .map(|(task, expiry, least)| (task, expiry, least, expiry < Some(least)));
+        let at = self.world.store_time().as_millis();
+        let early = |expiry: Timestamp| at.saturating_add(RENEW_FROM_MS) < expiry.as_millis();
+        let spared = pass.spared.filter(|held| early(held.2));
+        let spared = spared
+            .and_then(|(task, token, expiry)| Some((task, stored(task, token)?, expiry)))
+            .map(|(task, moved, expiry)| (task, moved, expiry, moved != Some(expiry)));
+        let state = |task, token: FencingToken| {
+            let held = self.world.task(task)?;
+            Some((held.state, held.fencing_token == token))
+        };
+        let live = |held: &&(TaskId, FencingToken, Timestamp)| at <= held.2.as_millis();
+        let waits = |&&(task, token, _): &&(TaskId, FencingToken, Timestamp)| {
+            state(task, token) == Some((TaskState::Pending, true))
+        };
+        let resumed = |&(task, token): &(TaskId, FencingToken)| {
+            state(task, token) == Some((TaskState::Running, false))
+        };
+        let resumed = pass.kept.iter().any(resumed);
+        let waiting = pass.woken.iter().filter(live).find(waits);
+        let woken = pass.woken.iter().find(live).filter(|_| resumed);
+        let resume = waiting
+            .or(woken)
+            .filter(|_| !pass.faulted)
+            .map(|held| (held.0, resumed));
+        let free = |id: &EventId| match self.world.read(&Key::Event(*id)) {
+            Some(Record::Event(event)) => {
+                event.status == EventStatus::Pending && event.task.is_none()
+            }
+            _ => false,
+        };
+        let read = pass.rounds > 0 && !pass.faulted;
+        let left: Vec<EventId> = pass.unbound.iter().copied().filter(free).collect();
+        let scan = self.core().scans.get(&slot).cloned();
+        let sweeps = scan
+            .as_ref()
+            .map_or(0, |(source, page)| self.world.sweeps(source, *page));
+        let scanned = scan.filter(|_| read && !pass.unbound.is_empty());
+        let (page, position, pending) = scanned.map_or((1, 0, 0), |(source, page)| {
+            let pending = self.world.pending_events(&source).len();
+            (page.max(1), self.stored_position(&source), pending)
+        });
+        let quiet = read && position == pass.position;
         let sources = &self.world.fixture().sources;
         let refused_head = sources.iter().any(|held| {
             crate::roles::intake::cursor(&self.world, &held.source)
                 .is_some_and(|cursor| cursor.last_failure.is_some())
         });
-        let scan = self.core().scans.get(&slot).cloned();
-        let sweeps = scan
-            .as_ref()
-            .map_or(0, |(source, page)| self.world.sweeps(source, *page));
         let mut core = self.core();
         if slack {
             let behind = (core.outside(slot), core.phase);
@@ -1612,10 +1718,81 @@ impl Engine for Run {
                 });
             }
         }
+        if renewal.is_some() {
+            core.count(witness::RENEWAL);
+        }
+        match pass.lease.filter(|_| pass.faulted) {
+            Some(held) => core.unsure.insert(slot, held),
+            None => core.unsure.remove(&slot),
+        };
+        if spared.is_some() {
+            core.count(witness::SPARED);
+        }
+        if resume.is_some() {
+            core.count(witness::RESUME);
+        }
+        let mut late = None;
+        for id in &pass.unbound {
+            if !left.contains(id) {
+                core.late.remove(&(slot, *id));
+                continue;
+            }
+            if !read {
+                continue;
+            }
+            let held = core.late.entry((slot, *id));
+            let held = held.or_insert((0, pass.pending, pass.position));
+            if !quiet || held.2 != position {
+                *held = (0, pending, position);
+                continue;
+            }
+            held.0 += 1;
+            let sweeps = u32::try_from(held.1.div_ceil(page)).unwrap_or(u32::MAX);
+            if held.0 >= sweeps.saturating_mul(2) {
+                late = Some((*id, held.0, held.1));
+            }
+        }
+        if quiet && !pass.unbound.is_empty() {
+            core.count(witness::BIND);
+        }
+        drop(core);
+        if self.oracle == Oracle::Off {
+            return;
+        }
+        if let Some((event, passes, pending)) = late {
+            let id = FailureId::Clause("bind.late".to_owned());
+            let detail = format!(
+                "{passes} seeking passes that no fault met and that stored no event left {event:?} with no task, beside {pending} pending events of its source in pages of {page}"
+            );
+            self.fail(Failure { id, detail });
+        }
+        if let Some((task, false)) = resume {
+            let id = FailureId::Clause("resume.late".to_owned());
+            let detail = format!(
+                "a seeking pass that no fault met claimed no task its worker parked, where {task:?} stands Pending under that worker's live lease"
+            );
+            self.fail(Failure { id, detail });
+        }
+        if let Some((task, expiry, least, true)) = renewal {
+            let id = FailureId::Clause("renewal.late".to_owned());
+            let detail = format!(
+                "a pass that no fault met left the lease of {task:?} to expire at {expiry:?}, where a renewal at the pass's start gives {least:?}"
+            );
+            self.fail(Failure { id, detail });
+        }
+        if let Some((task, moved, expiry, true)) = spared {
+            let id = FailureId::Clause("renewal.early".to_owned());
+            let detail = format!(
+                "a pass moved the expiry of the lease of {task:?} from {expiry:?} to {moved:?} with more than {RENEW_FROM_MS} ms of its term left"
+            );
+            self.fail(Failure { id, detail });
+        }
     }
 
     fn scans(&self, slot: SlotId, source: SourceId, page: usize) {
-        self.core().scans.insert(slot, (source, page));
+        let mut core = self.core();
+        core.late.retain(|held, _| held.0 != slot);
+        core.scans.insert(slot, (source, page));
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
@@ -1774,6 +1951,9 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        if let Some(pass) = core.passes.get_mut(&slot) {
+            pass.faulted |= answer.grant != Grant::Proceed;
+        }
         if call.method == Method::Read
             && let Some(pass) = core.passes.get_mut(&slot)
         {

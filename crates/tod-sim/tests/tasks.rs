@@ -845,7 +845,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 50] = [
+    const WITNESSES: [(&str, Option<&str>); 54] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -895,6 +895,10 @@ mod witness {
         (passes::RELAYED, Some(wait_cases::I6_WORKER)),
         (passes::ENDED, Some(wait_cases::I6_WORKER)),
         (engine::DUE, Some(wait_cases::I6_WORKER)),
+        (engine::RENEWAL, Some(wait_cases::I6_WORKER)),
+        (engine::SPARED, Some(wait_cases::I6_WORKER)),
+        (engine::RESUME, Some(wait_cases::I6_WORKER)),
+        (engine::BIND, Some(wait_cases::I6_WORKER)),
         (passes::SWEPT, Some(wait_cases::I6_WORKER)),
     ];
 
