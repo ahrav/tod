@@ -361,6 +361,27 @@ pub trait Engine: Send + Sync {
     fn found(&self, _slot: SlotId) -> Option<Option<Found>> {
         None
     }
+
+    /// Between `PassMark::Start` and `PassMark::End` the port calls of `slot` belong to one pass of a kernel
+    /// worker.
+    fn pass(&self, _slot: SlotId, _mark: PassMark) {}
+
+    fn scans(&self, _slot: SlotId, _source: SourceId, _page: usize) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassMark {
+    Start(
+        Vec<CorrelationId>,
+        Option<(TaskId, FencingToken)>,
+        Vec<(TaskId, FencingToken)>,
+    ),
+    End {
+        started: bool,
+        slack: bool,
+        renewed: bool,
+        ended: bool,
+    },
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
@@ -743,6 +764,17 @@ pub(crate) fn wired(
     engine: Arc<dyn Engine>,
     no_cause: bool,
 ) -> (Ports, Arc<Gate>) {
+    let store = adapters.ports().record_store;
+    wired_over(slot, adapters, engine, no_cause, store)
+}
+
+pub(crate) fn wired_over(
+    slot: SlotId,
+    adapters: Arc<InMemoryPorts>,
+    engine: Arc<dyn Engine>,
+    no_cause: bool,
+    store: Arc<dyn RecordStore>,
+) -> (Ports, Arc<Gate>) {
     assert_ne!(slot.0, Decision::NO_SLOT, "slot {} is reserved", slot.0);
     let gate = Arc::new(Gate {
         slot,
@@ -753,7 +785,7 @@ pub(crate) fn wired(
     });
     let inner = adapters.ports();
     let ports = Ports {
-        record_store: wrapped(&gate, inner.record_store),
+        record_store: wrapped(&gate, store),
         blob_store: wrapped(&gate, inner.blob_store),
         clock: wrapped(&gate, inner.clock),
         entropy: wrapped(&gate, inner.entropy),

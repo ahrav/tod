@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, DestinationId, EventId, EventStatus, EvidenceRef,
@@ -13,9 +14,9 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{Kernel, KernelError, PassKind, Worker, WorkerPass};
 
-use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -113,12 +114,56 @@ impl SlotContext {
         self.filled.worker
     }
 
+    pub fn ports(&self) -> Ports {
+        self.filled.ports.clone()
+    }
+
+    pub fn pass(
+        &mut self,
+        due: Vec<CorrelationId>,
+        lease: Option<(TaskId, FencingToken)>,
+        kept: Vec<(TaskId, FencingToken)>,
+        worker: &mut Worker,
+    ) -> WorkerPass {
+        self.marked(due, lease, kept, |_| worker.pass())
+    }
+
+    pub(crate) fn marked(
+        &mut self,
+        due: Vec<CorrelationId>,
+        lease: Option<(TaskId, FencingToken)>,
+        kept: Vec<(TaskId, FencingToken)>,
+        pass: impl FnOnce(&mut Self) -> WorkerPass,
+    ) -> WorkerPass {
+        let engine = Arc::clone(&self.shared.engine);
+        engine.pass(self.slot, PassMark::Start(due, lease, kept));
+        let pass = pass(self);
+        let started = pass.did == PassKind::Started;
+        let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
+        let mark = PassMark::End {
+            started,
+            slack,
+            renewed: pass.renewed,
+            ended: matches!(pass.did, PassKind::Ended(_)),
+        };
+        engine.pass(self.slot, mark);
+        pass
+    }
+
+    pub fn scans(&self, source: SourceId, page: usize) {
+        self.shared.engine.scans(self.slot, source, page);
+    }
+
     pub fn is_dead(&self) -> bool {
         self.filled.gate.is_dead()
     }
 
     pub fn world(&self) -> &World {
         &self.shared.world
+    }
+
+    pub fn shared_world(&self) -> Arc<World> {
+        Arc::clone(&self.shared.world)
     }
 
     pub fn clock(&self) -> Timestamp {
