@@ -63,5 +63,6 @@ Each quoted text keeps its bytes where it stands.
   rename a code or move a row's class, and says so". From this commit no code is renamed and no row moves.
 - `225-the-compiled-in-engine-is-built-to-call-fdatasync.md`, of the page size of new record stores: "which waits with the
   delivery index's digest for one ticket ahead of the first deployment's store". `227-a-new-compartment-s-file-takes-512-byte-pages.md`
-  says the same of the digest. Neither has landed. A store made from this commit on takes the digest by a layout step over
-  its rows, and keeps the page size it was made with.
+  says the same of the digest. Neither has landed. A store that the first deployment makes keeps its page size, and a change
+  of the index of delivery ids then costs a layout step over its rows. One ticket ahead of this one settles both, or a
+  recorded ruling closes it.

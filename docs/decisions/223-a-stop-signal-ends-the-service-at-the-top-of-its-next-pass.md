@@ -59,14 +59,13 @@ SIGINT.
 ## Limits
 
 - A signal inside the start is read ahead of the loop's first pass, so the start runs to its end first.
-- The bound of a stop is the rest of the start or of the current pass, up to 100 ms for the receipt of the start line, the
-  join of the listener's workers and the close of the stores. The join waits for each connection in service.
+- The bound of a stop is a sum: the rest of the start or of the current pass, up to 100 ms for the receipt of the start
+  line, the join of the listener's workers and the close of the stores. The join waits for each connection in service.
   `217-the-working-figures-of-the-listener.md` gives it as up to 40 seconds from the accept and the handler's time for an
-  admitted connection. A silent peer holds it for up to 10 seconds, the deadline of a head. A unit whose stop timeout is shorter ends
-  the process by a kill, which loses no accepted arrival and leaves the log's frames to the next start. The lead set 30
-  seconds at least for the deployment's unit, above the 16 seconds of the deployment's own check of a start. That figure
-  does not cover an admitted connection that stalls. The seat read 8 of 8 kills at a timeout of 3 seconds against a start
-  of 5.
+  admitted connection. A silent peer holds it for up to 10 seconds, the deadline of a head. The deployment's unit states a
+  stop timeout of 60 seconds, by the lead's ruling of 22 December. A unit at a shorter timeout ends a stop behind a stalled
+  admitted connection by a kill, with no accepted arrival lost and the log keeping its frames. The seat read 8 of 8 kills at
+  a timeout of 3 seconds against a start of 5.
 - A unit that signals its whole group, the default of systemd, and an interrupt from a terminal also reach the platform's
   client while the start reads a reference. The client then ends by the signal, the read fails, and the start ends at
   status 1 with `listener`, or `gate` for the anchor. A unit that signals its main process first (`KillMode=mixed`) keeps

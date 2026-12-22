@@ -31,8 +31,9 @@ root: the stop signals: <the error>`, through `serve::said`.
 
 The deployment's unit stands outside this repository. Three of its settings rest on facts of the service.
 
-- The stop timeout, by the bound in `223-a-stop-signal-ends-the-service-at-the-top-of-its-next-pass.md`.
-- `KillMode=mixed`, so that a stop inside the start does not end the platform's client under a read.
+- A stop timeout of 60 seconds, by the bound in `223-a-stop-signal-ends-the-service-at-the-top-of-its-next-pass.md`.
+- `KillMode=mixed`, so that the stop signal reaches the service's process alone and a stop inside the start does not end the
+  platform's client under a read. At the timeout the manager still ends every process of the unit.
 - `LimitCORE=0`. `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md` says of the copies of the
   listener's key in memory that "None of them reaches a file". A core file would hold them, and the service sets no limit
   of its own.
