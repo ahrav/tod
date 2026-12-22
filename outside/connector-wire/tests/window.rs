@@ -67,6 +67,7 @@ fn played(world: &World, rows: &[(u64, &str)], steps: &[Step]) -> Vec<String> {
             }
             Step::Allow(millis) => allowance = *millis,
             Step::Cut => world.source.set(Mode::Cut),
+            Step::Lag => world.source.set(Mode::Lagging),
             Step::Write(at, body) => world.source.write(API, *at, body.as_bytes().to_vec()),
             Step::Stored(name) => {
                 let stored = world.stored(name);
@@ -85,6 +86,7 @@ enum Step {
     Ask(Option<(u64, u64)>, Reuse),
     Allow(u64),
     Cut,
+    Lag,
     Write(u64, &'static str),
     Stored(&'static str),
 }
@@ -382,6 +384,27 @@ fn a_moved_window_a_part_outside_the_window_asked_and_a_transient_read() {
     ];
     let lines = both("cut", Some(Flaw::WholeStatesNoWindow), &rows, &steps);
     holds(&lines, &["  statement: read telemetry n2 100 200"]);
+}
+
+#[test]
+fn a_lagging_whole_answer_with_a_wider_window_and_a_part_inside_the_window_asked() {
+    use Step::{Ask, Cut, Lag};
+    let wide = [(30_000, "a;"), (90_000, "b;"), (150_000, "c;")];
+    let long = Some((70_000, 130_000));
+    let flaw = Some(Flaw::StatesAWiderWindowThanItRead);
+    let lines = both("lagging", flaw, &wide, &[Lag, Ask(long, Reuse::Shared)]);
+    let wanted = [
+        "  statement: read telemetry - 70000 130000",
+        "  statement: unchecked telemetry stale",
+    ];
+    holds(&lines, &wanted);
+    let steps = [Cut, Ask(long, Reuse::Shared), Ask(long, Reuse::Shared)];
+    let lines = both("inside", None, &wide, &steps);
+    let wanted = [
+        "  statement: read telemetry - 70000 130000",
+        "  statement: unchecked telemetry part",
+    ];
+    holds(&lines, &wanted);
 }
 
 struct Spanned {
