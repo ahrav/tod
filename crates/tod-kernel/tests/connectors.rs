@@ -970,11 +970,11 @@ fn unavailable(writes: Writes, row: &str) {
 struct Stating(Option<&'static str>);
 
 impl Connector for Stating {
-    fn read(&self, _: &Read) -> Answer {
+    fn read(&self, read: &Read) -> Answer {
         let reference = Locator::new("runbooks/stated").unwrap();
         let revision = self.0.map(|text| Revision::new(text).unwrap());
         let (window, content) = (
-            Window::new(at(FROM), at(TO)),
+            read.window.or(Window::new(at(FROM), at(TO))),
             Content::new(CONTENT.to_vec()),
         );
         let fresh = Freshness::Unstated;
