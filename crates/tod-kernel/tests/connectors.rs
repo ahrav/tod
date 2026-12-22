@@ -1916,6 +1916,8 @@ fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
         (ReferenceOnly, complete, full, None, as_asked, "withheld"),
         (ReferenceOnly, complete, full, inside, as_stated, "withheld"),
         (Durable, complete, open, wide, Some("1999900 2000600"), ""),
+        (Durable, complete, full, span(FROM - 1, TO), None, "window"),
+        (Durable, complete, full, span(FROM, TO + 1), None, "window"),
     ];
     let world = World::new();
     let (task, _) = world.rig.task(world.lease.task);
