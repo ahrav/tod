@@ -16014,8 +16014,11 @@ fn a_first_start_beside_the_health_files_staging_name_and_an_absent_data_is_read
             mut tried,
             ..
         } = up_over(root, &side);
-        let answered = |id: String| matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _)));
-        let taken = (0..5).filter(|key| answered(format!("leftover-{nth}-{key}"))).count();
+        let answered =
+            |id: String| matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _)));
+        let taken = (0..5)
+            .filter(|key| answered(format!("leftover-{nth}-{key}")))
+            .count();
         let rested = comes_inside(Duration::from_secs(40), || at_rest(&side));
         let document = document_line(&side);
         if *end == "SIGKILL" {
