@@ -371,8 +371,15 @@ pub trait Engine: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassMark {
-    Start(Vec<CorrelationId>),
-    End { started: bool, slack: bool },
+    Start(
+        Vec<CorrelationId>,
+        Option<(TaskId, FencingToken)>,
+        Vec<(TaskId, FencingToken)>,
+    ),
+    End {
+        started: bool,
+        slack: bool,
+    },
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`

@@ -7,12 +7,12 @@ use std::sync::Arc;
 use tod_core::ports::record_store::{PageLimit, Record};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, Runner, ScriptedPeer};
 use tod_core::records::{
-    CancelRule, CorrelationId, EventId, EventStatus, Key, OperationState, TaskId, TaskState,
-    Timestamp, Trigger, Wait, WaitState, WorkerId,
+    CancelRule, CorrelationId, EventId, EventStatus, FencingToken, Key, OperationState, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
-use tod_kernel::{PassKind, RunLimits, Worker};
+use tod_kernel::{EndCause, PassKind, RunLimits, Worker};
 
 use crate::plan_tasks::{RowPlan, TaskPlan, delivery, request, source};
 use crate::plan_waits::completion;
@@ -38,6 +38,8 @@ pub mod witness {
 const TURNS: u32 = u32::MAX;
 const DEADLINE_MS: u64 = 1 << 40;
 const PAGE: usize = 4;
+/// With `SHORT_PAGE`, reading three or more pending events from one source requires multiple passes.
+pub const SHORT_PAGE: usize = 2;
 
 struct Peer {
     world: Arc<World>,
@@ -110,25 +112,40 @@ pub struct Stepper {
     worker: Option<(WorkerId, Worker)>,
     rested: Option<Stamp>,
     seen: BTreeMap<CorrelationId, Timestamp>,
+    /// On `PassKind::Claimed`, `Stepper` records the first `(TaskId, FencingToken)` pair newly held by the worker.
+    lease: Option<(TaskId, FencingToken)>,
+    parked: Vec<(TaskId, FencingToken)>,
     seeking: bool,
+    blind: bool,
+    /// `swept` pairs the stamp at the end of the last counted slack pass with the consecutive pass count.
     swept: Option<(Stamp, usize)>,
+    page: usize,
 }
 
 impl Stepper {
     #[must_use]
     pub(crate) const fn new(plan: Arc<TaskPlan>) -> Self {
+        Self::paged(plan, PAGE)
+    }
+
+    #[must_use]
+    pub(crate) const fn paged(plan: Arc<TaskPlan>, page: usize) -> Self {
         Self {
             plan,
             worker: None,
             rested: None,
             seen: BTreeMap::new(),
+            lease: None,
+            parked: Vec::new(),
             seeking: true,
+            blind: false,
             swept: None,
+            page,
         }
     }
 
     fn sweeps(&mut self, ctx: &SlotContext, before: Stamp) -> bool {
-        let sweeps = ctx.world().sweeps(&source(), PAGE);
+        let sweeps = ctx.world().sweeps(&source(), self.page);
         let so_far = self.swept.take().filter(|held| held.0 == before);
         let count = so_far.map_or(0, |held| held.1) + 1;
         if count > sweeps {
@@ -136,6 +153,16 @@ impl Stepper {
         }
         self.swept = Some((ctx.stamp(), count));
         true
+    }
+
+    fn leases(&self, ctx: &SlotContext) -> Vec<(TaskId, FencingToken)> {
+        let world = ctx.world();
+        let rows = self.plan.expected.tasks.iter().filter_map(|planned| {
+            let first = world.unique_event(&planned.rows.first()?.delivery)?;
+            world.task(first.task?)
+        });
+        let held = rows.filter(|task| task.state == TaskState::Running);
+        held.map(|task| (task.id, task.fencing_token)).collect()
     }
 
     fn make(&self, ctx: &SlotContext) -> Option<Worker> {
@@ -146,9 +173,9 @@ impl Stepper {
             Box::new(Peer { world, plan, task })
         }));
         let runner: Arc<dyn Runner> = Arc::new(runner);
-        let page = PageLimit::new(PAGE).expect("a page inside the store's limit");
+        let page = PageLimit::new(self.page).expect("a page inside the store's limit");
         let limits = RunLimits::new(TURNS, DEADLINE_MS, page);
-        ctx.scans(source(), PAGE);
+        ctx.scans(source(), self.page);
         Worker::new(ctx.ports(), runner, vec![source()], limits).ok()
     }
 
@@ -207,7 +234,10 @@ impl Role for Stepper {
             };
             ctx.count(witness::MADE);
             self.worker = Some((seat, made));
-            (self.seeking, self.swept) = (true, None);
+            self.lease = None;
+            self.parked.clear();
+            (self.seeking, self.blind) = (true, false);
+            self.swept = None;
         }
         let before = ctx.stamp();
         if self.rested == Some(before) {
@@ -219,14 +249,35 @@ impl Role for Stepper {
             return Ok(Did::Idle);
         }
         let due = self.due(ctx);
+        let ahead = self.leases(ctx);
+        let lease = self.lease;
+        let kept = if self.seeking && !self.blind {
+            self.parked.clone()
+        } else {
+            Vec::new()
+        };
         let Some((_, worker)) = self.worker.as_mut() else {
             return Ok(Did::Idle);
         };
-        let pass = ctx.pass(due, worker);
+        let pass = ctx.pass(due, lease, kept, worker);
         self.seeking = match pass.did {
             PassKind::Idle | PassKind::Ended(_) => true,
             PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) => false,
             PassKind::Quiet => self.seeking,
+        };
+        if let (PassKind::Ended(EndCause::Parked), Some(held)) = (&pass.did, lease) {
+            self.parked.push(held);
+        }
+        self.lease = match pass.did {
+            PassKind::Idle | PassKind::Ended(_) => None,
+            PassKind::Claimed => {
+                let granted = self.leases(ctx);
+                let mut granted = granted.into_iter().filter(|held| !ahead.contains(held));
+                let granted = granted.next().filter(|_| granted.next().is_none());
+                self.blind |= granted.is_none();
+                granted
+            }
+            PassKind::Started | PassKind::Quiet | PassKind::Relayed(_) => lease,
         };
         if pass.renewed {
             ctx.count(witness::RENEWED);
