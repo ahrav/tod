@@ -197,6 +197,9 @@ struct Passing {
     failed_read: bool,
     fresh: bool,
     rounds: u32,
+    /// The pass records `witness::LATER` if an applied commit includes both an event and a source cursor when
+    /// `rounds > 1`.
+    later: bool,
     faulted: bool,
     /// The lease's task and token with the least expiry that a renewal at the pass's start time gives.
     owed: Option<(TaskId, FencingToken, Timestamp)>,
@@ -1721,6 +1724,9 @@ impl Engine for Run {
         if renewal.is_some() {
             core.count(witness::RENEWAL);
         }
+        if pass.later {
+            core.count(witness::LATER);
+        }
         match pass.lease.filter(|_| pass.faulted) {
             Some(held) => core.unsure.insert(slot, held),
             None => core.unsure.remove(&slot),
@@ -2071,6 +2077,11 @@ impl Engine for Run {
                 core.changed();
                 if core.passes.contains_key(&slot) {
                     *core.own.entry(slot).or_default() += 1;
+                }
+                if let Some(pass) = core.passes.get_mut(&slot) {
+                    let cursor = puts.iter().any(|key| matches!(key, Key::SourceCursor(_)));
+                    let event = puts.iter().any(|key| matches!(key, Key::Event(_)));
+                    pass.later |= applied && cursor && event && pass.rounds > 1;
                 }
                 if core.stack.len() > 1 {
                     core.plan.land(Word::Reorder);
