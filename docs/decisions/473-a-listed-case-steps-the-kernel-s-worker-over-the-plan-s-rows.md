@@ -80,12 +80,18 @@ its role step that acted. The count outside is the run's count of changes less t
 the slot at its pair of the count outside and the phase, and an end mark without it lifts the rest. A pass's first
 intake read counts where the slot is not rested at the start mark's pair, and no further read of the same pass counts:
 an empty chunk makes 6 port calls, so a kernel that repeated it inside one pass would gain 16 at each turn and never
-reach a bound. The engine counts the swept passes as the role does. At an end mark with `slack` it reads
-`World::sweeps` anew for the source and the page that `Engine::scans` told it, 0 where none was told, and counts the
-slot's slack passes in a row at one pair. A slot that is not rested stays so while that count is at most the sweeps,
+reach a bound. The planted kernel that shows it goes on with a source's chunks while a chunk was consumed or room is
+left, `consumed > 0 || self.left > 0` in `Taking::take`. Where each further read counted, six of the seeds 0 to 24 of
+the case, 2, 10, 11, 13, 15 and 23, did not end; under this rule each ends as `liveness-bound`.
+
+The engine counts the swept passes as the role does. At an end mark with `slack` it reads `World::sweeps` anew for the
+source and the page that `Engine::scans` told it, 0 where none was told, and counts the slot's slack passes in a row at
+one pair. A slot that is not rested stays so while that count is at most the sweeps,
 and past them it rests. A rested slot stays rested at its pair. The test
 `a_swept_pass_s_seeking_round_counts_until_two_sweeps_are_spent` reads the credit behind six slack passes beside one
-stored event at a page of 1: 16, 32, 48, 64, 80 and 80.
+stored event at a page of 1: 16, 32, 48, 64, 80 and 80. The test
+`a_slot_that_passes_an_idle_worker_at_every_step_ends_at_the_liveness_bound` steps an idle worker without a rest, at
+most 256 passes, and each of the seeds 0 to 7 ends at the bound ahead of that count.
 
 Where a pass was credited, the failure text of the liveness bound names the credit as its last term: behind the planned
 figure and the intake cost in a run that plans a task and holds an intake cost, and else behind the rest of the bound as
@@ -248,15 +254,15 @@ at `e50ddda5`.
 - The owner-bound arm reads the live store's row. Where a commit replaces an `Intended` operation's payload inside a
   dispatch, that is not the row the kernel read. The arm reads no state of the operation, so a wrong
   denial of a settled operation whose header does not match is left unjudged too. No listed case sends to the owner.
-- No test and no line of the control fails a build that counts a passing slot's acted role step as a change outside it.
-  Under such a build a slot that passes an idle worker at every step gains credit at every step and reaches no bound.
+- No line of the control fails a build that counts a passing slot's acted role step as a change outside it. The test of
+  the idle spin alone fails it: under such a build the slot gains credit at every step and reaches no bound.
 
 **What waits.** Each has no line here. The next ticket of the round, on this one, brings the role's four rows, a second
 case at a page of 2, a case of rows released in turn, a second claimant and the kind of a requested effect in `found`.
 The witness of a timeout stored beside an unread answer waits with the rig's rule on a due wait. The arm read at the
 watch's cut waits with the first listed case that sends to the owner. The open-call walk and the due page's choice wait
-for a rig case that reaches them. A clause on a held run's take-in, a bounded test of an idle spin, and the rig's rows
-for the kernel's ticket on a seeking worker's walks wait each for the ticket that first needs them.
+for a rig case that reaches them. A clause on a held run's take-in and the rig's rows for the
+kernel's ticket on a seeking worker's walks wait each for the ticket that first needs them.
 
 **Doc comments the comment check refused.** Four were refused in three wordings, so each is left out or stands at its
 base wording, and this entry says what it would have said. The doc of `Run::judge` keeps its base wording: `Run::judge`
