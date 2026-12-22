@@ -51,4 +51,6 @@ pub mod scenarios;
 pub mod score;
 pub mod seed;
 pub mod slot;
+#[cfg(feature = "twin")]
+pub mod twin;
 pub mod world;
