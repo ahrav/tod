@@ -353,6 +353,13 @@ fn a_restricted_declaration_leaves_no_byte_of_content_in_a_blob_under_any_flaw()
             }
         }
     }
+    let w = world(None, Retention::Durable, &rows);
+    let _ = w.read(&asked(API, None));
+    let found = |put: &Vec<u8>| String::from_utf8_lossy(put).contains(tokens[0]);
+    assert!(
+        w.blobs.puts().iter().any(found),
+        "the scan finds a kept answer under a durable declaration"
+    );
     say(format!("restricted plays: {plays}"));
     said(&["restricted plays: 1740"]);
 }
