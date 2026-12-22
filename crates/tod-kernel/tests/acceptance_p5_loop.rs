@@ -7697,6 +7697,155 @@ mod acceptance {
                 assert_eq!(round, chunk, "{what}: one chunk's calls and one clock read");
             }
 
+            #[test]
+            fn a_pass_that_ends_at_the_bound_keeps_its_kept_list_for_the_next_pass() {
+                use PassKind::{Claimed, Idle};
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                super::parks_first(&fx, tod_seed(), 1);
+                let kept = fx.task("kept");
+                let (parked, waits) = super::to_park(&mut fx, 1, 1);
+                assert_eq!(parked, kept, "the worker runs the task it keeps");
+                let parks = PassKind::Ended(EndCause::Parked);
+                assert_eq!(super::stepped(&mut fx, 1), parks, "the run parks");
+                push(&fx, "seen", 1);
+                super::arrive(&fx, "done", waits[0]);
+                short_read(&fx, &intake, 1, LEASE_TERM_MS / 6);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a repeat and a kept task's completion, the clock moved by the bound at the first read";
+                assert_eq!(read, (1, 1, Idle, 1, 1), "{what}");
+                let read = seeking_pass(&mut fx, &intake);
+                let state = fx.rig.task(kept).0.state;
+                let next = ((1, 1, Claimed, 1, 0), TaskState::Running);
+                assert_eq!((read, state), next, "{what}: the next pass's kept walk");
+            }
+
+            #[test]
+            fn a_pass_that_ends_at_the_bound_keeps_its_lost_list() {
+                let (mut fx, intake, blobs) = counted_missing(&[]);
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("parked");
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                let done = arrival("done").with_correlation_id(awaited);
+                let event = fx.rig.take_in(done);
+                let hash = fx.rig.event(event).payload_hash;
+                locked(&blobs.missing).push((hash, usize::MAX));
+                push(&fx, "seen", 2);
+                short_read(&fx, &intake, 1, LEASE_TERM_MS / 6);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "two repeats beside a completion whose payload reads absent, the clock moved by the bound at the first read";
+                let expected = ((1, 1, PassKind::Idle, 1, 1), vec![Key::Event(event)]);
+                assert_eq!((read, fx.worker.take_lost()), expected, "{what}");
+            }
+
+            #[test]
+            fn a_pass_that_ends_at_the_bound_keeps_the_place_of_its_pending_scan() {
+                use WaitState::{Completed, Open};
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let held = fx.rig.leased_task("held").task;
+                for n in 0..63 {
+                    fx.rig
+                        .take_in(arrival(&format!("note-{n}")).with_task(held));
+                }
+                fx.rig.ports.clock().set(Timestamp::from_millis(START + 1));
+                let lease = fx.rig.leased_task("parked");
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                fx.rig.take_in(arrival("done").with_correlation_id(awaited));
+                push(&fx, "seen", 2);
+                short_read(&fx, &intake, 1, LEASE_TERM_MS / 6);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a completion behind a full page of pending events, the clock moved by the bound at the first read";
+                let state = fx.rig.wait(awaited).state;
+                let expected = ((1, 1, PassKind::Idle, 1, 1), Open);
+                assert_eq!((read, state), expected, "{what}");
+                let read = seeking_pass(&mut fx, &intake);
+                let state = fx.rig.wait(awaited).state;
+                let next = ((2, 1, PassKind::Idle, 1, 1), Completed);
+                assert_eq!((read, state), next, "{what}: the next pass's pending page");
+            }
+
+            #[test]
+            fn a_pass_that_ends_at_the_bound_keeps_the_place_of_its_due_page() {
+                use WaitState::{Open, TimedOut};
+                let (mut fx, intake, blobs) = counted_missing(&[]);
+                handled(&mut fx, "seen");
+                let parked = |fx: &Fixture, key: &str, deadline: u64| {
+                    let lease = fx.rig.leased_task(key);
+                    let awaited = fx.rig.correlation();
+                    let wait = wait_on(awaited, START + deadline);
+                    let park =
+                        tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                    fx.rig.kernel.commit_step(&lease, park).unwrap();
+                    awaited
+                };
+                for n in 0..64 {
+                    let awaited = parked(&fx, &format!("lost-{n}"), 1_000);
+                    let done = arrival(&format!("done-{n}")).with_correlation_id(awaited);
+                    let event = fx.rig.take_in(done);
+                    let hash = fx.rig.event(event).payload_hash;
+                    locked(&blobs.missing).push((hash, usize::MAX));
+                }
+                let last = parked(&fx, "last", 2_000);
+                push(&fx, "seen", 2);
+                fx.at(2_000);
+                short_read(&fx, &intake, 1, LEASE_TERM_MS / 6);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a due wait behind a full page of due waits whose completions read absent, the clock moved by the bound at the first read";
+                let state = fx.rig.wait(last).state;
+                let expected = ((1, 1, PassKind::Idle, 1, 1), Open);
+                assert_eq!((read, state), expected, "{what}");
+                let read = seeking_pass(&mut fx, &intake);
+                let state = fx.rig.wait(last).state;
+                let next = ((2, 1, PassKind::Idle, 1, 1), TimedOut);
+                assert_eq!((read, state), next, "{what}: the next pass's due page");
+            }
+
+            #[test]
+            fn a_pass_that_ends_at_the_bound_keeps_the_place_of_its_walk_of_open_calls() {
+                use WaitState::{Cancelled, Open};
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("call");
+                let request = ToolRequest::new(vec![COMMAND_V1, 7]);
+                let job = fx.rig.kernel.run_tool(&lease, request).unwrap();
+                let park = tod_core::verbs::Step::new(vec![], vec![], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                let due = fx.rig.wait(job).deadline.as_millis() - START;
+                fx.at(due - 31_000);
+                fx.worker.take_in();
+                let compute = fx.rig.ports.compute();
+                let [(_, live)] = compute.live()[..] else {
+                    panic!("one live instance, the call's");
+                };
+                compute.release(live.instance).unwrap();
+                for n in 0..64 {
+                    let lease = fx.rig.leased_task(&format!("parked-{n}"));
+                    let wait = wait_on(fx.rig.correlation(), START + due - 400);
+                    let park =
+                        tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                    fx.rig.kernel.commit_step(&lease, park).unwrap();
+                }
+                push(&fx, "seen", 2);
+                fx.at(due - 5_800);
+                short_read(&fx, &intake, 1, LEASE_TERM_MS / 6);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a gone call's wait behind a full page of open waits, the walk's period over and the clock moved by the bound at the first read";
+                let state = fx.rig.wait(job).state;
+                let expected = ((1, 1, PassKind::Idle, 1, 1), Open);
+                assert_eq!((read, state), expected, "{what}");
+                let read = seeking_pass(&mut fx, &intake);
+                let state = fx.rig.wait(job).state;
+                let next = ((1, 1, PassKind::Claimed, 1, 1), Cancelled);
+                assert_eq!((read, state), next, "{what}: the next pass's walk");
+            }
+
             fn feed(fx: &Fixture, keys: &mut Vec<String>, count: usize) -> u64 {
                 let mut last = 0;
                 for n in 0..count {
