@@ -33,6 +33,7 @@ pub const DEAF: u8 = 13;
 pub const ARM: u8 = 1;
 pub const HEAR: u8 = 2;
 pub const QUIT: u8 = 3;
+pub const CLEAR: u8 = 4;
 
 #[derive(Default)]
 pub struct Relayed {
@@ -146,6 +147,10 @@ pub fn control(shared: &Relayed, mut stream: UnixStream) {
                 }
             }
             Some(HEAR) => shared.hears.store(true, Ordering::SeqCst),
+            Some(CLEAR) => {
+                let mut queue = shared.armed.lock().unwrap_or_else(PoisonError::into_inner);
+                queue.clear();
+            }
             Some(QUIT) => std::process::exit(0),
             _ => {}
         }
@@ -201,6 +206,10 @@ impl Knob {
 
     pub fn hear(&self) {
         self.tell(Out::tag(HEAR));
+    }
+
+    pub fn clear(&self) {
+        self.tell(Out::tag(CLEAR));
     }
 }
 
