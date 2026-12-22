@@ -22,6 +22,12 @@ fn wall() -> u64 {
     since.map_or(0, |since| since.as_millis() as u64)
 }
 
+/// Setting `CONNECTOR_WIRE_LEASE_CHECK` selects test expectations for a lease recheck after the connector call
+/// returns.
+fn checked() -> bool {
+    std::env::var_os("CONNECTOR_WIRE_LEASE_CHECK").is_some()
+}
+
 struct Bench {
     world: World,
     remote: Arc<Remote>,
@@ -259,13 +265,19 @@ fn cancelled(name: &str, mode: Mode, alone: bool) -> (String, (usize, usize, usi
 #[test]
 fn a_cancel_inside_a_call() {
     let (kept, puts) = cancelled("c-kept", Mode::Up, false);
+    let (part, wrote) = cancelled("c-part", Mode::Cut, false);
+    let (read, none) = cancelled("c-read", Mode::Cut, true);
+    if checked() {
+        for (told, puts) in [(kept, puts), (part, wrote), (read, none)] {
+            assert_eq!((told.as_str(), puts), ("err TaskCancelled", (0, 0, 0)));
+        }
+        return;
+    }
     assert_eq!((kept.as_str(), puts), ("err LeaseLost", (1, 1, 0)));
-    let (part, puts) = cancelled("c-part", Mode::Cut, false);
     assert!(part.starts_with("ok answered Part(Unstated)"), "{part}");
-    assert_eq!(puts, (0, 0, 1));
-    let (read, puts) = cancelled("c-read", Mode::Cut, true);
+    assert_eq!(wrote, (0, 0, 1));
     assert!(read.starts_with("ok answered Part(Unstated)"), "{read}");
-    assert_eq!(puts, (0, 0, 0));
+    assert_eq!(none, (0, 0, 0));
 }
 
 fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, usize, usize)) {
@@ -304,14 +316,15 @@ fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, u
 fn a_taking_inside_a_call_whose_answer_is_kept_ends_the_question_lease_lost() {
     let (first, next, puts) = taken("kept", Retention::Durable, Mode::Up);
     assert_eq!(first, "err LeaseLost");
-    assert_eq!(
-        puts,
-        (1, 1, 0),
-        "the blob stands ahead of the refused commit"
-    );
+    let (answer, notice) = if checked() {
+        ((0, 0, 0), (0, 0, 0))
+    } else {
+        ((1, 1, 0), (1, 0, 0))
+    };
+    assert_eq!(puts, answer, "the blob stands ahead of a refused commit");
     assert!(next.starts_with("1 queries, ok answered"), "{next}");
     let (first, _, puts) = taken("notice", Retention::ReferenceOnly, Mode::Up);
-    assert_eq!((first.as_str(), puts), ("err LeaseLost", (1, 0, 0)));
+    assert_eq!((first.as_str(), puts), ("err LeaseLost", notice));
 }
 
 #[test]
@@ -350,10 +363,18 @@ fn a_taking_inside_a_call_whose_answer_is_not_kept_returns_the_answer() {
     ];
     for (name, class, mode, word) in cells {
         let (first, next, puts) = taken(name, class, mode);
+        assert!(next.starts_with("1 queries, ok"), "{name}: {next}");
+        if checked() {
+            assert_eq!(
+                (first.as_str(), puts),
+                ("err LeaseLost", (0, 0, 0)),
+                "{name}"
+            );
+            continue;
+        }
         assert!(first.starts_with("ok "), "{name}: {first}");
         assert!(first.contains(word), "{name}: {first}");
         assert_eq!(puts, (0, 0, 1), "{name}: the statement is written");
-        assert!(next.starts_with("1 queries, ok"), "{name}: {next}");
     }
 }
 
