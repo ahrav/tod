@@ -38,6 +38,8 @@ pub mod witness {
 const TURNS: u32 = u32::MAX;
 const DEADLINE_MS: u64 = 1 << 40;
 const PAGE: usize = 4;
+/// With `SHORT_PAGE`, reading three or more pending events from one source requires multiple passes.
+pub const SHORT_PAGE: usize = 2;
 
 struct Peer {
     world: Arc<World>,
@@ -117,11 +119,17 @@ pub struct Stepper {
     blind: bool,
     /// `swept` pairs the stamp at the end of the last counted slack pass with the consecutive pass count.
     swept: Option<(Stamp, usize)>,
+    page: usize,
 }
 
 impl Stepper {
     #[must_use]
     pub(crate) const fn new(plan: Arc<TaskPlan>) -> Self {
+        Self::paged(plan, PAGE)
+    }
+
+    #[must_use]
+    pub(crate) const fn paged(plan: Arc<TaskPlan>, page: usize) -> Self {
         Self {
             plan,
             worker: None,
@@ -132,11 +140,12 @@ impl Stepper {
             seeking: true,
             blind: false,
             swept: None,
+            page,
         }
     }
 
     fn sweeps(&mut self, ctx: &SlotContext, before: Stamp) -> bool {
-        let sweeps = ctx.world().sweeps(&source(), PAGE);
+        let sweeps = ctx.world().sweeps(&source(), self.page);
         let so_far = self.swept.take().filter(|held| held.0 == before);
         let count = so_far.map_or(0, |held| held.1) + 1;
         if count > sweeps {
@@ -164,9 +173,9 @@ impl Stepper {
             Box::new(Peer { world, plan, task })
         }));
         let runner: Arc<dyn Runner> = Arc::new(runner);
-        let page = PageLimit::new(PAGE).expect("a page inside the store's limit");
+        let page = PageLimit::new(self.page).expect("a page inside the store's limit");
         let limits = RunLimits::new(TURNS, DEADLINE_MS, page);
-        ctx.scans(source(), PAGE);
+        ctx.scans(source(), self.page);
         Worker::new(ctx.ports(), runner, vec![source()], limits).ok()
     }
 
