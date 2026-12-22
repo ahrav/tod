@@ -15987,3 +15987,66 @@ fn a_status_through_the_front_while_one_run_is_held_reads_the_age_of_the_last_go
     held.finish();
     celled.finish();
 }
+
+#[test]
+fn a_first_start_beside_the_health_files_staging_name_and_an_absent_data_is_read() {
+    let label = "leftover";
+    if std::env::var_os("TOD_LEFTOVER_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("leftover-root"), Case::new("leftover-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let tod = root.join("var/tod");
+    let names = || {
+        let listed = fs::read_dir(&tod).map(|list| list.flatten().collect::<Vec<_>>());
+        let mut names: Vec<String> = listed
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    for (nth, end) in ["SIGTERM", "SIGKILL"].iter().enumerate() {
+        let Up {
+            came,
+            told,
+            mut tried,
+            ..
+        } = up_over(root, &side);
+        let answered = |id: String| matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _)));
+        let taken = (0..5).filter(|key| answered(format!("leftover-{nth}-{key}"))).count();
+        let rested = comes_inside(Duration::from_secs(40), || at_rest(&side));
+        let document = document_line(&side);
+        if *end == "SIGKILL" {
+            if let Some(mut process) = tried.process.take() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+        } else {
+            tried.stop();
+        }
+        let behind_the_stop = names();
+        let aside = held.root().join(format!("aside-data-{nth}"));
+        let moved = data(root).exists() && fs::rename(data(root), &aside).is_ok();
+        println!(
+            "{label}: life {nth}: came={came} ({told}); {taken} of 5 posts answered 202, at rest: \
+             {rested}; the document: {document}; ended by {end}; var/tod behind the stop: \
+             {behind_the_stop:?}; data moved aside: {moved}, var/tod then: {:?}",
+            names()
+        );
+    }
+    let Up {
+        came, told, tried, ..
+    } = up_over(root, &side);
+    let err = side.text("err");
+    let last: Vec<&str> = err.lines().rev().take(2).collect();
+    println!(
+        "{label}: the start beside what the two lives left and an absent data: came={came} ({told}); \
+         var/tod: {:?}; the last lines on standard error: {last:?}",
+        names()
+    );
+    tried.stop();
+    case.finish();
+    held.finish();
+}
