@@ -332,7 +332,10 @@ pub fn run(
         if faults.any() {
             return ended(&stepper, health, board);
         }
-        if stepped.idle() && !behind(before, &*store, &board.spool) {
+        // `worker.midway()` reports the most recent pass, so only `Stepped::Passed(_)` gives a result for the current
+        // step.
+        let midway = matches!(stepped, Stepped::Passed(_)) && stepper.worker.midway();
+        if stepped.idle() && !midway && !behind(before, &*store, &board.spool) {
             let woke = wait(IDLE);
             if faults.any() {
                 return ended(&stepper, health, board);

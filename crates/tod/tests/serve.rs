@@ -4714,6 +4714,52 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         );
         case.finish();
     }
+
+    #[test]
+    fn a_pass_that_ends_midway_is_followed_by_no_wait_and_the_paused_step_behind_it_by_one() {
+        use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+        use tod_core::records::{CompartmentId, Serves, Task, TaskId, Timestamp};
+
+        let case = Case::new("serve-pause-behind-midway");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&layout, &clock);
+        let scope = support::registered(&records);
+        let at = Timestamp::from_millis(START);
+        let page = (0..64).fold(Transaction::new(), |page, draw| {
+            let id = TaskId::mint(at, draw).expect("a task id");
+            let mut half = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+            half.lease_expires_at = Some(Timestamp::from_millis(START - 2));
+            page.put(Record::Task(half), Expect::Absent)
+        });
+        records.commit(page).expect("64 tasks with half a lease");
+        let rows = || records.scan(RecordKind::Task).expect("a scan");
+        let stored = rows();
+        assert_eq!(stored.len(), tod::serve::run::PAGE.get());
+
+        let log = Log::default();
+        let (logged, paused, at) = (log.stops(), layout.clone(), clock.clone());
+        let stops = support::stops(move |stop| {
+            logged(stop);
+            if matches!(stop, Stop::Stepped(Stepped::Passed(_))) {
+                support::pause(&paused, &at);
+            }
+        });
+        let host = support::host(&clock, log.wait(|_| Woke::Done), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        let seen = log.seen();
+        assert!(
+            matches!(&seen[..], [
+                Seen::Stepped(Stepped::Passed(pass)),
+                Seen::Stepped(Stepped::Paused(took)),
+                Seen::Waited(period),
+            ] if pass.did == PassKind::Idle && took.stored == 0 && *period == IDLE),
+            "{seen:?}"
+        );
+        assert_eq!(rows(), stored, "each task stands at its stored version");
+        drop(records);
+        case.finish();
+    }
 }
 
 mod sv_22_the_period_counts_from_the_last_call {

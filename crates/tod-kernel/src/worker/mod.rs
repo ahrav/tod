@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -9,18 +9,27 @@ use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WorkerId,
+    CorrelationId, Cost, FencingToken, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp,
+    Wait, WorkerId,
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
 use crate::intake::Taking;
+use crate::leases::resting;
 use crate::{Kernel, KernelError, Plan, unpack};
 use inbox::Ahead;
 
 mod inbox;
 mod relay;
 
+/// Each `claim` invocation attempts claims on at most `SEEK_PAGES` pages.
 const SEEK_PAGES: usize = 4;
+
+/// Each `claim` invocation reads at most `READ_ON_PAGES` pages on which it attempts no claim. Each `take`
+/// invocation reads at most `READ_ON_PAGES` pending pages per source.
+const READ_ON_PAGES: usize = 64;
+
+const MIDWAY_PASSES: usize = 64;
 
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
@@ -165,6 +174,12 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
+    /// Maps each task whose claim returned `RestartBound` in `claim` to the fencing token of its listed row and the
+    /// number of the walk that last refused or skipped it.
+    resting_set: BTreeMap<TaskId, (FencingToken, u64)>,
+    /// `claim` increments `claim_walk` when it starts from the first claimable page.
+    claim_walk: u64,
+    midway_passes: usize,
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
     walk_after: Option<(Timestamp, Key)>,
@@ -220,6 +235,9 @@ impl Worker {
             due_after: None,
             completion_after: None,
             claim_after: None,
+            resting_set: BTreeMap::new(),
+            claim_walk: 0,
+            midway_passes: 0,
             kept: VecDeque::new(),
             walk_after: None,
             walk_through: Timestamp::from_millis(0),
@@ -246,6 +264,7 @@ impl Worker {
     /// clock again and rechecks the deadline before polling.
     pub fn pass(&mut self) -> WorkerPass {
         let Ok(now) = self.kernel.now() else {
+            self.midway_passes = 0;
             return WorkerPass {
                 renewed: false,
                 did: PassKind::Quiet,
@@ -260,6 +279,11 @@ impl Worker {
             }
         };
         WorkerPass { renewed, did }
+    }
+
+    #[must_use]
+    pub const fn midway(&self) -> bool {
+        self.midway_passes > 0
     }
 
     fn stop(&self) {
@@ -327,12 +351,13 @@ impl Worker {
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
         self.taken_at = now;
+        let before = std::mem::take(&mut self.midway_passes);
         let page = self.limits.page.get();
         let mut open = Vec::new();
         open.resize_with(self.sources.len(), || Some(Taking::new(page)));
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
-        self.take(Ahead::Chunks, &mut done);
+        let mut all_read = self.take(Ahead::Chunks, &mut done);
         if let Some(ended) = self.claim(now) {
             return ended;
         }
@@ -346,13 +371,18 @@ impl Worker {
                 break;
             }
             if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
-                self.take(Ahead::LaterChunks, &mut done);
+                all_read &= self.take(Ahead::LaterChunks, &mut done);
             }
             if (acts(&done) > acted || self.claim_after.is_some())
                 && let Some(ended) = self.claim(at)
             {
                 return ended;
             }
+        }
+        let between =
+            self.claim_after.is_some() || self.sources.iter().any(|(_, scan)| scan.is_some());
+        if all_read && between && before < MIDWAY_PASSES {
+            self.midway_passes = before + 1;
         }
         (Phase::Seeking, PassKind::Idle)
     }
@@ -364,12 +394,28 @@ impl Worker {
         if let Some(ended) = self.claim_kept(now) {
             return Some(ended);
         }
-        for _ in 0..SEEK_PAGES {
+        if after.is_none() {
+            self.claim_walk += 1;
+            // An entry stays while either of the two walks before this one refused or skipped its task.
+            self.resting_set
+                .retain(|_, (_, walk)| *walk + 2 >= self.claim_walk);
+        }
+        let (mut called_pages, mut passed_pages) = (0, 0);
+        while called_pages < SEEK_PAGES && passed_pages < READ_ON_PAGES {
             let Ok(listed) = self.claimable_page(after.as_ref()) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
-            let mut all_bound = true;
-            for &(task, _) in &listed {
+            let (mut all_bound, mut called) = (true, false);
+            for (row, _) in &listed {
+                let (task, token) = (row.id, row.fencing_token);
+                if let Some((refused, walk)) = self.resting_set.get_mut(&task)
+                    && *refused == token
+                    && resting(row, now)
+                {
+                    *walk = self.claim_walk;
+                    continue;
+                }
+                called = true;
                 match self.kernel.claim(task) {
                     Ok(lease) => {
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
@@ -377,12 +423,16 @@ impl Worker {
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
                     }
-                    Err(KernelError::RestartBound) => {}
+                    Err(KernelError::RestartBound) => {
+                        self.resting_set.insert(task, (token, self.claim_walk));
+                    }
                     Err(_) => all_bound = false,
                 }
             }
+            called_pages += usize::from(called);
+            passed_pages += usize::from(!called);
             let last = listed.last().filter(|_| listed.len() == page.get());
-            after = last.map(|&(task, at)| (at, Key::Task(task)));
+            after = last.map(|(row, at)| (*at, Key::Task(row.id)));
             if after.is_none() || !all_bound {
                 break;
             }
@@ -425,13 +475,13 @@ impl Worker {
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,
-    ) -> Result<Vec<(TaskId, Timestamp)>, KernelError> {
+    ) -> Result<Vec<(Task, Timestamp)>, KernelError> {
         let index = DueIndex::ClaimableFrom;
         let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
         let listed = rows.into_iter().map(|row| {
             let at = index.time_of(row.record());
             let (task, _) = unpack::<Task>(row)?;
-            Ok((task.id, at.ok_or(KernelError::Unavailable)?))
+            Ok((task, at.ok_or(KernelError::Unavailable)?))
         });
         listed.collect()
     }
