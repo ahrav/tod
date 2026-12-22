@@ -191,8 +191,9 @@ Ticket 470 asks the stops as a pattern and not as counts: the 5 absent at each s
 at each stop between that sync and the close's sync, and none with no stop. A scratch form of this change that stands
 in no commit had read the same counts.
 
-The third build stands for a close with its sync left out. A sync made only where the restore passed is the default
-branch's rule, so the default branch's column is its reading; the measurement built no such form on this change.
+The third build stands for a close with its sync left out. The default branch syncs only when the restore passes,
+the rule of P2. Its column measures the default branch. The unit tests caught P2 on this change; the outside
+measurement has no power-loss image for this change with P2 planted.
 
 The text of ticket 470 gives the time of the close at 1,002 frames as the same: 9.5 to 17.9 ms against 12.3 to
 19.2 ms. It names no form, no arm of the restore, no count of runs and no volume for either range, so the ranges
@@ -219,9 +220,10 @@ statement completed and the restore failed, and its work at every other end stay
   image. No case and no outside row that this entry names plants `File::sync_data`, so none tells it from
   `File::sync_all`.
 - No case judges that no sync follows `Failed`, a failed first read of the busy timeout, or `Held` beside a refused
-  restore. With a sync behind those three ends, every case of the crate passes. Such a sync would cost time and lose
-  nothing. The landed row `held` of the case that takes the log's name away judges that none follows `Held` beside a
-  sound restore.
+  restore. With a sync behind those three ends, every case of the crate passes. Such an extra open and sync would
+  cost time. If either failed on a file with a lowered commit, the close would mark the file and a joined handle's
+  next operation would return `Unavailable`. The landed row `held` of the case that takes the log's name away judges
+  that no sync follows `Held` beside a sound restore.
 - The outside rows refuse the restore by a switch of their own build. The restore refused by an authorizer under
   those rows, and the service's stop on this form, are unrun.
 - The case of the start reads the laying's quiet end: its three small deliveries keep every page that differs in the
