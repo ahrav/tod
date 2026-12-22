@@ -194,7 +194,10 @@ fn behind_a_held_source_a_question_waits_one_bound_a_missing_part() {
                 assert_eq!((told.kept, told.unchecked), (0, reads), "{told:?}");
                 let bounds = reads as u128 * u128::from(BOUND) * 1_000;
                 assert!(micros + 2_000 >= bounds, "{micros}");
-                assert!(micros < bounds + 25_000 * reads as u128, "{micros}");
+                let past = desk.bounded.past();
+                eprintln!("stops held {store} {word} parts {parts}: past the bound {past:?} us");
+                assert_eq!(past.len(), reads, "each read ends at its bound");
+                assert!(past.iter().all(|micros| *micros < 25_000), "{past:?}");
                 let queries = if form == Form::InTurn {
                     1
                 } else {
