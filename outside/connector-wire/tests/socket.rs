@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use connector_wire::connector::SourceConnector;
 use connector_wire::source::{Mode, Source};
 use connector_wire::wire::Remote;
 use connector_wire::world::{Told, World, asked, at};
-use tod_core::ports::record_store::RecordStore;
+use tod_core::ports::record_store::{InMemoryRecordStore, RecordStore};
 use tod_core::retention::Retention;
 use tod_core::verbs::Lease;
 use tod_kernel::{Kernel, KernelError, Reuse};
@@ -29,25 +29,43 @@ fn checked() -> bool {
     std::env::var_os("CONNECTOR_WIRE_LEASE_CHECK").is_some()
 }
 
+/// Setting `CONNECTOR_WIRE_MEMORY` makes `Bench::new` use `InMemoryRecordStore` even when `sqlite` is true.
+fn on_disk() -> bool {
+    std::env::var_os("CONNECTOR_WIRE_MEMORY").is_none()
+}
+
 struct Bench {
     world: World,
     remote: Arc<Remote>,
     clocked: Arc<Clocked>,
     other: Kernel,
     skew: Arc<AtomicU64>,
+    memory: Option<Arc<InMemoryRecordStore>>,
+    ticking: Arc<AtomicBool>,
     child: Child,
 }
 
 impl Drop for Bench {
     fn drop(&mut self) {
+        self.ticking.store(false, Ordering::SeqCst);
         self.remote.stop();
         let _ = self.child.wait();
     }
 }
 
+fn ticked(memory: &InMemoryRecordStore, on: &AtomicBool) {
+    let mut last = Instant::now();
+    while on.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+        let millis = last.elapsed().as_millis() as u64;
+        memory.advance(millis);
+        last += Duration::from_millis(millis);
+    }
+}
+
 impl Bench {
     fn new(name: &str, class: Retention, wait: Option<Duration>, sqlite: bool) -> Self {
-        Self::made(name, class, wait, sqlite, false)
+        Self::made(name, class, wait, sqlite && on_disk(), false)
     }
 
     fn made(
@@ -76,10 +94,20 @@ impl Bench {
         let skew = Arc::new(AtomicU64::new(0));
         let moved = skew.clone();
         let clock = move || at(wall() + moved.load(Ordering::SeqCst));
-        let store = sqlite.then(|| {
-            let store = SqliteStore::create(&dir.join("store"), Arc::new(clock));
-            Arc::new(store.expect("the directory takes a store")) as Arc<dyn RecordStore>
-        });
+        let memory = (!sqlite).then(|| Arc::new(InMemoryRecordStore::new()));
+        let ticking = Arc::new(AtomicBool::new(true));
+        let store = match memory.clone() {
+            Some(memory) => {
+                let (ticks, on) = (memory.clone(), ticking.clone());
+                std::thread::spawn(move || ticked(&ticks, &on));
+                memory as Arc<dyn RecordStore>
+            }
+            None => {
+                let store = SqliteStore::create(&dir.join("store"), Arc::new(clock));
+                Arc::new(store.expect("the directory takes a store")) as Arc<dyn RecordStore>
+            }
+        };
+        let store = Some(store);
         let observed = Arc::new(AtomicU64::new(400_000));
         let connector = SourceConnector::new(remote.clone(), observed.clone(), None);
         let connector = if at_once {
@@ -100,6 +128,8 @@ impl Bench {
             clocked,
             other,
             skew,
+            memory,
+            ticking,
             child,
         }
     }
@@ -112,6 +142,9 @@ impl Bench {
 
     fn step(&self, millis: u64) {
         self.skew.fetch_add(millis, Ordering::SeqCst);
+        if let Some(memory) = &self.memory {
+            memory.advance(millis);
+        }
     }
 
     fn ask(&self, resource: &str, window: Option<(u64, u64)>) -> Result<Told, KernelError> {

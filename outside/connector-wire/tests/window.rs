@@ -1,12 +1,14 @@
 //! A kept read whose stated window differs from the window asked, on the in-memory store and the SQLite store.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use connector_wire::connector::SourceConnector;
 use connector_wire::flaw::Flaw;
-use connector_wire::source::Mode;
+use connector_wire::source::{Mode, Source};
 use connector_wire::world::{World, asked, at};
+use tod_core::ports::connector::{Answer, Connector, Cover, Read, Window};
 use tod_core::ports::record_store::RecordStore;
 use tod_core::retention::Retention;
 use tod_kernel::Reuse;
@@ -33,7 +35,10 @@ fn play(
     rows: &[(u64, &str)],
     steps: &[Step],
 ) -> Vec<String> {
-    let world = World::with(store, flaw, class);
+    played(&World::with(store, flaw, class), rows, steps)
+}
+
+fn played(world: &World, rows: &[(u64, &str)], steps: &[Step]) -> Vec<String> {
     for (at, body) in rows {
         world.source.write(API, *at, body.as_bytes().to_vec());
     }
@@ -65,11 +70,11 @@ fn play(
             Step::Write(at, body) => world.source.write(API, *at, body.as_bytes().to_vec()),
             Step::Stored(name) => {
                 let stored = world.stored(name);
-                lines.push(format!(
-                    "stored {name}: {} | {}",
-                    stored[4],
-                    stored.last().expect("a last line")
-                ));
+                let (window, last) = match (stored.get(4), stored.last()) {
+                    (Some(window), Some(last)) => (window.as_str(), last.as_str()),
+                    _ => ("not kept", "not kept"),
+                };
+                lines.push(format!("stored {name}: {window} | {last}"));
             }
         }
     }
@@ -377,4 +382,59 @@ fn a_moved_window_a_part_outside_the_window_asked_and_a_transient_read() {
     ];
     let lines = both("cut", Some(Flaw::WholeStatesNoWindow), &rows, &steps);
     holds(&lines, &["  statement: read telemetry n2 100 200"]);
+}
+
+struct Spanned {
+    inner: SourceConnector,
+}
+
+impl Connector for Spanned {
+    fn read(&self, read: &Read) -> Answer {
+        let answer = self.inner.read(read);
+        let (Cover::Whole(freshness), Some(content), None) =
+            (answer.cover(), answer.content(), read.window)
+        else {
+            return answer;
+        };
+        let (reference, revision) = (answer.reference().clone(), answer.revision().cloned());
+        let window = Window::new(at(100), at(251));
+        let observed = answer.observed();
+        Answer::whole(
+            reference,
+            observed,
+            freshness,
+            window,
+            revision,
+            content.clone(),
+        )
+    }
+}
+
+#[test]
+fn a_read_with_no_window_whose_answer_states_a_window() {
+    use Step::{Ask, Stored};
+    let rows = [(100, "a;"), (150, "b;"), (250, "c;")];
+    let steps = [
+        Ask(None, Reuse::Shared),
+        Stored("n1"),
+        Ask(None, Reuse::Shared),
+        Ask(Some((100, 200)), Reuse::Shared),
+        Ask(Some((50, 400)), Reuse::Shared),
+    ];
+    let [memory, sqlite] = stores("spanned").map(|(_, store)| {
+        let (source, clock) = (Arc::new(Source::default()), Arc::new(AtomicU64::new(0)));
+        let inner = SourceConnector::new(source.clone(), clock.clone(), None);
+        let connector = Arc::new(Spanned { inner });
+        let world = World::around(store, source, clock, connector, Retention::Durable);
+        played(&world, &rows, &steps)
+    });
+    assert_eq!(memory, sqlite, "the two stores give the same lines");
+    for line in &memory {
+        eprintln!("spanned None | {line}");
+    }
+    let wanted = [
+        "  statement: read telemetry n1 - -",
+        "stored n1: window 100 251 | a;b;c;",
+    ];
+    holds(&memory, &wanted);
 }

@@ -295,9 +295,10 @@ impl World {
             .trim_start_matches('n')
             .parse()
             .expect("a name of a kept note");
-        let id: NoteId = names[place - 1]
-            .parse()
-            .expect("a note id in its standing spelling");
+        let Some(named) = names.get(place.saturating_sub(1)) else {
+            return Vec::new();
+        };
+        let id: NoteId = named.parse().expect("a note id in its standing spelling");
         drop(names);
         let row = self.store.get(&Key::Note(id)).expect("the store answers");
         let Some(Record::Note(note)) = row.map(|row| row.into_record()) else {
