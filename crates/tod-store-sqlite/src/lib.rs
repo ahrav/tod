@@ -151,6 +151,9 @@ struct Inner {
     again: u32,
     threshold: i64,
     bound: u64,
+    /// `create` and `open` set `wait` to `BUSY_TIMEOUT`, matching the handler timeout `open_file` configures via
+    /// `store::poll`; `from_connection` leaves `wait` at `None`.
+    wait: Option<Duration>,
     main: Option<PathBuf>,
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
@@ -220,7 +223,8 @@ impl SqliteStore {
     /// Makes a new store at `dir`, whose parent must exist, and returns its handle.
     ///
     /// In order, `create` makes `dir` with mode 0700, creates `store.db` empty with mode 0600, syncs and closes
-    /// it, opens the existing file read-write, sets a 5-second busy timeout, `synchronous=FULL` and
+    /// it, opens the existing file read-write, installs a busy handler through `store::poll` with a 5-second
+    /// wait, sets `synchronous=FULL` and
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row for the resulting layout, and sets
@@ -336,7 +340,7 @@ impl SqliteStore {
             schema.map(|schema| (meta, schema)),
             sync,
         )
-        .map(|store| store.owning(share))
+        .map(|store| store.owning(share).waiting(BUSY_TIMEOUT))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -387,7 +391,7 @@ impl SqliteStore {
     /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
-    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `busy_timeout(BUSY_TIMEOUT)` installs for `open`.
+    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `open_file` installs for `open` through `store::poll` with the wait `BUSY_TIMEOUT`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
@@ -501,9 +505,18 @@ impl SqliteStore {
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, sync))
-            .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
+            .and_then(|filled| {
+                validate(
+                    &mut connection,
+                    layout::STEPS,
+                    &path,
+                    filled,
+                    sync,
+                    Some(BUSY_TIMEOUT),
+                )
+            });
         Self::settle(connection, clock, false, true, Some(&path), checked, sync)
-            .map(|store| store.synced(held, sync).owning(share))
+            .map(|store| store.synced(held, sync).owning(share).waiting(BUSY_TIMEOUT))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -645,7 +658,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate(&mut connection, steps, &main, filled, sync)
+            validate(&mut connection, steps, &main, filled, sync, None)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync).owning(share))
@@ -702,6 +715,11 @@ impl SqliteStore {
         self
     }
 
+    fn waiting(self, wait: Duration) -> Self {
+        self.raw().wait = Some(wait);
+        self
+    }
+
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
     /// Where that open or the sync failed, the handle is quarantined at `DirectorySync`.
     fn synced(self, held: std::io::Result<File>, sync: SyncDir<'_>) -> Self {
@@ -731,6 +749,7 @@ impl SqliteStore {
                 again: 0,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
+                wait: None,
                 main,
                 counted: BTreeMap::new(),
                 stamp: None,
@@ -789,6 +808,7 @@ fn validate(
     main: &Path,
     filled: bool,
     sync: SyncDir<'_>,
+    wait: Option<Duration>,
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
     const TEMPORARY: &str = "check the temporary schema";
     const TEMPORARY_OBJECTS: &str = "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)";
@@ -824,12 +844,12 @@ fn validate(
     if !up_to_date(current, steps, meta) {
         if let Some(budget) = early {
             budget?;
-            empty_log(connection, main, sync)?;
+            empty_log(connection, main, sync, wait)?;
         }
         (meta, schema) = migrate(connection, steps, main)?;
     }
     if filled {
-        empty_log(connection, main, sync)?;
+        empty_log(connection, main, sync, wait)?;
     }
     Ok((meta, schema))
 }
@@ -1152,7 +1172,12 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
 /// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
 /// `sync` takes precedence over the error from `truncate`. An error from `rewrite` returns before `truncate` and
 /// before that `sync`.
-fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
+fn empty_log(
+    connection: &mut Connection,
+    main: &Path,
+    sync: SyncDir<'_>,
+    wait: Option<Duration>,
+) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
         Ok(found) if found.is_file() && !shared(main, &found) => {}
@@ -1164,7 +1189,11 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     if holds {
         rewrite(connection, main, &log, sync)?;
     }
-    let emptied = if holds { truncate(connection) } else { Ok(()) };
+    let emptied = if holds {
+        truncate(connection, wait)
+    } else {
+        Ok(())
+    };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
     synced.and(emptied)
 }
@@ -1296,8 +1325,8 @@ fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
-fn truncate(connection: &mut Connection) -> Result<(), OpenError> {
-    match store::checkpoint(connection, store::TRUNCATE, true) {
+fn truncate(connection: &mut Connection, wait: Option<Duration>) -> Result<(), OpenError> {
+    match store::checkpoint(connection, store::TRUNCATE, true, wait) {
         Ok(store::Pass::Whole(0, 0)) => Ok(()),
         Ok(store::Pass::Whole(..)) => Err(OpenError::setting(EMPTY_LOG)),
         Ok(store::Pass::Held) => Err(OpenError::Failed {
@@ -1419,12 +1448,11 @@ fn open_file(path: &Path) -> Result<Connection, OpenError> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection =
+    let mut connection =
         Connection::open_with_flags(path, flags).map_err(OpenError::engine(OPEN_FILE))?;
     hold(&connection)?;
     writable(&connection, OPEN_FILE)?;
-    connection
-        .busy_timeout(BUSY_TIMEOUT)
+    store::poll(&mut connection, BUSY_TIMEOUT)
         .map_err(OpenError::engine("set the busy timeout"))?;
     Ok(connection)
 }

@@ -125,6 +125,21 @@ const PASSES: u16 = 1_023;
 /// Each frame includes a `WAL_FRAME_HDRSIZE`-byte header.
 const LONG: u64 = THRESHOLD.unsigned_abs() * (24 + 512);
 const PAUSE: Duration = Duration::from_millis(1);
+
+pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Result<()> {
+    let mut began = Instant::now();
+    connection.busy_handler(Some(move |count| {
+        if count == 0 {
+            began = Instant::now();
+        }
+        let waiting = began.elapsed() < wait;
+        if waiting {
+            std::thread::sleep(PAUSE);
+        }
+        waiting
+    }))
+}
+
 /// When another connection holds the checkpoint lock, the engine reports busy with `-1` for both frame counts.
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const HELD: [i32; 2] = [SQLITE_BUSY, SQLITE_INTERRUPT];
@@ -303,13 +318,16 @@ pub(crate) enum Pass {
 }
 
 /// `handler` interrupts the connection before returning `false`: in SQLite 3.54.1 the engine tests the interrupt ahead of each frame of the copy loop, so a pass behind that give-up copies zero frames.
+/// `checkpoint` retries a busy lock only while `patient` is true and elapsed time since entry is below `own.unwrap_or(read)`. After the pass, `checkpoint` reinstalls `poll` for `Some(wait)` or restores the original busy timeout for `None`.
 pub(crate) fn checkpoint(
     connection: &mut Connection,
     sql: &str,
     patient: bool,
+    own: Option<Duration>,
 ) -> rusqlite::Result<Pass> {
     let began = Instant::now();
-    let wait = timeout(connection)?;
+    let read = timeout(connection)?;
+    let wait = own.unwrap_or(read);
     let waiting = move || patient && began.elapsed() < wait;
     let interrupt = connection.get_interrupt_handle();
     let handler = move |_| {
@@ -333,7 +351,11 @@ pub(crate) fn checkpoint(
     });
     // SQLite stores 0 in `isInterrupted` when `nVdbeActive` is 0, so the `PRAGMA busy_timeout` that `timeout` runs
     // clears `isInterrupted` if the connection has zero active statements when the PRAGMA starts.
-    let restored = connection.busy_timeout(wait).and(timeout(connection));
+    let restored = match own {
+        Some(wait) => poll(connection, wait),
+        None => connection.busy_timeout(read),
+    };
+    let restored = restored.and(timeout(connection));
     answer.and_then(|pass| restored.map(|_| pass))
 }
 
@@ -384,7 +406,7 @@ impl Inner {
 
     fn room(&mut self) -> Result<(), CommitError> {
         let connection = self.connection.as_mut().ok_or(CommitError::Unavailable)?;
-        match checkpoint(connection, TRUNCATE, true) {
+        match checkpoint(connection, TRUNCATE, true, self.wait) {
             Ok(Pass::Whole(..)) => Ok(()),
             Ok(Pass::Held) => Err(CommitError::Unavailable),
             Err(error) => Err(self.failed(&error)),
@@ -395,7 +417,7 @@ impl Inner {
         let connection = self.connection.as_mut().ok_or(CommitError::Unavailable)?;
         let answer = match row(connection, NOOP) {
             Ok((0, log, copied)) if log >= self.threshold && log > copied => {
-                checkpoint(connection, FULL, false).map(drop)
+                checkpoint(connection, FULL, false, self.wait).map(drop)
             }
             Err(error) if primary(&error) == SQLITE_BUSY => Ok(()),
             Err(error) => Err(error),
