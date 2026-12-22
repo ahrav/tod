@@ -1738,7 +1738,7 @@ impl Engine for Run {
         }
         let mut late = None;
         for id in &pass.unbound {
-            if !left.contains(id) {
+            if pass.faulted || !left.contains(id) {
                 core.late.remove(&(slot, *id));
                 continue;
             }

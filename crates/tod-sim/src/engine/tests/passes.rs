@@ -6,8 +6,8 @@ use tod_core::verbs::{LEASE_TERM_MS, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::{Kernel, KernelError, PassKind, WorkerPass};
 
 use super::{
-    CASE, Did, FailureId, Oracle, Verb, correlation, execute, hold, one_arrival, run_handle,
-    scenario, script, source, witness,
+    CASE, Did, FailureId, Oracle, Push, Verb, arrival, correlation, execute, hold, one_arrival,
+    run_handle, scenario, script, source, witness,
 };
 use crate::engine::{RENEW_BY_MS, RENEW_FROM_MS, TAKE_IN_BY_MS};
 use crate::ports::{Call, Grant, Method};
@@ -131,8 +131,21 @@ fn clause(report: &Report) -> Option<String> {
     }
 }
 
-fn scanned(binds: bool) -> Report {
-    let (hooks, cell) = run_handle();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Quiet,
+    Faulted,
+    Binds,
+}
+
+fn scanned(passes: &'static [Scan]) -> Report {
+    let (mut hooks, cell) = run_handle();
+    let armed = Arc::new(AtomicBool::new(false));
+    let fails = Arc::clone(&armed);
+    hooks.forced = Some(Box::new(move |_, call: &Call| {
+        let fails = call.method == Method::Commit && fails.swap(false, Ordering::Relaxed);
+        fails.then_some(Grant::FailBefore)
+    }));
     let mut done = false;
     let role = script(move |ctx| {
         if std::mem::replace(&mut done, true) {
@@ -146,16 +159,23 @@ fn scanned(binds: bool) -> Report {
         });
         let event = taken.expect("an intake").stored[0];
         let unmarked = Kernel::new(ctx.ports(), ctx.worker());
-        for pass in 0..2 {
+        for &pass in passes {
             ctx.marked(Vec::new(), None, Vec::new(), |_| {
                 unmarked.intake(&source(0), 1).expect("an empty chunk");
-                if binds && pass == 1 {
-                    unmarked.bind(event).expect("a bind");
+                match pass {
+                    Scan::Quiet => {}
+                    Scan::Faulted => {
+                        armed.store(true, Ordering::Relaxed);
+                        assert_eq!(unmarked.bind(event), Err(KernelError::Unavailable));
+                    }
+                    Scan::Binds => {
+                        unmarked.bind(event).expect("a bind");
+                    }
                 }
                 QUIET
             });
         }
-        if binds {
+        if passes.contains(&Scan::Binds) {
             let task = run
                 .world
                 .read(&Key::Event(event))
@@ -177,11 +197,81 @@ fn scanned(binds: bool) -> Report {
 
 #[test]
 fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
-    let unbound = scanned(false);
+    let unbound = scanned(&[Scan::Quiet, Scan::Quiet]);
     assert_eq!(clause(&unbound).as_deref(), Some("bind.late"));
-    let bound = scanned(true);
+    let bound = scanned(&[Scan::Quiet, Scan::Binds]);
     assert_eq!(clause(&bound), None, "{:?}", bound.failure);
     assert_eq!(bound.witnesses.get(witness::BIND), Some(&2));
+    let faulted = scanned(&[Scan::Quiet, Scan::Faulted, Scan::Quiet, Scan::Binds]);
+    assert_eq!(clause(&faulted), None, "{:?}", faulted.failure);
+    assert_eq!(faulted.witnesses.get(witness::BIND), Some(&3));
+}
+
+/// A kernel worker scans three pending events in pages of one. The bind of the one unbound event fails at each
+/// of its three offers, one per sweep. The other six passes are quiet.
+#[test]
+fn a_worker_whose_bind_fails_once_a_sweep_owes_no_bind() {
+    use tod_core::ports::record_store::PageLimit;
+    use tod_core::ports::runner::{InMemoryRunner, Runner};
+    use tod_kernel::{RunLimits, Worker};
+
+    let (mut hooks, cell) = run_handle();
+    let armed = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(Mutex::new(0_u32));
+    let (fails, count) = (Arc::clone(&armed), Arc::clone(&failed));
+    hooks.forced = Some(Box::new(move |_, call: &Call| {
+        let binds = call.method == Method::Commit && !call.tasks.is_empty();
+        let fails = binds && fails.load(Ordering::Relaxed);
+        *hold(&count, "failed binds") += u32::from(fails);
+        fails.then_some(Grant::FailBefore)
+    }));
+    let mut done = false;
+    let role = script(move |ctx| {
+        if std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        run.core().plan.stop();
+        ctx.scans(source(0), 1);
+        let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 3)
+        });
+        let events = taken.expect("an intake").stored;
+        assert_eq!(events.len(), 3);
+        let unmarked = Kernel::new(ctx.ports(), ctx.worker());
+        let leased = |event| {
+            let task = unmarked.bind(event).expect("a bind").expect("a new task");
+            (event, unmarked.claim(task).expect("a claim"))
+        };
+        let mut held = vec![leased(events[0]), leased(events[1])];
+        let runner: Arc<dyn Runner> = Arc::new(InMemoryRunner::default());
+        let page = PageLimit::new(1).expect("a page inside the store's limit");
+        let limits = RunLimits::new(1, 1, page);
+        let made = Worker::new(ctx.ports(), runner, vec![source(0)], limits);
+        let mut worker = made.expect("a worker id inside its range");
+        armed.store(true, Ordering::Relaxed);
+        for pass in 0..9 {
+            let did = ctx.pass(Vec::new(), None, Vec::new(), &mut worker).did;
+            assert_eq!(did, PassKind::Idle, "pass {pass}");
+        }
+        armed.store(false, Ordering::Relaxed);
+        held.push(leased(events[2]));
+        for (event, lease) in held {
+            let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+            unmarked.commit_step(&lease, step).expect("the finish");
+        }
+        Ok(Did::Acted)
+    });
+    let pushes = (0..3).map(|at| Push {
+        source: 0,
+        ready: Box::new(|_| true),
+        content: Box::new(move |_| arrival(&format!("k{at}"))),
+    });
+    let scenario = scenario(vec![vec![role]], pushes.collect());
+    let report = execute(scenario, CASE, 0, Oracle::On, hooks).0;
+    assert_eq!(clause(&report), None, "{:?}", report.failure);
+    assert_eq!(*hold(&failed, "failed binds"), 3);
+    assert_eq!(report.witnesses.get(witness::BIND), Some(&6));
 }
 
 /// With one stored event and a page size of one, the engine credits the seeking rounds of five slack passes
