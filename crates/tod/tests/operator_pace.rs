@@ -16195,6 +16195,48 @@ fn phases_told(label: &str, looks: &[Look], began: u64, marks: &[(&str, u64)], t
     }
 }
 
+type BackRead = (u64, String, Option<u64>, Option<u64>);
+
+fn check_told(label: &str, reads: &[BackRead]) {
+    if reads.is_empty() {
+        return;
+    }
+    let healthy = |read: &BackRead| read.1.starts_with("healthy/");
+    let first = reads.iter().find(|read| healthy(read)).map(|read| read.0);
+    let answered = reads.iter().find(|read| read.2.is_some()).map(|read| read.0);
+    println!(
+        "{label}: check: the health file read healthy first {first:?} ms behind the unit's start; \
+         the document answered first at {answered:?} ms; reads: {}",
+        reads.len()
+    );
+    for apart in [1_usize, 6] {
+        let pairs = reads.len().saturating_sub(apart);
+        let pass = |at: usize| {
+            let (one, two) = (&reads[at], &reads[at + apart]);
+            healthy(one) && healthy(two) && one.2.is_some() && two.2 > one.2
+        };
+        let passed = (0..pairs).find(|at| pass(*at));
+        let passed = passed.map(|at| (reads[at].0, reads[at + apart].0));
+        let stood = (0..pairs).filter(|at| healthy(&reads[*at]) && !pass(*at));
+        let stood: Vec<u64> = stood.map(|at| reads[at].0).collect();
+        let at_16 = (0..pairs).find(|at| reads[*at].0 >= 16_000);
+        let at_16 = at_16.map(|at| (reads[at].0, reads[at + apart].0, pass(at)));
+        println!(
+            "{label}: check: a read paired with the read {apart} later: the first pair that passes \
+             (ms of each read): {passed:?}; pairs with a healthy file that do not pass: {} from \
+             {:?} ms to {:?} ms; the pair at 16 s (ms, ms, passes): {at_16:?}",
+            stood.len(),
+            stood.first(),
+            stood.last()
+        );
+    }
+    let lines: Vec<String> = reads
+        .iter()
+        .map(|(at, file, passes, accepted)| format!("{at}:{file}:{passes:?}:{accepted:?}"))
+        .collect();
+    println!("{label}: check: reads by ms, file, passes, accepted: {lines:?}");
+}
+
 fn document_line(side: &Side) -> String {
     health_through(side).map_or_else(|error| error, |read| read.line())
 }
@@ -16552,8 +16594,43 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
                 layout()
             ));
         }
+        let back_exe = match std::env::var_os("TOD_REDEPLOY_BACK_TRACE").map(PathBuf::from) {
+            Some(to) => {
+                let traced = held.root().join("traced-exe");
+                let calls = "fsync,fdatasync,ftruncate,fallocate,sync_file_range,pwrite64,write";
+                let text = format!(
+                    "#!/bin/sh\nexec strace -f -y -ttt -T -e trace={calls} -o {} {} \"$@\"\n",
+                    to.display(),
+                    old_exe.display()
+                );
+                fs::write(&traced, text).expect("the traced start is written");
+                let mode = fs::Permissions::from_mode(0o755);
+                fs::set_permissions(&traced, mode).expect("the traced start may run");
+                traced
+            }
+            None => old_exe.clone(),
+        };
         let unit_c_at = now_ms();
-        let unit_c = unit_of(&old_exe, "back");
+        let reads_s = knob("TOD_REDEPLOY_BACK_READS_S", 0);
+        let side_read = &side;
+        let reader = scope.spawn(move || {
+            let mut reads: Vec<BackRead> = Vec::new();
+            while now_ms() < unit_c_at + reads_s * 1_000 {
+                let from = Instant::now();
+                let at = now_ms() - unit_c_at;
+                let read = side_read.call_within(&get("/v1/health"), Duration::from_millis(900));
+                let read = read.ok().filter(|(code, _)| *code == 200);
+                let doc = read
+                    .and_then(|(_, body)| serde_json::from_slice::<serde_json::Value>(&body).ok());
+                let passes = doc.as_ref().and_then(|doc| doc["passes"].as_u64());
+                let source = doc.as_ref().map(|doc| &doc["sources"][0]);
+                let accepted = source.and_then(|source| source["accepted"].as_u64());
+                reads.push((at, health_of(root), passes, accepted));
+                std::thread::sleep(Duration::from_secs(1).saturating_sub(from.elapsed()));
+            }
+            reads
+        });
+        let unit_c = unit_of(&back_exe, "back");
         *current.lock().expect("the unit's name") = unit_c.name.clone();
         let up_c = unit_up(&unit_c, root, limit);
         say(format!(
@@ -16617,6 +16694,7 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             say(check_line());
         }
         wait_until(unit_c_at + back_s * 1_000);
+        check_told(label, &reader.join().expect("the reads end"));
         halt.store(true, Ordering::SeqCst);
         let fed = sender.join().expect("the sender ends");
         let (mut level, from) = (0, Instant::now());
