@@ -267,8 +267,6 @@ Each reads as the landed sentence above that states the same.
 - Where a question makes two calls, the `unchecked` words stand in call order and name no call.
 - No case holds the rule's place ahead of the probe, or that the word takes the call's bounds and not the question's
   window.
-- No case reads the word for a read with no window whose answer states one. The rule keeps that answer, so it carries
-  no word.
 - No case reads a `changed` line beside the word.
 - No product code registers a connector and no run reaches one, so nothing is exposed today. None is registered ahead
   of this ticket's landing, and none ahead of the suite rows that fail the wrong connectors whose answer the keep
