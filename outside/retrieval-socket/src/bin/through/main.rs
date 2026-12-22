@@ -88,6 +88,7 @@ fn main() {
     let (inside, first) = (number(0) == 1, number(0) == 1);
     let relayed = number(0) == 1;
     let faults = number(0) as usize;
+    let listing = number(0) == 1;
     assert!(relayed || faults == 0, "a fault is laid in the relay");
     let mut wired: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut faulted = 0_u64;
@@ -200,6 +201,7 @@ fn main() {
                     other += began.elapsed().as_micros();
                     calls += 1;
                     let words = [scene.hook.met(), theirs_hook.met()];
+                    let keys = [scene.hook.keys(), theirs_hook.keys()];
                     for (side, words) in words.iter().enumerate() {
                         *by_call[side].entry(met(words)).or_default() += 1;
                         for word in words {
@@ -208,6 +210,7 @@ fn main() {
                     }
                     *sides.entry((met(&words[0]), met(&words[1]))).or_default() += 1;
                     let mut even = true;
+                    let mut fired_on = [false, false];
                     if let Some((_, staging)) = &staged {
                         hooked += 1;
                         scene.hook.cancel();
@@ -220,6 +223,7 @@ fn main() {
                         };
                         let (first, second) = (taken(0), taken(1));
                         even = first.is_some() == second.is_some();
+                        fired_on = [first.is_some(), second.is_some()];
                         uneven += u64::from(!even);
                         fired += u64::from(first.is_some());
                         let made = first.unwrap_or_else(|| scene.remote.lay(staging));
@@ -235,6 +239,27 @@ fn main() {
                         heard(&told, &mine, workspace),
                         heard(&said, &theirs, workspace),
                     );
+                    if listing {
+                        let kind = staged.as_ref().map_or_else(String::new, |(_, staging)| {
+                            let text = format!("{staging:?}");
+                            let end = text.find(|c: char| !c.is_alphanumeric());
+                            text[..end.unwrap_or(text.len())].to_owned()
+                        });
+                        let side = |heard: &told::Heard| {
+                            let items = heard.ranked.join("|");
+                            format!("{}\t{}\t{}\t{items}", heard.kind, heard.more, heard.gaps)
+                        };
+                        println!(
+                            "call\t{sequence}\t{place}\t{seat}\t{}\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            laid_fault.as_deref().unwrap_or(""),
+                            fired_on[0],
+                            fired_on[1],
+                            side(&told),
+                            side(&said),
+                            keys[0].join(","),
+                            keys[1].join(","),
+                        );
+                    }
                     if let Some(fault) = &laid_fault {
                         scene.relay.as_ref().expect("a relayed scene").clear();
                         faulted += 1;

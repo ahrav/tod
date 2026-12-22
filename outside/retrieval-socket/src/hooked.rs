@@ -18,6 +18,7 @@ pub struct Hooked {
     hooks: Mutex<BTreeMap<usize, Hook>>,
     bound: Mutex<Option<Binding>>,
     met: Mutex<Vec<&'static str>>,
+    keys: Mutex<Vec<String>>,
 }
 
 fn outcome(request: &ReadRequest, answer: ReadAnswer) -> &'static str {
@@ -44,6 +45,7 @@ impl Hooked {
             hooks: Mutex::default(),
             bound: Mutex::default(),
             met: Mutex::default(),
+            keys: Mutex::default(),
         }
     }
 
@@ -55,6 +57,12 @@ impl Hooked {
     pub fn met(&self) -> Vec<&'static str> {
         let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *met)
+    }
+
+    /// `keys` drains one `source:key=outcome` word for each Read recorded since the previous drain, in Read order.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *keys)
     }
 
     pub fn cancel(&self) {
@@ -112,6 +120,15 @@ impl Retrieval for Hooked {
         drop(bound);
         let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
         met.push(word);
+        drop(met);
+        let named = format!(
+            "{}:{}={word}",
+            request.source.as_str(),
+            request.key.as_str()
+        );
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.push(named);
+        drop(keys);
         reply
     }
 }

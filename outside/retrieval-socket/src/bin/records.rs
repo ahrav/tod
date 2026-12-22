@@ -18,6 +18,7 @@ enum Change {
     Recompart,
     Flag,
     Move,
+    Inside(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,24 +30,18 @@ enum Second {
     Moved,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Cell {
-    name: &'static str,
+    name: String,
     ranked: bool,
     notes: bool,
     change: Change,
     second: Second,
 }
 
-const fn cell(
-    name: &'static str,
-    ranked: bool,
-    notes: bool,
-    change: Change,
-    second: Second,
-) -> Cell {
+fn cell(name: &str, ranked: bool, notes: bool, change: Change, second: Second) -> Cell {
     Cell {
-        name,
+        name: name.to_owned(),
         ranked,
         notes,
         change,
@@ -54,100 +49,107 @@ const fn cell(
     }
 }
 
-const CELLS: [Cell; 14] = [
-    cell("ranked, no change", true, true, Change::None, Second::None),
-    cell(
-        "the fallback, no change",
-        false,
-        true,
-        Change::None,
-        Second::None,
-    ),
-    cell(
-        "records alone, no change",
-        false,
-        false,
-        Change::None,
-        Second::None,
-    ),
-    cell(
-        "ranked, the home claim disputed between the return and the turn",
-        true,
-        true,
-        Change::Dispute,
-        Second::None,
-    ),
-    cell(
-        "ranked, the side claim put in a compartment the chain does not read",
-        true,
-        true,
-        Change::Recompart,
-        Second::None,
-    ),
-    cell(
-        "ranked, the sibling's untrusted claim disputed",
-        true,
-        true,
-        Change::Flag,
-        Second::None,
-    ),
-    cell(
-        "ranked, the identity moved between the return and the turn",
-        true,
-        true,
-        Change::Move,
-        Second::None,
-    ),
-    cell(
-        "records alone, the identity moved between the return and the turn",
-        false,
-        false,
-        Change::Move,
-        Second::None,
-    ),
-    cell(
-        "the fallback, the identity moved between the return and the turn",
-        false,
-        true,
-        Change::Move,
-        Second::None,
-    ),
-    cell(
-        "ranked, a second turn with no evidence",
-        true,
-        true,
-        Change::None,
-        Second::Plain,
-    ),
-    cell(
-        "ranked, a second turn with no evidence past the items' deadline",
-        true,
-        true,
-        Change::None,
-        Second::Late,
-    ),
-    cell(
-        "ranked, a second turn with the items of a second call",
-        true,
-        true,
-        Change::None,
-        Second::Fresh,
-    ),
-    cell(
-        "ranked, the identity moved ahead of a second turn with no evidence",
-        true,
-        true,
-        Change::None,
-        Second::Moved,
-    ),
-    cell(
-        "records alone, a second turn with no evidence",
-        false,
-        false,
-        Change::None,
-        Second::Plain,
-    ),
-];
+fn cells() -> Vec<Cell> {
+    let mut cells = vec![
+        cell("ranked, no change", true, true, Change::None, Second::None),
+        cell(
+            "the fallback, no change",
+            false,
+            true,
+            Change::None,
+            Second::None,
+        ),
+        cell(
+            "records alone, no change",
+            false,
+            false,
+            Change::None,
+            Second::None,
+        ),
+        cell(
+            "ranked, the home claim disputed between the return and the turn",
+            true,
+            true,
+            Change::Dispute,
+            Second::None,
+        ),
+        cell(
+            "ranked, the side claim put in a compartment the chain does not read",
+            true,
+            true,
+            Change::Recompart,
+            Second::None,
+        ),
+        cell(
+            "ranked, the sibling's untrusted claim disputed",
+            true,
+            true,
+            Change::Flag,
+            Second::None,
+        ),
+        cell(
+            "ranked, the identity moved between the return and the turn",
+            true,
+            true,
+            Change::Move,
+            Second::None,
+        ),
+        cell(
+            "records alone, the identity moved between the return and the turn",
+            false,
+            false,
+            Change::Move,
+            Second::None,
+        ),
+        cell(
+            "the fallback, the identity moved between the return and the turn",
+            false,
+            true,
+            Change::Move,
+            Second::None,
+        ),
+        cell(
+            "ranked, a second turn with no evidence",
+            true,
+            true,
+            Change::None,
+            Second::Plain,
+        ),
+        cell(
+            "ranked, a second turn with no evidence past the items' deadline",
+            true,
+            true,
+            Change::None,
+            Second::Late,
+        ),
+        cell(
+            "ranked, a second turn with the items of a second call",
+            true,
+            true,
+            Change::None,
+            Second::Fresh,
+        ),
+        cell(
+            "ranked, the identity moved ahead of a second turn with no evidence",
+            true,
+            true,
+            Change::None,
+            Second::Moved,
+        ),
+        cell(
+            "records alone, a second turn with no evidence",
+            false,
+            false,
+            Change::None,
+            Second::Plain,
+        ),
+    ];
+    for get in 1..=21 {
+        let name = format!("ranked, the identity moved inside the turn, ahead of its get {get}");
+        cells.push(cell(&name, true, true, Change::Inside(get), Second::None));
+    }
+    cells
+}
 
 fn turned(turn: &Result<EvidenceTurn, KernelError>) -> String {
     match turn {
@@ -179,7 +181,7 @@ fn items(result: &Result<Gathered, KernelError>) -> Option<Vec<Item>> {
     }
 }
 
-fn play(program: &Path, dir: &Path, cell: Cell, deadline: u64) -> String {
+fn play(program: &Path, dir: &Path, cell: &Cell, deadline: u64) -> String {
     let [first, second] = people();
     let bench = Bench::listed(program, dir, &[first, second], 1 << 50, None, cell.ranked);
     let (root, own, sibling) = (
@@ -233,6 +235,13 @@ fn play(program: &Path, dir: &Path, cell: Cell, deadline: u64) -> String {
         Change::Recompart => bench.rewrite(&keys[1], |claim| claim.compartment = away),
         Change::Flag => bench.rewrite(&keys[2], |claim| claim.state = ClaimState::Disputed),
         Change::Move => rehome(&*bench.store, bench.places[0].task, sibling),
+        Change::Inside(get) => {
+            let (store, task) = (bench.tally.inner(), bench.places[0].task);
+            let at = bench.tally.tally().gets + get;
+            bench
+                .tally
+                .at_get(at, move || rehome(&*store, task, sibling));
+        }
     }
     let tally = bench.tally.tally();
     let turn = items(&result).map(|items| bench.turn(0, b"own qzown ", &items));
@@ -294,7 +303,7 @@ fn main() {
     println!(
         "cell\tplay\tgather\tms\tstore calls of the gather\tturn\tstore calls of the turn\tsecond turn\thanded\tbilled\tsettled/holds: root, own, sibling\texposed\tread_private\ttask row moved\twarm-up\tdeadline {deadline}"
     );
-    for (place, cell) in CELLS.into_iter().enumerate() {
+    for (place, cell) in cells().into_iter().enumerate() {
         if only != u64::MAX && only != place as u64 {
             continue;
         }
@@ -302,8 +311,8 @@ fn main() {
             let dir = base.join(format!("c{place}r{repeat}"));
             std::fs::create_dir_all(&dir).expect("the play's directory");
             let (row, rows) = mpsc::channel();
-            let (program, held) = (program.clone(), dir.clone());
-            std::thread::spawn(move || row.send(play(&program, &held, cell, deadline)));
+            let (program, held, played) = (program.clone(), dir.clone(), cell.clone());
+            std::thread::spawn(move || row.send(play(&program, &held, &played, deadline)));
             let bound = Duration::from_millis(10 * deadline + 10_000);
             match rows.recv_timeout(bound) {
                 Ok(row) => println!("{}\t{repeat}\t{row}", cell.name),

@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{
@@ -41,12 +41,15 @@ impl Tally {
     }
 }
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 pub struct Tallied {
     inner: Arc<dyn RecordStore>,
     gets: AtomicU64,
     pages: AtomicU64,
     commits: AtomicU64,
     refused: AtomicU64,
+    hook: Mutex<Option<(u64, Hook)>>,
 }
 
 impl Tallied {
@@ -58,7 +61,19 @@ impl Tallied {
             pages: AtomicU64::new(0),
             commits: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            hook: Mutex::default(),
         }
+    }
+
+    /// `inner` is the wrapped handle, whose calls the tally leaves out.
+    pub fn inner(&self) -> Arc<dyn RecordStore> {
+        self.inner.clone()
+    }
+
+    /// `at_get` runs `hook` once, ahead of the get that brings the count of gets to `count`.
+    pub fn at_get(&self, count: u64, hook: impl FnOnce() + Send + 'static) {
+        let mut held = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
+        *held = Some((count, Box::new(hook)));
     }
 
     pub fn tally(&self) -> Tally {
@@ -81,7 +96,14 @@ impl RecordStore for Tallied {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.gets.fetch_add(1, SeqCst);
+        let count = self.gets.fetch_add(1, SeqCst) + 1;
+        let hook = {
+            let mut held = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
+            held.take_if(|held| held.0 == count)
+        };
+        if let Some((_, hook)) = hook {
+            hook();
+        }
         self.inner.get(key)
     }
 
