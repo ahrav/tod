@@ -1026,3 +1026,279 @@ fn an_acknowledgement_ahead_of_the_stored_position_fails_the_run_with_i1_b() {
         failure.detail
     );
 }
+
+#[test]
+fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
+    use tod_core::ports::record_store::{IndexEntry, Record, Versioned};
+    use tod_core::predicates::Snapshot;
+    use tod_core::records::{
+        CancelRule, CompartmentId, FencingToken, ScopeId, Serves, Task, TaskId, Trigger, Wait,
+        WaitState, WorkerId,
+    };
+    use tod_core::verbs::Lease;
+
+    use crate::engine::Sought;
+    use crate::ports::{Asked, Engine, Found, Reading};
+    use crate::world::testing::START;
+    let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+    let home = CompartmentId::of(scope);
+    let id = TaskId::mint(START, 2).expect("a time inside the id range");
+    let token = FencingToken::INITIAL.successor().expect("a granted token");
+    let mut task = Task::new(id, Serves::Goal, scope, home, START);
+    (task.lease_holder, task.lease_expires_at) = (WorkerId::mint(START, 3), Some(START));
+    task.fencing_token = token;
+    let view = |state: Option<WaitState>| {
+        let stored = state.map(|state| {
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let mut wait = Wait::new(correlation(), id, trigger, START, rule, scope, home, START);
+            wait.state = state;
+            Record::Wait(wait)
+        });
+        let rows = std::iter::once(Record::Task(task.clone())).chain(stored);
+        let rows = rows.map(|row| Versioned::new(row, 1));
+        Snapshot::new(START, rows, Vec::new(), Vec::new())
+    };
+    let verb = Verb::RegisterWait(correlation());
+    let lease = Lease::new(id, token, START);
+    let mut sought = Sought::open(&lease, &verb, &view(None));
+    assert_eq!((sought.last, sought.fresh), (None, None));
+    let (open, done) = (
+        Some(Found::Stored(WaitState::Open)),
+        Some(Found::Stored(WaitState::Completed)),
+    );
+    let opened = Sought::open(&lease, &verb, &view(Some(WaitState::Open)));
+    assert_eq!(
+        (opened.last, opened.fresh),
+        (open, open),
+        "an open takes the answer"
+    );
+    sought.take(&view(Some(WaitState::Open)));
+    assert_eq!(
+        (sought.last, sought.fresh),
+        (open, None),
+        "a judged state alone"
+    );
+    let row = |version| Reading {
+        asked: Asked::Row,
+        rows: vec![(Key::Wait(correlation()), version)],
+    };
+    sought.read(row(Some(1)));
+    assert_eq!(sought.fresh, open, "a new reading takes the last answer");
+    sought.take(&view(Some(WaitState::Completed)));
+    sought.read(row(Some(1)));
+    assert_eq!(sought.fresh, open, "a repeated reading keeps the cut");
+    sought.read(row(Some(2)));
+    assert_eq!(sought.fresh, done, "the same key at another version");
+    sought.take(&view(Some(WaitState::Open)));
+    sought.read(row(Some(1)));
+    assert_eq!(sought.fresh, done, "a reading repeated behind another");
+    let empty = || Reading {
+        asked: Asked::Page(IndexEntry::ChildOf(id), None),
+        rows: Vec::new(),
+    };
+    sought.take(&view(None));
+    sought.read(empty());
+    assert_eq!(sought.fresh, None, "an empty page asked first");
+    sought.take(&view(Some(WaitState::Open)));
+    sought.read(empty());
+    assert_eq!(sought.fresh, None, "the empty page asked again");
+    sought.take(&view(Some(WaitState::Completed)));
+    sought.read(Reading {
+        asked: Asked::Open(id, None),
+        rows: Vec::new(),
+    });
+    assert_eq!(sought.fresh, done, "an empty page of another ask");
+    sought.take(&view(Some(WaitState::Open)));
+    let (idle, planted) = (SlotId(7), Mutex::new(Some(sought)));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&answers);
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |run, _, _| {
+            if let Some(sought) = hold(&planted, "planted").take() {
+                run.core().sought.insert(idle, sought);
+                let first = run.found(idle);
+                run.reading(idle, &|| row(Some(3)));
+                hold(&sink, "answers").extend([first, run.found(idle)]);
+                run.core().sought.remove(&idle);
+            }
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(pumps(1), CASE, 0, Oracle::On, hooks);
+    passed(&report);
+    let cut = vec![Some(done); 2];
+    assert_eq!(*hold(&answers, "answers"), cut, "the run answers the cut");
+}
+
+type Dispatched = (
+    Result<tod_core::records::OperationState, tod_kernel::KernelError>,
+    Option<Option<crate::ports::Found>>,
+    Result<(), Failure>,
+    Option<Option<crate::ports::Found>>,
+);
+
+type Send = fn(
+    &tod_kernel::Kernel,
+    &tod_core::verbs::Lease,
+    tod_core::records::OperationId,
+) -> Result<tod_core::records::OperationState, tod_kernel::KernelError>;
+
+/// The role takes one action per step under the lease for the first arrival's task. The host grants publish
+/// authority for `to` throughout the task's scope chain.
+fn dispatched_behind(
+    to: tod_core::records::DestinationId,
+    edit: fn(&crate::slot::SlotContext, &tod_core::verbs::Lease, tod_core::records::OperationId),
+    send: Send,
+) -> (Report, Option<Dispatched>) {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::EffectKind;
+    use tod_core::verbs::EffectRequest;
+
+    use crate::ports::Engine;
+    use crate::roles::settled;
+    let seen: Arc<Mutex<Option<Dispatched>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let engine = Arc::new(Mutex::new(std::sync::Weak::<crate::engine::Run>::new()));
+    let hooks = Hooks {
+        run: Some(Arc::clone(&engine)),
+        ..Hooks::default()
+    };
+    let mut dispatch = None;
+    let (mut acts, mut sent) = (0, None);
+    let role = holder(move |ctx, _, lease| {
+        acts += 1;
+        match acts {
+            1 => {
+                let mut next = ctx.world().task(lease.task).map(|task| task.scope);
+                let mut grant = Transaction::new();
+                while let Some(id) = next
+                    && let Some(held) = ctx.world().stored(&Key::Scope(id))
+                    && let (version, Record::Scope(mut scope)) =
+                        (held.version(), held.into_record())
+                {
+                    next = scope.parent;
+                    scope.authority = scope.authority.with_publish(to.clone());
+                    grant = grant.put(Record::Scope(scope), Expect::Version(version));
+                }
+                let store = ctx.world().host().record_store();
+                store.commit(grant).expect("the grant commits");
+                Some(Ok(None))
+            }
+            2 => {
+                let kind = EffectKind::new("send").expect("a valid label");
+                let request = EffectRequest::new(kind, to.clone(), b"hello".to_vec());
+                let verb = Verb::RequestEffect(to.clone());
+                let stored = ctx.call(verb, Some(&lease), |kernel| {
+                    kernel.request_effect(&lease, request)
+                });
+                sent = Some(stored.expect("the request stores its intent"));
+                Some(Ok(None))
+            }
+            3 => {
+                edit(ctx, &lease, sent?);
+                Some(Ok(None))
+            }
+            4 => {
+                let id = sent?;
+                let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+                    send(kernel, &lease, id)
+                });
+                let watched = ctx.found();
+                let judged = settled(ctx, id, &answer);
+                dispatch = Some((answer, watched, judged));
+                assert_eq!(
+                    ctx.found(),
+                    watched,
+                    "dispatch is the only verb in this step"
+                );
+                Some(Ok(None))
+            }
+            5 => {
+                let verb = Verb::CancelTask(lease.task);
+                let (answer, watched, judged) =
+                    dispatch.take().expect("dispatch precedes cancellation");
+                let result = ctx.call(verb, None, |kernel| {
+                    let run = hold(&engine, "engine").upgrade().expect("live run");
+                    *hold(&sink, "seen") = Some((answer, watched, judged, run.found(SlotId(0))));
+                    kernel.cancel_task(lease.task)
+                });
+                Some(taken(result))
+            }
+            _ => None,
+        }
+    });
+    let (report, _) = execute(
+        calm(scenario(vec![vec![pump(), role]], one_arrival())),
+        CASE,
+        0,
+        Oracle::On,
+        hooks,
+    );
+    let seen = hold(&seen, "seen").take();
+    (report, seen)
+}
+
+/// `host_put` applies `edit` to the row at `key` and writes it through the unwrapped host handle, using the stored
+/// version as the write precondition.
+fn host_put(
+    ctx: &crate::slot::SlotContext,
+    key: &Key,
+    edit: impl FnOnce(&mut tod_core::ports::record_store::Record),
+) {
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    let held = ctx.world().stored(key).expect("a stored row");
+    let version = held.version();
+    let mut row = held.into_record();
+    edit(&mut row);
+    let put = Transaction::new().put(row, Expect::Version(version));
+    let store = ctx.world().host().record_store();
+    store.commit(put).expect("the host's put commits");
+}
+
+#[test]
+fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
+    use tod_core::message::OWNER;
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::DestinationId;
+    use tod_kernel::{DenialKind, KernelError};
+    let owner = DestinationId::new(OWNER).expect("the owner's destination");
+    let (report, seen) = dispatched_behind(
+        owner,
+        |ctx, _, id| {
+            let blobs = ctx.world().host().ports().blob_store;
+            host_put(ctx, &Key::Operation(id), |row| {
+                if let Record::Operation(operation) = row {
+                    let swapped = blobs.put(operation.compartment, b"no header");
+                    operation.payload_hash = swapped.expect("the blob is stored");
+                }
+            });
+        },
+        |kernel, lease, id| kernel.dispatch(lease, id),
+    );
+    passed(&report);
+    let (answer, watched, judged, later) = seen.expect("the role dispatched");
+    assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
+    assert_eq!(watched, Some(None));
+    assert_eq!(judged, Ok(()));
+    assert_eq!(later, None, "a start mark drops the slot's watch");
+}
+
+#[test]
+fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
+    use tod_kernel::{DenialKind, KernelError};
+    let (report, seen) = dispatched_behind(
+        to(0),
+        |_, _, _| (),
+        |_, _, _| Err(KernelError::Denied(DenialKind::Publish)),
+    );
+    passed(&report);
+    let (answer, watched, judged, later) = seen.expect("the role dispatched");
+    assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
+    assert_eq!(watched, Some(None));
+    let unclassified = Failure {
+        id: FailureId::UnclassifiedError,
+        detail: "Denied(Publish)".to_owned(),
+    };
+    assert_eq!(judged, Err(unclassified));
+    assert_eq!(later, None, "a start mark drops the slot's watch");
+}
