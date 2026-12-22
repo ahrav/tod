@@ -29,6 +29,11 @@ use tod_kernel::{Connectors, HostRefusal, Kernel, KernelError, Reading};
 use p5_model::Blobs;
 use scan::{Hit, Place, assert_none, hex, holds, terms};
 use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, peer_put, snapshot, wait_on};
+use tod_core::records::{Cause, RunId, TraceEntry, TraceId};
+use tod_core::trace::TraceError;
+use tod_kernel::{Consulted, Need, Reuse};
+
+use p5_model::{entry_at, payload_of};
 
 const TOKEN: &str = "tok-5e1f";
 const CONTENT: &[u8] = b"api 503 since deploy d41 tok-5e1f";
@@ -1155,5 +1160,873 @@ fn the_matcher_finds_each_form_of_a_term() {
         scan::scan(&both, &[], &commit, &[]),
         [(Place::Commit(0), 0), (Place::Commit(0), 1)],
         "the scan reads a record's stored bytes and its debug text"
+    );
+}
+
+fn ask(world: &World, connectors: &Connectors, need: &Need, reuse: Reuse) -> Consulted {
+    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    ask_in(world, run, connectors, need, reuse)
+}
+
+fn ask_in(
+    world: &World,
+    run: RunId,
+    connectors: &Connectors,
+    need: &Need,
+    reuse: Reuse,
+) -> Consulted {
+    let kernel = &world.rig.kernel;
+    let asked = kernel.consult_connector(connectors, &world.lease, run, need, reuse);
+    asked.expect("the question returns Ok")
+}
+
+fn need(connection: &ConnectionId, read: &Read) -> Need {
+    Need {
+        connection: connection.clone(),
+        read: read.clone(),
+        allowance_ms: 0,
+    }
+}
+
+fn statement(world: &World, id: TraceId) -> (TraceEntry, String) {
+    let entry = entry_at(world.rig.observer(), id).expect("the statement entry stands");
+    let payload = payload_of(&*world.rig.ports.ports().blob_store, &entry);
+    (
+        entry,
+        String::from_utf8(payload).expect("a statement is text"),
+    )
+}
+
+fn reuse_entries(world: &World) -> usize {
+    let entries = world.rig.trace_entries().into_iter();
+    entries
+        .filter(|entry| entry.kind.as_str() == "reuse")
+        .count()
+}
+
+/// `refused` asserts that the question's one reading is `want`, that it hands no content, and that its
+/// statement is the one line `unchecked <connection> refused`.
+#[track_caller]
+fn refused(world: &World, consulted: &Consulted, connection: &ConnectionId, want: HostRefusal) {
+    let refusal = matches!(consulted.readings[..], [Reading::Refused(check)] if check == want);
+    assert!(refusal, "one reading, {want:?}: {:?}", consulted.readings);
+    let handed = consulted.readings.iter().filter_map(Reading::turn_bytes);
+    assert_eq!(handed.count(), 0, "a refused question hands no content");
+    let (_, payload) = statement(world, consulted.statement);
+    let line = format!("tod reuse v1\nunchecked {} refused\n", connection.as_str());
+    assert_eq!(payload, line, "{want:?}: the statement says refused");
+}
+
+fn kept_once(world: &World, connectors: &Connectors, read: &Read) -> NoteId {
+    let first = ask(
+        world,
+        connectors,
+        &need(&world.connection, read),
+        Reuse::Fresh,
+    );
+    let [Reading::Answered { kept, .. }] = &first.readings[..] else {
+        panic!("one answered reading: {:?}", first.readings);
+    };
+    kept.expect("a complete durable answer is kept")
+}
+
+/// `covered` asks the kept question with `Reuse::Shared` and asserts that the keep's cover holds it: the kept
+/// content is handed, no call is made, a walk reads the kept note's key and the debug text shows no token.
+#[track_caller]
+fn covered(
+    world: &World,
+    connectors: &Connectors,
+    connector: &InMemoryConnector,
+    read: &Read,
+    kept: &Key,
+) {
+    let (walks, calls) = (world.store.reads(kept), connector.reads().len());
+    let consulted = ask(
+        world,
+        connectors,
+        &need(&world.connection, read),
+        Reuse::Shared,
+    );
+    let handed = consulted.readings.iter().filter_map(Reading::turn_bytes);
+    let handed: Vec<_> = handed.map(|bytes| bytes.map(<[u8]>::to_vec)).collect();
+    assert_eq!(
+        handed,
+        [Ok(CONTENT.to_vec())],
+        "the keep's cover holds the question"
+    );
+    assert!(
+        world.store.reads(kept) > walks,
+        "the walk reads the kept note's key"
+    );
+    assert!(
+        matches!(consulted.readings[..], [Reading::Reused(_)]),
+        "one kept reading"
+    );
+    let shown = format!("{:?}", consulted.readings);
+    let decimal: Vec<String> = TOKEN.bytes().map(|byte| byte.to_string()).collect();
+    assert!(
+        !shown.contains(TOKEN)
+            && !shown.contains(&hex(TOKEN.as_bytes()))
+            && !shown.contains(&decimal.join(", ")),
+        "{shown}"
+    );
+    assert_eq!(
+        connector.reads().len(),
+        calls,
+        "the covered question makes no call"
+    );
+}
+
+#[test]
+fn a_question_checks_the_connection_before_any_walk() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
+    connector.set_clock(at(TO));
+    let connectors = listed(&world.connection, &connector, Retention::Durable);
+    let kept = Key::Note(kept_once(&world, &connectors, &read));
+    covered(&world, &connectors, &connector, &read, &kept);
+    let unlisted = Connectors::default();
+    let set_state = |state: ConnectionState| {
+        let key = Key::Connection(world.connection.clone());
+        let Record::Connection(mut row) = world.rig.row(&key).into_record() else {
+            panic!("a connection row");
+        };
+        row.state = state;
+        world.rig.put(Record::Connection(row));
+    };
+    let breaks: [(&Connectors, HostRefusal); 2] = [
+        (&unlisted, HostRefusal::Unlisted),
+        (&connectors, HostRefusal::State),
+    ];
+    for (list, want) in breaks {
+        if want == HostRefusal::State {
+            set_state(ConnectionState::Suspended);
+        }
+        for reuse in [Reuse::Fresh, Reuse::Shared] {
+            let walks = world.store.reads(&kept);
+            let consulted = ask(&world, list, &need(&world.connection, &read), reuse);
+            refused(&world, &consulted, &world.connection, want);
+            let what = format!("{want:?} under {reuse:?}");
+            assert_eq!(
+                world.store.reads(&kept),
+                walks,
+                "{what}: no read of the kept note's key"
+            );
+            assert_eq!(connector.reads().len(), 1, "{what}: no call");
+        }
+    }
+    set_state(ConnectionState::Admitted);
+    let rig = &world.rig;
+    let (bound, _) = rig.task(world.lease.task);
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let row = Task::new(id, Serves::Goal, bound.scope, bound.compartment, rig.at());
+    rig.put(Record::Task(row));
+    let lease = rig.kernel.claim(id).unwrap();
+    let (held, before) = (rig.task(id), snapshot(rig.observer()));
+    let facts = (held.0.exposed, held.0.read_private);
+    assert_eq!(facts, (false, false), "the leased row holds neither fact");
+    for reuse in [Reuse::Fresh, Reuse::Shared] {
+        let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        let entries = reuse_entries(&world);
+        let unexposed = need(&world.connection, &read);
+        let ended = rig
+            .kernel
+            .consult_connector(&connectors, &lease, run, &unexposed, reuse);
+        let ended = (ended.err(), connector.reads().len(), reuse_entries(&world));
+        let want = (Some(KernelError::Unavailable), 1, entries);
+        let what = "a task that lacks exposed ends the question with no call and no entry";
+        assert_eq!(ended, want, "{reuse:?}: {what}");
+        let rows = (rig.task(id), snapshot(rig.observer()));
+        let still = (held.clone(), before.clone());
+        assert_eq!(
+            rows, still,
+            "{reuse:?}: ahead of the gate, every row keeps its version"
+        );
+    }
+    let live = rig.kernel.claim(world.lease.task).unwrap();
+    let covering = need(&world.connection, &read);
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    let (walks, entries) = (world.store.reads(&kept), reuse_entries(&world));
+    let lost =
+        rig.kernel
+            .consult_connector(&connectors, &world.lease, run, &covering, Reuse::Shared);
+    let ended = (
+        lost.err(),
+        world.store.reads(&kept),
+        connector.reads().len(),
+        reuse_entries(&world),
+    );
+    assert_eq!(
+        ended,
+        (Some(KernelError::LeaseLost), walks, 1, entries),
+        "a stale token ends a covered question with no walk, no call and no entry"
+    );
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    let again = rig
+        .kernel
+        .consult_connector(&connectors, &live, run, &covering, Reuse::Shared);
+    let again = again.expect("the question returns Ok").readings;
+    assert!(
+        matches!(again[..], [Reading::Reused(_)]),
+        "under the live lease the cover holds the question: {again:?}"
+    );
+    let (mut own, _) = rig.task(live.task);
+    assert!(
+        own.exposed && own.read_private,
+        "the task that kept the note holds both facts"
+    );
+    own.exposed = false;
+    rig.put(Record::Task(own));
+    let row = Key::Connection(world.connection.clone());
+    let before = snapshot(rig.observer());
+    for reuse in [Reuse::Fresh, Reuse::Shared] {
+        let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        let reads = (world.store.reads(&row), world.store.reads(&kept));
+        let entries = reuse_entries(&world);
+        let ended = rig
+            .kernel
+            .consult_connector(&connectors, &live, run, &covering, reuse);
+        let ended = (ended.err(), connector.reads().len(), reuse_entries(&world));
+        let want = (Some(KernelError::Unavailable), 1, entries);
+        let what = "the task that kept the note and lacks exposed ends the covered question";
+        assert_eq!(ended, want, "{reuse:?}: {what} with no call and no entry");
+        assert_eq!(
+            (world.store.reads(&row), world.store.reads(&kept)),
+            reads,
+            "{reuse:?}: {what} ahead of the gate read and the walk"
+        );
+        assert_eq!(
+            snapshot(rig.observer()),
+            before,
+            "{reuse:?}: {what} and every row keeps its version"
+        );
+    }
+}
+
+#[test]
+fn a_grant_that_leaves_before_the_walk_hands_nothing() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
+    connector.set_clock(at(TO));
+    let connectors = listed(&world.connection, &connector, Retention::Durable);
+    let kept = Key::Note(kept_once(&world, &connectors, &read));
+    covered(&world, &connectors, &connector, &read, &kept);
+    let (task, _) = world.rig.task(world.lease.task);
+    let rig = &world.rig;
+    let narrowed = [task.scope, rig.scope].map(|scope| {
+        let parent = (scope != rig.scope).then_some(rig.scope);
+        peer_put(
+            rig,
+            Record::Scope(rig.scope_record(scope, parent, &[rig.scope])),
+        )
+    });
+    let [child, parent] = narrowed;
+    world.store.before_get(kept, move || {
+        child();
+        parent();
+    });
+    let ran = world.store.ran().before_get;
+    let next = Key::Note(position_id(
+        world.lease.task,
+        &world.connection,
+        RESOURCE,
+        1,
+    ));
+    let beyond = world.store.reads(&next);
+    let consulted = ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &read),
+        Reuse::Shared,
+    );
+    assert_eq!(
+        world.store.ran().before_get,
+        ran + 1,
+        "the hook at the kept note's key ran"
+    );
+    assert_eq!(
+        world.store.reads(&next),
+        beyond,
+        "the walk ends at the position the gate does not serve"
+    );
+    refused(&world, &consulted, &world.connection, HostRefusal::Gate);
+    assert_eq!(connector.reads().len(), 1, "the question makes no call");
+}
+
+#[test]
+fn a_kept_notice_is_not_walked() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
+    connector.set_clock(at(TO));
+    let connectors = listed(&world.connection, &connector, Retention::ReferenceOnly);
+    let name = world.connection.as_str();
+    let notice = position_id(world.lease.task, &world.connection, RESOURCE, 0);
+    let first = ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &read),
+        Reuse::Shared,
+    );
+    let (_, payload) = statement(&world, first.statement);
+    let want =
+        format!("tod reuse v1\nread {name} {notice} {FROM} {TO}\nunchecked {name} withheld\n");
+    assert_eq!(payload, want, "the first question keeps the notice");
+    let turn: Vec<_> = first.readings.iter().map(Reading::turn_bytes).collect();
+    let restricted = Withheld {
+        declaration: Retention::ReferenceOnly,
+        asked: Use::Turn,
+    };
+    assert_eq!(
+        turn,
+        [Some(Err(restricted))],
+        "a reference-only answer withholds its content from a turn"
+    );
+    connector.hold(
+        read.resource.clone(),
+        at(FROM + 300),
+        b"a later point".to_vec(),
+    );
+    let probes = world.store.reads(&Key::Note(notice));
+    let second = ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &read),
+        Reuse::Shared,
+    );
+    let shared = world.store.reads(&Key::Note(notice)) - probes;
+    assert_eq!(
+        connector.reads().len(),
+        2,
+        "the second question calls the source again"
+    );
+    let next = position_id(world.lease.task, &world.connection, RESOURCE, 1);
+    let (_, payload) = statement(&world, second.statement);
+    let want = format!("tod reuse v1\nread {name} {next} {FROM} {TO}\nunchecked {name} withheld\n");
+    assert_eq!(
+        payload, want,
+        "read and withheld, with no reused and no changed line"
+    );
+    let reused = second
+        .readings
+        .iter()
+        .filter(|reading| matches!(reading, Reading::Reused(_)));
+    assert_eq!(reused.count(), 0, "no kept reading is handed");
+    let probes = world.store.reads(&Key::Note(notice));
+    ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &read),
+        Reuse::Fresh,
+    );
+    let fresh = world.store.reads(&Key::Note(notice)) - probes;
+    assert_eq!(
+        shared, fresh,
+        "the shared question reads the notice's key as the keep's probe alone does"
+    );
+}
+
+#[test]
+fn a_kept_window_is_cut_at_its_observation_time() {
+    let world = World::new();
+    let minute = |h: u64, m: u64| at(h * 3_600_000 + m * 60_000);
+    let kept = Read {
+        resource: Locator::new(RESOURCE).unwrap(),
+        window: Window::new(minute(9, 56), minute(10, 30)),
+    };
+    let connector = connector(&kept, &[(minute(9, 58).as_millis(), CONTENT)]);
+    connector.set_clock(minute(10, 6));
+    let connectors = listed(&world.connection, &connector, Retention::Durable);
+    let first = kept_once(&world, &connectors, &kept);
+    let position = |at| position_id(world.lease.task, &world.connection, RESOURCE, at);
+    assert_eq!(
+        first,
+        position(0),
+        "the keep of [09:56, 10:30) observed at 10:06"
+    );
+    connector.set_clock(minute(10, 40));
+    let asked = Read {
+        window: Window::new(minute(10, 10), minute(10, 40)),
+        ..kept.clone()
+    };
+    let consulted = ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &asked),
+        Reuse::Shared,
+    );
+    assert_eq!(
+        connector.reads(),
+        [kept, asked],
+        "one call for the whole question"
+    );
+    assert!(
+        matches!(consulted.readings[..], [Reading::Answered { .. }]),
+        "the new answer alone, and no kept reading: {:?}",
+        consulted.readings
+    );
+    let (name, note) = (world.connection.as_str(), position(1));
+    let (from, to) = (minute(10, 10).as_millis(), minute(10, 40).as_millis());
+    let (_, payload) = statement(&world, consulted.statement);
+    let want = format!("tod reuse v1\nread {name} {note} {from} {to}\n");
+    assert_eq!(payload, want, "one read line and no reused line");
+    let again = connector.reads()[1].clone();
+    world
+        .store
+        .fail_get_of(Key::Note(first), PortErrorKind::Unavailable);
+    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let (calls, entries) = (connector.reads().len(), reuse_entries(&world));
+    let failed = world.rig.kernel.consult_connector(
+        &connectors,
+        &world.lease,
+        run,
+        &need(&world.connection, &again),
+        Reuse::Shared,
+    );
+    let ended = (failed.err(), connector.reads().len(), reuse_entries(&world));
+    assert_eq!(
+        ended,
+        (Some(KernelError::Unavailable), calls, entries),
+        "a failed read of a kept note's key ends the question with no call and no entry"
+    );
+}
+
+#[test]
+fn each_end_of_a_read_has_its_statement() {
+    let world = World::new();
+    let ends = [
+        (None, ""),
+        (Some(Fault::InPart), "part"),
+        (Some(Fault::Lag), "stale"),
+        (Some(Fault::Denied), "denied"),
+        (Some(Fault::Down), "unavailable"),
+    ];
+    let (task, _) = world.rig.task(world.lease.task);
+    for declared in [Retention::Durable, Retention::Transient] {
+        for (fault, word) in ends {
+            let c = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+            let read = windowed("runbooks/api\nprod");
+            let connector = connector(&read, &[(FROM + 100, b"first "), (FROM + 400, CONTENT)]);
+            connector.set_clock(at(TO));
+            if let Some(fault) = fault {
+                connector.fail(fault);
+            }
+            let connectors = listed(&c, &connector, declared);
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let consulted = ask_in(&world, run, &connectors, &need(&c, &read), Reuse::Fresh);
+            let (entry, payload) = statement(&world, consulted.statement);
+            let name = c.as_str();
+            let kept = position_id(world.lease.task, &c, "runbooks/api\nprod", 0).to_string();
+            let plain_durable = fault.is_none() && declared == Retention::Durable;
+            let note = if plain_durable { kept.as_str() } else { "-" };
+            let mut want = format!("tod reuse v1\nread {name} {note} {FROM} {TO}\n");
+            if !word.is_empty() {
+                want += &format!("unchecked {name} {word}\n");
+            }
+            let restricted = declared == Retention::Transient;
+            if restricted && matches!(fault, None | Some(Fault::InPart | Fault::Lag)) {
+                want += &format!("unchecked {name} withheld\n");
+            }
+            let what = format!("{fault:?} under {declared:?}");
+            assert_eq!(payload, want, "{what}: the statement byte for byte");
+            assert_eq!(connector.reads().len(), 1, "{what}: one call");
+            let held = (
+                entry.kind.as_str(),
+                entry.task,
+                entry.run,
+                entry.inputs.len(),
+                &entry.cause,
+            );
+            let stored = ("reuse", world.lease.task, run, 0, &Cause::Unrecorded);
+            assert_eq!(
+                held, stored,
+                "{what}: the entry's label, task, run, inputs and cause"
+            );
+            let placed = (entry.scope, entry.compartment, entry.cost.billionths());
+            assert_eq!(
+                placed,
+                (task.scope, task.compartment, 0),
+                "{what}: the entry's place and cost"
+            );
+            if !plain_durable {
+                continue;
+            }
+            let entries = reuse_entries(&world);
+            let again = ask(&world, &connectors, &need(&c, &read), Reuse::Shared);
+            let (_, payload) = statement(&world, again.statement);
+            let reused = format!("tod reuse v1\nreused {name} {kept} {FROM} {TO}\n");
+            assert_eq!(payload, reused, "the kept line-end resource reads reused");
+            assert_eq!(connector.reads().len(), 1, "a reuse makes no call");
+            assert_eq!(
+                reuse_entries(&world),
+                entries + 1,
+                "one entry for the question"
+            );
+            let (mut ports, _) = world.rig.worker_ports();
+            let losing = Blobs::over(ports.blob_store.clone());
+            ports.blob_store = losing.clone();
+            let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let other = Kernel::new(ports, worker);
+            losing.lose_next_get();
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let lost = other.consult_connector(
+                &connectors,
+                &world.lease,
+                run,
+                &need(&c, &read),
+                Reuse::Shared,
+            );
+            let missing = matches!(lost, Err(KernelError::Trace(TraceError::MissingPart(0))));
+            assert!(missing, "a lost kept blob ends the question: {lost:?}");
+            assert_eq!(losing.refused().len(), 1, "the lost get ran");
+            assert_eq!(connector.reads().len(), 1, "a lost kept blob makes no call");
+            assert_eq!(
+                reuse_entries(&world),
+                entries + 1,
+                "a lost kept blob adds no entry"
+            );
+            losing.fail_next_get(PortError::new(
+                PortErrorKind::Unavailable,
+                "the get's detail",
+            ));
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let failed = other.consult_connector(
+                &connectors,
+                &world.lease,
+                run,
+                &need(&c, &read),
+                Reuse::Shared,
+            );
+            let kind = PortError::new(PortErrorKind::Unavailable, "");
+            let want = KernelError::Trace(TraceError::Port(kind));
+            assert_eq!(
+                failed.err(),
+                Some(want),
+                "a failed get keeps its kind alone"
+            );
+            assert_eq!(losing.refused().len(), 2, "the failed get ran");
+            assert_eq!(connector.reads().len(), 1, "a failed get makes no call");
+            assert_eq!(
+                reuse_entries(&world),
+                entries + 1,
+                "a failed get adds no entry"
+            );
+            let later = Read {
+                window: Window::new(at(TO), at(TO + 100)),
+                ..read.clone()
+            };
+            connector.set_clock(at(TO + 100));
+            let second = ask(&world, &connectors, &need(&c, &later), Reuse::Fresh);
+            let next = position_id(world.lease.task, &c, "runbooks/api\nprod", 1);
+            let at_one = matches!(second.readings[..], [Reading::Answered { kept, .. }] if kept == Some(next));
+            assert!(at_one, "a second answer is kept at position 1");
+            let (mut ports, _) = world.rig.worker_ports();
+            ports.record_store = world.store.clone();
+            ports.blob_store = losing.clone();
+            let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let hooked = Kernel::new(ports, worker);
+            let arm = losing.clone();
+            world
+                .store
+                .before_get(Key::Note(next), move || arm.lose_next_get());
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            let lost = hooked.consult_connector(
+                &connectors,
+                &world.lease,
+                run,
+                &need(&c, &later),
+                Reuse::Shared,
+            );
+            let missing = matches!(lost, Err(KernelError::Trace(TraceError::MissingPart(1))));
+            assert!(
+                missing,
+                "a lost kept blob at position 1 names its position: {lost:?}"
+            );
+            assert_eq!(losing.refused().len(), 3, "the lost get of position 1 ran");
+        }
+    }
+    let unlisted = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+    let asked = need(&unlisted, &windowed(RESOURCE));
+    let consulted = ask(&world, &Connectors::default(), &asked, Reuse::Fresh);
+    refused(&world, &consulted, &unlisted, HostRefusal::Unlisted);
+    let both = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+    let mut list = Connectors::default();
+    let registered = Registered::new(Arc::new(PartBehind), Retention::Transient);
+    assert!(list.register(both.clone(), registered));
+    let consulted = ask(
+        &world,
+        &list,
+        &need(&both, &windowed(RESOURCE)),
+        Reuse::Fresh,
+    );
+    let (_, payload) = statement(&world, consulted.statement);
+    let name = both.as_str();
+    let want = format!(
+        "tod reuse v1\nread {name} - {FROM} {TO}\nunchecked {name} part\nunchecked {name} stale\n\
+         unchecked {name} withheld\n"
+    );
+    assert_eq!(
+        payload, want,
+        "a part that is behind writes part, then stale, then withheld"
+    );
+    let c = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+    let read = windowed(RESOURCE);
+    let connector = connector(&read, &[(FROM + 100, b"first ")]);
+    let connectors = listed(&c, &connector, Retention::Durable);
+    let early = Read {
+        window: Window::new(at(FROM), at(FROM + 300)),
+        ..read.clone()
+    };
+    let stated = |consulted: &Consulted| {
+        let mut revisions = consulted
+            .readings
+            .iter()
+            .filter_map(|reading| match reading {
+                Reading::Answered { held, .. } => held.revision().cloned(),
+                Reading::Refused(_) | Reading::Reused(_) => None,
+            });
+        revisions
+            .next_back()
+            .expect("an answer that states a revision")
+    };
+    let first = ask(&world, &connectors, &need(&c, &early), Reuse::Fresh);
+    for time in [FROM + 350, FROM + 400] {
+        connector.hold(read.resource.clone(), at(time), b"later ".to_vec());
+    }
+    connector.fail(Fault::Lag);
+    let wider = ask(&world, &connectors, &need(&c, &read), Reuse::Shared);
+    assert_ne!(
+        stated(&first),
+        stated(&wider),
+        "the lagging answer states another revision than the kept one"
+    );
+    let (name, kept) = (c.as_str(), position_id(world.lease.task, &c, RESOURCE, 0));
+    let (_, payload) = statement(&world, wider.statement);
+    let middle = FROM + 300;
+    let want = format!(
+        "tod reuse v1\nreused {name} {kept} {FROM} {middle}\nread {name} - {middle} {TO}\n\
+         unchecked {name} stale\n"
+    );
+    assert_eq!(
+        payload, want,
+        "a lagging read behind a keep writes stale and no changed line"
+    );
+}
+
+struct PartBehind;
+
+impl Connector for PartBehind {
+    fn read(&self, read: &Read) -> Answer {
+        let (reference, content) = (read.resource.clone(), Content::new(CONTENT.to_vec()));
+        let behind = Freshness::Behind;
+        Answer::part(reference, at(OBSERVED), behind, read.window, None, content)
+    }
+}
+
+#[test]
+fn a_kept_answer_of_another_reference_is_not_reused() {
+    let world = World::new();
+    let stating = |revision| {
+        let mut stating = Connectors::default();
+        let registered = Registered::new(Arc::new(Stating(Some(revision))), Retention::Durable);
+        assert!(stating.register(world.connection.clone(), registered));
+        stating
+    };
+    let asked = Read {
+        resource: Locator::new("runbooks/db").unwrap(),
+        window: Window::new(at(FROM), at(OBSERVED)),
+    };
+    let position = |at| position_id(world.lease.task, &world.connection, "runbooks/db", at);
+    assert_eq!(
+        kept_once(&world, &stating(" st\u{e4}ted\n@9 "), &asked),
+        position(0),
+        "the keep of an answer that states runbooks/stated"
+    );
+    let again = ask(
+        &world,
+        &stating("st\u{e4}ted@10"),
+        &need(&world.connection, &asked),
+        Reuse::Shared,
+    );
+    let answered = matches!(again.readings[..], [Reading::Answered { .. }]);
+    assert!(answered, "the source answers again: {:?}", again.readings);
+    let (name, note) = (world.connection.as_str(), position(1));
+    let (_, payload) = statement(&world, again.statement);
+    let want = format!("tod reuse v1\nread {name} {note} {FROM} {OBSERVED}\n");
+    assert_eq!(
+        payload, want,
+        "another revision: a read line, and no reused and no changed line"
+    );
+    let conforming = connector(&asked, &[(FROM + 100, CONTENT)]);
+    let matching = listed(&world.connection, &conforming, Retention::Durable);
+    assert_eq!(
+        kept_once(&world, &matching, &asked),
+        position(2),
+        "an answer of the asked reference is kept behind both"
+    );
+    let calls = conforming.reads().len();
+    let reused = ask(
+        &world,
+        &matching,
+        &need(&world.connection, &asked),
+        Reuse::Shared,
+    );
+    let walked =
+        matches!(&reused.readings[..], [Reading::Reused(kept)] if kept.note == position(2));
+    assert!(
+        walked,
+        "the walk goes on to position 2: {:?}",
+        reused.readings
+    );
+    assert_eq!(conforming.reads().len(), calls, "the reuse makes no call");
+}
+
+#[test]
+fn a_served_note_out_of_place_ends_the_question() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let connector = connector(&read, &[(FROM + 100, CONTENT)]);
+    connector.set_clock(at(TO));
+    let connectors = listed(&world.connection, &connector, Retention::Durable);
+    let kept = Key::Note(kept_once(&world, &connectors, &read));
+    covered(&world, &connectors, &connector, &read, &kept);
+    let Record::Note(note) = world.rig.row(&kept).into_record() else {
+        panic!("a note row");
+    };
+    let (apart, blobs) = (
+        CompartmentId::of(world.apart),
+        world.rig.ports.ports().blob_store,
+    );
+    let stored = blobs.get(note.compartment, &note.body).unwrap();
+    let copied = blobs.put(apart, &stored.expect("the kept blob")).unwrap();
+    assert_eq!(copied, note.body, "the kept blob stands apart as well");
+    let other = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+    let (other, asked) = (
+        Key::Connection(other),
+        Key::Connection(world.connection.clone()),
+    );
+    let (mut ports, _) = world.rig.worker_ports();
+    let counted = Blobs::over(ports.blob_store.clone());
+    ports.blob_store = counted.clone();
+    let worker = WorkerId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let kernel = Kernel::new(ports, worker);
+    let home = note.compartment;
+    let legs = [
+        (Vec::new(), home),
+        (vec![other.clone()], home),
+        (vec![asked.clone(), other], home),
+        (vec![asked], apart),
+    ];
+    let entries = reuse_entries(&world);
+    for (sources, compartment) in legs {
+        let mut moved = note.clone();
+        (moved.sources, moved.compartment) = (sources, compartment);
+        world.rig.put(Record::Note(moved.clone()));
+        let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+        let asked = kernel.consult_connector(
+            &connectors,
+            &world.lease,
+            run,
+            &need(&world.connection, &read),
+            Reuse::Shared,
+        );
+        let ended = (
+            asked.err(),
+            counted.gets(),
+            connector.reads().len(),
+            reuse_entries(&world),
+        );
+        assert_eq!(
+            ended,
+            (Some(KernelError::Unavailable), 0, 1, entries),
+            "{moved:?}: a served note out of place ends the question with no get and no call"
+        );
+    }
+}
+
+#[test]
+fn kept_windows_are_reused_up_to_their_own_ends_in_window_order() {
+    let world = World::new();
+    let whole = windowed(RESOURCE);
+    let points: [(u64, &[u8]); 3] = [
+        (FROM + 100, b"early "),
+        (FROM + 400, CONTENT),
+        (TO + 50, b"late"),
+    ];
+    let connector = connector(&whole, &points);
+    connector.set_clock(at(TO + 100));
+    let connectors = listed(&world.connection, &connector, Retention::Durable);
+    let span = |from: u64, to: u64| Read {
+        window: Window::new(at(from), at(to)),
+        ..whole.clone()
+    };
+    let later = kept_once(&world, &connectors, &span(FROM + 300, TO));
+    let earlier = kept_once(&world, &connectors, &span(FROM, FROM + 300));
+    let consulted = ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &span(FROM, TO + 100)),
+        Reuse::Shared,
+    );
+    assert_eq!(
+        connector.reads().last(),
+        Some(&span(TO, TO + 100)),
+        "the source is read past the later window's own end alone"
+    );
+    let name = world.connection.as_str();
+    let next = position_id(world.lease.task, &world.connection, RESOURCE, 2);
+    let (_, payload) = statement(&world, consulted.statement);
+    let middle = FROM + 300;
+    let want = format!(
+        "tod reuse v1\nreused {name} {earlier} {FROM} {middle}\nreused {name} {later} {middle} {TO}\n\
+         read {name} {next} {TO} {}\n",
+        TO + 100
+    );
+    assert_eq!(
+        payload, want,
+        "the reused lines in window order, then the read"
+    );
+    let ordered = matches!(
+        &consulted.readings[..],
+        [Reading::Reused(first), Reading::Reused(second), Reading::Answered { .. }]
+            if [first.note, second.note] == [earlier, later]
+    );
+    assert!(
+        ordered,
+        "the kept readings in window order, then the new answer: {:?}",
+        consulted.readings
+    );
+    connector.set_clock(at(TO + 200));
+    let position = |at| position_id(world.lease.task, &world.connection, RESOURCE, at);
+    let mut last = whole.clone();
+    for at in 3..8 {
+        let from = TO + 100 + 10 * u64::from(at);
+        last = span(from, from + 10);
+        assert_eq!(
+            kept_once(&world, &connectors, &last),
+            position(at),
+            "a further window is kept at the next position"
+        );
+    }
+    let calls = connector.reads().len();
+    let bound = ask(
+        &world,
+        &connectors,
+        &need(&world.connection, &last),
+        Reuse::Shared,
+    );
+    let reached =
+        matches!(&bound.readings[..], [Reading::Reused(kept)] if kept.note == position(7));
+    assert!(
+        reached,
+        "the walk reaches the last of the eight positions: {:?}",
+        bound.readings
+    );
+    assert_eq!(
+        connector.reads().len(),
+        calls,
+        "the answer kept at the last position makes no call"
     );
 }
