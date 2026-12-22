@@ -18,12 +18,13 @@ use tod_kernel::{Connectors, Kernel, KernelError, Need, Reading, Reuse};
 
 use crate::connector::SourceConnector;
 use crate::flaw::Flaw;
+use crate::recorded::Recorded;
 use crate::source::Source;
 
 pub struct World {
     pub kernel: Kernel,
     pub store: Arc<dyn RecordStore>,
-    pub blobs: Arc<dyn BlobStore>,
+    pub blobs: Arc<Recorded>,
     pub lease: Lease,
     pub run: RunId,
     pub home: CompartmentId,
@@ -92,7 +93,8 @@ impl World {
         let mut ports = InMemoryPorts::new(11).ports();
         let store = store.unwrap_or_else(|| ports.record_store.clone());
         ports.record_store = store.clone();
-        let blobs = ports.blob_store.clone();
+        let blobs = Arc::new(Recorded::over(ports.blob_store.clone()));
+        ports.blob_store = blobs.clone();
         let now = store.now().expect("the store reads its clock");
         let worker = WorkerId::mint(now, 0x300).expect("the clock lies inside the id range");
         let kernel = Kernel::new(ports, worker);

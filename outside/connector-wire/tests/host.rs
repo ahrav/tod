@@ -320,3 +320,39 @@ fn a_missing_resource_answered_unavailable_is_not_kept() {
         "missing again later: statement reused telemetry n1 - -",
     ]);
 }
+
+#[test]
+fn a_restricted_declaration_leaves_no_byte_of_content_in_a_blob_under_any_flaw() {
+    let tokens = ["tok-a1;", "tok-b2;", "tok-c3;", "tok-d4;"];
+    let rows: Vec<(u64, &str)> = [100, 150, 250].into_iter().zip(tokens).collect();
+    let mut plays = 0;
+    for class in [Retention::ReferenceOnly, Retention::Transient] {
+        for flaw in [None].into_iter().chain(Flaw::ALL.map(Some)) {
+            let w = world(flaw, class, &rows);
+            w.source
+                .write("deploys/api-internal", 120, tokens[3].as_bytes().to_vec());
+            let modes = [
+                Mode::Up,
+                Mode::Cut,
+                Mode::Lagging,
+                Mode::CutAndLagging,
+                Mode::Garbled,
+            ];
+            for mode in modes {
+                w.source.set(mode);
+                for window in [Some((100, 200)), Some((60_000, 180_000)), None] {
+                    let _ = w.read(&asked(API, window));
+                    let _ = w.ask(asked(API, window), 0, Reuse::Shared);
+                    plays += 2;
+                }
+            }
+            for put in w.blobs.puts() {
+                let text = String::from_utf8_lossy(&put).into_owned();
+                let held = tokens.iter().any(|token| text.contains(token));
+                assert!(!held, "{class:?} under {flaw:?}: a blob holds {text}");
+            }
+        }
+    }
+    say(format!("restricted plays: {plays}"));
+    said(&["restricted plays: 1740"]);
+}
