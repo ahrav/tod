@@ -1,4 +1,4 @@
-# A size refusal of a step over the bound is a refusal only where its ground held ahead of the call's last read
+# A size refusal of a step over the bound is a refusal only where its ground held at the last new reading ahead of the call's last read
 Area: Simulation rig
 
 The rig's twelfth case, `sim::i6::a_step_over_the_bound_is_refused_under_its_lease`, has its run steps send three
@@ -18,10 +18,12 @@ snapshot where the task's row is `Running` and the step is one of three:
   to the task, carries that wait's correlation id;
 - any other park, where an `Open` wait of the task stands.
 
-These are the states in which the kernel may answer such a step by its size: the task runs, and a park is one that
-the kernel would admit. The ground is asked of a park that lists no completion of the wait it names, which is the
-park that the role sends. A park that lists such a completion beside another `Open` wait of its task is one the kernel
-admits and this ground does not hold for, so a role that sends one brings its arm.
+The three cases read the first wait that the step names. They are the states in which the kernel may answer such a
+step by its size where the step names one wait at most, under a correlation id that the plan gives to the lease's task
+alone, which is every step that the role sends: the task runs, and a park is one that the kernel would admit. Two other
+parks are ones that the kernel admits and this ground does not hold for: a park that lists the pending completion of
+the new wait it names beside another `Open` wait of its task, and a park that names a settled wait ahead of a new one
+where no `Open` wait of its task is stored. A role that sends either brings its arm.
 
 **The cut.** `engine::Held` gains `at`, three answers of its ground, and `reads`, the distinct readings of the
 call. `at[0]` is the answer in the latest state that `take` saw. `at[1]` is that answer as of the call's last new
@@ -36,8 +38,9 @@ that entry, and builds the `Reading` once. `Engine::window(slot, Stage::Cut)` an
 
 The refusal rests on rows that the kernel reads a second time and finds as they were. While the lease stands, the
 ground of a step that the role sends never turns from failing to holding inside the call: a task that stopped running
-runs again under a new token alone, a new wait of the task needs the lease, a settled wait does not open again, and
-the pending completions of an absent wait only grow. So a ground that holds as the kernel makes those second reads
+runs again under a new token alone, a wait under an id that the plan gives to one task is registered under that task's
+lease alone, a settled wait does not open again, and the pending completions of an absent wait only grow. So a ground
+that holds as the kernel makes those second reads
 held at the last new reading, which is one of them or lies ahead of them, and the judge asks it there. The third
 answer has a reason of its own: behind a size refusal the kernel reads the lease's task row once more, so that a lost
 lease answers by the fence. The refusal did not rest on that last read, and where the row moved ahead of it the read
@@ -55,17 +58,28 @@ once a slot and each with `BULK` distinct intents:
 - form 2, at that row once form 1 is spent, where the row's wait has no stored row: a park that handles the event and
   names the row's wait.
 
-A form is spent at its pick. The choice reads the plan's order, and no minted id and no scan's order.
+A form is spent at its pick. The choice reads the plan's order, and no minted id and no scan's order. The run roles of
+one scenario share the count of their steps over the bound that stand in flight, and no form is picked while `STANDING`,
+2, of them do. One such step makes 131 to 137 port calls where nothing moves its rows, and three frames may stand. Ahead
+of that limit the unchanged kernel failed the case at seed 59,993 as `liveness-bound`, at the run's cap of 1,200 calls:
+three such steps stood at once and the fault phase made 1,046 calls against its bound of 600. A form passed over at the
+limit keeps its flag.
 `over_the_bound` makes the call under the slot's lease with the attempt key `("bulk", plan ordinal, row)`, and
-`MAX_ROWS` as the row of form 0. A pick whose key the slot's memory holds makes no call.
+`MAX_ROWS` as the row of form 0. A pick whose key the slot's memory holds on the current stamp (the run's commit
+count, the store's time, the count of pushes and the phase) makes no call: it spends the form, and the row's own step
+goes on in the same role step. A move of any part of the stamp, by any slot, releases the key.
 
 **The judge and the witnesses.** `TooLarge` counts the form's witness and goes to the landed `windowed` with the
 window of `Stage::Cut`: a refusal where that window is absent or `refused`, and else a failure of the run as
 `unclassified-error`. The witnesses are `STEP_TOO_LARGE`, by form `bound.park_too_large`, `bound.step_too_large` and
 `bound.named_too_large`. Every other error counts `STEP_OTHER`, `bound.step_other`, and takes the landed class of a
-step's error. `IllegalTransition` reads there as a precondition that moved where the task no longer runs, or where
-the step parks and no `Open` wait of the task stands, which for a park that names a wait means no `Open` wait under
-that id. An `Ok` is taken as a step that committed, and a park that answers it gives up the slot's lease value. The
+step's error. `step_moved` reads `IllegalTransition` there as a precondition that moved where the task no longer runs,
+or where the step parks and the store behind the call admits no such park. For a park that names a wait with no stored
+row that is where `Ground::Step` does not hold, beside a pending completion of the wait. For any other park it is where
+no `Open` wait of the task stands, under the named id where the park names one. The ticket reads every park by the
+`Open` wait alone. A refused park stores nothing, so for a new wait that reading is true in every state, and an
+`IllegalTransition` in the place of an owed `TooLarge` would pass. An `Ok` is taken as a step that committed, and a
+park that answers it gives up the slot's lease value. The
 role form alone asks for `Stage::Cut`; the landed judges of a bind, a mark and a finish keep `Stage::Size`. The
 table `WITNESSES` of `tests/tasks.rs` asks each of the four counters at a dev seed of the case.
 
@@ -78,20 +92,22 @@ set of one. Its run draws the shape's plan, sets `bulk` and runs the `tasks` sce
 
 > A continuing step and a park over the transaction bound have no size window and keep the wildcard arm.
 
-Such a step now has a size window, and the role that sends it judges its `TooLarge` by the cut.
+With the oracle on, a step of 63 intents or more that parks or continues now has a size window, and the role that sends
+it judges its `TooLarge` by the cut. The sentence still holds for a step of fewer intents that passes the bound by its
+other entries.
 
 > At the start mark of a verb that `slot::opens` names, a bind, a dispatch or a finishing step, with the oracle on, the start hook builds one snapshot of the world, opens one `Held` for each ground that `slot::grounds` gives the verb there, and takes that snapshot as the window's first state; every start mark removes the slot's earlier windows.
 
-`slot::opens` now also names a step over the bound that parks or continues.
+`slot::opens` now also names a step of 63 intents or more that parks or continues.
 
 > The cost is one snapshot of the world at each bind, dispatch and finishing step with the oracle on, and no decision is drawn for it; with the oracle off no window opens.
 
-The snapshot is now built at a step over the bound as well, and with the oracle on a verb with a size ground builds
-one `Reading` for each read that the wrapper reports.
+The snapshot is now built at a step of 63 intents or more that parks or continues as well, and with the oracle on a
+verb with a size ground builds one `Reading` for each read that the wrapper reports.
 
 > Every other verb gets no size ground.
 
-A step over the bound that parks or continues now gets `Ground::Step`.
+A step of 63 intents or more that parks or continues under a lease now gets `Ground::Step`.
 
 > `TooLarge` of a bind, a dispatch and a finish now passes the judge `windowed` ahead of `classify`; in every other verb it keeps the wildcard arm.
 
@@ -101,23 +117,33 @@ the wildcard arm.
 **Limits.** The cut serves a step over the bound alone. No role sends a step of 63 named intents of which some are
 stored. The case `sim::i4::a_size_refusal_rests_on_one_state_of_the_chain` does not set `bulk`, since its plan draws
 effect rows alone and no park of it has a witness wait. Forms 1 and 2 share one attempt key at a row, so a form 2
-picked in the state that form 1 left is spent with no call. An `Ok` of a step over the bound is judged by no clause. No
-test of the repository fails where the engine's `reading` stops handing a reading to the ground; the planted kernel
-changes below are what shows it at work.
+picked in the state that form 1 left is spent with no call. An `Ok` of a step over the bound is judged by no clause of
+this entry. The landed rules judge what an applied commit of such a step leaves: `commit_step` reads the store behind
+the call's first applied commit, and `end_operations` fails I2.m for each operation left `Intended`, unless its task is
+cancelled or the operation stands behind a blocked row. The store refuses a commit over the bound, so no such commit is
+reachable with the kernel and the store as they stand. No test of the repository fails where the engine's `reading`
+stops handing a reading to the ground; the planted kernel changes below are what shows it at work. The limit of two
+steps in flight keeps no run below the cap by construction. Over seeds 0 to 219,999 the unchanged kernel passes the
+case, and its largest run makes 1,151 port calls, at seed 64,729; that is a sample and bounds no other seed. A limit of
+one leaves more room, and six of the 13 distinct planted kernels below then pass every seed of 0 to 1,023.
 
 **Regression seeds.** The 15 planted changes of the kernel's step plan that ticket 467 lists each fail the case, in
-a scratch copy of `aaecef3c`. Seven fail at no seed that the list held, and three lines hold them, each the first
-failing seed of its rows among seeds 0 to 1,023, all as `unclassified-error`:
+a scratch copy of the kernel of `e50ddda5` with the rig of the commit that writes this sentence. The first review of the
+draft changed when a form is picked, so the walk was made again there. Seven fail at no seed that the list held ahead
+of the ticket, and three lines hold them, each the first failing seed of its rows among seeds 0 to 1,023, all as
+`unclassified-error`:
 
 - seed 721: g059, the second read of the guards and waits behind a size refusal made and its answer left unused;
   c606w, the check of a park's stored witness wait left out for a park; c607w, that check kept only where the step also
   puts the wait; and g055, that check dropped as it is added;
 - seed 537: g060 and g060s, that second read not made, which are one kernel;
-- seed 671: g061, the second read of the intents, the handled events and the task made and its answer left unused.
+- seed 438: g061, the second read of the intents, the handled events and the task made and its answer left unused.
 
-Each of the seven fails by form 0, the park that names no wait. The other eight fail at seeds that the list held:
-g057, g058, g058s and c630w at 3, c619w and c620w at 57, c610w at 38 and c632 at 32. The unchanged kernel passes the
-case at every seed of 0 to 1,023.
+Each of the seven fails by form 0, the park that names no wait. c619w fails at 537 and c620w at 721. The other six
+fail at seeds that the list held: g057, g058, g058s and c630w at 3, c610w at 38 and c632 at 32. The unchanged kernel
+passes the case at every seed of 0 to 1,023. For each of the eleven cases that the list held ahead of the ticket and
+each of those seeds, the whole output line, digest and verdict included, equals that of the default branch at
+`e50ddda5`: 11,264 of 11,264.
 
 **Doc comments the comment check refused.** Each was refused by the worker's comment check, so the item stands with no
 doc comment, and this entry says what it would have said. `plan_tasks::BULK`: with the lease's fence and the task's

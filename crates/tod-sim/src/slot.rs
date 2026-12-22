@@ -623,6 +623,13 @@ fn walked(snapshot: &Snapshot, scope: ScopeId) -> usize {
     seen.len()
 }
 
+pub(crate) fn open_wait(snapshot: &Snapshot, task: TaskId, id: Option<CorrelationId>) -> bool {
+    let mut open = snapshot
+        .waits()
+        .filter(|wait| wait.task == task && wait.state == WaitState::Open);
+    open.any(|wait| id.is_none_or(|id| wait.correlation_id == id))
+}
+
 fn oversized_step(
     snapshot: &Snapshot,
     task: TaskId,
@@ -644,8 +651,7 @@ fn oversized_step(
                 && event.task.is_none_or(|bound| bound == task.id)
         });
     }
-    let mut waits = snapshot.waits();
-    waits.any(|wait| wait.task == task.id && wait.state == WaitState::Open)
+    open_wait(snapshot, task.id, None)
 }
 
 /// `grounds` can produce grounds only when `opens(verb)` returns `true`.
@@ -2177,6 +2183,7 @@ mod tests {
                 };
                 assert!(!opens(&verb(62)));
                 assert!(opens(&verb(63)));
+                assert!(opens(&verb(crate::plan_tasks::BULK)));
                 let absent = snapshot(Vec::new());
                 let found = grounds(&verb(63), lease.as_ref(), &absent, true);
                 let [step] = <[Ground; 1]>::try_from(found).expect("one ground of the step");
@@ -2232,6 +2239,22 @@ mod tests {
             bound.task = Some(other());
             let bound = running(vec![Record::Event(bound)]);
             assert!(naming.holds(&bound), "a completion bound to another task");
+            let plain = running(completion(|event| event.correlation_id = None));
+            assert!(
+                naming.holds(&plain),
+                "a pending event with no correlation id"
+            );
+            let mut second = wait(WaitState::Open);
+            second.correlation_id =
+                CorrelationId::mint(START, 27).expect("a time inside the id range");
+            let mut beside_it = completion(|_| ());
+            beside_it.push(Record::Wait(second));
+            let beside_it = running(beside_it);
+            assert!(park.holds(&beside_it), "the task's other open wait");
+            assert!(
+                !naming.holds(&beside_it),
+                "a completion beside another open wait"
+            );
         }
 
         #[test]
