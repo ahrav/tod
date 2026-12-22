@@ -15870,9 +15870,10 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
         let back_by = std::env::var("TOD_REDEPLOY_BACK_BY").unwrap_or_default();
         let archive = held.root().join("copy.tar");
         if back_by == "tar" {
-            let line = format!("tar -C {} -cf {} .", copy.display(), archive.display());
+            let (c, a) = (shown_of(&copy), shown_of(&archive));
+            let line = format!("tar -C {c} -cf {a} . && sync {a}");
             say(format!(
-                "the copy archived by `tar -cf`: {:?}",
+                "the copy archived by `tar -cf` and the archive synced: {:?}",
                 timed_line(&line)
             ));
         }
