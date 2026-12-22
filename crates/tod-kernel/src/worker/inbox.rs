@@ -126,8 +126,8 @@ impl Worker {
         std::mem::take(&mut self.lost)
     }
 
-    /// `walk_open_calls` cancels a gone call's wait through `cancel_parked`, which leaves a wait at or past its deadline
-    /// `Open`.
+    /// `walk_open_calls` cancels a gone call's wait through `cancel_parked`, which leaves the wait `Open` when its store
+    /// clock reading is at or past the wait's deadline.
     fn walk_open_calls(
         &mut self,
         deferred: &[Event],
