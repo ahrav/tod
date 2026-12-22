@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static WAKING: OnceLock<PipeWriter> = OnceLock::new();
 
-/// `stopping` registers `stop` for SIGTERM and SIGINT and returns a function that reads `STOPPED`. On the first
+/// `on_stop` registers `stop` for SIGTERM and SIGINT and returns a function that reads `STOPPED`. On the first
 /// SIGTERM or SIGINT it handles, `stop` sets `STOPPED` and attempts a one-byte pipe write. The spawned thread calls
 /// `wake` once if it reads that byte.
 ///
 /// # Errors
 ///
-/// `stopping` returns the error of the pipe, of the thread's spawn or of `libc::sigaction`, and `AlreadyExists`
+/// `on_stop` returns the error of the pipe, of the thread's spawn or of `libc::sigaction`, and `AlreadyExists`
 /// when an earlier call has set `WAKING`.
 pub fn on_stop(wake: impl FnOnce() + Send + 'static) -> io::Result<fn() -> bool> {
     let (mut woken, waking) = io::pipe()?;

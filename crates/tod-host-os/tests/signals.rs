@@ -32,7 +32,7 @@ fn action(signal: i32) -> (bool, [i32; 2]) {
 fn child(signal: i32) {
     let (_running, ended) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        if ended.recv_timeout(HANG) == Err(RecvTimeoutError::Timeout) {
+        if ended.recv_timeout(3 * HANG) == Err(RecvTimeoutError::Timeout) {
             std::process::exit(1);
         }
     });

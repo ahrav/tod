@@ -12,14 +12,17 @@ clauses, which held "until the first store that outlives a test run", end here:
 - "(a) The reader and the writer of a raise land in one change." A release that reads a raised level now stands on every
   host that opens the store before a release writes that level. The next raise is therefore the first that splits the
   reader's highest level from the writer's, and it owes what `34-the-rules-that-keep-stored-bytes-stable.md` asks of that
-  raise. Today `RecordKind::level` is both, and `open` raises a store's form level to it and refuses a store above it.
+  raise. Today `RecordKind::level` is both. `open` raises a store's form level to `FORM_LEVEL`, the highest level of any
+  kind, and refuses a store above it. The split also decides which of the two levels `FORM_LEVEL` follows: a release that
+  only reads the new level leaves the store's form level as it is, so that the release before it still opens the store.
 - "(b) The level 2 shapes of the two kinds may change in place, as the level 1 shapes of the ten other kinds may today".
   No stored shape of any kind changes in place, that of `Connection` among them.
 - "(c) A variant appended to a stored enum, a new variant of `Key` among them, joins every record that holds it with no
-  raise, and a new kind enters at level 1". An appended variant raises each kind that holds the enum. For
-  `Key`, `79-spend-is-the-twelfth-record-kind-with-the-code-12.md` says the same: "After the first deployment, the same
-  widening takes a level raise." At which level a new kind enters, and whether each new kind raises the kinds that hold
-  keys, is the decision panel's question Q15. No change adds a kind or a variant of `Key` until the panel has answered it.
+  raise, and a new kind enters at level 1". An appended variant of an enum other than `Key` raises each
+  kind that holds the enum. What a new variant of `Key` costs the kinds that hold keys, and at which level the new kind
+  enters, is the decision panel's question Q15. No change adds a kind or a variant of `Key` until the panel has answered it.
+  Q15 reopens the sentence of `79-spend-is-the-twelfth-record-kind-with-the-code-12.md` on a widened `Key`: "After the first
+  deployment, the same widening takes a level raise."
 
 Every golden constant of `crates/tod-core/src/records/form/tests.rs` is frozen from this commit: the table `GOLDENS` at each
 kind's level, `LEVEL_1_GOLDENS`, the by-hand lists, the tables of the enums' variants, the kind codes, and the bytes of keys
@@ -38,7 +41,8 @@ the spool. A later change costs one level raise of `TraceEntry`.
 ## What stays as it is
 
 The layouts of the record store, the blob store and the spool move by the rules of their own entries, such as
-`36-layout-steps-under-user-version.md`. This entry speaks of record bodies alone.
+`36-layout-steps-under-user-version.md`. The level raise above is the rule of record bodies alone. Key bytes and the bytes
+of index columns never change, as `34-the-rules-that-keep-stored-bytes-stable.md` has it.
 
 ## The texts this ends or narrows
 
@@ -64,5 +68,5 @@ Each quoted text keeps its bytes where it stands.
 - `225-the-compiled-in-engine-is-built-to-call-fdatasync.md`, of the page size of new record stores: "which waits with the
   delivery index's digest for one ticket ahead of the first deployment's store". `227-a-new-compartment-s-file-takes-512-byte-pages.md`
   says the same of the digest. Neither has landed. A store that the first deployment makes keeps its page size, and a change
-  of the index of delivery ids then costs a layout step over its rows. One ticket ahead of this one settles both, or a
-  recorded ruling closes it.
+  of the index of delivery ids then costs a new column and a layout step over its rows. One ticket ahead of this one
+  settles both, or a recorded ruling closes it.

@@ -27,7 +27,8 @@ fn child() {
     };
     let dir = std::env::current_dir().expect("the child's working directory");
     if role == "second" {
-        drop(Host::system().expect("the first host's own values"));
+        let host = Host::system().expect("the first host's own values");
+        assert_eq!(host.read_deadline, tod::serve::READ_DEADLINE);
         std::process::exit(i32::from(tod::serve::start(
             words,
             &dir,
@@ -126,14 +127,8 @@ mod the_stop_signal {
     const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
     const SIGINT: i32 = 2;
 
-    fn system() -> Host {
-        let host = Host::system().expect("the host's own values");
-        assert_eq!(host.read_deadline, Duration::from_secs(5));
-        host
-    }
-
     pub fn busy() -> Host {
-        let mut host = system();
+        let mut host = Host::system().expect("the host's own values");
         let asked = Arc::clone(&host.stop_asked);
         host.stops = support::stops(move |stop| {
             if let Stop::Stepped(_) = stop {
@@ -147,7 +142,7 @@ mod the_stop_signal {
     }
 
     pub fn idle() -> Host {
-        let mut host = system();
+        let mut host = Host::system().expect("the host's own values");
         let mut wait = std::mem::replace(&mut host.wait, support::done_at_first_wait());
         host.wait = Box::new(move |_| {
             println!("@waiting");
@@ -242,7 +237,7 @@ mod the_stop_signal {
     }
 
     #[test]
-    fn a_wake_ahead_of_a_wait_and_one_behind_it_each_end_a_wait_and_so_does_its_period() {
+    fn a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period() {
         let (mut wait, wake) = run::waking();
         let (answer, answers) = mpsc::channel();
         wake();
@@ -279,9 +274,12 @@ mod the_stop_signal {
 
 mod every_start_calls_the_connections_writer {
     use super::*;
+    use std::collections::BTreeSet;
 
     use tod::connections::{INTAKE, TRACKER};
     use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::clock::InMemoryClock;
+    use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::records::{
         CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName, ConnectorVersion,
@@ -294,7 +292,15 @@ mod every_start_calls_the_connections_writer {
     ];
 
     fn built(case: &Case) -> Layout {
-        let opened = tod::load::set_up(case.root(), &StoreClock::at(START).host());
+        let ids = InMemoryClock::new(Timestamp::from_millis(START));
+        let opened = tod::serve::setup::set_up(
+            &case.layout(),
+            &StoreClock::at(START).host(),
+            &BTreeSet::new(),
+            (&ids, &InMemoryEntropy::new(223)),
+            &support::no_stops(),
+            support::fns(),
+        );
         let records = opened.expect("the set-up builds").records;
         assert_eq!(stored(&*records), [], "the set-up stores no connection");
         case.layout()

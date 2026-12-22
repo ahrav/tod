@@ -24,8 +24,8 @@ refuses by name. `main` hands the words, the root and the three values to `serve
 - the constant `serve::CLIENT_PROGRAM`, `/usr/bin/aws`, as the client. No setting of the binary changes it.
 
 Where the pipe, the thread or the handler of the stop signals cannot be made, `serve::start` touches no path. A line that
-`serve::args::parse` refuses still ends at status 2 with the usage line. Any other line ends at status 1 with `tod serve:
-root: the stop signals: <the error>`, through `serve::said`.
+`serve::args::parse` refuses ends at status 2 with the usage line ahead of that set-up. Any other line ends at status 1
+with `tod serve: root: the stop signals: <the error>`, through `serve::said`.
 
 ## What this asks of the deployment's unit
 

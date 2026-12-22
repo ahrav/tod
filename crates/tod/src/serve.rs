@@ -372,9 +372,11 @@ pub fn entry(
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -> u8 {
+    if args::parse(words.clone()).is_err() {
+        return usage();
+    }
     let host = match Host::system() {
         Ok(host) => host,
-        Err(_) if args::parse(words.clone()).is_err() => return usage(),
         Err(error) => return said(rooted("the stop signals", error)),
     };
     let named = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());

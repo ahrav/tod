@@ -49,7 +49,7 @@ In `crates/tod/tests/deploy_contract.rs`:
 - `an_arrival_and_then_a_stop_signal_each_end_an_idle_wait_with_no_period`: the child's wait is the host's own, called
   with the longest period. A post ends the first wait and the signal the second, so an intake whose wake is lost, or a
   handler that sets the flag and does not wake the wait, leaves the child to the case's hang guard.
-- `a_wake_ahead_of_a_wait_and_one_behind_it_each_end_a_wait_and_so_does_its_period`: the pair of `run::waking`.
+- `a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period`: the pair of `run::waking`.
 - `stop_signals_that_cannot_be_set_up_end_a_start_at_status_1_and_a_wrong_line_at_2`: a second set-up in one process.
 
 In `crates/tod-host-os/tests/signals.rs`, `each_stop_signal_sets_the_flag_and_wakes_once_and_ends_no_process` raises
@@ -70,8 +70,8 @@ SIGINT.
   client while the start reads a reference. The client then ends by the signal, the read fails, and the start ends at
   status 1 with `listener`, or `gate` for the anchor. A unit that signals its main process first (`KillMode=mixed`) keeps
   the client.
-- Behind the first of these signals each later SIGTERM and SIGINT does nothing, so a pass or a close that hangs ends by
-  SIGKILL alone.
+- Behind the first of these signals each later SIGTERM and SIGINT does nothing, so neither ends a pass or a close that
+  hangs. The unit's SIGKILL does.
 - The loop reads no store fault between its last check of a pass and the read of the stop. A handle that fails in that
   moment ends the service at status 0, as one that fails during the close does.
 - No case holds that wakes which come during one pass end one wait, since a wait answers the same for a wake and for its
@@ -99,6 +99,9 @@ Each quoted text keeps its bytes where it stands.
   so a stop of the unit by its stop signal is a kill and leaves the log as a kill does". The handler stands in the
   host's crate, the loop returns at the stop, and a stop signal that the loop reads leaves the log at 0 bytes. No
   production code builds `Woke::Done`.
+- The same file: "by its manager's default of 90 s behind the stop signal". The deployment's unit states 60 seconds, which
+  also cover the pass, the receipt of the start line and the join of the listener's workers. The rest of that sentence
+  stands.
 - `427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`: "with the two modules that allow it, `cache`
   and `nowait`", and "the modules `cache` and `nowait` stand under `#[allow(unsafe_code)]`, each under its own". The
   modules are three, `cache`, `nowait` and `signals`, each under its own attribute.
