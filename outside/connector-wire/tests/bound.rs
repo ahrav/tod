@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use connector_wire::bounded::{Bounded, Form, Slip};
 use connector_wire::connector::SourceConnector;
+use connector_wire::flaw::Flaw;
 use connector_wire::rows::{Lay, further};
 use connector_wire::source::{Asks, Mode, Query, Reply, Source};
 use connector_wire::wire::Remote;
@@ -844,5 +845,36 @@ fn two_questions_at_once_through_the_wrapper() {
             tally[0], tally[1], tally[2]
         );
         assert_eq!(tally[2], 0);
+    }
+}
+
+#[test]
+fn a_read_behind_the_end_of_an_outage_fails_the_connector_that_stops_calling() {
+    for flaw in [None, Some(Flaw::StopsCallingBehindAnOutage)] {
+        let (source, clock) = (Arc::new(Source::default()), Arc::new(AtomicU64::new(1_000)));
+        let connector = SourceConnector::new(source.clone(), clock.clone(), flaw);
+        let read = asked("bound-ended", None);
+        source.write("bound-ended", 10, b"a".to_vec());
+        source.set(Mode::Down);
+        let down = connector.read(&read);
+        source.set(Mode::Up);
+        clock.store(2_000, Ordering::SeqCst);
+        let up = connector.read(&read);
+        let readings = (up.observed(), up.cover(), up.content().cloned());
+        let content = Content::new(b"a".to_vec());
+        let expected = (
+            Timestamp::from_millis(2_000),
+            Cover::Whole(Freshness::Unstated),
+            Some(content),
+        );
+        let queries = source.queries().len();
+        eprintln!(
+            "ended {flaw:?}: behind the outage's end {:?} at {:?}, {queries} queries",
+            up.cover(),
+            up.observed()
+        );
+        assert_eq!(down.cover(), Cover::Unavailable);
+        assert_eq!(readings == expected, flaw.is_none(), "{flaw:?}");
+        assert_eq!(queries, if flaw.is_none() { 2 } else { 1 });
     }
 }
