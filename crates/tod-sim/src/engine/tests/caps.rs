@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::predicates::Tally;
@@ -408,9 +408,15 @@ fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_a_bound() {
     use tod_core::ports::runner::{InMemoryRunner, Runner};
     use tod_kernel::{RunLimits, Worker};
 
+    const PASSES: u32 = 256;
     for seed in 0..8 {
         let mut held = None;
+        let made = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&made);
         let role = script(move |ctx| {
+            if count.load(Ordering::Relaxed) == PASSES {
+                return Ok(Did::Idle);
+            }
             let seat = ctx.worker();
             if held.as_ref().is_none_or(|(of, _)| *of != seat) {
                 let runner: Arc<dyn Runner> = Arc::new(InMemoryRunner::default());
@@ -422,6 +428,7 @@ fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_a_bound() {
             if let Some((_, worker)) = held.as_mut() {
                 ctx.pass(Vec::new(), None, Vec::new(), worker);
             }
+            count.fetch_add(1, Ordering::Relaxed);
             Ok(Did::Acted)
         });
         let report = run(
@@ -430,6 +437,8 @@ fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_a_bound() {
             seed,
             Oracle::On,
         );
+        let made = made.load(Ordering::Relaxed);
+        assert!(made < PASSES, "seed {seed}: no bound in {PASSES} passes");
         let failure = report.failure.as_ref().expect("a bound ends the run");
         assert_eq!(
             failure.id,
