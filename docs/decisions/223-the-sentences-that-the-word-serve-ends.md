@@ -27,7 +27,7 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
 - `220-the-command-load-its-words-its-statuses-and-its-line.md`: "Every other refused line ends at status 2 with the
   existing usage line, the deployment's line of `serve` among them." The same words stand in
   `221-the-command-drill-its-words-its-statuses-and-its-line.md` as "each such refused line reads the existing usage line,
-  the deployment's line of `serve` among them". A line whose first word is `serve` goes to the entry, and a refused one
+  the deployment's line of `serve` among them". A line whose first word is `serve` goes to `serve::start`, and a refused one
   reads the usage line of `serve`.
 - `222-the-sentences-of-the-drill-decisions-that-kill-after-accept.md`: "every line whose first word is none of `load`,
   `drill` and `drill-holder` goes to `cli::parse`", which `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`

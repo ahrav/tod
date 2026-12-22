@@ -6,7 +6,7 @@ the entry, for the reason that `216-the-service-s-entry-is-library-code-of-the-p
 start the service would make the first stores that outlive a test run before in-place changes of the stored form had
 ended. `223-the-first-deployment-s-stores-end-in-place-changes-of-stored.md` ends them in the same commit.
 
-`cli::line` answers `Line::Serve` with every word behind `serve`, unread. The entry judges them: a line that
+`cli::line` answers `Line::Serve` with every word behind `serve`, unread. `serve::start` judges them: a line that
 `serve::args::parse` refuses ends at status 2 with the usage line of `serve`, before any path is touched. The usage lines
 of the other commands keep their bytes.
 

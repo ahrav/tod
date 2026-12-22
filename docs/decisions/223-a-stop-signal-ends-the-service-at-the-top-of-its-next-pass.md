@@ -50,7 +50,8 @@ In `crates/tod/tests/deploy_contract.rs`:
   with the longest period. A post ends the first wait and the signal the second, so an intake whose wake is lost, or a
   handler that sets the flag and does not wake the wait, leaves the child to the case's hang guard.
 - `a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period`: the pair of `run::waking`.
-- `stop_signals_that_cannot_be_set_up_end_a_start_at_status_1_and_a_wrong_line_at_2`: a second set-up in one process.
+- `stop_signals_that_cannot_be_set_up_end_a_start_at_status_1_and_a_wrong_line_at_2`: a second set-up in one process. Its
+  child also reads the reader's deadline of the first set-up, 5 seconds.
 
 In `crates/tod-host-os/tests/signals.rs`, `each_stop_signal_sets_the_flag_and_wakes_once_and_ends_no_process` raises
 each signal in a child of its own and reads the registered flags and mask back. Both cases of the service send SIGTERM and

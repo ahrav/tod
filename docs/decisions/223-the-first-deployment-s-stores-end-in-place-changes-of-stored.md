@@ -13,8 +13,9 @@ clauses, which held "until the first store that outlives a test run", end here:
   host that opens the store before a release writes that level. The next raise is therefore the first that splits the
   reader's highest level from the writer's, and it owes what `34-the-rules-that-keep-stored-bytes-stable.md` asks of that
   raise. Today `RecordKind::level` is both. `open` raises a store's form level to `FORM_LEVEL`, the highest level of any
-  kind, and refuses a store above it. The split also decides which of the two levels `FORM_LEVEL` follows: a release that
-  only reads the new level leaves the store's form level as it is, so that the release before it still opens the store.
+  kind, and refuses a store above it. The split also parts `FORM_LEVEL`: `open` raises a store to the writer's highest
+  level and refuses a store above the reader's. So a release that only reads the new level leaves the store's form level as
+  it is, and still opens a store that the next release raised.
 - "(b) The level 2 shapes of the two kinds may change in place, as the level 1 shapes of the ten other kinds may today".
   No stored shape of any kind changes in place, that of `Connection` among them.
 - "(c) A variant appended to a stored enum, a new variant of `Key` among them, joins every record that holds it with no
@@ -27,8 +28,8 @@ clauses, which held "until the first store that outlives a test run", end here:
 Every golden constant of `crates/tod-core/src/records/form/tests.rs` is frozen from this commit: the table `GOLDENS` at each
 kind's level, `LEVEL_1_GOLDENS`, the by-hand lists, the tables of the enums' variants, the kind codes, and the bytes of keys
 and deliveries. A raise adds the goldens of the new level and moves the old ones to a frozen reader's table with their text
-unedited. No test at one head sees the order of two commits, so the
-review of a change that touches this file holds the rule.
+unedited. No test at one head sees the order of two commits, so the review of a change that touches this file holds the
+rule.
 
 ## The task and the run of a trace entry stay required
 
