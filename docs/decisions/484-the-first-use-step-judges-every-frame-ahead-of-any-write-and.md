@@ -194,11 +194,11 @@ the place of a sleep of 100 ms, which a stall of the test's thread could outlast
 2,500 ms, a wait that the handle puts back at any length from 25 ms up to that bound passes this case; no wait, one
 of 5,000 ms and one with no end do not.
 
-A third takes a new name for what it counts: the blob store's
+Two more take a new name for the same reason. The blob store's
 `beside_a_log_just_past_two_pieces_the_second_write_reads_each_piece_once` ends in `reads_each_piece_twice`, for nine
 reads over three pieces. The record store's
-`a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read` keeps a name that the form
-makes false: it holds that no byte is written.
+`a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read` ends in
+`is_refused_with_no_byte_written`.
 
 Two names hold in part. The spool's
 `a_first_open_passes_a_long_log_and_writes_each_piece_of_whole_frames_back_once` writes each admitted byte once, by
@@ -301,7 +301,7 @@ holds now stands beside it.
   piece and lacks the last commit. The call is refused, the pieces written back hold the bytes read, the log's
   modification time has moved, the step's thread wrote 3,934,632 bytes between the stop and the call's return, the
   whole admitted range, and a later `open` reads record 1 and the large records 2 to 5 whole and no record 6." Now:
-  the case keeps its name, no piece is written back, the log's modification time stands and the step's thread wrote
+  the case has a new name, no piece is written back, the log's modification time stands and the step's thread wrote
   0 bytes; the log, the refusal and what the later `open` reads hold.
 - Lines 549 to 552: "`a_failed_read_or_write_of_the_log_ends_the_rewrite_with_the_system_s_error` calls
   `rewrite_prefix` over a file of the case's own that fails one read or one write with the code 5: the header's read,

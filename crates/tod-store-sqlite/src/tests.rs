@@ -9983,7 +9983,7 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read() {
+        fn a_drop_behind_the_step_s_first_piece_is_refused_with_no_byte_written() {
             let dir = closed_store("dropped-behind");
             let writer = writer(&dir);
             for draw in 2..=5 {
