@@ -15753,6 +15753,14 @@ fn ahead_of_the_log(main: &Path, page: u64) -> Option<(u64, u64)> {
         {
             read += 1;
             ahead += u64::from(v > version);
+            if v > version && std::env::var_os("TOD_AHEAD_NAMED").is_some() {
+                println!(
+                    "ahead: the row id={id} kind={kind} key={:?} stands at version {version} in the \
+                     log's last image and at {v} in the main file {}",
+                    String::from_utf8_lossy(key),
+                    main.display()
+                );
+            }
         }
     }
     Some((read, ahead))
@@ -16462,6 +16470,15 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut built_tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut built_spoke: Vec<String> = Vec::new();
     let mut count_strays = |place: &str, pair: &Pair| {
+        let [size, _, counter, ..] = pair.verdicts();
+        *strays
+            .entry(format!("{place}: the read of the sizes spoke: {size}"))
+            .or_default() += 1;
+        *strays
+            .entry(format!(
+                "{place}: the read of the change counter spoke: {counter}"
+            ))
+            .or_default() += 1;
         let Some(leaf) = pair.leaf_step.as_ref() else {
             return;
         };
@@ -17005,6 +17022,9 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             })
         };
         let rested = comes_inside(Duration::from_secs(240), || rests_at(before + count));
+        if tag == "second-life" {
+            std::thread::sleep(Duration::from_secs(knob("TOD_LIVES_SECOND_IDLE_S", 0)));
+        }
         let repeats = match tag {
             "third-life" => knob("TOD_LIVES_THIRD_REPEATS", 0),
             "second-life" => knob("TOD_LIVES_SECOND_REPEATS", 0),
@@ -17261,9 +17281,17 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
                         )
                     })
                     .collect();
+                let records = data(root).join("records/store.db");
+                let from = Instant::now();
+                let ahead = ahead_of_the_log(&records, 4_096);
+                let ahead_us = from.elapsed().as_micros();
+                let from = Instant::now();
+                let again = ahead_of_the_log(&records, 4_096);
                 println!(
                     "{label}: row {nth}: the plain reads of each store's pair, the files {state} \
-                     (dropped={dropped}): {all} us in all; {each:?}"
+                     (dropped={dropped}): {all} us in all; {each:?}; behind them the read of the rows \
+                     ahead of the log: {ahead:?} in {ahead_us} us, and again at once {again:?} in {} us",
+                    from.elapsed().as_micros()
                 );
             }
         }
