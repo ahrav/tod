@@ -1,8 +1,10 @@
 //! `Remote` sends each `Query` to a source process over a Unix socket, one connection a request.
 
 use std::io::{Read as _, Write as _};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::source::{Asks, Mode, Query, Reply, Row};
@@ -123,12 +125,38 @@ pub fn reply_of(text: &str) -> Option<Reply> {
 pub struct Remote {
     path: PathBuf,
     wait: Option<Duration>,
+    /// When `own` is true, `wait` contains a duration.
+    own: bool,
 }
 
 impl Remote {
     #[must_use]
     pub const fn new(path: PathBuf, wait: Option<Duration>) -> Self {
-        Self { path, wait }
+        let own = false;
+        Self { path, wait, own }
+    }
+
+    #[must_use]
+    pub const fn with_a_timer(path: PathBuf, wait: Duration) -> Self {
+        let (wait, own) = (Some(wait), true);
+        Self { path, wait, own }
+    }
+
+    fn timed(&self, line: &str, wait: Duration) -> Option<String> {
+        let mut stream = UnixStream::connect(&self.path).ok()?;
+        stream.write_all(line.as_bytes()).ok()?;
+        let mut reader = stream.try_clone().ok()?;
+        let (told, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let read = reader.read_to_string(&mut text).ok().map(|_| text);
+            told.send(read)
+        });
+        let reply = heard.recv_timeout(wait);
+        if reply.is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        reply.ok().flatten()
     }
 
     fn send(&self, line: &str, wait: Option<Duration>) -> Option<String> {
@@ -210,7 +238,12 @@ impl Remote {
 
 impl Asks for Remote {
     fn ask(&self, query: &Query) -> Reply {
-        let Some(text) = self.send(&query_line(query), self.wait) else {
+        let line = query_line(query);
+        let told = match self.wait {
+            Some(wait) if self.own => self.timed(&line, wait),
+            wait => self.send(&line, wait),
+        };
+        let Some(text) = told else {
             return Reply::NoRoute;
         };
         reply_of(&text).unwrap_or(Reply::Garbled)

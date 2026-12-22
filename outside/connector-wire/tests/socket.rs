@@ -9,6 +9,7 @@ use connector_wire::connector::SourceConnector;
 use connector_wire::source::{Mode, Source};
 use connector_wire::wire::Remote;
 use connector_wire::world::{Told, World, asked, at};
+use tod_core::ports::connector::{Connector, Cover, Freshness};
 use tod_core::ports::record_store::{InMemoryRecordStore, RecordStore};
 use tod_core::retention::Retention;
 use tod_core::verbs::Lease;
@@ -494,5 +495,67 @@ fn two_questions_at_once_on_one_resource() {
     for tally in tallies {
         assert_eq!(tally[3], 0);
         assert_eq!(tally.iter().sum::<usize>(), 40);
+    }
+}
+
+fn spread(mut micros: Vec<u128>) -> String {
+    micros.sort_unstable();
+    let (first, last) = (micros[0], micros[micros.len() - 1]);
+    format!("{first} to {last} us, median {}", micros[micros.len() / 2])
+}
+
+#[test]
+fn the_adapter_s_wait_ends_at_the_reply_or_at_a_timer_of_its_own() {
+    let bound = Duration::from_millis(100);
+    for (word, own) in [("socket", false), ("timer", true)] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("w-{word}-{}", wall()));
+        std::fs::create_dir_all(&dir).expect("the play's directory");
+        let socket = dir.join("s.sock");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_source"))
+            .arg(&socket)
+            .spawn()
+            .expect("the source process starts");
+        let control = Remote::new(socket.clone(), None);
+        let began = Instant::now();
+        while !control.up() {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the source serves"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let remote = if own {
+            Remote::with_a_timer(socket, bound)
+        } else {
+            Remote::new(socket, Some(bound))
+        };
+        let clock = Arc::new(AtomicU64::new(400_000));
+        let connector = SourceConnector::new(Arc::new(remote), clock, None);
+        control.write(API, 100, b"a;");
+        let timed = |cover: Cover| {
+            let began = Instant::now();
+            let answer = connector.read(&asked(API, None));
+            let micros = began.elapsed().as_micros();
+            assert_eq!(answer.cover(), cover);
+            micros
+        };
+        let whole = Cover::Whole(Freshness::Unstated);
+        let quiet: Vec<u128> = (0..500).map(|_| timed(whole)).collect();
+        control.hold();
+        let held: Vec<u128> = (0..20).map(|_| timed(Cover::Unavailable)).collect();
+        control.release();
+        let later = timed(whole);
+        eprintln!(
+            "own wait {word}: 500 quiet reads {}; 20 held reads {}; the read behind the release {later} us",
+            spread(quiet),
+            spread(held.clone())
+        );
+        let limit = if own { 105_000 } else { 300_000 };
+        assert!(
+            held.iter().all(|micros| (100_000..limit).contains(micros)),
+            "{held:?}"
+        );
+        control.stop();
+        let _ = child.wait();
     }
 }
