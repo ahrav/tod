@@ -56,7 +56,7 @@ The arm of a completed statement beside a failed restore is all that changes for
 ## The cases
 
 In `crates/tod-intake-spool/src/tests/unsynced.rs` a function of the test module stands in `log_sync` in the first
-three cases. It keeps the log's length at each call, so the list of lengths is also the count of calls, and then syncs
+three cases and in the fifth. It keeps the log's length at each call, so the list of lengths is also the count of calls, and then syncs
 the log or answers an error.
 
 - `a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_a_lowered_file` reads the count, the
@@ -69,10 +69,15 @@ the log or answers an error.
   guards.
 - `the_sync_that_a_built_handle_keeps_passes_on_the_log_and_answers_the_system_s_error_on_the_null_device` calls the
   function that `admit_as` set, on Linux: it passes on the log and answers `EINVAL` on `/dev/null`, which has no sync.
+- `a_sole_owner_s_last_close_leaves_a_lowered_file_unmarked_where_the_restore_fails_and_the_sync_passes` has an
+  authorizer deny the restore's read of the busy timeout behind a lowered acknowledgement and joins a handle inside
+  the close, so that the entry outlives the drop. It reads one call of the sync, on the log at 0 bytes, and the mark
+  unset. The probe of this ticket added it.
 
-With the sync left out and the open of the log kept, the first three are red. With the sync made only where the
-restore passed, the second alone is red. With the gate released ahead of the sync, the third alone is red. With a
-function in `admit_as` that syncs nothing, the fourth alone is red.
+With the sync left out and the open of the log kept, the first three and the fifth are red. With the sync made only
+where the restore passed, the second and the fifth are red. With the gate released ahead of the sync, the third alone
+is red. With a function in `admit_as` that syncs nothing, the fourth alone is red. With a mark set on a lowered file
+wherever the close's checkpoint answers an error, the fifth alone is red.
 
 ## What the form and the seam were weighed against
 
@@ -203,7 +208,11 @@ statement completed and the restore failed, and its work at every other end stay
   close and that open. A power cut between the truncation and the close's sync stays the limit that entry 456 states.
 - No case and no outside row joins a refused restore with a failed open or sync of the log. The first case reads the
   mark with the restore sound, and one place of the drop sets it in both arms. With the mark set only where the
-  restore passed, every case of the crate passes.
+  restore passed, every case of the crate passes. The fifth case reads the mark unset behind a refused restore and a
+  passing sync.
+- No case tells whether the restore's error reaches `meets` behind a completed statement. The restore fails only
+  where the engine refuses a pragma, by an authorizer or for memory, and `meets` marks on the engine's I/O error
+  alone. With the drop handing the entry the statement's answer alone, every case of the crate passes.
 - The case of the function that `admit_as` sets reads two answers on Linux: success on the log and `EINVAL` on the null
   device. It tells a function that syncs nothing from one that calls the system's sync, and it shows no durability.
   The outside rows of a lost write tell a function that syncs nothing from the built one by the appends absent on their

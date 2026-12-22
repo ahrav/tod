@@ -2724,3 +2724,66 @@ fn the_sync_that_a_built_handle_keeps_passes_on_the_log_and_answers_the_system_s
     drop(owner);
     case.remove();
 }
+
+#[test]
+fn a_sole_owner_s_last_close_leaves_a_lowered_file_unmarked_where_the_restore_fails_and_the_sync_passes()
+ {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let mut case = case("sole-close-restore-refused-unmarked");
+    let (dir, mut owner) = owned(&mut case);
+    lower(&owner);
+    assert!(file_lowered(&dir), "the file holds a lowered commit");
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = Arc::clone(&reads);
+    owner
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                        && counter.fetch_add(1, Ordering::Relaxed) == 1 =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            },
+        ))
+        .expect("install the authorizer");
+    let seen = Arc::new(Mutex::new(None));
+    let (inside, spool_dir, truncate) = (Arc::clone(&seen), dir.clone(), owner.truncate_sql);
+    let trace = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event
+            && statement.sql() == truncate
+        {
+            *inside.lock().expect("the record's lock") = Some(IntakeSpool::open(&spool_dir));
+        }
+    };
+    owner
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace))
+        .expect("install the trace");
+    owner.log_sync = passing_sync;
+    let stood = log_length(&dir) > 32;
+    drop(owner);
+    let found = seen.lock().expect("the record's lock").take();
+    let joined = found.expect("the last close ran its checkpoint");
+    let joined = joined.expect("a plain open joins inside the close");
+    assert_eq!(
+        (
+            stood,
+            reads.load(Ordering::Relaxed),
+            SYNCED.take(),
+            file_faulted(&dir)
+        ),
+        (true, 2, vec![0], false),
+        "the log held frames ahead of the drop, the authorizer counted two reads of the busy timeout, of which it \
+         denied the restore's, the close called the handle's sync one time, on the log at 0 bytes, and the \
+         restore's error leaves the file unmarked where that sync passes beside a lowered commit"
+    );
+    drop(joined);
+    case.remove();
+}
