@@ -1328,7 +1328,9 @@ fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
 pub fn read_pair(main: &Path) -> Option<&'static str> {
     let (log, index) = (sidecar(main, "-wal"), sidecar(main, "-shm"));
     let held = regular(main).ok()??.len();
-    regular(&log).ok()??;
+    if regular(&log).ok()??.len() <= LOG_HEADER {
+        return None;
+    }
     let indexed = regular(&index).ok()?.map_or(0, |found| found.len());
     let (main, log) = (File::open(main).ok()?, File::open(&log).ok()?);
     let mut header = [0; 100];
@@ -1340,7 +1342,11 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if !size.is_power_of_two() || size < 512 {
         return None;
     }
-    let Walked { salts, valid, left } = walk(&log, size, PAIR_FRAMES)?;
+    let Walked {
+        salts,
+        valid,
+        older,
+    } = walk(&log, size, PAIR_FRAMES)?;
     let pages = held / size;
     let named = valid.frames.iter().map(|one| u64::from(one.0)).collect();
     if uncovered(size, pages, valid.last, &named) {
@@ -1354,13 +1360,14 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
         size,
         pages,
     };
-    if pair.strays(first, later, true).ok()? {
+    let past = |one: &(u32, u64)| u64::from(one.0) > pages;
+    if pair.strays(first, later).ok()? || first.iter().any(past) {
         return Some("index");
     }
-    // An interrupted header write can leave the first frame in `left` with a new page number but its old salts and
+    // An interrupted header write can leave the first frame in `older` with a new page number but its old salts and
     // page image.
-    let intact = left.frames.get(1..).unwrap_or_default();
-    let stray = pair.strays(intact, &valid.frames, false).ok()?;
+    let left = older.frames.get(1..).unwrap_or_default();
+    let stray = pair.strays(left, &valid.frames).ok()?;
     stray.then_some("tail")
 }
 
@@ -1393,15 +1400,10 @@ struct Pair {
 }
 
 impl Pair {
-    /// `strays` compares each page that `first` names with that page's last image in `first` and its images in
-    /// `later`, and returns true where the main file holds another image. `absent` is the answer for a page that
-    /// the main file does not hold.
-    fn strays(
-        &self,
-        first: &[(u32, u64)],
-        later: &[(u32, u64)],
-        absent: bool,
-    ) -> std::io::Result<bool> {
+    /// `strays` compares each page that `first` names and the main file holds with that page's last image in `first`
+    /// and its images in `later`, in pieces of at most 4,096 bytes. It returns `Ok(false)` where each such page
+    /// equals one of those images, or holds the leading pieces of one and the trailing pieces of an earlier one.
+    fn strays(&self, first: &[(u32, u64)], later: &[(u32, u64)]) -> std::io::Result<bool> {
         let mut offsets = BTreeMap::new();
         for &(page, at) in first {
             offsets.insert(page, vec![at]);
@@ -1412,21 +1414,24 @@ impl Pair {
             }
         }
         let size = usize::try_from(self.size).unwrap_or(PIECE);
+        let piece = size.min(4_096);
         let (mut stands, mut image) = (vec![0; size], vec![0; size]);
         'pages: for (page, named) in offsets {
             let before = u64::from(page).checked_sub(1);
             let Some(before) = before.filter(|before| *before < self.pages) else {
-                if absent {
-                    return Ok(true);
-                }
                 continue;
             };
             self.main.read_exact_at(&mut stands, before * self.size)?;
+            let mut rest = 0;
             for at in named {
                 self.log.read_exact_at(&mut image, at)?;
-                if image == stands {
+                let pieces = image.chunks(piece).zip(stands.chunks(piece));
+                let same = pieces.map(|(one, other)| one == other);
+                let front = same.clone().take_while(|same| *same).count();
+                if front + rest >= size / piece {
                     continue 'pages;
                 }
+                rest = rest.max(same.rev().take_while(|same| *same).count());
             }
             return Ok(true);
         }
@@ -1434,7 +1439,8 @@ impl Pair {
     }
 }
 
-/// `frames` stores `(page number, page-image offset in the log)` pairs.
+/// `frames` stores `(page number, page-image offset in the log)` pairs. `committed` is the count of frames up to the
+/// last commit frame, and `last` is that frame's size field, the database's size in pages.
 #[derive(Default)]
 struct Run {
     frames: Vec<(u32, u64)>,
@@ -1454,9 +1460,16 @@ impl Run {
 struct Walked {
     salts: [u8; 8],
     valid: Run,
-    left: Run,
+    older: Run,
 }
 
+/// `walk` returns `None` for a log shorter than its 32-byte header, for a header whose magic or page size is
+/// unknown, for more than `bound` whole frames by the log's length, and for a failed read. `valid` holds the leading
+/// frames that carry the header's salts, a page number above 0 and the running checksum; it is empty under a header
+/// that fails its own checksum. `older` holds the later frames whose first salt is the header's less one (wrapping)
+/// and whose salts and checksum continue those of the preceding frame in `older`. A later frame with the header's
+/// first salt empties `older`, and the walk goes on. A frame with other salts ends the walk. A checksum in `older`
+/// that fails empties `older` and ends the walk. Both runs end at their last commit frame.
 fn walk(log: &File, size: u64, bound: u64) -> Option<Walked> {
     let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
     let behind = log.metadata().ok()?.len().checked_sub(LOG_HEADER)?;
@@ -1475,30 +1488,41 @@ fn walk(log: &File, size: u64, bound: u64) -> Option<Walked> {
     let big = header[3] & 1 == 1;
     let mut sum = checksum([0, 0], &header[..24], big);
     let mut chained = whole_header(&header);
-    let (mut valid, mut left) = (Run::default(), Run::default());
-    let mut older = None;
+    let (mut valid, mut older) = (Run::default(), Run::default());
+    let mut ahead: Option<([u8; 8], [u32; 2])> = None;
     'log: for at in (LOG_HEADER..end).step_by(span) {
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at).ok()?;
         for (each, offset) in piece.chunks_exact(frame).zip((at + 24..).step_by(frame)) {
             let (page, last, held) = (word(each, 0), word(each, 4), each.as_chunks::<8>().0[1]);
+            let (salt, stored) = (word(each, 8), [word(each, 16), word(each, 20)]);
+            let chain = |sum| checksum(checksum(sum, &each[..8], big), &each[24..], big);
             if chained {
-                sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
-                chained = page > 0 && held == salts && sum == [word(each, 16), word(each, 20)];
+                sum = chain(sum);
+                chained = page > 0 && held == salts && sum == stored;
             }
             if chained {
                 valid.push(page, last, offset);
-            } else if word(each, 8) != first {
-                if *older.get_or_insert(held) != held || word(each, 8) != first.wrapping_sub(1) {
-                    break 'log;
-                }
-                left.push(page, last, offset);
+            } else if salt == first {
+                (ahead, older) = (None, Run::default());
+            } else if salt != first.wrapping_sub(1) || ahead.is_some_and(|one| one.0 != held) {
+                break 'log;
+            } else if ahead.is_some_and(|one| chain(one.1) != stored) {
+                older = Run::default();
+                break 'log;
+            } else {
+                ahead = Some((held, stored));
+                older.push(page, last, offset);
             }
         }
     }
     valid.frames.truncate(valid.committed);
-    left.frames.truncate(left.committed);
-    Some(Walked { salts, valid, left })
+    older.frames.truncate(older.committed);
+    Some(Walked {
+        salts,
+        valid,
+        older,
+    })
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.

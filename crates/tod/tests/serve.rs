@@ -10211,6 +10211,33 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
     }
+
+    #[test]
+    fn s2_the_refusal_names_the_first_store_whose_read_speaks() {
+        let case = Case::new("status-judged-lives-order");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        let mains = [compartment(&case), records, spool];
+        for main in &mains {
+            lay_an_older_main_file_beside_the_log_of_a_later_life(main);
+        }
+        for (main, reason) in mains
+            .iter()
+            .zip([Reason::Stores, Reason::Stores, Reason::Spool])
+        {
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let judged = tod::serve::wire::judged(&data, lease).map(drop);
+            let refused = judged.expect_err("a refusal").to_string();
+            let named = format!("{}: {}: the main file", reason.word(), main.display());
+            assert!(refused.starts_with(&named), "{refused}");
+            let mut log = main.clone().into_os_string();
+            log.push("-wal");
+            fs::remove_file(log).expect("take the log away");
+        }
+        case.finish();
+    }
 }
 
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
