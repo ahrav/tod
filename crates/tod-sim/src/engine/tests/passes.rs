@@ -655,3 +655,35 @@ fn a_worker_whose_bind_fails_once_a_sweep_owes_no_bind() {
     });
     ends(&report, None, &[(witness::BIND_OWED, 6)]);
 }
+
+#[test]
+fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
+    let rows = [
+        (0, 1_000, false, false, Some("take_in.late"), 1),
+        (0, 1_000, true, false, None, 1),
+        (0, 1_000, false, true, None, 0),
+        (0, 999, false, false, None, 0),
+        (1, 998, false, false, Some("take_in.late"), 1),
+    ];
+    for (within, between, reads, renewed, rule, owed) in rows {
+        let report = judged(move |stage| {
+            let (_, lease) = stage.claim();
+            let lease = Some((lease.task, lease.token));
+            let pass = |reads: bool, renewed, did| {
+                stage.ctx.marked(lease, &[], || {
+                    stage.ctx.store().now().expect("a clock read");
+                    stage.tick(within);
+                    if reads {
+                        read(&stage.kernel);
+                    }
+                    WorkerPass { renewed, did }
+                });
+            };
+            pass(true, false, PassKind::Idle);
+            pass(false, false, PassKind::Started);
+            stage.tick(between);
+            pass(reads, renewed, PassKind::Quiet);
+        });
+        ends(&report, rule, &[(witness::TAKE_IN_OWED, owed)]);
+    }
+}

@@ -56,6 +56,7 @@ pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
 pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
 pub const RENEW_FROM_MS: u64 = LEASE_TERM_MS / 4 * 3;
+pub const TAKE_IN_BY_MS: u64 = 1_000;
 
 pub mod witness;
 
@@ -190,6 +191,9 @@ struct Passes {
     start: AtStart,
     unsure: Option<Leased>,
     unbound: BTreeMap<EventId, Sweep>,
+    holds_run: bool,
+    reading: Option<Timestamp>,
+    reference: Option<Timestamp>,
 }
 
 #[derive(Debug, Default)]
@@ -1611,6 +1615,7 @@ impl Engine for Run {
         let passes = core.passes.entry(slot).or_default();
         passes.scans = Some((source.clone(), page));
         passes.unbound.clear();
+        (passes.holds_run, passes.reference) = (false, None);
     }
 
     fn pass(&self, slot: SlotId, mark: PassMark<'_>) {
@@ -1623,15 +1628,21 @@ impl Engine for Run {
         match mark {
             PassMark::Start { lease, kept } => {
                 passes.start = self.at_start(&passes, lease, kept);
-                (passes.faulted, passes.read_intake) = (false, false);
+                (passes.faulted, passes.read_intake, passes.reading) = (false, false, None);
                 passes.passing = if earlier == Some(Slack::Rested) {
                     Passing::Counted
                 } else {
                     Passing::Due
                 };
             }
-            PassMark::End { started, slack } => {
-                self.discharge(slot, &mut passes);
+            PassMark::End {
+                started,
+                slack,
+                renewed,
+                ended,
+            } => {
+                self.discharge(slot, &mut passes, renewed || ended);
+                passes.holds_run = started || passes.holds_run && !ended;
                 let scans = passes.scans.as_ref().filter(|_| slack);
                 let sweeps = scans.map_or(0, |(source, page)| self.world.sweeps(source, *page));
                 passes.passing = Passing::Outside;
@@ -1788,6 +1799,7 @@ impl Engine for Run {
         if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
+        let reading = (call.method == Method::Now).then(|| self.world.store_time());
         let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         let backlog = match (verb, &call.keys) {
             (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
@@ -1806,6 +1818,7 @@ impl Engine for Run {
         if let Some(passes) = core.passes.get_mut(&slot) {
             passes.faulted |= answer.grant != Grant::Proceed;
             passes.read_intake |= call.method == Method::Read;
+            passes.reading = passes.reading.or(reading);
         }
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
@@ -2281,7 +2294,7 @@ impl Run {
         start
     }
 
-    fn discharge(&self, slot: SlotId, passes: &mut Passes) {
+    fn discharge(&self, slot: SlotId, passes: &mut Passes, excused: bool) {
         let at = self.world.store_time();
         let bound = self.bound(passes);
         let resumed = self.resumed(passes, at);
@@ -2292,11 +2305,16 @@ impl Run {
         let renewed = least.map(|(least, expiry)| expiry >= least);
         let spared = start.spared.filter(|read| after(at, RENEW_FROM_MS) < *read);
         let spared = spared.zip(expiry).map(|(read, expiry)| expiry == read);
+        let times = passes.reading.zip(passes.reference);
+        let due = times.is_some_and(|(at, last)| at >= after(last, TAKE_IN_BY_MS));
+        let owed = due && passes.holds_run && !passes.faulted && !excused;
+        let took_in = owed.then_some(passes.read_intake);
         let rules = [
             (witness::BIND_OWED, "bind.late", bound),
             (witness::RESUME_OWED, "resume.late", resumed),
             (witness::RENEWAL_OWED, "renewal.late", renewed),
             (witness::RENEWAL_SPARED, "renewal.early", spared),
+            (witness::TAKE_IN_OWED, "take_in.late", took_in),
         ];
         for (premise, rule, met) in rules {
             let Some(met) = met else { continue };
@@ -2310,6 +2328,11 @@ impl Run {
             }
         }
         passes.unsure = lease.filter(|_| passes.faulted);
+        if passes.faulted {
+            passes.reference = Some(at);
+        } else if passes.read_intake {
+            passes.reference = passes.reading;
+        }
     }
 
     fn resumed(&self, passes: &Passes, at: Timestamp) -> Option<bool> {

@@ -846,7 +846,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 53] = [
+    const WITNESSES: [(&str, Option<&str>); 54] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -900,6 +900,7 @@ mod witness {
         (engine::RENEWAL_SPARED, Some(wait_cases::I6_WORKER)),
         (engine::RESUME_OWED, Some(wait_cases::I6_WORKER)),
         (engine::BIND_OWED, Some(wait_cases::I6_WORKER)),
+        (engine::TAKE_IN_OWED, Some(wait_cases::I6_WORKER)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.

@@ -77,6 +77,23 @@ of pending events while nothing arrives. A kernel whose pending scan keeps no cu
 `rows.len() != page.get()` in `Worker::take`, passes the case of issue 473 at each of the seeds 0 to 1,023 and fails
 this one by `bind.late` at 94 of them. The case adds no entry to `WITNESSES`.
 
+**`take_in.late`.** `PassMark::End` gains two values: `renewed`, the field of the `WorkerPass`, and `ended`, true for a
+pass that answered `Ended`. The engine keeps for a slot whether its worker holds a run, which an end mark with `started`
+sets and any other with `ended` clears, and a reference time, none at first. A call of `Engine::scans` drops both. The
+reading of a pass is the store's time behind the clock move and the nested step of the grant of the pass's first
+`Method::Now` call, the value that call returns. A pass owes a take-in (`take_in.owed`) where the worker held a run at
+the start mark, no fault met the pass, the end mark says neither `renewed` nor `ended`, and the reading stands
+`engine::TAKE_IN_BY_MS`, 1,000 ms, or more past the reference. The rule asks that such a pass read the intake, and it
+stands last in the order above. Behind the judgment the reference becomes the end mark's `at` for a pass that a fault
+met, and the reading for any other pass that read the intake; else it stays. The figure is the kernel's `TAKE_IN_MS`, so
+a kernel ticket that moves the one moves the other. The rule states the latest pass that takes in and no earliest one: a
+kernel whose `TAKE_IN_MS` is 0 takes in at every pass of a held run that renews nothing, and no line of the two cases
+fails under it at the seeds 0 to 1,023.
+
+On the code of the commit that brings this rule both cases pass at each of the seeds 0 to 65,535, and the first passes at
+each of the seeds 0 to 9,215 at pages of 1, 2 and 8. A premise of `take_in.owed` held in 74 of the first case's lines at
+the seeds 0 to 1,023, and `WITNESSES` asks it at a dev seed of that case.
+
 **The control.** The unchanged kernel is the control of every rule, and a rule that fails one line of it is a wrong
 rule. On the code of the commit that brings the four rules, with the oracle on, the case passes at each of the seeds 0 to
 65,535, and at each of the seeds 0 to 9,215 at pages of 1, 2 and 8. Each line of the seeds 0 to 1,023 keeps the digest
@@ -116,6 +133,19 @@ The role now reads whether the cause of a run's end is `Parked`. Under "What wai
 
 The role's four rows are the four rules above, and the second case is the one at a page of two. The others wait still.
 
+A held run's take-in changes the end mark too, which now carries `renewed` and `ended` beside `started` and `slack`, and
+it takes `renewed` out of the list of what no rule reads. Under "Limits":
+
+> No line fails where a held run takes nothing in: a kernel of before issue 276, which took nothing in beside a held
+> run, passed every line.
+
+A kernel whose `take_in_due` answers `false` now fails by `take_in.late`. Under "What waits":
+
+> A clause on a held run's take-in and the rig's rows for the kernel's ticket on a seeking worker's walks wait each for
+> the ticket that first needs them.
+
+The clause stands here, and the rows wait still.
+
 **Limits.** The figures of this paragraph come from an independent measurement on the default branch at `e50ddda5`,
 whose worker is the one that the control read.
 
@@ -130,8 +160,8 @@ whose worker is the one that the control read.
   case.
 - No line shows that `Engine::scans` drops the counts of `bind.late`. A new worker follows a crash, and the pass that
   crashed has set each count to zero. A row of the rule's test holds the drop.
-- The kernel's own tests alone hold the one-line changes of the worker's two files that fail no rig line. The two of a
-  held run's take-in aside, the measurement read 78 of them over the seeds 0 to 1,023 of the two cases. Thirty move a
+- The kernel's own tests alone hold the one-line changes of the worker's two files that fail no rig line. With the rule
+  on a held run's take-in the measurement read 78 of them over the seeds 0 to 1,023 of the two cases. Thirty move a
   line of a case and fail none. They change the claim walk's cursor, the filter of the kept list, the open flag of a
   source's slot, the page count and the cursor of the pending scan, the open-call walk, or the due page with its
   deferrals and settlements, and each fails 2 to 29 of the kernel's 619 tests. Forty-five move no line and fail 1 to 50
@@ -143,6 +173,22 @@ whose worker is the one that the control read.
   first case at a page of 1, so they are no evidence for a kernel's walk behind tasks at that bound.
 - For `RequestEffect(to)` the `found` of issue 465 reads any operation of the task to the destination, since the stored
   row holds no kind. This entry changes no line for it.
+
+**Limits of a held run's take-in.** The figures come from the same measurement.
+
+- The rig's clock moves to listed instants, so no line stands on the second of the take-in: a strict comparison in
+  `take_in_due` and a `TAKE_IN_MS` of 1,001 gave the unchanged kernel's lines. The test
+  `a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one` pins the rule's own boundary, and three cases of the
+  kernel's `acceptance::p5::take_in_beside_a_run` fail both changes.
+- A take-in of a held run that skips the pending scan fails by `bind.late`, in 26 and 16 lines of 9,216 in the two cases,
+  and fails 37 of the kernel's tests. One that skips the due page fails no line and 22 of them.
+- No line shows that `Engine::scans` drops the reference: the pass that crashed has set it, and a new worker starts
+  a run only behind a seeking pass, which sets it again.
+- The excuse of a pass that ends its run is unobserved. Only an end at the run's deadline skips a take-in that is due,
+  and no run of the role reaches its deadline.
+- A pass that renews is not judged, so a kernel whose take-in is skipped at such a pass fails no line. The rule over such
+  a pass waits for a later ticket, which reads the renewal's answer at the end mark: the measurement read that kernel red
+  in 5,482 of 27,648 lines under that form.
 
 **What waits.** Each has no line here and no ticket: the witness of the due wait's loss and a rule on when a due wait is
 settled, with the kernel round's ticket on the due wait; the owner-bound arm of the settled judge read at the watch's
