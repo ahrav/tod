@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -207,6 +207,10 @@ trait Store: Sized + Send + Sync + 'static {
     fn present(&self, id: &str, detail: &str) -> bool;
     fn script(phase: &str) -> Vec<Op>;
     const PROBE: &'static str;
+    /// `page` returns the page size in bytes for frames in `log`.
+    fn page(_log: &Path) -> u64 {
+        Self::PAGE
+    }
 }
 
 /// The rewriting schedules use an id counter target of 700 to cover the rewritten ids 1 to 600 and 650.
@@ -243,6 +247,19 @@ impl Store for Records {
     const PROBE: &'static str = "r900";
     const FILL: &'static str = "r";
     const PAGE: u64 = 4096;
+
+    /// Bytes 8 to 11 of a log's header hold the page size of its frames. `page` returns `PAGE` for a log
+    /// shorter than 12 bytes or with a page size of 0.
+    fn page(log: &Path) -> u64 {
+        let mut head = [0; 12];
+        let read = fs::File::open(log).and_then(|mut file| file.read_exact(&mut head));
+        let size = u64::from(u32::from_be_bytes([head[8], head[9], head[10], head[11]]));
+        if read.is_ok() && size != 0 {
+            size
+        } else {
+            Self::PAGE
+        }
+    }
 
     fn peek(&self) {
         let _ = self.0.get(&subject(1).key());
@@ -962,8 +979,8 @@ impl Log {
     }
 }
 
-/// The number of frames in the fullest log under `dir`, read from the log's length alone: opening a store
-/// file here and closing it would release the engine's locks on it.
+/// `frames` computes the maximum frame count under `dir` from WAL files. Closing a handle to the store's main
+/// file would release the engine's locks on that file.
 fn frames<S: Store>(dir: &Path) -> u64 {
     let mut most = 0;
     let mut waiting = vec![dir.to_owned()];
@@ -975,7 +992,8 @@ fn frames<S: Store>(dir: &Path) -> u64 {
             if found.is_dir() {
                 waiting.push(entry.path());
             } else if entry.file_name().to_string_lossy().ends_with("-wal") {
-                most = most.max(found.len().saturating_sub(32) / (S::PAGE + 24));
+                let page = S::page(&entry.path());
+                most = most.max(found.len().saturating_sub(32) / (page + 24));
             }
         }
     }
