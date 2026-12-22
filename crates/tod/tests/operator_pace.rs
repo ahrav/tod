@@ -15809,10 +15809,20 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             std::thread::sleep(Duration::from_secs(hold_s));
             say(format!("held {hold_s} s ahead of the unit's start"));
         }
-        let fails = std::env::var("TOD_REDEPLOY_LATER").is_ok_and(|kind| kind == "fails");
+        let later = std::env::var("TOD_REDEPLOY_LATER").unwrap_or_default();
+        let fails = later == "fails" || later == "refuses";
         let failing = held.root().join("failing-exe");
         if fails {
-            fs::write(&failing, "#!/bin/sh\nexit 1\n").expect("the failing build is written");
+            let text = if later == "refuses" {
+                format!(
+                    "#!/bin/sh\n{CLIENT}={}/absent-client exec {} \"$@\"\n",
+                    held.root().display(),
+                    this_exe.display()
+                )
+            } else {
+                "#!/bin/sh\nexit 1\n".to_owned()
+            };
+            fs::write(&failing, text).expect("the failing build is written");
             let mode = fs::Permissions::from_mode(0o755);
             fs::set_permissions(&failing, mode).expect("the failing build may run");
         }
@@ -15829,9 +15839,16 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
+            let err = fs::read_to_string(side.dir.join("err")).unwrap_or_default();
+            let last_lines: Vec<String> = err
+                .lines()
+                .rev()
+                .take(2)
+                .map(|line| line.replace(&shown, "<root>"))
+                .collect();
             say(format!(
-                "the later build's unit ends at each start with status 1; read for {fail_s} s by ms: \
-                 {seen:?}"
+                "the later build's unit ({later}) ends at each start; read for {fail_s} s by ms: \
+                 {seen:?}; the last lines on standard error: {last_lines:?}"
             ));
             None
         } else {
