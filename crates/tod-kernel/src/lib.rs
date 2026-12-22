@@ -501,6 +501,10 @@ mod tests {
             self.acks.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        fn last(&self, _: &SourceId) -> Result<Position, PortError> {
+            Err(self.error.clone())
+        }
     }
 
     fn assert_store_empty(ports: &InMemoryPorts) {

@@ -521,6 +521,10 @@ mod conformance {
             fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
                 Ok(())
             }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                self.0.last(source)
+            }
         }
 
         #[test]
@@ -531,6 +535,65 @@ mod conformance {
             };
             let rule = "an acknowledged delivery is not returned again";
             refuses(rule, || conformance(&intake, &push, 1));
+        }
+
+        type Answer = fn(&InMemoryIntake, &SourceId, Position) -> Position;
+
+        struct WrongLast(InMemoryIntake, Answer);
+
+        impl Intake for WrongLast {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                self.0.read(source, after, max)
+            }
+
+            fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                self.0.ack(source, through)
+            }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                Ok((self.1)(&self.0, source, self.0.last(source)?))
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_last_that_departs_from_one_clause() {
+            const FIFTH: Position = Position::new(5).expect("a valid position");
+            let wrong: [(&str, Answer); 4] = [
+                (
+                    "the last of a source with no delivery is where a read from the start stands",
+                    |_, _, last| if last == Position::START { FIFTH } else { last },
+                ),
+                (
+                    "no read returns a position above the source's last",
+                    |_, _, last| last.min(FIFTH),
+                ),
+                (
+                    "the last of a source is its newest delivery's position",
+                    |_, _, last| match last.get() {
+                        0 => last,
+                        nth => Position::new(nth + 1).expect("a valid position"),
+                    },
+                ),
+                (
+                    "an acknowledgement leaves the source's last",
+                    |inner, source, last| match inner.acked(source) {
+                        Position::START => last,
+                        acked => acked,
+                    },
+                ),
+            ];
+            for (rule, answer) in wrong {
+                let intake = WrongLast(InMemoryIntake::new(), answer);
+                let push = |source: &SourceId, arrival: Arrival| {
+                    intake.0.push(source, arrival);
+                };
+                refuses(rule, || conformance(&intake, &push, 1));
+            }
         }
     }
 

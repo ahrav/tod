@@ -231,6 +231,10 @@ mod acceptance {
                     None => self.inner.ack(source, through),
                 }
             }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                self.inner.last(source)
+            }
         }
 
         /// The first worker's clock behind a hook: once a race is armed for a source, the kernel's next reading

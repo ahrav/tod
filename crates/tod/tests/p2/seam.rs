@@ -140,6 +140,10 @@ impl Intake for SeamIntake {
             format!("ack {} {}", source.as_str(), through.get())
         })
     }
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.inner.last(source)
+    }
 }
 
 pub struct SeamBlobs {

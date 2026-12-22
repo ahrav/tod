@@ -7458,6 +7458,10 @@ mod acceptance {
                     }
                     self.inner.ack(source, through)
                 }
+
+                fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                    self.inner.last(source)
+                }
             }
 
             struct Missed {

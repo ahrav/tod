@@ -1427,6 +1427,10 @@ impl Intake for IntakeSpool {
             }
         })
     }
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        Self::last(self, source)
+    }
 }
 
 enum Checkpoint {

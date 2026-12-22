@@ -1,5 +1,5 @@
 //! Tod's deterministic simulation rig. Each simulated worker, a slot, runs the kernel's verbs over its own
-//! `Ports` value. For each fallible port call of a live slot, the wrappers take a grant from one engine.
+//! `Ports` value. For each call of a live slot that reaches `Gate::admit`, the wrappers take a grant from one engine.
 //!
 //! - `ports`: the wrappers, the engine trait and the lock helper `hold`.
 //! - `report`: the trace of a run's decisions, its digest, the report line, the failure text, the case type,

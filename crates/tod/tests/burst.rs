@@ -203,6 +203,10 @@ mod burst {
                 None => Ok(()),
             }
         }
+
+        fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+            self.memory.intake().last(source)
+        }
     }
 
     fn acks<F>(memory: &Arc<InMemoryPorts>, tick: u64, rule: F) -> Ports
