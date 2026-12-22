@@ -1284,6 +1284,62 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
 }
 
 #[test]
+fn a_send_to_the_owner_under_another_task_s_header_is_left_unjudged() {
+    use tod_core::message::{self, OWNER};
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{DestinationId, TaskId};
+    use tod_kernel::{DenialKind, KernelError};
+    let owner = DestinationId::new(OWNER).expect("the owner's destination");
+    let (report, seen) = dispatched_behind(
+        owner,
+        |ctx, lease, id| {
+            let blobs = ctx.world().host().ports().blob_store;
+            host_put(ctx, &Key::Operation(id), |row| {
+                let Record::Operation(operation) = row else {
+                    panic!("an operation under its key: {row:?}");
+                };
+                let home = operation.compartment;
+                let stored = blobs.get(home, &operation.payload_hash).expect("a read");
+                let stored = stored.expect("the request's payload");
+                let own = message::read(&stored).expect("the kernel's header");
+                let other = TaskId::mint(crate::engine::STORE_START, 7).expect("an id");
+                assert_eq!(own.task, lease.task);
+                assert_ne!(own.task, other);
+                let moved = message::envelope(other, own.scope, &own.label, own.body);
+                operation.payload_hash = blobs.put(home, &moved).expect("the blob is stored");
+            });
+        },
+        |kernel, lease, id| kernel.dispatch(lease, id),
+    );
+    passed(&report);
+    let (answer, watched, judged, later) = seen.expect("the role dispatched");
+    assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
+    assert_eq!(watched, Some(None));
+    assert_eq!(judged, Ok(()));
+    assert_eq!(later, None, "a start mark drops the slot's watch");
+}
+
+#[test]
+fn a_wrong_denial_of_a_matching_send_to_the_owner_fails() {
+    use tod_core::message::OWNER;
+    use tod_core::records::DestinationId;
+    use tod_kernel::{DenialKind, KernelError};
+    let (report, seen) = dispatched_behind(
+        DestinationId::new(OWNER).expect("the owner's destination"),
+        |_, _, _| (),
+        |_, _, _| Err(KernelError::Denied(DenialKind::Publish)),
+    );
+    passed(&report);
+    let (_, watched, judged, _) = seen.expect("the role dispatched");
+    assert_eq!(watched, Some(None));
+    let unclassified = Failure {
+        id: FailureId::UnclassifiedError,
+        detail: "Denied(Publish)".to_owned(),
+    };
+    assert_eq!(judged, Err(unclassified));
+}
+
+#[test]
 fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
     use tod_kernel::{DenialKind, KernelError};
     let (report, seen) = dispatched_behind(

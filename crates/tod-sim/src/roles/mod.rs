@@ -6,7 +6,7 @@ pub mod reviewer;
 pub mod tasks;
 pub mod waits;
 
-use tod_core::message::is_owner_bound;
+use tod_core::message::{self, is_owner_bound};
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
@@ -399,9 +399,7 @@ pub fn found(ctx: &SlotContext, answer: Found) -> Result<(), Failure> {
     }
 }
 
-/// `settled` checks a dispatch's answer against the slot's watch. `Ok(state)` goes to `found` with
-/// `Found::Settled(state)` and `OutcomeUnknown` with `Found::Settled(Unknown)`. A `Denied(Publish)` of an
-/// owner-bound operation passes the watch check.
+/// `settled` checks a dispatch's answer against the slot's watch.
 ///
 /// # Errors
 ///
@@ -420,9 +418,7 @@ pub fn settled(
         Err(error @ KernelError::Denied(DenialKind::Publish)) => error,
         Err(_) => return Ok(()),
     };
-    let owner = matches!(ctx.world().read(&Key::Operation(operation)),
-        Some(Record::Operation(held)) if is_owner_bound(&held.destination));
-    if owner {
+    if misaddressed(ctx, operation) {
         return Ok(());
     }
     found(ctx, Found::Denied).map_err(|_| Failure {
@@ -432,6 +428,19 @@ pub fn settled(
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
+/// `Kernel::mark` denies an owner-bound send whose payload header differs from the task's id and scope.
+fn misaddressed(ctx: &SlotContext, operation: OperationId) -> bool {
+    let Some(Record::Operation(held)) = ctx.world().read(&Key::Operation(operation)) else {
+        return false;
+    };
+    let stored = tasks::payload(ctx, &held).zip(ctx.world().task(held.task));
+    is_owner_bound(&held.destination)
+        && stored.is_some_and(|(payload, task)| {
+            let header = message::read(&payload).map(|header| (header.task, header.scope));
+            header != Some((task.id, task.scope))
+        })
+}
+
 /// dropped when the finish answers `Ok`. Where the stored task is other than `Running`, or no row is open and
 /// one is passed, the step sets the value aside and returns `Did::Acted`; a later claim takes up the task where
 /// it has work again. Every error of the finish is judged with `moved` false: a token-keeping move of the task

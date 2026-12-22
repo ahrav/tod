@@ -148,7 +148,7 @@ fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
     write.map(|write| write.receipt.clone())
 }
 
-fn payload(ctx: &SlotContext, held: &Operation) -> Option<Vec<u8>> {
+pub(super) fn payload(ctx: &SlotContext, held: &Operation) -> Option<Vec<u8>> {
     let blobs = ctx.world().host().ports().blob_store;
     let payload = blobs.get(held.compartment, &held.payload_hash);
     payload.ok().flatten()
