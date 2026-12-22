@@ -1899,14 +1899,17 @@ fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
     let span = |from, to| Window::new(at(from), at(to));
     let (inside, moved) = (span(FROM + 100, TO - 100), span(FROM + 100, TO + 100));
     let wide = span(FROM - 100, TO);
+    let (as_asked, as_stated) = (Some("2000000 2000600"), Some("2000100 2000500"));
     let rows = [
-        (Durable, complete, None, Some("2000000 2000600"), ""),
-        (Durable, complete, inside, Some("2000100 2000500"), ""),
+        (Durable, complete, None, as_asked, ""),
+        (Durable, complete, inside, as_stated, ""),
         (Durable, complete, wide, None, "window"),
         (Durable, complete, moved, None, "window"),
         (ReferenceOnly, complete, wide, None, "withheld window"),
         (Transient, complete, wide, None, "withheld window"),
         (Durable, lagging, wide, None, "stale window"),
+        (ReferenceOnly, complete, None, as_asked, "withheld"),
+        (ReferenceOnly, complete, inside, as_stated, "withheld"),
     ];
     let world = World::new();
     let (task, _) = world.rig.task(world.lease.task);
@@ -1925,13 +1928,17 @@ fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
         for word in words.split_whitespace() {
             statement += &format!("unchecked {name} {word}\n");
         }
-        let form = kept.map(|window| {
+        let (form, body) = match declared {
+            ReferenceOnly => ("notice", ""),
+            Durable | Transient => ("answer", "api 503 since deploy d41 tok-5e1f"),
+        };
+        let stored = kept.map(|window| {
             format!(
-                "tod kept read v1\nanswer\nobserved 2000500\nfreshness unstated\nwindow {window}\n\
-                 reference 12 runbooks/api\nrevision none\napi 503 since deploy d41 tok-5e1f"
+                "tod kept read v1\n{form}\nobserved 2000500\nfreshness unstated\nwindow {window}\n\
+                 reference 12 runbooks/api\nrevision none\n{body}"
             )
         });
-        let want = form.into_iter().chain([statement]);
+        let want = stored.into_iter().chain([statement]);
         let want: Vec<_> = want.map(|text| (task.compartment, text)).collect();
         let puts = world.rig.blobs.stored().split_off(before).into_iter();
         let puts = puts.map(|(place, blob)| (place, String::from_utf8(blob).unwrap()));

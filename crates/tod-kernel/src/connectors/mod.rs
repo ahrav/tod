@@ -503,8 +503,11 @@ fn words(held: &HeldAnswer, asked: Option<Window>) -> Vec<Unchecked> {
     if matches!(held.bytes(Use::Turn), Some(Err(_))) {
         words.push(Unchecked::Withheld);
     }
-    let outside = kept_window(asked, held.window()).is_none();
-    if outside && matches!(held.cover(), Cover::Whole(_)) {
+    let outside = match held.cover() {
+        Cover::Whole(_) => kept_window(asked, held.window()).is_none(),
+        Cover::Part(_) | Cover::Denied | Cover::Unavailable => false,
+    };
+    if outside {
         words.push(Unchecked::Window);
     }
     words

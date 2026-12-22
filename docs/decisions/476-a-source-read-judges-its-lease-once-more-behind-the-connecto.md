@@ -40,9 +40,12 @@ With the line left out the first puts one blob, and the second returns `Ok` and 
 
 ## The cost
 
-One get of the task row for each read that reaches its connector. The measurement of ticket 476 read 3.3 to 3.7
-microseconds on the SQLite record store, where a part's read went from 25.9 to 29.5 microseconds, and 0.11 to 0.15
-microseconds in memory. No measure of the repository runs a source read.
+One get of the task row for each read that reaches its connector. The code gives that count, and it holds on every host.
+
+The times are those that ticket 476 gives from an earlier measurement: 3.3 to 3.7 microseconds on the SQLite record
+store, where a part's read went from 25.9 to 29.5 microseconds, and 0.11 to 0.15 microseconds in memory. The ticket
+names no host, build profile or count of runs for them, and no time was read at this ticket's own head. No measure of
+the repository runs a source read.
 
 ## The landed sentences
 
@@ -69,7 +72,8 @@ Lines 111 to 116, the kernel error behind the call:
 
 The first sentence stands. The errors behind the call gain those of the second judging, which come first and leave no
 blob. `LeaseLost` from the note's fence stays for a claim or a cancel that lands between the second judging and that
-commit: a cancel advances the token too.
+commit: a cancel advances the token too. The fence answers that the token moved and not why, so a cancel there reads
+`LeaseLost`, as it did before this ticket, and a cancel inside the call reads `TaskCancelled`.
 
 Lines 185 to 186, the source read's `# Errors` section:
 
@@ -96,8 +100,22 @@ behind a connector's call", until the first adapter whose read can outlast a lea
 2026, on the measurement above, that it is built now. The row that the companion lets wait with it, a takeover ahead of
 the note's commit that leaves one blob and no note, stands in the landed case `a_durable_read_keeps_the_answer_whole`.
 
-Section 2.6 says twice that the lease is judged once, in its step 1 and in its last lines. Both read as the first
-landed sentence above.
+The companion words that row as a takeover "between the call and the keep", and two outcomes stand there now:
+
+- A takeover ahead of the second judging ends the read in `LeaseLost`, with no blob put and no commit of the keep. The
+  gate's fact, committed ahead of the call, stays. The case
+  `a_claim_inside_the_call_ends_the_read_with_nothing_put` lays its claim inside the connector's call.
+- The row's one blob and no note hold for a keep that put its blob and then lost the note's fence. The landed case
+  lays its claim at the note's commit.
+
+This entry narrows these sentences of the companion:
+
+- Section 2.6 says twice that the lease is judged once, in its step 1 and in its last lines. Both read as the first
+  landed sentence above.
+- Section 5.4, "A lease lost between the call and the keep leaves one blob and no note (RT-9)", holds behind the second
+  judging alone, as the second outcome above.
+- EX-6, "A lease lost between the call and the keep is not played", and RT-9, "A takeover between the call and the
+  note's commit is not played": the two cases above play one takeover each.
 
 ## Limits
 

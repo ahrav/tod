@@ -91,6 +91,12 @@ with the script's own, and no connector of that script brings the new word.
 From the first connector that product code registers, a change of a line word, of an `unchecked` word, of their order or
 of an alphabet takes a new number, and `tod reuse v2` is the next one.
 
+From that same connector on, a change of what a value of a line means takes a new number too, though each line, word,
+order and alphabet stays. This holds for each form on its own: `tod kept read v2` for the stored form and
+`tod reuse v2` for the statement. A change that writes another value and leaves every meaning as it was stays in the
+version. The entry of a change of meaning says how its reader takes what stands under version 1, and that reader gives
+a version 1 blob no guarantee that its writer did not give.
+
 ## The landed sentences
 
 Each sentence is quoted whole.
@@ -182,6 +188,15 @@ The rule stands between the request for the bytes and the probe. A complete answ
 the window asked is returned and not kept under any declaration, as an answer that is not complete is. The other
 sentences stand.
 
+Lines 124 to 126, what takes a new number:
+
+> Version 1's bytes stay fixed for every blob written
+> under it, since no port deletes a blob: a change of a line, a word, their order or an alphabet is a form of a new
+> number, and a reader of a later version reads version 1 too.
+
+The sentence stands. From the first connector that product code registers, a change of what a value means is a form of a
+new number too, as the section on the version line says.
+
 ### `449-the-host-s-list-holds-each-connector-s-declaration-and-one-h.md`
 
 Lines 9 to 14, which answer is kept:
@@ -246,13 +261,15 @@ Each reads as the landed sentence above that states the same.
 - An answer whose stated window is narrower than the window asked carries no word. Its `read` line names the window
   asked, and a later question reads the edges.
 - A part whose stated window reaches outside the window asked is judged by neither the keep nor the statement. A part
-  is never kept, the statement says `part` alone, and no case reads such a part.
+  is never kept and never carries the word `window`: its statement says `part`, then `stale` where the part is behind
+  and `withheld` where its bytes are withheld from the turn. No case of the kernel reads such a part. The port's suite
+  refuses an adapter that states one in its staged partial answer, which is no check of the host.
 - Where a question makes two calls, the `unchecked` words stand in call order and name no call.
 - No case holds the rule's place ahead of the probe, or that the word takes the call's bounds and not the question's
   window.
 - No case reads the word for a read with no window whose answer states one. The rule keeps that answer, so it carries
   no word.
-- No case reads a `changed` line beside the word, or the window line of a kept notice whose answer states no window.
+- No case reads a `changed` line beside the word.
 - No product code registers a connector and no run reaches one, so nothing is exposed today. None is registered ahead
   of this ticket's landing, and none ahead of the suite rows that fail the wrong connectors whose answer the keep
   stores as complete.
@@ -265,7 +282,7 @@ No line of this ticket builds these:
 - the suite rows for the wrong connectors, with the first real connector;
 - the review of the port's sentences that `448-the-connector-port-answers-a-read-with-five-ends-as-values.md` owes
   before one lands;
-- a word or a check for a part whose stated window reaches outside the window asked.
+- a word or a check of the host for a part whose stated window reaches outside the window asked.
 
 ## Doc comments that stand here
 
