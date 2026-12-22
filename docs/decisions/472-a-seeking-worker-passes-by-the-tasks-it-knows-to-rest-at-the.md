@@ -54,8 +54,9 @@ the grant that brings a task's count to the bound to its next step or its cancel
 Each bound of 64 pages is a call's and no pass's: a pass of several rounds that each have a ground for their pages and
 their claim can read up to 64 passed pages in each of them.
 
-The count is 64 since the set fills by four pages a pass. A start beside up to 16,384 standing tasks, 64 passes of 256,
-ends its first lap inside the count, with no idle wait on the way.
+The count allows 64 consecutive mid-way passes without an idle wait. With exactly 16,384 standing tasks, no feed
+and 64 rows a page, those passes each refuse 256 tasks. Pass 64 leaves the cursor after the last full page. Pass 65
+reads the empty page that ends the first lap, with no idle wait before that read.
 
 ## The eight answers the form rests on
 
@@ -181,8 +182,8 @@ A row under the unit, with tasks stood by real runs, is asked of an outside meas
   and decodes its whole record, since the page comes through `records_with`.
 - *The state a worker keeps across passes* gains three items: the resting set, the number of the claim walk, and the
   count of passes in a row that read mid-way. The set holds one entry for each task refused or passed in the last two
-  walks and the running one. The store's count of standing tasks alone bounds it, and the start of each walk goes over
-  all of it. All three end with the process.
+  walks and the running one. A task cancelled since its last refusal or skip still counts until step 4 drops it.
+  The start of each walk visits the whole set. All three items end with the process.
 
 ## Rule CL-16 of #209, amended by name and provisionally
 
@@ -343,8 +344,26 @@ visible in the crate, since the claim walk calls it.
   for each at every rest, now runs once a round." Now the two row reads are made for each such event whose task the set
   does not hold. An event that the scan passes costs its place on its page, which reads and decodes its whole record.
 
-**Of `461-a-later-round-of-a-seeking-pass-runs-only-what-it-has-to-act.md`.** Where this entry says "each source's
-pending page" of a round (lines 7, 16, 28, 116, 173, 174 and 180), it now reads as up to 64 pages a source, by step 5.
+**Of `461-a-later-round-of-a-seeking-pass-runs-only-what-it-has-to-act.md`.**
+
+- Line 6: "Its first round stays as entry 418 states it: one chunk of each open source, the rest of the take-in (each
+  source's pending page, the due page and the walk of open calls), and the claim under the pass's reading." The first
+  round reads up to 64 pending pages per source before the due page, by step 5.
+- Line 16: "*The pages*, each source's pending page and then the due page, where the round has one of two grounds."
+  Either ground starts a scan of up to 64 pending pages per source, followed by the due page.
+- Line 27: "No field of the worker says which round runs: the argument of `take`, `Ahead`, gains the variant
+  `LaterChunks`, under which `take` runs each source's pending page and the due page and no walk." `LaterChunks`
+  allows the same read-on as the first round and still omits the walk of open calls.
+- Line 115: "A later round in which a chunk consumed a delivery runs each source's pending page and the due page only
+  where a chunk of the round stored an event or the pass's lost list holds an event's key, and it runs no walk of open
+  calls." The two grounds still apply; either allows up to 64 pending pages per source.
+- Line 173: "Now a round takes one chunk of each open source; the first round then runs each source's pending page,
+  the due page and the walk, and a later round runs each source's pending page and the due page on the grounds of step
+  3 and no walk." Both rounds finish one source's pending scan before starting the next source's scan, with a separate
+  limit of 64 pages for each.
+- Line 179: "Now both still run through `take`, and its argument `Ahead` also says whether the walk runs:
+  `Ahead::Intake` and `Ahead::Chunks` run it, and `Ahead::LaterChunks` runs each source's pending page and the due page
+  alone." In all three modes the pending scan can read on; the mode still determines whether the walk runs.
 
 - Line 69: "The first round of the next seeking pass reads one pending page per source and one due page." Now it reads
   up to 64 pending pages a source, reading on behind pages of passed events alone, and one due page.
