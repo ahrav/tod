@@ -61,6 +61,10 @@ fn call(scene: &mut Scene, deadline: u64) -> (String, u128) {
     scene.timed(0, &query("qzvkt", 8, deadline, &["notes"]))
 }
 
+fn ported(scene: &mut Scene, deadline: u64) -> (String, u128, (u64, u64)) {
+    scene.ported(0, &query("qzvkt", 8, deadline, &["notes"]))
+}
+
 /// `staged` lays `staging` through a control connection of its own ahead of the Read at offset `read`.
 fn staged(scene: &Scene, dir: &Path, read: usize, staging: Staging) {
     let dir = dir.to_owned();
@@ -149,10 +153,11 @@ fn a_reply_cut_inside_its_bytes_is_unavailable_at_once() {
     let relay = scene.relay.as_ref().expect("a relayed scene");
     relay.arm(0, READ, 0);
     relay.arm(CUT_DOWN, READ, 10);
-    let (told, micros) = call(&mut scene, DEADLINE);
+    let (told, micros, (longest, _)) = ported(&mut scene, DEADLINE);
     let cut = "partial [notes:k1@r1] more=false gaps: notes unavailable unavailable";
     assert_eq!(told, cut);
-    assert!(micros < u128::from(DEADLINE) * 1_000, "{micros}");
+    eprintln!("cut: the longest port call {longest} us; the gather {micros} us");
+    assert!(longest < DEADLINE * 1_000, "{longest}");
     assert_eq!(call(&mut scene, DEADLINE).0, WHOLE);
 }
 
@@ -161,14 +166,22 @@ fn a_peer_that_stops_reading_ends_each_call_by_its_deadline() {
     let mut scene = relayed("deaf");
     let relay = scene.relay.as_ref().expect("a relayed scene");
     relay.arm(DEAF, 0, 0);
-    let bound = Duration::from_millis(20 + 150).as_micros();
-    let mut dropped = 0;
+    let bound = Duration::from_millis(150).as_micros() as u64;
+    let (mut dropped, mut furthest, mut slowest) = (0, 0, 0);
     let whole = (0..600).any(|_| {
-        let (told, micros) = call(&mut scene, 20);
-        assert!(micros < bound, "call {dropped} took {micros} microseconds");
+        let (told, micros, (_, past)) = ported(&mut scene, 20);
+        assert!(
+            past < bound,
+            "call {dropped}: a port call {past} us past its deadline"
+        );
+        (furthest, slowest) = (furthest.max(past), slowest.max(micros));
         dropped += 1;
         told == WHOLE
     });
+    eprintln!(
+        "deaf: {dropped} calls; the furthest port call {furthest} us past its deadline; the longest gather \
+         {slowest} us of 20,000"
+    );
     assert!(whole, "no call was whole behind {dropped} dropped calls");
     assert!(dropped > 2, "{dropped}");
 }

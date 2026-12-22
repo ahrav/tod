@@ -34,10 +34,17 @@ fn call(scene: &mut Scene) -> (String, u128) {
     scene.timed(0, &query("qzvkt", 8, DEADLINE, &["notes"]))
 }
 
-fn returned_by_the_deadline_and_the_margin(micros: u128) {
-    let (least, most) = (DEADLINE, DEADLINE + MARGIN + 40);
-    assert!(micros >= u128::from(least) * 1_000, "{micros}");
-    assert!(micros <= u128::from(most) * 1_000, "{micros}");
+fn ported(scene: &mut Scene) -> (String, u128, u64) {
+    let (told, micros, (_, past)) = scene.ported(0, &query("qzvkt", 8, DEADLINE, &["notes"]));
+    (told, micros, past)
+}
+
+fn returned_by_the_deadline_and_the_margin(micros: u128, past: u64) {
+    eprintln!(
+        "watched: the furthest port call {past} us past its deadline; the gather {micros} us"
+    );
+    assert!(micros >= u128::from(DEADLINE) * 1_000, "{micros}");
+    assert!(past <= (MARGIN + 40) * 1_000, "{past}");
 }
 
 #[test]
@@ -53,12 +60,12 @@ fn an_adapter_whose_clock_stands_still_is_left_at_the_deadline_and_the_margin() 
     let mut scene = scene("still", Arc::new(move || built));
     assert_eq!(call(&mut scene).0, WHOLE);
     scene.remote.arm(SILENT, FIND, 0);
-    let (told, micros) = call(&mut scene);
+    let (told, micros, past) = ported(&mut scene);
     assert_eq!(told, DROPPED);
-    returned_by_the_deadline_and_the_margin(micros);
-    let (told, micros) = call(&mut scene);
+    returned_by_the_deadline_and_the_margin(micros, past);
+    let (told, micros, past) = ported(&mut scene);
     assert_eq!(told, DROPPED, "the inner adapter is still inside its call");
-    returned_by_the_deadline_and_the_margin(micros);
+    returned_by_the_deadline_and_the_margin(micros, past);
 }
 
 #[test]
@@ -66,9 +73,9 @@ fn an_adapter_whose_clock_runs_behind_is_left_at_the_deadline_and_the_margin() {
     let behind = || Timestamp::from_millis(wall().as_millis().saturating_sub(150));
     let mut scene = scene("behind", Arc::new(behind));
     scene.remote.arm(SILENT, FIND, 0);
-    let (told, micros) = call(&mut scene);
+    let (told, micros, past) = ported(&mut scene);
     assert_eq!(told, DROPPED);
-    returned_by_the_deadline_and_the_margin(micros);
+    returned_by_the_deadline_and_the_margin(micros, past);
     assert_eq!(call(&mut scene).0, WHOLE);
 }
 

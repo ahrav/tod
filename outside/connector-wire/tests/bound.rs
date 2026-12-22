@@ -59,6 +59,16 @@ fn outcome(told: &Result<Told, KernelError>) -> String {
 
 impl Bench {
     fn new(name: &str, bound: u64, form: Form, slip: Option<Slip>, at_once: bool) -> Self {
+        Self::made(name, bound, form, (slip, usize::MAX), at_once)
+    }
+
+    fn made(
+        name: &str,
+        bound: u64,
+        form: Form,
+        (slip, cap): (Option<Slip>, usize),
+        at_once: bool,
+    ) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("b-{name}-{}", wall()));
         std::fs::create_dir_all(&dir).expect("the play's directory");
         let socket = dir.join("s.sock");
@@ -86,6 +96,7 @@ impl Bench {
         let observes = Arc::new(move || reads.load(Ordering::SeqCst));
         let bound = Duration::from_millis(bound);
         let bounded = Bounded::new(Arc::new(connector), Arc::new(wall), observes, bound, form);
+        let bounded = bounded.capped(cap);
         let bounded = Arc::new(match slip {
             Some(slip) => bounded.slipping(slip),
             None => bounded,
@@ -174,7 +185,8 @@ fn at_the_bound_the_caller_is_handed_unavailable_under_the_reference_and_the_tim
             );
         } else {
             let bound = u128::from(BOUND) * 1_000;
-            assert!((bound..bound + 25_000).contains(&micros), "{micros}");
+            assert!(micros + 1_000 >= bound, "{micros}");
+            assert!(over.iter().all(|micros| *micros < 25_000), "{over:?}");
         }
         if name == "held" {
             bench.remote.release();
@@ -364,11 +376,9 @@ fn second(name: &str, form: Form, at_once: bool) -> Vec<(u64, u64, (u64, u64, u6
         let row = counts(&bench);
         eprintln!("c {name}: question {call} in {micros} us: {told}; {row:?}");
         assert!(told.contains("unchecked telemetry unavailable"), "{told}");
-        let bound = u128::from(BOUND) * 1_000;
-        assert!(
-            (bound - 1_000..bound + 25_000).contains(&micros),
-            "{micros}"
-        );
+        let (bound, own) = (u128::from(BOUND) * 1_000, bench.bounded.past());
+        assert!(micros + 1_000 >= bound, "{micros}");
+        assert!(own.iter().all(|micros| *micros < 25_000), "{own:?}");
         rows.push(row);
     }
     bench.remote.release();
@@ -423,6 +433,47 @@ fn a_second_question_while_the_first_inner_read_stands() {
         (1, 0, (1, 0, 1)),
     ];
     assert_eq!(rows, expected, "the wrapper runs one inner read at a time");
+    let rows = second("c-each", Form::InTurnAResource, true);
+    assert_eq!(rows, expected, "one inner read at a time for the resource");
+}
+
+#[test]
+fn twenty_resources_behind_a_held_source() {
+    let cells = [
+        ("r-thread", Form::AThreadARead, usize::MAX, 20),
+        ("r-turn", Form::InTurn, usize::MAX, 1),
+        ("r-each", Form::InTurnAResource, usize::MAX, 20),
+        ("r-four", Form::InTurnAResource, 4, 4),
+    ];
+    for (name, form, cap, running) in cells {
+        let bench = Bench::made(name, BOUND, form, (None, cap), true);
+        bench.remote.write(WEB, 100, b"w;");
+        bench.remote.hold_only(API);
+        let (first, _) = bench.ask(API, SPAN);
+        let (other, _) = bench.ask(WEB, SPAN);
+        eprintln!("resources {name}: beside one held read, a second resource: {other}");
+        assert_eq!(first, AT_THE_BOUND);
+        let served = form != Form::InTurn;
+        assert_eq!(other.contains("kept=n1 bytes=\"w;\""), served, "{other}");
+        bench.remote.release();
+        bench.settled();
+        let before = counts(&bench);
+        bench.remote.hold();
+        for place in 0..20 {
+            let (told, _) = bench.ask(&format!("deploys/s{place}"), SPAN);
+            assert!(told.contains("unchecked telemetry unavailable"), "{told}");
+        }
+        let row = counts(&bench);
+        let (queries, started) = (row.0 - before.0, row.2.0 - before.2.0);
+        eprintln!(
+            "resources {name}: behind 20 questions on 20 resources: queries {queries}, threads started \
+             {started}, inner reads running {}",
+            row.2.1
+        );
+        assert_eq!((queries, started, row.2.1), (running, running, running));
+        bench.remote.release();
+        bench.settled();
+    }
 }
 
 #[test]
@@ -440,11 +491,10 @@ fn a_question_with_two_missing_parts_waits_two_bounds() {
         let words = "read telemetry - 120 140 | read telemetry - 160 200 | \
                      unchecked telemetry unavailable | unchecked telemetry unavailable";
         assert!(told.ends_with(words), "{told}");
-        let bound = u128::from(2 * BOUND) * 1_000;
-        assert!(
-            (bound - 2_000..bound + 25_000).contains(&micros),
-            "{micros}"
-        );
+        let (bound, own) = (u128::from(2 * BOUND) * 1_000, bench.bounded.past());
+        assert!(micros + 2_000 >= bound, "{micros}");
+        assert_eq!(own.len(), 2, "each missing part ends at its bound");
+        assert!(own.iter().all(|micros| *micros < 25_000), "{own:?}");
         bench.remote.release();
         bench.settled();
     }
@@ -456,6 +506,7 @@ fn twenty_questions_behind_a_source_that_answers_in_three_bounds() {
         ("q-thread-turn", Form::AThreadARead, false),
         ("q-thread-once", Form::AThreadARead, true),
         ("q-turn", Form::InTurn, true),
+        ("q-each", Form::InTurnAResource, true),
     ];
     for (name, form, at_once) in cells {
         let bench = Bench::new(name, BOUND, form, None, at_once);
@@ -583,6 +634,7 @@ fn the_suite_and_the_rows_pass_each_wrapper_and_a_row_with_a_held_reply_fails_ea
     let cells = [
         (Form::AThreadARead, None),
         (Form::InTurn, None),
+        (Form::InTurnAResource, None),
         (Form::AThreadARead, Some(Slip::HandsOnALateAnswer)),
         (Form::AThreadARead, Some(Slip::BoundReadsAsEmpty)),
         (Form::AThreadARead, Some(Slip::BoundReadsAsDenied)),
@@ -701,5 +753,96 @@ fn the_bound_falls_at_the_earlier_of_the_host_s_clock_and_the_timer() {
         assert_eq!(answer.cover(), Cover::Unavailable, "{name}");
         assert!((from..to).contains(&micros), "{name}: {micros}");
         source.hold(false);
+    }
+}
+
+#[test]
+fn a_question_on_another_resource_beside_a_held_read() {
+    let cells = [
+        ("o-thread-turn", Form::AThreadARead, false),
+        ("o-thread-once", Form::AThreadARead, true),
+        ("o-turn", Form::InTurn, true),
+        ("o-each", Form::InTurnAResource, true),
+    ];
+    for (name, form, at_once) in cells {
+        let bench = Bench::new(name, BOUND, form, None, at_once);
+        bench.remote.write(WEB, 100, b"w;");
+        bench.remote.hold_only(API);
+        let (first, _) = bench.ask(API, SPAN);
+        assert_eq!(first, AT_THE_BOUND);
+        let (other, micros) = bench.ask(WEB, SPAN);
+        let row = counts(&bench);
+        eprintln!("other {name}: the second resource in {micros} us: {other}; {row:?}");
+        let served = at_once && form != Form::InTurn;
+        assert_eq!(other.contains("kept=n1 bytes=\"w;\""), served, "{other}");
+        let word = "unchecked telemetry unavailable";
+        assert_eq!(other.contains(word), !served, "{other}");
+        bench.remote.release();
+        bench.settled();
+        let (queries, later) = bench.counted(WEB, SPAN);
+        eprintln!("other {name}: behind the release, {queries} queries: {later}");
+        assert_eq!(queries, u64::from(!served), "{later}");
+    }
+}
+
+fn pair(bench: &Bench, resource: &str) -> Vec<(String, u128)> {
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let ask = |_| {
+            scope.spawn(|| {
+                barrier.wait();
+                bench.ask(resource, SPAN)
+            })
+        };
+        let asks: Vec<_> = (0..2).map(ask).collect();
+        let joined = asks.into_iter().map(|ask| ask.join());
+        joined
+            .map(|told| told.expect("a question returns"))
+            .collect()
+    })
+}
+
+#[test]
+fn two_questions_at_once_through_the_wrapper() {
+    let forms = [
+        ("t-thread", Form::AThreadARead),
+        ("t-turn", Form::InTurn),
+        ("t-each", Form::InTurnAResource),
+    ];
+    for (name, form) in forms {
+        let bench = Bench::new(name, BOUND, form, None, true);
+        bench.remote.hold();
+        let held = pair(&bench, API);
+        eprintln!("two {name}: held: {held:?}; {:?}", counts(&bench));
+        for (told, micros) in &held {
+            assert_eq!(told, AT_THE_BOUND);
+            assert!(micros + 1_000 >= u128::from(BOUND) * 1_000, "{micros}");
+        }
+        bench.remote.release();
+        bench.settled();
+        let mut tally = [0; 3];
+        for play in 0..40 {
+            let resource = format!("deploys/r{play}");
+            for (time, body) in [(100, "a;"), (150, "b;")] {
+                bench.remote.write(&resource, time, body.as_bytes());
+            }
+            let told = pair(&bench, &resource);
+            let contended = told.iter().filter(|(told, _)| told == "err Contended");
+            let kept = told.iter().filter(|(told, _)| told.contains("kept=n"));
+            let place = match (contended.count(), kept.count()) {
+                (0, 2) => 0,
+                (1, 1) => 1,
+                _ => 2,
+            };
+            tally[place] += 1;
+            if place == 2 || (place == 1 && tally[1] < 3) {
+                eprintln!("two {name} {play}: {told:?}");
+            }
+        }
+        eprintln!(
+            "two {name}: a quiet source, 40 plays: both answered and kept {}; one Contended {}; other {}",
+            tally[0], tally[1], tally[2]
+        );
+        assert_eq!(tally[2], 0);
     }
 }

@@ -17,6 +17,7 @@ use crate::link::{Mend, Reading, Sending, Socket, Wait};
 use crate::relay::Relay;
 use crate::remote::Remote;
 use crate::routed::Routed;
+use crate::timed::Timed;
 use crate::watched::Watched;
 
 pub struct Scene {
@@ -24,6 +25,7 @@ pub struct Scene {
     pub desk: Desk,
     pub retriever: Retriever,
     pub hook: Arc<Hooked>,
+    pub ports: Arc<Timed>,
     pub relay: Option<Relay>,
 }
 
@@ -143,7 +145,8 @@ impl Scene {
         let store = SqliteStore::create(&dir.join("store"), Arc::new(wall));
         let store = Arc::new(store.expect("the directory takes a store"));
         let desk = Desk::new(Some(store), people, 7);
-        let hook = Arc::new(Hooked::new(port));
+        let ports = Arc::new(Timed::new(port));
+        let hook = Arc::new(Hooked::new(ports.clone()));
         let retriever = Retriever::new(Some(hook.clone()), list());
         retriever.enable();
         Self {
@@ -151,6 +154,7 @@ impl Scene {
             desk,
             retriever,
             hook,
+            ports,
             relay: None,
         }
     }
@@ -165,5 +169,11 @@ impl Scene {
         let began = Instant::now();
         let result = self.desk.gather(&self.retriever, seat, query);
         (told(&result), began.elapsed().as_micros())
+    }
+
+    pub fn ported(&mut self, seat: usize, query: &GatherQuery) -> (String, u128, (u64, u64)) {
+        self.ports.taken();
+        let (told, micros) = self.timed(seat, query);
+        (told, micros, self.ports.taken())
     }
 }

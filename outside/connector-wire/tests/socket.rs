@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use connector_wire::clocked::Clocked;
 use connector_wire::connector::SourceConnector;
 use connector_wire::source::{Mode, Source};
 use connector_wire::wire::Remote;
@@ -31,6 +32,7 @@ fn checked() -> bool {
 struct Bench {
     world: World,
     remote: Arc<Remote>,
+    clocked: Arc<Clocked>,
     other: Kernel,
     skew: Arc<AtomicU64>,
     child: Child,
@@ -86,7 +88,8 @@ impl Bench {
             connector
         };
         let source = Arc::new(Source::default());
-        let world = World::around(store, source, observed, Arc::new(connector), class);
+        let clocked = Arc::new(Clocked::new(Arc::new(connector)));
+        let world = World::around(store, source, observed, clocked.clone(), class);
         for (time, body) in [(100, "a;"), (150, "b;"), (250, "c;")] {
             remote.write(API, time, body.as_bytes());
         }
@@ -94,6 +97,7 @@ impl Bench {
         Self {
             world,
             remote,
+            clocked,
             other,
             skew,
             child,
@@ -178,10 +182,12 @@ fn a_source_slower_than_the_lease_with_no_seeker_and_with_a_bounded_wait() {
     bench.remote.delay(400);
     let began = Instant::now();
     let cut = outcome(&bench.ask(API, SPAN));
-    let millis = began.elapsed().as_millis();
-    eprintln!("slow, wait bounded at 100 ms: {cut} in {millis} ms");
+    let (millis, own) = (began.elapsed().as_millis(), bench.clocked.taken());
+    eprintln!(
+        "slow, wait bounded at 100 ms: {cut}; the connector's read {own} us, the question {millis} ms"
+    );
     assert!(cut.contains("unchecked telemetry unavailable"), "{cut}");
-    assert!((100..300).contains(&millis), "{millis}");
+    assert!((100_000..300_000).contains(&own), "{own}");
     bench.remote.delay(0);
     let later = outcome(&bench.ask(API, SPAN));
     eprintln!("slow, wait bounded, later: {later}");

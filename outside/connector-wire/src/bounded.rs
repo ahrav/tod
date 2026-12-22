@@ -1,6 +1,7 @@
 //! `Bounded` runs each inner read on its own thread. By default, a call returns `Unavailable` when its bound
 //! expires on the host's clock or on the process's monotonic timer.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ pub enum Form {
     AThreadARead,
     /// `InTurn` runs one inner read at a time.
     InTurn,
+    /// `InTurnAResource` runs one inner read at a time for each resource.
+    InTurnAResource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +43,7 @@ struct Tally {
     started: AtomicU64,
     standing: AtomicU64,
     late: AtomicU64,
-    busy: Mutex<bool>,
+    busy: Mutex<BTreeSet<String>>,
     freed: Condvar,
     stash: Mutex<Vec<Answer>>,
 }
@@ -56,6 +59,7 @@ pub struct Bounded {
     bound: Duration,
     form: Form,
     slip: Option<Slip>,
+    cap: usize,
     tally: Arc<Tally>,
     past: Mutex<Vec<u64>>,
 }
@@ -81,9 +85,16 @@ impl Bounded {
             bound,
             form,
             slip: None,
+            cap: usize::MAX,
             tally: Arc::default(),
             past: Mutex::default(),
         }
+    }
+
+    #[must_use]
+    pub fn capped(mut self, cap: usize) -> Self {
+        self.cap = cap;
+        self
     }
 
     #[must_use]
@@ -118,26 +129,34 @@ impl Bounded {
         (!left.is_zero()).then_some(left.min(SLICE))
     }
 
-    fn turn(&self, until: &Until) -> bool {
-        if self.form == Form::AThreadARead {
-            return true;
+    fn key(&self, read: &Read) -> Option<String> {
+        match self.form {
+            Form::AThreadARead => None,
+            Form::InTurn => Some(String::new()),
+            Form::InTurnAResource => Some(read.resource.as_str().to_owned()),
         }
+    }
+
+    fn turn(&self, key: Option<&String>, until: &Until) -> bool {
+        let Some(key) = key else {
+            return true;
+        };
         let mut busy = locked(&self.tally.busy);
-        while *busy {
+        while busy.contains(key) || busy.len() >= self.cap {
             let Some(left) = self.left(until) else {
                 return false;
             };
             let waited = self.tally.freed.wait_timeout(busy, left);
             busy = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
-        *busy = true;
+        busy.insert(key.clone());
         true
     }
 
-    fn start(&self, read: &Read) -> Arc<(Mutex<Slot>, Condvar)> {
+    fn start(&self, read: &Read, key: Option<String>) -> Arc<(Mutex<Slot>, Condvar)> {
         let slot = Arc::new((Mutex::new(Slot::default()), Condvar::new()));
         let (inner, tally, read) = (self.inner.clone(), self.tally.clone(), read.clone());
-        let (filled, in_turn) = (slot.clone(), self.form == Form::InTurn);
+        let filled = slot.clone();
         let keeps = self.slip == Some(Slip::HandsOnALateAnswer);
         tally.started.fetch_add(1, Ordering::SeqCst);
         tally.standing.fetch_add(1, Ordering::SeqCst);
@@ -154,8 +173,8 @@ impl Bounded {
                 filled.1.notify_all();
             }
             drop(slot);
-            if in_turn {
-                *locked(&tally.busy) = false;
+            if let Some(key) = key {
+                locked(&tally.busy).remove(&key);
                 tally.freed.notify_all();
             }
             tally.standing.fetch_sub(1, Ordering::SeqCst);
@@ -208,9 +227,10 @@ impl Connector for Bounded {
         {
             return late;
         }
+        let key = self.key(read);
         let answer = self
-            .turn(&until)
-            .then(|| self.start(read))
+            .turn(key.as_ref(), &until)
+            .then(|| self.start(read, key))
             .and_then(|slot| self.awaited(&slot, &until));
         answer.unwrap_or_else(|| {
             let over = began.elapsed().saturating_sub(self.bound);

@@ -13,13 +13,13 @@ struct Served {
     delay: AtomicU64,
     queries: AtomicU64,
     waiting: AtomicU64,
-    holding: Mutex<bool>,
+    holding: Mutex<(bool, Option<String>)>,
     released: Condvar,
 }
 
 impl Served {
-    fn held(&self, holding: bool) {
-        *self.holding.lock().unwrap_or_else(PoisonError::into_inner) = holding;
+    fn held(&self, all: bool, name: Option<String>) {
+        *self.holding.lock().unwrap_or_else(PoisonError::into_inner) = (all, name);
         self.released.notify_all();
     }
 
@@ -33,7 +33,7 @@ impl Served {
                 std::thread::sleep(Duration::from_millis(self.delay.load(Ordering::SeqCst)));
                 self.waiting.fetch_add(1, Ordering::SeqCst);
                 let mut holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
-                while *holding {
+                while holding.0 || holding.1.as_deref() == Some(query.name.as_str()) {
                     let waited = self.released.wait(holding);
                     holding = waited.unwrap_or_else(PoisonError::into_inner);
                 }
@@ -65,11 +65,16 @@ impl Served {
                 ok()
             }
             ["hold"] => {
-                self.held(true);
+                self.held(true, None);
+                ok()
+            }
+            ["holdname", name] => {
+                let name = String::from_utf8(unhex(name)?).ok()?;
+                self.held(false, Some(name));
                 ok()
             }
             ["release"] => {
-                self.held(false);
+                self.held(false, None);
                 ok()
             }
             ["waiting"] => Some(format!("{}\n", self.waiting.load(Ordering::SeqCst))),

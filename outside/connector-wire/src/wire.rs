@@ -185,6 +185,10 @@ impl Remote {
         self.told("hold\n");
     }
 
+    pub fn hold_only(&self, name: &str) {
+        self.told(&format!("holdname {}\n", hex(name.as_bytes())));
+    }
+
     pub fn release(&self) {
         self.told("release\n");
     }
