@@ -281,8 +281,7 @@ fn width(len: usize) -> u64 {
     u64::try_from(len).expect("a length fits in u64")
 }
 
-/// The fault plan of one run. The engine keeps it behind its lock and asks it at every port call of a live slot,
-/// between the loop's steps and at every fill.
+/// The engine consults `FaultPlan` for live-slot grants, between loop steps and at slot fill.
 #[derive(Debug)]
 pub struct FaultPlan {
     episode: Option<Episode>,

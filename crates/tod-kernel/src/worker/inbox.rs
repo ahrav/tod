@@ -237,8 +237,12 @@ impl Worker {
             self.noted.clear();
         }
         let note = self.noted.entry(id).or_default();
-        for (source, last) in lasts {
-            note.entry(source.clone()).or_insert(*last);
+        if note.len() < self.sources.len() {
+            for (source, last) in lasts {
+                if !note.contains_key(source) {
+                    note.insert(source.clone(), *last);
+                }
+            }
         }
         note.iter()
             .all(|(source, last)| self.reached.get(source).is_none_or(|at| at >= last))
@@ -269,6 +273,8 @@ fn keep_reached<T>(
 ) {
     if matches!(taken, Err(SourceUnreadable | TooLarge)) {
         reached.remove(source);
+    } else if let Some(position) = reached.get_mut(source) {
+        *position = intake.position;
     } else {
         reached.insert(source.clone(), intake.position);
     }

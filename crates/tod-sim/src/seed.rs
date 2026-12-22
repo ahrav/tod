@@ -93,9 +93,10 @@ pub enum Stream {
     Workload(SlotId),
     /// The loop's pick of a slot.
     Schedule,
-    /// The fault rate, each port call's order for a nested step and its grant, and a drawn crash's refill delay.
+    /// This stream supplies the fault rate, the nested-step order and grant at gate admission, and the refill delay
+    /// when the engine draws a crash.
     Fault,
-    /// Each port call's clock move and each fill's clock offset.
+    /// This stream supplies the clock move at gate admission and the clock offset at slot fill.
     Clock,
     /// The seed of `InMemoryPorts::new`, so minted ids follow the case and the seed.
     Ports,

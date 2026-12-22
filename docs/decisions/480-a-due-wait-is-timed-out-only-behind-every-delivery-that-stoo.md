@@ -145,10 +145,15 @@ the wait (case N3). Two more states of a take read the same way as this limit:
 - A source with no cursor row ends its take with `NotFound`. The service's start registers its source, so its loop meets
   none.
 
-An adapter out of contract gives the same outcome. Where a source's `last` answers a position that its reads never reach,
-each wait noted there stays `Open`, and the source reads healthy, since its reads answer. The worker does not compare the
-answer with later reads: one empty read below it proves no breach, by the sentence's last clause. Neither shipped adapter
-answers so.
+The service has a separate exit when record reads fail: eight consecutive steps that cannot read the store scope end
+the loop with a named records fault, even when the store handle remains live. Those steps return before the worker takes
+in a source, so they are outside limit (d).
+
+An adapter out of contract gives the same outcome as limit (d). Where a source's `last` answers a position that its reads
+never reach, each wait noted there stays `Open`, and the source reads healthy, since its reads answer. After a successful
+`last`, a positive-limit read whose effective start is below that position must return a delivery. An empty batch whose
+position is still below it violates the read contract. The worker does not check for that violation. Neither shipped
+adapter returns such a batch.
 
 **(e) The notes' bound.** The bound counts every note, those of waits that a completion has settled among them. With more
 than 4,096 notes under a feed that outruns the take, each overflow notes every held wait anew at a later position, so a
@@ -178,6 +183,12 @@ step (3), and the kernel stays on the old spool until step (5). `last` answers f
 a due wait in that window times it out once its take has reached the old spool's noted position, while an answer appended
 to the successor ahead of the deadline stands unread. A drain through `Kernel::intake` alone stores no timeout. Before
 this entry the first rest stored that timeout too. No shipped host calls `replacement`. The state is read from the code.
+
+**Workers with different source lists.** The due index covers all open waits in the record store. A worker's note covers
+only its configured sources. If workers share a store, each worker that settles timeouts must see every source that can
+carry a completion. `Worker::new` does not enforce that condition. With two workers configured for disjoint sources, the
+first can hold a due wait behind 64 repeats, with its answer next. The second can time it out after an empty take on its
+own source. The first worker then takes the answer, but the wait remains `TimedOut`.
 
 ## The landed sentences this entry makes false or narrows
 
