@@ -1590,6 +1590,7 @@ fn main() {
                 .iter()
                 .for_each(|line| println!("{line}")),
             Some("soak-entry") => std::process::exit(soak::serve(&root)),
+            Some("soak-answers") => println!("{}", soak::answers(&root).display()),
             Some("soak-feed") => soak::feed(&root),
             Some("soak-backup") => std::process::exit(copy::backup(&root)),
             Some("soak-check") => std::process::exit(copy::check(&root)),

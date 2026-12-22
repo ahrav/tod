@@ -57,6 +57,9 @@ const GOALS_TO: &str = "TOD_WHOLE_SOAK_GOALS_TO";
 const AGAIN: &str = "soak.again";
 const FEED_STOP: &str = "soak.feed.stop";
 const POST: &str = "TOD_WHOLE_SOAK_POST";
+/// `TOD_WHOLE_SOAK_CLIENT` selects the client program for reference reads; the stand-in supplies the default.
+const CLIENT: &str = "TOD_WHOLE_SOAK_CLIENT";
+const ANSWERS: &str = "answers";
 const FROM_HERE: &str = "TOD_WHOLE_SOAK_FROM_HERE";
 const SPANS: &str = "TOD_WHOLE_SOAK_SPANS";
 const DOWN: &str = "soak.down";
@@ -325,7 +328,8 @@ pub fn serve(root: &Path) -> i32 {
         read_wait: crate::support::guarded_read(),
     };
     let keys = crate::attack::kept_keys();
-    let stand_in = crate::support::StandIn::serving(&keys);
+    let laid = std::env::var_os(CLIENT).map(PathBuf::from);
+    let stand_in = laid.is_none().then(|| crate::support::StandIn::serving(&keys));
     if let Some(rate) = number(POST) {
         let (root, client) = (root.to_path_buf(), crate::support::client(&keys, true));
         std::thread::spawn(move || post(&root, &client, rate as u128));
@@ -337,9 +341,41 @@ pub fn serve(root: &Path) -> i32 {
         writeln!(tally.starts, "site entry-called at_us={at} unix_ms={}", unix_ms())
             .expect("the start log takes a line");
     }
-    let status = tod::serve::entry(crate::attack::line(), root, host, references, stand_in.program());
+    let program = match (&laid, &stand_in) {
+        (Some(program), _) => program.as_path(),
+        (None, Some(stand_in)) => stand_in.program(),
+        (None, None) => unreachable!("a stand-in serves where no program is laid"),
+    };
+    let status = tod::serve::entry(crate::attack::line(), root, host, references, program);
     eprintln!("soak: the entry returned {status}");
     i32::from(status)
+}
+
+/// `answers` writes each reference answer for the kept keys to `root/answers/answer-<reference>`, writes a client
+/// program that prints the contents of `answer-<reference>` for the reference in its last argument, and returns
+/// the program's path.
+pub fn answers(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let keys = crate::attack::kept_keys();
+    let dir = root.join(ANSWERS);
+    std::fs::create_dir_all(&dir).expect("the answers' directory");
+    let laid = [
+        (crate::support::KEY, "SecureString", &keys.key_pem),
+        (crate::support::CHAIN, "String", &keys.chain_pem),
+        (crate::support::ANCHOR, "String", &keys.front_pem),
+    ];
+    for (reference, kind, value) in laid {
+        let answer = crate::support::answer(kind, value);
+        std::fs::write(dir.join(format!("answer-{reference}")), answer).expect("an answer file");
+    }
+    let program = dir.join("client");
+    let text = dir.to_str().expect("a UTF-8 scratch path");
+    assert!(!text.contains(['"', '$', '`', '\\']), "the scratch path quotes plainly: {text}");
+    let script = format!("#!/bin/sh\nfor name; do :; done\nexec /bin/cat \"{text}/answer-$name\"\n");
+    std::fs::write(&program, script).expect("the client program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).expect("the client runs");
+    program
 }
 
 /// `slowest` includes time spent waiting for the spool file and retrying failed opens.
