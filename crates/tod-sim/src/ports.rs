@@ -379,6 +379,8 @@ pub enum PassMark {
     End {
         started: bool,
         slack: bool,
+        renewed: bool,
+        ended: bool,
     },
 }
 

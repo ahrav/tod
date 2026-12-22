@@ -140,7 +140,13 @@ impl SlotContext {
         let pass = pass(self);
         let started = pass.did == PassKind::Started;
         let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
-        engine.pass(self.slot, PassMark::End { started, slack });
+        let mark = PassMark::End {
+            started,
+            slack,
+            renewed: pass.renewed,
+            ended: matches!(pass.did, PassKind::Ended(_)),
+        };
+        engine.pass(self.slot, mark);
         pass
     }
 

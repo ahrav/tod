@@ -50,6 +50,7 @@ pub const RENEWAL: &str = "renewal.owed";
 pub const SPARED: &str = "renewal.spared";
 pub const RESUME: &str = "resume.owed";
 pub const BIND: &str = "bind.owed";
+pub const TAKE_IN: &str = "take_in.owed";
 pub const LATER: &str = "pass.later_chunk";
 pub const EPISODE_3: &str = "episode3";
 /// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the

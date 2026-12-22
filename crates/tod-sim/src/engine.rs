@@ -55,6 +55,7 @@ pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
 pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
 pub const RENEW_FROM_MS: u64 = LEASE_TERM_MS / 4 * 3;
+pub const TAKE_IN_BY_MS: u64 = 1_000;
 
 pub mod witness;
 
@@ -195,6 +196,14 @@ struct Passing {
     unbound: Vec<EventId>,
     pending: usize,
     position: u64,
+    /// `now` records the store time at the grant of the pass's first `Method::Now` call.
+    now: Option<u64>,
+}
+
+#[derive(Default)]
+struct Took {
+    runs: bool,
+    at: Option<u64>,
 }
 
 /// The engine's state behind its lock.
@@ -263,6 +272,7 @@ struct Core {
     unsure: BTreeMap<SlotId, (TaskId, FencingToken)>,
     scans: BTreeMap<SlotId, (SourceId, usize)>,
     late: BTreeMap<(SlotId, EventId), (u32, usize, u64)>,
+    took: BTreeMap<SlotId, Took>,
 }
 
 impl Core {
@@ -556,6 +566,7 @@ fn launch(
         unsure: BTreeMap::new(),
         scans: BTreeMap::new(),
         late: BTreeMap::new(),
+        took: BTreeMap::new(),
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -1546,7 +1557,7 @@ impl Engine for Run {
     }
 
     fn pass(&self, slot: SlotId, mark: PassMark) {
-        let (started, slack) = match mark {
+        let (started, slack, renewed, ended) = match mark {
             PassMark::Start(due, lease, kept) => {
                 let at = self.world.store_time().as_millis();
                 let page = self.core().scans.get(&slot).map(|scan| scan.1);
@@ -1596,7 +1607,12 @@ impl Engine for Run {
                 core.passes.insert(slot, pass);
                 return;
             }
-            PassMark::End { started, slack } => (started, slack),
+            PassMark::End {
+                started,
+                slack,
+                renewed,
+                ended,
+            } => (started, slack, renewed, ended),
         };
         let Some(pass) = self.core().passes.remove(&slot) else {
             return;
@@ -1698,6 +1714,22 @@ impl Engine for Run {
             Some(held) => core.unsure.insert(slot, held),
             None => core.unsure.remove(&slot),
         };
+        let took = core.took.entry(slot).or_default();
+        let plain = took.runs && !pass.faulted && !renewed && !ended;
+        let behind = pass
+            .now
+            .zip(took.at)
+            .map(|(now, at)| now.saturating_sub(at));
+        let take_in = behind.filter(|behind| plain && *behind >= TAKE_IN_BY_MS);
+        if pass.faulted {
+            took.at = Some(at);
+        } else if pass.rounds > 0 {
+            took.at = pass.now;
+        }
+        took.runs = started || (took.runs && !ended);
+        if take_in.is_some() {
+            core.count(witness::TAKE_IN);
+        }
         if spared.is_some() {
             core.count(witness::SPARED);
         }
@@ -1760,11 +1792,19 @@ impl Engine for Run {
             );
             self.fail(Failure { id, detail });
         }
+        if let Some(behind) = take_in.filter(|_| pass.rounds == 0) {
+            let id = FailureId::Clause("take_in.late".to_owned());
+            let detail = format!(
+                "a pass of a held run that no fault met and that made no renewal read no intake, {behind} ms of store time after its worker last took in"
+            );
+            self.fail(Failure { id, detail });
+        }
     }
 
     fn scans(&self, slot: SlotId, source: SourceId, page: usize) {
         let mut core = self.core();
         core.late.retain(|held, _| held.0 != slot);
+        core.took.remove(&slot);
         core.scans.insert(slot, (source, page));
     }
 
@@ -1925,10 +1965,14 @@ impl Engine for Run {
         if let Some(seen) = &self.hooks.grant {
             seen(slot, call, answer.grant);
         }
+        let clock = self.world.store_time().as_millis();
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
         if let Some(pass) = core.passes.get_mut(&slot) {
             pass.faulted |= answer.grant != Grant::Proceed;
+            if call.method == Method::Now {
+                pass.now.get_or_insert(clock);
+            }
         }
         if call.method == Method::Read
             && let Some(pass) = core.passes.get_mut(&slot)

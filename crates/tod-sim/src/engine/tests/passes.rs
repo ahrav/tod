@@ -9,9 +9,10 @@ use super::{
     CASE, Did, FailureId, Oracle, Verb, correlation, execute, hold, one_arrival, run_handle,
     scenario, script, source, witness,
 };
-use crate::engine::{RENEW_BY_MS, RENEW_FROM_MS};
+use crate::engine::{RENEW_BY_MS, RENEW_FROM_MS, TAKE_IN_BY_MS};
 use crate::ports::{Call, Grant, Method};
 use crate::report::Report;
+use crate::slot::SlotContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leg {
@@ -253,4 +254,74 @@ fn a_seeking_pass_owes_the_claim_of_a_woken_task_its_worker_parked() {
     let resumed = marked(Leg::Resumed);
     assert_eq!(clause(&resumed), None, "{:?}", resumed.failure);
     assert_eq!(resumed.witnesses.get(witness::RESUME), Some(&1));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Untaken,
+    Taken,
+    Renewing,
+    Soon,
+}
+
+fn held(leg: Held) -> Report {
+    let (hooks, cell) = run_handle();
+    let mut done = false;
+    let role = script(move |ctx| {
+        if std::mem::replace(&mut done, true) {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&cell, "run").upgrade().expect("the run stands");
+        run.core().plan.stop();
+        ctx.scans(source(0), 1);
+        let taken = ctx.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let task = bound.expect("a bind").expect("a new task");
+        let claimed = ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        let lease = claimed.expect("a claim");
+        let store = ctx.ports().record_store;
+        let unmarked = Kernel::new(ctx.ports(), ctx.worker());
+        let pass = |ctx: &mut SlotContext, takes: bool, renewed: bool, did: PassKind| {
+            ctx.marked(Vec::new(), None, Vec::new(), |_| {
+                store.now().expect("the store's clock");
+                if takes {
+                    unmarked.intake(&source(0), 1).expect("an empty chunk");
+                }
+                WorkerPass { renewed, did }
+            });
+        };
+        pass(ctx, true, false, PassKind::Idle);
+        pass(ctx, false, false, PassKind::Started);
+        let rest = TAKE_IN_BY_MS - u64::from(leg == Held::Soon);
+        let at = run.world.store_time().as_millis() + rest;
+        run.move_store(Timestamp::from_millis(at));
+        pass(
+            ctx,
+            leg == Held::Taken,
+            leg == Held::Renewing,
+            PassKind::Quiet,
+        );
+        let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+        unmarked.commit_step(&lease, step).expect("the finish");
+        Ok(Did::Acted)
+    });
+    let scenario = scenario(vec![vec![role]], one_arrival());
+    execute(scenario, CASE, 0, Oracle::On, hooks).0
+}
+
+#[test]
+fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
+    let untaken = held(Held::Untaken);
+    assert_eq!(clause(&untaken).as_deref(), Some("take_in.late"));
+    let taken = held(Held::Taken);
+    assert_eq!(clause(&taken), None, "{:?}", taken.failure);
+    assert_eq!(taken.witnesses.get(witness::TAKE_IN), Some(&1));
+    for spared in [Held::Renewing, Held::Soon] {
+        let report = held(spared);
+        assert_eq!(clause(&report), None, "{spared:?}: {:?}", report.failure);
+        assert_eq!(report.witnesses.get(witness::TAKE_IN), None, "{spared:?}");
+    }
 }
