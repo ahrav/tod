@@ -146,6 +146,30 @@ the task gets its claim call.
 **(h) No wait stays unsettled.** An answer's event carries a correlation id, so the scan takes it as before whatever its
 task (N3).
 
+## Three limits by outside measurement
+
+Each figure of this section is an outside measurement of 22 December on this pull request's production code. No case
+of this entry holds one.
+
+*An idle pass beside standing tasks with large event bodies.* A take-in reads on past up to 64 pending pages, and each
+page comes whole through `records_with`, with the body of each event. Beside 1,023 standing tasks whose pending goal
+events hold about 1.04 MB each, an idle pass takes 3.1 to 4.1 s where the default branch takes 0.49 s, a lone arrival
+is claimed 4.1 to 6.4 s behind its send, and a stop takes 5.3 s. That is about 4 ms for each MiB of bodies passed by:
+0.27 s a pass at bodies of 64 KiB and 1.0 s at 256 KiB. The shipped endpoint gives an arrival no subject, so the first
+deployment holds no event of that size. A take-in that lists the pending pages with no body is a ticket of the
+kernel's round behind this one.
+
+*The slow point of a lap, through the service's entry.* Beside 10,000 pending events of tasks under another worker's
+lease, a lone arrival that sorts last and wakes the loop from the wait behind the scan's last page starts its run 10.3
+to 10.7 s behind its send, behind two idle waits and 157 steps, in 5 of 5 trials. Beside 5,000 such events it starts
+5.1 to 5.4 s behind its send, behind one idle wait. An arrival elsewhere in the lap starts 48 to 119 ms behind its
+send. A stop laid at the first step behind an idle wait returns in 346 to 613 ms over 16 trials.
+
+*The rows at 512 and 768 standing tasks.* Over three runs the pending count read at most 1 above the standing count in
+503 reads, a lone arrival's run started 8 to 10 ms behind its send in 28 of 28 trials, and an idle pass at rest made 36
+record store calls at 512 standing tasks and 48 at 768. These are made rows through the service's entry with no unit.
+A row under the unit, with tasks stood by real runs, is asked of an outside measurement and is pending.
+
 ## The figures the form narrows
 
 - *A call's four pages.* `SEEK_PAGES` counts the pages on which a call of `claim` makes a claim call. A page with none
@@ -507,7 +531,10 @@ The cases named N stand in the same module, as does P1, which the probe added; S
   `SEEK_BOUND_MS` ends behind its first chunk, with the scan between two pages, reads true. With two sources, a
   take-in whose read fails behind a passed page of the first source still runs the second source's intake, and the
   next take-in reads the failed page again. A third take-in, whose scan of the first source ends at a taken page, runs
-  the second source's intake as well.
+  the second source's intake as well. Over 67 half leases at a page of one, behind one pass that reads mid-way, a pass
+  whose pending page read fails, a pass whose claimable page read fails and a quiet pass each read false, and behind
+  each of the three `midway` reads true for 64 passes and false behind the 65th: a pass that reads false for one of
+  these causes starts the count again.
 - P1, `a_rest_that_ends_between_two_rounds_is_judged_by_the_reading_of_the_round_that_claims`: a known task rests
   through the reading that a pass starts with, and the store's clock moves one millisecond past the rest behind that
   reading. The first round passes the task. The second round, whose chunk stored a late arrival, makes the task's claim

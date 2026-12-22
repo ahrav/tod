@@ -7388,6 +7388,41 @@ mod acceptance {
                 (95, 1),
                 "the bound ends the pass behind its first chunk, with the scan between two pages"
             );
+
+            let causes = [
+                "a failed pending page read",
+                "a failed claimable page read",
+                "a quiet pass",
+            ];
+            for (cause, name) in causes.into_iter().enumerate() {
+                let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+                for _ in 0..67 {
+                    half_lease(&fx);
+                }
+                assert_eq!((fx.did(), fx.worker.midway()), (PassKind::Idle, true));
+                let entry = IndexEntry::PendingSource(fx.rig.source.clone());
+                match cause {
+                    0 => fx.store.fail_read_of(entry, PortErrorKind::Unavailable),
+                    1 => *locked(&fx.clocked.fail_due) = Some(1),
+                    _ => fx.clocked.fail_now.store(true, Ordering::SeqCst),
+                }
+                let pages = claimable_pages(&fx);
+                let did = match cause {
+                    2 => PassKind::Quiet,
+                    _ => PassKind::Idle,
+                };
+                assert_eq!((fx.did(), fx.worker.midway()), (did, false), "{name}");
+                let (read, failed) = (claimable_pages(&fx) - pages, fx.store.faults_at().len());
+                assert_eq!((read, failed), [(1, 1), (0, 0), (0, 0)][cause], "{name}");
+                for n in 1..=65 {
+                    assert_eq!(fx.did(), PassKind::Idle, "{name}, pass {n} behind it");
+                    assert_eq!(
+                        fx.worker.midway(),
+                        n != 65,
+                        "{name}, pass {n} behind it: the pass that read false started the count again"
+                    );
+                }
+            }
         }
 
         #[test]
