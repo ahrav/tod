@@ -366,6 +366,8 @@ pub trait Engine: Send + Sync {
     /// Between `PassMark::Start` and `PassMark::End` the port calls of `slot` belong to one pass of a kernel
     /// worker.
     fn pass(&self, _slot: SlotId, _mark: PassMark) {}
+
+    fn scans(&self, _slot: SlotId, _source: SourceId, _page: usize) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

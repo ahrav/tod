@@ -259,6 +259,8 @@ struct Core {
     own: BTreeMap<SlotId, u64>,
     /// `rested` stores `(outside(slot), phase)` from the latest pass for `slot` that ended with `slack == true`.
     rested: BTreeMap<SlotId, (u64, Phase)>,
+    swept: BTreeMap<SlotId, ((u64, Phase), usize)>,
+    scans: BTreeMap<SlotId, (SourceId, usize)>,
 }
 
 impl Core {
@@ -543,6 +545,8 @@ fn launch(
         pass_calls: [0; 2],
         own: BTreeMap::new(),
         rested: BTreeMap::new(),
+        swept: BTreeMap::new(),
+        scans: BTreeMap::new(),
     };
     for (kind, value) in decisions {
         core.record(None, kind, value);
@@ -1573,12 +1577,24 @@ impl Engine for Run {
             crate::roles::intake::cursor(&self.world, &held.source)
                 .is_some_and(|cursor| cursor.last_failure.is_some())
         });
+        let scan = self.core().scans.get(&slot).cloned();
+        let sweeps = scan
+            .as_ref()
+            .map_or(0, |(source, page)| self.world.sweeps(source, *page));
         let mut core = self.core();
         if slack {
             let behind = (core.outside(slot), core.phase);
-            core.rested.insert(slot, behind);
+            let so_far = core.swept.remove(&slot).filter(|held| held.0 == behind);
+            let count = so_far.map_or(0, |held| held.1) + 1;
+            if count <= sweeps {
+                core.swept.insert(slot, (behind, count));
+                core.rested.remove(&slot);
+            } else {
+                core.rested.insert(slot, behind);
+            }
         } else {
             core.rested.remove(&slot);
+            core.swept.remove(&slot);
         }
         if started {
             let at = core.phase_index();
@@ -1596,6 +1612,10 @@ impl Engine for Run {
                 });
             }
         }
+    }
+
+    fn scans(&self, slot: SlotId, source: SourceId, page: usize) {
+        self.core().scans.insert(slot, (source, page));
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {

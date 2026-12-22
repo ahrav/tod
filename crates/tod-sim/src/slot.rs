@@ -119,13 +119,25 @@ impl SlotContext {
     }
 
     pub fn pass(&mut self, due: Vec<CorrelationId>, worker: &mut Worker) -> WorkerPass {
-        let engine = &self.shared.engine;
+        self.marked(due, |_| worker.pass())
+    }
+
+    pub(crate) fn marked(
+        &mut self,
+        due: Vec<CorrelationId>,
+        pass: impl FnOnce(&mut Self) -> WorkerPass,
+    ) -> WorkerPass {
+        let engine = Arc::clone(&self.shared.engine);
         engine.pass(self.slot, PassMark::Start(due));
-        let pass = worker.pass();
+        let pass = pass(self);
         let started = pass.did == PassKind::Started;
         let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
         engine.pass(self.slot, PassMark::End { started, slack });
         pass
+    }
+
+    pub fn scans(&self, source: SourceId, page: usize) {
+        self.shared.engine.scans(self.slot, source, page);
     }
 
     pub fn is_dead(&self) -> bool {
