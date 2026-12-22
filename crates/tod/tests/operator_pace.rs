@@ -14627,7 +14627,7 @@ enum Column {
     Bytes(Vec<u8>),
 }
 
-type Cell = (Vec<Column>, usize);
+type LeafCell = (Vec<Column>, usize);
 
 fn varint_at(bytes: &[u8], mut at: usize) -> Option<(u64, usize)> {
     let mut value = 0_u64;
@@ -14645,7 +14645,7 @@ fn varint_at(bytes: &[u8], mut at: usize) -> Option<(u64, usize)> {
     None
 }
 
-fn word_at(image: &[u8], at: usize) -> Option<usize> {
+fn short_at(image: &[u8], at: usize) -> Option<usize> {
     let two = image.get(at..at + 2)?;
     Some(usize::from(u16::from_be_bytes([two[0], two[1]])))
 }
@@ -14653,7 +14653,7 @@ fn word_at(image: &[u8], at: usize) -> Option<usize> {
 /// `cell_columns` reads the record header at `at` and the first `want` columns behind it. It returns `None`
 /// if a requested column's byte range extends past `image`. For later columns it checks offset arithmetic
 /// only.
-fn cell_columns(image: &[u8], at: usize, want: usize) -> Option<Cell> {
+fn cell_columns(image: &[u8], at: usize, want: usize) -> Option<LeafCell> {
     let (head, mut types_at) = varint_at(image, at)?;
     let head_end = at.checked_add(usize::try_from(head).ok()?)?;
     let (mut value_at, mut columns, mut count) = (head_end, Vec::new(), 0_usize);
@@ -14694,14 +14694,14 @@ fn cell_columns(image: &[u8], at: usize, want: usize) -> Option<Cell> {
 
 /// `leaf_cells` scans a type `0x0d` page image in cell-pointer order and stops at the first unreadable
 /// pointer, payload length, or rowid. `first` marks the image of page 1.
-fn leaf_cells(image: &[u8], first: bool, want: usize) -> Vec<(i64, Option<Cell>)> {
+fn leaf_cells(image: &[u8], first: bool, want: usize) -> Vec<(i64, Option<LeafCell>)> {
     let base = if first { 100 } else { 0 };
     let mut cells = Vec::new();
     if image.get(base) != Some(&0x0d) {
         return cells;
     }
-    for nth in 0..word_at(image, base + 3).unwrap_or(0) {
-        let Some(at) = word_at(image, base + 8 + 2 * nth) else {
+    for nth in 0..short_at(image, base + 3).unwrap_or(0) {
+        let Some(at) = short_at(image, base + 8 + 2 * nth) else {
             break;
         };
         let id = varint_at(image, at).and_then(|(_, at)| varint_at(image, at));
@@ -14747,8 +14747,8 @@ fn record_root(file: &File, size: usize) -> Option<u32> {
             }
             0x05 => {
                 open.push(big_word(&image, base + 8));
-                for nth in 0..word_at(&image, base + 3).unwrap_or(0) {
-                    let at = word_at(&image, base + 12 + 2 * nth)?;
+                for nth in 0..short_at(&image, base + 3).unwrap_or(0) {
+                    let at = short_at(&image, base + 12 + 2 * nth)?;
                     open.push(big_word(&image, at));
                 }
             }
@@ -14783,8 +14783,8 @@ fn row_of(file: &File, root: u32, id: i64, size: usize) -> Found {
             }
             0x05 => {
                 let mut next = big_word(&image, base + 8);
-                for nth in 0..word_at(&image, base + 3).unwrap_or(0) {
-                    let key = word_at(&image, base + 12 + 2 * nth)
+                for nth in 0..short_at(&image, base + 3).unwrap_or(0) {
+                    let key = short_at(&image, base + 12 + 2 * nth)
                         .and_then(|at| Some((at, varint_at(&image, at + 4)?.0)));
                     let Some((at, key)) = key else {
                         return Found::Unread;
