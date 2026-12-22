@@ -1883,6 +1883,78 @@ fn a_kept_answer_of_another_reference_is_not_reused() {
     assert_eq!(conforming.reads().len(), calls, "the reuse makes no call");
 }
 
+struct WholeStating(Freshness, Option<Window>);
+
+impl Connector for WholeStating {
+    fn read(&self, read: &Read) -> Answer {
+        let (reference, content) = (read.resource.clone(), Content::new(CONTENT.to_vec()));
+        Answer::whole(reference, at(OBSERVED), self.0, self.1, None, content)
+    }
+}
+
+#[test]
+fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
+    use Retention::{Durable, ReferenceOnly, Transient};
+    let (complete, lagging) = (Freshness::Unstated, Freshness::Behind);
+    let span = |from, to| Window::new(at(from), at(to));
+    let (inside, moved) = (span(FROM + 100, TO - 100), span(FROM + 100, TO + 100));
+    let wide = span(FROM - 100, TO);
+    let rows = [
+        (Durable, complete, None, Some("2000000 2000600"), ""),
+        (Durable, complete, inside, Some("2000100 2000500"), ""),
+        (Durable, complete, wide, None, "window"),
+        (Durable, complete, moved, None, "window"),
+        (ReferenceOnly, complete, wide, None, "withheld window"),
+        (Transient, complete, wide, None, "withheld window"),
+        (Durable, lagging, wide, None, "stale window"),
+    ];
+    let world = World::new();
+    let (task, _) = world.rig.task(world.lease.task);
+    for (row, (declared, freshness, stated, kept, words)) in (1..).zip(rows) {
+        let c = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+        let mut connectors = Connectors::default();
+        let registered = Registered::new(Arc::new(WholeStating(freshness, stated)), declared);
+        assert!(connectors.register(c.clone(), registered));
+        let before = world.rig.blobs.stored().len();
+        let asked = need(&c, &windowed(RESOURCE));
+        let consulted = ask(&world, &connectors, &asked, Reuse::Fresh);
+        let name = c.as_str();
+        let first = position_id(world.lease.task, &c, RESOURCE, 0).to_string();
+        let note = kept.map_or("-", |_| &first);
+        let mut statement = format!("tod reuse v1\nread {name} {note} 2000000 2000600\n");
+        for word in words.split_whitespace() {
+            statement += &format!("unchecked {name} {word}\n");
+        }
+        let form = kept.map(|window| {
+            format!(
+                "tod kept read v1\nanswer\nobserved 2000500\nfreshness unstated\nwindow {window}\n\
+                 reference 12 runbooks/api\nrevision none\napi 503 since deploy d41 tok-5e1f"
+            )
+        });
+        let want = form.into_iter().chain([statement]);
+        let want: Vec<_> = want.map(|text| (task.compartment, text)).collect();
+        let puts = world.rig.blobs.stored().split_off(before).into_iter();
+        let puts = puts.map(|(place, blob)| (place, String::from_utf8(blob).unwrap()));
+        assert_eq!(
+            puts.collect::<Vec<_>>(),
+            want,
+            "row {row}: the blobs that the question put"
+        );
+        let [Reading::Answered { held, withheld, .. }] = &consulted.readings[..] else {
+            panic!("row {row}: one answered reading: {:?}", consulted.readings);
+        };
+        let restricted = (declared != Durable).then_some(Withheld {
+            declaration: declared,
+            asked: Use::Keep,
+        });
+        assert_eq!(
+            (held.length(), *withheld),
+            (Some(CONTENT.len()), restricted),
+            "row {row}: the answer is returned, with the Withheld that the keep met"
+        );
+    }
+}
+
 #[test]
 fn a_served_note_out_of_place_ends_the_question() {
     let world = World::new();

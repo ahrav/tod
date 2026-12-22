@@ -97,7 +97,6 @@ pub struct Kept {
     pub note: NoteId,
     pub reference: Locator,
     pub observed: Timestamp,
-    /// `window` records the stored answer's stated bounds.
     pub window: Option<Window>,
     pub revision: Option<Revision>,
     bytes: Vec<u8>,
@@ -142,6 +141,7 @@ enum Unchecked {
     Unavailable,
     Refused,
     Withheld,
+    Window,
 }
 
 #[derive(Default)]
@@ -171,7 +171,7 @@ impl Consult {
     fn call(&mut self, reading: Reading, part: Option<Window>) -> Result<(), KernelError> {
         match &reading {
             Reading::Answered { held, kept, .. } => {
-                let words = words(held);
+                let words = words(held, part);
                 if let Some((note, revision)) = &self.newest
                     && !words.contains(&Unchecked::Stale)
                     && held.revision().is_some_and(|stated| stated != revision)
@@ -209,6 +209,7 @@ impl Consult {
                 Unchecked::Unavailable => "unavailable",
                 Unchecked::Refused => "refused",
                 Unchecked::Withheld => "withheld",
+                Unchecked::Window => "window",
             };
             text += &format!("unchecked {name} {word}\n");
         }
@@ -306,7 +307,7 @@ impl Kernel {
             Err(refusal) => return Ok(Reading::Refused(refusal)),
         };
         let held = registered.read(read);
-        let (kept, withheld) = self.keep(lease, &task, connection, &read.resource, &held)?;
+        let (kept, withheld) = self.keep(lease, &task, connection, read, &held)?;
         Ok(Reading::Answered {
             held,
             kept,
@@ -339,7 +340,7 @@ impl Kernel {
         lease: &Lease,
         task: &Task,
         connection: &ConnectionId,
-        resource: &Locator,
+        read: &Read,
         held: &HeldAnswer,
     ) -> Result<(Option<NoteId>, Option<Withheld>), KernelError> {
         if held.cover() != Cover::Whole(Freshness::Unstated) {
@@ -353,12 +354,15 @@ impl Kernel {
             Some(Err(withheld)) => return Ok((None, Some(withheld))),
             None => return Ok((None, None)),
         };
-        let Some(id) = self.free_position(task.id, connection, resource)? else {
+        let Some(window) = kept_window(read.window, held.window()) else {
+            return Ok((None, withheld));
+        };
+        let Some(id) = self.free_position(task.id, connection, &read.resource)? else {
             return Ok((None, withheld));
         };
         let now = self.now()?;
         let (blobs, records) = (&self.ports.blob_store, &self.ports.record_store);
-        let stored = stored_form(held, content);
+        let stored = stored_form(held, window, content);
         let body = blobs.put(task.compartment, &stored).map_err(unavailable)?;
         let mut note = Note::new(id, body, task.scope, task.compartment, now);
         note.sources = vec![Key::Connection(connection.clone())];
@@ -403,10 +407,18 @@ fn kept_note_id(
     derive(NoteId::mint, KEPT_READ, task, &field)
 }
 
-fn stored_form(held: &HeldAnswer, content: Option<&[u8]>) -> Vec<u8> {
+/// `Some(None)` distinguishes two unspecified windows from a containment failure (`None`).
+fn kept_window(asked: Option<Window>, stated: Option<Window>) -> Option<Option<Window>> {
+    match (asked, stated) {
+        (Some(asked), Some(stated)) if !asked.holds(&stated) => None,
+        _ => Some(stated.or(asked)),
+    }
+}
+
+fn stored_form(held: &HeldAnswer, window: Option<Window>, content: Option<&[u8]>) -> Vec<u8> {
     debug_assert_eq!(held.cover(), Cover::Whole(Freshness::Unstated));
     let form = content.map_or("notice", |_| "answer");
-    let window = held.window().map_or_else(
+    let window = window.map_or_else(
         || String::from("none"),
         |window| format!("{} {}", window.from().as_millis(), window.to().as_millis()),
     );
@@ -476,7 +488,7 @@ fn bounds(part: Option<Window>) -> String {
     clippy::wildcard_enum_match_arm,
     clippy::match_wildcard_for_single_variants
 )]
-fn words(held: &HeldAnswer) -> Vec<Unchecked> {
+fn words(held: &HeldAnswer, asked: Option<Window>) -> Vec<Unchecked> {
     let mut words = match held.cover() {
         Cover::Whole(Freshness::Unstated) => vec![],
         Cover::Whole(Freshness::Behind) => vec![Unchecked::Stale],
@@ -487,6 +499,10 @@ fn words(held: &HeldAnswer) -> Vec<Unchecked> {
     };
     if matches!(held.bytes(Use::Turn), Some(Err(_))) {
         words.push(Unchecked::Withheld);
+    }
+    let outside = kept_window(asked, held.window()).is_none();
+    if outside && matches!(held.cover(), Cover::Whole(_)) {
+        words.push(Unchecked::Window);
     }
     words
 }
