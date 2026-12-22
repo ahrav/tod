@@ -15352,7 +15352,8 @@ impl Pair {
              page_step={} leaf_step_read={:?} fourth_by_engine={} fourth_by_images={} \
              held_as_of_a_commit_at_frames={:?} fourth_as_of_a_commit_by_images={} \
              fourth_ruled_by_engine={} fourth_ruled_by_images={} \
-             held_above_a_page_not_held={:?}",
+             held_above_a_page_not_held={:?} fourth_with_four_passed_over_by_engine={} \
+             fourth_with_four_passed_over_by_images={}",
             self.name,
             self.page,
             self.main_pages,
@@ -15385,7 +15386,9 @@ impl Pair {
             self.fourth_as_of(self.leaf_step.as_ref()),
             self.fourth_ruled(self.page_step.as_ref()),
             self.fourth_ruled(self.leaf_step.as_ref()),
-            self.strays
+            self.strays,
+            self.fourth_over(self.page_step.as_ref(), 4),
+            self.fourth_over(self.leaf_step.as_ref(), 4)
         )
     }
 
@@ -15631,6 +15634,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let (mut prefix_logs, mut prefix_states, mut prefix_odd_logs) = (0_u64, 0_u64, 0_u64);
     let mut strays: BTreeMap<String, u64> = BTreeMap::new();
     let mut odd_edges: Vec<String> = Vec::new();
+    let mut four_refused: Vec<String> = Vec::new();
     let mut count_strays = |place: &str, pair: &Pair| {
         let Some(leaf) = pair.leaf_step.as_ref() else {
             return;
@@ -15647,13 +15651,28 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                 ))
                 .or_default() += 1;
         }
-        for most in 0..4 {
+        for most in 0..7 {
             let answer = pair.fourth_over(Some(leaf), most);
             *strays
                 .entry(format!(
                     "{place}: with at most {most} passed over: {answer}"
                 ))
                 .or_default() += 1;
+        }
+        if let Some(engine) = pair.page_step.as_ref() {
+            let answer = pair.fourth_over(Some(engine), 4);
+            *strays
+                .entry(format!(
+                    "{place}: the engine's form with at most 4 passed over: {answer}"
+                ))
+                .or_default() += 1;
+        }
+        let by_images = pair.fourth_over(Some(leaf), 4).starts_with("refused");
+        let by_engine = pair
+            .fourth_over(pair.page_step.as_ref(), 4)
+            .starts_with("refused");
+        if by_images || by_engine {
+            four_refused.push(format!("{place}: {}", pair.line()));
         }
     };
     let rested = std::thread::scope(|scope| {
@@ -16036,6 +16055,12 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         shown(&odd_pairs),
         ruled_refused.len(),
         shown(&ruled_refused)
+    );
+    println!(
+        "{label}: pairs that the rule refuses with at most four such pages passed over, by either \
+         form: {} {:#?}",
+        four_refused.len(),
+        four_refused.iter().take(12).collect::<Vec<_>>()
     );
     println!(
         "{label}: where the odd rows begin and end along the written prefixes: {odd_edges:#?}"
