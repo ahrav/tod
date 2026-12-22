@@ -78,6 +78,16 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).expect("a time in milliseconds")
 }
 
+fn scratch_calls() -> Vec<u64> {
+    Vec::new()
+}
+
+fn forbid_core_dumps() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "the draft of issue 223 supplies the call that ends core dumps",
+    ))
+}
+
 fn knob(name: &str, default: u64) -> u64 {
     let set = std::env::var(name).ok();
     set.and_then(|text| text.parse().ok()).unwrap_or(default)
@@ -133,6 +143,7 @@ fn child() {
     let wait: Wait = Box::new(move |period| {
         waited += 1;
         note(&mut waits, &format!("wait {waited}"));
+        note(&mut waits, &format!("calls {:?}", scratch_calls()));
         let from = Instant::now();
         let _ = woken.recv_timeout(period);
         while woken.try_recv().is_ok() {}
@@ -8535,6 +8546,309 @@ fn wait_until(at: u64) {
     }
 }
 
+fn told_now(side: &Side, what: &str, fault_at: u64) {
+    let at = now_ms();
+    let said = word_through(side, "status", None);
+    let doc = document_line(side);
+    println!(
+        "watch: fault=held t={:.1} s {what}: the status through the endpoint: {:?}; the document: {doc}",
+        (at as f64 - fault_at as f64) / 1_000.0,
+        said.map(|said| (said.exit, said.out, said.err))
+    );
+}
+
+fn alert_named(side: &Side, limit_ms: u64) -> Option<String> {
+    let from = now_ms();
+    while now_ms() < from + limit_ms {
+        if let Ok(said) = word_through(side, "status", None)
+            && let Some(subject) = restart_subjects(&said.out.join("\n")).into_iter().next()
+        {
+            return Some(subject);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    None
+}
+
+fn idle_told(side: &Side, label: &str, from: u64, to: u64) {
+    let mut waits: Vec<(u64, Vec<u64>)> = Vec::new();
+    for line in side.text("notes").lines() {
+        let Some((at, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let (Ok(at), Some(calls)) = (at.parse::<u64>(), rest.strip_prefix("calls ")) else {
+            continue;
+        };
+        let calls = calls.trim_matches(|sign| sign == '[' || sign == ']');
+        let calls: Vec<u64> = calls
+            .split(',')
+            .filter_map(|word| word.trim().parse().ok())
+            .collect();
+        waits.push((at, calls));
+    }
+    let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+    for pair in waits.windows(2) {
+        let (earlier, later) = (&pair[0], &pair[1]);
+        if earlier.0 < from || later.0 > to {
+            continue;
+        }
+        let gap = later.0 - earlier.0;
+        let calls: Vec<u64> = later
+            .1
+            .iter()
+            .zip(&earlier.1)
+            .map(|(later, earlier)| later.saturating_sub(*earlier))
+            .collect();
+        let kind = if (4_900..=5_300).contains(&gap) {
+            "a whole idle period"
+        } else {
+            "a shorter wait"
+        };
+        *seen.entry(format!("{kind}: {calls:?}")).or_default() += 1;
+    }
+    println!(
+        "watch: fault=held the record store's calls between two idle waits {label}, as [now, get, \
+         scan, event_by_delivery, pending_event_summary, pending_events_by_correlation, \
+         open_waits_of_task, pending_of, records_with, records_due, commit]: {seen:#?}"
+    );
+}
+
+fn bound_walk(side: &Side, unit: &Unit, fault_at: u64) {
+    let Ok(mode) = std::env::var("TOD_WATCH_BOUND") else {
+        return;
+    };
+    let t = |at: u64| (at as f64 - fault_at as f64) / 1_000.0;
+    let always = std::env::var_os("TOD_SCRATCH_HOLD_ALWAYS").map(PathBuf::from);
+    let last_restart = now_ms();
+    let subject = if mode == "deadline" {
+        let limit = knob("TOD_WATCH_DEADLINE_S", 800) * 1_000;
+        let mut told = last_restart;
+        told_now(side, "behind the last restart", fault_at);
+        loop {
+            std::thread::sleep(Duration::from_millis(1_000));
+            let now = now_ms();
+            if now >= told + 30_000 {
+                told_now(side, "behind the last restart, no act since", fault_at);
+                told = now;
+            }
+            let named = word_through(side, "status", None)
+                .ok()
+                .and_then(|said| restart_subjects(&said.out.join("\n")).into_iter().next());
+            if named.is_some() || now > last_restart + limit {
+                break named;
+            }
+        }
+    } else {
+        alert_named(side, 150_000)
+    };
+    let alert_at = now_ms();
+    println!(
+        "watch: fault=held the restart alert's subject: {subject:?} at t={:.1} s, {} ms behind \
+         the last restart's return",
+        t(alert_at),
+        alert_at - last_restart
+    );
+    told_now(side, "at the restart alert", fault_at);
+    let cancel = |subject: &Option<String>, what: &str| {
+        let from = now_ms();
+        let said = word_through(side, "cancel", subject.as_deref());
+        println!(
+            "watch: fault=held t={:.1} s {what}: a cancel by the alert's subject through the \
+             endpoint in {} ms: {:?}",
+            t(from),
+            now_ms() - from,
+            said.map(|said| (said.exit, said.out, said.err))
+        );
+        let level = || health_through(side).is_ok_and(|read| read.pending == Some(0));
+        let fell = comes_inside(Duration::from_secs(60), level);
+        println!(
+            "watch: fault=held pending read 0 behind the cancel: {fell}, {} ms behind it",
+            now_ms() - from
+        );
+        told_now(side, "behind the cancel", fault_at);
+        std::thread::sleep(Duration::from_secs(45));
+        told_now(side, "45 s behind the cancel", fault_at);
+    };
+    if mode == "lone" {
+        let gone = always
+            .as_ref()
+            .is_some_and(|always| fs::remove_file(always).is_ok());
+        println!(
+            "watch: fault=held t={:.1} s the file that hangs every run removed: {gone}",
+            t(now_ms())
+        );
+        let runs = std::env::var_os("TOD_SCRATCH_RUNS").map(PathBuf::from);
+        let starts = || -> Vec<u64> {
+            let text = runs.as_ref().and_then(|runs| fs::read_to_string(runs).ok());
+            let text = text.unwrap_or_default();
+            text.lines().filter_map(|line| line.parse().ok()).collect()
+        };
+        let subjects_now = || {
+            word_through(side, "status", None)
+                .map(|said| restart_subjects(&said.out.join("\n")))
+                .unwrap_or_default()
+        };
+        if knob("TOD_WATCH_HELD_TWO", 0) > 0 {
+            let both = comes_inside(Duration::from_secs(150), || subjects_now().len() >= 2);
+            println!(
+                "watch: fault=held t={:.1} s the status names two tasks at the restart bound: {both}: \
+                 {:?}",
+                t(now_ms()),
+                subjects_now()
+            );
+            told_now(side, "with two tasks at the restart bound", fault_at);
+        }
+        let each_s = knob("TOD_WATCH_LONE_EACH_S", 15);
+        let first = now_ms() + each_s * 1_000;
+        for nth in 0..knob("TOD_WATCH_LONE", 5) {
+            wait_until(first + nth * each_s * 1_000);
+            let before = health_through(side).ok().and_then(|read| read.pending);
+            let id = format!("lone-{nth}");
+            let posted = now_ms();
+            let answered = side.call(&post("/v1/intake", &event(&id)));
+            let answered_ms = now_ms() - posted;
+            let started = || starts().into_iter().find(|at| *at >= posted);
+            let came = comes_inside(Duration::from_secs(90), || started().is_some());
+            let start = started();
+            let level = || {
+                health_through(side).is_ok_and(|read| read.pending == before && read.leases == 0)
+            };
+            let ended = comes_inside(Duration::from_secs(60), level);
+            let handled = now_ms();
+            println!(
+                "watch: fault=held t={:.1} s a lone arrival {id} beside the task at the restart \
+                 bound: answered {:?} in {answered_ms} ms; pending ahead of it {before:?}; its run \
+                 began {:?} ms behind the post (noted {came}); the document read pending back at \
+                 {before:?} with no held lease by {} ms behind the post ({ended})",
+                t(posted),
+                answered.map(|(code, _)| code),
+                start.map(|at| at.saturating_sub(posted)),
+                handled - posted
+            );
+        }
+        told_now(side, "behind the lone arrivals", fault_at);
+        std::thread::sleep(Duration::from_secs(knob("TOD_WATCH_LONE_CANCEL_LAG_S", 0)));
+        let cancel_at = now_ms();
+        idle_told(
+            side,
+            "beside the task at the restart bound",
+            alert_at,
+            cancel_at,
+        );
+        for other in subjects_now()
+            .into_iter()
+            .filter(|other| Some(other) != subject.as_ref())
+        {
+            let from = now_ms();
+            let said = word_through(side, "cancel", Some(other.as_str()));
+            println!(
+                "watch: fault=held t={:.1} s a cancel of the second task through the endpoint in {} \
+                 ms: {:?}",
+                t(from),
+                now_ms() - from,
+                said.map(|said| (said.exit, said.out, said.err))
+            );
+        }
+        let (on, lone) = (knob("TOD_WATCH_LONE_ON", 0), knob("TOD_WATCH_LONE", 5));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for nth in 0..on {
+                    wait_until(first + (lone + nth) * each_s * 1_000);
+                    let id = format!("lone-on-{nth}");
+                    let answered = side.call(&post("/v1/intake", &event(&id)));
+                    println!(
+                        "watch: fault=held t={:.1} s a post of the feed beside the cancel: {:?}",
+                        (now_ms() as f64 - fault_at as f64) / 1_000.0,
+                        answered.map(|(code, _)| code)
+                    );
+                }
+            });
+            cancel(&subject, "behind the lone arrivals");
+        });
+        idle_told(side, "behind the cancel", cancel_at + 1_000, now_ms());
+        return;
+    }
+    if mode == "deadline" {
+        for nth in 1..=knob("TOD_WATCH_DEADLINE_READS", 2) {
+            std::thread::sleep(Duration::from_secs(20));
+            told_now(side, &format!("{} s behind the alert", nth * 20), fault_at);
+        }
+        cancel(&subject, "behind the eighth run's end");
+        return;
+    }
+    if mode == "cancel" {
+        wait_until(alert_at + 60_000);
+        told_now(side, "60 s into the rest", fault_at);
+        cancel(&subject, "inside the rest");
+        return;
+    }
+    let (mut lifted, mut told) = (false, alert_at);
+    let granted = loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = now_ms();
+        if mode == "mended" && !lifted && now >= alert_at + 120_000 {
+            lifted = true;
+            let gone = always
+                .as_ref()
+                .is_some_and(|always| fs::remove_file(always).is_ok());
+            println!(
+                "watch: fault=held t={:.1} s the file that hangs every run removed, the peer \
+                 mended: {gone}",
+                t(now)
+            );
+        }
+        if now >= told + 60_000 {
+            told_now(side, "inside the rest", fault_at);
+            told = now;
+        }
+        let read = health_through(side);
+        if read.is_ok_and(|read| read.leases > 0 || read.pending == Some(0)) {
+            break Some(now);
+        }
+        if now > alert_at + 420_000 {
+            break None;
+        }
+    };
+    println!(
+        "watch: fault=held the document read a held lease or no pending event behind the rest: {:?} \
+         s, {:?} ms behind the alert's first read",
+        granted.map(t),
+        granted.map(|at| at - alert_at)
+    );
+    told_now(side, "at the ninth grant", fault_at);
+    if mode == "mended" {
+        let level = || health_through(side).is_ok_and(|read| read.pending == Some(0));
+        let from = now_ms();
+        let fell = comes_inside(Duration::from_secs(60), level);
+        println!(
+            "watch: fault=held pending read 0 behind the ninth grant: {fell}, {} ms behind the \
+             read of the grant",
+            now_ms() - from
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        told_now(side, "behind the task's end", fault_at);
+        return;
+    }
+    std::thread::sleep(Duration::from_secs(20));
+    told_now(side, "20 s into the ninth hold", fault_at);
+    let from = now_ms();
+    let (restarted, _) = ctl(&["restart", &unit.name]);
+    println!(
+        "watch: fault=held t={:.1} s a restart inside the ninth hold: {restarted}, in {} ms",
+        t(from),
+        now_ms() - from
+    );
+    let again = alert_named(side, 90_000);
+    println!(
+        "watch: fault=held the restart alert's subject behind the ninth hold: {again:?} at t={:.1} \
+         s, {} ms behind that restart",
+        t(now_ms()),
+        now_ms() - from
+    );
+    told_now(side, "at the alert's return", fault_at);
+    cancel(&again, "behind the ninth hold");
+}
+
 struct Played {
     fed: Fed,
     more: Vec<String>,
@@ -8549,10 +8863,13 @@ fn play(
     (began, rate, at_s, for_s): (u64, u64, u64, u64),
 ) -> Played {
     let seconds = at_s + for_s;
+    let again = knob("TOD_WATCH_HELD_AGAIN", 0);
     let fed_s = if matches!(fault, "silent" | "unnamed") {
         at_s
     } else if fault == "range" {
         knob("TOD_WATCH_RANGE_FEED_S", 3_600)
+    } else if fault == "held" && again > 0 {
+        at_s.saturating_sub(5)
     } else {
         seconds
     };
@@ -8763,11 +9080,40 @@ fn play(
                 let made = mark
                     .as_ref()
                     .is_some_and(|mark| fs::write(mark, "").is_ok());
+                if again > 0 {
+                    let answered = side.call(&post("/v1/intake", &event("held-again")));
+                    println!("watch: fault=held the one arrival behind the mark: {answered:?}");
+                    if knob("TOD_WATCH_HELD_TWO", 0) > 0 {
+                        let second = side.call(&post("/v1/intake", &event("held-again-2")));
+                        println!("watch: fault=held a second arrival behind the mark: {second:?}");
+                    }
+                }
                 let limit = Duration::from_secs(60);
                 let taken = mark
                     .as_ref()
                     .is_some_and(|mark| comes_inside(limit, || !mark.exists()));
                 let taken_ms = now_ms().saturating_sub(fault_at);
+                if again > 0 {
+                    let always = std::env::var_os("TOD_SCRATCH_HOLD_ALWAYS").map(PathBuf::from);
+                    let laid = always.is_some_and(|always| fs::write(always, "").is_ok());
+                    println!("watch: fault=held the file that hangs every run laid: {laid}");
+                    let each_s = knob("TOD_WATCH_HELD_AGAIN_EACH_S", 45);
+                    for nth in 1..=again {
+                        wait_until(fault_at + nth * each_s * 1_000);
+                        if std::env::var_os("TOD_WATCH_BOUND").is_some() {
+                            told_now(side, &format!("ahead of restart {nth}"), fault_at);
+                        }
+                        let from = now_ms();
+                        let (restarted, _) = ctl(&["restart", &unit.name]);
+                        println!(
+                            "watch: fault=held restart {nth} by the manager {} ms behind the act: \
+                             {restarted}, in {} ms",
+                            from.saturating_sub(fault_at),
+                            now_ms().saturating_sub(from)
+                        );
+                    }
+                    bound_walk(side, unit, fault_at);
+                }
                 let restart_s = knob("TOD_WATCH_HELD_RESTART_S", 0);
                 let restarted = (restart_s > 0).then(|| {
                     wait_until(fault_at + restart_s * 1_000);
@@ -8995,6 +9341,17 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         let mark = PathBuf::from(mark);
         settings.push(format!("Environment=TOD_SCRATCH_HOLD={}", mark.display()));
     }
+    if let Some(runs) = std::env::var_os("TOD_SCRATCH_RUNS") {
+        let runs = PathBuf::from(runs);
+        settings.push(format!("Environment=TOD_SCRATCH_RUNS={}", runs.display()));
+    }
+    if let Some(always) = std::env::var_os("TOD_SCRATCH_HOLD_ALWAYS") {
+        let always = PathBuf::from(always);
+        settings.push(format!(
+            "Environment=TOD_SCRATCH_HOLD_ALWAYS={}",
+            always.display()
+        ));
+    }
     let terms = Terms {
         silent_ms: knob("TOD_WATCH_SILENT_S", 10) * 1_000,
         held_ms: knob("TOD_WATCH_HELD_S", 2) * 1_000,
@@ -9125,6 +9482,32 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         let line = line.replace(&root.display().to_string(), "<root>");
         println!("{label}: fault={fault} standard error: {line}");
     }
+    let again = knob("TOD_WATCH_HELD_AGAIN", 0);
+    if again > 0 {
+        let read = || {
+            let opened = stores::open_on(&data(root), tod::load::host_clock()).ok()?;
+            let tasks = support::tasks(&opened.records);
+            let many = tasks.iter().filter(|task| task.fencing_token.get() > 1);
+            let told: Vec<String> = many
+                .map(|task| {
+                    format!(
+                        "state={:?} fencing_token={} grants_since_step={}",
+                        task.state,
+                        task.fencing_token.get(),
+                        task.grants_since_step
+                    )
+                })
+                .collect();
+            Some(told)
+        };
+        println!(
+            "{label}: fault={fault} behind the unit's stop, the tasks granted more than once: {:?}",
+            read()
+        );
+        let always = std::env::var_os("TOD_SCRATCH_HOLD_ALWAYS").map(PathBuf::from);
+        let lifted = always.is_some_and(|always| fs::remove_file(always).is_ok());
+        println!("{label}: fault={fault} the file that hangs every run removed: {lifted}");
+    }
     let rows = finish(root, &side, &ids, label);
     println!(
         "{label}: fault={fault} answered_202={} events_beyond_them={}",
@@ -9133,7 +9516,7 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
     );
     let sound = rows.faults.iter().all(|count| *count == 0);
     assert!(
-        sound && rows.events >= ids.len() && rows.events == rows.done,
+        again > 0 || (sound && rows.events >= ids.len() && rows.events == rows.done),
         "{label}: the rows: {}",
         rows.line()
     );
@@ -14757,6 +15140,209 @@ fn pending_events_without_their_payloads_are_watched_to_the_restart_bound_and_ca
     held.finish();
 }
 
+#[test]
+fn a_page_of_tasks_that_runs_brought_to_the_restart_bound_beside_a_lone_arrival_and_a_cancel() {
+    let label = "page";
+    if std::env::var_os("TOD_PAGE_WALK").is_none() || !manager() {
+        return;
+    }
+    let (case, held) = (Case::new("page-root"), Case::new("page-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let shown = |path: &Path| path.display().to_string();
+    let (d, h) = (shown(&data(root)), shown(held.root()));
+    let entry = root.join("var/tod/restoring");
+    let count = knob("TOD_PAGE_COUNT", 64);
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let pending = || health_through(&side).ok().and_then(|read| read.pending);
+    let process = start(root, &side);
+    let first = burst_of(&side, "first-life", 20, &taken);
+    let rested = comes_inside(Duration::from_secs(120), || at_rest(&side));
+    let paused = word_through(&side, "pause", None).map(|said| said.exit);
+    let held_ids = burst_of(&side, "paused-life", count, &taken);
+    let stood = comes_inside(Duration::from_secs(60), || pending() == Some(count));
+    ended_by_term(process);
+    let copy = timed_line(&format!("rsync -a {d}/ {h}/tree/"));
+    let logs = log_bytes(root);
+    let retired = held.root().join("retired-data");
+    laid(&entry, "file");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    let laying = timed_line(&format!("cp -a {h}/tree {d}"));
+    fs::remove_file(file_ending(&data(root).join("blobs"), ".db-wal")).expect("the log leaves");
+    lifted(&entry);
+    println!(
+        "{label}: a: a first life of {} keys rested={rested}; a pause {paused:?}; {} keys under it \
+         stood pending={stood}; stopped by SIGTERM; the copy: {copy:?}; logs={logs:?}; laid={laying:?} \
+         with the blob store's log taken out",
+        first.len(),
+        held_ids.len()
+    );
+    let runs = held.root().join("runs");
+    let mut settings: Vec<String> = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .iter()
+    .map(|setting| (*setting).to_owned())
+    .collect();
+    settings.push(format!("Environment=TOD_SCRATCH_RUNS={}", runs.display()));
+    let lines = side.lines();
+    let unit = Unit::service("page", &settings, root, &side);
+    let came = comes_inside(Duration::from_secs(60), || {
+        side.lines() > lines && health_through(&side).is_ok()
+    });
+    let began = now_ms();
+    let t = |at: u64| (at as f64 - began as f64) / 1_000.0;
+    let resumed = word_through(&side, "resume", None).map(|said| (said.exit, said.out));
+    println!(
+        "{label}: b: the unit came up={came}; unit={}; a resume through the endpoint: {resumed:?}; \
+         the document: {}",
+        state_of(&unit.show()),
+        document_line(&side)
+    );
+    let subjects_now = || {
+        word_through(&side, "status", None)
+            .map(|said| restart_subjects(&said.out.join("\n")))
+            .unwrap_or_default()
+    };
+    let starts = || -> Vec<u64> {
+        let text = fs::read_to_string(&runs).unwrap_or_default();
+        text.lines().filter_map(|line| line.parse().ok()).collect()
+    };
+    let mut seen: Vec<(u64, usize, Option<u64>, usize)> = Vec::new();
+    let all = comes_inside(Duration::from_secs(knob("TOD_PAGE_BOUND_S", 420)), || {
+        std::thread::sleep(Duration::from_millis(2_000));
+        let named = subjects_now().len();
+        if seen.last().is_none_or(|last| last.1 != named) {
+            seen.push(((now_ms() - began) / 1_000, named, pending(), starts().len()));
+        }
+        named as u64 >= count
+    });
+    let alert_at = now_ms();
+    println!(
+        "{label}: c: the status named {count} tasks at the restart bound: {all}, t={:.1} s behind the \
+         resume; by s as (s, named, pending, runs begun): {seen:?}; the document: {}",
+        t(alert_at),
+        document_line(&side)
+    );
+    let each_s = knob("TOD_PAGE_LONE_EACH_S", 12);
+    let first_at = now_ms() + each_s * 1_000;
+    let mut lone_ids = Vec::new();
+    for nth in 0..knob("TOD_PAGE_LONE", 5) {
+        wait_until(first_at + nth * each_s * 1_000);
+        let before = pending();
+        let id = format!("lone-{nth}");
+        let posted = now_ms();
+        let answered = side.call(&post("/v1/intake", &event(&id)));
+        let answered_ms = now_ms() - posted;
+        let started = || starts().into_iter().find(|at| *at >= posted);
+        let came = comes_inside(Duration::from_secs(90), || started().is_some());
+        let start = started();
+        let level =
+            || health_through(&side).is_ok_and(|read| read.pending == before && read.leases == 0);
+        let ended = comes_inside(Duration::from_secs(60), level);
+        println!(
+            "{label}: d: t={:.1} s a lone arrival {id} beside the page: answered {:?} in \
+             {answered_ms} ms; pending ahead of it {before:?}; its run began {:?} ms behind the post \
+             (noted {came}); pending back at {before:?} with no held lease by {} ms behind the post \
+             ({ended})",
+            t(posted),
+            answered.map(|(code, _)| code),
+            start.map(|at| at.saturating_sub(posted)),
+            now_ms() - posted
+        );
+        lone_ids.push(id);
+    }
+    let quiet_from = now_ms() + 1_000;
+    std::thread::sleep(Duration::from_secs(knob("TOD_PAGE_QUIET_S", 17)));
+    idle_told(
+        &side,
+        "beside the page of tasks at the restart bound",
+        quiet_from,
+        now_ms(),
+    );
+    let subjects = subjects_now();
+    let one = subjects.first().cloned();
+    let from = now_ms();
+    let said = word_through(&side, "cancel", one.as_deref());
+    let answered_ms = now_ms() - from;
+    let fell = comes_inside(Duration::from_secs(90), || pending() == Some(count - 1));
+    let fell_ms = now_ms() - from;
+    println!(
+        "{label}: e: t={:.1} s the status named {} tasks; a cancel of one through the endpoint in \
+         {answered_ms} ms: {:?}; pending read {} behind it: {fell}, {fell_ms} ms behind the cancel; \
+         the status then names {}; the document: {}",
+        t(from),
+        subjects.len(),
+        said.map(|said| (said.exit, said.out, said.err)),
+        count - 1,
+        subjects_now().len(),
+        document_line(&side)
+    );
+    std::thread::sleep(Duration::from_secs(6));
+    let from = now_ms();
+    let mut exits: BTreeMap<String, usize> = BTreeMap::new();
+    for other in subjects.iter().skip(1) {
+        let said = word_through(&side, "cancel", Some(other.as_str()));
+        *exits
+            .entry(format!("{:?}", said.map(|said| said.exit)))
+            .or_default() += 1;
+    }
+    let cancels_ms = now_ms() - from;
+    let at_last = pending();
+    let fell = comes_inside(Duration::from_secs(120), || pending() == Some(0));
+    let zero_ms = now_ms() - from;
+    println!(
+        "{label}: f: t={:.1} s a cancel of each of the other {} through the endpoint, {cancels_ms} ms \
+         in all, by exit: {exits:?}; pending at the last answer {at_last:?}; pending read 0: {fell}, \
+         {zero_ms} ms behind the first of them and {} ms behind the last; the status names {}; the \
+         document: {}",
+        t(from),
+        subjects.len().saturating_sub(1),
+        zero_ms.saturating_sub(cancels_ms),
+        subjects_now().len(),
+        document_line(&side)
+    );
+    let quiet_from = now_ms() + 1_000;
+    std::thread::sleep(Duration::from_secs(12));
+    idle_told(&side, "behind the cancels", quiet_from, now_ms());
+    let posted = now_ms();
+    let answered = side.call(&post("/v1/intake", &event("lone-behind")));
+    let started = || starts().into_iter().find(|at| *at >= posted);
+    let came = comes_inside(Duration::from_secs(60), || started().is_some());
+    let start = started().map(|at| at.saturating_sub(posted));
+    lone_ids.push("lone-behind".to_owned());
+    let rested = comes_inside(Duration::from_secs(40), || at_rest(&side));
+    let document = document_line(&side);
+    let took = unit.stop();
+    drop(unit);
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, state) in open_tasks(root) {
+        *states.entry(state).or_default() += 1;
+    }
+    let mut fed = first.clone();
+    fed.extend(lone_ids.iter().cloned());
+    let rows = rows(root, &fed);
+    println!(
+        "{label}: g: a lone arrival behind the cancels: answered {:?}, its run began {start:?} ms \
+         behind the post (noted {came}); at rest {rested}; the document: {document}; the unit's stop \
+         {took} ms; tasks that are not done, by state: {states:?}; the first life's and the lone \
+         keys, {}: rows {}; runs begun in all: {}",
+        answered.map(|(code, _)| code),
+        fed.len(),
+        rows.line(),
+        starts().len()
+    );
+    fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+    case.finish();
+    held.finish();
+}
+
 #[derive(Debug, Default, Clone)]
 struct Pair {
     name: String,
@@ -16746,6 +17332,1177 @@ fn phases_told(label: &str, looks: &[Look], began: u64, marks: &[(&str, u64)], t
             );
         }
         last = Some(on);
+    }
+}
+
+struct Served {
+    exec: Vec<String>,
+    settings: Vec<String>,
+    hint: String,
+}
+
+impl Served {
+    fn new(side: &Side, stop_s: u64) -> Self {
+        let wrap = side.dir.join("serve-wrap.sh");
+        let text = "#!/bin/sh\nset -eu\nclient=$1\nshift\nmount --bind \"$client\" /usr/bin/aws\n\
+                    exec \"$@\"\n";
+        fs::write(&wrap, text).expect("the wrapper is written");
+        fs::set_permissions(&wrap, fs::Permissions::from_mode(0o700)).expect("the wrapper runs");
+        let port = side.port.to_string();
+        let line = support::LINE.map(|word| if word == "0" { port.as_str() } else { word });
+        let shown = |path: &Path| path.display().to_string();
+        let mut exec: Vec<String> = ["/usr/bin/unshare", "--user", "--map-root-user", "--mount"]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect();
+        exec.extend(["/bin/sh".to_owned(), shown(&wrap), shown(&side.client)]);
+        exec.extend([env!("CARGO_BIN_EXE_tod").to_owned(), "serve".to_owned()]);
+        exec.extend(line.iter().map(|word| (*word).to_owned()));
+        let settings = [
+            "Restart=always".to_owned(),
+            "RestartSec=5s".to_owned(),
+            "StartLimitIntervalSec=0".to_owned(),
+            "UMask=0077".to_owned(),
+            "MemoryMax=128M".to_owned(),
+            "MemorySwapMax=0".to_owned(),
+            format!("TimeoutStopSec={stop_s}s"),
+            "KillMode=mixed".to_owned(),
+            "LimitCORE=0".to_owned(),
+        ];
+        let mut settings = settings.to_vec();
+        if std::env::var_os("TOD_SERVE_NO_LIMITCORE").is_some() {
+            settings.retain(|setting| setting != "LimitCORE=0");
+        }
+        if let Some(mark) = std::env::var_os("TOD_SCRATCH_HOLD") {
+            let mark = PathBuf::from(mark);
+            settings.push(format!("Environment=TOD_SCRATCH_HOLD={}", mark.display()));
+        }
+        Self {
+            exec,
+            settings,
+            hint: "serve".to_owned(),
+        }
+    }
+
+    fn file(&self, root: &Path, side: &Side) -> Unit {
+        let name = format!("tod-walk-{}-{}.service", std::process::id(), self.hint);
+        let file = side.dir.join(&name);
+        if !file.exists() {
+            let mut text = format!(
+                "[Unit]\nDescription=Tod, the built binary's serve\nStartLimitIntervalSec=0\n\n\
+                 [Service]\nType=exec\nWorkingDirectory={}\n",
+                root.display()
+            );
+            for (stream, to) in [("StandardOutput", "out"), ("StandardError", "err")] {
+                let path = side.dir.join(to);
+                text.push_str(&format!("{stream}=append:{}\n", path.display()));
+            }
+            for setting in &self.settings {
+                if setting.starts_with("StartLimit") {
+                    continue;
+                }
+                text.push_str(&format!("{setting}\n"));
+            }
+            for (key, value) in [
+                ("TOD_TLS_KEY", KEY),
+                ("TOD_TLS_CERT", CHAIN),
+                ("TOD_FRONT_CERT", ANCHOR),
+            ] {
+                text.push_str(&format!("Environment={key}={value}\n"));
+            }
+            text.push_str(&format!("ExecStart={}\n", self.exec.join(" ")));
+            fs::write(&file, text).expect("the unit file is written");
+            let linked = ctl(&["link", "--runtime", &file.display().to_string()]);
+            assert!(linked.0, "the unit file {name} is linked: {}", linked.1);
+        }
+        let started = ctl(&["start", "--no-block", &name]);
+        assert!(started.0, "the unit {name} is started: {}", started.1);
+        Unit { name, plan: None }
+    }
+
+    fn unit(&self, hint: &str, root: &Path, side: &Side) -> Unit {
+        if std::env::var("TOD_SERVE_UNIT").is_ok_and(|kind| kind == "file") {
+            return self.file(root, side);
+        }
+        let name = format!(
+            "tod-walk-{}-{hint}-{}.service",
+            std::process::id(),
+            now_ms()
+        );
+        let mut command = Command::new("systemd-run");
+        command.args(["--user", "--quiet", "--no-block", "-p", "Type=exec"]);
+        command.arg(format!("--unit={name}"));
+        command.arg(format!("--working-directory={}", root.display()));
+        for (stream, to) in [("StandardOutput", "out"), ("StandardError", "err")] {
+            let path = side.dir.join(to);
+            command.args(["-p", &format!("{stream}=append:{}", path.display())]);
+        }
+        for setting in &self.settings {
+            command.args(["-p", setting]);
+        }
+        for (key, value) in [
+            ("TOD_TLS_KEY", KEY),
+            ("TOD_TLS_CERT", CHAIN),
+            ("TOD_FRONT_CERT", ANCHOR),
+        ] {
+            command.arg(format!("--setenv={key}={value}"));
+        }
+        command.args(&self.exec);
+        made(command, &name);
+        Unit { name, plan: None }
+    }
+}
+
+fn up_within(unit: &Unit, root: &Path, limit: Duration) -> Option<u64> {
+    let from = now_ms();
+    unit_up(unit, root, limit).map(|at| at - from)
+}
+
+fn tails(side: &Side, root: &Path, from: (usize, usize)) -> String {
+    let shown = root.display().to_string();
+    let read = |name: &str, from: usize| {
+        let text = side.text(name);
+        let rest = text.get(from..).unwrap_or("").replace(&shown, "<root>");
+        rest.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    format!(
+        "out={:?} err={:?}",
+        read("out", from.0),
+        read("err", from.1)
+    )
+}
+
+#[test]
+fn marked() {
+    let Some(dir) = std::env::var_os("TOD_MARKED_DIR").map(PathBuf::from) else {
+        return;
+    };
+    if std::env::var_os("TOD_MARKED_FORBID").is_some() {
+        forbid_core_dumps().expect("the process forbids its core dumps");
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let port = listener
+        .local_addr()
+        .expect("the listener's address")
+        .port();
+    let me = std::process::id();
+    let held = File::create(dir.join(format!("held-{me}"))).expect("a held file");
+    held.try_lock().expect("the child locks its file");
+    fs::write(dir.join(format!("port-{me}")), port.to_string()).expect("the port is told");
+    std::thread::sleep(Duration::from_secs(knob("TOD_MARKED_S", 30)));
+    drop((listener, held));
+}
+
+#[test]
+fn a_process_that_forbids_its_core_dumps_is_read_by_its_own_user() {
+    let label = "marked";
+    if std::env::var_os("TOD_MARKED_WALK").is_none() {
+        return;
+    }
+    let case = Case::new("marked-dir");
+    let dir = case.root().to_path_buf();
+    for (form, limit, forbid) in [
+        ("as inherited", None, false),
+        ("a core limit of 0 alone", Some("0:0"), false),
+        ("a core limit of 1 alone", Some("1:1"), false),
+        ("the draft's forbid", None, true),
+        (
+            "the draft's forbid under a hard limit of 0",
+            Some("0:0"),
+            true,
+        ),
+    ] {
+        let marks = forbid;
+        let forbid = form;
+        let exe = std::env::current_exe().expect("the test binary's path");
+        let mut command = match limit {
+            Some(limit) => {
+                let mut command = Command::new("prlimit");
+                command.arg(format!("--core={limit}")).arg(exe);
+                command
+            }
+            None => Command::new(exe),
+        };
+        command
+            .args(["marked", "--exact", "--nocapture", "--test-threads=1"])
+            .env("TOD_MARKED_DIR", &dir)
+            .env_remove("TOD_MARKED_WALK")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if marks {
+            command.env("TOD_MARKED_FORBID", "1");
+        }
+        let mut child = command.spawn().expect("the marked child runs");
+        let pid = child.id();
+        let told = dir.join(format!("port-{pid}"));
+        let came = comes_inside(Duration::from_secs(20), || told.exists());
+        std::thread::sleep(Duration::from_millis(200));
+        let port = fs::read_to_string(&told).unwrap_or_default();
+        println!("{label}: forbid={forbid} pid={pid} the child told its port: {came} {port}");
+        let shown = dir.display().to_string();
+        let reads = [
+            format!("grep -i 'core file size' /proc/{pid}/limits"),
+            format!(
+                "grep -E '^(Name|State|Uid|Threads|VmRSS):' /proc/{pid}/status | tr '\\n\\t' '  '"
+            ),
+            format!(
+                "stat -c '%n %U %a' /proc/{pid} /proc/{pid}/fd /proc/{pid}/limits /proc/{pid}/status /proc/{pid}/environ | tr '\\n' ';'"
+            ),
+            format!("ls /proc/{pid}/fd | wc -l"),
+            format!("readlink /proc/{pid}/exe | wc -c"),
+            format!("readlink /proc/{pid}/cwd | wc -c"),
+            format!("head -c 12 /proc/{pid}/environ | wc -c"),
+            format!("cat /proc/{pid}/io | head -1"),
+            format!("ss -ltnp | grep ':{port} '"),
+            format!("ss -ltn | grep ':{port} '"),
+            format!("lsof -p {pid} | wc -l"),
+            format!("lsof +D {shown} | grep -c held-{pid}"),
+            format!("lsof {shown}/held-{pid} | wc -l"),
+            format!("grep ' {pid} ' /proc/locks | head -3 | tr '\\n' ';'"),
+            format!(
+                "strace -qq -p {pid} -e trace=none -o /dev/null & tracer=$!; sleep 1; kill $tracer; wait $tracer; echo tracer=$?"
+            ),
+            format!("cat /proc/{pid}/cgroup | tail -c 40"),
+            format!("ps -o pid=,user=,comm= -p {pid}"),
+        ];
+        for line in &reads {
+            let (code, _, out) = timed_line(&format!("{{ {line}; }} 2>&1"));
+            let out = out.replace(&shown, "<dir>");
+            let line = line.replace(&shown, "<dir>");
+            println!("{label}: forbid={forbid} `{line}`: {code:?} {out:?}");
+        }
+        let sent = support::signal(pid, 6);
+        let status = child.wait().expect("the marked child is reaped");
+        let (signal, dumped) = {
+            use std::os::unix::process::ExitStatusExt;
+            (status.signal(), status.core_dumped())
+        };
+        std::thread::sleep(Duration::from_millis(2_500));
+        let list = format!("coredumpctl --no-pager --no-legend list {pid} 2>&1 | tail -1");
+        println!(
+            "{label}: forbid={forbid} SIGABRT sent={sent}: ended by signal {signal:?}, core_dumped={dumped}; \
+             coredumpctl={:?}",
+            timed_line(&list).2
+        );
+    }
+    case.finish();
+}
+
+#[test]
+fn the_built_binarys_serve_runs_under_the_unit_of_the_conditions_and_stops_at_a_signal() {
+    let label = "serve";
+    if std::env::var_os("TOD_SERVE_WALK").is_none() || !manager() {
+        return;
+    }
+    let tod = env!("CARGO_BIN_EXE_tod");
+    for words in [
+        vec!["serve"],
+        vec!["serve", "--mode", "shadow"],
+        vec!["Serve"],
+    ] {
+        let output = Command::new(tod).args(&words).stdin(Stdio::null()).output();
+        let output = output.expect("the built binary runs");
+        println!(
+            "{label}: `tod {}`: {:?} out={:?} err={:?}",
+            words.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let each_ms = knob("TOD_SERVE_EACH_MS", 100).max(1);
+    let stop_s = knob("TOD_SERVE_STOP_S", 60);
+    let (case, held) = (Case::new("serve-root"), Case::new("serve-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let served = Served::new(&side, stop_s);
+    if let Some(kept) = std::env::var_os("TOD_SERVE_ROOT").map(PathBuf::from) {
+        let by_reference = format!(
+            "cp -a --reflink=always {}/var {}/",
+            kept.display(),
+            root.display()
+        );
+        assert!(
+            shell(&by_reference),
+            "{label}: the kept root is copied by reference"
+        );
+        let d = data(root).display().to_string();
+        let read = timed_line(&format!("find {d} -type f -exec cat {{}} + > /dev/null"));
+        let opened = Instant::now();
+        let said = binary(root, &["status"]);
+        println!(
+            "{label}: the kept root copied by reference; each file read once: {read:?}; this build's \
+             status on the stopped root in {} ms: {said}; the files: {:?}",
+            opened.elapsed().as_millis(),
+            sizes_under(&data(root))
+        );
+    }
+    println!(
+        "{label}: each_ms={each_ms} the unit: {:?}; the line: {:?}",
+        served.settings,
+        &served.exec[7..]
+    );
+    let limit = Duration::from_secs(60);
+    let terms = Terms {
+        silent_ms: knob("TOD_WATCH_SILENT_S", 10) * 1_000,
+        held_ms: 2_000,
+        over: (10_000 / each_ms).max(1),
+    };
+    let began = now_ms();
+    let unit = served.unit("serve", root, &side);
+    let up = up_within(&unit, root, limit);
+    let mut steps: Vec<String> = Vec::new();
+    let mut say = |text: String| {
+        let at = (now_ms() as f64 - began as f64) / 1_000.0;
+        steps.push(format!("t={at:.1} s: {text}"));
+    };
+    say(format!(
+        "the first start from an empty root: healthy {up:?} ms behind the unit's start; the unit \
+         {}; the health file {}; {}; the document: {}",
+        state_of(&unit.show()),
+        health_of(root),
+        tails(&side, root, (0, 0)),
+        document_line(&side)
+    ));
+    assert!(up.is_some(), "{label}: the binary's first start comes up");
+    let current = Mutex::new(unit.name.clone());
+    let sent: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let flags = [(); 2].map(|()| AtomicBool::new(false));
+    let [halt, done] = &flags;
+    let mut marks: Vec<(&str, u64)> = vec![("the first start", began)];
+    let (fed, looks, unit) = std::thread::scope(|scope| {
+        let _halts = flags.each_ref().map(Halts);
+        let sender = scope.spawn(|| sender_by_the_clock(&side, each_ms, &sent, halt));
+        let watcher = scope.spawn(|| watch_by_the_second(root, &side, &current, done));
+        wait_until(began + 16_000);
+        say(format!(
+            "the check 16 s behind the unit's start: the health file {}; the unit {}",
+            health_of(root),
+            state_of(&unit.show())
+        ));
+        let pid = unit.show().get("MainPID").cloned().unwrap_or_default();
+        let names = "StartLimitIntervalUSec,StartLimitBurst,LimitCORE,TimeoutStopUSec,KillMode,Restart,RestartUSec,UMask,MemoryMax,Type";
+        let (_, set) = ctl(&["show", &unit.name, "-p", names]);
+        say(format!(
+            "the unit as the manager holds it: {:?}",
+            set.lines().collect::<Vec<_>>()
+        ));
+        let port = side.port;
+        let reads = [
+            format!("grep -i 'core file size' /proc/{pid}/limits"),
+            format!(
+                "grep -E '^(Name|State|Uid|Threads|VmRSS):' /proc/{pid}/status | tr '\\n\\t' '  '"
+            ),
+            format!(
+                "stat -c '%n %U %a' /proc/{pid} /proc/{pid}/fd /proc/{pid}/limits /proc/{pid}/status /proc/{pid}/environ | tr '\\n' ';'"
+            ),
+            format!("ls /proc/{pid}/fd | wc -l"),
+            format!("readlink /proc/{pid}/exe"),
+            format!("readlink /proc/{pid}/cwd"),
+            format!("head -c 40 /proc/{pid}/environ | tr '\\0' ' '"),
+            format!("ss -ltnp | grep ':{port} '"),
+            format!("ss -ltn | grep ':{port} '"),
+            format!("lsof -p {pid} | wc -l"),
+            format!("lsof +D {}/var/tod | wc -l", root.display()),
+            format!("grep -c . /proc/{pid}/task/{pid}/comm"),
+            format!("cat /proc/{pid}/cgroup | tail -c 60"),
+            format!("grep ' {pid} ' /proc/locks | head -4 | tr '\\n' ';'"),
+        ];
+        for line in &reads {
+            let (code, _, out) = timed_line(&format!("{{ {line}; }} 2>&1"));
+            let shown = out.replace(&root.display().to_string(), "<root>");
+            let line = line.replace(&root.display().to_string(), "<root>");
+            say(format!(
+                "as the service's user: `{line}`: {code:?} {shown:?}"
+            ));
+        }
+        say(format!(
+            "this build's `tod status <data>` beside the running service: {}",
+            binary(root, &["status"])
+        ));
+        let hold = std::env::var_os("TOD_SCRATCH_HOLD").map(PathBuf::from);
+        let mut stop_at = began + 90_000;
+        if let Some(mark) = &hold {
+            wait_until(began + 20_000);
+            let laid = fs::write(mark, "").is_ok();
+            let hold_at = now_ms();
+            marks.push(("a run is held", hold_at));
+            let answered = side.call(&post("/v1/intake", &event("serve-held")));
+            let taken = comes_inside(Duration::from_secs(60), || !mark.exists());
+            say(format!(
+                "the mark that hangs the next run laid: {laid}; one arrival behind it: \
+                 {answered:?}; the mark taken {taken}, {} ms behind its laying; the document: {}",
+                now_ms() - hold_at,
+                document_line(&side)
+            ));
+            stop_at = hold_at + knob("TOD_SERVE_HOLD_S", 12) * 1_000;
+            wait_until(stop_at - 1_000);
+            say(format!(
+                "inside the hold: the document: {}; the unit {}; the health file {}",
+                document_line(&side),
+                state_of(&unit.show()),
+                health_of(root)
+            ));
+        }
+        if hold.is_none() {
+            wait_until(began + 30_000);
+            let sizes = (side.text("out").len(), side.text("err").len());
+            let (from, pid) = (now_ms(), unit.show().get("MainPID").cloned());
+            marks.push(("a restart by the manager", from));
+            let (restarted, _) = ctl(&["restart", &unit.name]);
+            let took = now_ms() - from;
+            let up = up_within(&unit, root, limit);
+            say(format!(
+                "a restart by the manager: {restarted}, the word returned in {took} ms; main process \
+             {pid:?} then {:?}; healthy {up:?} ms behind the word's return; the unit {}; {}",
+                unit.show().get("MainPID"),
+                state_of(&unit.show()),
+                tails(&side, root, sizes)
+            ));
+            wait_until(began + 60_000);
+            let sizes = (side.text("out").len(), side.text("err").len());
+            let pid = unit.show().get("MainPID").cloned().unwrap_or_default();
+            let from = now_ms();
+            marks.push(("a stop signal by hand", from));
+            let number: u32 = pid.parse().unwrap_or(0);
+            let sent_term = number != 0 && support::signal(number, support::SIGTERM);
+            let gone = comes_inside(Duration::from_secs(70), || {
+                !Path::new(&format!("/proc/{pid}")).exists()
+            });
+            let left = now_ms() - from;
+            let file = health_of(root);
+            let state = state_of(&unit.show());
+            let up = up_within(&unit, root, limit);
+            say(format!(
+                "SIGTERM by hand to the main process {pid}: sent {sent_term}; the process gone {gone}, \
+             {left} ms on; the health file then {file}; the unit then {state}; healthy again {up:?} \
+             ms behind that read under main process {:?}; the unit {}; {}",
+                unit.show().get("MainPID"),
+                state_of(&unit.show()),
+                tails(&side, root, sizes)
+            ));
+        }
+        wait_until(stop_at);
+        let sizes = (side.text("out").len(), side.text("err").len());
+        let from = now_ms();
+        marks.push(("a stop by the manager", from));
+        let took = unit.stop();
+        let shown = unit.show();
+        say(format!(
+            "a stop by the manager under the feed: the word returned in {took} ms; the unit {}; \
+             the health file {}; the files: {:?}; {}",
+            state_of(&shown),
+            health_of(root),
+            sizes_under(&data(root)),
+            tails(&side, root, sizes)
+        ));
+        say(format!(
+            "this build's `tod status <data>` on the stopped root: {}",
+            binary(root, &["status"])
+        ));
+        say(format!(
+            "the files behind that status: {:?}",
+            sizes_under(&data(root))
+        ));
+        wait_until(from + 10_000);
+        let journal: Vec<String> = unit
+            .journal()
+            .iter()
+            .map(|(at, said)| format!("{:.1} {said}", (*at as f64 - began as f64) / 1_000.0))
+            .map(|line| line.chars().take(150).collect())
+            .collect();
+        say(format!("the unit's journal: {journal:#?}"));
+        drop(unit);
+        let again = now_ms();
+        marks.push(("a start behind the stop", again));
+        let unit = served.unit("again", root, &side);
+        *current.lock().expect("the unit's name") = unit.name.clone();
+        let up = up_within(&unit, root, limit);
+        say(format!(
+            "a start behind the stop: healthy {up:?} ms behind the unit's start; the unit {}; \
+             the document: {}",
+            state_of(&unit.show()),
+            document_line(&side)
+        ));
+        if hold.is_some() {
+            let level = || {
+                health_through(&side).is_ok_and(|read| read.pending == Some(0) && read.leases == 0)
+            };
+            let came = comes_inside(Duration::from_secs(120), level);
+            say(format!(
+                "behind the start the document read no pending event and no held lease: {came}, \
+                 {} ms behind the unit's start; the document: {}",
+                now_ms() - again,
+                document_line(&side)
+            ));
+        }
+        wait_until(again + 20_000);
+        halt.store(true, Ordering::SeqCst);
+        let fed = sender.join().expect("the sender ends");
+        let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+        say(format!(
+            "the feed ended; at rest {rested}; the document: {}",
+            document_line(&side)
+        ));
+        let from = now_ms();
+        marks.push(("the last stop", from));
+        let took = unit.stop();
+        say(format!(
+            "the last stop by the manager at rest: the word returned in {took} ms; the unit {}; the \
+             health file {}; the files: {:?}",
+            state_of(&unit.show()),
+            health_of(root),
+            sizes_under(&data(root))
+        ));
+        std::thread::sleep(Duration::from_secs(3));
+        done.store(true, Ordering::SeqCst);
+        (fed, watcher.join().expect("the watch ends"), unit)
+    });
+    println!("{label}: the steps: {steps:#?}");
+    let mut causes: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+    for (at, cause) in &fed.refused {
+        let seen = causes.entry(cause.as_str()).or_insert((0, *at, *at));
+        *seen = (seen.0 + 1, seen.1.min(*at), seen.2.max(*at));
+    }
+    let causes: Vec<String> = causes
+        .iter()
+        .map(|(cause, (count, from, to))| {
+            format!(
+                "{cause}: {count} from {:.1} s to {:.1} s",
+                (*from as f64 - began as f64) / 1_000.0,
+                (*to as f64 - began as f64) / 1_000.0
+            )
+        })
+        .collect();
+    let waits = fed.taken.iter().zip(&fed.at);
+    let worst = waits.map(|(taken, due)| taken.saturating_sub(*due)).max();
+    println!(
+        "{label}: the sender: answered_202={} gave_up={} refused_tries={} by cause {causes:?}; the \
+         longest wait from a key's due time to its 202: {worst:?} ms",
+        fed.ids.len(),
+        fed.gave_up,
+        fed.refused.len()
+    );
+    phases_told(label, &looks, began, &marks, terms);
+    drop(unit);
+    let mut ids = fed.ids.clone();
+    if std::env::var_os("TOD_SCRATCH_HOLD").is_some() {
+        ids.push("serve-held".to_owned());
+    }
+    let rows = rows(root, &ids);
+    println!("{label}: rows {}", rows.line());
+    if std::env::var("TOD_SERVE_UNIT").is_ok_and(|kind| kind == "file") {
+        let name = format!("tod-walk-{}-serve.service", std::process::id());
+        let file = fs::read_to_string(side.dir.join(&name)).unwrap_or_default();
+        let unlinked = ctl(&["disable", "--runtime", &name]).0;
+        let reloaded = ctl(&["daemon-reload"]).0;
+        println!(
+            "{label}: the unit file, {} lines: {:?}; unlinked={unlinked} reloaded={reloaded}",
+            file.lines().count(),
+            file.lines().collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        (rows.whole(ids.len())
+            || (std::env::var_os("TOD_SERVE_ROOT").is_some()
+                && rows.faults.iter().all(|count| *count == 0)
+                && rows.events >= ids.len()))
+            && !fed.gave_up,
+        "{label}: the rows: {}",
+        rows.line()
+    );
+}
+
+fn core_line(pid: &str) -> String {
+    let (_, _, line) = timed_line(&format!("grep -i 'core file size' /proc/{pid}/limits 2>&1"));
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn end_told(unit: &Unit, pid: &str, dir: &Path) -> String {
+    let gone = comes_inside(Duration::from_secs(15), || {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+    std::thread::sleep(Duration::from_millis(2_500));
+    let ends = [
+        "Main process exited",
+        "Failed with result",
+        "timed out",
+        "Killing",
+    ];
+    let journal: Vec<String> = unit
+        .journal()
+        .iter()
+        .filter(|(_, said)| ends.iter().any(|end| said.contains(end)))
+        .map(|(_, said)| said.chars().take(140).collect())
+        .collect();
+    let list = format!("coredumpctl --no-pager --no-legend list {pid} 2>&1 | tail -1");
+    let (_, _, dumps) = timed_line(&list);
+    let (_, _, files) = timed_line(&format!("ls -A {} | tr '\\n' ' '", dir.display()));
+    format!(
+        "gone={gone} journal={journal:?} coredumpctl={dumps:?} the working directory: {files:?}"
+    )
+}
+
+fn process_reads(pid: &str, port: u16, root: &Path) -> Vec<String> {
+    let shown = root.display().to_string();
+    let reads = [
+        format!("grep -E '^(Name|State|Uid|Threads|VmRSS):' /proc/{pid}/status | tr '\\n\\t' '  '"),
+        format!(
+            "stat -c '%n %U %a' /proc/{pid} /proc/{pid}/fd /proc/{pid}/limits /proc/{pid}/status /proc/{pid}/environ | tr '\\n' ';'"
+        ),
+        format!("ls /proc/{pid}/fd | wc -l"),
+        format!("readlink /proc/{pid}/exe"),
+        format!("readlink /proc/{pid}/cwd"),
+        format!("head -c 40 /proc/{pid}/environ | tr '\\0' ' '"),
+        format!("cat /proc/{pid}/cmdline | tr '\\0' ' ' | cut -c1-60"),
+        format!("cat /proc/{pid}/io | head -1"),
+        format!("cut -d' ' -f1-3 /proc/{pid}/stat"),
+        format!("ss -ltnp | grep ':{port} '"),
+        format!("ss -ltn | grep ':{port} '"),
+        format!("lsof -p {pid} | wc -l"),
+        format!("lsof +D {shown}/var/tod | wc -l"),
+        format!("grep ' {pid} ' /proc/locks | head -4 | tr '\\n' ';'"),
+        format!("ps -o pid=,user=,stat=,comm= -p {pid}"),
+        format!(
+            "for p in $(cat /sys/fs/cgroup$(cut -d: -f3 /proc/{pid}/cgroup)/cgroup.procs); do \
+             ps -o pid=,ppid=,stat=,comm= -p $p; tr '\\0' ' ' < /proc/$p/cmdline | cut -c1-90; echo; \
+             grep -i 'core file size' /proc/$p/limits; stat -c '%U' /proc/$p/fd; done | tr '\\n' ';'"
+        ),
+        format!(
+            "strace -qq -p {pid} -e trace=none -o /dev/null & tracer=$!; sleep 1; kill $tracer; wait $tracer; echo tracer=$?"
+        ),
+    ];
+    let read = |line: &String| {
+        let (code, _, out) = timed_line(&format!("{{ {line}; }} 2>&1"));
+        let (line, out) = (
+            line.replace(&shown, "<root>"),
+            out.replace(&shown, "<root>"),
+        );
+        format!("`{line}`: {code:?} {out:?}")
+    };
+    reads.iter().map(read).collect()
+}
+
+fn posted_ids(side: &Side, stem: &str, count: usize, ids: &mut Vec<String>) -> usize {
+    let mut taken = 0;
+    for nth in 0..count {
+        let id = format!("{stem}{nth}");
+        let answered = side.call(&post("/v1/intake", &event(&id)));
+        if answered.is_ok_and(|(status, _)| status == 202) {
+            ids.push(id);
+            taken += 1;
+        }
+    }
+    taken
+}
+
+fn unlinked(name: &str) -> bool {
+    let unlinked = ctl(&["disable", "--runtime", name]).0;
+    let _ = ctl(&["daemon-reload"]);
+    unlinked
+}
+
+#[test]
+fn the_services_core_limit_under_each_unit_form_and_a_stop_past_the_stop_timeout() {
+    let label = "core";
+    if std::env::var_os("TOD_CORE_WALK").is_none() || !manager() {
+        return;
+    }
+    let named = std::env::var("TOD_CORE_ROWS");
+    let named = named.unwrap_or_else(|_| "plain,forms,suspended,stand".to_owned());
+    let wanted = |name: &str| named.split(',').any(|row| row == name);
+    let host = "cat /proc/sys/kernel/core_pattern /proc/sys/kernel/core_uses_pid \
+                /proc/sys/fs/suid_dumpable | tr '\\n' ';'";
+    let defaults = [
+        "show",
+        "-p",
+        "DefaultLimitCORE",
+        "-p",
+        "DefaultLimitCORESoft",
+        "-p",
+        "Version",
+    ];
+    println!(
+        "{label}: the host: {:?}; the manager: {:?}",
+        timed_line(host).2,
+        ctl(&defaults).1.lines().collect::<Vec<_>>()
+    );
+    if wanted("plain") {
+        let case = Case::new("core-plain");
+        for limit in ["infinity", "0", "1"] {
+            let name = format!("tod-walk-{}-plain-{limit}.service", std::process::id());
+            let mut command = Command::new("systemd-run");
+            command.args(["--user", "--quiet", "--no-block", "-p", "Type=exec"]);
+            command.arg(format!("--unit={name}"));
+            command.arg(format!("--working-directory={}", case.root().display()));
+            command.args(["-p", &format!("LimitCORE={limit}"), "/usr/bin/sleep", "300"]);
+            made(command, &name);
+            let unit = Unit { name, plan: None };
+            let pid_of = || unit.show().get("MainPID").cloned().unwrap_or_default();
+            let came = comes_inside(Duration::from_secs(10), || {
+                let pid = pid_of();
+                !pid.is_empty() && pid != "0"
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = pid_of();
+            let limits = core_line(&pid);
+            let number: u32 = pid.parse().unwrap_or(0);
+            let sent = number != 0 && support::signal(number, 6);
+            println!(
+                "{label}: plain LimitCORE={limit}: started={came} pid={pid} limits={limits:?} SIGABRT \
+                 sent={sent}; {}; the unit {}",
+                end_told(&unit, &pid, case.root()),
+                state_of(&unit.show())
+            );
+        }
+    }
+    let one_form = std::env::var_os("TOD_CORE_FORM").is_some();
+    let forms: &[&str] = match (wanted("forms"), one_form) {
+        (true, true) => &["1"],
+        (true, false) => &["1", "none", "0", "infinity"],
+        _ => &[],
+    };
+    for form in forms {
+        let (case, held) = (Case::new("core-root"), Case::new("core-side"));
+        let root = case.root();
+        let mut side = Side::new(held.root(), root);
+        side.port = free_port();
+        let side = side;
+        let mut served = Served::new(&side, 60);
+        served
+            .settings
+            .retain(|setting| !setting.starts_with("LimitCORE"));
+        if *form != "none" {
+            served.settings.push(format!("LimitCORE={form}"));
+        }
+        served.hint = format!("core-{form}");
+        let unit = served.file(root, &side);
+        let up = up_within(&unit, root, Duration::from_secs(60));
+        let pid = unit.show().get("MainPID").cloned().unwrap_or_default();
+        let (_, set) = ctl(&[
+            "show",
+            &unit.name,
+            "-p",
+            "LimitCORE,LimitCORESoft,TimeoutStopUSec,KillMode",
+        ]);
+        println!(
+            "{label}: form LimitCORE={form}: healthy {up:?} ms behind the start; pid={pid}; the manager \
+             holds {:?}; the limits file: {:?}",
+            set.lines().collect::<Vec<_>>(),
+            core_line(&pid)
+        );
+        for read in process_reads(&pid, side.port, root) {
+            println!("{label}: form LimitCORE={form}: as the service's user: {read}");
+        }
+        println!(
+            "{label}: form LimitCORE={form}: `tod status <data>` beside the service: {}",
+            binary(root, &["status"])
+        );
+        let mut ids = Vec::new();
+        posted_ids(&side, &format!("core-{form}-a"), 5, &mut ids);
+        let number: u32 = pid.parse().unwrap_or(0);
+        let from = now_ms();
+        let sent = number != 0 && support::signal(number, 6);
+        let told = end_told(&unit, &pid, root);
+        let up = up_within(&unit, root, Duration::from_secs(60)).map(|_| now_ms() - from);
+        println!(
+            "{label}: form LimitCORE={form}: SIGABRT to the main process sent={sent}; {told}; healthy \
+             again {up:?} ms behind the signal under pid {:?}; the limits file: {:?}; the unit {}",
+            unit.show().get("MainPID"),
+            core_line(&unit.show().get("MainPID").cloned().unwrap_or_default()),
+            state_of(&unit.show())
+        );
+        posted_ids(&side, &format!("core-{form}-b"), 3, &mut ids);
+        let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+        let took = unit.stop();
+        let state = state_of(&unit.show());
+        let name = unit.name.clone();
+        drop(unit);
+        let rows = rows(root, &ids);
+        println!(
+            "{label}: form LimitCORE={form}: at rest {rested}; the stop by the manager {took} ms; the \
+             unit {state}; answered_202={} rows {}; unlinked={}",
+            ids.len(),
+            rows.line(),
+            unlinked(&name)
+        );
+        assert!(
+            rows.whole(ids.len()),
+            "{label}: form {form}: the rows: {}",
+            rows.line()
+        );
+    }
+    if wanted("suspended") {
+        let (case, held) = (Case::new("core-root"), Case::new("core-side"));
+        let root = case.root();
+        let mut side = Side::new(held.root(), root);
+        side.port = free_port();
+        let side = side;
+        let mut served = Served::new(&side, 60);
+        served
+            .settings
+            .retain(|setting| !setting.starts_with("LimitCORE"));
+        served.settings.push("LimitCORE=1".to_owned());
+        served.hint = "core-suspended".to_owned();
+        let unit = served.file(root, &side);
+        let up = up_within(&unit, root, Duration::from_secs(60));
+        let pid = unit.show().get("MainPID").cloned().unwrap_or_default();
+        let mut ids = Vec::new();
+        posted_ids(&side, "core-suspended-", 3, &mut ids);
+        std::thread::sleep(Duration::from_secs(2));
+        let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+        let number: u32 = pid.parse().unwrap_or(0);
+        let suspended = number != 0 && support::signal(number, 19);
+        std::thread::sleep(Duration::from_secs(2));
+        let (_, _, stat) = timed_line(&format!("ps -o stat= -p {pid}"));
+        let before = format!(
+            "{}; the health file {}",
+            state_of(&unit.show()),
+            health_of(root)
+        );
+        let took = unit.stop();
+        println!(
+            "{label}: suspended: healthy {up:?} ms behind the start; at rest {rested}; SIGSTOP \
+             sent={suspended}; the process state {stat:?}; the unit {before}; the stop by the manager \
+             returned in {took} ms; {}; the unit {}; the health file {}",
+            end_told(&unit, &pid, root),
+            state_of(&unit.show()),
+            health_of(root)
+        );
+        let name = unit.name.clone();
+        drop(unit);
+        let rows = rows(root, &ids);
+        println!(
+            "{label}: suspended: answered_202={} rows {}; unlinked={}",
+            ids.len(),
+            rows.line(),
+            unlinked(&name)
+        );
+        assert!(
+            rows.whole(ids.len()),
+            "{label}: suspended: the rows: {}",
+            rows.line()
+        );
+    }
+    let hows: &[&str] = if wanted("step") {
+        &["unit", "hand"]
+    } else {
+        &[]
+    };
+    for how in hows {
+        let kept = std::env::var_os("TOD_CORE_KEPT").map(PathBuf::from);
+        let kept = kept.expect("the kept root of an earlier layout is named");
+        let (case, held) = (Case::new("core-root"), Case::new("core-side"));
+        let root = case.root();
+        let mut side = Side::new(held.root(), root);
+        side.port = free_port();
+        let side = side;
+        let by_reference = format!(
+            "cp -a --reflink=always {}/var {}/",
+            kept.display(),
+            root.display()
+        );
+        assert!(
+            shell(&by_reference),
+            "{label}: the kept root is copied by reference"
+        );
+        let store = data(root).join("records/store.db");
+        let layout = || timed_line(&format!("od -An -tu1 -j60 -N4 {}", store.display())).2;
+        let cached = || {
+            let line = format!("fincore --noheadings -o RES,SIZE {} 2>&1", store.display());
+            timed_line(&line).2
+        };
+        let mut served = Served::new(&side, 60);
+        served
+            .settings
+            .retain(|setting| !setting.starts_with("LimitCORE"));
+        served.settings.push("LimitCORE=1".to_owned());
+        served.hint = format!("core-step-{how}");
+        println!(
+            "{label}: step {how}: the copy's layout number ahead: {:?}; its store in the page cache: {:?}",
+            layout(),
+            cached()
+        );
+        let from = now_ms();
+        let (mut seen, mut last) = (Vec::new(), String::new());
+        if *how == "unit" {
+            let unit = served.file(root, &side);
+            wait_until(from + 2_000);
+            let pid = unit.show().get("MainPID").cloned().unwrap_or_default();
+            let ahead = format!(
+                "{}; the health file {}",
+                state_of(&unit.show()),
+                health_of(root)
+            );
+            let asked_at = now_ms();
+            let (asked, _) = ctl(&["stop", "--no-block", &unit.name]);
+            let mut gone_at = None;
+            for second in 0..90_u64 {
+                wait_until(asked_at + second * 1_000);
+                let alive = Path::new(&format!("/proc/{pid}")).exists();
+                let line = format!(
+                    "the unit {}; alive={alive}; the health file {}",
+                    state_of(&unit.show()),
+                    health_of(root)
+                );
+                if line != last {
+                    seen.push(format!("t={second} s: {line}"));
+                    last = line;
+                }
+                if !alive {
+                    let at = *gone_at.get_or_insert(now_ms() - asked_at);
+                    if now_ms() - asked_at > at + 3_000 {
+                        break;
+                    }
+                }
+            }
+            let ends_named = [
+                "Stopping",
+                "Main process exited",
+                "Failed with result",
+                "timed out",
+                "Killing",
+                "Stopped",
+            ];
+            let journal: Vec<String> = unit
+                .journal()
+                .iter()
+                .filter(|(_, said)| ends_named.iter().any(|end| said.contains(end)))
+                .map(|(at, said)| {
+                    format!(
+                        "{:.1} s: {}",
+                        (*at as f64 - asked_at as f64) / 1_000.0,
+                        said
+                    )
+                })
+                .map(|line: String| line.chars().take(150).collect())
+                .collect();
+            println!(
+                "{label}: step unit: 2 s behind the unit's start: pid={pid} the unit {ahead}; the stop \
+                 asked {asked}; the process gone {gone_at:?} ms behind the word; the looks: {seen:#?}; \
+                 the journal: {journal:#?}; the unit {}; the layout number behind it: {:?}; the store \
+                 in the page cache: {:?}; {}",
+                state_of(&unit.show()),
+                layout(),
+                cached(),
+                tails(&side, root, (0, 0))
+            );
+            let again = now_ms();
+            let (started, _) = ctl(&["start", &unit.name]);
+            let up = up_within(&unit, root, Duration::from_secs(240)).map(|_| now_ms() - again);
+            let mut ids = Vec::new();
+            let taken = posted_ids(&side, "step-unit-", 2, &mut ids);
+            std::thread::sleep(Duration::from_secs(2));
+            let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+            let document = document_line(&side);
+            let took = unit.stop();
+            let name = unit.name.clone();
+            drop(unit);
+            println!(
+                "{label}: step unit: the next start {started}: healthy {up:?} ms behind the word; the \
+                 layout number {:?}; two posts answered 202: {taken}; at rest {rested}; the document: \
+                 {document}; the stop {took} ms; unlinked={}",
+                layout(),
+                unlinked(&name)
+            );
+        } else {
+            let mut command = Command::new(&served.exec[0]);
+            command
+                .args(&served.exec[1..])
+                .current_dir(root)
+                .envs([
+                    ("TOD_TLS_KEY", KEY),
+                    ("TOD_TLS_CERT", CHAIN),
+                    ("TOD_FRONT_CERT", ANCHOR),
+                ])
+                .stdin(Stdio::null())
+                .stdout(file(&side, "out"))
+                .stderr(file(&side, "err"));
+            let mut child = command.spawn().expect("the start by hand runs");
+            wait_until(from + 2_000);
+            let ahead = health_of(root);
+            let sent_at = now_ms();
+            let sent = support::signal(child.id(), 2);
+            let mut status = None;
+            for second in 0..150_u64 {
+                wait_until(sent_at + second * 1_000);
+                let line = format!("the health file {}", health_of(root));
+                if line != last {
+                    seen.push(format!("t={second} s: {line}"));
+                    last = line;
+                }
+                if let Ok(Some(ended)) = child.try_wait() {
+                    status = Some(ended);
+                    break;
+                }
+            }
+            let ended_ms = now_ms() - sent_at;
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            println!(
+                "{label}: step hand: a start by hand; 2 s on the health file {ahead}; SIGINT sent={sent}; \
+                 the process ended {status:?}, {ended_ms} ms behind the signal; the looks: {seen:#?}; the \
+                 layout number behind it: {:?}; {}; `tod status <data>` then: {}",
+                layout(),
+                tails(&side, root, (0, 0)),
+                binary(root, &["status"])
+            );
+        }
+    }
+    let never_alone = std::env::var_os("TOD_CORE_NEVER").is_some();
+    let stands: &[&str] = match (wanted("stand"), never_alone) {
+        (true, true) => &["never"],
+        (true, false) => &["inside", "never"],
+        _ => &[],
+    };
+    for ends in stands {
+        let (case, held) = (Case::new("core-root"), Case::new("core-side"));
+        let root = case.root();
+        let mut side = Side::new(held.root(), root);
+        side.port = free_port();
+        let side = side;
+        let mark = side.dir.join("stand-mark");
+        let mut served = Served::new(&side, 60);
+        served
+            .settings
+            .retain(|setting| !setting.starts_with("LimitCORE"));
+        served.settings.push("LimitCORE=1".to_owned());
+        served
+            .settings
+            .push(format!("Environment=TOD_SCRATCH_STAND={}", mark.display()));
+        served.hint = format!("core-stand-{ends}");
+        let unit = served.file(root, &side);
+        let up = up_within(&unit, root, Duration::from_secs(60));
+        let pid = unit.show().get("MainPID").cloned().unwrap_or_default();
+        let mut ids = Vec::new();
+        posted_ids(&side, &format!("stand-{ends}-a"), 3, &mut ids);
+        std::thread::sleep(Duration::from_secs(2));
+        let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+        let laid = fs::write(&mark, "").is_ok();
+        posted_ids(&side, &format!("stand-{ends}-held"), 1, &mut ids);
+        std::thread::sleep(Duration::from_millis(1_500));
+        println!(
+            "{label}: stand {ends}: healthy {up:?} ms behind the start; pid={pid}; at rest {rested}; \
+             the mark laid {laid} and one arrival behind it; 1.5 s on: the unit {}; the health file \
+             {}; the document: {}",
+            state_of(&unit.show()),
+            health_of(root),
+            document_line(&side)
+        );
+        let from = now_ms();
+        let (asked, _) = ctl(&["stop", "--no-block", &unit.name]);
+        let (mut seen, mut last, mut gone_at) = (Vec::new(), String::new(), None);
+        let mut waited = 0;
+        for second in 0..80_u64 {
+            wait_until(from + second * 1_000);
+            if second == 30 {
+                let procs = format!(
+                    "for p in $(cat /sys/fs/cgroup$(cut -d: -f3 /proc/{pid}/cgroup)/cgroup.procs); do \
+                     ps -o pid=,ppid=,stat=,lstart=,comm= -p $p; tr '\\0' ' ' < /proc/$p/cmdline | \
+                     cut -c1-70; echo; done | tr '\\n' ';'"
+                );
+                seen.push(format!(
+                    "t=30 s: the unit's processes: {}",
+                    timed_line(&procs).2
+                ));
+            }
+            if *ends == "inside" && second == 20 {
+                let taken = fs::remove_file(&mark).is_ok();
+                seen.push(format!("t={second} s: the mark taken away: {taken}"));
+            }
+            let alive = Path::new(&format!("/proc/{pid}")).exists();
+            let state = state_of(&unit.show());
+            let taken = if alive {
+                posted_ids(&side, &format!("stand-{ends}-w{second}-"), 1, &mut ids)
+            } else {
+                0
+            };
+            waited += taken;
+            let line = format!(
+                "the unit {state}; alive={alive}; the health file {}; a post answered 202: {}",
+                health_of(root),
+                taken == 1
+            );
+            if line != last {
+                seen.push(format!("t={second} s: {line}"));
+                last = line;
+            }
+            if !alive {
+                let at = *gone_at.get_or_insert(now_ms() - from);
+                if now_ms() - from > at + 3_000 {
+                    break;
+                }
+            }
+        }
+        let ends_named = [
+            "Stopping",
+            "Main process exited",
+            "Failed with result",
+            "timed out",
+            "Killing",
+            "Stopped",
+            "Deactivated",
+        ];
+        let journal: Vec<String> = unit
+            .journal()
+            .iter()
+            .filter(|(at, said)| {
+                *at + 1_000 >= from && ends_named.iter().any(|end| said.contains(end))
+            })
+            .map(|(at, said)| format!("{:.1} s: {}", (*at as f64 - from as f64) / 1_000.0, said))
+            .map(|line: String| line.chars().take(150).collect())
+            .collect();
+        let (_, _, dumps) = timed_line(&format!(
+            "coredumpctl --no-pager --no-legend list {pid} 2>&1 | tail -1"
+        ));
+        let at_end = state_of(&unit.show());
+        std::thread::sleep(Duration::from_secs(9));
+        println!(
+            "{label}: stand {ends}: the unit at the loop's end {at_end}; 9 s on, with no word said: {}",
+            state_of(&unit.show())
+        );
+        println!(
+            "{label}: stand {ends}: the stop asked {asked}; the process gone {gone_at:?} ms behind the \
+             word; posts answered 202 while the stop waited: {waited}; the looks: {seen:#?}; the \
+             journal: {journal:#?}; coredumpctl={dumps:?}; the unit {}; the files: {:?}",
+            state_of(&unit.show()),
+            sizes_under(&data(root))
+        );
+        let _ = fs::remove_file(&mark);
+        let again = now_ms();
+        let (started, _) = ctl(&["start", &unit.name]);
+        let up = up_within(&unit, root, Duration::from_secs(60));
+        let level =
+            || health_through(&side).is_ok_and(|read| read.pending == Some(0) && read.leases == 0);
+        let came = comes_inside(Duration::from_secs(120), level);
+        let level_ms = now_ms() - again;
+        posted_ids(&side, &format!("stand-{ends}-b"), 2, &mut ids);
+        let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+        let document = document_line(&side);
+        let took = unit.stop();
+        let state = state_of(&unit.show());
+        let name = unit.name.clone();
+        drop(unit);
+        let rows = rows(root, &ids);
+        println!(
+            "{label}: stand {ends}: the next start {started}: healthy {up:?} ms behind the word; no \
+             pending event and no held lease {came}, {level_ms} ms behind the word; at rest {rested}; \
+             the document: {document}; the last stop {took} ms; the unit {state}; answered_202={} \
+             rows {}; unlinked={}",
+            ids.len(),
+            rows.line(),
+            unlinked(&name)
+        );
+        assert!(
+            rows.whole(ids.len()),
+            "{label}: stand {ends}: the rows: {}",
+            rows.line()
+        );
     }
 }
 
