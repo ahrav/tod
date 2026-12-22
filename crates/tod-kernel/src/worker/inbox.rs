@@ -1,16 +1,22 @@
+use std::collections::BTreeMap;
+
 use tod_core::ports::record_store::{
     DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskState,
+    Timestamp, Wait,
 };
 use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
-use super::{READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
+use super::{NOTED_WAITS, READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
 use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
-use KernelError::{Contended, NotCorrelated, NotFound, PayloadMissing, Unavailable, WrongTask};
+use KernelError::{
+    Contended, NotCorrelated, NotFound, PayloadMissing, SourceUnreadable, TooLarge, Unavailable,
+    WrongTask,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ahead {
@@ -32,12 +38,14 @@ impl Worker {
     /// `take_chunks` attempts one chunk per source paired with a `Some` slot. `Ok(true)` keeps the slot open for
     /// another chunk; every other result clears it. `take_chunks` adds each chunk's stored event count to
     /// `done.stored` and returns the total count of stored events and duplicates across attempted chunks.
-    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
+    pub(super) fn take_chunks(&mut self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
         let mut consumed = 0;
         for ((source, _), slot) in self.sources.iter().zip(open) {
             let Some(taking) = slot else { continue };
             let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
-            if taking.take(&self.kernel, source, &mut intake) != Ok(true) {
+            let taken = taking.take(&self.kernel, source, &mut intake);
+            keep_reached(&mut self.reached, source, &taken, &intake);
+            if taken != Ok(true) {
                 *slot = None;
             }
             done.stored += intake.stored.len();
@@ -60,7 +68,8 @@ impl Worker {
         while let Some((source, scan)) = self.sources.get_mut(at) {
             if ahead == Ahead::Intake && pages == 0 {
                 let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
-                let _ = self.kernel.intake_into(source, page.get(), &mut intake);
+                let taken = self.kernel.intake_into(source, page.get(), &mut intake);
+                keep_reached(&mut self.reached, source, &taken, &intake);
                 done.stored += intake.stored.len();
             }
             let store = &self.kernel.ports.record_store;
@@ -156,6 +165,9 @@ impl Worker {
         Ok(())
     }
 
+    /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
+    /// `reached` has reached or passed the position that `reached_note` noted for the wait. See
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`.
     fn settle_due_page(
         &mut self,
         deferred: &[Event],
@@ -166,6 +178,7 @@ impl Worker {
         let index = DueIndex::OpenWaitDeadline;
         let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
+        let mut asked = None;
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
@@ -189,8 +202,12 @@ impl Worker {
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
                         );
-                        if unmatched && !skip {
-                            let _ = settle(&self.kernel, id, Settlement::Timeout, done);
+                        if unmatched
+                            && !skip
+                            && self.reached_note(id, &mut asked)
+                            && settle(&self.kernel, id, Settlement::Timeout, done).is_ok()
+                        {
+                            self.noted.remove(&id);
                         }
                     }
                     _ => {}
@@ -203,6 +220,44 @@ impl Worker {
             self.completion_after = None;
         }
         Ok(())
+    }
+
+    /// Given `Ok` in `asked`, `reached_note` returns `true` exactly when `reached[source] >= note[source]` for every
+    /// source in both maps. If `noted` lacks `id`, `reached_note` stores a copy of `lasts` under `id` before comparing
+    /// positions.
+    fn reached_note(&mut self, id: CorrelationId, asked: &mut Option<Lasts>) -> bool {
+        let Ok(lasts) = asked.get_or_insert_with(|| self.last_positions()) else {
+            return false;
+        };
+        if self.noted.len() == NOTED_WAITS && !self.noted.contains_key(&id) {
+            self.noted.clear();
+        }
+        let note = self.noted.entry(id).or_insert_with(|| lasts.clone());
+        note.iter()
+            .all(|(source, last)| self.reached.get(source).is_none_or(|at| at >= last))
+    }
+
+    /// `last_positions` queries every key in `reached` even if a query fails. It returns the first error in `SourceId`
+    /// order.
+    fn last_positions(&self) -> Lasts {
+        let ask = |source: &SourceId| Ok((source.clone(), self.kernel.last_position(source)?));
+        let answers: Vec<_> = self.reached.keys().map(ask).collect();
+        answers.into_iter().collect()
+    }
+}
+
+type Lasts = Result<BTreeMap<SourceId, Position>, KernelError>;
+
+fn keep_reached<T>(
+    reached: &mut BTreeMap<SourceId, Position>,
+    source: &SourceId,
+    taken: &Result<T, KernelError>,
+    intake: &IntakeOutcome,
+) {
+    if matches!(taken, Err(SourceUnreadable | TooLarge)) {
+        reached.remove(source);
+    } else {
+        reached.insert(source.clone(), intake.position);
     }
 }
 
