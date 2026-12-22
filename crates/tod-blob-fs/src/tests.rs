@@ -11916,7 +11916,7 @@ mod first_use {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn beside_a_log_just_past_two_pieces_the_second_write_reads_each_piece_once() {
+        fn beside_a_log_just_past_two_pieces_the_second_write_reads_each_piece_twice() {
             const PIECE: u64 = 1 << 20;
             const FRAME: u64 = 1_024 + 24;
             fn read_calls() -> u64 {
@@ -11931,7 +11931,7 @@ mod first_use {
                     .expect("the thread's count of read calls")
             }
             let peer = peer(
-                "beside_a_log_just_past_two_pieces_read_once",
+                "beside_a_log_just_past_two_pieces_read_twice",
                 1550,
                 Durability::Full,
             );
