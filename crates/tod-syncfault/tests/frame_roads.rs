@@ -257,3 +257,60 @@ fn a_laid_log_keeps_the_sum_the_first_use_step_computes() {
         "the laid log: {laid}"
     );
 }
+
+/// Behind a restart of a compartment's log by the store's own threshold pass, a commit's first frame holds
+/// page 1 at a place where the earlier generation's commit began with page 1, and a 512-byte sector that ends
+/// inside that page's fixed first bytes differs from its earlier bytes at the frame's bytes 8 to 23 alone.
+#[test]
+fn a_restarted_blob_log_holds_a_sector_equal_to_its_earlier_bytes_outside_bytes_8_to_23() {
+    let case = Case::new();
+    let (world, log, dump) = (case.world(), case.dir.join("log"), case.dir.join("dump"));
+    fs::create_dir(&dump).expect("make the directory of the kept bytes");
+    let mut places = case.plain();
+    places
+        .env("PASS_DUMP", &dump)
+        .args(["pass", "places", "blobs"]);
+    let counts = last_line(places.arg(&world).arg(&log).arg("600"));
+    let count = |name: &str| {
+        let field = counts
+            .split('\t')
+            .find_map(|field| field.strip_prefix(name));
+        let field = field.unwrap_or_else(|| panic!("{name} in {counts}"));
+        field.parse::<usize>().expect("a count")
+    };
+    assert_eq!(count("puts="), 600, "{counts}");
+    assert!(count("generations=") >= 2, "the log starts anew: {counts}");
+    let said = fs::read_to_string(&log).expect("read the workload's log");
+    let sectors: Vec<(String, usize)> = said
+        .lines()
+        .filter_map(|line| line.strip_prefix("S\t")?.split_once('\t'))
+        .map(|(put, at)| (put.to_owned(), at.parse().expect("a sector's offset")))
+        .collect();
+    assert_eq!(count("sectors equal="), sectors.len(), "{counts}");
+    assert!(!sectors.is_empty(), "one such sector or more: {counts}");
+    for (put, at) in sectors {
+        let before = fs::read(dump.join(format!("before-{put}.wal"))).expect("the earlier bytes");
+        let after = fs::read(dump.join(format!("after-{put}.wal"))).expect("the later bytes");
+        let frame = 24 + big(&after, 8);
+        let differ: Vec<usize> = (at..at + 512)
+            .filter(|&byte| before[byte] != after[byte])
+            .collect();
+        assert!(!differ.is_empty(), "the put changed the sector at {at}");
+        let words = |byte: &usize| (8..24).contains(&((byte - 32) % frame));
+        assert!(
+            differ.iter().all(words),
+            "the sector at {at} differs at bytes 8 to 23 of a frame alone: {differ:?}"
+        );
+        let header = 32 + (differ[0] - 32) / frame * frame;
+        assert_eq!(
+            (big(&after, header), big(&after, header + 4)),
+            (1, 0),
+            "the frame holds page 1 and no commit mark"
+        );
+        assert_ne!(
+            before[header + 8..header + 16],
+            after[16..24],
+            "the earlier frame at that place holds other salts than the log's header"
+        );
+    }
+}
