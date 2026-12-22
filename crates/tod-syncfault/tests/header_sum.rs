@@ -252,7 +252,6 @@ impl Drop for Case {
 }
 
 struct Row {
-    event: String,
     whole: bool,
     flipped: bool,
     durable: bool,
@@ -335,7 +334,6 @@ fn rows(store: &str, fault: Fault) -> Vec<Row> {
         let durable = durable.ends_with(" absent=0");
         let refused = said.contains("compare the log with the engine's index");
         found.push(Row {
-            event,
             whole,
             flipped,
             durable,
