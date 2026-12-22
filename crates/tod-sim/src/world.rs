@@ -12,9 +12,9 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, Origin, Position,
-    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, Timestamp, WorkerId,
+    DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
+    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -53,6 +53,8 @@ pub struct Judged {
 
 pub struct Filled {
     pub kernel: Kernel,
+    /// `ports` exposes the handles the slot's kernel uses.
+    pub ports: Ports,
     /// The slot's wrapped record store, the one its kernel commits through, for a host's own commit.
     pub store: Arc<dyn RecordStore>,
     pub gate: Arc<Gate>,
@@ -326,6 +328,47 @@ impl World {
         }
     }
 
+    pub(crate) fn pending_events(&self, source: &SourceId) -> Vec<Event> {
+        let rows = stored(self.host.record_store().scan(RecordKind::Event));
+        let events = rows.into_iter().filter_map(|row| match row.into_record() {
+            Record::Event(event) => Some(event),
+            _ => None,
+        });
+        let pending = events.filter(|event| {
+            event.status == EventStatus::Pending && event.delivery_id.source() == source
+        });
+        pending.collect()
+    }
+
+    /// `sweeps` returns 0 when `needs_pump(source)` is false, no `Open` wait has a deadline at or before the
+    /// store's time, and no pending event of `source` matches. An event matches if both its correlation id and
+    /// its task are `None`, or if its correlation id's wait is `Open`. Otherwise `sweeps` returns twice the
+    /// sum `ceil(pending / p) + floor(due / p) + 1`, where `p = page.max(1)`, `pending` counts all pending
+    /// events for `source`, and `due` counts all `Open` waits with deadlines at or before store time.
+    pub(crate) fn sweeps(&self, source: &SourceId, page: usize) -> usize {
+        let now = self.store_time();
+        let waits = stored(self.host.record_store().scan(RecordKind::Wait));
+        let open = waits.into_iter().filter_map(|row| match row.into_record() {
+            Record::Wait(wait) if wait.state == WaitState::Open => {
+                Some((wait.correlation_id, wait.deadline))
+            }
+            _ => None,
+        });
+        let open: BTreeMap<_, _> = open.collect();
+        let due = open.values().filter(|deadline| **deadline <= now).count();
+        let pending = self.pending_events(source);
+        let acts = |event: &&Event| match event.correlation_id {
+            None => event.task.is_none(),
+            Some(id) => open.contains_key(&id),
+        };
+        let matching = pending.iter().filter(acts).count();
+        if matching == 0 && due == 0 && !self.needs_pump(source) {
+            return 0;
+        }
+        let page = page.max(1);
+        (pending.len().div_ceil(page) + due / page + 1) * 2
+    }
+
     pub(crate) fn unique_event(&self, delivery: &DeliveryId) -> Option<Event> {
         let entry = IndexEntry::Delivery(delivery.clone());
         let two = PageLimit::new(2).expect("two fits in one page");
@@ -407,6 +450,12 @@ impl World {
             .map_or(0, Vec::len)
     }
 
+    pub(crate) fn pushed_key(&self, id: &DeliveryId) -> bool {
+        let pushes = hold(&self.pushes, "the world's pushes");
+        let log = pushes.get(id.source());
+        log.is_some_and(|log| log.contains(id.key()))
+    }
+
     pub(crate) fn needs_pump(&self, source: &SourceId) -> bool {
         let position = match self.read(&Key::SourceCursor(source.clone())) {
             Some(Record::SourceCursor(cursor)) if cursor.last_failure.is_some() => return true,
@@ -454,9 +503,10 @@ impl World {
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let (ports, gate, worker) = self.wire(slot, offset, engine);
         let store = Arc::clone(&ports.record_store);
-        let kernel = Kernel::new(ports, worker);
+        let kernel = Kernel::new(ports.clone(), worker);
         Filled {
             kernel,
+            ports,
             store,
             gate,
             worker,

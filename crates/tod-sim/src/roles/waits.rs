@@ -98,7 +98,7 @@ fn has_waits(host: &Host) -> bool {
 }
 
 pub(crate) fn settle(host: &mut Host, ctx: &mut SlotContext) -> Result<Did, Failure> {
-    if !has_waits(host) {
+    if host.plan.worker || !has_waits(host) {
         return Ok(Did::Idle);
     }
     let snapshot = ctx.world().snapshot();
@@ -374,6 +374,7 @@ mod tests {
             findings: 0,
             expected: ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]),
             ahead: false,
+            worker: false,
         });
         (rig, slot, plan, task)
     }

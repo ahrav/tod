@@ -29,6 +29,7 @@ const CASE: &str = "engine::tests::case";
 
 mod caps;
 mod oracle_regressions;
+mod passes;
 mod progress;
 mod source_text;
 mod waves;

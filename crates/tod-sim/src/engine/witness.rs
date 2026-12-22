@@ -42,6 +42,10 @@ pub const STORE_REFUSED: &str = "authority.store_refused";
 pub const STEP_REFUSED: &str = "authority.step_refused";
 pub const FINISH_COUNTED: &str = "finish.counted";
 pub const FINISH_FULL: &str = "finish.full";
+pub const DUE: &str = "due.answer_unread";
+pub const DUE_TIMED_OUT: &str = "due.timed_out";
+pub const DUE_FAILED_READ: &str = "due.timed_out_behind_a_failed_read";
+pub const DUE_REFUSED_HEAD: &str = "due.timed_out_behind_a_refused_head";
 pub const EPISODE_3: &str = "episode3";
 /// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
 /// destination.
