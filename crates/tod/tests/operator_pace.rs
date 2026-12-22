@@ -14437,6 +14437,7 @@ struct Pair {
     step: Option<Step>,
     plain_us: u128,
     page_step: Option<Step>,
+    prefix: bool,
 }
 
 /// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
@@ -14763,12 +14764,17 @@ fn pair_plain(main: &Path, under: &Path) -> Pair {
         (u64::from(number) <= pair.main_pages && file.read_exact_at(&mut held, at).is_ok())
             .then(|| held.clone())
     };
+    let (mut shaped, mut gap) = (true, false);
     for (number, at) in &last {
         if let Some(laid) = reads(*number) {
+            let same = laid[..] == log[*at..*at + size];
             pair.met += 1;
-            pair.same += usize::from(laid[..] == log[*at..*at + size]);
+            pair.same += usize::from(same);
+            shaped &= !(same && gap);
+            gap |= !same;
         }
     }
+    pair.prefix = shaped;
     let frame = 24 + size;
     let now_salt = big_word(&log, 16);
     let mut images: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -14868,7 +14874,7 @@ impl Pair {
         format!(
             "{}: page={} main_pages={} head_pages={} counter={} log_bytes={} frames={} commits={} \
              last_pages={} logged_pages={} counters_of_page_1={:?} past_the_end_absent={} \
-             in_main={} laid_as_the_last_copy={} index_copied={:?} not_as_copied={} \
+             in_main={} laid_as_the_last_copy={} laid_in_page_order={} index_copied={:?} not_as_copied={} \
              tail_frames={} tail_pages_in_main={} tail_pages_as_neither={} step_read={:?} \
              page_step_read={:?} plain_read_us={} state={} => \
              size={size} cover={cover} counter={counter} index={index} tail={tail} step={step} \
@@ -14887,6 +14893,7 @@ impl Pair {
             self.missing,
             self.met,
             self.same,
+            self.prefix,
             self.copied,
             self.unlaid,
             self.tail_frames,
@@ -15071,7 +15078,11 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     if step.ended.is_some() || step.behind > 0 {
                         let cause = step.ended.as_deref().unwrap_or("rows behind the main file");
                         *no_verdict
-                            .entry(format!("{kind} {} {cause}", pair.state()))
+                            .entry(format!(
+                                "{kind} {} {cause} in_page_order={}",
+                                pair.state(),
+                                pair.prefix
+                            ))
                             .or_default() += 1;
                         no_verdict_pairs.push(format!(
                             "stop {nth} {kind} at {ran} ms: state={} frames={} commits={} \
@@ -15089,7 +15100,11 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                         ));
                     } else {
                         *verdict_states
-                            .entry(format!("{kind} {}", pair.state()))
+                            .entry(format!(
+                                "{kind} {} in_page_order={}",
+                                pair.state(),
+                                pair.prefix
+                            ))
                             .or_default() += 1;
                     }
                 }
