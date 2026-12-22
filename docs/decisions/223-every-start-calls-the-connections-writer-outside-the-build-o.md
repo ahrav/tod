@@ -1,0 +1,69 @@
+# Every start calls the connections writer, outside the build of data
+Area: Service
+
+Every start of the service calls `tod::connections::store_admitted` once, with the two admitted connections `INTAKE`
+and `TRACKER` as their constants stand, under the scope of the source `intake`. The call stands in `serve::wire`,
+behind the check of the registration and ahead of the client's home, the three reads of referenced values, the bind
+and the first `healthy`. This answers question Q14 of issue #189's specification, on where the host calls the writer
+and under which scope.
+
+The call stands outside the build of `data`. The build runs once, at a first start, and a kill between its rename and
+the call leaves a root with no connection record. The next start's call completes that root. A start over a root that
+holds both records reads two keys and commits nothing. `serve::wire::registered_in` answers the scope's id, which the
+call takes, so no start reads the registration again for it.
+
+An error of the writer ends the start `unhealthy` with the reason `connections` at status 1. The line is
+
+    tod serve: connections: <the data directory>: <the writer's error>: <the port's error>
+
+and it stands beside the table of `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`. After an
+error of the blob store's put, `192-a-writer-stores-the-two-connections-and-their-manifests.md` binds the caller to one
+of three arms. The service ends and drops every handle. The arm itself, such as the copy of a root behind a failed
+sync, is the act of the operator who reads the line, and a unit that restarts the service starts again before that
+act.
+
+## The stored connection is compared with nothing
+
+The writer decides by the presence of a key. That file says that the comparison of a stored connection with the listed
+value comes "with the first host binary that calls the writer on a store it did not create", which is this one. This
+ticket leaves the comparison out. No release has changed a constant of `INTAKE` or `TRACKER`, so a record that the
+writer stored holds the listed text. The first change that edits one of those constants brings the comparison, with the
+rule for a store that holds the earlier value.
+
+## The cases
+
+In `crates/tod/tests/deploy_contract.rs`:
+
+- `a_start_over_a_root_with_no_connection_stores_both_and_a_second_start_changes_neither`: the case calls the set-up
+  alone, reads no connection record, and starts the entry. Both records read whole, `Admitted` under the compartment of
+  the registered scope, with their manifests. A second start leaves each version and each field.
+- `a_refused_commit_of_the_writer_ends_the_start_unhealthy_with_connections_at_status_1`: a child runs the entry over
+  such a root. Its store clock, which the writer reads between its puts and its commit, commits a connection under the
+  key `intake` through a second handle, so the writer's commit meets a conflict. The health file is written twice,
+  `starting` and `unhealthy` with `connections`. The status is 1, the line stands whole on standard error, no start line
+  is printed and no reference is read. The next start keeps the planted record and stores `tracker` alone.
+
+The ticket names wrapped store handles for the second case. The start holds its stores by their concrete types from the
+open to the loop's fault check, so a wrapped handle would reach a function of its own and leave the start's own path
+unread. The case refuses the commit of the store that the start opened.
+
+Four landed cases plant their damage by a narrower statement, since the compartment now holds two manifests beside the
+blob of no bytes and an event's payload. Two landed counts of stored rows gain the two connection records.
+
+## The texts this ends or narrows
+
+Each quoted text keeps its bytes where it stands.
+
+- `192-a-writer-stores-the-two-connections-and-their-manifests.md`: "Nothing calls the function yet. Where the host
+  calls the writer, and under which scope, is question Q14 of the specification, decided with the first deployment's
+  ticket." The start calls it, as above.
+- The same file: "The comparison of a stored connection with the listed value, and the error it returns, come with the
+  first host binary that calls the writer on a store it did not create." It comes with the first change of a listed
+  constant.
+- `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "the start reads the registration on every start and
+  writes nothing". The check of the registration writes nothing. The start then stores each absent connection.
+- `218-a-start-reads-its-three-references-between-the-open-of-data.md`: "The order of a start: `starting`; the set-up and
+  the open of `data`; the client's home". The writer's call stands between the open of `data` and the client's home.
+- `205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md`: "the first deployment's ticket owes it beside its
+  call of the connections writer of #189". The set-up's registration already puts the blob of no bytes in the
+  compartment of the scope of `intake`, which is the compartment of both connections, so the call adds no put of it.

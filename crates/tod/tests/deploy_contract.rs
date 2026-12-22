@@ -2,6 +2,7 @@
 mod support;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -23,6 +24,11 @@ fn child() {
     };
     let dir = std::env::current_dir().expect("the child's working directory");
     let (references, client) = support::given();
+    if role == "conflict" {
+        let host = every_start_calls_the_connections_writer::conflicting(&dir);
+        let status = tod::serve::entry(words, &dir, host, references, &client);
+        std::process::exit(i32::from(status));
+    }
     let mut host = Host::system().expect("the host's own values");
     match role.as_str() {
         "busy" => {
@@ -214,5 +220,188 @@ mod the_stop_signal {
             assert_eq!(answers.recv_timeout(support::DEADLINE), Ok(Woke::Again));
         }
         waiting.join().expect("each wait ends");
+    }
+}
+
+mod every_start_calls_the_connections_writer {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    use tod::connections::{INTAKE, TRACKER};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::clock::InMemoryClock;
+    use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::record_store::{
+        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
+    use tod_core::records::{
+        CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName, ConnectorVersion,
+        ContentHash, ScopeId, Timestamp,
+    };
+
+    pub fn built(case: &Case) -> Layout {
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        let ids = InMemoryClock::new(Timestamp::from_millis(START));
+        let opened = tod::serve::setup::set_up(
+            &layout,
+            &clock.host(),
+            &BTreeSet::new(),
+            (&ids, &InMemoryEntropy::new(223)),
+            &support::no_stops(),
+            support::fns(),
+        );
+        let records = opened.expect("the set-up builds").records;
+        assert_eq!(stored(&*records), [], "the set-up stores no connection");
+        layout
+    }
+
+    pub fn stored(records: &dyn RecordStore) -> Vec<Versioned> {
+        records.scan(RecordKind::Connection).expect("a scan")
+    }
+
+    pub fn connection(
+        scope: ScopeId,
+        (id, connector, manifest): (&str, &str, &str),
+        state: ConnectionState,
+        at: u64,
+    ) -> Connection {
+        let mut connection = Connection::new(
+            ConnectionId::new(id).expect("an id"),
+            ConnectorName::new(connector).expect("a connector"),
+            ConnectorVersion::new("1").expect("a version"),
+            ContentHash::of(manifest.as_bytes()),
+            scope,
+            CompartmentId::of(scope),
+            Timestamp::from_millis(at),
+        );
+        connection.state = state;
+        connection
+    }
+
+    #[test]
+    fn a_start_over_a_root_with_no_connection_stores_both_and_a_second_start_changes_neither() {
+        let case = Case::new("deploy-connections");
+        let layout = built(&case);
+        let clock = StoreClock::at(START + 7);
+        end(&case, &clock, &[]);
+        let opened = tod::stores::open_on(layout.data(), clock.host()).expect("the stores open");
+        let scope = support::registered(&opened.records);
+        let first = stored(&opened.records);
+        let rows = [
+            ("intake", "intake-spool", INTAKE.manifest),
+            ("tracker", "tracker", TRACKER.manifest),
+        ];
+        let expected = rows.map(|row| {
+            let row = connection(scope, row, ConnectionState::Admitted, START + 7);
+            Record::Connection(row)
+        });
+        let records: Vec<Record> = first.iter().map(|row| row.record().clone()).collect();
+        assert_eq!(records, expected);
+        for (_, _, manifest) in rows {
+            let hash = ContentHash::of(manifest.as_bytes());
+            let read = opened.blobs.get(CompartmentId::of(scope), &hash);
+            let read = read.expect("a read").expect("the manifest");
+            assert_eq!(read, manifest.as_bytes());
+        }
+        drop(opened);
+        clock.advance(1_000);
+        end(&case, &clock, &[]);
+        let records = support::open_records(&layout, &clock);
+        assert_eq!(
+            stored(&records),
+            first,
+            "each version and each field stands"
+        );
+        drop(records);
+        case.finish();
+    }
+
+    fn payloads(layout: &Layout) -> i64 {
+        let mut files = Vec::new();
+        support::files_under(&layout.data().join("blobs"), &mut files);
+        let file = files.into_iter().find(|file| {
+            let name = file.file_name().expect("a name");
+            tod_blob_fs::is_compartment_file(name)
+        });
+        let connection = rusqlite::Connection::open(file.expect("the compartment"));
+        let connection = connection.expect("a connection of the case");
+        let count = connection.query_row("SELECT count(*) FROM blob", [], |row| row.get(0));
+        count.expect("the payloads count")
+    }
+
+    fn planted(scope: ScopeId) -> Record {
+        let row = ("intake", "intake-spool", "planted");
+        Record::Connection(connection(scope, row, ConnectionState::Revoked, START))
+    }
+
+    pub fn conflicting(dir: &Path) -> Host {
+        let layout = Layout::new(dir).expect("the case root resolves");
+        let clock = StoreClock::at(START);
+        let stops = support::stops(|stop| {
+            if let Stop::Written(status) = stop {
+                println!("@written {status:?}");
+            }
+        });
+        let mut host = support::host(&clock, support::done_at_first_wait(), stops);
+        let (read, done) = (clock.host(), AtomicBool::new(false));
+        host.store_clock = Arc::new(move || {
+            if payloads(&layout) == 3 && !done.swap(true, Ordering::SeqCst) {
+                let records = support::open_records(&layout, &clock);
+                let planted = planted(support::registered(&records));
+                let commit = records.commit(Transaction::new().put(planted, Expect::Absent));
+                commit.expect("the planted connection");
+                println!("@planted");
+            }
+            read()
+        });
+        host
+    }
+
+    #[test]
+    fn a_refused_commit_of_the_writer_ends_the_start_unhealthy_with_connections_at_status_1() {
+        let case = Case::new("deploy-connections-refused");
+        let layout = built(&case);
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = support::rerun("child", "conflict", case.root(), &LINE);
+        support::give(&mut command, &stand_in, &support::references());
+        let ran = support::ran_with(command, "conflict", "");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let marks = out.lines().filter_map(|line| line.split_once('@'));
+        let marks: Vec<&str> = marks.map(|(_, mark)| mark).collect();
+        let marked = [
+            "written Starting",
+            "planted",
+            "written Unhealthy(Connections)",
+        ];
+        assert_eq!(marks, marked, "each version of the health file");
+        assert!(!out.contains(tod::serve::STARTED), "no start line: {out}");
+        let key = planted(support::registered(&support::open_records(
+            &layout,
+            &StoreClock::at(START),
+        )))
+        .key();
+        let found = "the record store's commit of the connections returned an error";
+        let line = format!(
+            "tod serve: connections: {}: {found}: conflict on {key:?}\n",
+            layout.data().display()
+        );
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+        assert_eq!(support::status(&layout), support::unhealthy("connections"));
+        assert_eq!(stand_in.order(), [""; 0], "no reference is read");
+        let clock = StoreClock::at(START + 7);
+        end(&case, &clock, &[]);
+        let records = support::open_records(&layout, &clock);
+        let scope = support::registered(&records);
+        let tracker = ("tracker", "tracker", TRACKER.manifest);
+        let tracker = connection(scope, tracker, ConnectionState::Admitted, START + 7);
+        let rows = support::rows(&records, RecordKind::Connection);
+        assert_eq!(
+            rows,
+            [planted(scope), Record::Connection(tracker)],
+            "the next start stores the absent one alone"
+        );
+        drop(records);
+        case.finish();
     }
 }

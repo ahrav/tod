@@ -159,10 +159,11 @@ fn recovered(case: &Case, clock: &StoreClock) {
         RecordKind::Subject,
         RecordKind::Link,
         RecordKind::Claim,
-        RecordKind::Connection,
     ] {
         assert_eq!(support::rows(&records, kind).len(), 0, "{kind:?}");
     }
+    let connections = support::rows(&records, RecordKind::Connection).len();
+    assert_eq!(connections, 2, "the two admitted connections");
     drop(records);
     let sink = case.layout().data().join(tod::serve::layout::SINK);
     assert_eq!(

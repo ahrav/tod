@@ -1966,6 +1966,7 @@ mod sv_16_the_peer_asks_twice {
             RecordKind::Scope | RecordKind::SourceCursor => 1,
             RecordKind::Event | RecordKind::Task => 3,
             RecordKind::TraceEntry => 6,
+            RecordKind::Connection => 2,
             _ => 0,
         });
         assert_eq!(
@@ -3781,14 +3782,14 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
-        let sql = "DELETE FROM blob WHERE length(data) > 0";
+        let sql = "DELETE FROM blob WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-absent", sql);
         assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
     }
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
-        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE length(data) > 0";
+        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
         assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
     }
@@ -5310,7 +5311,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(start(&case), 0);
         let file = compartment_file(&case, &clock);
         let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
-        let removed = connection.execute("DELETE FROM blob", []);
+        let removed = connection.execute("DELETE FROM blob WHERE length(data) = 0", []);
         assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
         drop(connection);
         refused(&case);
@@ -6035,7 +6036,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let case = built("serve-registration-blob");
         let file = compartment_file(&case, &clock);
         let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
-        let removed = connection.execute("DELETE FROM blob", []);
+        let removed = connection.execute("DELETE FROM blob WHERE length(data) = 0", []);
         assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
         drop(connection);
         let found = "the blob of no bytes does not read back: absent";
