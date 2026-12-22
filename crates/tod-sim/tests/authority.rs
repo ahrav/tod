@@ -113,6 +113,7 @@ fn every_dev_seed_passes_and_restores_each_move() {
         let text = off.failure_text().unwrap_or_default();
         assert_eq!(off.failure, None, "seed {seed}, the oracle off: {text}");
         assert_eq!(off.digest(), report.digest(), "seed {seed}");
+        assert_eq!(off.witnesses, report.witnesses, "seed {seed}");
     }
 }
 

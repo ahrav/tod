@@ -6,16 +6,17 @@ pub mod reviewer;
 pub mod tasks;
 pub mod waits;
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
-    CorrelationId, DestinationId, Event, EventStatus, Key, Operation, OperationState, Task, TaskId,
-    TaskState, WaitState,
+    CorrelationId, DestinationId, Event, EventStatus, Key, Operation, OperationId, OperationState,
+    Task, TaskId, TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::{Stage, Verb, Window};
+use crate::ports::{Found, Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
@@ -380,6 +381,54 @@ fn sized(
         ctx.count(counter);
     }
     Ok(class)
+}
+
+/// `found` returns clause `answer.found` when `ctx.found()` is `Some(watched)` and `watched != Some(answer)`,
+/// including when `watched` is `None`.
+///
+/// # Errors
+///
+/// The failure detail includes `watched` and `answer` in debug format.
+pub fn found(ctx: &SlotContext, answer: Found) -> Result<(), Failure> {
+    match ctx.found() {
+        Some(watched) if watched != Some(answer) => Err(Failure {
+            id: FailureId::Clause("answer.found".to_owned()),
+            detail: format!("the stored rows give {watched:?} and the kernel answered {answer:?}"),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// `settled` checks a dispatch's answer against the slot's watch. `Ok(state)` goes to `found` with
+/// `Found::Settled(state)` and `OutcomeUnknown` with `Found::Settled(Unknown)`. A `Denied(Publish)` of an
+/// owner-bound operation passes the watch check.
+///
+/// # Errors
+///
+/// `found` can return clause `answer.found`. A failed `Denied(Publish)` watch check returns `unclassified-error`
+/// with the debug representation of the kernel error.
+pub fn settled(
+    ctx: &SlotContext,
+    operation: OperationId,
+    sent: &Result<OperationState, KernelError>,
+) -> Result<(), Failure> {
+    let error = match sent {
+        Ok(state) => return found(ctx, Found::Settled(*state)),
+        Err(KernelError::OutcomeUnknown) => {
+            return found(ctx, Found::Settled(OperationState::Unknown));
+        }
+        Err(error @ KernelError::Denied(DenialKind::Publish)) => error,
+        Err(_) => return Ok(()),
+    };
+    let owner = matches!(ctx.world().read(&Key::Operation(operation)),
+        Some(Record::Operation(held)) if is_owner_bound(&held.destination));
+    if owner {
+        return Ok(());
+    }
+    found(ctx, Found::Denied).map_err(|_| Failure {
+        id: FailureId::UnclassifiedError,
+        detail: format!("{error:?}"),
+    })
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
