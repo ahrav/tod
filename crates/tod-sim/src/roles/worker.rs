@@ -320,6 +320,31 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_pass_behind_an_idle_one_beside_an_untaken_arrival_is_swept() {
+        let mut stage = Stage::new();
+        assert_eq!(stage.step(), (Did::Idle, PER_SEEK), "an idle pass");
+        assert_eq!(stage.count(witness::IDLE), 1);
+        stage.arrive(0);
+        stage.grant_next(1, Grant::FailBefore);
+        assert_eq!(stage.step(), (Did::Acted, 1), "the first sweep");
+        assert_eq!(stage.count(witness::QUIET), 1);
+        assert_eq!(stage.count(witness::SWEPT), 1);
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_run_goes_on_behind_a_clock_move_and_ends_at_no_deadline() {
+        let mut stage = Stage::new();
+        stage.arrive(0);
+        stage.step_until(witness::STARTED, 1);
+        stage.tick();
+        assert_eq!(stage.step().0, Did::Acted);
+        assert_eq!(stage.count(witness::RELAYED), 1, "the run's first turn");
+        assert_eq!(stage.count(witness::ENDED), 0);
+        stage.rig.engine.release();
+    }
+
+    #[test]
     fn a_refill_drops_the_worker_and_the_next_one_seeks_with_all_its_sweeps() {
         let mut stage = Stage::new();
         assert_eq!(stage.step(), (Did::Idle, PER_SEEK));
