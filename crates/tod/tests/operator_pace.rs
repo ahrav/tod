@@ -14574,6 +14574,7 @@ struct Pair {
     page_step: Option<Step>,
     leaf_step: Option<Step>,
     prefix: bool,
+    strays: Vec<(u32, u8, usize, bool)>,
     as_of: Option<usize>,
 }
 
@@ -15155,12 +15156,16 @@ fn pair_plain(main: &Path, under: &Path) -> Pair {
             .then(|| held.clone())
     };
     let (mut shaped, mut gap) = (true, false);
+    let mut above = Vec::new();
     for (number, at) in &last {
         if let Some(laid) = reads(*number) {
             let same = laid[..] == log[*at..*at + size];
             pair.met += 1;
             pair.same += usize::from(same);
             shaped &= !(same && gap);
+            if same && gap {
+                above.push(*number);
+            }
             gap |= !same;
         }
     }
@@ -15170,6 +15175,14 @@ fn pair_plain(main: &Path, under: &Path) -> Pair {
     let mut images: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (number, at) in &order {
         images.entry(*number).or_default().push(*at);
+    }
+    for number in above {
+        let ats = images.get(&number).map_or(&[][..], Vec::as_slice);
+        let Some(newest) = ats.last() else { continue };
+        let kind = log[*newest + if number == 1 { 100 } else { 0 }];
+        let image = |at: &usize| &log[*at..*at + size];
+        let equal = ats.iter().all(|at| image(at) == image(newest));
+        pair.strays.push((number, kind, ats.len(), equal));
     }
     let mut held_as: BTreeMap<u32, usize> = BTreeMap::new();
     for (number, ats) in &images {
@@ -15296,7 +15309,8 @@ impl Pair {
              size={size} cover={cover} counter={counter} index={index} tail={tail} step={step} \
              page_step={} leaf_step_read={:?} fourth_by_engine={} fourth_by_images={} \
              held_as_of_a_commit_at_frames={:?} fourth_as_of_a_commit_by_images={} \
-             fourth_ruled_by_engine={} fourth_ruled_by_images={}",
+             fourth_ruled_by_engine={} fourth_ruled_by_images={} \
+             held_above_a_page_not_held={:?}",
             self.name,
             self.page,
             self.main_pages,
@@ -15328,7 +15342,8 @@ impl Pair {
             self.as_of,
             self.fourth_as_of(self.leaf_step.as_ref()),
             self.fourth_ruled(self.page_step.as_ref()),
-            self.fourth_ruled(self.leaf_step.as_ref())
+            self.fourth_ruled(self.leaf_step.as_ref()),
+            self.strays
         )
     }
 
@@ -15354,14 +15369,19 @@ impl Pair {
     }
 
     fn fourth_ruled(&self, step: Option<&Step>) -> &'static str {
+        self.fourth_over(step, 0)
+    }
+
+    fn fourth_over(&self, step: Option<&Step>, most: usize) -> &'static str {
+        let run = self.same.saturating_sub(self.strays.len());
         match step {
             None => "not-read",
-            Some(step) if step.odd > 0 && self.same == 0 => "refused-by-its-verdict",
+            Some(step) if step.odd > 0 && run == 0 => "refused-by-its-verdict",
             Some(step) if step.odd == 0 && step.ended.is_none() && step.behind == 0 => {
                 "passed-by-its-verdict"
             }
-            Some(_) if self.same == 0 => "refused-with-no-last-image-held",
-            Some(_) if self.prefix => "passed-by-the-page-order-rule",
+            Some(_) if run == 0 => "refused-with-no-last-image-held",
+            Some(_) if self.strays.len() <= most => "passed-by-the-page-order-rule",
             Some(_) => "refused-by-the-page-order-rule",
         }
     }
@@ -15561,6 +15581,32 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut prefix_tally: BTreeMap<String, u64> = BTreeMap::new();
     let (mut prefix_odd, mut prefix_refused) = (Vec::new(), Vec::new());
     let (mut prefix_logs, mut prefix_states, mut prefix_odd_logs) = (0_u64, 0_u64, 0_u64);
+    let mut strays: BTreeMap<String, u64> = BTreeMap::new();
+    let mut count_strays = |place: &str, pair: &Pair| {
+        let Some(leaf) = pair.leaf_step.as_ref() else {
+            return;
+        };
+        let many = pair.strays.len().min(9);
+        *strays
+            .entry(format!("{place}: pairs with {many} such pages"))
+            .or_default() += 1;
+        for (_, kind, images, equal) in &pair.strays {
+            let images = (*images).min(3);
+            *strays
+                .entry(format!(
+                    "{place}: pages of type {kind:#04x} with {images} images, all equal={equal}"
+                ))
+                .or_default() += 1;
+        }
+        for most in 0..4 {
+            let answer = pair.fourth_over(Some(leaf), most);
+            *strays
+                .entry(format!(
+                    "{place}: with at most {most} passed over: {answer}"
+                ))
+                .or_default() += 1;
+        }
+    };
     let rested = std::thread::scope(|scope| {
         let feed = || {
             while !halt.load(Ordering::SeqCst) {
@@ -15759,6 +15805,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     }
                 }
                 if store == "records" {
+                    count_strays("a stop", pair);
                     let rows = match &pair.leaf_step {
                         None => "no-first-commit-read",
                         Some(leaf) if leaf.rows == 0 => "0",
@@ -15780,6 +15827,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     prefix_logs += u64::from(!states.is_empty());
                     let mut any_odd = false;
                     for (written, state) in &states {
+                        count_strays("a written prefix", state);
                         let leaf = state.leaf_step.as_ref();
                         let (built, by_rule) = (state.fourth(leaf), state.fourth_ruled(leaf));
                         prefix_states += 1;
@@ -15789,12 +15837,14 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                         let told = || {
                             format!(
                                 "stop {nth} {kind}: {written} of {} pages written in page order: \
-                                 laid_as_the_last_copy={} laid_in_page_order={} images={leaf:?} \
+                                 laid_as_the_last_copy={} laid_in_page_order={} \
+                                 held_above_a_page_not_held={:?} images={leaf:?} \
                                  built={built} ruled={by_rule} engine={:?} engine_built={} \
                                  engine_ruled={}",
                                 state.logged,
                                 state.same,
                                 state.prefix,
+                                state.strays,
                                 state.page_step,
                                 state.fourth(state.page_step.as_ref()),
                                 state.fourth_ruled(state.page_step.as_ref())
@@ -15902,7 +15952,12 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
          {}; stops whose first commit holds no such row: {none}",
         spread(&mut leaf_rows)
     );
-    let shown = |lines: &[String]| lines.iter().take(60).cloned().collect::<Vec<_>>();
+    let shown = |lines: &[String]| lines.iter().take(12).cloned().collect::<Vec<_>>();
+    println!(
+        "{label}: pages of which the main file holds the log's last image above a page of which it \
+         does not, and the rule's answer by the form with file reads where at most that many such \
+         pages are passed over: {strays:#?}"
+    );
     println!(
         "{label}: the fourth read's answer as built and as ruled, by stop, state and form: \
          {ruled:#?}; pairs with an odd row in a form: {} {:#?}; pairs that the ruled form refuses: \
