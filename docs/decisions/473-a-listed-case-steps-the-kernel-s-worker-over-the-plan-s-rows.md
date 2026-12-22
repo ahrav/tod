@@ -53,7 +53,9 @@ order. It counts each pass by its kind, `pass.idle`, `pass.claimed`, `pass.start
 of `tests/tasks.rs` asks `pass.idle`, `pass.claimed`, `pass.started`, `pass.relayed`, `pass.ended` and `pass.swept` at a
 dev seed of the case, and the same test asks each case of `sim::i6::` for a premise of `i6_c`, which the fence gives
 here. A pass in which the slot dies counts its kind and no `pass.swept`. `pass.swept` also counts the step behind a
-run's end that moved no part of the stamp, so it needs no fault.
+run's end that moved no part of the stamp, so it needs no fault. The test
+`the_listed_case_leaves_the_pump_the_bind_the_settlement_and_the_run_to_its_worker` reads the trace of the case at the
+seeds 0 to 7 and finds the drawn order of a plan's slot and no decision of a pump, a bind, a settlement or a run step.
 
 Episode 3 fires in no run of this case. Its crash needs a port call under a verb's mark with a lease, a pass sends no
 verb's mark, and the plan's slots make no leased call under `worker`. The fault plan still selects it at seeds 41 to 47
@@ -148,10 +150,11 @@ correct run that outgrew the ceiling, so such a failure needs a reading of its r
 `Denied(Publish)` of an owner-bound operation it reads the payload from the unwrapped host's blob store by the stored
 row's compartment and payload hash, and the row of the operation's task. It leaves the denial unjudged only where both
 stand and the header does not give that task's id and scope. Every other denial goes to the check against
-`Found::Denied`. Five controls hold the arm: the landed one, whose payload holds no header that reads;
+`Found::Denied`. Six controls hold the arm: the landed one, whose payload holds no header that reads;
 `a_send_to_the_owner_under_another_task_s_header_is_left_unjudged` and its twin of another scope;
-`a_wrong_denial_of_a_matching_send_to_the_owner_fails`; and
-`a_wrong_denial_of_a_send_to_the_owner_whose_payload_or_task_is_absent_fails`.
+`a_wrong_denial_of_a_matching_send_to_the_owner_fails`;
+`a_wrong_denial_of_a_send_to_the_owner_whose_payload_or_task_is_absent_fails`; and
+`a_wrong_denial_of_a_send_whose_operation_the_store_does_not_hold_fails`.
 
 **The rule on predicates.** A predicate that `Run::judge` runs in the scope that stores the snapshot stands under the
 engine's core lock and reads the snapshot alone; one that calls a method of the engine that takes the lock fails at
@@ -290,6 +293,14 @@ engine's tests hire a runner with no factory. Every other scenario callback stil
 `a_panic_frees_the_run_and_the_world_of_a_stepper_s_worker` sees the run and its world freed behind four panics: beside
 a pass and inside one, each with a run held and with none.
 
+The probe stage measured the condition on the code of the second review round's commit, in a scratch test that hires
+a runner whose factory holds a capture that panics on drop, as the engine's test of an idle pass hires its runner.
+Where a panic leaves a pass of that worker, the capture's destructor runs during the unwind, the test process ends by
+an abort, and the run reports nothing. Where a panic leaves the step of another slot behind the hire, the engine
+catches it and records it, the drop in `Run::finish` then panics outside the catch, and the call of the engine ends by
+the destructor's panic in the place of the first report. No test of the repository holds either row, since the first
+ends its process.
+
 The fence and the start of a pass's commit reach three more entries, whose sentences name a verb in flight. In
 `28-the-oracle-after-each-change.md`:
 
@@ -354,6 +365,17 @@ at `e50ddda5`.
 - The case reaches no failure of the runner: a repeated, refused or failed submission, an idle poll or a failed answer.
   A fault on the wrapped ports still cuts a wake short ahead of its submission.
 - The case reaches neither the cap of turns nor the deadline of a run.
+- The case judges the stored state at each change and the end conditions, and no count of passes or port calls for a
+  row. The probe stage planted fifteen one-line changes of its own in the worker's two files beside the three rows of
+  the control paragraph. Four fail a line of the seeds 0 to 1,023 and eleven pass each line. Five of the eleven reach
+  the plan's stored work by another order or extent of the worker's walks: a take-in ahead of the first chunks, a
+  source's slot closed where its chunk asks for another, a pending scan that ends a page early, a parked task that is
+  not kept and a claim walk that goes on behind a claim that answered unavailable. One never renews a lease, and one
+  claimant steps, so no other worker takes the expired lease. One turns the holder test of the kept list, which the
+  limit on one claimant names. Two send a settlement that the kernel's own verb refuses or admits: a timeout behind a
+  completion that settled, and a completion that the same take-in deferred. Two change no line of those seeds: a
+  claim walk that stops behind its first page, and a run's end that leaves the stop of the held run to the next
+  seeking pass.
 - The plan cancels no task and pauses no scope, so the case reaches no `Paused` answer, no run that ends as `Cancelled`
   and no commit of the worker's `retire`.
 - `World::sweeps` counts no claimable task, and the role steps on only where its worker's next pass seeks, as the ticket

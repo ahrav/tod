@@ -392,6 +392,28 @@ fn no_pass_of_the_stepper_starts_while_the_engine_holds_its_slot_at_rest() {
 }
 
 #[test]
+fn the_listed_case_leaves_the_pump_the_bind_the_settlement_and_the_run_to_its_worker() {
+    use crate::roles::intake::{BATCH, PUMP};
+    use crate::roles::tasks::{KIND_BIND, KIND_ROLE_ORDER, KIND_RUN_ORDER};
+    use crate::roles::waits::KIND_SETTLE;
+    let cases = crate::scenarios::waits::cases();
+    let case = cases.iter().find(|case| case.name == I6_WORKER);
+    let case = case.expect("the listed case");
+    for seed in 0..8 {
+        let report = (case.run)(seed, Oracle::On);
+        passed(&report);
+        let drawn = |kind| {
+            let records = report.trace.records();
+            records.iter().any(|record| record.kind == kind)
+        };
+        assert!(drawn(KIND_ROLE_ORDER), "seed {seed}: a plan's slot steps");
+        for kind in [PUMP, BATCH, KIND_BIND, KIND_SETTLE, KIND_RUN_ORDER] {
+            assert!(!drawn(kind), "seed {seed}: a decision of kind {kind:#06x}");
+        }
+    }
+}
+
+#[test]
 fn a_taskless_run_s_failure_names_the_intake_cost_that_carries_its_bound() {
     let waves = (0..2).map(|at| Push {
         source: 0,

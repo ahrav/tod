@@ -188,7 +188,7 @@ impl Role for Stepper {
 mod tests {
     use super::*;
     use crate::liveness::{PER_SEEK, PER_WAKE};
-    use crate::plan_waits::{completion, correlation};
+    use crate::plan_waits::{WaitRow, completion, correlation};
     use crate::ports::Grant;
     use crate::roles::claim;
     use crate::roles::faults::grant_delivery;
@@ -597,5 +597,24 @@ mod tests {
         assert_eq!(commit(end(StepEnd::Finish)), Ok(()));
         peer.task = TaskId::mint(START, 7).expect("an id");
         assert_eq!(peer.next(None), PeerMove::Exit, "a task of no plan");
+        world.push(0, arrival("zz"));
+        let taken = host.intake(&source(), 1).expect("an intake");
+        let other = host.bind(taken.stored[0]).expect("a bind");
+        let other = other.expect("a new task");
+        let held = host.claim(other).expect("a claim");
+        let unplanned = WaitRow {
+            correlation: correlation(7, 0),
+            ..wait
+        };
+        let waits = vec![request_in(world, &unplanned, false)];
+        let step = Step::new(vec![taken.stored[0]], waits, Vec::new(), StepEnd::Continue);
+        assert_eq!(host.commit_step(&held, step), Ok(()));
+        peer.task = other;
+        let asked = peer.next(None);
+        assert_eq!(
+            asked,
+            PeerMove::Exit,
+            "a stored task of no plan with an open wait"
+        );
     }
 }
