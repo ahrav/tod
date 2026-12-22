@@ -1,14 +1,16 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::records::{CancelRule, FencingToken, Key, TaskId, Timestamp, Trigger};
 use tod_core::verbs::{LEASE_TERM_MS, Settlement, Step, StepEnd, WaitRequest};
-use tod_kernel::{Kernel, PassKind, WorkerPass};
+use tod_kernel::{Kernel, KernelError, PassKind, WorkerPass};
 
 use super::{
     CASE, Did, FailureId, Oracle, Verb, correlation, execute, hold, one_arrival, run_handle,
     scenario, script, source, witness,
 };
 use crate::engine::{RENEW_BY_MS, RENEW_FROM_MS};
+use crate::ports::{Call, Grant, Method};
 use crate::report::Report;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,7 @@ enum Leg {
     Unrenewed,
     Renewed,
     RenewedEarly,
+    RenewedAgain,
     Unresumed,
     Resumed,
 }
@@ -26,7 +29,13 @@ const QUIET: WorkerPass = WorkerPass {
 };
 
 fn marked(leg: Leg) -> Report {
-    let (hooks, cell) = run_handle();
+    let (mut hooks, cell) = run_handle();
+    let armed = Arc::new(AtomicBool::new(false));
+    let lost = Arc::clone(&armed);
+    hooks.forced = Some(Box::new(move |_, call: &Call| {
+        let fails = call.method == Method::Commit && lost.swap(false, Ordering::Relaxed);
+        fails.then_some(Grant::ApplyAndFail)
+    }));
     let mut done = false;
     let role = script(move |ctx| {
         if std::mem::replace(&mut done, true) {
@@ -67,6 +76,21 @@ fn marked(leg: Leg) -> Report {
                 let mut renewed = lease.clone();
                 ctx.marked(Vec::new(), Some(held), Vec::new(), |_| {
                     renewed = unmarked.renew(&lease).expect("a renewal");
+                    QUIET
+                });
+                finish(vec![event], &renewed);
+            }
+            Leg::RenewedAgain => {
+                later(LEASE_TERM_MS - RENEW_BY_MS);
+                armed.store(true, Ordering::Relaxed);
+                ctx.marked(Vec::new(), Some(held), Vec::new(), |_| {
+                    assert_eq!(unmarked.renew(&lease), Err(KernelError::Unavailable));
+                    QUIET
+                });
+                later(2);
+                let mut renewed = lease.clone();
+                ctx.marked(Vec::new(), Some(held), Vec::new(), |_| {
+                    renewed = unmarked.renew(&lease).expect("the renewal again");
                     QUIET
                 });
                 finish(vec![event], &renewed);
@@ -211,6 +235,15 @@ fn a_pass_in_the_last_half_of_its_lease_s_term_owes_a_renewal() {
 fn a_pass_in_the_first_quarter_of_its_lease_s_term_keeps_the_expiry() {
     let early = marked(Leg::RenewedEarly);
     assert_eq!(clause(&early).as_deref(), Some("renewal.early"));
+}
+
+/// A renewal that applied and answered `Unavailable` leaves its caller the old lease value, so the caller's
+/// next pass renews again while most of the stored term remains.
+#[test]
+fn a_renewal_made_again_behind_a_lost_answer_is_no_early_renewal() {
+    let again = marked(Leg::RenewedAgain);
+    assert_eq!(clause(&again), None, "{:?}", again.failure);
+    assert_eq!(again.witnesses.get(witness::APPLIED_UNAVAILABLE), Some(&1));
 }
 
 #[test]

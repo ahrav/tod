@@ -202,6 +202,7 @@ struct Passing {
     owed: Option<(TaskId, FencingToken, Timestamp)>,
     /// The lease's task, token and stored expiry where more than `RENEW_FROM_MS` of the term remains at the start.
     spared: Option<(TaskId, FencingToken, Timestamp)>,
+    lease: Option<(TaskId, FencingToken)>,
     kept: Vec<(TaskId, FencingToken)>,
     woken: Vec<(TaskId, FencingToken, Timestamp)>,
     /// `unbound` records IDs of pending events in the slot's scanned source whose `task` and `correlation_id`
@@ -276,6 +277,8 @@ struct Core {
     /// `swept` pairs `(outside(slot), phase)` at the end of `slot`'s last counted slack pass with the
     /// consecutive pass count.
     swept: BTreeMap<SlotId, ((u64, Phase), usize)>,
+    /// `unsure` records the task and fencing token held by a slot's last pass if that pass faulted.
+    unsure: BTreeMap<SlotId, (TaskId, FencingToken)>,
     scans: BTreeMap<SlotId, (SourceId, usize)>,
     late: BTreeMap<(SlotId, EventId), (u32, usize, u64)>,
 }
@@ -563,6 +566,7 @@ fn launch(
         own: BTreeMap::new(),
         rested: BTreeMap::new(),
         swept: BTreeMap::new(),
+        unsure: BTreeMap::new(),
         scans: BTreeMap::new(),
         late: BTreeMap::new(),
     };
@@ -1605,10 +1609,12 @@ impl Engine for Run {
                 let mut core = self.core();
                 core.own.entry(slot).or_default();
                 let outside = core.outside(slot);
+                let unsure = core.unsure.get(&slot).copied();
                 let pass = Passing {
                     due,
                     owed,
-                    spared,
+                    spared: spared.filter(|held| unsure != Some((held.0, held.1))),
+                    lease,
                     kept,
                     woken,
                     unbound,
@@ -1715,6 +1721,10 @@ impl Engine for Run {
         if renewal.is_some() {
             core.count(witness::RENEWAL);
         }
+        match pass.lease.filter(|_| pass.faulted) {
+            Some(held) => core.unsure.insert(slot, held),
+            None => core.unsure.remove(&slot),
+        };
         if spared.is_some() {
             core.count(witness::SPARED);
         }
