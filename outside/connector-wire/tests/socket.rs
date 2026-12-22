@@ -220,6 +220,54 @@ fn a_source_slower_than_the_lease_with_a_seeker_at_the_term() {
     assert_eq!(bench.remote.queries(), 2);
 }
 
+fn cancelled(name: &str, mode: Mode, alone: bool) -> (String, (usize, usize, usize)) {
+    let bench = Bench::new(name, Retention::Durable, None, true);
+    bench.remote.set(mode);
+    bench.remote.hold();
+    let task = bench.world.lease.task;
+    let first = std::thread::scope(|scope| {
+        let asked = || {
+            if alone {
+                let read = bench.world.read(&asked(API, SPAN));
+                read.map_or_else(
+                    |error| format!("err {error:?}"),
+                    |told| format!("ok {told}"),
+                )
+            } else {
+                outcome(&bench.ask(API, SPAN))
+            }
+        };
+        let first = scope.spawn(asked);
+        let began = Instant::now();
+        while bench.remote.waiting() == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the query arrives"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let cancel = bench.other.cancel_task(task);
+        cancel.expect("the task is cancelled");
+        bench.remote.release();
+        first.join().expect("the first holder returns")
+    });
+    let puts = bench.puts();
+    eprintln!("cancelled {name}: the holder: {first}; blobs {puts:?}");
+    (first, puts)
+}
+
+#[test]
+fn a_cancel_inside_a_call() {
+    let (kept, puts) = cancelled("c-kept", Mode::Up, false);
+    assert_eq!((kept.as_str(), puts), ("err LeaseLost", (1, 1, 0)));
+    let (part, puts) = cancelled("c-part", Mode::Cut, false);
+    assert!(part.starts_with("ok answered Part(Unstated)"), "{part}");
+    assert_eq!(puts, (0, 0, 1));
+    let (read, puts) = cancelled("c-read", Mode::Cut, true);
+    assert!(read.starts_with("ok answered Part(Unstated)"), "{read}");
+    assert_eq!(puts, (0, 0, 0));
+}
+
 fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, usize, usize)) {
     let bench = Bench::new(name, class, None, true);
     bench.remote.set(mode);
