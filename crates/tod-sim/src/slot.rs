@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::record_store::{PageLimit, Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, DestinationId, EventId, EventStatus, EvidenceRef,
@@ -13,9 +14,9 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{Kernel, KernelError, PassKind, Worker, WorkerPass};
 
-use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -121,6 +122,14 @@ impl SlotContext {
         &self.shared.world
     }
 
+    pub fn shared_world(&self) -> Arc<World> {
+        Arc::clone(&self.shared.world)
+    }
+
+    pub fn ports(&self) -> Ports {
+        self.filled.ports.clone()
+    }
+
     pub fn clock(&self) -> Timestamp {
         self.shared.world.slot_time(self.slot)
     }
@@ -183,6 +192,24 @@ impl SlotContext {
         let probe = result.map(|answer| Probe { answer, judged });
         engine.end(self.slot, &verb, probe.as_ref().ok());
         probe.map(|probe| (probe.answer, probe.judged))
+    }
+
+    pub fn pass(&self, worker: &mut Worker) -> WorkerPass {
+        self.marked(|| worker.pass())
+    }
+
+    pub fn marked(&self, run: impl FnOnce() -> WorkerPass) -> WorkerPass {
+        let engine = &self.shared.engine;
+        engine.pass(self.slot, PassMark::Start);
+        let pass = run();
+        let started = pass.did == PassKind::Started;
+        let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
+        engine.pass(self.slot, PassMark::End { started, slack });
+        pass
+    }
+
+    pub fn scans(&self, source: &SourceId, page: PageLimit) {
+        self.shared.engine.scans(self.slot, source, page);
     }
 
     /// Takes one of `candidates`, each with its plan ordinal, by a draw from the slot's stream, and records the
