@@ -2630,6 +2630,10 @@ mod acceptance {
                 let stands: Vec<Key> = bound.iter().map(|&id| Key::Task(id)).collect();
                 for (n, &pending) in eligible.iter().enumerate() {
                     let what = format!("{row}, eligible task {n}");
+                    let (pages, idle, stands) = match n {
+                        0 => (pages, idle, &stands[..]),
+                        _ => (resting / 64 + 1, false, &[][..]),
+                    };
                     let from = fx.store.gets().len();
                     if idle {
                         let start = claimable_pages(&fx);
@@ -2653,7 +2657,7 @@ mod acceptance {
                     let sweep: Vec<&Key> = stands.iter().chain([&granted]).collect();
                     assert_eq!(
                         tried, sweep,
-                        "{what}: one claim of each resting task of each page, in the listing's order, ahead of the claimed task's"
+                        "{what}: one claim of each resting task at its first listing, in the listing's order, ahead of the claimed task's"
                     );
                     let claimed = fx.rig.task(pending).0;
                     let held = (claimed.state, claimed.grants_since_step);
@@ -2947,10 +2951,10 @@ mod acceptance {
                 token: parked.0.fencing_token,
             };
             let note = Key::Note(alert.id().unwrap());
-            for at in [
-                expiry + 1,
-                expiry + stream.between(2, 10 * LEASE_TERM_MS),
-                end,
+            for (at, looks) in [
+                (expiry + 1, 1),
+                (expiry + stream.between(2, 10 * LEASE_TERM_MS), 0),
+                (end, 0),
             ] {
                 fx.at(at - START);
                 let (pages, read) = (claimable_pages(&fx), fx.store.reads(&note));
@@ -2958,8 +2962,8 @@ mod acceptance {
                 assert_eq!(claimable_pages(&fx) - pages, 1, "at {at}: one short page");
                 let looked = fx.store.reads(&note) - read;
                 assert_eq!(
-                    looked, 1,
-                    "at {at}: the pass's claim is refused at the stand's note"
+                    looked, looks,
+                    "at {at}: the first pass's claim is refused at the stand's note, and a later pass makes no claim"
                 );
                 assert_eq!(fx.rig.task(task), parked, "at {at}: the row unchanged");
             }
@@ -3353,10 +3357,7 @@ mod acceptance {
             );
             let (pages, reads) = if late_renewal {
                 let (task, granted) = (Key::Task(bound), Key::Task(pending));
-                (
-                    3,
-                    vec![task.clone(), note.clone(), task, note.clone(), granted],
-                )
+                (3, vec![task, note.clone(), granted])
             } else {
                 (2, vec![Key::Task(bound), note.clone(), Key::Task(pending)])
             };
@@ -3368,7 +3369,7 @@ mod acceptance {
                     reads,
                     puts: vec![note.clone(), Key::Task(pending)],
                 },
-                "{leg}: one pass claims the task at the bound, refused with its note's put, the task listed again behind a late renewal, refused at the stand's note with no put, and the pending task, granted"
+                "{leg}: one pass claims the task at the bound, refused with its note's put, the task listed again behind a late renewal, passed with no claim, and the pending task, granted"
             );
             assert_eq!(
                 fx.now(),
