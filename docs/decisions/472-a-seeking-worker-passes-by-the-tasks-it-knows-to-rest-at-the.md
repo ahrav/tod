@@ -147,6 +147,45 @@ the task gets its claim call.
 **(h) No wait stays unsettled.** An answer's event carries a correlation id, so the scan takes it as before whatever its
 task (N3).
 
+## The decision panel's reading of the pull request as built
+
+The decision panel ruled on 22 December 2026 and passed the pull request as built, two seats of two. Each time and each
+measured count of this section is an outside measurement of 22 December through the service's entry, and no case of this
+entry holds one. A figure that says "derived" was not measured.
+
+1. *The amendment* of CL-16 stands as this entry words it.
+2. *The row of Scope item 7 at 5,000 and 10,000 pending events of tasks under another worker's lease* is read so: a lone
+   arrival's run starts inside one idle period and a second at every point of a lap but the slow point, where it waits
+   one idle period for each 65 passes of its lap, two at 10,000 and one at 5,000. The row is met with this reading, and
+   the slow point is a stated limit.
+3. *Four stated limits.*
+   - The slow point, as a window and no instant. A quiet lap beside 10,000 such events is 65, 65 and 27 passes with
+     three idle waits, so about a third of lone arrivals in that state take the two waits. That third is derived from the
+     stop rows. Measured at the slow point, five trials each: 10.3 to 10.7 s at 10,000 and 5.1 to 5.4 s at 5,000.
+     Measured elsewhere in the lap: 48 to 119 ms. The default branch's wait in that state, about 13 minutes, is derived
+     from the landed entry.
+   - Stretches with no idle wait while runs are granted: 81, 94 and 171 passes measured, where 65 is the most with no
+     grant.
+   - Large bodies, with the stop beside the pass. Beside 1,023 tasks whose pending events hold about 1.04 MB each, an
+     idle pass takes 3.1 to 4.1 s and a stop 5,318 ms where the tasks stand at the bound, and a pass takes 504 ms and a
+     stop 8,123 ms where they are under another worker's lease. The ticket's row of a stop inside 1 s is a row at small
+     bodies. The shipped endpoint gives an arrival no subject, so the first deployment holds no event of that size.
+   - A cancel of a task that the worker keeps as resting is answered at once and is durable. The cancelled task's event
+     stands as pending for about three idle periods, 14.5 s under a unit, since the set drops a task only behind two
+     claim walks that did not meet it.
+4. *The rows of Scope item 7 under a unit*, with tasks stood by real runs of the kernel's own worker.
+   - At 8 and 64 standing tasks the pull request's build keeps level with a feed of 30 new keys a second and claims a
+     lone arrival in 5 to 6 ms.
+   - At 512 and 768 it holds 0 or 1 pending above the standing count and claims a lone arrival in 6 to 8 ms, where the
+     default branch stands 906 and 1,208 behind.
+   - The token's row reads the ticket's ninth and 1,025th note. The one note more is the pause note of the row's set-up.
+
+   These rows take the place of the made rows with no unit, which the next section still names as such.
+5. *What waits*, with a holder and a date. The count of 64 raised or dropped, or a scan that passes by events of held
+   tasks, stands in the source of the kernel round's next ticket: the lead holds it, and the source is due by
+   24 December. A take-in that lists the pending pages with no body comes to the decision panel as a production change.
+   A change of a production line of this form comes back to the panel.
+
 ## Three limits by outside measurement
 
 Each figure of this section is an outside measurement of 22 December on this pull request's production code. No case
@@ -169,7 +208,7 @@ send. A stop laid at the first step behind an idle wait returns in 346 to 613 ms
 *The rows at 512 and 768 standing tasks.* Over three runs the pending count read at most 1 above the standing count in
 503 reads, a lone arrival's run started 8 to 10 ms behind its send in 28 of 28 trials, and an idle pass at rest made 36
 record store calls at 512 standing tasks and 48 at 768. These are made rows through the service's entry with no unit.
-A row under the unit, with tasks stood by real runs, is asked of an outside measurement and is pending.
+The rows under a unit, with tasks stood by real runs, take their place in point 4 of the section above.
 
 ## The figures the form narrows
 
@@ -185,7 +224,7 @@ A row under the unit, with tasks stood by real runs, is asked of an outside meas
   walks and the running one. A task cancelled since its last refusal or skip still counts until step 4 drops it.
   The start of each walk visits the whole set. All three items end with the process.
 
-## Rule CL-16 of #209, amended by name and provisionally
+## Rule CL-16 of #209, amended by name
 
 The rule as the entry `337-the-sentences-that-a-stand-ending-by-time-ends-or-narrows.md` amended it, from its line 46:
 "Amended: a seeking pass whose full page drew `RestartBound` from every claim reads the next page in the same pass, up
@@ -199,8 +238,7 @@ on behind in the same call, up to four pages with a claim call and up to 64 with
 task behind k full pages of passed tasks is claimed with no idle pass where k is at most 63. A pass that reads mid-way is
 followed by the next with no idle wait on the service, behind at most 64 such passes in a row.
 
-This amendment is provisional. CL-16 keeps its landed wording until the decision panel has ruled on the pull request as
-built.
+The decision panel ruled on 22 December 2026 and passed the form as built, so CL-16 holds as this section amends it.
 
 ## The landed sentences this entry narrows
 
