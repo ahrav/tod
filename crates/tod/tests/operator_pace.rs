@@ -8133,6 +8133,18 @@ fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
     {
         on.push("range-an-eighth-left");
     }
+    let refused = look.word(&["sources", "0", "append_failure_kind"]) == "refused";
+    let by_document = look.accepted() == Some(RANGE) && refused;
+    let by_status = look.spool.contains("range=ended");
+    if by_document || by_status {
+        on.push("range-ended");
+    }
+    if by_document {
+        on.push("by-the-document:range-ended");
+    }
+    if by_status {
+        on.push("by-the-status-line:range-ended");
+    }
     if let Some(memory) = look.memory {
         let earlier = before.and_then(|before| before.memory);
         if memory.anon.saturating_add(MARGIN) >= look.bound {
@@ -8322,6 +8334,33 @@ fn feed_spaced(side: &Side, each_ms: u64, seconds: u64, halt: &AtomicBool) -> Fe
     fed
 }
 
+fn feed_paced(side: &Side, tag: &str, each_ms: u64, seconds: u64, halt: &AtomicBool) -> Fed {
+    let (began, mut fed) = (now_ms(), Fed::default());
+    let mut key = 0_u64;
+    for nth in 0..seconds * 1_000 / each_ms.max(1) {
+        let due = began + nth * each_ms;
+        while now_ms() < due && !halt.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if halt.load(Ordering::SeqCst) {
+            break;
+        }
+        let id = format!("{tag}-{key}");
+        let from = now_ms();
+        match side.call(&post("/v1/intake", &event(&id))) {
+            Ok((202, _)) => {
+                fed.ids.push(id);
+                fed.at.push(due);
+                fed.taken.push(now_ms());
+                key += 1;
+            }
+            Ok((code, _)) => fed.refused.push((from, code.to_string())),
+            Err(cause) => fed.refused.push((from, cause)),
+        }
+    }
+    fed
+}
+
 fn wait_until(at: u64) {
     while now_ms() < at {
         std::thread::sleep(Duration::from_millis(10));
@@ -8355,10 +8394,12 @@ fn play(
     std::thread::scope(|scope| {
         let _halts = flags.each_ref().map(Halts);
         let each_ms = knob("TOD_WATCH_FEED_EACH_MS", 0);
-        let feeder = scope.spawn(move || match each_ms {
-            0 if fault == "range" => feed_tagged(side, "end", rate, fed_s, halt),
-            0 => feed_by_the_clock(side, rate, fed_s, halt),
-            each_ms => feed_spaced(side, each_ms, fed_s, halt),
+        let paced = std::env::var("TOD_WATCH_FEED_PACED").ok();
+        let feeder = scope.spawn(move || match (each_ms, paced) {
+            (0, _) if fault == "range" => feed_tagged(side, "end", rate, fed_s, halt),
+            (0, _) => feed_by_the_clock(side, rate, fed_s, halt),
+            (each_ms, Some(tag)) => feed_paced(side, &tag, each_ms, fed_s, halt),
+            (each_ms, None) => feed_spaced(side, each_ms, fed_s, halt),
         });
         let watcher = scope.spawn(|| {
             let mut looks: Vec<Look> = Vec::new();
