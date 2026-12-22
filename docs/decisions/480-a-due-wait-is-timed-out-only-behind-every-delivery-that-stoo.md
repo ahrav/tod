@@ -71,7 +71,9 @@ hold covers the deliveries that reads of the worker's own intake return.
 5. *The calls.* A read of the due page that holds a due sight asks each source that is not unread once, behind the page's
    read, and it asks each of them where one call fails. A pass with no due sight makes the port calls it made before, in
    their order, with one exception: a walk that reaches the cancel of a parked call reads the store's clock once more for
-   each attempt of that cancel.
+   each attempt of that cancel that reaches the deadline's check. An attempt that ends ahead of that check reads no clock:
+   where the wait is no longer the judged one, where the task is no longer parked, and where the second look finds an
+   instance or a completion.
 6. *The bound.* A note whose wait a completion settles is met at no later sight, so `NOTED_WAITS`, 4,096, bounds the
    notes. Where a new note would pass it the worker drops them all, and each dropped wait is noted anew at its next due
    sight.
@@ -150,7 +152,9 @@ answers so.
 
 **(e) The notes' bound.** The bound counts every note, those of waits that a completion has settled among them. With more
 than 4,096 notes under a feed that outruns the take, each overflow notes every held wait anew at a later position, so a
-wait's timeout has no bound in that schedule. No case observes the constant.
+wait's timeout has no bound in that schedule. One unit test of the worker's inbox module reads the bound and the clear
+from `reached_note` alone, with the answers of `last` given. No case reads the bound through a pass, and none reads a note
+that stays behind a stored timeout.
 
 **(f) A worker built anew** between passes notes anew. The seat's sweep lost no wait there, where the default branch lost
 612 of 1,841.
@@ -373,6 +377,15 @@ The new cases stand beside it in `claim_behind_each_chunk` of `crates/tod-kernel
   the noted source ahead of the pass in which the late one joins: `Open`, `TimedOut`. In the other both sources are noted,
   one is unread for a pass while the other holds the wait, and 100 repeats are pushed at it ahead of its next read: `Open`,
   `Open`, `TimedOut`.
+
+Two cases stand outside that file.
+
+- `a_new_wait_at_4_096_notes_drops_every_note`, in the test module of `crates/tod-kernel/src/worker/inbox.rs`: a worker
+  over the in-memory ports with one source that has reached nothing. `reached_note` is called with the answers of `last`
+  given, so the case makes no store call. Each of 4,096 new waits adds one note, a noted wait sighted at 4,096 notes keeps
+  them all, and a new wait there leaves its own note alone.
+- `last_answers_as_the_adapter_and_reaches_no_engine_call`, in the test module of `crates/tod-sim/src/ports.rs`: the rig's
+  wrapper answers `last` as its adapter does, and the engine has seen no call behind it.
 
 ## What waits
 

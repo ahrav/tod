@@ -1375,6 +1375,18 @@ mod tests {
     }
 
     #[test]
+    fn last_answers_as_the_adapter_and_reaches_no_engine_call() {
+        let rig = rig();
+        rig.adapters.intake().push(&source(), arrival());
+        assert_eq!(rig.a.intake.last(&source()), Ok(one()));
+        assert_eq!(
+            rig.engine.seen(),
+            Vec::<Seen>::new(),
+            "`last` reaches no engine call"
+        );
+    }
+
+    #[test]
     fn the_wrapped_ports_pass_the_port_conformance_suites() {
         let rig = rig();
         record_store::conformance(rig.a.record_store.as_ref(), rig.b.record_store.as_ref(), 1);

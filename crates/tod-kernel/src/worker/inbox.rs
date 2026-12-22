@@ -400,3 +400,47 @@ fn retire(kernel: &Kernel, event: EventId) -> Result<bool, KernelError> {
         Ok(Plan::Commit(commit, true))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tod_core::ports::record_store::PageLimit;
+    use tod_core::ports::runner::InMemoryRunner;
+    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::records::{CorrelationId, Position, SourceId, Timestamp};
+
+    use crate::worker::{RunLimits, Worker};
+
+    #[test]
+    fn a_new_wait_at_4_096_notes_drops_every_note() {
+        let source = SourceId::new("noted").expect("a valid source");
+        let ports = InMemoryPorts::new(0).ports();
+        let runner = Arc::new(InMemoryRunner::default());
+        let limits = RunLimits::new(1, 1, PageLimit::MAX);
+        let sources = vec![source.clone()];
+        let mut worker = Worker::new(ports, runner, sources, limits).expect("a worker");
+        worker.reached.insert(source.clone(), Position::START);
+        let last = Position::new(1).expect("a position");
+        let mut asked = Some(Ok(BTreeMap::from([(source, last)])));
+        let id = |nth: usize| {
+            CorrelationId::mint(Timestamp::from_millis(1), nth as u128).expect("an id")
+        };
+        let mut held = |nth: usize| {
+            let reached = worker.reached_note(id(nth), &mut asked);
+            assert!(!reached, "wait {nth} is held");
+            worker.noted.len()
+        };
+        for nth in 0..4_096 {
+            assert_eq!(
+                held(nth),
+                nth + 1,
+                "each new wait below the bound adds a note"
+            );
+        }
+        assert_eq!(held(0), 4_096, "a noted wait at the bound keeps every note");
+        assert_eq!(held(4_096), 1, "a new wait at the bound drops every note");
+        assert!(worker.noted.contains_key(&id(4_096)), "and is noted alone");
+    }
+}
