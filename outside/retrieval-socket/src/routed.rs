@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -12,11 +12,12 @@ use retrieval_port::adapter::Transport;
 use retrieval_port::frames::REPLY;
 use tod_core::records::Timestamp;
 
-use crate::link::{Framed, Reading, SLICE, whole, write_frame};
+use crate::link::{Framed, Reading, SLICE, Sending, whole, write_frame};
 
 type Named = (u8, [u8; 16]);
 
 const KEPT: usize = 64;
+const POLL: Duration = Duration::from_micros(200);
 
 #[derive(Default)]
 struct State {
@@ -31,6 +32,7 @@ struct State {
 pub struct Routed {
     path: PathBuf,
     clock: Reading,
+    pub sending: Sending,
     writer: Mutex<Option<UnixStream>>,
     state: Mutex<State>,
     moved: Condvar,
@@ -45,6 +47,7 @@ impl Routed {
         Self {
             path,
             clock,
+            sending: Sending::ByDeadline,
             writer: Mutex::default(),
             state: Mutex::default(),
             moved: Condvar::new(),
@@ -53,6 +56,63 @@ impl Routed {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn remaining(&self, until: Timestamp) -> Option<Duration> {
+        let left = until.as_millis().checked_sub((self.clock)().as_millis())?;
+        Some(Duration::from_millis(left.saturating_add(1)))
+    }
+
+    fn writer_by(&self, until: Timestamp) -> Option<MutexGuard<'_, Option<UnixStream>>> {
+        loop {
+            match self.writer.try_lock() {
+                Ok(writer) => return Some(writer),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            self.remaining(until)?;
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn written(&self, frame: &[u8], until: Timestamp) -> bool {
+        let Some(mut writer) = self.writer_by(until) else {
+            return false;
+        };
+        if let Some(key) = named(frame, REPLY) {
+            self.state()
+                .awaited
+                .insert(std::thread::current().id(), key);
+        }
+        for _ in 0..2 {
+            let Some(left) = self.remaining(until) else {
+                return false;
+            };
+            let mut state = self.state();
+            if state.closed || writer.is_none() {
+                let made = UnixStream::connect(&self.path).ok();
+                let pair = made.and_then(|stream| Some((stream.try_clone().ok()?, stream)));
+                let (reader, sender) = pair.unzip();
+                *state = State {
+                    reader,
+                    awaited: std::mem::take(&mut state.awaited),
+                    ..State::default()
+                };
+                *writer = sender;
+            }
+            drop(state);
+            let Some(stream) = writer.as_mut() else {
+                return false;
+            };
+            let timed = stream.set_write_timeout(Some(left)).is_ok();
+            if timed && write_frame(stream, frame).is_ok() {
+                return true;
+            }
+            *writer = None;
+            self.state().closed = true;
+            self.moved.notify_all();
+        }
+        false
     }
 
     fn left(&self, until: Timestamp) -> Option<Duration> {
@@ -130,6 +190,13 @@ impl Transport for Routed {
             state.closed = true;
         }
         false
+    }
+
+    fn send_by(&self, frame: Vec<u8>, until: Timestamp) -> bool {
+        match self.sending {
+            Sending::ByDeadline => self.written(&frame, until),
+            Sending::Unbounded => self.send(frame),
+        }
     }
 
     fn receive(&self, until: Timestamp) -> Option<Vec<u8>> {

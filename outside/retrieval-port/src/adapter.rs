@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, BindingId, Call, FindAnswer, FindRequest, Offer, Operation,
@@ -42,6 +42,10 @@ impl<T: Transport> Wired<T> {
 
     pub(crate) fn is(&self, flaw: Flaw) -> bool {
         cfg!(feature = "mutants") && self.flaw == flaw
+    }
+
+    pub(crate) fn kept(&self) -> MutexGuard<'_, BTreeMap<Vec<u8>, Vec<u8>>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn awaited(&self, call: &Call, tag: u8, frame: Vec<u8>) -> Option<Vec<u8>> {
@@ -159,9 +163,9 @@ impl<T: Transport> Retrieval for Wired<T> {
         let mut asked = out.0.clone();
         asked.drain(1..25);
         let reuse = self.is(Flaw::AnAdapterKeepsABindingForTheNextBind);
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let body = match kept.get(&asked).filter(|_| reuse) {
-            Some(body) => Some(body.clone()),
+        let found = self.kept().get(&asked).filter(|_| reuse).cloned();
+        let body = match found {
+            Some(body) => Some(body),
             None => self.awaited(&request.call, BIND, out.0),
         };
         let answer = match &body {
@@ -172,7 +176,7 @@ impl<T: Transport> Retrieval for Wired<T> {
             }
         };
         if let (Some(body), true) = (body, reuse) {
-            kept.insert(asked, body);
+            self.kept().insert(asked, body);
         }
         Reply::bind(request.call.id, answer)
     }

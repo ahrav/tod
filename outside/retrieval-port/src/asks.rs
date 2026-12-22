@@ -1,5 +1,3 @@
-use std::sync::PoisonError;
-
 use tod_core::ports::retrieval::{
     Content, Provenance, ReadAnswer, ReadRequest, Reply, Revision, Served,
 };
@@ -57,9 +55,9 @@ impl<T: Transport> Wired<T> {
         let mut asked = out.0.clone();
         asked.drain(1..25);
         let keeps = self.is(Flaw::AnAdapterKeepsContentBetweenCalls);
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let body = match kept.get(&asked).filter(|_| keeps) {
-            Some(body) => body.clone(),
+        let found = self.kept().get(&asked).filter(|_| keeps).cloned();
+        let body = match found {
+            Some(body) => body,
             None => match self.awaited(call, READ, out.0) {
                 Some(body) => body,
                 None => return made(ReadAnswer::Unavailable),
@@ -72,7 +70,7 @@ impl<T: Transport> Wired<T> {
         match self.content(request, &mut read) {
             Some(answer) => {
                 if keeps && matches!(answer, ReadAnswer::Content(_)) {
-                    kept.insert(asked, body);
+                    self.kept().insert(asked, body);
                 }
                 Reply::served(call.id, binding, version, answer)
             }
