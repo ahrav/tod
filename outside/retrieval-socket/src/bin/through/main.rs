@@ -246,11 +246,15 @@ fn main() {
                             }
                             Some(class) => class,
                         };
+                        if judged != "the same answer" {
+                            println!("differing call\t{sequence}\t{place}\t{judged}\t{fault}");
+                        }
                         let example = format!(
                             "{fault}; sequence {sequence} step {place}: {told:?} | {said:?}"
                         );
                         wired.entry(judged).or_insert((0, example)).0 += 1;
                     } else if let Some(class) = class(&told, &said).filter(|_| even) {
+                        println!("differing call\t{sequence}\t{place}\t{class}\t");
                         let example =
                             format!("sequence {sequence} step {place}: {told:?} | {said:?}");
                         classes.entry(class).or_insert((0, example)).0 += 1;
