@@ -430,15 +430,15 @@ pub fn settled(
 
 /// `Kernel::mark` denies an owner-bound send whose payload header differs from the task's id and scope.
 fn misaddressed(ctx: &SlotContext, operation: OperationId) -> bool {
-    let Some(Record::Operation(held)) = ctx.world().read(&Key::Operation(operation)) else {
-        return false;
+    let held = match ctx.world().read(&Key::Operation(operation)) {
+        Some(Record::Operation(held)) if is_owner_bound(&held.destination) => held,
+        _ => return false,
     };
     let stored = tasks::payload(ctx, &held).zip(ctx.world().task(held.task));
-    is_owner_bound(&held.destination)
-        && stored.is_some_and(|(payload, task)| {
-            let header = message::read(&payload).map(|header| (header.task, header.scope));
-            header != Some((task.id, task.scope))
-        })
+    stored.is_some_and(|(payload, task)| {
+        let header = message::read(&payload).map(|header| (header.task, header.scope));
+        header != Some((task.id, task.scope))
+    })
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is

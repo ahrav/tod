@@ -430,6 +430,7 @@ impl World {
 
     /// `sweeps` returns a positive budget when `needs_pump(source)` is true, an `Open` wait is due, or a pending
     /// event names an `Open` wait or has neither a task nor a correlation id. Otherwise it returns 0.
+    /// The budget counts slack passes.
     pub(crate) fn sweeps(&self, source: &SourceId, page: PageLimit) -> usize {
         let now = self.store_time();
         let open = |id| matches!(self.read(&Key::Wait(id)), Some(Record::Wait(wait)) if wait.state == WaitState::Open);
@@ -1650,8 +1651,14 @@ mod tests {
         let open = |n, deadline| wait(n, WaitState::Open, deadline);
         let settled = |n| wait(n, WaitState::Completed, START);
         let names = |n, wait| event(n, true, Some(wait), EventStatus::Pending);
-        let rows: [(&str, Vec<Record>, usize, usize); 10] = [
+        let rows: [(&str, Vec<Record>, usize, usize); 11] = [
             ("nothing stored", vec![], 0, 2),
+            (
+                "an open wait ahead of its deadline",
+                vec![open(20, later)],
+                0,
+                2,
+            ),
             ("one unbound event", vec![unbound(10)], 4, 4),
             ("five unbound events", (10..15).map(unbound).collect(), 6, 6),
             (

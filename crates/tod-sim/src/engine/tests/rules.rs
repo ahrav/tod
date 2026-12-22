@@ -1364,6 +1364,49 @@ fn a_wrong_denial_of_a_matching_send_to_the_owner_fails() {
 }
 
 #[test]
+fn a_wrong_denial_of_a_send_to_the_owner_whose_payload_or_task_is_absent_fails() {
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{ContentHash, DestinationId};
+    use tod_core::{message::OWNER, records::TaskId};
+    use tod_kernel::{DenialKind, KernelError};
+    type Edit =
+        fn(&crate::slot::SlotContext, &tod_core::verbs::Lease, tod_core::records::OperationId);
+    let edits: [(&str, Edit); 2] = [
+        ("the payload", |ctx, _, id| {
+            host_put(ctx, &Key::Operation(id), |row| {
+                let Record::Operation(operation) = row else {
+                    panic!("an operation under its key: {row:?}");
+                };
+                operation.payload_hash = ContentHash::of(b"no stored blob");
+            });
+        }),
+        ("the task", |ctx, _, id| {
+            host_put(ctx, &Key::Operation(id), |row| {
+                let Record::Operation(operation) = row else {
+                    panic!("an operation under its key: {row:?}");
+                };
+                let absent = TaskId::mint(crate::engine::STORE_START, 7);
+                operation.task = absent.expect("an id");
+            });
+        }),
+    ];
+    for (what, edit) in edits {
+        let (_, seen) = dispatched_behind(
+            DestinationId::new(OWNER).expect("the owner's destination"),
+            edit,
+            |_, _, _| Err(KernelError::Denied(DenialKind::Publish)),
+        );
+        let (_, watched, judged, _) = seen.expect("the role dispatched");
+        assert_eq!(watched, Some(None), "{what}");
+        let unclassified = Failure {
+            id: FailureId::UnclassifiedError,
+            detail: "Denied(Publish)".to_owned(),
+        };
+        assert_eq!(judged, Err(unclassified), "{what}");
+    }
+}
+
+#[test]
 fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
     use tod_kernel::{DenialKind, KernelError};
     let (report, seen) = dispatched_behind(

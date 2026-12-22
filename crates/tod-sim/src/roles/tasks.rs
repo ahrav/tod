@@ -142,6 +142,19 @@ pub(crate) fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Opti
     ours.next().is_none().then_some(first)
 }
 
+pub(crate) fn next_row(
+    view: &Snapshot,
+    at: usize,
+    rows: usize,
+    task: TaskId,
+) -> Option<(usize, Option<&Event>)> {
+    let event = |row| event_at(view, &delivery(at, row));
+    let is_handled = |row| event(row).is_some_and(|event| super::handled(event, task));
+    let row = (0..rows).find(|&row| !is_handled(row))?;
+    let ready = |event: &&Event| event.task == Some(task) && event.status == EventStatus::Pending;
+    Some((row, event(row).filter(ready)))
+}
+
 fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
     let log = snapshot.destinations().get(&operation.destination)?;
     let mut writes = log.writes.iter();
@@ -265,9 +278,9 @@ impl Slot {
     ) -> Result<Did, Failure> {
         for at in order(ctx, KIND_ROLE_ORDER, 3) {
             let did = match at {
-                1 => self.host.step(ctx)?,
-                _ if self.host.plan.worker => Did::Idle,
+                0 | 2 if self.host.plan.worker => Did::Idle,
                 0 => self.pump.step(ctx)?,
+                1 => self.host.step(ctx)?,
                 _ => self.run.step(ctx)?,
             };
             tried(ctx, at, did);
@@ -571,9 +584,7 @@ impl Run {
     /// The row's event is `Handled` and bound to the lease's task.
     fn handled(held: &Held, row: usize) -> bool {
         let event = event_at(&held.view, &delivery(held.at, row));
-        event.is_some_and(|event| {
-            event.status == EventStatus::Handled && event.task == Some(held.lease.task)
-        })
+        event.is_some_and(|event| super::handled(event, held.lease.task))
     }
 
     /// The step for the first row whose event is not handled, once that event reads as bound to the lease's
@@ -586,16 +597,13 @@ impl Run {
         let bulk = self.plan.bulk
             && ctx.phase() == Phase::Fault
             && self.standing.load(Ordering::Relaxed) < STANDING;
-        let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
+        let Some((row, event)) = next_row(&held.view, held.at, rows.len(), held.lease.task) else {
             if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
                 return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
             }
             return waits::park(ctx, &held, rows);
         };
-        let event = event_at(&held.view, &delivery(held.at, row));
-        let Some(event) = event.filter(|event| {
-            event.task == Some(held.lease.task) && event.status == EventStatus::Pending
-        }) else {
+        let Some(event) = event else {
             return Ok(Did::Idle);
         };
         let form = if self.bulk[1] { 1 } else { 2 };
@@ -1368,6 +1376,34 @@ mod tests {
         assert_eq!(state, OperationState::Unknown);
         let id = rig.shared.world.task_operations(task)[0].id;
         (expected, task, id)
+    }
+
+    #[test]
+    fn a_worker_s_plan_keeps_the_host_s_cancel_and_its_receipts() {
+        for closing in [None, Some(Closing::Reconcile)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (expected, task, id) = lost_answer(&rig, &mut slot);
+            let plan = plan(expected, closing);
+            let plan = Arc::new(TaskPlan {
+                worker: true,
+                ..(*plan).clone()
+            });
+            let role = &mut Slot::all(&plan)[0];
+            if closing.is_some() {
+                assert_eq!(role.step(&mut slot), Ok(Did::Acted), "the cancel");
+                let state = world.task(task).map(|held| held.state);
+                assert_eq!(state, Some(TaskState::Cancelled));
+                assert_eq!(stored(&world, id).state, OperationState::Unknown);
+            }
+            let receipt = receipt_of(&world.snapshot(), &stored(&world, id));
+            assert!(receipt.is_some(), "{closing:?}: a held write");
+            assert_eq!(role.step(&mut slot), Ok(Did::Acted), "{closing:?}");
+            let held = stored(&world, id);
+            assert_eq!((held.state, held.receipt), (Confirmed, receipt));
+            rig.engine.release();
+        }
     }
 
     #[test]

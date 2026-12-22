@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::InMemoryRunner;
@@ -8,13 +8,18 @@ use tod_core::records::{DeliveryId, DeliveryKey, WorkerId};
 use tod_kernel::{EndCause, Kernel, PassKind, RunLimits, Worker, WorkerPass};
 
 use super::{
-    CASE, execute, one_arrival, passed, pump, run, run_handle, scenario, script, source, to,
+    CASE, Hooks, arrival, execute, held_pump, one_arrival, passed, pump, run, run_handle, scenario,
+    script, source, to,
 };
-use crate::ports::{SlotId, hold};
+use crate::engine::Run;
+use crate::liveness::PASS_CREDIT;
+use crate::plan_tasks::TaskPlan;
+use crate::ports::{Method, SlotId, hold};
 use crate::report::{FailureId, Oracle};
 use crate::roles::Did;
 use crate::roles::worker::Stepper;
-use crate::scenarios::Scenario;
+use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
+use crate::scenarios::{Push, Scenario};
 use crate::slot::{Phase, SlotContext};
 
 const fn answers(did: PassKind) -> WorkerPass {
@@ -24,9 +29,7 @@ const fn answers(did: PassKind) -> WorkerPass {
     }
 }
 
-fn with_a_stopped_plan(
-    mut act: impl FnMut(&mut SlotContext, &Kernel, &dyn Fn() -> u32) + Send + 'static,
-) {
+fn with_a_stopped_plan(mut act: impl FnMut(&mut SlotContext, &Kernel, &Run) + Send + 'static) {
     let (hooks, handle) = run_handle();
     let done = Arc::new(Mutex::new(false));
     let acted = Arc::clone(&done);
@@ -39,7 +42,7 @@ fn with_a_stopped_plan(
         assert_eq!(stored.len(), 1, "one stored event");
         let worker = WorkerId::mint(crate::engine::STORE_START, 98).expect("an id");
         let kernel = Kernel::new(ctx.ports(), worker);
-        act(ctx, &kernel, &|| run.core().credit[1]);
+        act(ctx, &kernel, &run);
         *hold(&acted, "acted") = true;
         Ok(Did::Acted)
     });
@@ -47,6 +50,10 @@ fn with_a_stopped_plan(
     let (report, _) = execute(case, CASE, 0, Oracle::Off, hooks);
     passed(&report);
     assert!(*hold(&done, "acted"), "the role acted");
+}
+
+fn credit(run: &Run) -> u32 {
+    run.core().credit[1]
 }
 
 fn read(kernel: &Kernel) {
@@ -57,29 +64,29 @@ fn read(kernel: &Kernel) {
 #[test]
 fn a_swept_pass_s_seeking_round_counts_until_two_sweeps_are_spent() {
     for did in [PassKind::Quiet, PassKind::Idle] {
-        with_a_stopped_plan(move |ctx, kernel, credit| {
+        with_a_stopped_plan(move |ctx, kernel, run| {
             ctx.scans(&source(0), PageLimit::new(1).expect("a page of one row"));
-            let credits = [(); 6].map(|()| {
+            let credits = [(); 8].map(|()| {
                 ctx.marked(|| {
                     read(kernel);
                     answers(did.clone())
                 });
-                credit()
+                credit(run)
             });
-            assert_eq!(credits, [16, 32, 48, 64, 80, 80], "{did:?}");
+            assert_eq!(credits, [16, 32, 48, 64, 80, 80, 80, 80], "{did:?}");
         });
     }
 }
 
 #[test]
 fn a_rested_slot_gains_credit_again_behind_a_pass_that_is_not_slack() {
-    with_a_stopped_plan(|ctx, kernel, credit| {
+    with_a_stopped_plan(|ctx, kernel, run| {
         let pass = |reads: usize, did| {
             ctx.marked(|| {
                 (0..reads).for_each(|_| read(kernel));
                 answers(did)
             });
-            credit()
+            credit(run)
         };
         assert_eq!(pass(1, PassKind::Quiet), 16);
         assert_eq!(pass(1, PassKind::Quiet), 16, "a rested slot");
@@ -88,55 +95,199 @@ fn a_rested_slot_gains_credit_again_behind_a_pass_that_is_not_slack() {
         assert_eq!(pass(0, PassKind::Started), 58, "a run's start");
         assert_eq!(pass(0, PassKind::Ended(EndCause::PeerGone)), 58);
         read(kernel);
-        assert_eq!(credit(), 58, "a read outside the marks");
+        assert_eq!(credit(run), 58, "a read outside the marks");
+    });
+}
+
+#[test]
+fn a_rested_slot_gains_credit_again_behind_a_change_from_outside_its_passes() {
+    with_a_stopped_plan(|ctx, kernel, run| {
+        let pass = || {
+            ctx.marked(|| {
+                read(kernel);
+                answers(PassKind::Quiet)
+            });
+            credit(run)
+        };
+        assert_eq!([pass(), pass()], [16, 16], "a rested slot");
+        run.move_store(crate::roles::fixture::past(ctx.world().store_time()));
+        assert_eq!(credit(run), 16, "the move of the clock");
+        assert_eq!([pass(), pass()], [32, 32], "behind the move");
+        read(kernel);
+        assert_eq!(credit(run), 32, "the slot's commit outside the marks");
+        assert_eq!([pass(), pass()], [48, 48], "behind the commit");
+    });
+}
+
+#[test]
+fn a_call_that_is_no_intake_read_gains_no_credit() {
+    with_a_stopped_plan(|ctx, kernel, run| {
+        ctx.marked(|| {
+            ctx.store().now().expect("a clock read");
+            assert_eq!(credit(run), 0, "ahead of the intake read");
+            read(kernel);
+            assert_eq!(credit(run), 16);
+            answers(PassKind::Ended(EndCause::PeerGone))
+        });
+        ctx.marked(|| {
+            ctx.store().now().expect("a clock read");
+            answers(PassKind::Quiet)
+        });
+        assert_eq!(credit(run), 16, "a pass with no intake read");
     });
 }
 
 #[test]
 fn a_pass_s_second_intake_read_gains_no_credit() {
-    with_a_stopped_plan(|ctx, kernel, credit| {
+    with_a_stopped_plan(|ctx, kernel, run| {
         ctx.marked(|| {
             read(kernel);
-            assert_eq!(credit(), 16);
+            assert_eq!(credit(run), 16);
             read(kernel);
             answers(PassKind::Quiet)
         });
-        assert_eq!(credit(), 16);
+        assert_eq!(credit(run), 16);
     });
+}
+
+fn spun(
+    slots: usize,
+    seed: u64,
+    most: u32,
+    step: impl Fn(&mut SlotContext) -> Did + Clone + Send + 'static,
+) -> String {
+    let passes = Arc::new(AtomicU32::new(0));
+    let role = |_| {
+        let (made, step) = (Arc::clone(&passes), step.clone());
+        vec![script(move |ctx| {
+            if made.fetch_add(1, Ordering::Relaxed) >= most {
+                return Ok(Did::Idle);
+            }
+            Ok(step(ctx))
+        })]
+    };
+    let case = scenario((0..slots).map(role).collect(), Vec::new());
+    let report = run(case, CASE, seed, Oracle::Off);
+    let failure = report.failure.expect("the spin ends the run");
+    let made = passes.load(Ordering::Relaxed);
+    assert!(made < most, "seed {seed}: {made} passes");
+    assert_eq!(failure.id, FailureId::LivenessBound, "seed {seed}");
+    let text = "the liveness phase reached its bound of ";
+    assert!(failure.detail.starts_with(text), "{}", failure.detail);
+    failure.detail
+}
+
+fn idle_pass(ctx: &mut SlotContext) {
+    let page = PageLimit::new(4).expect("a page of four rows");
+    if !ctx.is_hired() {
+        let runner = Arc::new(InMemoryRunner::default());
+        let limits = RunLimits::new(u32::MAX, u64::MAX, page);
+        let worker = Worker::new(ctx.ports(), runner, vec![source(0)], limits);
+        ctx.hire(worker.expect("a worker"), &source(0), page);
+    }
+    let pass = ctx.pass().expect("the slot's worker");
+    assert!(matches!(pass.did, PassKind::Idle | PassKind::Quiet));
 }
 
 #[test]
 fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_the_liveness_bound() {
-    const MOST: u32 = 256;
-    let page = PageLimit::new(4).expect("a page of four rows");
     for seed in 0..8 {
-        let passes = Arc::new(AtomicU32::new(0));
-        let made = Arc::clone(&passes);
-        let mut held: Option<(WorkerId, Worker)> = None;
-        let role = script(move |ctx| {
-            if made.fetch_add(1, Ordering::Relaxed) >= MOST {
-                return Ok(Did::Idle);
-            }
-            if held.as_ref().is_none_or(|(id, _)| *id != ctx.worker()) {
-                ctx.scans(&source(0), page);
-                let runner = Arc::new(InMemoryRunner::default());
-                let limits = RunLimits::new(u32::MAX, u64::MAX, page);
-                let worker = Worker::new(ctx.ports(), runner, vec![source(0)], limits);
-                held = Some((ctx.worker(), worker.expect("a worker")));
-            }
-            let (_, worker) = held.as_mut().expect("the slot's worker");
-            let pass = ctx.pass(worker);
-            assert!(matches!(pass.did, PassKind::Idle | PassKind::Quiet));
-            Ok(Did::Acted)
+        let detail = spun(1, seed, 256, |ctx| {
+            idle_pass(ctx);
+            Did::Acted
         });
-        let case = scenario(vec![vec![role]], Vec::new());
-        let report = run(case, CASE, seed, Oracle::Off);
-        let passes = passes.load(Ordering::Relaxed);
-        assert!(passes < MOST, "seed {seed}: {passes} passes");
-        let failure = report.failure.expect("the spin ends the run");
-        assert_eq!(failure.id, FailureId::LivenessBound, "seed {seed}");
-        let text = "the liveness phase reached its bound of ";
-        assert!(failure.detail.starts_with(text), "{}", failure.detail);
+        let text = "of 44 port calls, 28 planned and 16 for the passes of its workers";
+        assert!(detail.contains(text), "seed {seed}: {detail}");
+    }
+}
+
+#[test]
+fn two_slots_that_each_pass_an_idle_worker_end_at_the_liveness_bound() {
+    for seed in 0..8 {
+        let detail = spun(2, seed, 256, |ctx| {
+            idle_pass(ctx);
+            Did::Idle
+        });
+        let text = format!("{PASS_CREDIT} for the passes of its workers");
+        assert!(detail.contains(&text), "seed {seed}: {detail}");
+    }
+}
+
+#[test]
+fn a_slot_whose_every_pass_is_cheap_and_not_slack_ends_at_the_liveness_bound() {
+    for seed in 0..8 {
+        let detail = spun(1, seed, 512, |ctx| {
+            let kernel = Kernel::new(ctx.ports(), ctx.worker());
+            ctx.marked(|| {
+                let _ = kernel.intake(&source(0), 1);
+                answers(PassKind::Claimed)
+            });
+            Did::Acted
+        });
+        let text = format!("{PASS_CREDIT} for the passes of its workers");
+        assert!(detail.contains(&text), "seed {seed}: {detail}");
+    }
+}
+
+#[test]
+fn a_taskless_run_s_failure_names_the_intake_cost_that_carries_its_bound() {
+    let waves = (0..2).map(|at| Push {
+        source: 0,
+        ready: Box::new(move |view| view.world.host().intake().acked(&source(0)).get() == at),
+        content: Box::new(move |_| arrival(&format!("k{at}"))),
+    });
+    let role = script(|ctx| {
+        let acked = ctx.world().host().intake().acked(&source(0)).get();
+        if ctx.phase() == Phase::Fault || acked < 2 {
+            return Ok(Did::Idle);
+        }
+        ctx.marked(|| answers(PassKind::Started));
+        while ctx.store().now().is_ok() {}
+        Ok(Did::Acted)
+    });
+    let case = scenario(vec![vec![held_pump(2..=2)], vec![role]], waves.collect());
+    let report = run(case, CASE, 0, Oracle::Off);
+    assert_eq!((report.fault_calls, report.liveness_calls), (0, 55));
+    let detail = report.failure.expect("the loop reaches the bound").detail;
+    let text = "the liveness phase reached its bound of 55 port calls, 29 for the intake of its arrivals with one call of headroom and 26 for the passes of its workers, where";
+    assert!(detail.starts_with(text), "{detail}");
+}
+
+#[test]
+fn a_panic_frees_the_run_and_the_world_of_a_stepper_s_worker() {
+    for inside in [false, true] {
+        let (hooks, handle) = run_handle();
+        let world = Arc::new(Mutex::new(Weak::new()));
+        let sink = Arc::clone(&world);
+        let fall = move || {
+            let run = hold(&handle, "run").upgrade().expect("a live run");
+            *hold(&sink, "world") = Arc::downgrade(&run.world);
+            panic!("a planned panic");
+        };
+        let plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
+        let stepper = Box::new(Stepper::new(Arc::new(plan)));
+        let step = fall.clone();
+        let beside = script(move |ctx| {
+            if !inside && ctx.phase() == Phase::Liveness {
+                step();
+            }
+            Ok(Did::Idle)
+        });
+        let hooks = Hooks {
+            watch: Some(Box::new(move |_, call, _, _| {
+                if inside && call.method == Method::Read {
+                    fall();
+                }
+            })),
+            ..hooks
+        };
+        let case = scenario(vec![vec![stepper], vec![beside]], Vec::new());
+        let (report, run) = execute(case, CASE, 0, Oracle::Off, hooks);
+        let failure = report.failure.expect("the panic is reported");
+        assert_eq!(failure.id, FailureId::Panic, "{}", failure.detail);
+        assert!(run.upgrade().is_none(), "inside {inside}: the run");
+        let world = hold(&world, "world").upgrade();
+        assert!(world.is_none(), "inside {inside}: the world");
     }
 }
 
@@ -202,8 +353,6 @@ fn a_started_pass_raises_the_bound_of_its_phase_and_the_run_s_cap() {
 
 #[test]
 fn a_stepper_tells_the_engine_the_source_and_the_page_of_its_worker() {
-    use crate::plan_tasks::TaskPlan;
-    use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
     let (hooks, handle) = run_handle();
     let told = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&told);

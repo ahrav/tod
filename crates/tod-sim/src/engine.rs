@@ -32,10 +32,10 @@ use crate::facts::{Paths, fact_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
-use crate::liveness::{PER_SEEK, PER_WAKE};
+use crate::liveness::{PASS_CREDIT, PER_SEEK, PER_WAKE};
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, PassMark,
-    Port, Probe, Reading, SlotId, Stage, Verb, Window, hold,
+    Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -167,13 +167,21 @@ type Roles = Vec<ManuallyDrop<Box<dyn Role>>>;
 /// The count of changes outside the slot, `Core.changes` less `Passes.own`, and the phase at a pass mark.
 type Pair = (u64, Phase);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Passing {
+    #[default]
+    Outside,
+    Due,
+    Counted,
+}
+
 #[derive(Default)]
 struct Passes {
-    counts: Option<bool>,
+    passing: Passing,
     /// Subtracting `own` from `core.changes` keeps the change component of `at` stable when both counters advance
     /// together.
     own: u64,
-    slack: Option<(Pair, Option<usize>)>,
+    slack: Option<(Pair, Slack)>,
     scans: Option<(SourceId, PageLimit)>,
 }
 
@@ -285,7 +293,8 @@ impl Core {
 
     fn credited(&mut self, calls: u32) {
         let phase = self.phase_index();
-        self.credit[phase] = self.credit[phase].saturating_add(calls);
+        let credit = self.credit[phase].saturating_add(calls);
+        self.credit[phase] = credit.min(PASS_CREDIT);
     }
 
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
@@ -668,7 +677,12 @@ impl Run {
                 ),
                 (false, _) => {
                     let rest = bound.saturating_sub(liveness);
-                    format!(" {rest} planned and {liveness} for the passes of its workers,")
+                    let term = if rest == planned {
+                        "planned"
+                    } else {
+                        "for the intake of its arrivals with one call of headroom"
+                    };
+                    format!(" {rest} {term} and {liveness} for the passes of its workers,")
                 }
             };
             format!(
@@ -1210,9 +1224,9 @@ impl Run {
         let acked = positions.first().map_or(0, |(_, acked)| *acked);
         if call.method == Method::Read
             && let Some(passes) = core.passes.get_mut(&slot)
-            && let Some(counts) = &mut passes.counts
-            && std::mem::take(counts)
+            && passes.passing == Passing::Due
         {
+            passes.passing = Passing::Counted;
             core.credited(PER_SEEK);
         }
         match (grant, call.method) {
@@ -1566,29 +1580,25 @@ impl Engine for Run {
         self.core().passes.entry(slot).or_default().scans = Some((source.clone(), page));
     }
 
-    /// When a slack end at `at` pushes `nth` above `sweeps`, the next start at that pair sets `passes.counts` to
-    /// `Some(false)`.
     fn pass(&self, slot: SlotId, mark: PassMark) {
-        let slack = matches!(mark, PassMark::End { slack: true, .. });
-        let scans = self.core().passes.get(&slot).and_then(|p| p.scans.clone());
-        let sweeps = scans
-            .filter(|_| slack)
-            .map_or(0, |(source, page)| self.world.sweeps(&source, page));
+        let scans = match mark {
+            PassMark::End { slack: true, .. } => {
+                self.core().passes.get(&slot).and_then(|p| p.scans.clone())
+            }
+            _ => None,
+        };
+        let sweeps = scans.map_or(0, |(source, page)| self.world.sweeps(&source, page));
         let core = &mut *self.core();
         let passes = core.passes.entry(slot).or_default();
         let at = (core.changes.wrapping_sub(passes.own), core.phase);
         let earlier = passes.slack.filter(|(pair, _)| *pair == at);
-        let rested = earlier == Some((at, None));
-        passes.counts = (mark == PassMark::Start).then_some(!rested);
+        let earlier = earlier.map(|(_, slack)| slack);
         match mark {
-            PassMark::Start => {}
-            PassMark::End { slack: true, .. } => {
-                let nth = 1 + earlier.and_then(|(_, nth)| nth).unwrap_or(0);
-                let swept = !rested && nth <= sweeps;
-                passes.slack = Some((at, swept.then_some(nth)));
-            }
-            PassMark::End { started, .. } => {
-                passes.slack = None;
+            PassMark::Start if earlier == Some(Slack::Rested) => passes.passing = Passing::Counted,
+            PassMark::Start => passes.passing = Passing::Due,
+            PassMark::End { started, slack } => {
+                passes.passing = Passing::Outside;
+                passes.slack = slack.then(|| (at, Slack::then(earlier, sweeps)));
                 if started {
                     core.credited(PER_WAKE);
                 }
@@ -1807,7 +1817,7 @@ impl Engine for Run {
                 applied && flight.is_some_and(|f| !f.has_applied),
                 std::mem::take(&mut core.ahead[at]),
                 core.workers[at],
-                core.passes.get(&slot).is_some_and(|p| p.counts.is_some()),
+                (core.passes.get(&slot)).is_some_and(|p| p.passing != Passing::Outside),
             )
         };
         let starts = if passing && applied {
@@ -2201,9 +2211,15 @@ impl Run {
     }
 
     fn starts(&self, puts: &[Key]) -> Vec<(TaskId, EventId)> {
-        let bound = |key: &Key| match (key, self.world.read(key)?) {
-            (Key::Event(id), Record::Event(event)) => Some((event.task?, *id)),
-            _ => None,
+        if !puts.iter().any(|key| matches!(key, Key::Task(_))) {
+            return Vec::new();
+        }
+        let bound = |key: &Key| {
+            let Key::Event(id) = key else { return None };
+            match self.world.read(key)? {
+                Record::Event(event) => Some((event.task?, *id)),
+                _ => None,
+            }
         };
         let bound: Vec<_> = puts.iter().filter_map(bound).collect();
         let start = |key: &Key| {

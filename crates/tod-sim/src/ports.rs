@@ -362,6 +362,7 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// `marked` sends `PassMark::Start` before `run` and `PassMark::End` after `run` returns.
     fn pass(&self, _slot: SlotId, _mark: PassMark) {}
 
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
@@ -371,6 +372,22 @@ pub trait Engine: Send + Sync {
 pub enum PassMark {
     Start,
     End { started: bool, slack: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slack {
+    Swept(usize),
+    Rested,
+}
+
+impl Slack {
+    pub(crate) const fn then(earlier: Option<Self>, sweeps: usize) -> Self {
+        match earlier {
+            Some(Self::Swept(nth)) if nth < sweeps => Self::Swept(nth + 1),
+            None if sweeps > 0 => Self::Swept(1),
+            _ => Self::Rested,
+        }
+    }
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`

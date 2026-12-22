@@ -4,16 +4,17 @@ use std::sync::Arc;
 
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
-use tod_core::records::{Event, EventStatus, OperationState, TaskId, TaskState, WorkerId};
+use tod_core::records::{OperationState, TaskId, TaskState};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd};
 use tod_kernel::{PassKind, RunLimits, Worker};
 
-use crate::plan_tasks::{RowPlan, TaskPlan, delivery, request, source};
+use crate::plan_tasks::{RowPlan, TaskPlan, request, source};
+use crate::ports::Slack;
 use crate::report::Failure;
-use crate::roles::tasks::{event_at, operation_at, ordinal};
+use crate::roles::tasks::{next_row, operation_at, ordinal};
 use crate::roles::waits::request_in;
-use crate::roles::{Did, Role, RowState, handled, live_progress};
+use crate::roles::{Did, Role, RowState, live_progress};
 use crate::slot::{SlotContext, Stamp, open_wait};
 use crate::world::World;
 
@@ -45,14 +46,8 @@ impl Peer {
         let view = self.world.snapshot();
         let at = ordinal(&view, &self.plan, self.task)?;
         let rows = &self.plan.tasks[at].rows;
-        let event = |row| event_at(&view, &delivery(at, row));
-        let is_handled = |row| event(row).is_some_and(|event| handled(event, self.task));
-        let next = (0..rows.len()).find(|&row| !is_handled(row));
-        let ready =
-            |event: &&Event| event.task == Some(self.task) && event.status == EventStatus::Pending;
-        if let Some(row) = next
-            && let Some(event) = event(row).filter(ready)
-        {
+        let next = next_row(&view, at, rows.len(), self.task);
+        if let Some((row, Some(event))) = next {
             let (waits, effects) = match rows[row] {
                 RowPlan::Wait(wait) => (vec![request_in(&self.world, &wait, false)], Vec::new()),
                 RowPlan::Effect(to) => (Vec::new(), vec![intent(to)]),
@@ -90,20 +85,13 @@ impl ScriptedPeer for Peer {
     }
 }
 
-struct Hand {
-    made_for: WorkerId,
-    worker: Worker,
-    seeks: bool,
-    slack: Option<(Stamp, Option<usize>)>,
-}
-
 pub struct Stepper {
     plan: Arc<TaskPlan>,
-    hand: Option<Hand>,
+    seeks: bool,
+    slack: Option<(Stamp, Slack)>,
 }
 
-fn hired(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> Option<Hand> {
-    ctx.scans(&source(), PAGE);
+fn worker_of(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> Option<Worker> {
     let runner = InMemoryRunner::dropping_ended_logs();
     let (world, plan) = (ctx.shared_world(), Arc::clone(plan));
     runner.on_submit(Box::new(move |task| {
@@ -111,13 +99,7 @@ fn hired(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> Option<Hand> {
         Box::new(Peer { world, plan, task })
     }));
     let limits = RunLimits::new(u32::MAX, DEADLINE_MS, PAGE);
-    let worker = Worker::new(ctx.ports(), Arc::new(runner), vec![source()], limits);
-    Some(Hand {
-        made_for: ctx.worker(),
-        worker: worker.ok()?,
-        seeks: true,
-        slack: None,
-    })
+    Worker::new(ctx.ports(), Arc::new(runner), vec![source()], limits).ok()
 }
 
 /// `Stepper::step` returns `Did::Idle` before `ctx.pass` when `held_back` returns true.
@@ -144,7 +126,11 @@ fn held_back(plan: &TaskPlan, world: &World) -> bool {
 impl Stepper {
     #[must_use]
     pub(crate) const fn new(plan: Arc<TaskPlan>) -> Self {
-        Self { plan, hand: None }
+        Self {
+            plan,
+            seeks: true,
+            slack: None,
+        }
     }
 }
 
@@ -153,41 +139,46 @@ impl Role for Stepper {
         if ctx.is_dead() {
             return Ok(Did::Idle);
         }
-        let made_for = self.hand.as_ref().map(|hand| hand.made_for);
-        if made_for != Some(ctx.worker()) {
-            self.hand = hired(&self.plan, ctx);
+        if !ctx.is_hired() {
+            (self.seeks, self.slack) = (true, None);
+            if let Some(worker) = worker_of(&self.plan, ctx) {
+                ctx.hire(worker, &source(), PAGE);
+            }
         }
-        let Some(hand) = &mut self.hand else {
+        let before = ctx.stamp();
+        let earlier = self.slack.filter(|(at, _)| *at == before);
+        let earlier = earlier.map(|(_, slack)| slack);
+        if earlier == Some(Slack::Rested) || held_back(&self.plan, ctx.world()) {
+            return Ok(Did::Idle);
+        }
+        let Some(pass) = ctx.pass() else {
             return Ok(Did::Idle);
         };
-        let before = ctx.stamp();
-        let earlier = hand.slack.filter(|(at, _)| *at == before);
-        if earlier == Some((before, None)) || held_back(&self.plan, ctx.world()) {
-            return Ok(Did::Idle);
-        }
-        let pass = ctx.pass(&mut hand.worker);
         let after = ctx.stamp();
         let (counter, slack, seeks) = match pass.did {
             PassKind::Idle => (witness::IDLE, true, true),
-            PassKind::Quiet => (witness::QUIET, true, hand.seeks),
+            PassKind::Quiet => (witness::QUIET, true, self.seeks),
             PassKind::Claimed => (witness::CLAIMED, false, false),
             PassKind::Started => (witness::STARTED, false, false),
             PassKind::Relayed(_) => (witness::RELAYED, false, false),
             PassKind::Ended(_) => (witness::ENDED, false, true),
         };
         ctx.count(counter);
-        hand.seeks = seeks;
+        self.seeks = seeks;
         if ctx.is_dead() {
             return Ok(Did::Idle);
         }
         if !slack && after != before {
-            hand.slack = None;
             return Ok(Did::Acted);
         }
-        let nth = 1 + earlier.and_then(|(_, nth)| nth).unwrap_or(0);
-        let swept = seeks && nth <= ctx.world().sweeps(&source(), PAGE);
-        hand.slack = Some((after, swept.then_some(nth)));
-        if !swept {
+        let sweeps = if seeks {
+            ctx.world().sweeps(&source(), PAGE)
+        } else {
+            0
+        };
+        let next = Slack::then(earlier, sweeps);
+        self.slack = Some((after, next));
+        if next == Slack::Rested {
             return Ok(Did::Idle);
         }
         ctx.count(witness::SWEPT);
@@ -201,12 +192,14 @@ mod tests {
     use crate::liveness::{PER_SEEK, PER_WAKE};
     use crate::plan_waits::{completion, correlation};
     use crate::ports::Grant;
-    use crate::roles::fixture::{before_calls, past};
+    use crate::roles::claim;
+    use crate::roles::faults::grant_delivery;
+    use crate::roles::fixture::{another, before_calls, past, planned, step_and_dispatch};
     use crate::roles::tasks::Slot;
     use crate::scenarios::View;
     use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
     use crate::world::testing::{A, Rig, START, arrival, rig};
-    use tod_core::records::Timestamp;
+    use tod_core::records::{Timestamp, WorkerId};
     use tod_core::verbs::{SettleOutcome, Settlement};
     use tod_kernel::Kernel;
 
@@ -292,6 +285,97 @@ mod tests {
         assert_eq!(stage.step().0, Did::Acted);
         assert!(!world.needs_pump(&source()), "the arrival is taken in");
         assert_eq!(stage.count(witness::SWEPT), 2);
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_held_back_task_rests_the_role_with_no_pass_until_other_work_stands() {
+        let states = [
+            ("a held-back task", true),
+            ("a cancelled task beside it", true),
+            ("an untaken arrival", false),
+            ("a task that is not stored", false),
+            ("a task with an open row", false),
+            ("cancelled tasks alone", false),
+        ];
+        for (state, rests) in states {
+            let mut stage = Stage::new();
+            let (mut work, task) = planned(&stage.rig, &mut stage.slot);
+            assert_eq!(claim(&mut stage.slot, &work), Ok(Did::Acted));
+            grant_delivery(&stage.rig, Grant::FailBefore);
+            let row = work.tasks[0].rows[0].clone();
+            let sent = step_and_dispatch(&stage.rig, &mut stage.slot, task, &row);
+            assert_eq!(sent, OperationState::Unknown);
+            let cancel = |stage: &Stage, task| {
+                assert_eq!(stage.host().cancel_task(task), Ok(()));
+            };
+            match state {
+                "a held-back task" => {}
+                "an untaken arrival" => {
+                    stage.rig.shared.world.push(0, arrival("k2"));
+                }
+                "cancelled tasks alone" => cancel(&stage, task),
+                "a task that is not stored" => {
+                    let unstored = stage.role.plan.expected.tasks[0].clone();
+                    work.tasks.push(unstored);
+                }
+                _ => {
+                    let (second, other) = another(&stage.rig, &mut stage.slot, "k2", 1);
+                    work.tasks.push(second);
+                    if rests {
+                        cancel(&stage, other);
+                    }
+                }
+            }
+            let plan = (*stage.role.plan).clone();
+            stage.role = Stepper::new(Arc::new(TaskPlan {
+                expected: work,
+                ..plan
+            }));
+            let counts = stage.slot.counters();
+            let (did, calls) = stage.step();
+            assert_eq!(calls == 0, rests, "{state}: {calls} port calls");
+            assert_eq!(stage.slot.counters() == counts, rests, "{state}");
+            assert!(!rests || did == Did::Idle, "{state}");
+            stage.rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_pass_in_which_the_slot_dies_counts_its_kind_and_no_sweep() {
+        let mut stage = Stage::new();
+        stage.arrive(0);
+        stage.rig.engine.grant(A, 0, Grant::Crash);
+        assert_eq!(stage.step(), (Did::Idle, 1));
+        assert!(stage.slot.is_dead());
+        assert_eq!(stage.count(witness::QUIET), 1);
+        assert_eq!(stage.count(witness::SWEPT), 0);
+        let counts = stage.slot.counters();
+        assert_eq!(stage.step(), (Did::Idle, 0), "a dead slot");
+        assert_eq!(stage.slot.counters(), counts);
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_run_that_ends_on_an_unmoved_stamp_beside_an_untaken_arrival_is_stepped_on() {
+        let mut stage = Stage::new();
+        let mut plan = (*stage.role.plan).clone();
+        plan.tasks[0].rows = vec![RowPlan::Effect(0); 2];
+        stage.role = Stepper::new(Arc::new(plan));
+        stage.arrive(0);
+        let world = Arc::clone(&stage.rig.shared.world);
+        while stage.count(witness::RELAYED) < 2 {
+            assert_eq!(stage.step().0, Did::Acted);
+        }
+        world.push(0, arrival("k2"));
+        let before = stage.slot.stamp();
+        assert_eq!(stage.step().0, Did::Acted, "the run's end");
+        assert_eq!(stage.count(witness::ENDED), 1);
+        assert_eq!(stage.slot.stamp(), before);
+        assert_eq!(stage.count(witness::SWEPT), 1);
+        assert!(world.needs_pump(&source()), "the arrival stands untaken");
+        assert_eq!(stage.step().0, Did::Acted);
+        assert!(!world.needs_pump(&source()), "the arrival is taken in");
         stage.rig.engine.release();
     }
 

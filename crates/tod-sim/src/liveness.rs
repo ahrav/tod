@@ -24,6 +24,8 @@ pub const PER_ARRIVAL: u32 = 6;
 pub const PER_FLOOR_ARRIVAL: u32 = 7;
 pub const PER_SEEK: u32 = 16;
 pub const PER_WAKE: u32 = 26;
+/// `credited` caps each phase's credit at `PASS_CREDIT`.
+pub const PASS_CREDIT: u32 = RUN_BOUND;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
 /// arrival floor.
 pub const MIN_ARRIVALS: usize = 2;

@@ -75,6 +75,8 @@ pub struct SlotContext {
     /// Per attempt, the stamp it is held on and whether its last answer was `Contended`.
     memory: BTreeMap<Attempt, (Stamp, bool)>,
     lease: Option<Lease>,
+    /// `refill` drops `hired`.
+    hired: Option<Worker>,
 }
 
 impl SlotContext {
@@ -94,6 +96,7 @@ impl SlotContext {
             pending_words: false,
             memory: BTreeMap::new(),
             lease: None,
+            hired: None,
         }
     }
 
@@ -108,6 +111,7 @@ impl SlotContext {
         self.filled = self.shared.world.fill(self.slot, offset, engine);
         self.memory.clear();
         self.lease = None;
+        self.hired = None;
     }
 
     pub const fn worker(&self) -> WorkerId {
@@ -194,8 +198,20 @@ impl SlotContext {
         probe.map(|probe| (probe.answer, probe.judged))
     }
 
-    pub(crate) fn pass(&self, worker: &mut Worker) -> WorkerPass {
-        self.marked(|| worker.pass())
+    pub(crate) const fn is_hired(&self) -> bool {
+        self.hired.is_some()
+    }
+
+    pub(crate) fn hire(&mut self, worker: Worker, source: &SourceId, page: PageLimit) {
+        self.scans(source, page);
+        self.hired = Some(worker);
+    }
+
+    pub(crate) fn pass(&mut self) -> Option<WorkerPass> {
+        let mut worker = self.hired.take()?;
+        let pass = self.marked(|| worker.pass());
+        self.hired = Some(worker);
+        Some(pass)
     }
 
     pub(crate) fn marked(&self, run: impl FnOnce() -> WorkerPass) -> WorkerPass {
