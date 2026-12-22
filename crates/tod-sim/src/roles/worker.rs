@@ -561,6 +561,10 @@ mod tests {
 
     #[test]
     fn a_peer_asks_for_each_row_s_step_then_its_effect_then_a_park_and_a_finish() {
+        use crate::plan_tasks::destination;
+        use tod_core::records::{CancelRule, EffectKind, Trigger};
+        use tod_core::verbs::WaitRequest;
+
         let stage = Stage::new();
         let world = &stage.rig.shared.world;
         let host = stage.host();
@@ -593,7 +597,13 @@ mod tests {
             PeerMove::Ask(RunRequest::CommitStep(step)) => host.commit_step(&lease, step),
             other => panic!("a step: {other:?}"),
         };
-        let wanted = request_in(world, &wait, false);
+        let deadline = Timestamp::from_millis(world.store_time().as_millis() + wait.deadline_ms);
+        let wanted = WaitRequest::new(
+            wait.correlation,
+            Trigger::CompletionEvent,
+            deadline,
+            CancelRule::WithTask,
+        );
         let asked = peer.next(None);
         let waits = step(vec![first], vec![wanted], Vec::new(), StepEnd::Continue);
         assert_eq!(asked, waits);
@@ -601,21 +611,25 @@ mod tests {
         assert_eq!(peer.next(None), end(StepEnd::Park), "the open wait");
         let (second, _) = take(1);
         let asked = peer.next(None);
+        let expected = EffectRequest::new(
+            EffectKind::new("send").expect("a valid kind"),
+            destination(to),
+            b"relay".to_vec(),
+        );
         let sends = step(
             vec![second],
             Vec::new(),
-            vec![intent(to)],
+            vec![expected.clone()],
             StepEnd::Continue,
         );
         assert_eq!(asked, sends);
         assert_eq!(commit(asked), Ok(()));
-        let effect = PeerMove::Ask(RunRequest::RequestEffect(intent(to)));
+        let effect = PeerMove::Ask(RunRequest::RequestEffect(expected.clone()));
         assert_eq!(peer.next(None), effect, "the intent ahead of the park");
-        let id = host.request_effect(&lease, intent(to)).expect("the intent");
+        let id = host.request_effect(&lease, expected).expect("the intent");
         assert_eq!(host.dispatch(&lease, id), Ok(OperationState::Confirmed));
         assert_eq!(peer.next(None), end(StepEnd::Park));
-        let deadline = world.store_time().as_millis() + wait.deadline_ms;
-        world.move_store(Timestamp::from_millis(deadline));
+        world.move_store(deadline);
         let settled = host.settle_wait(wait.correlation, Settlement::Timeout);
         assert_eq!(settled, Ok(SettleOutcome::Settled));
         assert_eq!(peer.next(None), end(StepEnd::Finish));
