@@ -566,10 +566,20 @@ mod conformance {
             fn above(at: Position) -> Position {
                 Position::new(at.get() + 1).expect("a valid position")
             }
-            let wrong: [(&str, Answer); 6] = [
+            fn main_source() -> SourceId {
+                SourceId::new("conformance-1").expect("a valid source")
+            }
+            let wrong: [(&str, Answer); 8] = [
                 (
                     "the last of a source with no delivery is where a read from the start stands",
                     |_, _, last| if last == Position::START { FIFTH } else { last },
+                ),
+                (
+                    "the last of a source with no delivery is where a read from the start stands",
+                    |inner, _, last| match last {
+                        Position::START => inner.last(&main_source()).expect("last answers"),
+                        nth => nth,
+                    },
                 ),
                 (
                     "no read returns a position above the source's last",
@@ -591,7 +601,10 @@ mod conformance {
                 ),
                 (
                     "the last of a source is a later push's position, acknowledged or not",
-                    |_, _, last| if last > FIFTH { above(last) } else { last },
+                    |inner, source, last| {
+                        let unread = last > FIFTH && inner.acked(source) < last;
+                        if unread { above(last) } else { last }
+                    },
                 ),
                 (
                     "the last of a source is a later push's position, acknowledged or not",
@@ -599,6 +612,10 @@ mod conformance {
                         Position::START => last,
                         acked => last.max(above(acked)),
                     },
+                ),
+                (
+                    "a push or an acknowledgement at one source leaves another's last",
+                    |inner, _, last| last.max(inner.acked(&main_source())),
                 ),
             ];
             for (rule, answer) in wrong {

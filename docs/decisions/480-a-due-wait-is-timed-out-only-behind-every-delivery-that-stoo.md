@@ -32,23 +32,25 @@ What judges each clause, in the suite `conformance` of `crates/tod-core/src/port
 | Clause | Assertion | A wrong adapter that fails there first |
 |---|---|---|
 | the newest delivery's position | behind five pushes at one source and one at a second, `last` equals the position that the reads of each source reach, asked behind the pushes and again behind those reads | one above the newest delivery |
-| the same, behind a later push | asked behind a sixth push and again behind the acknowledgement through it, `last` equals the position of the read that returns the sixth | one above the newest delivery once six stand; one above the acknowledged position where that is higher |
-| a source with no delivery | ahead of any push, for each of two sources, `last` equals the position of its read from the start | an empty source answered elsewhere |
+| the same, behind a later push | asked behind a sixth push and again behind the acknowledgement through it, `last` equals the position of the read that returns the sixth | one above the sixth while it is not acknowledged; one above the acknowledged position where that is higher |
+| the same, beside another source | asked behind the last push and the last acknowledgement at the first source, `last` of the second equals the position that its read reached | the first source's acknowledged position where that is higher |
+| a source with no delivery | ahead of any push, for each of two sources, and for the second again behind five pushes at the first, `last` equals the position of its read from the start | an empty source answered elsewhere; an empty source answered by the first source's newest delivery |
 | an acknowledgement does not lower it | behind the acknowledgement of the third delivery, `last` is unchanged | an answer that falls to the acknowledged position |
 | no read returns a position above it | in every read of the suite, the batch's position is at or below `last` | an answer that does not move behind the sixth push |
 | repeated reads reach it | at the suite's own starts alone: the drains from the start and from behind the second delivery reach the position that `last` answers | none |
 
 The case `suite_refuses_a_last_that_departs_from_one_clause` of `crates/tod-core/tests/conformance_controls.rs` runs the
-six wrong adapters. `InMemoryIntake` answers its newest push, `Position::START` for a source with none. Behind an
+eight wrong adapters. `InMemoryIntake` answers its newest push, `Position::START` for a source with none. Behind an
 acknowledgement past every push, which no kernel call makes and the spool refuses, its read answers the acknowledged
 position and `last` still answers the newest push. `IntakeSpool` answers by its own `last`. In the rig the wrapper takes the call beside its gate: it has no `Method` and no grant row,
 the engine counts no such call, and a dead slot's call still reaches the adapter.
 
 ## The hold
 
-A due wait's timeout is stored once each source's take has reached the position that `last` answered at the wait's first
-due sight. It is stored as before where the take ended with an unread source. The hold covers the deliveries that reads
-of the worker's own intake return.
+A due wait's timeout is stored once each source that is not unread has reached the position that `last` answered for it at
+the wait's first due sight at which that source was not unread. Where every source is unread it is stored as before. A
+source whose take ended unread holds no wait at that sight, and it does not release a wait that another source holds. The
+hold covers the deliveries that reads of the worker's own intake return.
 
 1. *Reached.* The worker keeps in `reached`, for each source, the position that the outcome of its take reports. The
    kernel sets that position behind the chunk's commit and ahead of its acknowledgement, so a chunk that commits while its
@@ -94,9 +96,10 @@ alone.
 The figures are an outside seat's reads of its scratch form over its own patch of the walks at `e50ddda5`. They were not
 read over the form of entry 472, and no case of this entry holds them.
 
-**(a) A failed read.** A wait whose pass meets a failed read of the take-in is timed out as before: 21 of the sweep's
-2,219 waits. A source that never reads joins no note, so its wait is timed out behind a take that ends unread. Where that
-timeout's commit fails, the source joins the note at the first due sight behind a take that reads it, and the wait is held
+**(a) A failed read.** A wait whose pass meets a failed read of the take-in is timed out as before, where no other source
+holds it: 21 of the sweep's 2,219 waits, with one source. A source that never reads joins no note, so its wait is timed out
+behind a take that ends unread. Where that timeout's commit fails, the source joins the note at the first due sight behind
+a take that reads it, and the wait is held
 from there (case N9).
 
 **(b) A `last` that fails while the reads answer.** A wait never answered stays `Open` while every call fails, and an idle
@@ -110,8 +113,13 @@ start of the first sight's pass the timeout is stored in pass ceil((U - 30) / 64
 repeats, no pass ends in a claim and the due waits fit one page. A later round that stores an event has a due sight of its
 own and can store it sooner. With more than one page of due waits a held wait is met again in the due walk's next lap, and
 a due index that keeps gaining later rows need not wrap, as `82-due-waits-resume-their-completion-search.md` says, so there
-a held wait has no bound where one visit settled it before. On an idle service the pass that stores the timeout can wait
-for the idle period. Through the service's entry, the timeout stood
+a held wait has no bound where one visit settled it before. A source that joins a note late, behind an unread take or a
+failed call of `last`, is noted at what `last` answers at that later sight, so the hold then also covers what was appended
+there behind the deadline, and the timeout comes later than the first sight's backlog tells. Under this limit's conditions
+the passes are then counted from the joining sight's pass, with that source's unread count there. Each source joins once
+while the note stands: the clear of limit (e) and the new worker of limit (f) note the wait again at later positions. On
+an idle service the pass that stores the timeout can wait for the idle period. Through the service's entry, the timeout
+stood
 
 - 5,000 ms behind the take that reached the position with 31, 40, 64 and 100 unread; at 64 that is 5,341 ms behind the
   deadline, where the default branch read 341;
@@ -127,8 +135,8 @@ wait's timeout is never stored. Before this entry it was stored. By the code the
 contract, a blob read or put that fails, an id that does not mint, and the commit's error other than `Invalid`. On the
 service a fault of a store's handle ends the loop at status 1 with the fault named, and each of these errors with no such
 fault has no tell. The limit is read from the code, and no row of a run stands behind it. The kernel builds no chunk that a
-store in contract answers with `Invalid`, so behind that error the timeout is stored as before (case N3). Two more states
-of a take read the same way as this limit:
+store in contract answers with `Invalid`, so behind that error the timeout is stored as before where no other source holds
+the wait (case N3). Two more states of a take read the same way as this limit:
 
 - A failed read whose failure cannot be stored on the cursor ends with the storing's error, so its source is unread only
   where that error is `Invalid`.
@@ -227,8 +235,8 @@ deliveries, and a holder behind the loss of its lease, are each a ticket of its 
 - Line 98: "The cursor's row moves by one version with a new last good check where nothing is new, and by one more for each
   chunk of arrivals that the take-in stores." Now a failed `last` beside a due wait moves it by one more.
 - Line 100: "A completion or a due deadline of one of the running task's own waits is settled: the wait reads `Completed`
-  or `TimedOut`, and the settlement sets the task's bit (#174)." Now a due deadline is settled at the take-in that has
-  reached the wait's note, or beside an unread source.
+  or `TimedOut`, and the settlement sets the task's bit (#174)." Now a due deadline is settled at the take-in at which each
+  source that is not unread has reached the wait's note.
 - Line 213: "The due waits and the walk of open calls drain at one page a take-in too, and a completion search that
   resumes leaves the rest of the due page to a later take-in." Now a held wait of the page stays `Open`, and the due walk
   comes back to it in its next lap.
@@ -240,7 +248,8 @@ deliveries, and a holder behind the loss of its lease, are each a ticket of its 
   submitted |". Now the walk's cancel also needs a wait ahead of its deadline.
 - Line 209, its second sentence: "Where no such instance stands it costs one search of the wait's stored pending events and,
   where the wait is cancelled, two point reads and one commit; a plan of the cancel that judges again costs one read of the
-  instances and one search more." Now each attempt of the walk's cancel also reads the store's clock once.
+  instances and one search more." Now each attempt of the walk's cancel also reads the store's clock once, and a wait that
+  this reading spares costs the two point reads as well.
 - Line 126: "Eligibility is no promise of a visit ahead of the deadline: a take-in settles its due waits ahead of the walk,
   and the walk reads one page a take-in, so one worker can time such a call out inside that window before its walk reaches
   the call's page." Now a take-in leaves a held wait `Open` ahead of the walk, and the walk leaves it to a later due page.
@@ -318,7 +327,8 @@ The new cases stand beside it in `claim_behind_each_chunk` of `crates/tod-kernel
   with the source `Unreadable` by the failure's kind. The next pass asks once more, times both out and clears the failure. A
   second leg has the answer behind 100 repeats: the failed call makes no note, and the next pass ends the wait `Completed`.
   A third has two sources and a wait whose note is reached: both calls fail in one read of the due page, both sources read
-  `Unreadable`, and the wait stays `Open` until the next pass. A fourth has a second due sight in the later round of one
+  `Unreadable`, and the wait stays `Open`. The next pass times it out ahead of 100 repeats pushed between the two, so the
+  failed calls leave the note as it stood. A fourth has a second due sight in the later round of one
   pass, with and without a failed first call: `last` is asked twice, and that pass times the wait out. In a fifth the failed
   call stands between two chunks: the kept prefix is dropped, and its new key takes the later date.
 - N3, `a_due_wait_beside_an_unread_source_times_out_with_no_call_of_last`: behind a failed read, behind a refused head
@@ -337,17 +347,21 @@ The new cases stand beside it in `claim_behind_each_chunk` of `crates/tod-kernel
   source's chunk of a later round stores. It judges a ground of entry 461 and passes ahead of this change too.
 - N8, `a_held_wait_of_a_gone_call_is_left_open_by_the_walk_of_open_calls`: a parked tool call's wait, due and held, its
   instance ended at its limit, the walk's period over, and the answer behind 64 repeats. The wait is `Open` behind the first
-  pass, whose walk reads its page, and `Completed` by the answer behind the second. Ahead of the walk's clause it ends
-  `Cancelled` in the first pass. A second leg starts the walk 1 ms ahead of the deadline: the clock passes the deadline
-  behind the walk's first reading, or behind a conflict of the cancel's first commit, or fails at the cancel. Each reads
-  `Open`, then `Completed`.
+  pass, whose walk reads its page, and `Completed` by the answer behind the second, with the first pass at the deadline and
+  1 ms past it. Ahead of the walk's clause it ends `Cancelled` in the first pass. A second leg starts the walk 1 ms ahead of
+  the deadline: the clock passes the deadline behind the walk's first reading, or behind a conflict of the cancel's first
+  commit, or fails at the cancel. Each reads `Open`, then `Completed`. Against a pass whose walk lists no row, the first pass
+  of each leg reads the store's clock once more for each attempt of the cancel.
 - N9, `a_wait_first_due_beside_its_unread_source_is_held_once_that_source_reads`: one source whose read fails at the wait's
   first due sight, a timeout whose commit fails there, and the answer behind 100 repeats. The wait is `Open` behind that
   pass and behind the next, which reads 64, and then `Completed`. With a note that is taken once it reads `TimedOut` behind
   the second pass.
 - N10, `a_wait_is_held_for_the_source_of_two_that_was_unread_at_its_first_due_sight`: once for each order of two sources, the
   answer behind 100 repeats at the one whose read fails at the first due sight, 40 repeats at the other. `Open`, `Open`,
-  `Completed`.
+  `Completed`. Two legs have no answer, and each source keeps the position it was noted at. In one, 100 repeats are pushed at
+  the noted source ahead of the pass in which the late one joins: `Open`, `TimedOut`. In the other both sources are noted,
+  one is unread for a pass while the other holds the wait, and 100 repeats are pushed at it ahead of its next read: `Open`,
+  `Open`, `TimedOut`.
 
 ## What waits
 

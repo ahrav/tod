@@ -298,6 +298,11 @@ impl Kernel {
     /// `cancel_parked` leaves the wait `Open` when the store clock reads at or past its deadline. A failed clock reading
     /// also leaves the wait `Open`.
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
+    ///
+    /// When the store clock reads at or past the wait's deadline, `cancel_parked` leaves the wait `Open` for
+    /// `settle_due_page` because the intake may still hold the wait's completion unread. `cancel_call` cancels an `Open`
+    /// wait before and after its deadline. See
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`.
     fn cancel_parked(&self, judged: &Wait, read: u64) -> Result<(), KernelError> {
         let mut judged_at = Some(read);
         self.attempt(|| {

@@ -7867,7 +7867,9 @@ mod acceptance {
                     let health = fx.rig.kernel.intake_health(source).unwrap();
                     assert_eq!(health.state, HealthState::Unreadable, "{source:?}");
                 }
+                let tail = push(&fx, "seen", 100);
                 fx.did();
+                assert!(position(&fx) < tail, "the pass ends ahead of the new end");
                 assert_eq!(read(&fx), (WaitState::TimedOut, 6));
 
                 for failing in [0, 1] {
@@ -7919,14 +7921,16 @@ mod acceptance {
                         fx.did();
                         assert_eq!(fx.rig.wait(awaited).state, WaitState::Open, "{what}");
                     }
-                    let source = &fx.rig.source;
-                    if end == "a refused head" {
-                        let head = oversized(&fx, "refused");
-                        fx.rig.ports.intake().push(source, head);
-                    } else if end == "a failed read" {
-                        fx.rig.ports.intake().fail_next_reads(source, 1);
-                    } else {
-                        fx.clocked.refuse_commit.store(true, Ordering::SeqCst);
+                    let (source, spool) = (&fx.rig.source, fx.rig.ports.intake());
+                    match end {
+                        "a failed read" => spool.fail_next_reads(source, 1),
+                        "a refused head" => {
+                            spool.push(source, oversized(&fx, "refused"));
+                        }
+                        "an invalid commit" => {
+                            fx.clocked.refuse_commit.store(true, Ordering::SeqCst);
+                        }
+                        other => panic!("no plant stands for {other}"),
                     }
                     super::arrive(&fx, "answer", awaited);
                     fx.did();
@@ -8088,8 +8092,7 @@ mod acceptance {
                 assert_eq!((read, fx.rig.wait(awaited).state), expected);
             }
 
-            #[test]
-            fn a_held_wait_of_a_gone_call_is_left_open_by_the_walk_of_open_calls() {
+            fn gone_call(ahead: u64) -> (Fixture, TaskId, CorrelationId) {
                 let (mut fx, _) = counted();
                 handled(&mut fx, "seen");
                 let lease = fx.rig.leased_task("call");
@@ -8101,69 +8104,92 @@ mod acceptance {
                 let due = deadline.as_millis() - START;
                 fx.at(due - 31_000);
                 fx.worker.take_in();
-                fx.at(due);
+                fx.at(due - ahead);
                 let compute = fx.rig.ports.compute();
                 compute.reap(deadline);
                 assert_eq!(compute.live(), [], "the instance ended at its limit");
                 push(&fx, "seen", 64);
                 super::arrive(&fx, "answer", job);
-                let walks = fx.store.due_reads(DueIndex::OpenWaitDeadline);
-                fx.did();
-                let walks = fx.store.due_reads(DueIndex::OpenWaitDeadline) - walks;
-                let read = (fx.rig.wait(job).state, walks);
-                assert_eq!(read, (WaitState::Open, 2), "the due page, then the walk's");
-                fx.did();
-                let key = DeliveryKey::new("answer").unwrap();
-                let delivery = DeliveryId::new(fx.rig.source.clone(), key);
-                let row = fx.rig.observer().event_by_delivery(&delivery).unwrap();
-                let Some(Record::Event(answer)) = row.map(Versioned::into_record) else {
-                    panic!("the second pass stores the answer");
+                (fx, lease.task, job)
+            }
+
+            fn walking_pass(fx: &mut Fixture, job: CorrelationId) -> (WaitState, [usize; 4]) {
+                let counts = |fx: &Fixture| {
+                    let waits = fx.store.reads(&Key::Wait(job));
+                    let walks = fx.store.due_reads(DueIndex::OpenWaitDeadline);
+                    let claims = super::claimable_pages(fx);
+                    [waits, walks, claims, fx.store.clock_reads()]
                 };
-                let ended = (fx.rig.wait(job).state, answer.status);
-                assert_eq!(ended, (WaitState::Completed, EventStatus::Handled));
+                let before = counts(fx);
+                fx.did();
+                let after = counts(fx);
+                let read = std::array::from_fn(|at| after[at] - before[at]);
+                (fx.rig.wait(job).state, read)
+            }
+
+            #[test]
+            fn a_held_wait_of_a_gone_call_is_left_open_by_the_walk_of_open_calls() {
+                let (mut fx, _, job) = gone_call(0);
+                let mut ended = fx.rig.wait(job);
+                ended.state = WaitState::Cancelled;
+                fx.rig.put(Record::Wait(ended));
+                let (_, [waits, walks, claims, base]) = walking_pass(&mut fx, job);
+                assert_eq!([waits, walks, claims], [0, 2, 1], "the walk lists no row");
+                let attempts = |count: usize| [1 + count, 2, 1, base + count];
+
+                for past in [0, 1] {
+                    let (mut fx, _, job) = gone_call(0);
+                    fx.at(fx.now() - START + past);
+                    let read = walking_pass(&mut fx, job);
+                    let what = "one attempt of the cancel, ms past the deadline";
+                    assert_eq!(read, (WaitState::Open, attempts(1)), "{what}: {past}");
+                    fx.did();
+                    let key = DeliveryKey::new("answer").unwrap();
+                    let delivery = DeliveryId::new(fx.rig.source.clone(), key);
+                    let row = fx.rig.observer().event_by_delivery(&delivery).unwrap();
+                    let Some(Record::Event(answer)) = row.map(Versioned::into_record) else {
+                        panic!("the second pass stores the answer");
+                    };
+                    let ended = (fx.rig.wait(job).state, answer.status);
+                    let expected = (WaitState::Completed, EventStatus::Handled);
+                    assert_eq!(ended, expected, "{what}: {past}");
+                }
 
                 for moved in ["behind the walk's reading", "behind a conflict", "never"] {
-                    let (mut fx, _) = counted();
-                    handled(&mut fx, "seen");
-                    let lease = fx.rig.leased_task("call");
-                    let request = ToolRequest::new(vec![COMMAND_V1, 7]);
-                    let job = fx.rig.kernel.run_tool(&lease, request).unwrap();
-                    let park = tod_core::verbs::Step::new(vec![], vec![], vec![], StepEnd::Park);
-                    fx.rig.kernel.commit_step(&lease, park).unwrap();
+                    let (mut fx, task, job) = gone_call(1);
                     let deadline = fx.rig.wait(job).deadline;
-                    let due = deadline.as_millis() - START;
-                    fx.at(due - 31_000);
-                    fx.worker.take_in();
-                    fx.at(due - 1);
-                    fx.rig.ports.compute().reap(deadline);
-                    push(&fx, "seen", 64);
-                    super::arrive(&fx, "answer", job);
-                    let (records, clocked) = (fx.rig.worker_store(), fx.clocked.clone());
-                    let bump = bump_row(fx.rig.worker_store(), Key::Task(lease.task));
-                    let store = fx.store.clone();
-                    fx.store.before_get(Key::Wait(job), move || match moved {
-                        "never" => clocked.fail_now.store(true, Ordering::SeqCst),
-                        "behind a conflict" => store.before_commit(move || {
-                            bump();
-                            records.set(deadline);
-                        }),
-                        _ => records.set(deadline),
-                    });
-                    let mut read = Vec::new();
-                    for _ in 0..2 {
-                        fx.did();
-                        read.push(fx.rig.wait(job).state);
-                    }
-                    let what = "a walk begun 1 ms ahead of the deadline, which passes";
-                    let expected = [WaitState::Open, WaitState::Completed];
-                    assert_eq!(read, expected, "{what} {moved}");
-                    let conflicts = usize::from(moved == "behind a conflict");
+                    let (records, store) = (fx.rig.worker_store(), fx.store.clone());
+                    let bump = bump_row(fx.rig.worker_store(), Key::Task(task));
+                    let pass = move || records.set(deadline);
+                    let (hook, conflicts): (Box<dyn FnOnce() + Send>, usize) = match moved {
+                        "behind the walk's reading" => (Box::new(pass), 0),
+                        "behind a conflict" => {
+                            let conflict = move || {
+                                bump();
+                                pass();
+                            };
+                            (Box::new(move || store.before_commit(conflict)), 1)
+                        }
+                        "never" => {
+                            let fail = move || store.fail_next_clock(PortErrorKind::Unavailable);
+                            (Box::new(fail), 0)
+                        }
+                        other => panic!("no plant stands for {other}"),
+                    };
+                    fx.store.before_get(Key::Wait(job), hook);
+                    let read = walking_pass(&mut fx, job);
+                    let what =
+                        format!("a walk begun 1 ms ahead of the deadline, which passes {moved}");
+                    let expected = (WaitState::Open, attempts(1 + conflicts));
+                    assert_eq!(read, expected, "{what}");
+                    let lost = Err(CommitError::Conflict(Key::Task(task)));
+                    let attempts = fx.store.commit_attempts();
+                    let refused = attempts.iter().filter(|tried| **tried == lost).count();
                     let ran = fx.store.ran();
-                    assert_eq!(
-                        (ran.before_get, ran.before_commit),
-                        (1, conflicts),
-                        "{what}"
-                    );
+                    let ran = (ran.before_get, ran.before_commit, refused);
+                    assert_eq!(ran, (1, conflicts, conflicts), "{what}");
+                    fx.did();
+                    assert_eq!(fx.rig.wait(job).state, WaitState::Completed, "{what}");
                 }
             }
 
@@ -8203,6 +8229,28 @@ mod acceptance {
                         fx.did();
                         let state = fx.rig.wait(awaited).state;
                         assert_eq!(state, expected, "the answer at {name}");
+                    }
+
+                    use WaitState::{Open, TimedOut};
+                    for (at_source, at_other, late, states) in [
+                        (10, 40, &other, [Open, TimedOut].as_slice()),
+                        (40, 120, &source, &[Open, Open, TimedOut]),
+                    ] {
+                        let (mut fx, _) = counted_over(&["side"]);
+                        first_seen(&mut fx, &source);
+                        first_seen(&mut fx, &other);
+                        let awaited = due_wait(&fx);
+                        repeats(&fx, &source, at_source);
+                        repeats(&fx, &other, at_other);
+                        for (pass, expected) in states.iter().enumerate() {
+                            let unread = u64::from(pass + 2 == states.len());
+                            fx.rig.ports.intake().fail_next_reads(&source, unread);
+                            repeats(&fx, late, 100 * u64::from(pass + 1 == states.len()));
+                            fx.did();
+                            let state = fx.rig.wait(awaited).state;
+                            let what = "no answer, later repeats at";
+                            assert_eq!(state, *expected, "{what} {late:?}, pass {pass}");
+                        }
                     }
                 }
             }

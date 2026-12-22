@@ -258,8 +258,9 @@ impl Intake for InMemoryIntake {
 }
 
 /// `conformance` pushes arrivals through `push` into two sources it names from `run`, so a caller over a shared
-/// adapter passes a fresh `run` for each call. `conformance` panics at the first `read`, `ack` or `last` that departs from
-/// the rules of [`Intake`].
+/// adapter passes a fresh `run` for each call. `conformance` panics on the first failed assertion about `read`, `ack` or
+/// `last`. [`Intake`] states the rules of `read` and `ack`;
+/// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` states those of `last`.
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
     let name = |suffix: &str| {
         SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")
@@ -293,16 +294,19 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
     let arrivals = [a1, a2, a3, a4, a5];
     let n = arrivals.len();
-    for empty in [&source, &peer] {
+    let empty = |source: &SourceId| {
         assert_eq!(
-            newest(empty),
-            read(empty, Position::START, 1).position(),
+            newest(source),
+            read(source, Position::START, 1).position(),
             "the last of a source with no delivery is where a read from the start stands"
         );
-    }
+    };
+    empty(&source);
+    empty(&peer);
     for arrival in &arrivals {
         push(&source, arrival.clone());
     }
+    empty(&peer);
     let lone = Arrival::new(
         arrivals[0].key().clone(),
         arrivals[0].kind().clone(),
@@ -439,6 +443,11 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         [risen, newest(&source)],
         [later.position(); 2],
         "the last of a source is a later push's position, acknowledged or not"
+    );
+    assert_eq!(
+        newest(&peer),
+        peer_batch.position(),
+        "a push or an acknowledgement at one source leaves another's last"
     );
     let drained = read(&source, Position::START, n);
     assert!(
