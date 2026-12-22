@@ -10219,6 +10219,7 @@ mod first_use {
         #[test]
         fn at_the_bound_a_pass_beside_a_reader_waits_the_busy_timeout_out() {
             const WAIT: Duration = Duration::from_millis(25);
+            const LIMIT: Duration = Duration::from_millis(2_500);
             let at = compartment(106);
             let (dir, root) = stored("at_the_bound_a_pass_waits", at, STORED);
             let path = root.join(crate::hex(at) + ".db");
@@ -10273,13 +10274,19 @@ mod first_use {
                 0,
                 "the busy timeout reads 0 behind the pass"
             );
-            let held = held_briefly(&path);
+            let holder = open_file(&path).expect("open a further connection");
+            holder
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
             let start = Instant::now();
             let answer = store.lock().open[&at]
                 .connection
                 .execute_batch("BEGIN IMMEDIATE; ROLLBACK");
             let spent = start.elapsed();
-            held.join().expect("the holder gives the lock back");
+            holder
+                .execute_batch("ROLLBACK")
+                .expect("give the write lock back");
+            drop(holder);
             assert_eq!(
                 answer.map_err(|error| error.sqlite_error_code()),
                 Err(Some(ErrorCode::DatabaseBusy)),
@@ -10288,6 +10295,10 @@ mod first_use {
             assert!(
                 spent >= WAIT,
                 "behind the pass the statement that takes the write lock waits at least the handle's wait of {WAIT:?} before it answers busy: {spent:?}; it runs on the handle's connection because a put at the bound runs its own pass, under the pass's own handler, ahead of the write"
+            );
+            assert!(
+                spent < LIMIT,
+                "behind the pass the statement answers busy inside {LIMIT:?}: {spent:?}"
             );
             reader
                 .execute_batch("COMMIT")
