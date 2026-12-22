@@ -369,7 +369,10 @@ fn timed_check(dir: &Path, log: &Path) -> ExitCode {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let mut readings = std::collections::BTreeMap::new();
     let (mut stored, mut acked, mut absent) = (0, 0, 0);
-    for fields in text.lines().map(|line| line.split('\t').collect::<Vec<_>>()) {
+    for fields in text
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+    {
         let number = fields.get(1).and_then(|n| n.parse::<u64>().ok());
         match (fields.as_slice(), number) {
             (["T", _, at], Some(n)) => {
@@ -387,7 +390,9 @@ fn timed_check(dir: &Path, log: &Path) -> ExitCode {
         }
     }
     let under = first < stored;
-    println!("CLOCK\tfirst={first}\tstored={stored}\tacked={acked}\tunder={under}\tabsent={absent}");
+    println!(
+        "CLOCK\tfirst={first}\tstored={stored}\tacked={acked}\tunder={under}\tabsent={absent}"
+    );
     ExitCode::SUCCESS
 }
 
@@ -586,7 +591,12 @@ pub fn run(args: &[&str]) -> ExitCode {
             let count: u64 = count.parse().expect("a count");
             let base: u64 = base.parse().expect("a base in milliseconds");
             let stride: u64 = stride.parse().expect("a stride in milliseconds");
-            timed(Path::new(dir), Path::new(log), count, stepping(base, stride))
+            timed(
+                Path::new(dir),
+                Path::new(log),
+                count,
+                stepping(base, stride),
+            )
         }
         ["timed-check", dir, log] => timed_check(Path::new(dir), Path::new(log)),
         ["check", store, dir, log] => {
