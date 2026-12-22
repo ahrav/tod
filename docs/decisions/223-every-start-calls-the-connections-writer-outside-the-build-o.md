@@ -27,9 +27,68 @@ root holds the next start back. Such a hold would cover both exits and is no par
 
 The case `a_failed_put_ends_the_start_and_the_next_start_on_the_same_root_stores_both_connections` of
 `crates/tod/tests/serve_failed_write.rs` pins this conduct as it stands: a restart on the same root repeats the put and
-the commit. The decision panel settles the conduct ahead of the first deployment, and a later ticket that changes it
-moves this case by name. The case sets a file size limit and rewrites the compartment's file at 65,536-byte pages. At the
-store's 512-byte pages the puts of both manifests fit under the least limit that leaves room for an index file.
+the commit. The decision panel ruled on the conduct on 22 December 2026, as the next section holds it, and a later ticket
+that changes it moves this case by name. The case sets a file size limit and rewrites the compartment's file at
+65,536-byte pages. At the store's 512-byte pages the puts of both manifests fit under the least limit that leaves room
+for an index file.
+
+## The conduct behind a blob fault, as the decision panel ruled it
+
+**The stated conduct.** Behind a fault of the blob store, at the start's exit and at the loop's, the service ends at
+status 1 with the fault named in its line and in the health file. The line holds the fault's text. The health file holds
+the reason's word, `connections` behind the writer's put and `stores` at the loop's exit. A restart on the same root with
+no copy is the service's stated conduct. This narrows, for the service alone, the duty that
+`192-a-writer-stores-the-two-connections-and-their-manifests.md` states under "After a blob error on disk" and that
+`crates/tod-blob-fs/src/lib.rs` states for its callers. The narrowed sentences of decision 192 are, for the root and for a
+compartment:
+
+- "A fault at the step "sync the root" binds the caller to the duty that `crates/tod-blob-fs/src/lib.rs` states under
+  "Order for callers": it puts nothing more under that root as it stands, through any handle, drops every handle and
+  copies the store into a new directory in the order of that file's restore paragraph before it commits a record that
+  names a payload put after the failure."
+- "The on-disk pair then stops meeting the pairing condition above for that compartment: before a call commits a record
+  that names a payload of that compartment, the caller drops every handle and copies the store into a new directory in the
+  order of the restore paragraph."
+
+Both files keep their bytes. One sentence was to stand in the blob store's doc behind "A new `open` of the same root returns
+a handle with no memory of the failure, so the duty binds the caller.", and to name this file as the place where the duty
+is narrowed for the service. The builders' comment check refused three wordings of it, so the pointer stands here alone,
+and the sentence is a row of the documents list.
+
+**Its ground.**
+
+- The service's start refuses every store directory that is not on XFS. `on_xfs`, at line 225 of
+  `crates/tod/src/serve/setup.rs`, refuses a directory whose file system type reads as anything but `xfs`. `judge` calls
+  it at line 419 for the data directory, `records`, `blobs` and `spool`, and every start reaches `judge` through `open`
+  (lines 164 and 396). A first start also calls it at line 146 for `var/tod`, ahead of the build of `data`.
+- Each start's first use of a compartment writes its log again, syncs it, copies every frame into the main file and syncs
+  that file, so what a refused sync left in doubt is written and synced again by the restart. The step is `first_use` of
+  `crates/tod-blob-fs/src/write.rs`. It writes and copies where the log holds bytes, and syncs an empty log alone.
+- An outside measurement of 22 December 2026 read the restart 5 s on with no copy equal to the control with the copy in 84
+  rows. In 48 of them the refused sync was that of the blob store's root, inside the start's manifest put and inside a
+  step's put of a payload. In 36 it was that of a compartment's main file and of its log. On each image every manifest and
+  payload read by its key, every answered arrival's event stood with a whole payload, and a start on the image came up.
+
+**Its limits.**
+
+- The 84 rows are a library's model on one host, with a restart by a script and no unit. In the model a refused sync drops
+  a file's dirty marks, and a directory's names become durable with any passed sync.
+- In a harsher model, where a refused sync of a directory loses the names that waited on it while later syncs pass, one
+  cell loses: behind a clean stop, with the root's sync refused at the first put of the next start and the process ended
+  inside that call, the restart answers arrivals whose payloads a power loss then takes, with the service healthy. That
+  was read in 4 rows. The 4 rows with the copy lose nothing.
+- On XFS under a kernel an outside row reads that a refused sync which commits names shuts the file system down, so that
+  cell ends loud there.
+- Neither a mark in the root nor a sync and a read of the names at the start tells that cell.
+
+**What it owes.** A device row ahead of the first deployment's act, in this ticket's chaos stage: on the deployment's own
+XFS volume, kernel and mount options, under the unit's restart with no copy, a real write-back failure at each of the three
+syncs, a power loss behind the restart, and the image judged by key. A row that differs from the control with the copy
+brings this entry back to the decision panel. The operator's copy stays the runbook's act. Its sign is the unit's journal
+line with the blob fault's text.
+
+**Who keeps the whole duty.** Every other caller of the blob store keeps it, and so does any change that lifts or widens
+the check of the file system. The blob store's stated limit on ext4 stays outside this entry.
 
 ## No start compares a stored connection with the listed value
 
@@ -79,7 +138,8 @@ Each quoted text keeps its bytes where it stands.
   change of what the writer stores, as the section on the comparison lists it.
 - The same file: "After an `Error::Blob` from the on-disk pair, the caller reads `FsBlobStore::fault` on the blob store's
   handle before it drops the handle." The start drops its handles without that read, and a unit's restart repeats the put
-  and the commit ahead of any copy, as above.
+  and the commit ahead of any copy, as above. The section on the conduct behind a blob fault quotes the two sentences on
+  the copy and narrows them for the service.
 - `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "the start reads the registration on every start and
   writes nothing". The check of the registration writes nothing. The start then stores each absent connection.
 - `218-a-start-reads-its-three-references-between-the-open-of-data.md`: "The order of a start: `starting`; the set-up and
