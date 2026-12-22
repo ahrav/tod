@@ -11,17 +11,31 @@ ended. `223-the-first-deployment-s-stores-end-in-place-changes-of-stored.md` end
 of the other commands keep their bytes.
 
 `main` releases its locks on standard output and standard error, since the thread that writes the start line takes
-standard output for itself. It then hands the entry
+standard output for itself. It reads the three references `TOD_TLS_KEY`, `TOD_TLS_CERT` and `TOD_FRONT_CERT` once each
+and the working directory once, as the root. Where the working directory does not read, the root is `.`, which the start
+refuses by name. `main` hands the words, the root and the three values to `serve::start` and ends with its status.
+
+`serve::start` calls the entry with
 
 - the host's own values, `Host::system`;
-- the three references, the values of `TOD_TLS_KEY`, `TOD_TLS_CERT` and `TOD_FRONT_CERT`, each read once. An unset name is
-  an absent reference. A value outside UTF-8 is handed on with U+FFFD in the place of the bytes that do not read, which
-  the reader's grammar refuses, so a trust anchor that is set and unreadable ends the start and never reads as unset;
-- the working directory as the root, read once, or `.` where it does not read, which the start refuses by name;
+- the three references. An unset name is an absent reference. A value outside UTF-8 is handed on with U+FFFD in the place
+  of the bytes that do not read, which the reader's grammar refuses. So a trust anchor that is set and unreadable ends the
+  start and never reads as unset;
 - the constant `serve::CLIENT_PROGRAM`, `/usr/bin/aws`, as the client. No setting of the binary changes it.
 
-`main` ends with the entry's status. Where the pipe, the thread or the handler of the stop signals cannot be made, `main`
-prints `tod serve: root: the stop signals: <the error>` and ends at status 1 ahead of the entry, with no path touched.
+Where the pipe, the thread or the handler of the stop signals cannot be made, `serve::start` touches no path. A line that
+`serve::args::parse` refuses still ends at status 2 with the usage line. Any other line ends at status 1 with `tod serve:
+root: the stop signals: <the error>`, through `serve::said`.
+
+## What this asks of the deployment's unit
+
+The deployment's unit stands outside this repository. Three of its settings rest on facts of the service.
+
+- The stop timeout, by the bound in `223-a-stop-signal-ends-the-service-at-the-top-of-its-next-pass.md`.
+- `KillMode=mixed`, so that a stop inside the start does not end the platform's client under a read.
+- `LimitCORE=0`. `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md` says of the copies of the
+  listener's key in memory that "None of them reaches a file". A core file would hold them, and the service sets no limit
+  of its own.
 
 ## What no repository test reads
 
@@ -31,19 +45,22 @@ the built binary calls the platform's client, which no test may do.
 
 The cases read a part of it. `the_deployment_s_line_with_no_usable_reference_ends_unhealthy_with_listener_at_status_1` of
 `crates/tod/tests/deploy_contract.rs` starts the built binary with a reference that the reader refuses ahead of its child.
-The refusal names the chain where `TOD_TLS_KEY` alone is set and the key where the other two are, so the case reads those
-two names. No case reads `TOD_FRONT_CERT`, the constant path in use, or the release of standard output.
+With `TOD_TLS_KEY` alone set the refusal names the chain as absent, and with `TOD_TLS_CERT` beside it the refusal is the
+reader's, of the key. So the case reads those two names. No case reads `TOD_FRONT_CERT`, the constant path in use, or the
+release of standard output.
 
 ## The cases
 
-- The case above has four rows: no name set, all but the key's, the key's alone, and the key's and the chain's. Each ends at
-  status 1 with its one line and an empty standard output, `unhealthy` with `listener`, and both connection records stored.
+- The case above has five rows: no name set, all but the key's, the key's alone, the key's and the chain's, and the same two
+  with a key's value outside UTF-8. Each ends at status 1 with its one line and an empty standard output, `unhealthy` with
+  `listener`, and both connection records stored.
 - `every_other_line_of_serve_reads_status_2_and_its_usage_line_and_creates_no_path`: six wrong lines through the built binary.
 - `line_hands_every_word_behind_serve_on`, a unit case of `crates/tod/src/cli.rs`.
 - The closed list of `the_sources_read_the_environment_by_the_closed_list_alone`, in `crates/tod/tests/serve.rs` and
   `crates/tod/tests/serve_parts.rs`, gains the three names and holds seven reads of `src/main.rs`.
 - `the_four_forms_read_200_and_every_other_form_reads_400_with_no_store_call` lists the binary's words `load`, `drill`,
   `drill-holder` and `serve` as `OTHER_WORDS`. The operator endpoint reads 400 for each.
-- The guards that held the deployment's line at status 2 leave `usage_errors_print_nothing`, `every_other_line_is_usage`,
-  `line_routes_load_to_its_own_words_and_every_other_line_to_parse` and `crates/tod/tests/drill.rs`, whose case
-  `the_deployments_line_of_serve_still_reads_the_existing_usage_line` held nothing else and leaves whole.
+- The guards that held the deployment's line at status 2 leave `usage_errors_print_nothing`, `every_other_line_is_usage` and
+  `crates/tod/tests/drill.rs`. The case of the last, `the_deployments_line_of_serve_still_reads_the_existing_usage_line`,
+  leaves whole. It also pinned the text of the existing usage line, which `usage_errors_print_nothing` still pins. The bare
+  word `serve` leaves the usage lines of `line_routes_load_to_its_own_words_and_every_other_line_to_parse`.

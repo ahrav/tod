@@ -9,8 +9,8 @@ and under which scope.
 
 The call stands outside the build of `data`. The build runs once, at a first start, and a kill between its rename and
 the call leaves a root with no connection record. The next start's call completes that root. A start over a root that
-holds both records reads two keys and commits nothing. `serve::wire::registered_in` answers the scope's id, which the
-call takes, so no start reads the registration again for it.
+holds both records reads two keys and commits nothing. The scope is that of the compartment which the check of
+the registration answers, so no start reads the registration again for it.
 
 An error of the writer ends the start `unhealthy` with the reason `connections` at status 1. The line is
 
@@ -27,8 +27,9 @@ act.
 The writer decides by the presence of a key, and this ticket adds no comparison. No release has changed a constant of
 `INTAKE` or `TRACKER`, so every record that the writer stored holds the listed text, and the first deployment's head makes
 its stores empty. The first change that edits a constant of `INTAKE` or `TRACKER`, or the stored form of a connection's
-manifest, brings the comparison and its error in the same pull request. Until then a stored connection that differs by
-damage is not told.
+manifest, brings the comparison and its error in the same pull request. That change also says how the row of a standing store
+moves, since the writer stores absent keys alone. Until then a stored connection that differs by damage, or that a later
+release wrote, is not told.
 
 ## The cases
 
@@ -67,3 +68,9 @@ Each quoted text keeps its bytes where it stands.
 - `205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md`: "the first deployment's ticket owes it beside its
   call of the connections writer of #189". The set-up's registration already puts the blob of no bytes in the
   compartment of the scope of `intake`, which is the compartment of both connections, so the call adds no put of it.
+- `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "judges the root as the next start judges it",
+  and "The word leaves out three steps that a start takes beside the judgment". A start takes a fourth, the writer's call.
+  `tod status` does not call the writer, so it can read a root whose next start ends with `connections`.
+- `192-a-writer-stores-the-two-connections-and-their-manifests.md`: "No case drives a commit that answers `Conflict` or a
+  commit that applies and answers `Unavailable`". The second case above drives the conflict. The rest of the sentence
+  stands.

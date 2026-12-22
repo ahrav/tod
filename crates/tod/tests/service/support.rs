@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{Stepped, Stopping, Wait, Woke};
+use tod::serve::run::{Board, Faults, Stepped, Stepper, StopAsked, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::{Host, References, Stops};
 use tod::stores;
@@ -103,8 +103,19 @@ pub fn private_dirs(dir: &Path) {
     made.create(dir).expect("the directories are made");
 }
 
-pub fn unstopped() -> Stopping {
-    Box::new(|| false)
+pub fn unstopped() -> StopAsked {
+    Arc::new(|| false)
+}
+
+pub fn looped(
+    stepper: Stepper,
+    faults: &Faults,
+    wait: Wait,
+    stops: &Stops,
+    health: &mut tod::serve::health::HealthFile,
+    board: &Board,
+) -> u8 {
+    tod::serve::run::run(stepper, faults, wait, &unstopped(), stops, health, board)
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -936,7 +947,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         wake: Arc::new(|| {}),
-        stopping: unstopped(),
+        stop_asked: unstopped(),
         stops,
         fns: fns(),
         read_deadline: tod::serve::READ_DEADLINE,

@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use tod_host_os::signals::stopping;
+use tod_host_os::signals::on_stop;
 
 const CASE: &str = "each_stop_signal_sets_the_flag_and_wakes_once_and_ends_no_process";
 const CHILD: &str = "signals-child";
@@ -16,10 +16,36 @@ unsafe extern "C" {
     safe fn raise(signal: i32) -> i32;
 }
 
+fn action(signal: i32) -> (bool, [i32; 2]) {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: `libc::sigaction` accepts a null pointer for the new action, and `action` has room for one
+    // `libc::sigaction` value.
+    let read = unsafe { libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) };
+    assert_eq!(read, 0, "the registered action reads");
+    // SAFETY: `libc::sigaction` returned 0, so it wrote the current action to `action`.
+    let action = unsafe { action.assume_init() };
+    // SAFETY: `libc::sigaction` initialized `action.sa_mask`, and `action` outlives each `libc::sigismember` call.
+    let masked = SIGNALS.map(|(held, _)| unsafe { libc::sigismember(&action.sa_mask, held) });
+    (action.sa_flags & libc::SA_RESTART != 0, masked)
+}
+
 fn child(signal: i32) {
+    let (_running, ended) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(HANG) == Err(RecvTimeoutError::Timeout) {
+            std::process::exit(1);
+        }
+    });
     let (wake, woken) = mpsc::channel();
-    let stopped = stopping(move || wake.send(()).expect("the case waits")).expect("the handler");
+    let stopped = on_stop(move || wake.send(()).expect("the case waits")).expect("the handler");
     assert!(!stopped(), "ahead of the signal");
+    for (signal, name) in SIGNALS {
+        assert_eq!(
+            action(signal),
+            (true, [0, 0]),
+            "SA_RESTART and an empty mask: {name}"
+        );
+    }
     assert_eq!(raise(signal), 0, "the signal is sent");
     assert!(stopped(), "the handler set the flag");
     assert_eq!(woken.recv_timeout(HANG), Ok(()), "the wake");
@@ -32,7 +58,7 @@ fn child(signal: i32) {
         Err(RecvTimeoutError::Disconnected),
         "one wake for every signal of the process"
     );
-    let again = stopping(|| {}).map(drop).map_err(|error| error.kind());
+    let again = on_stop(|| {}).map(drop).map_err(|error| error.kind());
     assert_eq!(again, Err(ErrorKind::AlreadyExists), "a second call");
 }
 

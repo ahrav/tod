@@ -40,7 +40,7 @@ use self::{
 #[cfg(feature = "host-os")]
 use self::{
     host::HostFns,
-    run::{Stopping, Wait, Wake},
+    run::{StopAsked, Wait, Wake},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
@@ -50,7 +50,7 @@ pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub wake: Wake,
-    pub stopping: Stopping,
+    pub stop_asked: StopAsked,
     pub stops: Stops,
     pub fns: HostFns,
     #[cfg(feature = "listener-https")]
@@ -63,12 +63,12 @@ pub struct Host {
 impl Host {
     pub fn system() -> std::io::Result<Self> {
         let (wait, wake) = run::waking();
-        let woken = wake.clone();
+        let wake_at_stop = wake.clone();
         Ok(Self {
             store_clock: Arc::new(tod_store_sqlite::system_clock),
             wait,
             wake,
-            stopping: Box::new(tod_host_os::signals::stopping(move || woken())?),
+            stop_asked: Arc::new(tod_host_os::signals::on_stop(move || wake_at_stop())?),
             stops: Arc::new(|_| {}),
             fns: HostFns::system(),
             read_deadline: READ_DEADLINE,
@@ -250,6 +250,12 @@ fn said(line: impl Display) -> u8 {
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn usage() -> u8 {
+    let _ = writeln!(std::io::stderr(), "{}", args::USAGE);
+    2
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn rooted(entry: impl Display, found: impl Display) -> String {
     format!("root: {entry}: {found}")
 }
@@ -275,8 +281,7 @@ pub fn entry(
     client: &Path,
 ) -> u8 {
     let Ok(args) = args::parse(words) else {
-        let _ = writeln!(std::io::stderr(), "{}", args::USAGE);
-        return 2;
+        return usage();
     };
     let reads = Reads {
         references,
@@ -346,7 +351,7 @@ pub fn entry(
         stepper,
         &faults,
         host.wait,
-        &host.stopping,
+        &host.stop_asked,
         &host.stops,
         &mut health,
         &board,
@@ -362,4 +367,18 @@ pub fn entry(
         return said(rooted("standard output", found));
     }
     status
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[must_use]
+pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -> u8 {
+    let host = match Host::system() {
+        Ok(host) => host,
+        Err(_) if args::parse(words.clone()).is_err() => return usage(),
+        Err(error) => return said(rooted("the stop signals", error)),
+    };
+    let named = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());
+    let [key, chain, anchor] = values.map(named);
+    let references = References { key, chain, anchor };
+    entry(words, root, host, references, Path::new(CLIENT_PROGRAM))
 }

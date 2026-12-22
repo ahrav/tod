@@ -715,7 +715,8 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(
-            counts, [1; 7],
+            counts,
+            [1; READS.len()],
             "each read of the list stands once in its file"
         );
         let read = READS[0].1;

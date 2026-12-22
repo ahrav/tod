@@ -19,7 +19,7 @@ use tod_core::records::{DeliveryId, Position, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, RecordStore},
-    records::{CompartmentId, ContentHash, ScopeId},
+    records::{CompartmentId, ContentHash},
 };
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
@@ -249,7 +249,7 @@ fn open(
     let spool = layout.data().join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?;
+    let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?.scope();
     store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, layout.data().display()))?;
     Ok((opened, entropy, producer))
@@ -273,9 +273,7 @@ type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let data = Path::new(super::layout::DATA);
-    registered_in(data, opened, publish, None)
-        .map(CompartmentId::of)
-        .map_err(|refusal| refusal.reason())
+    registered_in(data, opened, publish, None).map_err(|refusal| refusal.reason())
 }
 
 fn registered_in(
@@ -283,7 +281,7 @@ fn registered_in(
     opened: &Opened,
     publish: &Publish,
     health: Option<&mut super::health::HealthFile>,
-) -> Result<ScopeId, super::health::Refusal> {
+) -> Result<CompartmentId, super::health::Refusal> {
     use super::health::{Reason, Refusal};
     use super::setup;
     use crate::stores::{BLOBS, RECORDS};
@@ -337,7 +335,7 @@ fn registered_in(
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
     held(opened, &source, (acked, stored), data, health)?;
-    Ok(scope.id)
+    Ok(compartment)
 }
 
 fn spool_extent<E>(

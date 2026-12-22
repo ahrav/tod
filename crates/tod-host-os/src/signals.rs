@@ -13,7 +13,7 @@ static WAKING: OnceLock<PipeWriter> = OnceLock::new();
 ///
 /// `stopping` returns the error of the pipe, of the thread's spawn or of `libc::sigaction`, and `AlreadyExists`
 /// when an earlier call has set `WAKING`.
-pub fn stopping(wake: impl FnOnce() + Send + 'static) -> io::Result<fn() -> bool> {
+pub fn on_stop(wake: impl FnOnce() + Send + 'static) -> io::Result<fn() -> bool> {
     let (mut woken, waking) = io::pipe()?;
     std::thread::Builder::new().spawn(move || {
         if woken.read_exact(&mut [0]).is_ok() {

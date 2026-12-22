@@ -1,6 +1,5 @@
-use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{CLIENT_PROGRAM, Host, References, status, wire};
+use tod::serve::{status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
@@ -69,7 +68,13 @@ fn main() -> ExitCode {
         }
         Ok(Line::Serve(words)) => {
             drop((out, err));
-            return ExitCode::from(serve(words));
+            let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let values = [
+                std::env::var_os("TOD_TLS_KEY"),
+                std::env::var_os("TOD_TLS_CERT"),
+                std::env::var_os("TOD_FRONT_CERT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values));
         }
         Ok(Line::Version) => {
             let line = format!(
@@ -145,25 +150,6 @@ fn main() -> ExitCode {
         },
     };
     ExitCode::from(exit as u8)
-}
-
-fn serve(words: Vec<OsString>) -> u8 {
-    let host = match Host::system() {
-        Ok(host) => host,
-        Err(error) => {
-            let _ = writeln!(io::stderr(), "tod serve: root: the stop signals: {error}");
-            return 1;
-        }
-    };
-    let text = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());
-    let references = References {
-        key: text(std::env::var_os("TOD_TLS_KEY")),
-        chain: text(std::env::var_os("TOD_TLS_CERT")),
-        anchor: text(std::env::var_os("TOD_FRONT_CERT")),
-    };
-    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let client = Path::new(CLIENT_PROGRAM);
-    tod::serve::entry(words, &root, host, references, client)
 }
 
 enum Leased {

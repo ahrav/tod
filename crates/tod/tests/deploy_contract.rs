@@ -1,11 +1,13 @@
 #[path = "service/support.rs"]
 mod support;
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use tod::serve::Host;
@@ -24,96 +26,97 @@ fn child() {
         return;
     };
     let dir = std::env::current_dir().expect("the child's working directory");
-    let (references, client) = support::given();
-    if role == "conflict" {
-        let host = every_start_calls_the_connections_writer::conflicting(&dir);
-        let status = tod::serve::entry(words, &dir, host, references, &client);
-        std::process::exit(i32::from(status));
+    if role == "second" {
+        drop(Host::system().expect("the first host's own values"));
+        std::process::exit(i32::from(tod::serve::start(
+            words,
+            &dir,
+            [None, None, None],
+        )));
     }
-    let mut host = Host::system().expect("the host's own values");
-    match role.as_str() {
-        "busy" => {
-            let own = std::mem::replace(&mut host.stopping, support::unstopped());
-            let own = Arc::new(Mutex::new(own));
-            let read = move || (own.lock().unwrap_or_else(PoisonError::into_inner))();
-            host.stopping = Box::new(read.clone());
-            host.stops = support::stops(move |stop| {
-                if let Stop::Stepped(_) = stop {
-                    println!("@stepped");
-                    while !read() {
-                        std::thread::yield_now();
-                    }
-                }
-            });
-        }
-        "idle" => {
-            let (mut wait, _) = run::waking();
-            std::mem::swap(&mut wait, &mut host.wait);
-            host.wait = Box::new(move |_| {
-                println!("@waiting");
-                wait(Duration::MAX)
-            });
-        }
+    let host = match role.as_str() {
+        "busy" => the_stop_signal::busy(),
+        "idle" => the_stop_signal::idle(),
+        "conflict" => every_start_calls_the_connections_writer::conflicting(&dir),
         other => panic!("an unknown role {other}"),
-    }
+    };
+    let (references, client) = support::given();
     let status = tod::serve::entry(words, &dir, host, references, &client);
     std::process::exit(i32::from(status));
 }
 
-fn end(root: &Case, clock: &StoreClock, ids: &[&str]) {
+fn start_until_idle(case: &Case, clock: &StoreClock, delivered: &[&str]) {
     let host = support::host(clock, support::done_at_first_wait(), support::no_stops());
-    assert_eq!(support::entry(support::line(), root.root(), host), 0);
-    support::delivered(&root.layout(), clock, ids);
+    assert_eq!(support::entry(support::line(), case.root(), host), 0);
+    support::delivered(&case.layout(), clock, delivered);
 }
 
 mod the_stop {
     use super::*;
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::wire::{self, Wired};
 
-    fn word(stepped: &Stepped) -> &'static str {
-        match stepped {
-            Stepped::Passed(pass) => match pass.did {
-                PassKind::Claimed => "claimed",
-                PassKind::Started => "started",
-                PassKind::Relayed(_) => "relayed",
-                PassKind::Ended(EndCause::Finished) => "finished",
-                _ => "another pass",
-            },
-            _ => "no pass",
+    fn word(seen: &Seen) -> &'static str {
+        let Seen::Stepped(Stepped::Passed(pass)) = seen else {
+            return "no pass";
+        };
+        match pass.did {
+            PassKind::Claimed => "claimed",
+            PassKind::Started => "started",
+            PassKind::Relayed(_) => "relayed",
+            PassKind::Ended(EndCause::Finished) => "finished",
+            _ => "another pass",
         }
     }
 
     #[test]
     fn a_stop_set_behind_a_busy_pass_ends_the_loop_at_the_top_of_the_next_pass() {
         let busy = ["claimed", "started", "relayed", "finished"];
-        for last in 0..=busy.len() {
+        for last in 1..=busy.len() {
             let case = Case::new("deploy-stop-pass");
             let clock = StoreClock::at(START);
-            end(&case, &clock, &[]);
+            start_until_idle(&case, &clock, &[]);
             support::append(&case.layout(), &["a", "b"]);
-            let (log, stopped) = (Log::default(), Arc::new(AtomicBool::new(last == 0)));
-            let (seen, set, steps) = (log.stops(), Arc::clone(&stopped), AtomicUsize::new(0));
-            let stops = support::stops(move |stop| {
-                seen(stop);
-                if let Stop::Stepped(_) = stop
-                    && steps.fetch_add(1, Ordering::SeqCst) + 1 == last
-                {
-                    set.store(true, Ordering::SeqCst);
-                }
-            });
-            let mut host = support::host(&clock, log.wait(|_| Woke::Done), stops);
-            host.stopping = Box::new(move || stopped.load(Ordering::SeqCst));
+            let log = Log::default();
+            let mut host = support::host(&clock, log.wait(|_| Woke::Done), log.stops());
+            let steps = log.clone();
+            host.stop_asked = Arc::new(move || steps.steps().len() >= last);
             assert_eq!(support::entry(support::line(), case.root(), host), 0);
-            let seen = log.seen();
-            let steps = seen.iter().map(|seen| match seen {
-                Seen::Stepped(stepped) => word(stepped),
-                Seen::Waited(_) => "waited",
-            });
-            assert_eq!(steps.collect::<Vec<_>>(), busy[..last], "{seen:?}");
+            let seen: Vec<_> = log.seen().iter().map(word).collect();
+            assert_eq!(seen, busy[..last], "every step and wait of the loop");
             assert_eq!(support::status(&case.layout()), support::healthy());
             clock.advance(LEASE_TERM_MS + 1);
-            end(&case, &clock, &["a", "b"]);
+            start_until_idle(&case, &clock, &["a", "b"]);
             case.finish();
         }
+    }
+
+    #[test]
+    fn a_stop_that_stands_ahead_of_the_first_pass_ends_the_loop_with_no_pass() {
+        let case = Case::new("deploy-stop-first");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock,
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = support::wired(&case, &clock);
+        support::append(&layout, &["a"]);
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let (log, asked) = (Log::default(), Arc::new(|| true) as run::StopAsked);
+        let (wait, stops) = (log.wait(|_| Woke::Done), log.stops());
+        let status = run::run(stepper, &faults, wait, &asked, &stops, &mut health, &board);
+        assert_eq!((status, log.seen().len()), (0, 0), "{:?}", log.seen());
+        drop((board, faults, producer, opened, health, lock));
+        case.finish();
     }
 }
 
@@ -123,20 +126,51 @@ mod the_stop_signal {
     const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
     const SIGINT: i32 = 2;
 
+    fn system() -> Host {
+        let host = Host::system().expect("the host's own values");
+        assert_eq!(host.read_deadline, Duration::from_secs(5));
+        host
+    }
+
+    pub fn busy() -> Host {
+        let mut host = system();
+        let asked = Arc::clone(&host.stop_asked);
+        host.stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                println!("@stepped");
+                while !asked() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        host
+    }
+
+    pub fn idle() -> Host {
+        let mut host = system();
+        let mut wait = std::mem::replace(&mut host.wait, support::done_at_first_wait());
+        host.wait = Box::new(move |_| {
+            println!("@waiting");
+            wait(Duration::MAX)
+        });
+        host
+    }
+
     fn log(layout: &Layout) -> u64 {
         let name = format!("{}-wal", tod_intake_spool::FILE_NAME);
         let log = std::fs::metadata(layout.data().join(SPOOL).join(name));
         log.expect("the spool's log").len()
     }
 
-    fn posted(id: &str) -> Vec<u8> {
+    fn post(address: SocketAddr, client: &Arc<rustls::ClientConfig>, id: &str) {
         let arrival = support::arrival(id);
         let (payload, principal) = (arrival.payload(), "case-front-caller");
         let head = format!(
             "POST /v1/intake HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\n\r\n",
             payload.len()
         );
-        [head.as_bytes(), payload].concat()
+        let answer = support::exchange(address, client, &[head.as_bytes(), payload].concat());
+        assert_eq!(support::parts(&answer).0, ACCEPTED, "{id}");
     }
 
     fn started(case: &Case, keys: &support::Keys, role: &str) -> (support::Child, SocketAddr) {
@@ -165,13 +199,12 @@ mod the_stop_signal {
         for signal in [support::SIGTERM, SIGINT] {
             let case = Case::new("deploy-stop-busy");
             let (keys, layout) = (support::keys(), case.layout());
+            let client = support::client(&keys, true);
             let (mut child, address) = started(&case, &keys, "busy");
             child.line(support::OUT, "@stepped");
             assert_eq!(support::status(&layout), support::healthy());
-            let client = support::client(&keys, true);
             for id in ["a", "b", "c"] {
-                let answer = support::exchange(address, &client, &posted(id));
-                assert_eq!(support::parts(&answer).0, ACCEPTED, "{id}");
+                post(address, &client, id);
             }
             assert!(log(&layout) > 0, "the arrivals stand in the log");
             assert!(child.signal(signal), "the signal is sent");
@@ -183,55 +216,72 @@ mod the_stop_signal {
             let records = support::open_records(&layout, &clock);
             assert_eq!(support::events(&records), [], "each arrival is pending");
             drop(records);
-            end(&case, &clock, &["a", "b", "c"]);
+            start_until_idle(&case, &clock, &["a", "b", "c"]);
             case.finish();
         }
     }
 
     #[test]
-    fn a_stop_signal_inside_the_idle_wait_ends_a_wait_with_no_period_and_then_the_host_at_0() {
+    fn an_arrival_and_then_a_stop_signal_each_end_an_idle_wait_with_no_period() {
         for signal in [support::SIGTERM, SIGINT] {
             let case = Case::new("deploy-stop-idle");
             let (keys, layout) = (support::keys(), case.layout());
-            let (mut child, _) = started(&case, &keys, "idle");
+            let (mut child, address) = started(&case, &keys, "idle");
+            child.line(support::OUT, "@waiting");
+            post(address, &support::client(&keys, true), "a");
             child.line(support::OUT, "@waiting");
             assert!(child.signal(signal), "the signal is sent");
             let ran = child.ended();
             assert_eq!(ran.status.code(), Some(0), "signal {signal}: {ran:?}");
-            assert_eq!(lines(&ran, "@waiting"), 1, "the loop ends behind one wait");
+            assert_eq!(lines(&ran, "@waiting"), 2, "no wait behind the stop");
             assert_eq!(log(&layout), 0, "signal {signal}: the last close");
+            let clock = StoreClock::at(tod_store_sqlite::system_clock().as_millis());
+            support::delivered(&layout, &clock, &["a"]);
             case.finish();
         }
     }
 
     #[test]
-    fn each_wake_ends_one_wait_and_a_period_ends_the_next() {
+    fn a_wake_ahead_of_a_wait_and_one_behind_it_each_end_a_wait_and_so_does_its_period() {
         let (mut wait, wake) = run::waking();
         let (answer, answers) = mpsc::channel();
+        wake();
         let waiting = std::thread::spawn(move || {
             for period in [Duration::MAX, Duration::MAX, Duration::ZERO] {
                 let woke = wait(period);
                 answer.send(woke).expect("the case reads each answer");
             }
         });
-        for woken in [true, true, false] {
-            if woken {
-                wake();
-            }
-            assert_eq!(answers.recv_timeout(support::DEADLINE), Ok(Woke::Again));
-        }
+        let next = || answers.recv_timeout(support::DEADLINE);
+        assert_eq!(next(), Ok(Woke::Again), "the wake ahead of the first wait");
+        wake();
+        assert_eq!(next(), Ok(Woke::Again), "the second wake");
+        assert_eq!(next(), Ok(Woke::Again), "the period of the third wait");
         waiting.join().expect("each wait ends");
+    }
+
+    #[test]
+    fn stop_signals_that_cannot_be_set_up_end_a_start_at_status_1_and_a_wrong_line_at_2() {
+        let found = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        let refused = format!("tod serve: root: the stop signals: {found}\n");
+        let usage = format!("{}\n", tod::serve::args::USAGE);
+        for (words, status, line) in [(&LINE[..], 1, refused), (&LINE[2..], 2, usage)] {
+            let case = Case::new("deploy-stop-second");
+            let command = support::rerun("child", "second", case.root(), words);
+            let ran = support::ran_with(command, "second", "");
+            assert_eq!(ran.status.code(), Some(status), "{ran:?}");
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            assert_eq!(support::listing(case.root()), [], "no path is touched");
+            case.finish();
+        }
     }
 }
 
 mod every_start_calls_the_connections_writer {
     use super::*;
-    use std::collections::BTreeSet;
 
     use tod::connections::{INTAKE, TRACKER};
     use tod_core::ports::blob_store::BlobStore;
-    use tod_core::ports::clock::InMemoryClock;
-    use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::records::{
         CompartmentId, Connection, ConnectionId, ConnectionState, ConnectorName, ConnectorVersion,
@@ -244,19 +294,10 @@ mod every_start_calls_the_connections_writer {
     ];
 
     fn built(case: &Case) -> Layout {
-        let (layout, clock) = (case.layout(), StoreClock::at(START));
-        let ids = InMemoryClock::new(Timestamp::from_millis(START));
-        let opened = tod::serve::setup::set_up(
-            &layout,
-            &clock.host(),
-            &BTreeSet::new(),
-            (&ids, &InMemoryEntropy::new(223)),
-            &support::no_stops(),
-            support::fns(),
-        );
+        let opened = tod::load::set_up(case.root(), &StoreClock::at(START).host());
         let records = opened.expect("the set-up builds").records;
         assert_eq!(stored(&*records), [], "the set-up stores no connection");
-        layout
+        case.layout()
     }
 
     fn stored(records: &dyn RecordStore) -> Vec<Versioned> {
@@ -286,7 +327,7 @@ mod every_start_calls_the_connections_writer {
         let case = Case::new("deploy-connections");
         let layout = built(&case);
         let clock = StoreClock::at(START + 7);
-        end(&case, &clock, &[]);
+        start_until_idle(&case, &clock, &[]);
         let opened = tod::stores::open_on(layout.data(), clock.host()).expect("the stores open");
         let scope = support::registered(&opened.records);
         let first = stored(&opened.records);
@@ -301,7 +342,7 @@ mod every_start_calls_the_connections_writer {
         }
         drop(opened);
         clock.advance(1_000);
-        end(&case, &clock, &[]);
+        start_until_idle(&case, &clock, &[]);
         let records = support::open_records(&layout, &clock);
         assert_eq!(
             stored(&records),
@@ -340,7 +381,9 @@ mod every_start_calls_the_connections_writer {
         let mut host = support::host(&clock, support::done_at_first_wait(), stops);
         let (read, done) = (clock.host(), AtomicBool::new(false));
         host.store_clock = Arc::new(move || {
-            if payloads(&layout) == 3 && !done.swap(true, Ordering::SeqCst) {
+            if usize::try_from(payloads(&layout)) == Ok(1 + ROWS.len())
+                && !done.swap(true, Ordering::SeqCst)
+            {
                 let records = support::open_records(&layout, &clock);
                 let planted = planted(support::registered(&records));
                 let commit = records.commit(Transaction::new().put(planted, Expect::Absent));
@@ -363,12 +406,16 @@ mod every_start_calls_the_connections_writer {
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         let out = String::from_utf8_lossy(&ran.stdout);
         let marks = out.lines().filter_map(|line| line.split_once('@'));
-        let (hook, written): (Vec<&str>, Vec<&str>) = marks
-            .map(|(_, mark)| mark)
-            .partition(|mark| *mark == "planted");
-        assert_eq!(hook, ["planted"], "the hook fired once: {out}");
-        let versions = ["written Starting", "written Unhealthy(Connections)"];
-        assert_eq!(written, versions, "each version of the health file");
+        let marks: Vec<&str> = marks.map(|(_, mark)| mark).collect();
+        let marked = [
+            "written Starting",
+            "planted",
+            "written Unhealthy(Connections)",
+        ];
+        assert_eq!(
+            marks, marked,
+            "the hook once between the two versions of the health file"
+        );
         assert!(!out.contains(tod::serve::STARTED), "no start line: {out}");
         let clock = StoreClock::at(START + 7);
         let records = support::open_records(&layout, &clock);
@@ -383,7 +430,7 @@ mod every_start_calls_the_connections_writer {
         assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
         assert_eq!(support::status(&layout), support::unhealthy("connections"));
         assert_eq!(stand_in.order(), [""; 0], "no reference is read");
-        end(&case, &clock, &[]);
+        start_until_idle(&case, &clock, &[]);
         let records = support::open_records(&layout, &clock);
         let tracker = connection(support::registered(&records), ROWS[1], START + 7);
         assert_eq!(
@@ -417,14 +464,14 @@ mod the_built_binary {
     ];
     const NAMES: [&str; 3] = ["TOD_TLS_KEY", "TOD_TLS_CERT", "TOD_FRONT_CERT"];
 
-    fn ran(case: &Case, words: &[&str], given: &[&str]) -> (Option<i32>, String, String) {
+    fn ran(case: &Case, words: &[&str], given: &[(&str, &[u8])]) -> (Option<i32>, String, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
         command.args(words).current_dir(case.root());
         for name in NAMES {
             command.env_remove(name);
         }
-        for name in given {
-            command.env(name, "-");
+        for (name, value) in given {
+            command.env(name, OsString::from_vec(value.to_vec()));
         }
         let ran = support::ran_with(command, "tod", "");
         let text = |bytes| String::from_utf8(bytes).expect("UTF-8");
@@ -434,16 +481,22 @@ mod the_built_binary {
     #[test]
     fn the_deployment_s_line_with_no_usable_reference_ends_unhealthy_with_listener_at_status_1() {
         let refused = format!("the key reference: {}", Fault::Reference.word());
+        let [key, chain, anchor] = NAMES.map(|name| (name, &b"-"[..]));
+        let unread = (NAMES[0], &b"\xff"[..]);
         let rows = [
-            (&[][..], "the key reference: absent"),
-            (&NAMES[1..], "the key reference: absent"),
-            (&NAMES[..1], "the chain reference: absent"),
-            (&NAMES[..2], refused.as_str()),
+            (vec![], "the key reference: absent"),
+            (vec![chain, anchor], "the key reference: absent"),
+            (vec![key], "the chain reference: absent"),
+            (vec![key, chain], refused.as_str()),
+            (vec![unread, chain], refused.as_str()),
         ];
         for (given, found) in rows {
             let case = Case::new("deploy-binary");
             let line = format!("tod serve: listener: {found}\n");
-            assert_eq!(ran(&case, &DEPLOYED, given), (Some(1), String::new(), line));
+            assert_eq!(
+                ran(&case, &DEPLOYED, &given),
+                (Some(1), String::new(), line)
+            );
             let layout = case.layout();
             assert_eq!(support::status(&layout), support::unhealthy("listener"));
             assert_eq!(support::health(&layout)["region"], "test-1");

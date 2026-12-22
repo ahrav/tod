@@ -934,7 +934,8 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(
-            counts, [1; 7],
+            counts,
+            [1; READS.len()],
             "each read of the list stands once in its file"
         );
         let read = READS[0].1;
@@ -1915,7 +1916,7 @@ mod sv_16_the_peer_asks_twice {
             store_clock: _,
             wait: _,
             wake: _,
-            stopping: _,
+            stop_asked: _,
             stops: _,
             fns: _,
             read_deadline,
@@ -2752,7 +2753,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use rusqlite::Connection;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, Stepper};
+    use tod::serve::run::{Faults, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -2958,15 +2959,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(
-            stepper,
-            &faults,
-            wait,
-            &support::unstopped(),
-            &stops,
-            &mut health,
-            &board,
-        );
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -3069,15 +3062,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, support::no_stops());
-        let status = run::run(
-            stepper,
-            &faults,
-            wait,
-            &support::unstopped(),
-            &stops,
-            &mut health,
-            &board,
-        );
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!((status, waits.load(Ordering::SeqCst)), (1, 7));
         let data = layout.data().to_path_buf();
         let named = || faults.named(&data).map(|refusal| refusal.to_string());
@@ -3155,15 +3140,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(
-            stepper,
-            &faults,
-            wait,
-            &support::unstopped(),
-            &stops,
-            &mut health,
-            &board,
-        );
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let counts: Vec<serde_json::Value> = seen.iter().map(|(count, _)| count.clone()).collect();
@@ -3260,15 +3237,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(
-            stepper,
-            &faults,
-            wait,
-            &support::unstopped(),
-            &stops,
-            &mut health,
-            &board,
-        );
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
@@ -3515,15 +3484,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         });
         let wait = Box::new(|_| Woke::Done);
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(
-            stepper,
-            &faults,
-            wait,
-            &support::unstopped(),
-            &stops,
-            &mut health,
-            &board,
-        );
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         let last = producer.last(&source).expect("last");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
@@ -4661,7 +4622,7 @@ mod sv_16_each_run_of_the_entry_asks_twice {
 mod sv_21_a_quiet_pass_and_a_late_pause {
     use super::*;
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, IDLE, Stepper};
+    use tod::serve::run::{Faults, IDLE, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::FailedCall;
@@ -4704,15 +4665,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
         assert_eq!(
-            run::run(
-                stepper,
-                &faults,
-                wait,
-                &support::unstopped(),
-                &stops,
-                &mut health,
-                &board
-            ),
+            support::looped(stepper, &faults, wait, &stops, &mut health, &board),
             0
         );
         let seen = log.seen();

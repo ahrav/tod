@@ -242,7 +242,7 @@ pub fn waking() -> (Wait, Wake) {
     (wait, wake)
 }
 
-pub type Stopping = Box<dyn Fn() -> bool + Send>;
+pub type StopAsked = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct Faults {
     records: Arc<SqliteStore>,
@@ -325,7 +325,7 @@ pub fn run(
     mut stepper: Stepper,
     faults: &Faults,
     mut wait: Wait,
-    stopping: &Stopping,
+    stop_asked: &StopAsked,
     stops: &Stops,
     health: &mut HealthFile,
     board: &Board,
@@ -333,7 +333,7 @@ pub fn run(
     let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
     loop {
-        if stopping() {
+        if stop_asked() {
             return 0;
         }
         let before = position(&*store);

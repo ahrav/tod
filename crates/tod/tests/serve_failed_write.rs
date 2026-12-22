@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::OpenFlags;
 use tod::serve::health::{Reason, Status};
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
+use tod::serve::run::{Faults, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
 use tod_blob_fs::FsBlobStore;
@@ -122,15 +122,7 @@ fn first_host(
         wait(period)
     });
     let (wait, stops) = support::guarded(wait, stops);
-    let status = run::run(
-        stepper,
-        &faults,
-        wait,
-        &support::unstopped(),
-        &stops,
-        &mut health,
-        &board,
-    );
+    let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
     let line = reads.line();
     println!("{line}");
     println!(

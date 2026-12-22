@@ -10,17 +10,21 @@ From this commit a stored shape changes only by a level raise that is read befor
 clauses, which held "until the first store that outlives a test run", end here:
 
 - "(a) The reader and the writer of a raise land in one change." A release that reads a raised level now stands on every
-  host that opens the store before a release writes that level.
+  host that opens the store before a release writes that level. The next raise is therefore the first that splits the
+  reader's highest level from the writer's, and it owes what `34-the-rules-that-keep-stored-bytes-stable.md` asks of that
+  raise. Today `RecordKind::level` is both, and `open` raises a store's form level to it and refuses a store above it.
 - "(b) The level 2 shapes of the two kinds may change in place, as the level 1 shapes of the ten other kinds may today".
   No stored shape of any kind changes in place, that of `Connection` among them.
 - "(c) A variant appended to a stored enum, a new variant of `Key` among them, joins every record that holds it with no
-  raise, and a new kind enters at level 1". An appended variant raises each kind that holds the enum. The level at which
-  a new kind enters, and what a new variant of `Key` costs the kinds that hold keys, stay the decision panel's question
-  Q15, at the first new kind after this event.
+  raise, and a new kind enters at level 1". An appended variant raises each kind that holds the enum. For
+  `Key`, `79-spend-is-the-twelfth-record-kind-with-the-code-12.md` says the same: "After the first deployment, the same
+  widening takes a level raise." At which level a new kind enters, and whether each new kind raises the kinds that hold
+  keys, is the decision panel's question Q15. No change adds a kind or a variant of `Key` until the panel has answered it.
 
-The golden constants of `crates/tod-core/src/records/form/tests.rs` are frozen from this commit: the table `GOLDENS` at
-each kind's level, `LEVEL_1_GOLDENS` and the by-hand lists. A raise adds the goldens of the new level and moves the old
-ones to a frozen reader's table with their text unedited. No test at one head sees the order of two commits, so the
+Every golden constant of `crates/tod-core/src/records/form/tests.rs` is frozen from this commit: the table `GOLDENS` at each
+kind's level, `LEVEL_1_GOLDENS`, the by-hand lists, the tables of the enums' variants, the kind codes, and the bytes of keys
+and deliveries. A raise adds the goldens of the new level and moves the old ones to a frozen reader's table with their text
+unedited. No test at one head sees the order of two commits, so the
 review of a change that touches this file holds the rule.
 
 ## The task and the run of a trace entry stay required
@@ -51,3 +55,13 @@ Each quoted text keeps its bytes where it stands.
 - `136-scope-gains-four-fields-in-its-level-1-shape.md`: "a field that a ticket adds to `Scope` before the first
   deployment stands behind the last field of the record's own". A field added from here on stands behind
   `schema_version`, as the rules that keep stored bytes stable have it.
+- `70-scope-and-sourcecursor-gain-three-fields-with-defaults.md` and
+  `70-the-join-with-ticket-136-places-paused-at-behind-state.md` give the same place rule, "a field that a ticket adds
+  before the first deployment stands behind the last field of the record's own" and "a field added before the first
+  deployment stands behind the last field of the record's own". It ends for every record.
+- `205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`: "until then a decision entry of a later ticket may
+  rename a code or move a row's class, and says so". From this commit no code is renamed and no row moves.
+- `225-the-compiled-in-engine-is-built-to-call-fdatasync.md`, of the page size of new record stores: "which waits with the
+  delivery index's digest for one ticket ahead of the first deployment's store". `227-a-new-compartment-s-file-takes-512-byte-pages.md`
+  says the same of the digest. Neither has landed. A store made from this commit on takes the digest by a layout step over
+  its rows, and keeps the page size it was made with.

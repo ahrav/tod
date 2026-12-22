@@ -43,8 +43,18 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   those four and the three references, for `serve` alone. The latter file's "the closed list holds four reads in
   `src/main.rs`" reads seven in the same way.
 - `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "or `root` for the four places ahead of the first
-  health file". The stop signals that cannot be set up are a fifth, and the line comes from `main`.
+  health file". The stop signals that cannot be set up are a fifth. "Two functions print" gains `serve::start`, which
+  prints that line through `serve::said`.
 - `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md`: "Ahead of the listener's start the process has one
   thread". A process that `main` starts has two: the second waits for the byte of a stop signal and opens nothing. Such a
   process also holds the two ends of that pipe, so a start under a limit of open files meets the limit two descriptors
   earlier than the entry alone does.
+- `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "`main` converts the one `Exit` of each arm once", as
+  `220-the-sentences-of-decision-71-that-the-command-load-ends.md` has it "of either arm". The arm of `serve` has no
+  `Exit`: `main` ends with the status that `serve::start` answers.
+- `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`: "so a test host on another file system runs every
+  case of the service". Five cases of `crates/tod/tests/deploy_contract.rs` read the host's own file system: the two of
+  the writer, the two that send a stop signal and the one of the built binary's start. They need `CARGO_TARGET_TMPDIR` on
+  XFS, as the cases of `load` do.
+- `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "None of them reaches a file" holds for what the
+  service writes. A core file of the process would hold them, which `223-the-binary-takes-the-word-serve.md` states.
