@@ -20,7 +20,8 @@
 //!   set to `drop`, a failed sync clears the file's dirty marks. With `keep`, the marks stay.
 //! - Names. Each create, link, unlink, rename, mkdir and rmdir in a tracked directory waits in
 //!   `pending.names`. With `SYNCFAULT_NAMES` set to `strict`, a passed sync of that directory makes them
-//!   durable. With `journal`, any passed sync makes every waiting name durable.
+//!   durable. With `journal`, any passed sync makes every waiting name durable. With `SYNCFAULT_NAMES_LOST`
+//!   nonempty, a failed directory sync removes that directory's waiting names from `pending.names`.
 //!
 //! `SYNCFAULT_SKIP` numbers a sync call that returns 0 and covers nothing: the kernel's sync is left out and
 //! the model keeps the file's dirty marks and the waiting names. `SYNCFAULT_CUT` numbers a sync call at which
@@ -170,6 +171,8 @@ struct Config {
     drop: bool,
     /// When `journal` is true, any passed sync makes every waiting name durable.
     journal: bool,
+    /// When `lost_names` is true, a failed directory sync removes that directory's waiting names.
+    lost_names: bool,
     /// The file the workload writes its current step into.
     step: Option<PathBuf>,
     /// When `crash` is true, the process exits inside the failed sync call.
@@ -271,6 +274,7 @@ fn load() -> Option<Config> {
         fail_file: Some(text("SYNCFAULT_FAIL_FILE")).filter(|suffix| !suffix.is_empty()),
         drop: text("SYNCFAULT_DATA") != "keep",
         journal: text("SYNCFAULT_NAMES") == "journal",
+        lost_names: !text("SYNCFAULT_NAMES_LOST").is_empty(),
         step: std::env::var_os("SYNCFAULT_STEP").map(PathBuf::from),
         crash: text("SYNCFAULT_EXIT") == "crash",
         kernel: text("SYNCFAULT_KERNEL") != "skip",
@@ -709,6 +713,21 @@ impl Config {
         }
         replace(&waiting, &kept).unwrap_or_else(fatal("write the waiting names"));
     }
+
+    /// The second tab-separated field of a line of `pending.names` holds the directory whose sync the name awaits.
+    fn forget(&self, parent: u64) {
+        let waiting = self.shadow.join("pending.names");
+        let text = fs::read_to_string(&waiting).unwrap_or_default();
+        let owner = parent.to_string();
+        let mut kept = String::new();
+        for line in text.lines() {
+            if line.split('\t').nth(1) != Some(owner.as_str()) {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        replace(&waiting, &kept).unwrap_or_else(fatal("write the waiting names"));
+    }
 }
 
 fn descriptor_name(fd: c_int) -> String {
@@ -866,6 +885,8 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         } else if dir {
             if passed {
                 config.settle(if config.journal { None } else { Some(fid) });
+            } else if config.lost_names {
+                config.forget(fid);
             }
         } else if passed {
             config.flush(fid, fd);

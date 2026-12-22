@@ -304,6 +304,11 @@ pub fn payloads(root: &Path) {
                     operation.compartment,
                     operation.payload_hash,
                 ),
+                Record::Connection(connection) => (
+                    format!("{:?}", connection.id),
+                    connection.compartment,
+                    connection.manifest,
+                ),
                 _ => continue,
             };
             let get = stores.blobs.get(compartment, &hash);
@@ -321,6 +326,9 @@ pub fn payloads(root: &Path) {
                 Err(_) => "other error",
             };
             *counts.entry((format!("{kind:?}"), class)).or_default() += 1;
+            if matches!(row.record(), Record::Event(_)) {
+                println!("event\t{name}\t{class}");
+            }
             match (&get, &within) {
                 (Ok(Some(bytes)), Ok(BoundedBlob::Within(same)))
                     if bytes == same && ContentHash::of(bytes) == hash =>
