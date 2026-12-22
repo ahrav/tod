@@ -6704,38 +6704,81 @@ mod first_use {
             dir.finish();
         }
 
+        #[derive(Default)]
+        struct ChangesAtASecondRead {
+            bytes: Vec<u8>,
+            fails: Option<(&'static str, u64)>,
+            served: std::cell::Cell<u64>,
+            rest: std::cell::Cell<bool>,
+            calls: std::cell::RefCell<Vec<(&'static str, u64, usize)>>,
+            written: std::cell::RefCell<Vec<u8>>,
+        }
+
+        impl FileExt for ChangesAtASecondRead {
+            fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                if self.fails == Some(("read", at)) {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+                let rest = self.rest.replace(!self.rest.get());
+                let served = if rest { bytes.len() } else { bytes.len() / 2 };
+                if !rest {
+                    self.calls.borrow_mut().push(("read", at, bytes.len()));
+                }
+                let from = usize::try_from(at).expect("an offset");
+                let again = u8::from(at < self.served.get());
+                for (byte, held) in bytes.iter_mut().zip(&self.bytes[from..from + served]) {
+                    *byte = held ^ again;
+                }
+                self.served.set(self.served.get().max(at + served as u64));
+                Ok(served)
+            }
+
+            fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+                if self.fails == Some(("write", at)) {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+                self.calls.borrow_mut().push(("write", at, bytes.len()));
+                self.written.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+
+        fn piece_reads(end: u64, frame: u64) -> Vec<(&'static str, u64, usize)> {
+            let most = (1 << 20) / frame * frame;
+            let starts = (32..end).step_by(usize::try_from(most).expect("a piece"));
+            let length = |at: u64| usize::try_from((end - at).min(most)).expect("a piece");
+            starts.map(|at| ("read", at, length(at))).collect()
+        }
+
+        fn each_piece_then_the_writes(end: u64, frame: u64) -> Vec<(&'static str, u64, usize)> {
+            let starts = (0..end).step_by(1 << 20);
+            let length = |at: u64| usize::try_from((end - at).min(1 << 20)).expect("a write");
+            let writes = starts.map(|at| ("write", at, length(at))).collect();
+            [vec![("read", 0, 32)], piece_reads(end, frame), writes].concat()
+        }
+
+        fn each_piece_and_its_write_in_turn(
+            end: u64,
+            frame: u64,
+        ) -> Vec<(&'static str, u64, usize)> {
+            let reads = [vec![("read", 0, 32)], piece_reads(end, frame)].concat();
+            let turn = |(_, at, length)| [("read", at, length), ("write", at, length)];
+            reads.into_iter().flat_map(turn).collect()
+        }
+
+        fn step_and_code(failure: crate::error::Failure) -> Option<(&'static str, i32)> {
+            failure.fault.map(|fault| (fault.step, fault.code))
+        }
+
+        fn failed_call(error: std::io::Error) -> crate::error::Failure {
+            crate::Fault::io("the case's call", &error).quarantine(PortErrorKind::Unavailable)
+        }
+
+        const COMPARISON: (&str, i32) = ("compare the log with the engine's index", 0);
+
         #[test]
-        fn the_second_pass_lays_salts_and_sums_in_whole_blocks_and_refuses_a_piece_that_changed() {
-            use std::cell::{Cell, RefCell};
-
-            struct Halves {
-                bytes: Vec<u8>,
-                changed: Option<usize>,
-                served: Cell<usize>,
-                rest: Cell<bool>,
-                writes: RefCell<Vec<(u64, usize)>>,
-                written: RefCell<Vec<u8>>,
-            }
-            impl FileExt for Halves {
-                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
-                    let rest = self.rest.replace(!self.rest.get());
-                    let served = if rest { bytes.len() } else { bytes.len() / 2 };
-                    let from = usize::try_from(at).expect("an offset");
-                    bytes[..served].copy_from_slice(&self.bytes[from..from + served]);
-                    let changed = self.changed.and_then(|byte| byte.checked_sub(from));
-                    if let Some(byte) = changed.filter(|byte| *byte < served) {
-                        self.served.set(self.served.get() + 1);
-                        bytes[byte] ^= u8::from(self.served.get() == 2);
-                    }
-                    Ok(served)
-                }
-
-                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
-                    self.writes.borrow_mut().push((at, bytes.len()));
-                    self.written.borrow_mut().extend_from_slice(bytes);
-                    Ok(bytes.len())
-                }
-            }
+        fn a_log_below_8_mib_is_read_once_and_judged_ahead_of_writes_of_whole_blocks_with_salts_and_sums_laid()
+         {
             const FRAME: usize = 512 + 24;
             let checksum = |sum, bytes: &[u8]| crate::write::checksum(false, sum, bytes);
             let salts = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -6763,163 +6806,155 @@ mod first_use {
                 frame[20..24].copy_from_slice(&sum.1.to_be_bytes());
                 sums.push(sum);
             }
-            let end = laid.len() as u64;
-            let second = 32 + 1_956 * FRAME;
-            assert_eq!(
-                (laid.len() - 32).div_ceil(1_956 * FRAME),
-                3,
-                "the log's frames span three pieces"
-            );
-            let failed = |error: std::io::Error| -> crate::error::Failure {
-                panic!("the log's I/O fails: {error}")
-            };
-            for (changed, refusal, writes) in [
-                (
-                    None,
-                    None,
-                    vec![(0, 983_040), (983_040, 1_048_576), (2_031_616, 65_784)],
-                ),
-                (
-                    Some(second + 24),
-                    Some("compare the log with the engine's index"),
-                    vec![(0, 983_040)],
-                ),
-            ] {
-                let file = Halves {
-                    bytes: read.clone(),
-                    changed,
-                    served: Cell::new(0),
-                    rest: Cell::new(false),
-                    writes: RefCell::default(),
-                    written: RefCell::default(),
-                };
-                let answer =
-                    crate::write::write_prefix(&file, &head, end, FRAME, &salts, sum, failed);
-                let refused = answer
-                    .err()
-                    .and_then(|failure| failure.fault)
-                    .map(|fault| fault.step);
-                assert_eq!(refused, refusal, "the answer; changed: {changed:?}");
-                assert_eq!(
-                    file.writes.take(),
-                    writes,
-                    "the writes; changed: {changed:?}"
-                );
-                let written = file.written.take();
-                assert!(
-                    written == laid[..written.len()],
-                    "each byte written is the log's, with each frame's salts and stored sum laid; changed: {changed:?}"
-                );
-            }
-            let halves = |bytes: &[u8]| Halves {
-                bytes: bytes.to_vec(),
-                changed: None,
-                served: Cell::new(0),
-                rest: Cell::new(false),
-                writes: RefCell::default(),
-                written: RefCell::default(),
-            };
+            let two = [("read", 32, 1_048_416), ("read", 1_048_448, 1_048_416)];
+            let three = [&two[..], &[("read", 2_096_864, 536)]].concat();
+            let writes = [
+                ("write", 0, 1_048_576),
+                ("write", 1_048_576, 1_048_576),
+                ("write", 2_097_152, 248),
+            ];
+            let whole = [&three[..], &writes].concat();
+            let ends = [&two[..], &writes[..1], &[("write", 1_048_576, 1_048_288)]].concat();
             let mut torn = head;
             torn[24] ^= 1;
-            for (leg, head, salts) in [
-                ("salts other than the header's", head, &[9; 8][..]),
-                ("salts of 7 bytes", head, &salts[..7]),
-                ("a header that is not whole", torn, &salts[..]),
+            let (first, third) = (32 + 24, 2_096_864 + 24);
+            let seven = &salts[..7];
+            for (leg, head, given, changed, frames, passes, calls) in [
+                ("no change", head, &salts[..], None, 3_913, true, whole),
+                ("two whole pieces", head, &salts, None, 3_912, true, ends),
+                (
+                    "the first piece's page",
+                    head,
+                    &salts,
+                    Some(first),
+                    3_913,
+                    false,
+                    three.clone(),
+                ),
+                (
+                    "the third piece's page",
+                    head,
+                    &salts,
+                    Some(third),
+                    3_913,
+                    false,
+                    three,
+                ),
+                ("other salts", head, &[9; 8], None, 3_913, false, vec![]),
+                ("salts of 7 bytes", head, seven, None, 3_913, false, vec![]),
+                ("a torn header", torn, &salts, None, 3_913, false, vec![]),
             ] {
-                let file = halves(&read);
-                let answer =
-                    crate::write::write_prefix(&file, &head, end, FRAME, salts, sum, failed);
-                let refused = answer
-                    .err()
-                    .and_then(|failure| failure.fault)
-                    .map(|fault| fault.step);
+                let end = 32 + frames * FRAME;
+                let mut bytes = read[..end].to_vec();
+                if let Some(at) = changed {
+                    bytes[at] ^= 1;
+                }
+                let file = ChangesAtASecondRead {
+                    bytes,
+                    ..Default::default()
+                };
+                let sum = sums[frames - 1];
+                let answer = crate::write::write_prefix(
+                    &file,
+                    &head,
+                    end as u64,
+                    FRAME,
+                    given,
+                    sum,
+                    failed_call,
+                );
+                let refusal = (!passes).then_some(Some(COMPARISON));
                 assert_eq!(
-                    (refused, file.writes.take()),
-                    (Some("compare the log with the engine's index"), vec![]),
-                    "{leg}: the refusal and the writes ahead of it"
+                    answer.err().map(step_and_code),
+                    refusal,
+                    "{leg}: the answer"
+                );
+                assert_eq!(file.calls.take(), calls, "{leg}: the calls");
+                let expected = if passes { &laid[..end] } else { &[] };
+                assert!(
+                    file.written.take() == expected,
+                    "{leg}: the bytes written are the first read's with each frame's salts and stored sum laid"
                 );
             }
-            let whole = second + 1_956 * FRAME;
-            let file = halves(&read[..whole]);
-            let answer = crate::write::write_prefix(
-                &file,
-                &head,
-                whole as u64,
-                FRAME,
-                &salts,
-                sums[3_911],
-                failed,
-            );
-            assert!(answer.is_ok(), "two whole pieces pass");
+        }
+
+        #[test]
+        fn a_failed_call_over_a_log_below_8_mib_ends_the_step_with_its_error_behind_the_calls_ahead_of_it()
+         {
+            const FRAME: usize = 512 + 24;
+            let (end, head) = (32 + 3_913 * FRAME as u64, [0; 32]);
+            let calls = each_piece_then_the_writes(end, FRAME as u64)[1..].to_vec();
+            for (made, (call, at, _)) in calls.iter().enumerate() {
+                let file = ChangesAtASecondRead {
+                    bytes: vec![0; usize::try_from(end).expect("a length")],
+                    fails: Some((call, *at)),
+                    ..Default::default()
+                };
+                let answer = crate::write::write_prefix(
+                    &file,
+                    &head,
+                    end,
+                    FRAME,
+                    &[0; 8],
+                    (0, 0),
+                    failed_call,
+                );
+                assert_eq!(
+                    answer.err().map(step_and_code),
+                    Some(Some(("the case's call", 5))),
+                    "the answer to a failed {call} at {at}"
+                );
+                assert_eq!(
+                    file.calls.take(),
+                    calls[..made],
+                    "the calls ahead of a failed {call} at {at}"
+                );
+            }
+            let file = ChangesAtASecondRead::default();
+            let answer = crate::write::lay_prefix(&file, &head, u64::MAX, FRAME, (0, 0));
             assert_eq!(
-                file.writes.take(),
-                [(0, 983_040), (983_040, 1_113_824)],
-                "the writes of two whole pieces"
+                answer.map_err(|error| error.kind()),
+                Err(ErrorKind::OutOfMemory),
+                "a range that no memory holds"
             );
-            assert!(
-                file.written.take() == laid[..whole],
-                "two whole pieces: the bytes written are the laid log"
+            assert_eq!(
+                file.calls.take(),
+                [],
+                "no call behind the failed allocation"
             );
         }
 
         #[test]
-        fn a_failed_read_of_a_frame_in_either_pass_answers_the_system_s_error() {
-            use std::cell::{Cell, RefCell};
-
-            struct NthRead {
-                fails: (u64, u32),
-                reads: Cell<u32>,
-                writes: RefCell<Vec<(u64, usize)>>,
-            }
-            impl FileExt for NthRead {
-                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
-                    let armed = at == self.fails.0;
-                    self.reads.set(self.reads.get() + u32::from(armed));
-                    if armed && self.reads.get() == self.fails.1 {
-                        return Err(std::io::Error::from_raw_os_error(5));
-                    }
-                    bytes.fill(0);
-                    Ok(bytes.len())
-                }
-
-                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
-                    self.writes.borrow_mut().push((at, bytes.len()));
-                    Ok(bytes.len())
-                }
-            }
-            const FRAME: usize = 512 + 24;
-            let (end, second) = (32 + 3_913 * FRAME as u64, 32 + 1_956 * FRAME as u64);
-            let failed = |error: std::io::Error| {
-                crate::Fault::io("the case's read", &error).quarantine(PortErrorKind::Unavailable)
-            };
-            for (fails, writes) in [
-                ((32, 1), vec![]),
-                ((second, 1), vec![]),
-                ((32, 2), vec![]),
-                ((second, 2), vec![(0, 983_040)]),
+        fn a_log_that_ends_at_8_mib_is_judged_whole_and_one_of_a_frame_more_is_written_piece_by_piece()
+         {
+            const FRAME: u64 = 4_256;
+            let at_the_bound = 32 + 1_971 * FRAME;
+            assert_eq!(at_the_bound, 8 << 20, "1,971 frames end at the bound");
+            let longer = at_the_bound + FRAME;
+            let turned = each_piece_and_its_write_in_turn(longer, FRAME);
+            for (end, calls) in [
+                (
+                    at_the_bound,
+                    each_piece_then_the_writes(at_the_bound, FRAME)[1..].to_vec(),
+                ),
+                (longer, turned[1..].to_vec()),
             ] {
-                let file = NthRead {
-                    fails,
-                    reads: Cell::new(0),
-                    writes: RefCell::default(),
+                let file = ChangesAtASecondRead {
+                    bytes: vec![0; usize::try_from(end).expect("a length")],
+                    ..Default::default()
                 };
-                let (head, salts) = ([0; 32], [0; 8]);
-                let answer =
-                    crate::write::write_prefix(&file, &head, end, FRAME, &salts, (0, 0), failed);
-                let fault = answer
-                    .err()
-                    .and_then(|failure| failure.fault)
-                    .map(|fault| (fault.step, fault.class, fault.code));
-                assert_eq!(
-                    fault,
-                    Some(("the case's read", crate::ErrorClass::Io, 5)),
-                    "the answer to the failed read {fails:?}"
+                let (head, frame) = ([0; 32], usize::try_from(FRAME).expect("a frame"));
+                let answer = crate::write::write_prefix(
+                    &file,
+                    &head,
+                    end,
+                    frame,
+                    &[0; 8],
+                    (0, 0),
+                    failed_call,
                 );
-                assert_eq!(
-                    file.writes.take(),
-                    writes,
-                    "the writes ahead of the failed read {fails:?}"
-                );
+                assert!(answer.is_ok(), "a log of {end} bytes of zeros passes");
+                assert_eq!(file.calls.take(), calls, "the calls over {end} bytes");
             }
         }
 
@@ -7483,6 +7518,104 @@ mod first_use {
                     later(&root, at, &named),
                     held(&named, &[true; 5]),
                     "a later handle reads every payload"
+                );
+                dir.finish();
+            }
+
+            #[test]
+            fn a_log_above_8_mib_is_read_and_written_back_piece_by_piece_and_a_changed_page_is_refused_behind_it()
+             {
+                const FRAME: usize = 512 + 24;
+                let at = compartment(477);
+                let dir = fresh("a_log_above_8_mib");
+                let root = dir.join("root");
+                made_store(&dir, &root, &[at]);
+                let store = created(&dir, &root, Durability::Full);
+                assert_eq!(store.put(at, STORED), Ok(ContentHash::of(STORED)));
+                {
+                    let mut state = store.lock();
+                    state.threshold = u64::MAX;
+                    state.open[&at]
+                        .connection
+                        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("hold the handle's close checkpoint");
+                }
+                let payloads: Vec<Vec<u8>> =
+                    (0..8).map(|n| crate::tests::numbered(n, 1 << 20)).collect();
+                for payload in &payloads {
+                    let put = store.put(at, payload);
+                    assert_eq!(put, Ok(ContentHash::of(payload)), "put 1 MiB");
+                }
+                drop(store);
+                let path = root.join(crate::hex(at) + ".db");
+                let live = files(&path)[1].clone();
+                let end = live.len() as u64;
+                assert_eq!(frame(&path), FRAME, "the log's frames hold 512-byte pages");
+                assert_eq!(
+                    (end - 32).div_ceil(1_048_416),
+                    9,
+                    "the log's frames span nine pieces: {end}"
+                );
+                let last = live.len() - FRAME;
+                let word = |at: usize| {
+                    let word = live[at..at + 4].try_into().expect("4 bytes");
+                    u32::from_be_bytes(word)
+                };
+                let sum = (word(last + 16), word(last + 20));
+                let head: [u8; 32] = live[..32].try_into().expect("a header of 32 bytes");
+                let calls = each_piece_and_its_write_in_turn(end, FRAME as u64)[1..].to_vec();
+                assert_eq!(
+                    calls[..5],
+                    [
+                        ("write", 0, 32),
+                        ("read", 32, 1_048_416),
+                        ("write", 32, 1_048_416),
+                        ("read", 1_048_448, 1_048_416),
+                        ("write", 1_048_448, 1_048_416),
+                    ],
+                    "the first five calls"
+                );
+                let mut changed = live.clone();
+                changed[last + 24] ^= 1;
+                for (leg, bytes, refusal) in [
+                    ("the log as written", &live, None),
+                    (
+                        "a page byte of the last frame changed",
+                        &changed,
+                        Some(Some(COMPARISON)),
+                    ),
+                ] {
+                    let file = ChangesAtASecondRead {
+                        bytes: bytes.clone(),
+                        ..Default::default()
+                    };
+                    let salts = &live[16..24];
+                    let answer = crate::write::write_prefix(
+                        &file,
+                        &head,
+                        end,
+                        FRAME,
+                        salts,
+                        sum,
+                        failed_call,
+                    );
+                    assert_eq!(
+                        answer.err().map(step_and_code),
+                        refusal,
+                        "{leg}: the answer"
+                    );
+                    assert_eq!(file.calls.take(), calls, "{leg}: the calls");
+                    assert!(
+                        file.written.take() == *bytes,
+                        "{leg}: the bytes written are the bytes read"
+                    );
+                }
+                let mut named = vec![STORED];
+                named.extend(payloads.iter().map(Vec::as_slice));
+                assert_eq!(
+                    later(&root, at, &named),
+                    held(&named, &[true; 9]),
+                    "a first use of the log reads every payload"
                 );
                 dir.finish();
             }
@@ -11916,7 +12049,7 @@ mod first_use {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn beside_a_log_just_past_two_pieces_the_second_write_reads_each_piece_twice() {
+        fn beside_a_log_just_past_two_pieces_the_second_write_reads_each_piece_once() {
             const PIECE: u64 = 1 << 20;
             const FRAME: u64 = 1_024 + 24;
             fn read_calls() -> u64 {
@@ -11931,7 +12064,7 @@ mod first_use {
                     .expect("the thread's count of read calls")
             }
             let peer = peer(
-                "beside_a_log_just_past_two_pieces_read_twice",
+                "beside_a_log_just_past_two_pieces_read_once",
                 1550,
                 Durability::Full,
             );
@@ -11973,9 +12106,9 @@ mod first_use {
                     .get(1)
                     .zip(marks.first())
                     .map(|(end, start)| end - start),
-                Some(9),
-                "between BEGIN and ROLLBACK the thread makes nine read calls: the first mark's own, the index \
-                 header, the log's header and three pieces, each read twice: {marks:?}"
+                Some(6),
+                "between BEGIN and ROLLBACK the thread makes six read calls: the first mark's own, the index \
+                 header, the log's header and three pieces, each read once: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");

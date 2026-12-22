@@ -6176,15 +6176,9 @@ pub(super) mod recorded {
         End,
     }
 
-    fn spared() -> bool {
-        let spared = SPARED.get();
-        SPARED.set(spared.saturating_sub(1));
-        spared > 0
-    }
-
     fn fault(call: &'static str, offset: u64) -> std::io::Result<()> {
         match FAULT.get() {
-            Some(armed) if (armed.0, armed.1) == (call, offset) && !spared() => {
+            Some(armed) if (armed.0, armed.1) == (call, offset) => {
                 Err(std::io::Error::from_raw_os_error(armed.2))
             }
             _ => Ok(()),
@@ -6193,7 +6187,9 @@ pub(super) mod recorded {
 
     fn change(offset: u64) -> Option<(u64, Change)> {
         let change = CHANGE.get().filter(|armed| armed.0 == offset)?;
-        (!spared()).then_some(change)
+        let spared = SPARED.get();
+        SPARED.set(spared.saturating_sub(1));
+        (spared == 0).then_some(change)
     }
 
     pub(crate) trait FileExt {
@@ -6270,21 +6266,19 @@ fn positioned() -> Vec<(&'static str, u64, usize)> {
 fn pieces(end: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
     let frame = page + 24;
     let most = (1 << 20) / frame * frame;
-    let length = |from: u64, to: u64| usize::try_from(to - from).expect("a piece");
-    let starts = (32..end).step_by(length(0, most));
-    let reads = starts.map(|at| ("read", at, length(at, end.min(at + most))));
-    let mut calls = vec![("read", 0, 32)];
-    calls.extend(reads.clone());
-    let mut from = 0;
-    for read in reads {
-        let reached = end.min(read.1 + most);
-        let to = if reached == end {
-            end
-        } else {
-            reached / 65_536 * 65_536
-        };
-        calls.extend([read, ("write", from, length(from, to))]);
-        from = to;
+    let mut calls = vec![("read", 0, 32), ("write", 0, 32)];
+    for at in (32..end).step_by(usize::try_from(most).expect("a piece")) {
+        let length = usize::try_from((end - at).min(most)).expect("a piece");
+        calls.extend([("read", at, length), ("write", at, length)]);
+    }
+    if end <= 8 << 20 {
+        let length = |at: u64| usize::try_from((end - at).min(1 << 20)).expect("a write");
+        calls.retain(|call| call.0 == "read");
+        calls.extend(
+            (0..end)
+                .step_by(1 << 20)
+                .map(|at| ("write", at, length(at))),
+        );
     }
     calls
 }
@@ -9888,8 +9882,8 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         written,
         [vec![("BEGIN", 0, 0)], under_lock(pieces(frames, 4_096))].concat(),
         "from the directory's sync to the log's sync: BEGIN, then the header's read, each piece of whole \
-         frames read, and each piece read again ahead of a write that ends at a block's bound or at the frames' \
-         end, with the write lock held ahead of each call, and nothing of the zeros past them"
+         frames read once, and the writes from the log's start to the frames' end, with the write lock held \
+         ahead of each call, and nothing of the zeros past them"
     );
     let (_, acked, mut deliveries) = second_commit(false);
     deliveries.extend(std::iter::repeat_n(large, 5));
@@ -10091,7 +10085,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             opened(true, false),
             Err(failed.clone()),
             vec![],
-            pieces(extent, 8_192)[..4].to_vec(),
+            pieces(extent, 8_192)[..3].to_vec(),
             "a descriptor that refuses writes",
         ),
         (
@@ -12549,7 +12543,7 @@ fn a_first_open_passes_a_long_log_and_writes_each_piece_of_whole_frames_back_onc
         (logged, positioned()),
         (Some(before), pieces(length, 4_096)),
         "the log's bytes at the step's sync are those of before the open, and the step reads the header \
-         once and each piece of whole frames twice, and writes each byte once"
+         and each piece of whole frames once, and writes each byte once behind the last read"
     );
     drop(handle);
     case.remove();
@@ -13842,13 +13836,7 @@ fn a_failed_read_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the
 #[test]
 fn a_failed_write_of_a_block_of_judged_frames_refuses_the_open_at_the_logs_step_with_the_systems_code()
  {
-    failed_piece("write", 983_040, 28, 8);
-}
-
-#[test]
-fn a_failed_second_read_of_a_piece_refuses_the_open_at_the_logs_step_with_the_systems_code() {
-    recorded::SPARED.set(1);
-    failed_piece("read", SECOND, 5, 7);
+    failed_piece("write", 1_048_576, 28, 6);
 }
 
 #[test]
@@ -13883,37 +13871,65 @@ fn four_pieces(case: &mut Scratch) -> (PathBuf, (Vec<u8>, Vec<u8>), u64) {
     (dir, before, length)
 }
 
-fn changed_piece(at: u64, spared: u32, made: usize) {
+fn changed_piece(at: u64, spared: u32) -> (Scratch, PathBuf, (Vec<u8>, Vec<u8>), u64, Stepped) {
     let mut case = case("changed-piece");
     let (dir, before, length) = four_pieces(&mut case);
     recorded::CHANGE.set(Some((at, recorded::Change::Flip(24))));
     recorded::SPARED.set(spared);
     let open = stepped(&dir, false, || {}, |_| {});
     recorded::CHANGE.set(None);
+    (case, dir, before, length, open)
+}
+
+fn four_reads(length: u64) -> Vec<(&'static str, u64, usize)> {
     let last = usize::try_from(length - 3_139_472).expect("the last piece");
-    let calls = [
+    vec![
         ("read", 0, 32),
         ("read", 32, 1_046_480),
         ("read", SECOND, 1_046_480),
         ("read", 2_092_992, 1_046_480),
         ("read", 3_139_472, last),
-        ("read", 32, 1_046_480),
-        ("write", 0, 983_040),
-        ("read", SECOND, 1_046_480),
-    ];
-    let leg = format!("a page byte of the piece at {at} changed behind {spared} reads of it");
-    assert_eq!(
-        positioned(),
-        calls[..made],
-        "{leg}: the step's calls up to its refusal"
-    );
-    refused_open(&dir, open, (&before.0, &before.1), &long_reads(3), &leg);
-    case.remove();
+    ]
+}
+
+fn four_writes(length: u64) -> Vec<(&'static str, u64, usize)> {
+    let last = usize::try_from(length - 3_145_728).expect("the last write");
+    vec![
+        ("write", 0, 1_048_576),
+        ("write", 1_048_576, 1_048_576),
+        ("write", 2_097_152, 1_048_576),
+        ("write", 3_145_728, last),
+    ]
 }
 
 #[test]
 fn a_first_open_refuses_a_changed_page_byte_of_a_later_piece_and_writes_nothing() {
-    changed_piece(SECOND, 0, 5);
+    let (case, dir, before, length, open) = changed_piece(SECOND, 0);
+    let leg = "a page byte of the second piece changed";
+    assert_eq!(positioned(), four_reads(length), "{leg}: the step's calls");
+    refused_open(&dir, open, (&before.0, &before.1), &long_reads(3), leg);
+    case.remove();
+}
+
+#[test]
+fn a_first_open_reads_each_piece_of_a_log_below_8_mib_once_and_writes_what_it_read() {
+    for at in [32, SECOND] {
+        let (case, dir, before, length, open) = changed_piece(at, 1);
+        let logged = open.logged.clone();
+        let leg = format!("a second read of the piece at {at} would answer another byte");
+        let handle = passed_open(&dir, open, length, &long_reads(3), &leg);
+        assert_eq!(
+            positioned(),
+            [four_reads(length), four_writes(length)].concat(),
+            "{leg}: the step's calls"
+        );
+        assert!(
+            logged == Some(before.1),
+            "{leg}: the log's bytes at the step's sync are those of before the open"
+        );
+        drop(handle);
+        case.remove();
+    }
 }
 
 #[test]
@@ -13940,28 +13956,13 @@ fn laid_over(flipped: &[usize]) {
         logged == Some(before.1),
         "the log's bytes at the step's sync are those of before the change"
     );
-    let mut writes = positioned();
-    writes.retain(|(call, _, _)| *call == "write");
-    let last = usize::try_from(length - 3_080_192).expect("the last write");
     assert_eq!(
-        writes,
-        [
-            ("write", 0, 983_040),
-            ("write", 983_040, 1_048_576),
-            ("write", 2_031_616, 1_048_576),
-            ("write", 3_080_192, last),
-        ],
-        "the step's four writes of the log"
+        positioned(),
+        [four_reads(length), four_writes(length)].concat(),
+        "the step's calls over the changed log"
     );
     drop(handle);
     case.remove();
-}
-
-#[test]
-fn a_first_open_refuses_a_page_byte_that_changed_behind_its_first_read_ahead_of_that_pieces_write()
-{
-    changed_piece(SECOND, 1, 8);
-    changed_piece(32, 1, 6);
 }
 
 #[test]
@@ -14005,14 +14006,106 @@ fn a_first_open_writes_a_log_of_two_whole_pieces_to_its_end() {
             ("read", 0, 32),
             ("read", 32, 1_046_480),
             ("read", SECOND, 1_046_480),
-            ("read", 32, 1_046_480),
-            ("write", 0, 983_040),
-            ("read", SECOND, 1_046_480),
-            ("write", 983_040, 1_109_952),
+            ("write", 0, 1_048_576),
+            ("write", 1_048_576, 1_044_416),
         ],
         "the last write ends at the end of the second piece"
     );
     drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_first_open_beside_a_log_above_8_mib_reads_and_writes_each_piece_in_turn_and_refuses_a_changed_page()
+ {
+    let mut case = case("above-8-mib");
+    let (dir, _) = two_commits(&mut case, false);
+    let mut peer = short(&dir);
+    peer.threshold = u64::MAX;
+    for marker in 7..15 {
+        peer.append(&source("producer"), &mebibyte(marker))
+            .expect("append a delivery of 1 MiB");
+    }
+    let kept = peer
+        .lock()
+        .as_ref()
+        .map(|kept| kept.set_db_config(super::HOLD, true));
+    kept.expect("a live connection")
+        .expect("keep the log at the peer's close");
+    drop(peer);
+    let (before, length) = (files(&dir).1, log_length(&dir));
+    assert_eq!(
+        (length - 32).div_ceil(1_046_480),
+        9,
+        "the log's frames span nine pieces: {length}"
+    );
+    let calls = pieces(length, 4_096);
+    let start = [
+        ("read", 0, 32),
+        ("write", 0, 32),
+        ("read", 32, 1_046_480),
+        ("write", 32, 1_046_480),
+        ("read", SECOND, 1_046_480),
+        ("write", SECOND, 1_046_480),
+    ];
+    assert_eq!((calls.len(), &calls[..6]), (20, &start[..]), "the calls");
+    recorded::CHANGE.set(Some((32 + 8 * 1_046_480, recorded::Change::Flip(24))));
+    let open = stepped(&dir, false, || {}, |_| {});
+    recorded::CHANGE.set(None);
+    assert_eq!(
+        (open.opened.map(drop), open.record, positioned()),
+        (
+            Err(REFUSAL),
+            vec![("BEGIN", 0), ("ROLLBACK", 0)],
+            calls.clone()
+        ),
+        "a page byte of the last piece changed: the refusal behind each piece's write, with no sync"
+    );
+    overwrite(&log_of(&dir), &before);
+    let open = stepped(&dir, false, || {}, |_| {});
+    let logged = open.logged.clone();
+    let handle = passed_open(&dir, open, length, &long_reads(8), "a log above 8 MiB");
+    assert_eq!(
+        positioned(),
+        calls,
+        "each piece's read and its write in turn"
+    );
+    assert!(
+        logged == Some(before),
+        "the log's bytes at the step's sync are those of before the open"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_log_that_ends_at_8_mib_is_judged_whole_and_one_of_a_frame_more_is_written_piece_by_piece() {
+    const FRAME: u64 = 4_256;
+    let mut case = case("at-8-mib");
+    let file = case.database(case.path().join("made.db"));
+    std::fs::write(&file, b"made").expect("write the made file");
+    let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
+    let mut made_log = File::options();
+    made_log.read(true).write(true).create_new(true);
+    let descriptor = made_log.open(&log).expect("make the log");
+    let share = super::Share::take(&file).expect("a share of the made file");
+    for (count, calls) in [(1_971_u32, 1 + 9 + 8), (1_972, 2 * (1 + 9))] {
+        let end = 32 + u64::from(count) * FRAME;
+        descriptor.set_len(end).expect("give the log its zeros");
+        let header = [made(count), made(count), vec![0; 40]].concat();
+        std::fs::write(&index, &header).expect("write the made index");
+        drop(positioned());
+        let compared = super::compare(Some(&share), &file, &descriptor, FRAME, &File::sync_all);
+        let expected = pieces(end, FRAME - 24);
+        assert_eq!(expected.len(), calls, "the count of calls over {end} bytes");
+        assert_eq!(
+            (compared, positioned()),
+            (Ok(()), expected),
+            "a log of zeros in {count} frames that ends at {end}"
+        );
+    }
+    assert_eq!(32 + 1_971 * FRAME, 8 << 20, "1,971 frames end at the bound");
+    drop((descriptor, share));
     case.remove();
 }
 

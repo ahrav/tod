@@ -91,6 +91,8 @@ const COMPARE: &str = "compare the log with the engine's index";
 /// marks and writes back in units that divide `BLOCK`. If the kernel writes back a dirty folio larger than `BLOCK`
 /// whole, the write can send bytes beyond its end to the device.
 const BLOCK: usize = 1 << 16;
+/// When `end <= SHORT`, `kept` holds the log's first `end` bytes in memory.
+const SHORT: u64 = 8 << 20;
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -601,8 +603,7 @@ impl IntakeSpool {
     /// When `compare` detects a log/index header mismatch, `whole_header` rejects the log header, or
     /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
-    /// `compare` returns `Err(MISMATCH)` if the running checksum over the admitted frames differs from the checksum in
-    /// the index header, or if a piece's running checksum in the second pass differs from its checksum in the first.
+    /// The open returns the same error if the final checksum over the admitted frames differs from the index header's.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
@@ -1602,44 +1603,47 @@ fn compare(
         return Err(MISMATCH);
     }
     let big = header[3] & 1 == 1;
-    let start = checksum(big, (0, 0), &header[..24]);
+    let mut sum = checksum(big, (0, 0), &header[..24]);
     let most = ((1 << 20) / frame).max(1) * frame;
     let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
-    let (mut buffer, each) = (vec![0; BLOCK + size(end - 32)], size(frame));
-    let (mut sum, mut sums, mut at) = (start, Vec::new(), 32);
+    if end <= SHORT {
+        let (length, most) = (usize::try_from(end).unwrap_or(usize::MAX), size(most));
+        let mut kept = Vec::new();
+        let reserved = kept.try_reserve_exact(length);
+        reserved.map_err(|error| io(error.into()))?;
+        kept.extend_from_slice(&header);
+        kept.resize(length, 0);
+        for (at, bytes) in (32..).step_by(most).zip(kept[32..].chunks_mut(most)) {
+            log.read_exact_at(bytes, at).map_err(&io)?;
+            for one in bytes.chunks_mut(size(frame)) {
+                sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
+                one[8..16].copy_from_slice(&index[32..40]);
+                one[16..20].copy_from_slice(&sum.0.to_be_bytes());
+                one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+            }
+        }
+        if sum != (word(24), word(28)) {
+            return Err(MISMATCH);
+        }
+        for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
+            log.write_all_at(blocks, at).map_err(&io)?;
+        }
+        return sync(log).map_err(&io);
+    }
+    log.write_all_at(&header, 0).map_err(&io)?;
+    let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
+    let mut at = 32;
     while at < end {
-        let bytes = &mut buffer[..size(end - at)];
+        let bytes = &mut piece[..size(end - at)];
         log.read_exact_at(bytes, at).map_err(&io)?;
         for one in bytes.chunks(each) {
             sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
         }
-        sums.push(sum);
+        log.write_all_at(bytes, at).map_err(&io)?;
         at += bytes.len() as u64;
     }
     if sum != (word(24), word(28)) {
         return Err(MISMATCH);
-    }
-    buffer[..32].copy_from_slice(&header);
-    let (mut sum, mut at, mut held) = (start, 32, 32);
-    for judged in sums {
-        let bytes = &mut buffer[held..held + size(end - at)];
-        log.read_exact_at(bytes, at).map_err(&io)?;
-        for one in bytes.chunks_mut(each) {
-            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
-            one[8..16].copy_from_slice(&index[32..40]);
-            one[16..20].copy_from_slice(&sum.0.to_be_bytes());
-            one[20..24].copy_from_slice(&sum.1.to_be_bytes());
-        }
-        if sum != judged {
-            return Err(MISMATCH);
-        }
-        at += bytes.len() as u64;
-        held += bytes.len();
-        let ready = if at == end { held } else { held - held % BLOCK };
-        log.write_all_at(&buffer[..ready], at - held as u64)
-            .map_err(&io)?;
-        buffer.copy_within(ready..held, 0);
-        held -= ready;
     }
     sync(log).map_err(&io)
 }

@@ -63,6 +63,8 @@ const PIECE: usize = 1 << 20;
 /// marks and writes back in units that divide `BLOCK`. If the kernel writes back a dirty folio larger than `BLOCK`
 /// whole, the write can send bytes beyond its end to the device.
 const BLOCK: usize = 1 << 16;
+/// When `end <= SHORT`, `lay_prefix` holds the log's first `end` bytes in memory.
+const SHORT: u64 = 8 << 20;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -417,7 +419,7 @@ const fn busy(step: &'static str) -> Fault {
     }
 }
 
-/// A write of the admitted frames marks the log's pages dirty, so the sync writes the pages that an earlier failed
+/// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
 /// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
 /// write.
 fn rewrite(
@@ -452,8 +454,8 @@ fn rewrite(
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
 /// the log and index headers have different salts, `whole_header` rejects the log header, or the running checksum
 /// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
-/// at least 32 bytes and `whole_header` rejects its first 32. At an admitted frame count above 0, `compare` calls
-/// `sync` after `write_prefix` returns `Ok(())`.
+/// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
+/// checksummed and calls `sync` after verifying `aFrameCksum`.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
@@ -495,10 +497,8 @@ pub(crate) fn compare(
     sync(log).map_err(failed)
 }
 
-/// `write_prefix` returns an error before its first write if the final running checksum differs from `frame_cksum`. It
-/// then reads each piece again, lays `salts` at bytes 8 to 15 and the running checksum at bytes 16 to 23 of each frame,
-/// and returns an error before writing a piece whose checksum differs from the one of its first read. Every write starts
-/// at a multiple of `BLOCK`, and every write but the last ends at one.
+/// When `end > SHORT`, `write_prefix` calls `log.write_all_at` for each piece before it compares `sum` with
+/// `frame_cksum`.
 pub(crate) fn write_prefix(
     log: &impl FileExt,
     head: &[u8; 32],
@@ -512,46 +512,63 @@ pub(crate) fn write_prefix(
     if head[16..24] != *salts || !whole_header(head) {
         return Err(refused());
     }
+    if end <= SHORT {
+        let laid = lay_prefix(log, head, end, frame, frame_cksum).map_err(failed)?;
+        return laid.then_some(()).ok_or_else(refused);
+    }
+    log.write_all_at(head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
-    let start = checksum(big, (0, 0), &head[..24]);
+    let mut sum = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;
-    let size = |at: u64| usize::try_from(end - at).map_or(piece, |left| left.min(piece));
-    let mut buffer = vec![0; BLOCK + piece];
-    let (mut sum, mut sums) = (start, Vec::new());
+    let mut buffer = vec![0; piece];
     for at in (32..end).step_by(piece) {
-        let read = &mut buffer[..size(at)];
+        let left = usize::try_from(end - at).map_or(piece, |left| left.min(piece));
+        let read = &mut buffer[..left];
         log.read_exact_at(read, at).map_err(&failed)?;
         for frame in read.chunks_exact(frame) {
             sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
         }
-        sums.push(sum);
+        log.write_all_at(read, at).map_err(&failed)?;
     }
     if sum != frame_cksum {
         return Err(refused());
     }
-    buffer[..32].copy_from_slice(head);
-    let (mut sum, mut held) = (start, 32);
-    for (at, judged) in (32..end).step_by(piece).zip(sums) {
-        let from = at - held as u64;
-        let read = &mut buffer[held..held + size(at)];
-        log.read_exact_at(read, at).map_err(&failed)?;
+    Ok(())
+}
+
+/// `lay_prefix` returns `Ok(false)` before writing to `log` if `sum` differs from `frame_cksum`. Each write starts at a
+/// multiple of `16 * BLOCK`, and only the last write can be shorter than that.
+pub(crate) fn lay_prefix(
+    log: &impl FileExt,
+    head: &[u8; 32],
+    end: u64,
+    frame: usize,
+    frame_cksum: (u32, u32),
+) -> std::io::Result<bool> {
+    let big = head[3] & 1 == 1;
+    let mut sum = checksum(big, (0, 0), &head[..24]);
+    let piece = PIECE / frame * frame;
+    let length = usize::try_from(end).unwrap_or(usize::MAX);
+    let mut kept = Vec::new();
+    kept.try_reserve_exact(length)?;
+    kept.extend_from_slice(head);
+    kept.resize(length, 0);
+    for (at, read) in (32..).step_by(piece).zip(kept[32..].chunks_mut(piece)) {
+        log.read_exact_at(read, at)?;
         for each in read.chunks_exact_mut(frame) {
             sum = checksum(big, checksum(big, sum, &each[..8]), &each[24..]);
-            each[8..16].copy_from_slice(salts);
+            each[8..16].copy_from_slice(&head[16..24]);
             each[16..20].copy_from_slice(&sum.0.to_be_bytes());
             each[20..24].copy_from_slice(&sum.1.to_be_bytes());
         }
-        if sum != judged {
-            return Err(refused());
-        }
-        held += size(at);
-        let last = from + held as u64 == end;
-        let ready = if last { held } else { held - held % BLOCK };
-        log.write_all_at(&buffer[..ready], from).map_err(&failed)?;
-        buffer.copy_within(ready..held, 0);
-        held -= ready;
     }
-    Ok(())
+    if sum != frame_cksum {
+        return Ok(false);
+    }
+    for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
+        log.write_all_at(blocks, at)?;
+    }
+    Ok(true)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

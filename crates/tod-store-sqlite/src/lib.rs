@@ -115,6 +115,7 @@ const PIECE: usize = 1 << 20;
 /// marks and writes back in units that divide `BLOCK`. If the kernel writes back a dirty folio larger than `BLOCK`
 /// whole, the write can send bytes beyond its end to the device.
 const BLOCK: usize = 1 << 16;
+const SHORT: u64 = 8 << 20;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
@@ -396,7 +397,7 @@ impl SqliteStore {
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// `empty_log` returns `REFUSED` before `truncate` if `rewrite_prefix` returns `Ok(None)`, the final checksum differs from the index header words at bytes 24 to 31, or `write_prefix` returns `Ok(false)`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
     /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
@@ -1216,9 +1217,8 @@ fn rewrite(
     written.and(rolled.map_err(engine)).and(idle)
 }
 
-/// `compare` bounds the rewrite by the admitted frame count at byte 16 of the engine's index header. It calls
-/// `write_prefix` only when the last sum of `rewrite_prefix` equals the two checksum words stored at bytes 24 to 31,
-/// and syncs the log only when `write_prefix` returns `true`. At a count of 0,
+/// `compare` bounds the rewrite by the admitted frame count at byte 16 of the engine's index header, and syncs
+/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31. At a count of 0,
 /// `compare` performs a read-only check: it accepts logs shorter than 32 bytes; for logs of at least 32 bytes,
 /// it reads the first 32 bytes and returns `REFUSED` where `whole_header` refuses them.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
@@ -1246,11 +1246,8 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
         return Err(REFUSED);
     }
     let salts = &header[32..40];
-    let read = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
-    let judged = read.filter(|sums| sums.last() == Some(&[word(24), word(28)]));
-    let write = |sums: Vec<_>| write_prefix(log, end, frame, salts, &sums);
-    let written = judged.map(write).transpose();
-    if written.map_err(OpenError::io(SYNC_LOG))? != Some(true) {
+    let written = write_prefix(log, end, frame, salts, [word(24), word(28)]);
+    if !written.map_err(OpenError::io(SYNC_LOG))? {
         return Err(REFUSED);
     }
     sync(log).map_err(OpenError::io(SYNC_LOG))
@@ -1278,45 +1275,58 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
     Ok(header)
 }
 
+/// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
+/// offset. If `header[16..24]` differs from `*salts` or `whole_header` refuses `header`, `rewrite_prefix` returns
+/// `Ok(None)` before writing.
 fn rewrite_prefix(
     log: &impl FileExt,
     end: u64,
     frame: u64,
     salts: &[u8],
-) -> std::io::Result<Option<Vec<[u32; 2]>>> {
+) -> std::io::Result<Option<[u32; 2]>> {
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0)?;
     if header[16..24] != *salts || !whole_header(&header) {
         return Ok(None);
     }
+    log.write_all_at(&header, 0)?;
     let big = header[3] & 1 == 1;
     let mut sum = checksum([0, 0], &header[..24], big);
     let frame = usize::try_from(frame).unwrap_or(PIECE);
     let span = (PIECE / frame).max(1) * frame;
     let mut piece = vec![0; span];
-    let mut sums = Vec::new();
     for at in (32..end).step_by(span) {
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at)?;
         for each in piece.chunks_exact(frame) {
             sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
         }
-        sums.push(sum);
+        log.write_all_at(&piece, at)?;
     }
-    Ok(Some(sums))
+    Ok(Some(sum))
 }
 
-/// `write_prefix` reads the log header again and returns `Ok(false)` before its first write if `header[16..24]` differs
-/// from `*salts` or `whole_header` refuses `header`. It reads each piece again, lays `salts` at bytes 8 to 15 and the
-/// running checksum at bytes 16 to 23 of each frame, and returns `Ok(false)` before writing a piece whose checksum
-/// differs from its entry in `sums`. If the write loop finishes with `at != end`, `write_prefix` returns `Ok(false)`.
-/// Every write starts at a multiple of `BLOCK`, and every write but the last ends at one.
 fn write_prefix(
     log: &impl FileExt,
     end: u64,
     frame: u64,
     salts: &[u8],
-    sums: &[[u32; 2]],
+    judged: [u32; 2],
+) -> std::io::Result<bool> {
+    if end <= SHORT {
+        return lay_prefix(log, end, frame, salts, judged);
+    }
+    Ok(rewrite_prefix(log, end, frame, salts)? == Some(judged))
+}
+
+/// If `sum != judged`, `lay_prefix` returns `Ok(false)` before calling `log.write_all_at`. Every write starts at a
+/// multiple of `BLOCK`, and every write but the last ends at one.
+fn lay_prefix(
+    log: &impl FileExt,
+    end: u64,
+    frame: u64,
+    salts: &[u8],
+    judged: [u32; 2],
 ) -> std::io::Result<bool> {
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0)?;
@@ -1327,12 +1337,12 @@ fn write_prefix(
     let mut sum = checksum([0, 0], &header[..24], big);
     let frame = usize::try_from(frame).unwrap_or(PIECE);
     let span = (PIECE / frame).max(1) * frame;
-    let mut laid = vec![0; BLOCK + span];
-    laid[..32].copy_from_slice(&header);
-    let (mut at, mut held) = (32, 32);
-    for judged in sums {
-        let size = usize::try_from(end - at).map_or(span, |left| left.min(span));
-        let piece = &mut laid[held..held + size];
+    let length = usize::try_from(end).unwrap_or(usize::MAX);
+    let mut kept = Vec::new();
+    kept.try_reserve_exact(length)?;
+    kept.extend_from_slice(&header);
+    kept.resize(length, 0);
+    for (at, piece) in (32..).step_by(span).zip(kept[32..].chunks_mut(span)) {
         log.read_exact_at(piece, at)?;
         for each in piece.chunks_exact_mut(frame) {
             sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
@@ -1340,17 +1350,14 @@ fn write_prefix(
             each[16..20].copy_from_slice(&sum[0].to_be_bytes());
             each[20..24].copy_from_slice(&sum[1].to_be_bytes());
         }
-        if sum != *judged {
-            return Ok(false);
-        }
-        at += size as u64;
-        held += size;
-        let ready = if at == end { held } else { held - held % BLOCK };
-        log.write_all_at(&laid[..ready], at - held as u64)?;
-        laid.copy_within(ready..held, 0);
-        held -= ready;
     }
-    Ok(at == end)
+    if sum != judged {
+        return Ok(false);
+    }
+    for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
+        log.write_all_at(blocks, at)?;
+    }
+    Ok(true)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
