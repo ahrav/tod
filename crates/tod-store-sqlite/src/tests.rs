@@ -11598,7 +11598,10 @@ mod directory_sync {
             }
 
             fn frame(&self, n: usize) -> (usize, usize) {
-                let size = usize::from(u16::from_be_bytes([self.main[16], self.main[17]]));
+                let size = match usize::from(u16::from_be_bytes([self.main[16], self.main[17]])) {
+                    1 => 65_536,
+                    size => size,
+                };
                 (32 + n * (size + 24), size)
             }
 
@@ -11644,6 +11647,14 @@ mod directory_sync {
 
         fn read(files: &Files) -> Option<&'static str> {
             answer(&files.main, &files.log, &files.index)
+        }
+
+        fn unindexed(main: &[u8], log: &[u8]) -> Option<&'static str> {
+            let dir = image(main, log, &[]);
+            fs::remove_file(dir.join(format!("{FILE_NAME}-shm"))).expect("take the index away");
+            let read = read_pair(&dir.join(FILE_NAME));
+            remove(&dir);
+            read
         }
 
         fn held(dir: &Path) -> Connection {
@@ -11740,15 +11751,15 @@ mod directory_sync {
             (first, second)
         }
 
-        fn wide_store() -> std::path::PathBuf {
+        fn wide_store(size: u32) -> std::path::PathBuf {
             let dir = closed_store("pair-wide");
             let wide = connect(&dir);
-            wide.execute_batch(
-                "PRAGMA journal_mode = DELETE; PRAGMA page_size = 8192; VACUUM;
+            wide.execute_batch(&format!(
+                "PRAGMA journal_mode = DELETE; PRAGMA page_size = {size}; VACUUM;
                  PRAGMA journal_mode = WAL;
-                 CREATE TABLE wide (body BLOB NOT NULL); INSERT INTO wide VALUES (zeroblob(6000));",
-            )
-            .expect("a store of 8,192-byte pages");
+                 CREATE TABLE wide (body BLOB NOT NULL); INSERT INTO wide VALUES (zeroblob(6000));"
+            ))
+            .expect("a store of wider pages");
             drop(wide);
             dir
         }
@@ -11764,6 +11775,21 @@ mod directory_sync {
         fn a1_cover_tells_an_older_main_file_that_lacks_pages_its_log_counts() {
             let (older, files) = older_main();
             assert_eq!(answer(&older, &files.log, &files.index), Some("cover"));
+            assert_eq!(unindexed(&older, &files.log), Some("cover"), "no index");
+            assert_eq!(read(&files), None, "the later main file");
+            let frames = (files.log.len() - 32) / FRAME;
+            let named: BTreeSet<u32> = (0..frames).map(|n| word(&files.log, frame(n))).collect();
+            let last = word(&files.log, frame(frames - 1) + 4);
+            let lacked = (1..=last).rev().find(|page| !named.contains(page));
+            let lacked = lacked.expect("a page that no frame names");
+            let lacked = usize::try_from(lacked).expect("a page's number");
+            let whole = lacked * PAGE;
+            assert!(
+                whole <= files.main.len(),
+                "the main file holds page {lacked}"
+            );
+            let cut = answer(&files.main[..whole - 1], &files.log, &files.index);
+            assert_eq!(cut, Some("cover"), "a last page that lacks one byte");
         }
 
         #[test]
@@ -11779,6 +11805,11 @@ mod directory_sync {
             let read = |index: &[u8]| answer(&first.main, &second.log, index);
             assert_eq!(read(&second.index), Some("tail"));
             assert_eq!(read(&second.index[..100]), Some("tail"), "a short index");
+            assert_eq!(
+                unindexed(&first.main, &second.log),
+                Some("tail"),
+                "no index"
+            );
             let (first, mut five) = lives(5, Second::PassesAndCommits);
             let sound = five.main.clone();
             five.main = first.main;
@@ -12029,7 +12060,7 @@ mod directory_sync {
 
         #[test]
         fn a13_a_page_of_8192_bytes_that_a_kill_cut_is_told_by_no_read() {
-            let (first, mut second) = lives_of(&wide_store(), 3, Second::Passes, write_wide);
+            let (first, mut second) = lives_of(&wide_store(8_192), 3, Second::Passes, write_wide);
             assert_eq!(second.frame(0).1, 8_192, "the page size");
             second.count(2);
             let mut cut = second.clone();
@@ -12047,7 +12078,7 @@ mod directory_sync {
             second.pass_front(2, PAGE);
             assert_eq!(read(&second), told, "a front ahead of an unknown rest");
             let (first, mut anew) =
-                lives_of(&wide_store(), 4, Second::PassesAndCommits, write_wide);
+                lives_of(&wide_store(8_192), 4, Second::PassesAndCommits, write_wide);
             anew.pass_front(0, PAGE);
             assert_eq!(read(&anew), None, "a kill inside the next pass");
             anew.main = first.main;
@@ -12110,13 +12141,40 @@ mod directory_sync {
             .expect("a first read");
             let before = locks(&dir);
             assert!(before.is_none_or(|[main, ..]| main.1 > 0), "a lock is held");
-            for length in [0, 31] {
+            for length in [0, 31, 32] {
                 fs::write(log(&dir), vec![0; length]).expect("write the log");
                 assert_eq!(read_pair(&dir.join(FILE_NAME)), None, "{length} bytes");
                 assert_eq!(locks(&dir), before, "{length} bytes: the locks stand");
             }
             drop(live);
             remove(&dir);
+        }
+
+        #[test]
+        fn a17_a_log_of_two_to_the_twentieth_frames_is_read_and_one_of_a_frame_more_is_not() {
+            let (older, files) = older_main();
+            let dir = image(&older, &files.log, &files.index);
+            let longer = File::options().write(true).open(log(&dir));
+            let longer = longer.expect("the log");
+            let length = |frames: u64| 32 + frames * u64::try_from(FRAME).expect("a frame");
+            longer.set_len(length(1 << 20)).expect("a longer log");
+            let read = read_pair(&dir.join(FILE_NAME));
+            assert_eq!(read, Some("cover"), "2^20 frames by the log's length");
+            longer.set_len(length((1 << 20) + 1)).expect("a longer log");
+            assert_eq!(read_pair(&dir.join(FILE_NAME)), None, "one frame more");
+            drop(longer);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a18_pages_of_65536_bytes_are_read_by_the_main_file_s_size_word_of_1() {
+            let (first, second) = lives_of(&wide_store(65_536), 3, Second::Passes, write_wide);
+            assert_eq!(first.main[16..18], [0, 1], "the size word");
+            assert_eq!(second.frame(0).1, 65_536, "the page size");
+            assert_eq!(read(&first), None, "a kill at rest");
+            assert_eq!(read(&second), None, "a kill between a pass and a commit");
+            let read = answer(&first.main, &first.log, &second.index);
+            assert_eq!(read, Some("index"));
         }
     }
 }

@@ -247,16 +247,17 @@ Each file below keeps its bytes. Each sentence stands whole, with what holds now
 
 ## The cases
 
-Sixteen cases of `crates/tod-store-sqlite/src/tests.rs`, in the module `a_pair_of_two_lives`, and four of
-`crates/tod/tests/serve.rs`. S3 and S4 start the built binary in the form of that file's landed cases. No other case of
-these starts a process, sends a signal or sleeps. Each laying is an image of whole files, read behind closes and written
-anew. The three cases of the log's size limit stand under "Limits". A16 alone keeps a connection open across the call.
+Eighteen cases of `crates/tod-store-sqlite/src/tests.rs`, in the module `a_pair_of_two_lives`, and six of
+`crates/tod/tests/serve.rs`. S3, S4 and S5 start the built binary in the form of that file's landed cases. No other case
+of these starts a process, sends a signal or sleeps. Each laying is an image of whole files, read behind closes and
+written anew. The three cases of the log's size limit stand under "Limits". A16 alone keeps a connection open across the
+call, and S5 keeps a descriptor of the case's own on the log across two words.
 
 | Case | What it holds |
 |---|---|
-| A1 | `cover` tells a main file that lacks pages which its log's last commit counts |
+| A1 | `cover` tells a main file that lacks pages which its log's last commit counts, also with no index file, and one whose last page lacks one byte where no frame names that page |
 | A2 | `index` tells a main file that lacks the frames which its index counts as copied |
-| A3 | `tail` tells a main file that lacks the page of the left-over frames, also beside an index of 100 bytes, behind a frame that holds the header's salts, and with frames of the generation before on both sides of such a frame; a cut header behind such a frame answers nothing |
+| A3 | `tail` tells a main file that lacks the page of the left-over frames, also beside an index of 100 bytes, with no index file, behind a frame that holds the header's salts, and with frames of the generation before on both sides of such a frame; a cut header behind such a frame answers nothing |
 | A4 | sound pairs answer nothing: a kill at rest, between a pass and the next commit, inside a second pass, behind a log that started anew, inside the next pass, with a frame of the generation before behind its last commit frame, with a frame of a third pair of salts, with frames of two generations before, a log that names every page past the main file's end, and the pass over those pages; the last one without its last page is told by `index` |
 | A5 | `cover` leaves the lock page out and counts its two neighbors, at pages of 4,096 and of 512 bytes |
 | A6 | a link at the log's name and a main file of 50 bytes answer nothing |
@@ -269,11 +270,15 @@ anew. The three cases of the log's size limit stand under "Limits". A16 alone ke
 | A13 | at pages of 8,192 bytes `index` and `tail` answer nothing where a kill cut the page, and tell a front ahead of a rest that no such kill leaves |
 | A14 | `tail` answers nothing behind a failed commit's frame and behind a frame whose image was partly replaced, the page's last or an inner one, and the engine's recovery reads the same mark there as in the sound pair |
 | A15 | the answer is the first word that speaks, where two or three of the reads speak |
-| A16 | a log of 0 or 31 bytes beside a live connection answers nothing, and the connection's locks stand |
+| A16 | a log of 0, 31 or 32 bytes beside a live connection answers nothing, and the connection's locks stand |
+| A17 | a log of 2^20 whole frames by its length is read, and `cover` tells its laying; a log of one frame more answers nothing |
+| A18 | at pages of 65,536 bytes, which the main file's header names by the word 1, the sound pairs answer nothing and `index` tells its laying |
 | S1 | a start and `wire::judged` refuse the record store, the registered compartment and the spool, each by `cover`, and the data directory holds the same files with the same bytes behind both |
 | S2 | over a root with all three laid, the refusal names the compartment, then the record store, then the spool, as each log ahead is taken away |
 | S3 | `status`, `pause`, `resume` and `cancel` of the binary each refuse the record store and the registered compartment by `cover` with one line at status 1, and the data directory holds the same files with the same bytes behind each word; over a sound root whose record store's log holds frames each word answers as before |
 | S4 | the drill's holder over a marked root whose record store is laid ends at status 1 with no output, and the data directory holds the same files with the same bytes |
+| S5 | over a laid record store whose log the case holds open, `status` and `pause` of the binary each answer the line of `drop_logs`, `no sole lease stood on`, and change no file; behind the close of that descriptor each answers the reads' refusal by `cover` |
+| S6 | `setup::judge` over a sound root, with a function in the place of `read_pair` that answers `index` for the record store's main file or `tail` for the spool's, answers the refusal with that word, that file's path and the reason `stores` or `spool` |
 
 ## Limits
 
@@ -281,6 +286,16 @@ anew. The three cases of the log's size limit stand under "Limits". A16 alone ke
   killed between a pass and its next commit, with no left-over frame and the index file gone: the start comes up
   `healthy` with that life's event gone (2 layings of 2). A newer main file at a kept size beside a log with no
   left-over frame: the same (5 of 5).
+- **Two measured layings of a newer record store file pass the three reads.** An outside measurement of 22 December on
+  this change's production code laid, twice, a newer record store file beside the logs of the copy before the last.
+  Every one of the three reads passed each laying: `tod status` ended at status 0 and the start came up `healthy`, with
+  9 of 17 and 21 of 41 handled events gone. The put-back's rule forbids the laying. This change adds no further read: a
+  read over the record store's table, in a ticket of its own, tells both (see "What waits").
+- **What the two narrower rules of `tail` and `index` no longer tell.** The builder's own scratch run on the head of
+  round 1's fix, which is the builder's run and no acceptance row: behind a writer that rolls back a third of its
+  spilled transactions, 69 of 644 layings behind a kill and 178 of 4,270 copied layings that the draft's reads told are
+  no longer told. With no rollback both heads tell 4,591 of 4,591. The frames of a rolled-back transaction behind the
+  last commit of the generation before break the chain of checksums, which silences `tail`.
 - **A refusal with no loss measured.** The spool's main file of the last copy beside the standing log is refused; 2
   starts of 2 over that laying came up whole before this change.
 - **Behind a power cut,** by reading, `tail` can speak on a pair that the engine recovers: a main page torn under a
@@ -329,4 +344,4 @@ anew. The three cases of the log's size limit stand under "Limits". A16 alone ke
 ## What waits
 
 A fourth read, over the record store's table, waits for a ticket of its own. It would tell the first kind of laying
-that passes these three.
+that passes these three, and both measured layings of a newer record store file.

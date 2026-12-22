@@ -10316,6 +10316,80 @@ mod the_status_judges_a_root_as_a_start_does {
         fs::remove_file(&marker).expect("the marker goes");
         case.finish();
     }
+
+    #[test]
+    fn s5_status_and_pause_judge_the_release_of_the_logs_ahead_of_the_reads() {
+        let case = Case::new("status-judged-lives-release");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+        let laid = bytes_under(&data);
+        let log = fs::File::open(format!("{}-wal", main.display())).expect("the later log");
+        let held = format!("no sole lease stood on {} or its log", main.display());
+        let pair = format!(
+            "stores: {}: the main file and its log are not of one life (cover); \
+             lay the whole directory of one copy",
+            main.display()
+        );
+        let rows = [
+            ("status", format!("stores: {}: {held}", main.display())),
+            ("pause", held),
+        ];
+        for (name, cause) in &rows {
+            let ran = word(name, &data, None);
+            let line = format!("tod {name}: the stores did not open: {cause}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}: beside an open log");
+            assert!(bytes_under(&data) == laid, "{name} changed a file");
+        }
+        drop(log);
+        for (name, _) in &rows {
+            let ran = word(name, &data, None);
+            let line = format!("tod {name}: the stores did not open: {pair}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}: behind the log's close");
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn s6_a_refusal_holds_the_word_of_its_read_and_the_reason_of_its_store() {
+        type Read = fn(&Path) -> Option<&'static str>;
+        let case = Case::new("status-judged-lives-word");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        let of_records: Read = |main| {
+            main.ends_with(tod_store_sqlite::FILE_NAME)
+                .then_some("index")
+        };
+        let of_spool: Read = |main| {
+            main.ends_with(tod_intake_spool::FILE_NAME)
+                .then_some("tail")
+        };
+        let rows = [
+            (of_records, "index", Reason::Stores, &records),
+            (of_spool, "tail", Reason::Spool, &spool),
+        ];
+        let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+        for (read_pair, read, reason, main) in rows {
+            let fns = tod::serve::host::HostFns {
+                read_pair,
+                ..tod::serve::host::HostFns::system()
+            };
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let judged = tod::serve::setup::judge(&data, user(&case), &clock, lease, fns);
+            let found = format!(
+                "the main file and its log are not of one life ({read}); \
+                 lay the whole directory of one copy"
+            );
+            let refusal = Refusal::new(reason, main.display(), found);
+            assert_eq!(judged.map(drop), Err(refusal), "{read}");
+        }
+        case.finish();
+    }
 }
 
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
