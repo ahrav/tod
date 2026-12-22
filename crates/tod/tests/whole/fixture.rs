@@ -458,6 +458,7 @@ pub fn report(root: &Path) -> Vec<String> {
 
 pub const STAND_ROWS: &str = "TOD_WHOLE_STAND_ROWS";
 pub const STAND_HELD: &str = "TOD_WHOLE_STAND_HELD";
+pub const STAND_SUBJECTS: &str = "TOD_WHOLE_STAND_SUBJECTS";
 
 /// Rewrites up to `TOD_WHOLE_STAND_ROWS` unleased `Pending` task rows as rows at the restart bound: 11 grants
 /// since a step, a holder that names no live worker, and a lease that expired a few milliseconds ago.
@@ -467,7 +468,19 @@ pub fn stand_rows(root: &Path) {
     let holder = WorkerId::mint(now, 40).expect("a time inside the id range");
     let wanted = crate::number(STAND_ROWS).unwrap_or(0);
     let held = crate::number(STAND_HELD);
-    let mut made = 0;
+    let subjects = crate::number(STAND_SUBJECTS).unwrap_or(0);
+    let mut events = std::collections::BTreeMap::new();
+    if subjects > 0 {
+        for row in opened.records.scan(RecordKind::Event).expect("the events scan") {
+            let version = row.version();
+            if let Record::Event(event) = row.into_record()
+                && let Some(task) = event.task
+            {
+                events.insert(task, (event, version));
+            }
+        }
+    }
+    let (mut made, mut widened) = (0, 0);
     for row in opened.records.scan(RecordKind::Task).expect("the tasks scan") {
         if made == wanted {
             break;
@@ -488,9 +501,17 @@ pub fn stand_rows(root: &Path) {
             task.lease_expires_at = Some(Timestamp::from_millis(now.as_millis() + term as u64));
             task.grants_since_step = 1;
         }
+        let id = task.id;
         let put = Transaction::new().put(Record::Task(task), Expect::Version(version));
         opened.records.commit(put).expect("the made row commits");
         made += 1;
+        if let Some((mut event, version)) = events.remove(&id) {
+            let subject = tod_core::records::SubjectId::mint(now, 0).expect("a time inside the id range");
+            event.subjects = vec![subject; subjects];
+            let put = Transaction::new().put(Record::Event(event), Expect::Version(version));
+            opened.records.commit(put).expect("the widened event commits");
+            widened += 1;
+        }
     }
-    println!("stand-rows made={made} wanted={wanted} held={held:?}");
+    println!("stand-rows made={made} wanted={wanted} held={held:?} subjects={subjects} widened={widened}");
 }
