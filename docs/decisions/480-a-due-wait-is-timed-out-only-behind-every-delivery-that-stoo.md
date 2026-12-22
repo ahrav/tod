@@ -184,11 +184,8 @@ a due wait in that window times it out once its take has reached the old spool's
 to the successor ahead of the deadline stands unread. A drain through `Kernel::intake` alone stores no timeout. Before
 this entry the first rest stored that timeout too. No shipped host calls `replacement`. The state is read from the code.
 
-**Workers with different source lists.** The due index covers all open waits in the record store. A worker's note covers
-only its configured sources. If workers share a store, each worker that settles timeouts must see every source that can
-carry a completion. `Worker::new` does not enforce that condition. With two workers configured for disjoint sources, the
-first can hold a due wait behind 64 repeats, with its answer next. The second can time it out after an empty take on its
-own source. The first worker then takes the answer, but the wait remains `TimedOut`.
+**Workers sharing a store.** The host gives each worker the same sources because the hold covers only a worker's own
+sources; with different lists, a worker can still time out a wait whose answer only its peer can read, as on the base branch.
 
 ## The landed sentences this entry makes false or narrows
 
