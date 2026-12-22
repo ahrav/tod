@@ -545,7 +545,7 @@ fn sample(health: &Path) -> String {
 /// `told` posts `body` to the operator endpoint. It returns the request's start in Unix milliseconds and a
 /// summary combining local elapsed time (`took_us`), HTTP status (`code`), and response body fields (`exit`,
 /// `out`, `err`).
-fn told(client: &Client, body: &str) -> (u128, String) {
+fn told(client: &Client, body: &str) -> (u64, String) {
     let head = format!(
         "POST /v1/operator HTTP/1.1\r\nHost: localhost\r\n{PRINCIPAL}\r\nContent-Length: {}\r\n\r\n",
         body.len()
