@@ -544,7 +544,7 @@ mod tests {
     use tod_core::records::{ConnectionId, Locator, TaskId, Timestamp};
 
     use super::kept_note_id;
-    use super::{Consult, Kept, Unchecked, cover, span};
+    use super::{Consult, Kept, Unchecked, cover, kept_answer, span};
 
     #[test]
     fn a_kept_note_id_has_a_known_answer() {
@@ -669,5 +669,46 @@ mod tests {
             (vec![Vec::new()], vec![span(100, 200)]),
             "a kept answer with no window holds no part of a windowed question"
         );
+    }
+
+    #[test]
+    fn the_reader_takes_a_kept_answer_of_version_1_alone() {
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
+        let connection = ConnectionId::new("tracker").expect("a connection id");
+        let resource = Locator::new("deploys\napi").expect("a resource");
+        let note = kept_note_id(task, &connection, &resource, 0);
+        let form = |version: &str, word: &str, freshness: &str| {
+            let head = format!(
+                "{version}\n{word}\nobserved 300\nfreshness {freshness}\nwindow 100 200\n\
+                 reference 11 deploys\napi\nrevision 5 api@2\ncontent"
+            );
+            head.into_bytes()
+        };
+        let kept = kept_answer(note, form("tod kept read v1", "answer", "unstated"));
+        let kept = kept.expect("an answer of version 1 reads");
+        let read = (kept.reference, kept.observed, kept.window, kept.bytes);
+        let stored = (
+            resource,
+            Timestamp::from_millis(300),
+            span(100, 200),
+            b"content".to_vec(),
+        );
+        assert_eq!(
+            read, stored,
+            "the reader takes the stored values and the content"
+        );
+        let refused = [
+            ("tod kept read v1", "notice", "unstated"),
+            ("tod kept read v2", "answer", "unstated"),
+            ("tod kept read v1", "answer", "behind"),
+        ];
+        for (version, word, freshness) in refused {
+            let kept = kept_answer(note, form(version, word, freshness));
+            assert!(
+                kept.is_none(),
+                "{version}, {word}, {freshness}: the reader refuses the blob"
+            );
+        }
     }
 }
