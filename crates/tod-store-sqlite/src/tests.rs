@@ -10553,7 +10553,7 @@ mod directory_sync {
                 bytes[..4].copy_from_slice(&first);
                 bytes[24..32].copy_from_slice(&[0, 0, 0, 5, 0, 0, 0, 8]);
                 bytes[32..36].copy_from_slice(&first.map(|byte| byte * 2));
-                bytes[40..56].fill(0xff);
+                bytes[48..56].copy_from_slice(&[0, 0, 0, 41, 0, 0, 0, 64]);
                 bytes[56..60].copy_from_slice(&first.map(|byte| byte * 3));
                 fs::write(&path, bytes).expect("write the log");
                 let file = File::options().read(true).write(true).open(&path);
