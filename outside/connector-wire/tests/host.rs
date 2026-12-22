@@ -361,5 +361,5 @@ fn a_restricted_declaration_leaves_no_byte_of_content_in_a_blob_under_any_flaw()
         "the scan finds a kept answer under a durable declaration"
     );
     say(format!("restricted plays: {plays}"));
-    said(&["restricted plays: 1740"]);
+    said(&["restricted plays: 1860"]);
 }

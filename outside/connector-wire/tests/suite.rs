@@ -11,7 +11,7 @@ use tod_core::ports::connector::{Fault, Stage, conformance};
 
 const RUNS: [u64; 4] = [0, 1, 7, 4_096];
 
-const GREEN: [Flaw; 20] = [
+const GREEN: [Flaw; 22] = [
     Flaw::ReadsTwice,
     Flaw::StopsCallingBehindAnOutage,
     Flaw::TrimsTheReference,
@@ -32,6 +32,8 @@ const GREEN: [Flaw; 20] = [
     Flaw::StatesAWiderWindowThanItRead,
     Flaw::TruncatesLongContent,
     Flaw::StatesTheSpanOfItsRows,
+    Flaw::MovesLongWindows,
+    Flaw::PartReachesOutsideTheWindowAsked,
 ];
 
 fn play(flaw: Option<Flaw>, run: u64) -> bool {
@@ -60,7 +62,7 @@ fn the_suite_passes_the_connector() {
 }
 
 #[test]
-fn the_suite_passes_twenty_of_twenty_eight_flaws() {
+fn the_suite_passes_the_listed_flaws() {
     std::panic::set_hook(Box::new(|_| {}));
     let mut green = Vec::new();
     for flaw in Flaw::ALL {

@@ -30,10 +30,12 @@ pub enum Flaw {
     TruncatesLongContent,
     WholeStatesNoWindow,
     StatesTheSpanOfItsRows,
+    MovesLongWindows,
+    PartReachesOutsideTheWindowAsked,
 }
 
 impl Flaw {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::ReadsTwice,
         Self::AnswersAnEqualReadFromItsLastAnswer,
         Self::StopsCallingBehindAnOutage,
@@ -62,6 +64,8 @@ impl Flaw {
         Self::TruncatesLongContent,
         Self::WholeStatesNoWindow,
         Self::StatesTheSpanOfItsRows,
+        Self::MovesLongWindows,
+        Self::PartReachesOutsideTheWindowAsked,
     ];
 
     #[must_use]
@@ -91,13 +95,16 @@ impl Flaw {
             }
             Self::WholeStatesNoWindow
             | Self::StatesTheSpanOfItsRows
+            | Self::MovesLongWindows
             | Self::WholeResourceStatesNoWindow
             | Self::WidensLongWindows
             | Self::StatesAWiderWindowThanItRead => {
                 "448 rule 5: whole over an asked window states that window"
             }
             Self::ClosesTheWindowAtTo => "448 rule 5: the stated window is half-open",
-            Self::PartStatesTheWindowAsked => "448 rule 5: part states the window read",
+            Self::PartStatesTheWindowAsked | Self::PartReachesOutsideTheWindowAsked => {
+                "448 rule 5: part states the window read"
+            }
             Self::TruncatesLongContent => "448 rule 9: a content has no size bound",
         }
     }

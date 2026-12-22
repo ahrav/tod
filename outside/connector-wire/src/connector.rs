@@ -70,6 +70,10 @@ impl SourceConnector {
 
     fn widened(&self, asked: Window) -> Option<Window> {
         let (from, to) = (asked.from().as_millis(), asked.to().as_millis());
+        if self.has(Flaw::MovesLongWindows) && to - from >= MINUTE {
+            let moved = |millis| Timestamp::from_millis(millis + 1_000);
+            return Window::new(moved(from), moved(to));
+        }
         let wide =
             self.has(Flaw::WidensLongWindows) || self.has(Flaw::StatesAWiderWindowThanItRead);
         if !wide || to - from < MINUTE {
@@ -147,6 +151,12 @@ impl SourceConnector {
         };
         let window = read.window.and_then(|asked| match through {
             Some(_) if self.has(Flaw::PartStatesTheWindowAsked) => Some(asked),
+            Some(end) if self.has(Flaw::PartReachesOutsideTheWindowAsked) => {
+                let (from, to) = (asked.from().as_millis(), asked.to().as_millis());
+                let back = if to - from >= MINUTE { 1_000 } else { 0 };
+                let from = Timestamp::from_millis(from.saturating_sub(back));
+                Window::new(from, Timestamp::from_millis(end))
+            }
             Some(end) => Window::new(asked.from(), Timestamp::from_millis(end)),
             None if self.has(Flaw::WholeStatesNoWindow) => None,
             None if self.has(Flaw::StatesTheSpanOfItsRows) && !rows.is_empty() => {

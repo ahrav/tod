@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use connector_wire::flaw::Flaw;
+use connector_wire::source::Mode;
 use connector_wire::world::{World, asked, at};
 use tod_core::ports::record_store::RecordStore;
 use tod_core::retention::Retention;
@@ -60,6 +61,7 @@ fn play(
                 );
             }
             Step::Allow(millis) => allowance = *millis,
+            Step::Cut => world.source.set(Mode::Cut),
             Step::Write(at, body) => world.source.write(API, *at, body.as_bytes().to_vec()),
             Step::Stored(name) => {
                 let stored = world.stored(name);
@@ -77,6 +79,7 @@ fn play(
 enum Step {
     Ask(Option<(u64, u64)>, Reuse),
     Allow(u64),
+    Cut,
     Write(u64, &'static str),
     Stored(&'static str),
 }
@@ -318,4 +321,49 @@ fn a_reference_only_read_keeps_its_notice_under_the_stated_window() {
         "stored n1: window 60000 180000 | revision 2 w3",
     ];
     holds(&lines, &wanted);
+}
+
+#[test]
+fn a_moved_window_a_part_outside_the_window_asked_and_a_transient_read() {
+    use Step::{Allow, Ask, Cut, Stored};
+    let wide = [(30_000, "a;"), (90_000, "b;"), (150_000, "c;")];
+    let long = Some((70_000, 130_000));
+    let steps = [
+        Ask(long, Reuse::Shared),
+        Stored("n1"),
+        Ask(long, Reuse::Shared),
+    ];
+    let lines = both("moved", Some(Flaw::MovesLongWindows), &wide, &steps);
+    let wanted = [
+        "  statement: read telemetry n1 70000 130000",
+        "stored n1: window 71000 131000 | b;",
+        "  statement: reused telemetry n1 71000 130000",
+        "  statement: read telemetry n2 70000 71000",
+    ];
+    holds(&lines, &wanted);
+    let steps = [Cut, Ask(long, Reuse::Shared)];
+    let flaw = Some(Flaw::PartReachesOutsideTheWindowAsked);
+    let lines = both("part", flaw, &wide, &steps);
+    let wanted = [
+        "  answered Part(Unstated) window=69000..100000 observed=400000 revision=w3 kept=- bytes=\"b;\"",
+        "  statement: read telemetry - 70000 130000",
+        "  statement: unchecked telemetry part",
+    ];
+    holds(&lines, &wanted);
+    let class = Retention::Transient;
+    let flaw = Some(Flaw::StatesAWiderWindowThanItRead);
+    let lines = both_in("transient", class, flaw, &wide, &[Ask(long, Reuse::Shared)]);
+    let wanted = [
+        "  statement: read telemetry - 70000 130000",
+        "  statement: unchecked telemetry withheld",
+    ];
+    holds(&lines, &wanted);
+    let rows = [(100, "a;"), (150, "b;"), (250, "c;")];
+    let steps = [
+        Ask(Some((100, 200)), Reuse::Shared),
+        Allow(399_850),
+        Ask(Some((100, 200)), Reuse::Shared),
+    ];
+    let lines = both("cut", Some(Flaw::WholeStatesNoWindow), &rows, &steps);
+    holds(&lines, &["  statement: read telemetry n2 100 200"]);
 }

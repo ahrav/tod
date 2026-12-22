@@ -149,7 +149,7 @@ fn the_connector_differs_from_the_scripted_one_at_a_resource_never_held_and_at_a
 }
 
 #[test]
-fn the_seeded_comparison_shows_twenty_five_of_twenty_eight_flaws() {
+fn the_seeded_comparison_shows_every_flaw_but_three() {
     let mut hidden = Vec::new();
     for flaw in Flaw::ALL {
         let tally = play(1, Some(flaw));
