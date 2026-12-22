@@ -525,21 +525,28 @@ pub(super) fn committed(log: &[u8], page: u64) -> (Vec<(u32, usize)>, u64, u64) 
 }
 
 
-fn ahead_by_engine(
+/// `own` supplies the base database for the WAL at `main`. `by_engine` answers `[read, ahead, changed, odd,
+/// behind]` for the rows in the leaf images of that WAL, or of its first commit, compared with `main` alone.
+fn by_engine(
     main: &Path,
     own: &Path,
     page: u64,
     scratch: &Path,
-) -> Option<Result<(u64, u64), String>> {
+    first_commit: bool,
+) -> Option<Result<[u64; 5], String>> {
     let log = fs::read(format!("{}-wal", main.display())).ok()?;
     let size = usize::try_from(page).ok()?;
-    let (order, _, _) = committed(&log, page);
+    let log = match first_commit {
+        true => log.get(..first_commit_end(&log, page)?)?,
+        false => &log[..],
+    };
+    let (order, _, _) = committed(log, page);
     let last: BTreeMap<u32, usize> = order.into_iter().collect();
     fs::create_dir_all(scratch).ok()?;
     let (alone, with) = (scratch.join("alone.db"), scratch.join("with.db"));
     let laid = copied(main, &alone) && copied(own, &with);
-    let laid = laid && fs::write(scratch.join("with.db-wal"), &log).is_ok();
-    let read = || -> rusqlite::Result<(i64, i64)> {
+    let laid = laid && fs::write(scratch.join("with.db-wal"), log).is_ok();
+    let read = || -> rusqlite::Result<[i64; 5]> {
         let db = rusqlite::Connection::open(&with)?;
         let leaves = "SELECT pageno FROM dbstat WHERE name = 'record' AND pagetype = 'leaf'";
         let mut leaves = db.prepare(leaves)?;
@@ -558,16 +565,28 @@ fn ahead_by_engine(
         let list: Vec<String> = ids.iter().map(i64::to_string).collect();
         db.execute("ATTACH DATABASE ?1 AS alone", [alone.display().to_string()])?;
         let sql = format!(
-            "SELECT count(*), coalesce(sum(a.version > b.version), 0) \
-             FROM main.record AS b JOIN alone.record AS a ON a.kind = b.kind AND a.key = b.key \
+            "SELECT coalesce(sum(a.version IS NOT NULL), 0), coalesce(sum(a.version > b.version), 0), \
+             coalesce(sum(a.version IS NOT b.version), 0), \
+             coalesce(sum(CASE WHEN a.version IS NULL THEN b.version > 1 \
+             ELSE b.version > a.version + 1 END), 0), \
+             coalesce(sum(a.version IS NOT NULL AND b.version < a.version), 0) \
+             FROM main.record AS b LEFT JOIN alone.record AS a ON a.kind = b.kind AND a.key = b.key \
              WHERE b.rowid IN ({})",
             list.join(",")
         );
-        db.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        db.query_row(&sql, [], |row| {
+            Ok([
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ])
+        })
     };
     let told = if laid {
         read()
-            .map(|(read, ahead)| (read.unsigned_abs(), ahead.unsigned_abs()))
+            .map(|counts| counts.map(i64::unsigned_abs))
             .map_err(|error| error.to_string())
     } else {
         Err("the scratch copies were not laid".to_owned())
@@ -597,13 +616,16 @@ impl Seeded {
         std::sync::Arc::new(tod_store_sqlite::system_clock)
     }
 
+    // The leaf-page reader needs the root page of `record` in each copied main file.
     fn create(dir: &Path) -> Self {
         let store = SqliteStore::create(dir, Self::clock()).expect("the seeded store is made");
-        Self {
+        let mut seeded = Self {
             dir: dir.to_path_buf(),
             store: Some(store),
             versions: Vec::new(),
-        }
+        };
+        seeded.reopened();
+        seeded
     }
 
     fn reopened(&mut self) {
@@ -679,7 +701,10 @@ fn page_size(main: &Path) -> u64 {
 /// open that folds the first life's log, `d` and `e` inside the second life, `f` behind the next such open. Each
 /// pair lays one copy's main file beside one copy's log. For each pair the case compares the reader's counts
 /// with the engine's: the rows read and the rows ahead of the log's last image, and the changed, odd and behind
-/// rows of the first commit. A pair on which the engine ends with an error is counted and compared no further.
+/// rows of the first commit. The engine reads each log over the main file of the log's own copy. When the
+/// engine and the reader both return first-commit counts, the case tallies two outcomes of the engine's read of
+/// the pair as laid: the engine returns first-commit counts that differ from its baseline for the log's own
+/// copy, or it returns no first-commit counts.
 #[test]
 fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
     let seeds = super::knob("TOD_JUDGE_SEEDS", 12);
@@ -700,6 +725,7 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
         ("a", "e"),
     ];
     let (mut compared, mut unjudged, mut ahead_pairs, mut differing) = (0_u64, 0_u64, 0_u64, Vec::new());
+    let (mut laid_differs, mut laid_ended) = (0_u64, 0_u64);
     for seed in 1..=seeds {
         let mut draw = Draw(seed);
         let case = under.join(format!("seed-{seed}"));
@@ -731,9 +757,10 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
             let page = page_size(&main);
             let scratch = case.join("engine");
             let own = kept[log_of].join(FILE_NAME);
-            let by_engine = ahead_by_engine(&main, &own, page, &scratch);
+            let whole = by_engine(&main, &own, page, &scratch, false);
+            let first = by_engine(&main, &own, page, &scratch, true);
             let by_reader = ahead_of_the_log(&main, page);
-            let step_engine = stepped_by(&main, page, &scratch, true);
+            let step_laid = stepped_by(&main, page, &scratch, true);
             let step_reader = leafed(&main, page);
             let counts = |step: &Option<Step>| {
                 let step = step.as_ref()?;
@@ -741,30 +768,39 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
                     .is_none()
                     .then_some((step.changed, step.odd, step.behind))
             };
+            let told = |counts: &Option<Result<[u64; 5], String>>| counts.clone()?.ok();
+            let ahead_engine = told(&whole).map(|counts| (counts[0], counts[1]));
+            let step_engine = told(&first).map(|counts| (counts[2], counts[3], counts[4]));
             println!(
-                "judge: seed={seed} main={main_of} log={log_of} ahead: engine={by_engine:?} \
-                 reader={by_reader:?}; first commit (changed, odd, behind): engine={:?} reader={:?} \
-                 ended: engine={:?} reader={:?}",
-                counts(&step_engine),
+                "judge: seed={seed} main={main_of} log={log_of} (read, ahead): engine={ahead_engine:?} \
+                 reader={by_reader:?}; first commit (changed, odd, behind): engine={step_engine:?} \
+                 reader={:?} the engine over the pair as laid={:?}; ended: engine={:?} reader={:?} \
+                 as laid={:?}",
                 counts(&step_reader),
-                step_engine.as_ref().and_then(|step| step.ended.clone()),
+                counts(&step_laid),
+                whole.iter().chain(&first).find_map(|told| told.clone().err()),
                 step_reader.as_ref().and_then(|step| step.ended.clone()),
+                step_laid.as_ref().and_then(|step| step.ended.clone()),
             );
-            match (&by_engine, by_reader) {
-                (Some(Ok(engine)), reader) => {
+            match ahead_engine {
+                Some(engine) => {
                     compared += 1;
                     ahead_pairs += u64::from(engine.1 > 0);
-                    if reader != Some(*engine) {
+                    if by_reader != Some(engine) {
                         differing.push(format!("seed {seed} {main_of}/{log_of}: rows ahead"));
                     }
                 }
-                _ => unjudged += 1,
+                None => unjudged += 1,
             }
-            match (counts(&step_engine), counts(&step_reader)) {
+            match (step_engine, counts(&step_reader)) {
                 (Some(engine), Some(reader)) => {
                     compared += 1;
                     if engine != reader {
                         differing.push(format!("seed {seed} {main_of}/{log_of}: first commit"));
+                    }
+                    match counts(&step_laid) {
+                        Some(laid) => laid_differs += u64::from(laid != engine),
+                        None => laid_ended += 1,
                     }
                 }
                 _ => unjudged += 1,
@@ -777,6 +813,7 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
     }
     println!(
         "judge: seeds={seeds} compared={compared} unjudged={unjudged} pairs_with_a_row_ahead={ahead_pairs} \
+         the engine over the pair as laid: differs={laid_differs} ended={laid_ended}; \
          differing={differing:?}"
     );
     fs::remove_dir_all(&under).expect("the case's directory is removed");

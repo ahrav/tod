@@ -16049,6 +16049,8 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         let senders: Vec<_> = (0..knob("TOD_TELL_SENDERS", 2))
             .map(|_| scope.spawn(feed))
             .collect();
+        let behind_start = std::env::var_os("TOD_TELL_BEHIND_START").is_some();
+        let mut at_stop: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
         for nth in 0..stops {
             let kind = if aim_writes > 0 {
                 "write"
@@ -16063,6 +16065,21 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             } else {
                 start(root, &side)
             };
+            if behind_start {
+                for pair in pairs_under(&data(root)) {
+                    println!(
+                        "{label}: behind a start: nth={nth} {}: at the stop ahead of it \
+                         (log_bytes, frames, left_over_frames)={:?}; behind the start log_bytes={} \
+                         frames={} commits={} left_over_frames={}",
+                        pair.name,
+                        at_stop.get(&pair.name),
+                        pair.log_bytes,
+                        pair.frames,
+                        pair.commits,
+                        pair.tail_frames
+                    );
+                }
+            }
             let from = Instant::now();
             let reader_ms = knob("TOD_TELL_READER_MS", 0);
             let reader = ((kind == "pass" || std::env::var_os("TOD_TELL_READER_ALL").is_some())
@@ -16118,6 +16135,10 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             }
             drop(reader);
             let pairs = pairs_under(&data(root));
+            for pair in &pairs {
+                let stood = (pair.log_bytes, pair.frames, pair.tail_frames);
+                at_stop.insert(pair.name.clone(), stood);
+            }
             let all_us = pairs.iter().map(|pair| pair.plain_us).sum::<u128>();
             read_us.push(u64::try_from(all_us).unwrap_or(u64::MAX));
             for pair in &pairs {
