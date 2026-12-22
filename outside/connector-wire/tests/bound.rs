@@ -617,3 +617,89 @@ fn the_suite_and_the_rows_pass_each_wrapper_and_a_row_with_a_held_reply_fails_ea
         assert_eq!(held, slip.is_none(), "{form:?} {slip:?}");
     }
 }
+
+fn cost(name: &str, form: Option<Form>, sqlite: bool) -> u128 {
+    const READS: u32 = 5_000;
+    let (source, clock) = (
+        Arc::new(Source::default()),
+        Arc::new(AtomicU64::new(400_000)),
+    );
+    let inner = Arc::new(SourceConnector::new(source.clone(), clock.clone(), None));
+    let reads = clock.clone();
+    let observes = Arc::new(move || reads.load(Ordering::SeqCst));
+    let bound = Duration::from_millis(BOUND);
+    let connector: Arc<dyn Connector> = match form {
+        Some(form) => Arc::new(Bounded::new(inner, Arc::new(wall), observes, bound, form)),
+        None => inner,
+    };
+    let store = sqlite.then(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bc-{name}-{}", wall()));
+        let store = SqliteStore::create(&dir, Arc::new(|| at(wall())));
+        Arc::new(store.expect("the directory takes a store")) as Arc<dyn RecordStore>
+    });
+    let world = World::around(store, source.clone(), clock, connector, Retention::Durable);
+    source.write(API, 100, b"a;".to_vec());
+    source.set(Mode::Cut);
+    let read = asked(API, SPAN);
+    let mut rounds = Vec::new();
+    for _ in 0..7 {
+        let began = Instant::now();
+        for _ in 0..READS {
+            let told = world.read(&read).expect("a source read in part");
+            assert!(told.starts_with("answered Part(Unstated)"), "{told}");
+        }
+        rounds.push(began.elapsed().as_nanos() / u128::from(READS));
+    }
+    rounds.sort_unstable();
+    eprintln!("cost {name}: ns a source read in part, seven rounds of {READS}: {rounds:?}");
+    rounds[3]
+}
+
+#[test]
+fn the_wrapper_costs_a_quiet_read_one_thread() {
+    for sqlite in [true, false] {
+        let store = if sqlite { "sqlite" } else { "memory" };
+        let bare = cost(&format!("{store}-bare"), None, sqlite);
+        let thread = cost(&format!("{store}-thread"), Some(Form::AThreadARead), sqlite);
+        let turn = cost(&format!("{store}-turn"), Some(Form::InTurn), sqlite);
+        eprintln!(
+            "cost {store}: the median round: bare {bare} ns, a thread a read {thread} ns (+{}), one at a \
+             time {turn} ns (+{})",
+            thread.saturating_sub(bare),
+            turn.saturating_sub(bare)
+        );
+        assert!(bare > 0 && thread > bare && turn > bare);
+    }
+}
+
+#[test]
+fn the_bound_falls_at_the_earlier_of_the_host_s_clock_and_the_timer() {
+    let built = wall();
+    for (name, step, from, to) in [
+        ("stands still", None, 50_000, 75_000),
+        ("steps 1 s ahead at 10 ms", Some(1_000_i64), 10_000, 35_000),
+        ("steps 1 s back at 10 ms", Some(-1_000), 50_000, 75_000),
+    ] {
+        let (source, clock) = (Arc::new(Gated::default()), Arc::new(AtomicU64::new(7)));
+        let connector = SourceConnector::new(source.clone(), clock.clone(), None);
+        let observes = Arc::new(move || clock.load(Ordering::SeqCst));
+        let began = Instant::now();
+        let host = move || match step {
+            Some(step) if began.elapsed() >= Duration::from_millis(10) => {
+                wall().saturating_add_signed(step)
+            }
+            Some(_) => wall(),
+            None => built,
+        };
+        let bound = Duration::from_millis(BOUND);
+        let form = Form::AThreadARead;
+        let bounded = Bounded::new(Arc::new(connector), Arc::new(host), observes, bound, form);
+        source.hold(true);
+        let answer = bounded.read(&asked(API, SPAN));
+        let micros = began.elapsed().as_micros();
+        eprintln!("host clock {name}: {:?} at {micros} us", answer.cover());
+        assert_eq!(answer.cover(), Cover::Unavailable, "{name}");
+        assert!((from..to).contains(&micros), "{name}: {micros}");
+        source.hold(false);
+    }
+}
