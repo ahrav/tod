@@ -7438,6 +7438,7 @@ mod acceptance {
                 fail_ack: AtomicUsize,
                 lasts: AtomicUsize,
                 fail_lasts: AtomicUsize,
+                at_last: Mutex<Option<Box<dyn FnOnce() + Send>>>,
             }
 
             impl Intake for CountedReads {
@@ -7471,6 +7472,9 @@ mod acceptance {
                     let left = self.fail_lasts.load(Ordering::SeqCst);
                     if left > 0 {
                         self.fail_lasts.store(left - 1, Ordering::SeqCst);
+                        if let Some(hook) = locked(&self.at_last).take() {
+                            hook();
+                        }
                         let kind = PortErrorKind::Unavailable;
                         return Err(PortError::new(kind, "an armed last failure"));
                     }
@@ -7540,6 +7544,7 @@ mod acceptance {
                     fail_ack: AtomicUsize::new(0),
                     lasts: AtomicUsize::new(0),
                     fail_lasts: AtomicUsize::new(0),
+                    at_last: Mutex::new(None),
                 });
                 ports.intake = intake.clone();
                 let mut sources: Vec<_> = extra.iter().map(|n| SourceId::new(n).unwrap()).collect();
@@ -7823,18 +7828,30 @@ mod acceptance {
                 for _ in 0..2 {
                     fx.did();
                     let health = fx.rig.kernel.intake_health(&fx.rig.source).unwrap();
-                    let failure = health.last_failure.map(|failure| failure.reason().kind());
+                    let failure = health.last_failure.map(|failure| failure.reason().clone());
                     let unreadable = health.state == HealthState::Unreadable;
                     let states = awaited.map(|awaited| fx.rig.wait(awaited).state);
                     let asked = intake.lasts.load(Ordering::SeqCst);
                     read.push((states, asked, unreadable, failure));
                 }
-                let failed = Some(PortErrorKind::Unavailable);
+                let failed = PortError::new(PortErrorKind::Unavailable, "an armed last failure");
                 let expected = [
-                    ([WaitState::Open; 2], 1, true, failed),
+                    ([WaitState::Open; 2], 1, true, Some(failed)),
                     ([WaitState::TimedOut; 2], 2, false, None),
                 ];
                 assert_eq!(read, expected);
+
+                let (mut fx, intake) = counted();
+                let awaited = due_wait(&fx);
+                intake.fail_lasts.store(1, Ordering::SeqCst);
+                let cursor = Key::SourceCursor(fx.rig.source.clone());
+                let moved = bump_row(fx.rig.worker_store(), cursor);
+                *locked(&intake.at_last) = Some(Box::new(moved));
+                fx.did();
+                let health = fx.rig.kernel.intake_health(&fx.rig.source).unwrap();
+                let read = (fx.rig.wait(awaited).state, health.state);
+                let what = "a cursor that moves inside the failed call";
+                assert_eq!(read, (WaitState::Open, HealthState::Unreadable), "{what}");
 
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
@@ -7991,6 +8008,24 @@ mod acceptance {
                     assert_eq!(read, expected, "{what}: {seeking}");
                     assert_eq!(fx.store.ran().before_commit, 8, "{what}");
                 }
+
+                let (mut fx, _) = counted();
+                handled(&mut fx, "seen");
+                let awaited = due_wait(&fx);
+                super::contend(&fx, fx.rig.wait(awaited).task);
+                let mut read = Vec::new();
+                for pass in 0..3 {
+                    for _ in 0..8 * usize::from(pass == 1) {
+                        let cursor = Key::SourceCursor(fx.rig.source.clone());
+                        fx.store
+                            .before_commit(bump_row(fx.rig.worker_store(), cursor));
+                    }
+                    fx.worker.take_in();
+                    read.push(fx.rig.wait(awaited).state);
+                }
+                let what = "a take that loses its commit behind a take that reached the note";
+                let states = [WaitState::Open, WaitState::Open, WaitState::TimedOut];
+                assert_eq!(read, states, "{what}");
             }
 
             #[test]
@@ -8054,6 +8089,23 @@ mod acceptance {
                 assert_eq!(read, (WaitState::Open, 1), "due at the second read");
                 fx.worker.take_in();
                 assert_eq!(fx.rig.wait(awaited).state, WaitState::Completed);
+
+                let (mut fx, _) = counted();
+                handled(&mut fx, "seen");
+                for nth in 0..64 {
+                    waiting(&fx, &format!("page-{nth}"), 1_000);
+                }
+                let (_, awaited) = waiting(&fx, "parked", 1_001);
+                fx.at(fx.now() - START + 1_001);
+                push(&fx, "seen", 130);
+                super::arrive(&fx, "answer", awaited);
+                let mut read = Vec::new();
+                for _ in 0..3 {
+                    fx.worker.take_in();
+                    read.push(fx.rig.wait(awaited).state);
+                }
+                let states = [WaitState::Open, WaitState::Open, WaitState::Completed];
+                assert_eq!(read, states, "on the due walk's second page");
             }
 
             #[test]
@@ -8074,6 +8126,22 @@ mod acceptance {
                             format!("the answer at {name}, failing reads beside it: {failing}");
                         assert_eq!(fx.rig.wait(awaited).state, WaitState::Completed, "{what}");
                     }
+                }
+
+                let (mut fx, _) = counted_over(&["side"]);
+                let side = SourceId::new("side").unwrap();
+                first_seen(&mut fx, &side);
+                handled(&mut fx, "seen");
+                repeats(&fx, &side, 100);
+                fx.worker.take_in();
+                fx.worker.take_in();
+                let awaited = due_wait(&fx);
+                push(&fx, "seen", 70);
+                super::arrive(&fx, "answer", awaited);
+                for expected in [WaitState::Open, WaitState::Completed] {
+                    fx.worker.take_in();
+                    let state = fx.rig.wait(awaited).state;
+                    assert_eq!(state, expected, "beside a source at a higher position");
                 }
             }
 
@@ -8154,6 +8222,12 @@ mod acceptance {
                     let expected = (WaitState::Completed, EventStatus::Handled);
                     assert_eq!(ended, expected, "{what}: {past}");
                 }
+
+                let (mut fx, _, job) = gone_call(1);
+                let (state, [waits, walks, claims, _]) = walking_pass(&mut fx, job);
+                let read = (state, [waits, walks, claims]);
+                let what = "a still clock 1 ms ahead of the deadline, the answer unread";
+                assert_eq!(read, (WaitState::Cancelled, [2, 2, 1]), "{what}");
 
                 for moved in ["behind the walk's reading", "behind a conflict", "never"] {
                     let (mut fx, task, job) = gone_call(1);

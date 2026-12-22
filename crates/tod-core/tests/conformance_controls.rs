@@ -502,6 +502,8 @@ mod conformance {
 
     mod intake {
         use super::refuses;
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
         use tod_core::port_error::PortError;
         use tod_core::ports::intake::{Arrival, Batch, InMemoryIntake, Intake, conformance};
         use tod_core::records::{Position, SourceId};
@@ -557,6 +559,32 @@ mod conformance {
 
             fn last(&self, source: &SourceId) -> Result<Position, PortError> {
                 Ok((self.1)(&self.0, source, self.0.last(source)?))
+            }
+        }
+
+        struct AnswersWhatWasRead(InMemoryIntake, Mutex<BTreeMap<SourceId, Position>>);
+
+        impl Intake for AnswersWhatWasRead {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                let batch = self.0.read(source, after, max)?;
+                let mut read = self.1.lock().expect("a lock");
+                let at = read.entry(source.clone()).or_insert(Position::START);
+                *at = batch.position().max(*at);
+                Ok(batch)
+            }
+
+            fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                self.0.ack(source, through)
+            }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                let read = self.1.lock().expect("a lock");
+                Ok(read.get(source).copied().unwrap_or(Position::START))
             }
         }
 
@@ -625,6 +653,12 @@ mod conformance {
                 };
                 refuses(rule, || conformance(&intake, &push, 1));
             }
+            let intake = AnswersWhatWasRead(InMemoryIntake::new(), Mutex::default());
+            let push = |source: &SourceId, arrival: Arrival| {
+                intake.0.push(source, arrival);
+            };
+            let rule = "the last of a source is its newest delivery's position";
+            refuses(rule, || conformance(&intake, &push, 1));
         }
     }
 
