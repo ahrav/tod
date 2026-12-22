@@ -14463,6 +14463,7 @@ struct Pair {
     step: Option<Step>,
     plain_us: u128,
     page_step: Option<Step>,
+    leaf_step: Option<Step>,
     prefix: bool,
 }
 
@@ -14477,6 +14478,9 @@ struct Step {
     behind: u64,
     ms: u128,
     ended: Option<String>,
+    rows: u64,
+    lacking: u64,
+    us: u128,
 }
 
 /// `first_commit_end` returns the exclusive end offset of the first commit frame after validating the WAL
@@ -14616,6 +14620,253 @@ fn stepped_by(main: &Path, page: u64, scratch: &Path, pages_only: bool) -> Optio
     Some(step)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Column {
+    Null,
+    Whole(i64),
+    Bytes(Vec<u8>),
+}
+
+type Cell = (Vec<Column>, usize);
+
+fn varint_at(bytes: &[u8], mut at: usize) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    for nth in 0..9 {
+        let byte = u64::from(*bytes.get(at)?);
+        at += 1;
+        if nth == 8 {
+            return Some(((value << 8) | byte, at));
+        }
+        value = (value << 7) | (byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Some((value, at));
+        }
+    }
+    None
+}
+
+fn word_at(image: &[u8], at: usize) -> Option<usize> {
+    let two = image.get(at..at + 2)?;
+    Some(usize::from(u16::from_be_bytes([two[0], two[1]])))
+}
+
+/// `cell_columns` reads the record header at `at` and the first `want` columns behind it. It returns `None`
+/// if a requested column's byte range extends past `image`. For later columns it checks offset arithmetic
+/// only.
+fn cell_columns(image: &[u8], at: usize, want: usize) -> Option<Cell> {
+    let (head, mut types_at) = varint_at(image, at)?;
+    let head_end = at.checked_add(usize::try_from(head).ok()?)?;
+    let (mut value_at, mut columns, mut count) = (head_end, Vec::new(), 0_usize);
+    while types_at < head_end {
+        let (kind, next) = varint_at(image, types_at)?;
+        types_at = next;
+        count += 1;
+        let length = match kind {
+            0 | 8 | 9 => 0,
+            1..=4 => kind,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return None,
+            _ => (kind - 12) / 2,
+        };
+        let length = usize::try_from(length).ok()?;
+        if columns.len() < want {
+            let bytes = image.get(value_at..value_at.checked_add(length)?)?;
+            let whole = || {
+                let filled = bytes.first().is_some_and(|byte| byte & 0x80 != 0);
+                let start = if filled { -1_i64 } else { 0 };
+                bytes
+                    .iter()
+                    .fold(start, |value, byte| (value << 8) | i64::from(*byte))
+            };
+            columns.push(match kind {
+                0 => Column::Null,
+                8 => Column::Whole(0),
+                9 => Column::Whole(1),
+                1..=6 => Column::Whole(whole()),
+                _ => Column::Bytes(bytes.to_vec()),
+            });
+        }
+        value_at = value_at.checked_add(length)?;
+    }
+    Some((columns, count))
+}
+
+/// `leaf_cells` scans a type `0x0d` page image in cell-pointer order and stops at the first unreadable
+/// pointer, payload length, or rowid. `first` marks the image of page 1.
+fn leaf_cells(image: &[u8], first: bool, want: usize) -> Vec<(i64, Option<Cell>)> {
+    let base = if first { 100 } else { 0 };
+    let mut cells = Vec::new();
+    if image.get(base) != Some(&0x0d) {
+        return cells;
+    }
+    for nth in 0..word_at(image, base + 3).unwrap_or(0) {
+        let Some(at) = word_at(image, base + 8 + 2 * nth) else {
+            break;
+        };
+        let id = varint_at(image, at).and_then(|(_, at)| varint_at(image, at));
+        let Some((id, at)) = id else {
+            break;
+        };
+        cells.push((id.cast_signed(), cell_columns(image, at, want)));
+    }
+    cells
+}
+
+fn page_of(file: &File, number: u32, size: usize) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+
+    let mut image = vec![0_u8; size];
+    let at = u64::from(number.checked_sub(1)?) * u64::try_from(size).ok()?;
+    file.read_exact_at(&mut image, at).ok()?;
+    Some(image)
+}
+
+fn record_root(file: &File, size: usize) -> Option<u32> {
+    let mut open = vec![1_u32];
+    for _ in 0..64 {
+        let number = open.pop()?;
+        let image = page_of(file, number, size)?;
+        let base = if number == 1 { 100 } else { 0 };
+        match image[base] {
+            0x0d => {
+                for (_, cell) in leaf_cells(&image, number == 1, 4) {
+                    let Some((columns, _)) = cell else { continue };
+                    if let [
+                        Column::Bytes(kind),
+                        Column::Bytes(name),
+                        _,
+                        Column::Whole(root),
+                    ] = &columns[..]
+                        && kind == b"table"
+                        && name == b"record"
+                    {
+                        return u32::try_from(*root).ok();
+                    }
+                }
+            }
+            0x05 => {
+                open.push(big_word(&image, base + 8));
+                for nth in 0..word_at(&image, base + 3).unwrap_or(0) {
+                    let at = word_at(&image, base + 12 + 2 * nth)?;
+                    open.push(big_word(&image, at));
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+enum Found {
+    Row(Vec<Column>),
+    Absent,
+    Unread,
+}
+
+fn row_of(file: &File, root: u32, id: i64, size: usize) -> Found {
+    let mut number = root;
+    for _ in 0..16 {
+        let Some(image) = page_of(file, number, size) else {
+            return Found::Unread;
+        };
+        let base = if number == 1 { 100 } else { 0 };
+        match image[base] {
+            0x0d => {
+                let cells = leaf_cells(&image, number == 1, 3);
+                let held = cells.into_iter().find(|(held, _)| *held == id);
+                return match held {
+                    None => Found::Absent,
+                    Some((_, None)) => Found::Unread,
+                    Some((_, Some((columns, _)))) => Found::Row(columns),
+                };
+            }
+            0x05 => {
+                let mut next = big_word(&image, base + 8);
+                for nth in 0..word_at(&image, base + 3).unwrap_or(0) {
+                    let key = word_at(&image, base + 12 + 2 * nth)
+                        .and_then(|at| Some((at, varint_at(&image, at + 4)?.0)));
+                    let Some((at, key)) = key else {
+                        return Found::Unread;
+                    };
+                    if id <= key.cast_signed() {
+                        next = big_word(&image, at);
+                        break;
+                    }
+                }
+                number = next;
+            }
+            _ => return Found::Unread,
+        }
+    }
+    Found::Unread
+}
+
+fn leafed(main: &Path, page: u64) -> Option<Step> {
+    let log = fs::read(format!("{}-wal", main.display())).ok()?;
+    let end = first_commit_end(&log, page)?;
+    let from = Instant::now();
+    let size = usize::try_from(page).ok()?;
+    let file = File::open(main).ok()?;
+    let mut step = Step::default();
+    let mut last: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut at = 32;
+    while at + 24 + size <= end {
+        last.insert(big_word(&log, at), at + 24);
+        at += 24 + size;
+    }
+    let mut unread = 0_u64;
+    if let Some(root) = record_root(&file, size) {
+        for (number, at) in &last {
+            for (id, cell) in leaf_cells(&log[*at..*at + size], *number == 1, 3) {
+                let Some((columns, 18..)) = cell else {
+                    continue;
+                };
+                let [
+                    Column::Whole(kind),
+                    Column::Bytes(key),
+                    Column::Whole(version),
+                ] = &columns[..]
+                else {
+                    continue;
+                };
+                step.rows += 1;
+                match row_of(&file, root, id, size) {
+                    Found::Row(held) => match &held[..] {
+                        [Column::Whole(k), Column::Bytes(named), Column::Whole(v)]
+                            if k == kind && named == key =>
+                        {
+                            step.changed += u64::from(v != version);
+                            step.odd += u64::from(*version > v.saturating_add(1));
+                            step.behind += u64::from(version < v);
+                        }
+                        _ => {
+                            step.changed += 1;
+                            step.odd += 1;
+                        }
+                    },
+                    Found::Absent => {
+                        step.changed += 1;
+                        step.lacking += 1;
+                        step.odd += u64::from(*version > 1);
+                    }
+                    Found::Unread => unread += 1,
+                }
+            }
+        }
+    } else {
+        step.ended = Some("the schema table names no root page of the record table".to_owned());
+    }
+    if unread > 0 {
+        step.ended = Some(format!(
+            "the walk of the main file's table ended unread for {unread} rows"
+        ));
+    }
+    step.us = from.elapsed().as_micros();
+    step.ms = step.us / 1_000;
+    Some(step)
+}
+
 fn owners_of(main: &Path, pages: &[u32], scratch: &Path) -> String {
     if pages.is_empty() || fs::create_dir_all(scratch).is_err() {
         return "none read".to_owned();
@@ -14730,6 +14981,9 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
     }
     if records && std::env::var_os("TOD_STEP_PAGES").is_some() {
         pair.page_step = stepped_by(main, pair.page, &scratch, true);
+    }
+    if records && std::env::var_os("TOD_STEP_LEAVES").is_some() {
+        pair.leaf_step = leafed(main, pair.page);
     }
     pair
 }
@@ -14904,7 +15158,7 @@ impl Pair {
              tail_frames={} tail_pages_in_main={} tail_pages_as_neither={} step_read={:?} \
              page_step_read={:?} plain_read_us={} state={} => \
              size={size} cover={cover} counter={counter} index={index} tail={tail} step={step} \
-             page_step={}",
+             page_step={} leaf_step_read={:?} fourth_by_engine={} fourth_by_images={}",
             self.name,
             self.page,
             self.main_pages,
@@ -14929,8 +15183,22 @@ impl Pair {
             self.page_step,
             self.plain_us,
             self.state(),
-            self.page_step_odd()
+            self.page_step_odd(),
+            self.leaf_step,
+            self.fourth(self.page_step.as_ref()),
+            self.fourth(self.leaf_step.as_ref())
         )
+    }
+
+    fn fourth(&self, step: Option<&Step>) -> &'static str {
+        match step {
+            None => "not-read",
+            Some(step) if step.odd > 0 => "refused-by-its-verdict",
+            Some(step) if step.ended.is_none() && step.behind == 0 => "passed-by-its-verdict",
+            Some(_) if self.same == 0 => "refused-with-no-last-image-held",
+            Some(_) if self.prefix => "passed-by-the-page-order-rule",
+            Some(_) => "refused-by-the-page-order-rule",
+        }
     }
 
     fn page_step_odd(&self) -> bool {
@@ -14948,6 +15216,9 @@ impl Pair {
             .collect();
         if self.page_step_odd() {
             said.push("pagestep");
+        }
+        if self.leaf_step.as_ref().is_some_and(|step| step.odd > 0) {
+            said.push("leafstep");
         }
         let store = self.name.split('/').next().unwrap_or("");
         format!(
@@ -15025,6 +15296,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut no_verdict: BTreeMap<String, u64> = BTreeMap::new();
     let mut verdict_states: BTreeMap<String, u64> = BTreeMap::new();
     let mut no_verdict_pairs: Vec<String> = Vec::new();
+    let mut leaf_us = Vec::new();
+    let mut fourth: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut fourth_refused, mut differing) = (Vec::new(), Vec::new());
     let mut seed = knob("TOD_TELL_SEED", 28);
     let mut draw = |below: u64| {
         seed = seed
@@ -15134,6 +15408,32 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                             .or_default() += 1;
                     }
                 }
+                if let Some(leaf) = &pair.leaf_step {
+                    leaf_us.push(u64::try_from(leaf.us).unwrap_or(u64::MAX));
+                    let by_engine = pair.fourth(pair.page_step.as_ref());
+                    let by_images = pair.fourth(Some(leaf));
+                    let state = pair.state();
+                    *fourth
+                        .entry(format!(
+                            "{kind} {state} engine={by_engine} images={by_images}"
+                        ))
+                        .or_default() += 1;
+                    if by_engine.starts_with("refused") || by_images.starts_with("refused") {
+                        fourth_refused
+                            .push(format!("stop {nth} {kind} at {ran} ms: {}", pair.line()));
+                    }
+                    let counts = |step: &Step| (step.changed, step.odd, step.behind);
+                    let engine = pair.page_step.as_ref().filter(|step| step.ended.is_none());
+                    if engine.is_some_and(|engine| counts(engine) != counts(leaf))
+                        || leaf.ended.is_some()
+                    {
+                        differing.push(format!(
+                            "stop {nth} {kind} at {ran} ms: state={state} in_page_order={} \
+                             laid_as_the_last_copy={} of {}: engine={:?} images={leaf:?}",
+                            pair.prefix, pair.same, pair.met, pair.page_step
+                        ));
+                    }
+                }
                 *tally
                     .entry(format!("{kind} {store} {}", pair.state()))
                     .or_default() += 1;
@@ -15202,6 +15502,15 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         "{label}: the read of the first commit's pages with a verdict, by stop and state: \
          {verdict_states:#?}; with no verdict, by stop, state and cause: {no_verdict:#?}; each such \
          pair: {no_verdict_pairs:#?}"
+    );
+    println!(
+        "{label}: the read of the first commit's rows from the page images, in microseconds: {}; the \
+         fourth read's answer with the page-order rule, by stop, state and form: {fourth:#?}; pairs \
+         that a form refused: {} {fourth_refused:#?}; pairs where the two forms count other rows or \
+         the walk ended unread: {} {differing:#?}",
+        spread(&mut leaf_us),
+        fourth_refused.len(),
+        differing.len()
     );
     let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
     assert!(sound, "{label}: the rows: {}", rows.line());
