@@ -1651,7 +1651,7 @@ mod tests {
         let open = |n, deadline| wait(n, WaitState::Open, deadline);
         let settled = |n| wait(n, WaitState::Completed, START);
         let names = |n, wait| event(n, true, Some(wait), EventStatus::Pending);
-        let rows: [(&str, Vec<Record>, usize, usize); 11] = [
+        let rows: [(&str, Vec<Record>, usize, usize); 13] = [
             ("nothing stored", vec![], 0, 2),
             (
                 "an open wait ahead of its deadline",
@@ -1688,6 +1688,21 @@ mod tests {
             (
                 "an event that names a settled wait",
                 vec![names(10, 20), settled(20)],
+                0,
+                4,
+            ),
+            (
+                "an unbound event that names a settled wait",
+                vec![
+                    event(10, false, Some(20), EventStatus::Pending),
+                    settled(20),
+                ],
+                0,
+                4,
+            ),
+            (
+                "an event that names a wait with no stored row",
+                vec![names(10, 20)],
                 0,
                 4,
             ),
