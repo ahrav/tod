@@ -5,6 +5,7 @@ pub mod operator;
 pub mod reviewer;
 pub mod tasks;
 pub mod waits;
+pub mod worker;
 
 use tod_core::message::{self, is_owner_bound};
 use tod_core::ports::record_store::Record;
@@ -427,7 +428,6 @@ pub fn settled(
     })
 }
 
-/// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
 /// `Kernel::mark` denies an owner-bound send whose payload header differs from the task's id and scope.
 fn misaddressed(ctx: &SlotContext, operation: OperationId) -> bool {
     let Some(Record::Operation(held)) = ctx.world().read(&Key::Operation(operation)) else {
@@ -441,6 +441,7 @@ fn misaddressed(ctx: &SlotContext, operation: OperationId) -> bool {
         })
 }
 
+/// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
 /// dropped when the finish answers `Ok`. Where the stored task is other than `Running`, or no row is open and
 /// one is passed, the step sets the value aside and returns `Did::Acted`; a later claim takes up the task where
 /// it has work again. Every error of the finish is judged with `moved` false: a token-keeping move of the task
