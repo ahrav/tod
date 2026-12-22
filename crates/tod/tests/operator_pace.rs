@@ -7695,7 +7695,7 @@ impl Look {
             "look at_ms={} unit={} main_pid={} file={} doc={} doc_ms={} pid={:?} passes={:?} \
              status={} state={} paused={:?} accepted={:?} pending={:?} oldest_ms={:?} \
              refused={:?}/{:?} anon={} at_max={} oom_kills={} bad_lines={} last_bad={:?} scheduled={} alerts={:?} \
-             kinds={:?} source={:?} modes={} spool={:?} doc_unread={:?}",
+             kinds={:?} source={:?} modes={} spool={:?} doc_unread={:?} failure={}",
             self.at.saturating_sub(began),
             state_of(&self.unit),
             self.main_pid(),
@@ -7727,7 +7727,8 @@ impl Look {
             self.source,
             self.modes,
             self.spool,
-            self.doc_unread()
+            self.doc_unread(),
+            self.word(&["sources", "0", "append_failure_kind"])
         )
     }
 
@@ -8343,6 +8344,8 @@ fn play(
     let seconds = at_s + for_s;
     let fed_s = if matches!(fault, "silent" | "unnamed") {
         at_s
+    } else if fault == "range" {
+        knob("TOD_WATCH_RANGE_FEED_S", 3_600)
     } else {
         seconds
     };
@@ -8353,6 +8356,7 @@ fn play(
         let _halts = flags.each_ref().map(Halts);
         let each_ms = knob("TOD_WATCH_FEED_EACH_MS", 0);
         let feeder = scope.spawn(move || match each_ms {
+            0 if fault == "range" => feed_tagged(side, "end", rate, fed_s, halt),
             0 => feed_by_the_clock(side, rate, fed_s, halt),
             each_ms => feed_spaced(side, each_ms, fed_s, halt),
         });
@@ -8451,6 +8455,41 @@ fn play(
                 plain(format!("anon {anon}, {setting}: {set}"))
             }
             "silent" => plain("the feed ended".to_owned()),
+            "range" => {
+                let refused = || health_through(side).is_ok_and(|read| read.failed.is_some());
+                let came = comes_inside(Duration::from_secs(fed_s), refused);
+                let end = now_ms();
+                let answer = |id: &str| match side.call(&post("/v1/intake", &event(id))) {
+                    Ok((code, body)) => format!(
+                        "{code} with {} bytes {:?}",
+                        body.len(),
+                        String::from_utf8_lossy(&body)
+                    ),
+                    Err(cause) => cause,
+                };
+                let (new, repeat) = (answer("end-probe-new"), answer("end-0"));
+                let status = word_through(side, "status", None);
+                let said = format!(
+                    "the document named a failed append: {came}, {} ms behind the feed's start; \
+                     a post of a new key then answered {new}; a repeat of the feed's first key \
+                     answered {repeat}; the health file {}; the document: {}; the status through \
+                     the endpoint: {:?}",
+                    end.saturating_sub(began),
+                    health_of(root),
+                    document_line(side),
+                    status.map(|said| (said.exit, said.out, said.err))
+                );
+                wait_until(end + for_s * 1_000);
+                let status = word_through(side, "status", None);
+                plain(format!(
+                    "{said}; {for_s} s on: a post of a new key answered {}; the health file {}; the \
+                     document: {}; the status through the endpoint: {:?}",
+                    answer("end-probe-late"),
+                    health_of(root),
+                    document_line(side),
+                    status.map(|said| (said.exit, said.out, said.err))
+                ))
+            }
             "locked" => {
                 let opened = rusqlite::Connection::open(data(root).join("records/store.db"));
                 let began = opened.and_then(|other| {
@@ -8717,7 +8756,22 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
-    build(root, &side);
+    if let Some(kept) = std::env::var_os("TOD_WATCH_ROOT").map(PathBuf::from) {
+        let shown = root.display().to_string();
+        let by_reference = format!("cp -a --reflink=always {}/var {shown}/", kept.display());
+        let copied = timed_line(&by_reference);
+        let store = data(root).join("records/store.db");
+        let read = timed_line(&format!("cat {} > /dev/null", store.display()));
+        let from = Instant::now();
+        let said = binary(root, &["status"]);
+        println!(
+            "{label}: the kept root copied by reference: {copied:?}; the store's file read once: \
+             {read:?}; this build's `tod status <data>` by hand in {} ms: {said}",
+            from.elapsed().as_millis()
+        );
+    } else {
+        build(root, &side);
+    }
     let first = side.lives().len();
     let arm = Arm {
         label,
@@ -8790,6 +8844,39 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         settling.elapsed().as_millis()
     );
     let fault_at = began + at_s * 1_000;
+    let fault_at = if fault == "range" {
+        let fed = &played.fed;
+        let end = fed.refused.first().map_or(fault_at, |(at, _)| *at);
+        let last = fed.taken.iter().copied().max().unwrap_or(0);
+        let mut causes: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+        for (at, cause) in &fed.refused {
+            let seen = causes.entry(cause.as_str()).or_insert((0, *at, *at));
+            *seen = (seen.0 + 1, seen.1.min(*at), seen.2.max(*at));
+        }
+        let causes: Vec<String> = causes
+            .iter()
+            .map(|(cause, (count, from, to))| {
+                format!(
+                    "{cause}: {count} from {} ms to {} ms behind the first",
+                    from - end,
+                    to - end
+                )
+            })
+            .collect();
+        println!(
+            "{label}: fault={fault} the feed: answered_202={} the last 202 came {} ms behind the \
+             feed's start; the first refused try {} ms behind the feed's start and {} ms behind the \
+             last 202; refused tries by answer: {causes:?}; the slowest 202 took {} ms",
+            fed.ids.len(),
+            last.saturating_sub(began),
+            end.saturating_sub(began),
+            end as i64 - last as i64,
+            fed.slowest
+        );
+        end
+    } else {
+        fault_at
+    };
     if matches!(fault, "word" | "opened") {
         let behind = |at: u64| at as i64 - fault_at as i64;
         let lives = side.lives();
@@ -8841,6 +8928,16 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         "{label}: the rows: {}",
         rows.line()
     );
+    if let Some(keep) = std::env::var_os("TOD_WATCH_KEEP_ROOT") {
+        println!(
+            "{label}: the stopped root: {}; the spool: {:?}",
+            binary(root, &["status"]),
+            spool_told(root, label)
+        );
+        let text = format!("{}\n{}\n", root.display(), held.root().display());
+        fs::write(keep, text).expect("the kept root is named");
+        return;
+    }
     case.finish();
     held.finish();
 }
@@ -16109,6 +16206,7 @@ fn sender_by_the_clock(
     halt: &AtomicBool,
 ) -> Fed {
     let (began, mut fed) = (now_ms(), Fed::default());
+    let at_end = std::env::var_os("TOD_REDEPLOY_AT_END").is_some();
     for nth in 0_u64.. {
         let due = began + nth * each_ms;
         while now_ms() < due && !halt.load(Ordering::SeqCst) {
@@ -16118,7 +16216,21 @@ fn sender_by_the_clock(
             break;
         }
         let id = format!("redeploy-{nth}");
-        if !fed.offer(side, &id, due, halt) {
+        if at_end {
+            let from = now_ms();
+            match side.call(&post("/v1/intake", &event(&id))) {
+                Ok((202, _)) => {}
+                Ok((code, body)) => {
+                    fed.refused
+                        .push((from, format!("{code} with {} bytes", body.len())));
+                    continue;
+                }
+                Err(cause) => {
+                    fed.refused.push((from, cause));
+                    continue;
+                }
+            }
+        } else if !fed.offer(side, &id, due, halt) {
             fed.gave_up = !halt.load(Ordering::SeqCst);
             break;
         }
