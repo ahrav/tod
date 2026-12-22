@@ -485,6 +485,25 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
 }
 
 #[test]
+fn each_handles_log_has_no_size_limit_as_the_tail_read_of_read_pair_takes_it() {
+    let dir = fresh("log-size-limit");
+    let created = SqliteStore::create(&dir, clock()).expect("create");
+    let opened = SqliteStore::open(&dir, clock()).expect("open");
+    let adopted = SqliteStore::from_connection(connect(&dir), clock()).expect("from_connection");
+    for (store, made) in [(&created, "create"), (&opened, "open"), (&adopted, "adopt")] {
+        let limit: i64 = live(&store.inner.lock().expect("lock"))
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .expect("read the limit");
+        assert_eq!(
+            limit, -1,
+            "{made}: under a limit the `tail` read of `read_pair` can refuse a sound store"
+        );
+    }
+    drop((created, opened, adopted));
+    remove(&dir);
+}
+
+#[test]
 fn an_engine_code_takes_the_class_of_its_primary_code() {
     for (codes, class) in [
         (&[5, 6, 261, 517][..], ErrorClass::Busy),

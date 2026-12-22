@@ -10238,6 +10238,84 @@ mod the_status_judges_a_root_as_a_start_does {
         }
         case.finish();
     }
+
+    #[test]
+    fn s3_pause_resume_and_cancel_refuse_each_store_s_older_main_file_as_the_status_word_does() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let absent = format!("tod cancel: {task}: no task stands at the id\n");
+        let words = [
+            ("status", None, 0, ""),
+            ("pause", None, 0, ""),
+            ("resume", None, 0, ""),
+            ("cancel", Some(task), 1, absent.as_str()),
+        ];
+        for part in ["records", "blobs"] {
+            let case = Case::new(&format!("status-judged-lives-words-{part}"));
+            assert_eq!(start(&case), 0, "{part}");
+            let data = case.layout().data().to_path_buf();
+            let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+            let main = match part {
+                "records" => records.clone(),
+                _ => compartment(&case),
+            };
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+            let laid = bytes_under(&data);
+            for (name, id, ..) in words {
+                let ran = word(name, &data, id);
+                let line = format!(
+                    "tod {name}: the stores did not open: stores: {}: the main file and its log \
+                     are not of one life (cover); lay the whole directory of one copy\n",
+                    main.display()
+                );
+                let found = (ran.status.code(), stderr(&ran));
+                assert_eq!(found, (Some(1), line), "{part}: {name}");
+                assert!(ran.stdout.is_empty(), "{part}: {name}: {ran:?}");
+                assert!(bytes_under(&data) == laid, "{part}: {name} changed a file");
+            }
+            let log = |main: &Path| format!("{}-wal", main.display());
+            fs::remove_file(log(&main)).expect("take the later log away");
+            for (name, id, code, err) in words {
+                let held = rusqlite::Connection::open(&records).expect("a connection of the case");
+                let keep = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+                held.set_db_config(keep, true).expect("a held close");
+                held.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
+                    .expect("a written row");
+                held.close().expect("the held close");
+                let length = fs::metadata(log(&records)).expect("the log").len();
+                assert!(length > 32, "{part}: {name}: a log of {length} bytes");
+                let ran = word(name, &data, id);
+                let found = (ran.status.code(), stderr(&ran));
+                assert_eq!(found, (Some(code), err.to_owned()), "{part}: {name}: sound");
+                let printed = ran.stdout.starts_with(b"status at_ms=");
+                assert_eq!(printed, code == 0, "{part}: {name}: {ran:?}");
+            }
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn s4_the_drill_s_holder_opens_no_store_beside_an_older_main_file() {
+        let case = Case::new("status-judged-lives-holder");
+        assert_eq!(start(&case), 0);
+        let marker = case.root().join(tod::drill::kill::MARKER);
+        fs::write(&marker, "").expect("the drill's marker");
+        mode(&marker, 0o600);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+        let laid = bytes_under(&data);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command
+            .arg(tod::cli::HOLDER)
+            .arg(case.root())
+            .args([START.to_string().as_str(), "0"]);
+        let ran = support::ran(command, "holder");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty() && ran.stderr.is_empty(), "{ran:?}");
+        assert!(bytes_under(&data) == laid, "the holder changed a file");
+        fs::remove_file(&marker).expect("the marker goes");
+        case.finish();
+    }
 }
 
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {

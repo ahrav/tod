@@ -450,14 +450,8 @@ pub fn judge(
         }
         _ => Refusal::new(Reason::Stores, data.display(), &error),
     })?;
-    for main in &mains {
-        if let Some(read) = (fns.read_pair)(main) {
-            let found = format!(
-                "the main file and its log are not of one life ({read}); \
-                 lay the whole directory of one copy"
-            );
-            return Err(Refusal::new(reason(main), main.display(), found));
-        }
+    if let Some((main, found)) = fns.read_pairs(&mains) {
+        return Err(Refusal::new(reason(main), main.display(), found));
     }
     let opened = stores::open_on(data, store_clock.clone())
         .map_err(refused(Reason::Stores, data.display()))?;

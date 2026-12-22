@@ -3,8 +3,9 @@ Area: Service
 
 A start, and `tod status` on a stopped service's data directory, refuse a store whose main file and log were left
 by two lives, by three plain reads of the files ahead of the first open of any store. The words `pause`, `resume` and
-`cancel` run no read (see "Limits"). The engine reads a log by the log's own header and checksums, so a put-back that
-lays the main file of one copy beside the log of another was taken with no word: in an outside measurement such a
+`cancel` run the same reads ahead of their open, as each road of the binary does that opens a standing store of a data
+directory (see "The roads of the binary"). The engine reads a log by the log's own header and checksums, so a put-back
+that lays the main file of one copy beside the log of another was taken with no word: in an outside measurement such a
 laying came up `healthy` with a handled event gone, 4 times of 4. The runbook's rule, that a put-back lays the whole
 data directory of one copy, was the one guard, and this check stands behind it. In that measurement the three reads
 told 15 layings of 15, and 8 of 8 of a compartment's or the spool's file, and refused none of 2,670 sound pairs. It
@@ -143,17 +144,19 @@ through a handle's registry entry, and `compare` writes the log back.
 **It runs only where no connection of the process holds a store's file.** The function opens each file read-only,
 reads at offsets and closes inside the call; it takes no lock and writes nothing. A close of any descriptor of a file
 drops the process's record locks on that file, the engine's among them, which is the rule of
-`386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md` for its own step. Both callers of `judge` meet
-it. A test's process that holds a store's handle across a start meets it by the function it hands in: the two full
-literals `fns()` of `crates/tod/tests/serve_parts.rs` and `crates/tod/tests/service/root.rs` answer nothing. The rule is
+`386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md` for its own step. Each caller
+of `HostFns::read_pairs` meets it. A test's process that holds a store's handle meets it by the function it hands in:
+the two full literals `fns()` of `crates/tod/tests/serve_parts.rs` and `crates/tod/tests/service/root.rs` answer nothing,
+and so does the helper `holder` in the tests of `crates/tod/src/drill/kill.rs`. The rule is
 the caller's for the whole call and for all three stores: `read_pair` takes no word on open connections, checks none,
 and opens the main file, the log and the index outside the list `SHARES` of the adapter's handles.
 
 ## The call and the refusal
 
-`HostFns` gains the member `read_pair`, and `HostFns::system` gives the adapter's function. `setup::judge` calls it
-for every compartment file, the record store's main file and the spool's, in that order, behind the release of
-`drop_logs` and ahead of `stores::open_on`. `tod load concurrent` and `tod drill` hand the system's functions to the
+`HostFns` gains the member `read_pair`, and `HostFns::system` gives the adapter's function. `HostFns::read_pairs` calls
+it for a list of main files in order and answers the first path that a read speaks for, with the refusal's text.
+`setup::judge` hands it every compartment file, the record store's main file and the spool's, in that order, behind the
+release of `drop_logs` and ahead of `stores::open_on`. `tod load concurrent` and `tod drill` hand the system's functions to the
 set-up, so the reads run there too, on roots that those words made.
 
 The six benches of the measure gate call `tod::burst::bench`, `tod::footprint::bench`, `tod::recovery::bench` and
@@ -166,14 +169,34 @@ every other, its entry is the main file's path, and its text is
 
     the main file and its log are not of one life (<read>); lay the whole directory of one copy
 
-`<read>` is the word that the function answers, and `judge` matches on none by name. A start then ends as every
+`<read>` is the word that the function answers, and no caller matches on one by name. A start then ends as every
 refused start does: the health file reads `unhealthy` with the reason, standard error takes the line
 `tod serve: <refusal>`, and the status is 1. `tod status` on a stopped service's data directory reaches the same
-`judge` and prints `tod status: the stores did not open: <refusal>` at status 1. The spool's line for a log that
+`judge` and prints `tod status: the stores did not open: <refusal>` at status 1. `pause`, `resume`, `cancel` and a
+`tod status` on any other root print the same line behind their own word, at status 1. The spool's line for a log that
 cannot be emptied (code 11) keeps its bytes: a laying that a read tells is refused ahead of the spool's open.
 
 A refusal opens no store and changes no file of the data directory. The operator lays the whole data directory of one
-copy and starts again, with a start or `tod status` ahead of `pause`, `resume` and `cancel` (see "Limits").
+copy and starts again.
+
+**The roads of the binary.** Each road of `tod` that opens a standing store of a data directory, with the reads ahead
+of it:
+
+- a start, `tod load concurrent` and `tod drill`: `setup::judge` reads each compartment file, the record store's main
+  file and the spool's, ahead of `stores::open_on` and of the spool's open. The start's second open of the spool, for
+  its producer, stands behind those reads. `tod load concurrent` and `tod drill` read roots that they made;
+- `tod status` on a stopped service's data directory: the same `judge`;
+- `tod pause`, `tod resume` and `tod cancel` on a stopped root, and `tod status` on a root that is no service's data
+  directory: `leased` of `crates/tod/src/main.rs` reads each compartment file and the record store's main file, behind
+  the release of `drop_logs` and ahead of `stores::open`. These words open no spool and read none, so a laying of the
+  spool's pair stands unchanged for the next start or `tod status`;
+- the drill's holder, a second process that `tod drill kill-after-accept` starts by a word that no usage line names:
+  `opened` of `crates/tod/src/drill/kill.rs` reads the same files as `leased`, behind its checks of the root and ahead
+  of `stores::open_on`. The drill's own process holds the stores then and waits for the holder's report.
+
+Every other open of the binary is of a store that the same call has just made: the staging directory of a first start,
+and the scratch directories of `tod load burst`, `growth` and `recovery`. Where a running service holds the root's
+lease, the words open no store.
 
 ## The sentences of landed files
 
@@ -198,11 +221,11 @@ Each file below keeps its bytes. Each sentence stands whole, with what holds now
   index, the compartment files, and the adapters' opens." Between the compartment files and the adapters' opens stand
   the step of issue 386 and then the three reads.
 - `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, line 58: "The order is lease, advice, read
-  back, release, open." At `judge` the order is lease, advice, read back, release, the three reads, open. The other
-  road, `leased` of `crates/tod/src/main.rs`, runs no read and keeps the order as written.
+  back, release, open." At `judge` the order is lease, advice, read back, release, the three reads, open, and it
+  is the same on the other road, `leased` of `crates/tod/src/main.rs`.
 - The same file, lines 70 to 71: "A compartment's log keeps its bytes until a call names that compartment, so each start
-  and each word leases and advises it again until then." Each start, and each `tod status` on a stopped service's data
-  directory, now also walks that log.
+  and each word leases and advises it again until then." Each start and each word on a stopped root now also walks
+  that log.
 - `36-what-a-refusal-leaves-unchanged.md`, lines 12 to 13: "While a connection is open, the adapter opens no store
   file through the standard library, since closing such a descriptor drops the process's locks on that file." The entry
   of issue 347 reads it at its line 421 for the handles' step. `read_pair` opens the main file, the log and the index
@@ -224,9 +247,10 @@ Each file below keeps its bytes. Each sentence stands whole, with what holds now
 
 ## The cases
 
-Sixteen cases of `crates/tod-store-sqlite/src/tests.rs`, in the module `a_pair_of_two_lives`, and two of
-`crates/tod/tests/serve.rs`. No case of these starts a process, sends a signal or sleeps. Each laying is an image of
-whole files, read behind closes and written anew. A16 alone keeps a connection open across the call.
+Sixteen cases of `crates/tod-store-sqlite/src/tests.rs`, in the module `a_pair_of_two_lives`, and four of
+`crates/tod/tests/serve.rs`. S3 and S4 start the built binary in the form of that file's landed cases. No other case of
+these starts a process, sends a signal or sleeps. Each laying is an image of whole files, read behind closes and written
+anew. The three cases of the log's size limit stand under "Limits". A16 alone keeps a connection open across the call.
 
 | Case | What it holds |
 |---|---|
@@ -248,6 +272,8 @@ whole files, read behind closes and written anew. A16 alone keeps a connection o
 | A16 | a log of 0 or 31 bytes beside a live connection answers nothing, and the connection's locks stand |
 | S1 | a start and `wire::judged` refuse the record store, the registered compartment and the spool, each by `cover`, and the data directory holds the same files with the same bytes behind both |
 | S2 | over a root with all three laid, the refusal names the compartment, then the record store, then the spool, as each log ahead is taken away |
+| S3 | `status`, `pause`, `resume` and `cancel` of the binary each refuse the record store and the registered compartment by `cover` with one line at status 1, and the data directory holds the same files with the same bytes behind each word; over a sound root whose record store's log holds frames each word answers as before |
+| S4 | the drill's holder over a marked root whose record store is laid ends at status 1 with no output, and the data directory holds the same files with the same bytes |
 
 ## Limits
 
@@ -257,12 +283,6 @@ whole files, read behind closes and written anew. A16 alone keeps a connection o
   left-over frame: the same (5 of 5).
 - **A refusal with no loss measured.** The spool's main file of the last copy beside the standing log is refused; 2
   starts of 2 over that laying came up whole before this change.
-- **Words that run no read.** `pause`, `resume` and `cancel` on a stopped root, and `status` on a root that is no
-  service's data directory, open their stores by `stores::open` as before. Where the restore's mark is gone and the data
-  directory's lease is free, such a word's open of the record store can copy the log into the main file and empty the
-  log. A later start then finds no log there, so no read can tell a laying that stood in that pair. After a put-back,
-  run a start or `tod status` on the data directory ahead of these words. A start that comes up is no proof that the
-  put-back was whole.
 - **Behind a power cut,** by reading, `tail` can speak on a pair that the engine recovers: a main page torn under a
   left-over frame. A damaged salt can also end the frames of the generation before ahead of a page's last image, which
   no checksum tells. The specification claims nothing for a power cut.
@@ -272,8 +292,12 @@ whole files, read behind closes and written anew. A16 alone keeps a connection o
   on the connection that makes the first commit of a log that starts anew, that commit can cut the log's end. An
   earlier image of a page can then stand as its last one while the main file holds the later image, and `tail` can speak
   on that sound pair. A cut at the end of that commit leaves no frame for `tail`. No adapter sets the limit, and the
-  service's own connections keep the engine's default of none; a connection that a caller hands to a store, or another
-  program, can set it.
+  service's own connections keep the engine's default of none, which reads as -1. One case of each store pins that value
+  on the store's own connections, so a change of the setting turns a case red whose message names `tail`:
+  `each_handles_log_has_no_size_limit_as_the_tail_read_of_read_pair_takes_it` in `crates/tod-store-sqlite/src/tests.rs`,
+  `each_handles_log_has_no_size_limit_as_the_tail_read_of_a_start_takes_it` in `crates/tod-intake-spool/src/tests.rs` and
+  `each_compartments_log_has_no_size_limit_as_the_tail_read_of_a_start_takes_it` in `crates/tod-blob-fs/src/tests.rs`. A
+  connection that a caller hands to a store with a limit of its own, or another program, can still set it.
 - **A transaction that rewrites a page it spilled.** The engine then writes the frames behind it with zeros in place of
   the salts and the checksum until the commit fills them in. A kill or a rollback ahead of that leaves such frames in
   the log. The walk ends at the first of them, unless the header's first salt is 0 or 1, so the frames of the
@@ -287,8 +311,8 @@ whole files, read behind closes and written anew. A16 alone keeps a connection o
   the bound is read from its first frame, up to its last whole one, and `index` and `tail` then read the pages and the
   images that they compare. The time grows with the bytes of the root's logs and with the count of stores that have
   one. The step of issue 386 has just advised the system to drop those logs' cached pages, so the reads can come from
-  the device. A compartment's log keeps its bytes until a call names the compartment, so each start and each `tod status`
-  on a stopped service's data directory can walk it again, up to 256 MiB for each such compartment. No figure stands
+  the device. A compartment's log keeps its bytes until a call names the compartment, so each start and each word on
+  a stopped root can walk it again, up to 256 MiB for each such compartment. No figure stands
   here: acceptance line 5 of issue 482 is measured outside the repository on roots that its report names.
 - **A main file that shrinks inside a log's generation,** as in a store with auto-vacuum set. Read from the code and
   not measured: `index` can speak on such a sound pair. No adapter of the repository sets that mode or vacuums.

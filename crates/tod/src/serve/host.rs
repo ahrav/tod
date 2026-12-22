@@ -55,6 +55,19 @@ impl HostFns {
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
         stores::drop_logs(mains, self.sole, self.advise, self.leased)
     }
+
+    /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns
+    /// that path and a refusal's text that names `read`.
+    pub fn read_pairs<'a>(&self, mains: &'a [PathBuf]) -> Option<(&'a PathBuf, String)> {
+        mains.iter().find_map(|main| {
+            let read = (self.read_pair)(main)?;
+            let found = format!(
+                "the main file and its log are not of one life ({read}); \
+                 lay the whole directory of one copy"
+            );
+            Some((main, found))
+        })
+    }
 }
 
 /// `file_system` answers the file system type that `mount_type` finds for the directory's device in

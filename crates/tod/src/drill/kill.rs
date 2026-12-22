@@ -27,6 +27,7 @@ use super::cancel_wait::taken_in;
 use super::verdict::{Facts, Judge};
 use super::world::{Missed, World, budgeted, draw};
 use crate::cli::HOLDER;
+use crate::serve::host::HostFns;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup;
 use crate::serve::wire::Fixed;
@@ -323,18 +324,19 @@ pub fn hold(dir: &Path, at: Timestamp, seed: u64) -> Result<(), Held> {
         }
         std::process::exit(UNBLOCKED)
     });
-    let (kernel, task) = holder(dir, at, seed, reports)?;
+    let (kernel, task) = opened(dir, at, seed, reports, HostFns::system())?;
     let lease = kernel.claim(task).map_err(failed)?;
     let id = kernel.request_effect(&lease, request(KILLED).map_err(failed)?);
     let id = id.map_err(failed)?;
     kernel.dispatch(&lease, id).map(drop).map_err(failed)
 }
 
-fn holder(
+fn opened(
     dir: &Path,
     at: Timestamp,
     seed: u64,
     accepted: Accepted,
+    fns: HostFns,
 ) -> Result<(Kernel, TaskId), Held> {
     let marked = fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|found| found.is_file());
     if !marked {
@@ -349,6 +351,10 @@ fn holder(
     let entropy = Arc::new(InMemoryEntropy::new(seed));
     let worker = WorkerId::mint(at, entropy.next_u128()).ok_or(Held::Failed)?;
     let clock: HostClock = Arc::new(move || at);
+    let mains = stores::main_files(layout.data()).map_err(failed)?;
+    if fns.read_pairs(&mains).is_some() {
+        return Err(Held::Failed);
+    }
     let opened = stores::open_on(layout.data(), clock).map_err(failed)?;
     let sink = HookedDestination::open(&layout.data().join(SINK), accepted).map_err(failed)?;
     let records = Arc::new(opened.records);
@@ -418,7 +424,9 @@ mod tests {
     use tod_core::verbs::LEASE_TERM_MS;
     use tod_destination_file::{Accepted, Call};
 
-    use super::{Cut, Held, KILLED, Run, SIGKILL, Schedule, Seen, holder, recover, request};
+    use super::{
+        Cut, Held, HostFns, KILLED, Kernel, Run, SIGKILL, Schedule, Seen, opened, recover, request,
+    };
     use crate::drill::cancel_wait::taken_in;
     use crate::drill::verdict::{Facts, Judge, Verdict};
     use crate::drill::world::{Missed, World};
@@ -426,6 +434,20 @@ mod tests {
     use crate::stores::Scratch;
 
     const SEED: u64 = 4;
+
+    fn holder(
+        dir: &Path,
+        at: Timestamp,
+        seed: u64,
+        accepted: Accepted,
+    ) -> Result<(Kernel, TaskId), Held> {
+        // The test process holds the world's stores open, and a close of their files would drop its locks.
+        let fns = HostFns {
+            read_pair: |_| None,
+            ..HostFns::system()
+        };
+        opened(dir, at, seed, accepted, fns)
+    }
 
     #[test]
     fn only_the_complete_first_report_line_counts() {

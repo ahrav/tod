@@ -8,7 +8,7 @@ use tod::drill::{self, Recovery};
 use tod::forward::{self, Client};
 use tod::load;
 use tod::operator::{self, Exit};
-use tod::serve::health::{self, Refusal};
+use tod::serve::health::{self, Reason, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
@@ -184,6 +184,10 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
         .map_err(|error| Unopened::Failed(Some(stores::Error::Root(error.kind()))))?;
     fns.drop_logs(&mains)
         .map_err(|error| Unopened::Failed(Some(error)))?;
+    if let Some((main, found)) = fns.read_pairs(&mains) {
+        let refusal = Refusal::new(Reason::Stores, main.display(), found);
+        return Err(Unopened::Refused(refusal));
+    }
     let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
     Ok(Leased::Stores(Box::new(stores), lease))
 }
