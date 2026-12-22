@@ -165,7 +165,13 @@ fn child() {
     });
     let hooked = Mutex::new((open(), 0_u64, 0_u64, [0_u64; 7], [0_u64; 7], Instant::now()));
     let dies = side.join(DIES);
+    let (limit, limited) = (side.join(FILE_LIMIT), open());
+    let limited = Mutex::new(limited);
     let stops = support::stops(move |stop| {
+        if let Stop::Written(status) = stop {
+            let mut notes = limited.lock().expect("the notes of the file limit");
+            limit_files(&limit, &format!("{status:?}"), &mut notes);
+        }
         let Stop::Stepped(stepped) = stop else {
             return;
         };
@@ -232,6 +238,28 @@ fn child() {
 }
 
 const AT_ONCE: &str = "exec /bin/cat \"$dir/answer-$name\"\n";
+
+const FILE_LIMIT: &str = "file-limit";
+
+/// A `<bytes> <status>` mark requests a soft file size limit of `<bytes>` for the child when `Stop::Written`
+/// reports the matching status.
+fn limit_files(mark: &Path, status: &str, notes: &mut File) {
+    let Ok(text) = fs::read_to_string(mark) else {
+        return;
+    };
+    let mut words = text.split_whitespace();
+    let (Some(bytes), Some(at)) = (words.next(), words.next()) else {
+        return;
+    };
+    if at != status {
+        return;
+    }
+    let own = std::process::id().to_string();
+    let mut set = Command::new("prlimit");
+    set.args(["--pid", &own, &format!("--fsize={bytes}:")]);
+    let set = set.stdin(Stdio::null()).status();
+    note(notes, &format!("file-limit {bytes} at {status}: {set:?}"));
+}
 
 #[derive(Debug, Clone, Default)]
 struct Life {
@@ -453,7 +481,14 @@ fn words() -> [&'static str; 4] {
 
 fn plain(root: &Path, side: &Side) -> std::process::Child {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let mut command = Command::new(exe);
+    // When the child ignores SIGXFSZ, a nonempty write starting at the file size limit fails with EFBIG.
+    let mut command = if std::env::var_os("TOD_PACE_IGNORE_XFSZ").is_some() {
+        let mut command = Command::new("env");
+        command.arg("--ignore-signal=XFSZ").arg(exe);
+        command
+    } else {
+        Command::new(exe)
+    };
     command
         .args(words())
         .envs(given(side))
@@ -14699,6 +14734,67 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
             sizes_under(&data(root))
         );
     }
+    if arm == "kill" || arm == "budget" {
+        let layout = || {
+            let mut head = [0_u8; 64];
+            let read = File::open(&store).and_then(|mut file| file.read_exact(&mut head));
+            read.map(|()| big_word(&head, 60)).ok()
+        };
+        let read = || {
+            let pairs = pairs_under(&data(root));
+            let brief: Vec<String> = pairs.iter().map(Pair::brief).collect();
+            let lines: Vec<String> = pairs.iter().map(Pair::line).collect();
+            (brief.join(" "), lines)
+        };
+        println!(
+            "{label}: arm={arm}: ahead: layout {:?}; the files: {:?}; the reads: {}",
+            layout(),
+            sizes_under(&data(root)),
+            read().0
+        );
+        let list = std::env::var("TOD_RAISE_AT").unwrap_or_default();
+        let room = std::env::var_os("TOD_SCRATCH_ROOM_FILE").map(PathBuf::from);
+        for (nth, at) in list
+            .split(',')
+            .filter_map(|at| at.parse::<u64>().ok())
+            .enumerate()
+        {
+            if let Some(room) = room.as_ref().filter(|_| arm == "budget") {
+                fs::write(room, at.to_string()).expect("the scratch room file");
+            }
+            let (lines, from, said) = (side.lines(), Instant::now(), side.text("err").len());
+            let mut process = plain(root, &side);
+            let wait = if arm == "kill" {
+                Duration::from_millis(at)
+            } else {
+                limit
+            };
+            let _ = comes_inside(wait, || {
+                side.lines() > lines || support::process_state(process.id()) == 'Z'
+            });
+            let up = side.lines() > lines;
+            let by_itself = support::process_state(process.id()) == 'Z';
+            if !by_itself {
+                let _ = process.kill();
+            }
+            let status = process.wait().map(|status| status.to_string());
+            let ms = from.elapsed().as_millis();
+            if let Some(room) = &room {
+                let _ = fs::remove_file(room);
+            }
+            let err = side.text("err");
+            let (brief, told) = read();
+            println!(
+                "{label}: try {nth}: arm={arm} at={at}: up={up} ended_by_itself={by_itself} \
+                 status={status:?} {ms} ms in; standard error: {:?}; the health file: {}; layout {:?}; \
+                 the files: {:?}; the reads: {brief}; {told:#?}",
+                err.get(said..).unwrap_or("").trim_end(),
+                health_of(root),
+                layout(),
+                sizes_under(&data(root))
+            );
+        }
+    }
     if arm == "timeout" {
         let (began, mut tries) = (Instant::now(), Vec::new());
         loop {
@@ -17156,7 +17252,13 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
     };
     let behind_status = told_under(&data(root)).0;
     let killed = std::env::var("TOD_LIVES_END").is_ok_and(|end| end == "kill");
-    let at_3 = life("third-life", knob("TOD_LIVES_THIRD", 1), &mut ids, killed);
+    let spill = knob("TOD_LIVES_SPILL", 0);
+    let at_3 = if spill > 0 {
+        spill_life(label, root, &side, spill, &mut ids);
+        at_2
+    } else {
+        life("third-life", knob("TOD_LIVES_THIRD", 1), &mut ids, killed)
+    };
     let same_as_copy_2: Vec<(String, bool)> = ["records/store.db", "spool/spool.db", "blobs/*.db"]
         .iter()
         .map(|name| {
@@ -17266,6 +17368,11 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         "each store's main file as the root stands beside the logs of copy-1".to_owned(),
         newer,
     ));
+    for name in ["copy-2", "copy-1"] {
+        let what =
+            format!("the record store's main file as the root stands beside the logs of {name}");
+        rows.push((what, vec![whole(name), over(&r, "records")]));
+    }
     let only: Option<Vec<usize>> = std::env::var("TOD_LIVES_ROW")
         .ok()
         .map(|rows| rows.split(',').filter_map(|row| row.parse().ok()).collect());
@@ -17445,6 +17552,78 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
     }
     case.finish();
     held.finish();
+}
+
+fn big_arrival(id: &str, body: usize) -> tod_core::ports::intake::Arrival {
+    use tod_core::records::{DeliveryKey, EventKind};
+
+    let text = "b".repeat(body);
+    let envelope = format!(
+        r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"{id}","at":1,"body":"{text}"}}"#
+    );
+    let key = DeliveryKey::new(id).expect("a delivery key");
+    let kind = EventKind::new("feed.mail").expect("an event kind");
+    tod_core::ports::intake::Arrival::new(key, kind, Vec::new(), envelope.into_bytes())
+}
+
+fn spill_life(label: &str, root: &Path, side: &Side, count: u64, ids: &mut Vec<String>) {
+    let d = data(root);
+    let body = usize::try_from(knob("TOD_LIVES_SPILL_BODY", 1_000_000)).unwrap_or(1_000_000);
+    let limit = knob("TOD_LIVES_SPILL_LIMIT", 1_572_864);
+    let source = support::source();
+    let spool = tod_intake_spool::IntakeSpool::open(&d.join("spool"));
+    let spool = spool.expect("the stopped root's spool opens");
+    let mut appended = Vec::new();
+    for nth in 0..count {
+        let id = format!("spill-{nth}");
+        let answer = spool.append(&source, &big_arrival(&id, body));
+        appended.push(answer.as_ref().map(|_| ()).map_err(ToString::to_string));
+        if answer.is_ok() {
+            ids.push(id);
+        }
+    }
+    drop(spool);
+    let ahead = sizes_under(&d);
+    side.put(FILE_LIMIT, &format!("{limit} Healthy\n"));
+    let said = side.text("err").len();
+    let Up {
+        came,
+        told,
+        mut tried,
+        ..
+    } = up_over(root, side);
+    let gone = |tried: &Tried| {
+        let process = tried.process.as_ref();
+        process.is_none_or(|process| support::process_state(process.id()) == 'Z')
+    };
+    let ended = comes_inside(Duration::from_secs(60), || gone(&tried));
+    let status = tried.process.take().map(|mut process| {
+        if !ended {
+            let _ = process.kill();
+        }
+        process.wait().map(|status| status.to_string())
+    });
+    let _ = fs::remove_file(side.dir.join(FILE_LIMIT));
+    let err = side.text("err");
+    let notes = side.text("notes");
+    let noted: Vec<&str> = notes
+        .lines()
+        .filter(|line| line.contains("file-limit") || line.contains("left "))
+        .collect();
+    let pairs = pairs_under(&d);
+    let brief: Vec<String> = pairs.iter().map(Pair::brief).collect();
+    let lines: Vec<String> = pairs.iter().map(Pair::line).collect();
+    println!(
+        "{label}: a: the spill life: {count} deliveries of {body} bytes appended by the library: \
+         {appended:?}; the files ahead of the start: {ahead:?}; a file size limit of {limit} bytes at the \
+         healthy write; the start: came={came}; {told}; the process ended by itself inside 60 s: {ended}, \
+         {status:?}; the child's notes: {noted:?}; standard error: {:?}; the health file: {}; the files \
+         behind it: {:?}; the reads: {}; {lines:#?}",
+        err.get(said..).unwrap_or("").trim_end(),
+        health_of(root),
+        sizes_under(&d),
+        brief.join(" ")
+    );
 }
 
 fn word_of(binary: &Path, word: &str, dir: &Path, shown: &str) -> String {
