@@ -14989,6 +14989,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let side = side;
     let stops = knob("TOD_TELL_STOPS", 200);
     let (mut read_us, mut page_ms, mut page_refused) = (Vec::new(), Vec::new(), Vec::new());
+    let mut no_verdict: BTreeMap<String, u64> = BTreeMap::new();
+    let mut verdict_states: BTreeMap<String, u64> = BTreeMap::new();
+    let mut no_verdict_pairs: Vec<String> = Vec::new();
     let mut seed = knob("TOD_TELL_SEED", 28);
     let mut draw = |below: u64| {
         seed = seed
@@ -15065,6 +15068,30 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                         page_refused
                             .push(format!("stop {nth} {kind} at {ran} ms: {}", pair.line()));
                     }
+                    if step.ended.is_some() || step.behind > 0 {
+                        let cause = step.ended.as_deref().unwrap_or("rows behind the main file");
+                        *no_verdict
+                            .entry(format!("{kind} {} {cause}", pair.state()))
+                            .or_default() += 1;
+                        no_verdict_pairs.push(format!(
+                            "stop {nth} {kind} at {ran} ms: state={} frames={} commits={} \
+                             in_main={} laid_as_the_last_copy={} index_copied={:?} \
+                             tail_frames={} changed={} behind={} cause={cause}",
+                            pair.state(),
+                            pair.frames,
+                            pair.commits,
+                            pair.met,
+                            pair.same,
+                            pair.copied,
+                            pair.tail_frames,
+                            step.changed,
+                            step.behind
+                        ));
+                    } else {
+                        *verdict_states
+                            .entry(format!("{kind} {}", pair.state()))
+                            .or_default() += 1;
+                    }
                 }
                 *tally
                     .entry(format!("{kind} {store} {}", pair.state()))
@@ -15129,6 +15156,11 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         spread(&mut read_us),
         spread(&mut page_ms),
         page_refused.len()
+    );
+    println!(
+        "{label}: the read of the first commit's pages with a verdict, by stop and state: \
+         {verdict_states:#?}; with no verdict, by stop, state and cause: {no_verdict:#?}; each such \
+         pair: {no_verdict_pairs:#?}"
     );
     let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
     assert!(sound, "{label}: the rows: {}", rows.line());
