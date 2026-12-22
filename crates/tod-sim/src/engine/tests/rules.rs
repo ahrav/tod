@@ -1038,7 +1038,7 @@ fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
     use tod_core::verbs::Lease;
 
     use crate::engine::Sought;
-    use crate::ports::{Asked, Found, Reading};
+    use crate::ports::{Asked, Engine, Found, Reading};
     use crate::world::testing::START;
     let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
     let home = CompartmentId::of(scope);
@@ -1108,6 +1108,26 @@ fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
         rows: Vec::new(),
     });
     assert_eq!(sought.fresh, done, "an empty page of another ask");
+    sought.take(&view(Some(WaitState::Open)));
+    let (idle, planted) = (SlotId(7), Mutex::new(Some(sought)));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&answers);
+    let hooks = Hooks {
+        judgment: Some(Box::new(move |run, _, _| {
+            if let Some(sought) = hold(&planted, "planted").take() {
+                run.core().sought.insert(idle, sought);
+                let first = run.found(idle);
+                run.reading(idle, &|| row(Some(3)));
+                hold(&sink, "answers").extend([first, run.found(idle)]);
+                run.core().sought.remove(&idle);
+            }
+        })),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(pumps(1), CASE, 0, Oracle::On, hooks);
+    passed(&report);
+    let cut = vec![Some(done); 2];
+    assert_eq!(*hold(&answers, "answers"), cut, "the run answers the cut");
 }
 
 type Dispatched = (
