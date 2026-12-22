@@ -2,7 +2,7 @@
 //! the oracle after each change and the fault phase.
 //!
 //! One thread runs a run. The engine holds its lock for one decision or one record, and releases it before a
-//! role step, an adapter call, a snapshot or a predicate. A slot on the stack stands outside the slot table, and
+//! role step, an adapter call or `World::snapshot`. A slot on the stack stands outside the slot table, and
 //! only table entries take a step or a refill. The engine reads a stacked slot's verb and lease from its own
 //! state, recorded at the verb's start mark and cleared at its end mark.
 
