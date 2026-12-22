@@ -3685,7 +3685,11 @@ fn word_row(kept: &Path, row: &str) {
                 &format!("{label}: under a filter that answers renameat2 with EINVAL"),
                 &said,
             );
-            assert_eq!(said.0, Some(1), "{label}: the word where the exchange is refused");
+            assert_eq!(
+                said.0,
+                Some(1),
+                "{label}: the word where the exchange is refused"
+            );
             println!(
                 "{label}: the names under data ahead of the refused word: {ahead:?}; the spool directory \
                  holds: {:?}",
