@@ -10182,6 +10182,43 @@ mod directory_sync {
             remove(&dir);
         }
 
+        #[test]
+        fn a_log_header_that_fails_its_own_checksum_is_refused_with_no_byte_written_and_opens_whole_behind_it()
+         {
+            for (leg, byte, ahead) in [
+                ("byte 24 at the stop", 24, false),
+                ("byte 31 at the stop", 31, false),
+                ("byte 24 ahead of the call", 24, true),
+            ] {
+                let dir = logged_store("header-sum");
+                let main = read_live(&dir.join(FILE_NAME));
+                let old = read_log(&dir, 32);
+                let mut changed = old.clone();
+                changed[byte] ^= 1;
+                let call = if ahead {
+                    write_over(&dir, &changed);
+                    stopped(&dir, || {})
+                } else {
+                    let at = dir.clone();
+                    stopped(&dir, move || write_over(&at, &changed))
+                };
+                let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
+                refused(&dir, call, &main);
+                assert_eq!(
+                    time.ok(),
+                    Some(fixed()),
+                    "the log's time has not moved; {leg}"
+                );
+                write_over(&dir, &old);
+                let store = SqliteStore::open(&dir, clock()).expect("the later open");
+                sound(&store);
+                whole(&store, subject(1));
+                whole(&store, subject(2));
+                drop(store);
+                remove(&dir);
+            }
+        }
+
         fn entry(dir: &Path) -> Option<(usize, bool)> {
             let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
             let key = (found.dev(), found.ino());
@@ -10388,7 +10425,10 @@ mod directory_sync {
             fs::create_dir(&dir).expect("make the store directory");
             let main = dir.join(FILE_NAME);
             File::create(&main).expect("make the store file");
-            fs::write(log(&dir), [1; 64]).expect("make the log");
+            let mut made = [1; 64];
+            made[24..28].fill(0x0c);
+            made[28..32].fill(0x14);
+            fs::write(log(&dir), made).expect("make the log");
             let file = File::open(log(&dir)).expect("open the log");
             let syncs = std::cell::Cell::new(0);
             let sync = |_: &File| {
@@ -10485,6 +10525,7 @@ mod directory_sync {
             ] {
                 let mut bytes = [0; 64];
                 bytes[..4].copy_from_slice(&first);
+                bytes[24..32].copy_from_slice(&[0, 0, 0, 5, 0, 0, 0, 8]);
                 bytes[32..36].copy_from_slice(&first.map(|byte| byte * 2));
                 bytes[40..56].fill(0xff);
                 bytes[56..60].copy_from_slice(&first.map(|byte| byte * 3));
@@ -10496,6 +10537,88 @@ mod directory_sync {
                 let back = fs::read(&path).ok();
                 assert_eq!(back, Some(bytes.to_vec()), "the bytes written back; {leg}");
             }
+            remove(&dir);
+        }
+
+        #[test]
+        fn at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes()
+         {
+            let dir = fresh("unread-header");
+            fs::create_dir(&dir).expect("make the store directory");
+            let main = dir.join(FILE_NAME);
+            File::create(&main).expect("make the store file");
+            let mut made = [1; 64];
+            made[24..28].fill(0x0c);
+            made[28..32].fill(0x14);
+            fs::write(log(&dir), made).expect("make the log");
+            fs::write(shm(&dir), index_bytes(1, VERSION, 0)).expect("write the index");
+            let found = fs::symlink_metadata(&main).expect("read the store file");
+            let share = crate::Share::take(&found);
+            let file = File::options().write(true).open(log(&dir));
+            let file = file.expect("open the log for writes alone");
+            let syncs = std::cell::Cell::new(0);
+            let sync = |_: &File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let (step, class, code) = ("sync the store's log", ErrorClass::Io, 9);
+            assert_eq!(
+                (crate::compare(&main, &file, 4_120, &sync), syncs.get()),
+                (Err(OpenError::Failed { step, class, code }), 0),
+                "a descriptor opened for writes alone: the system's error, and no sync"
+            );
+            assert_eq!(
+                fs::read(log(&dir)).ok(),
+                Some(made.to_vec()),
+                "the log keeps its bytes"
+            );
+            let reads = File::open(log(&dir)).expect("open the log for reads");
+            assert_eq!(
+                (crate::compare(&main, &reads, 4_120, &sync), syncs.get()),
+                (Ok(()), 0),
+                "a readable descriptor over the whole header: a pass, and no sync"
+            );
+            let mut zeroed = made;
+            zeroed[24..32].fill(0);
+            assert_eq!(&zeroed[32..], &made[32..], "the frame bytes stay unchanged");
+            let mut changed = made;
+            changed[24] ^= 1;
+            let refusal = Err(OpenError::Failed {
+                step: COMPARE,
+                class: ErrorClass::Other,
+                code: 0,
+            });
+            for (leg, header) in [
+                ("a stored checksum of zeros", zeroed),
+                ("byte 24 changed", changed),
+            ] {
+                fs::write(log(&dir), header).expect("change the log header");
+                assert_eq!(
+                    (
+                        crate::compare(&main, &reads, 4_120, &sync),
+                        syncs.get(),
+                        fs::read(log(&dir)).ok()
+                    ),
+                    (refusal.clone(), 0, Some(header.to_vec())),
+                    "a readable descriptor over a changed header, {leg}: the refusal, no sync, and the log's bytes \
+                     kept"
+                );
+            }
+            let failed = Err(OpenError::Failed { step, class, code });
+            for (length, answer) in [(32, failed), (31, Ok(()))] {
+                file.set_len(length).expect("cut the log");
+                assert_eq!(
+                    (
+                        crate::compare(&main, &file, 4_120, &sync),
+                        syncs.get(),
+                        fs::read(log(&dir)).ok()
+                    ),
+                    (answer, 0, Some(changed[..length as usize].to_vec())),
+                    "a log of {length} bytes through a descriptor opened for writes alone: the system's error where \
+                     the step reads the header, else a pass; no sync, and the log's bytes kept"
+                );
+            }
+            drop((file, reads, share));
             remove(&dir);
         }
 
