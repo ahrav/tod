@@ -2031,6 +2031,39 @@ fn a_cancel_inside_the_call_ends_the_question_with_no_statement() {
 }
 
 #[test]
+fn a_park_inside_the_call_ends_the_question_with_nothing_kept_and_no_statement() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let (held, peer) = (world.lease.clone(), world.rig.other_worker());
+    let wait = wait_on(world.rig.correlation(), START + 3_600_000);
+    let step = Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+    let park = move || {
+        let parked = peer.commit_step(&held, step.clone());
+        parked.expect("the holder's step parks the task");
+    };
+    let during = During(park, WholeStating(Freshness::Unstated, read.window));
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(during), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let (owed, asked) = (world.owed(), need(&world.connection, &read));
+    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let (puts, applied) = (world.rig.blobs.stored().len(), world.commits().len());
+    let kernel = &world.rig.kernel;
+    let consulted = kernel.consult_connector(&connectors, &world.lease, run, &asked, Reuse::Fresh);
+    let ended = (
+        consulted.err(),
+        world.rig.blobs.stored().len() - puts,
+        world.commits().split_off(applied),
+        world.citing(),
+    );
+    assert_eq!(
+        ended,
+        (Some(KernelError::IllegalTransition), 0, owed, vec![]),
+        "the question ends with no blob put, no note, no statement and no commit behind the gate's fact"
+    );
+}
+
+#[test]
 fn a_served_note_out_of_place_ends_the_question() {
     let world = World::new();
     let read = windowed(RESOURCE);
