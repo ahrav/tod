@@ -15294,10 +15294,12 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         );
         let d = data(root).display().to_string();
         let read = timed_line(&format!("find {d} -type f -exec cat {{}} + > /dev/null"));
+        let opened = Instant::now();
+        let said = binary(root, &["status"]);
         println!(
             "{label}: the kept root copied by reference; each file read once: {read:?}; this build's \
-             status on the stopped root: {}",
-            binary(root, &["status"])
+             status on the stopped root in {} ms: {said}",
+            opened.elapsed().as_millis()
         );
     }
     let mut side = Side::new(held.root(), root);
@@ -15587,10 +15589,10 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             })
         };
         let rested = comes_inside(Duration::from_secs(240), || rests_at(before + count));
-        let repeats = if tag == "third-life" {
-            knob("TOD_LIVES_THIRD_REPEATS", 0)
-        } else {
-            0
+        let repeats = match tag {
+            "third-life" => knob("TOD_LIVES_THIRD_REPEATS", 0),
+            "second-life" => knob("TOD_LIVES_SECOND_REPEATS", 0),
+            _ => 0,
         };
         let mut repeated = 0_u64;
         for nth in 0..repeats {
