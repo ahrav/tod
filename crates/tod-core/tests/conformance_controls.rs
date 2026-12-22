@@ -563,7 +563,10 @@ mod conformance {
         #[test]
         fn suite_refuses_a_last_that_departs_from_one_clause() {
             const FIFTH: Position = Position::new(5).expect("a valid position");
-            let wrong: [(&str, Answer); 4] = [
+            fn above(at: Position) -> Position {
+                Position::new(at.get() + 1).expect("a valid position")
+            }
+            let wrong: [(&str, Answer); 6] = [
                 (
                     "the last of a source with no delivery is where a read from the start stands",
                     |_, _, last| if last == Position::START { FIFTH } else { last },
@@ -574,9 +577,9 @@ mod conformance {
                 ),
                 (
                     "the last of a source is its newest delivery's position",
-                    |_, _, last| match last.get() {
-                        0 => last,
-                        nth => Position::new(nth + 1).expect("a valid position"),
+                    |_, _, last| match last {
+                        Position::START => last,
+                        nth => above(nth),
                     },
                 ),
                 (
@@ -584,6 +587,17 @@ mod conformance {
                     |inner, source, last| match inner.acked(source) {
                         Position::START => last,
                         acked => acked,
+                    },
+                ),
+                (
+                    "the last of a source is a later push's position, acknowledged or not",
+                    |_, _, last| if last > FIFTH { above(last) } else { last },
+                ),
+                (
+                    "the last of a source is a later push's position, acknowledged or not",
+                    |inner, source, last| match inner.acked(source) {
+                        Position::START => last,
+                        acked => last.max(above(acked)),
                     },
                 ),
             ];

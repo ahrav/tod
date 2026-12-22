@@ -423,6 +423,7 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     );
 
     push(&source, sixth.clone());
+    let risen = newest(&source);
     let later = read(&source, last, n);
     assert_eq!(
         later.arrivals(),
@@ -434,6 +435,11 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         "a later push takes a later position"
     );
     intake.ack(&source, later.position()).expect("ack answers");
+    assert_eq!(
+        [risen, newest(&source)],
+        [later.position(); 2],
+        "the last of a source is a later push's position, acknowledged or not"
+    );
     let drained = read(&source, Position::START, n);
     assert!(
         drained.arrivals().is_empty(),

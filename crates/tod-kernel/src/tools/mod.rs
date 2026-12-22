@@ -295,6 +295,8 @@ impl Kernel {
         Ok(())
     }
 
+    /// `cancel_parked` leaves the wait `Open` when the store clock reads at or past its deadline. A failed clock reading
+    /// also leaves the wait `Open`.
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
     fn cancel_parked(&self, judged: &Wait, read: u64) -> Result<(), KernelError> {
         let mut judged_at = Some(read);
@@ -311,6 +313,9 @@ impl Kernel {
                 && (self.instance_of(judged)?.is_some()
                     || self.completion_of(judged, Reach::ToEnd)?.is_some())
             {
+                return Ok(Plan::Done(()));
+            }
+            if wait.deadline <= self.now()? {
                 return Ok(Plan::Done(()));
             }
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;

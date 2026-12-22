@@ -176,9 +176,12 @@ pub struct Worker {
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
     /// Maps each source to the position its last take reached. `keep_reached` removes a source whose take returned
     /// `SourceUnreadable` or `TooLarge`, and stores `Position::START` for any other take that committed no chunk.
+    /// `commit_error` maps `CommitError::Invalid` to `TooLarge`, so `keep_reached` also removes a source whose chunk
+    /// commit returned `CommitError::Invalid`.
     reached: BTreeMap<SourceId, Position>,
     /// `reached_note` snapshots the last source positions when it inserts a wait into `noted` and reuses them while the
-    /// entry remains.
+    /// entry remains. `settle_due_page` removes the entry when the wait's timeout settlement returns `Ok`. A wait
+    /// settled by completion retains its entry until `reached_note` clears `noted`.
     noted: BTreeMap<CorrelationId, BTreeMap<SourceId, Position>>,
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,

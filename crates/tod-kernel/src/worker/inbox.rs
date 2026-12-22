@@ -126,8 +126,8 @@ impl Worker {
         std::mem::take(&mut self.lost)
     }
 
-    /// `walk_open_calls` cancels a gone call's wait only when `now < wait.deadline`. From the deadline on,
-    /// `settle_due_page` settles the wait.
+    /// `walk_open_calls` cancels a gone call's wait through `cancel_parked`, which leaves a wait at or past its deadline
+    /// `Open`.
     fn walk_open_calls(
         &mut self,
         deferred: &[Event],
@@ -154,9 +154,7 @@ impl Worker {
         let last = rows.len() < page.get();
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
-            let seen = |judged: &Wait| {
-                judged.deadline <= now || deferrals_for(deferred, judged).next().is_some()
-            };
+            let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
             if self.kernel.serve_parked(&wait, seen) == Err(PayloadMissing) {
                 lose(done, Key::Wait(wait.correlation_id));
             }
@@ -170,7 +168,8 @@ impl Worker {
     }
 
     /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
-    /// `reached` has reached or passed the position that `reached_note` noted for the wait. See
+    /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
+    /// `Err`, `settle_due_page` skips timeout settlement for that call. See
     /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`.
     fn settle_due_page(
         &mut self,
@@ -226,9 +225,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Given `Ok` in `asked`, `reached_note` returns `true` exactly when `reached[source] >= note[source]` for every
-    /// source in both maps. If `noted` lacks `id`, `reached_note` stores a copy of `lasts` under `id` before comparing
-    /// positions.
+    /// The first `reached_note` call with `None` in `asked` fills `asked` from `last_positions`. With `Err` in `asked`,
+    /// `reached_note` returns `false` and leaves `noted` unchanged. Given `Ok` in `asked`, `reached_note` returns `true`
+    /// exactly when `reached[source] >= note[source]` for every source in both maps. Before comparing positions,
+    /// `reached_note` adds to the note of `id` each source of `lasts` that the note lacks.
     fn reached_note(&mut self, id: CorrelationId, asked: &mut Option<Lasts>) -> bool {
         let Ok(lasts) = asked.get_or_insert_with(|| self.last_positions()) else {
             return false;
@@ -236,7 +236,10 @@ impl Worker {
         if self.noted.len() == NOTED_WAITS && !self.noted.contains_key(&id) {
             self.noted.clear();
         }
-        let note = self.noted.entry(id).or_insert_with(|| lasts.clone());
+        let note = self.noted.entry(id).or_default();
+        for (source, last) in lasts {
+            note.entry(source.clone()).or_insert(*last);
+        }
         note.iter()
             .all(|(source, last)| self.reached.get(source).is_none_or(|at| at >= last))
     }
@@ -244,9 +247,15 @@ impl Worker {
     /// `last_positions` queries every key in `reached` even if a query fails. It returns the first error in `SourceId`
     /// order.
     fn last_positions(&self) -> Lasts {
-        let ask = |source: &SourceId| Ok((source.clone(), self.kernel.last_position(source)?));
-        let answers: Vec<_> = self.reached.keys().map(ask).collect();
-        answers.into_iter().collect()
+        let mut lasts = Ok(BTreeMap::new());
+        for source in self.reached.keys() {
+            let answer = self.kernel.last_position(source);
+            lasts = lasts.and_then(|mut lasts: BTreeMap<_, _>| {
+                lasts.insert(source.clone(), answer?);
+                Ok(lasts)
+            });
+        }
+        lasts
     }
 }
 
