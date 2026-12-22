@@ -94,6 +94,7 @@ fn a_rebuild_behind_a_dead_provider_equals_what_the_model_provider_received() {
     let ask = query("qzvkt", 8, DEADLINE, &["notes"]);
     let one = bench.gather(0, &ask);
     eprintln!("row 1: {}", told(&one));
+    assert_eq!(told(&one), "whole [notes:k1@r1,notes:k2@r1] more=false");
     let mut charges = vec![charge(&turn(
         &bench,
         &lease,
@@ -106,6 +107,7 @@ fn a_rebuild_behind_a_dead_provider_equals_what_the_model_provider_received() {
     let run = fresh(&bench, &lease, 0x500);
     let three = bench.retriever.gather(&bench.kernel, &lease, run, &ask);
     eprintln!("row 3: {}", told(&three));
+    assert_eq!(told(&three), "whole [notes:k1@r2,notes:k2@r1] more=false");
     charges.push(charge(&turn(&bench, &lease, run, &items(&three))));
 
     let key = entry(people()[0], "notes", "k1", "").key;
@@ -116,10 +118,12 @@ fn a_rebuild_behind_a_dead_provider_equals_what_the_model_provider_received() {
     let run = fresh(&bench, &lease, 0x501);
     let hidden = bench.retriever.gather(&bench.kernel, &lease, run, &ask);
     eprintln!("row 4 hidden: {}", told(&hidden));
+    assert_eq!(told(&hidden), "whole [notes:k2@r1] more=false");
     bench.remote.lay(&Staging::TakeSource(people()[0], source));
     let run = fresh(&bench, &lease, 0x502);
     let taken = bench.retriever.gather(&bench.kernel, &lease, run, &ask);
     eprintln!("row 4 taken: {}", told(&taken));
+    assert_eq!(told(&taken), "partial [] more=false gaps: notes denied");
     charges.push(charge(&turn(&bench, &lease, run, &items(&taken))));
 
     bench.remote.arm(DIE_AHEAD, BIND, 0);
@@ -130,6 +134,8 @@ fn a_rebuild_behind_a_dead_provider_equals_what_the_model_provider_received() {
         told(&dead),
         bench.remote.alive()
     );
+    let gone = "partial [] more=false gaps: notes unavailable unavailable";
+    assert_eq!((told(&dead).as_str(), bench.remote.alive()), (gone, false));
 
     let received = bench.model.requests();
     for (place, request) in received.iter().enumerate() {
@@ -141,6 +147,13 @@ fn a_rebuild_behind_a_dead_provider_equals_what_the_model_provider_received() {
     }
     let (entries, before) = (requests(&bench), bench.tally.tally());
     assert_eq!((entries.len(), received.len()), (3, 3));
+    let data: Vec<&[u8]> = received.iter().map(|request| &request.data[..]).collect();
+    let wanted: [&[u8]; 3] = [
+        b"own qzown qzvkt one qzvkt two ",
+        b"own qzown qzvkt uno qzvkt two ",
+        b"own qzown ",
+    ];
+    assert_eq!(data, wanted);
     let spent = bench.spend(own);
     for (entry, request) in entries.iter().zip(&received) {
         let (began, tally) = (Instant::now(), bench.tally.tally());

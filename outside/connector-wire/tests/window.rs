@@ -27,11 +27,12 @@ fn stores(name: &str) -> [(&'static str, Option<Arc<dyn RecordStore>>); 2] {
 
 fn play(
     store: Option<Arc<dyn RecordStore>>,
+    class: Retention,
     flaw: Option<Flaw>,
     rows: &[(u64, &str)],
     steps: &[Step],
 ) -> Vec<String> {
-    let world = World::with(store, flaw, Retention::Durable);
+    let world = World::with(store, flaw, class);
     for (at, body) in rows {
         world.source.write(API, *at, body.as_bytes().to_vec());
     }
@@ -81,7 +82,17 @@ enum Step {
 }
 
 fn both(name: &str, flaw: Option<Flaw>, rows: &[(u64, &str)], steps: &[Step]) -> Vec<String> {
-    let [memory, sqlite] = stores(name).map(|(_, store)| play(store, flaw, rows, steps));
+    both_in(name, Retention::Durable, flaw, rows, steps)
+}
+
+fn both_in(
+    name: &str,
+    class: Retention,
+    flaw: Option<Flaw>,
+    rows: &[(u64, &str)],
+    steps: &[Step],
+) -> Vec<String> {
+    let [memory, sqlite] = stores(name).map(|(_, store)| play(store, class, flaw, rows, steps));
     assert_eq!(memory, sqlite, "the two stores give the same lines");
     for line in &memory {
         eprintln!("{name} {flaw:?} | {line}");
@@ -281,4 +292,30 @@ fn eight_windowed_reads_that_state_no_window_fill_the_positions() {
     holds(&lines, &wanted);
     let calls = lines.iter().filter(|line| line.ends_with(": 1 calls"));
     assert_eq!(calls.count(), 9, "each of the nine questions calls");
+}
+
+#[test]
+fn a_reference_only_read_keeps_its_notice_under_the_stated_window() {
+    use Step::{Ask, Stored};
+    let class = Retention::ReferenceOnly;
+    let steps = [Ask(Some((100, 200)), Reuse::Shared), Stored("n1")];
+    let rows = [(100, "a;"), (150, "b;"), (250, "c;")];
+    let flaw = Some(Flaw::WholeStatesNoWindow);
+    let lines = both_in("notice", class, flaw, &rows, &steps);
+    let wanted = [
+        "  statement: read telemetry n1 100 200",
+        "  statement: unchecked telemetry withheld",
+        "stored n1: window none | revision 2 w3",
+    ];
+    holds(&lines, &wanted);
+    let steps = [Ask(Some((70_000, 130_000)), Reuse::Shared), Stored("n1")];
+    let rows = [(30_000, "a;"), (90_000, "b;"), (150_000, "c;")];
+    let flaw = Some(Flaw::StatesAWiderWindowThanItRead);
+    let lines = both_in("notice", class, flaw, &rows, &steps);
+    let wanted = [
+        "  statement: read telemetry n1 70000 130000",
+        "  statement: unchecked telemetry withheld",
+        "stored n1: window 60000 180000 | revision 2 w3",
+    ];
+    holds(&lines, &wanted);
 }
