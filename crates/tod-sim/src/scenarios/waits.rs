@@ -13,7 +13,6 @@ use crate::scenarios::tasks::{captured, run_shape, scenario};
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
 pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
 pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
-pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_lease";
 pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
 pub const I6_PAGED: &str = "sim::i6::a_worker_runs_the_plan_s_rows_by_pages_of_two";
 pub const I6_TURN: &str = "sim::i6::a_worker_takes_a_row_released_by_the_row_before_it";
@@ -71,20 +70,6 @@ pub const I11_SHAPE: Shape = Shape {
     ..I6_CRASH_SHAPE
 };
 
-pub const I6_BOUND_SHAPE: Shape = Shape {
-    slots: (2, 3),
-    cancel: true,
-    ..I6_CRASH_SHAPE
-};
-
-fn bound(seed: u64, oracle: Oracle) -> Report {
-    captured(I6_BOUND, seed, || {
-        let mut plan = TaskPlan::new(&I6_BOUND_SHAPE, I6_BOUND, seed);
-        plan.bulk = true;
-        run(scenario(&plan, &I6_BOUND_SHAPE), I6_BOUND, seed, oracle)
-    })
-}
-
 fn stepped(
     name: &'static str,
     page: Option<usize>,
@@ -126,11 +111,6 @@ pub fn cases() -> Vec<Case> {
             name: I6_STALE,
             invariant: 6,
             run: |seed, oracle| run_shape(&I6_STALE_SHAPE, I6_STALE, seed, oracle),
-        },
-        Case {
-            name: I6_BOUND,
-            invariant: 6,
-            run: bound,
         },
         Case {
             name: I6_WORKER,

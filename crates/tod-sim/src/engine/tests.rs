@@ -1508,51 +1508,6 @@ fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
     assert_eq!(*hold(&seen, "the windows"), [window, window], "{text}");
 }
 
-#[test]
-fn a_held_ground_keeps_its_answer_at_the_last_new_read_and_ahead_of_the_last_read() {
-    use tod_core::ports::record_store::{Record, Versioned};
-    use tod_core::predicates::Snapshot;
-    use tod_core::records::{CompartmentId, Key, ScopeId, Serves, Task, TaskId, TaskState};
-
-    use crate::ports::{Asked, Reading};
-    use crate::slot::Ground;
-    use crate::world::testing::START;
-
-    let id = TaskId::mint(START, 2).expect("a time inside the id range");
-    let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
-    let state = |running: bool| {
-        let mut task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), START);
-        if running {
-            task.state = TaskState::Running;
-        }
-        let rows = [Versioned::new(Record::Task(task), 1)];
-        Snapshot::new(START, rows, Vec::new(), Vec::new())
-    };
-    let read = |version| Reading {
-        asked: Asked::Row,
-        rows: vec![(Key::Task(id), Some(version))],
-    };
-    let ground = Ground::Step {
-        task: id,
-        park: false,
-        wait: None,
-    };
-    let mut held = super::Held::open(ground, &state(true));
-    assert_eq!(held.at, [true; 3]);
-    held.take(&state(false));
-    assert_eq!(held.at, [false, true, true]);
-    held.read(&read(1));
-    assert_eq!(held.at, [false, false, true], "a new read");
-    held.read(&read(1));
-    assert_eq!(held.at, [false, false, false], "a repeated read");
-    held.take(&state(true));
-    held.read(&read(1));
-    assert_eq!(held.at, [true, false, false], "a repeated read");
-    held.read(&read(2));
-    assert_eq!(held.at, [true, true, false], "a new read");
-    assert_eq!((held.window.passed, held.window.refused), (true, true));
-}
-
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

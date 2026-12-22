@@ -114,7 +114,7 @@ impl Engine for Watch {
         self.engine.local(slot)
     }
 
-    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+    fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         self.engine.reading(slot, read);
     }
 }

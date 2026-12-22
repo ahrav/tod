@@ -11,23 +11,21 @@ use tod_core::ports::record_store::Record;
 use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
     DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, Task, TaskId, TaskState, Wait, WaitState,
+    Serves, Task, TaskId, TaskState,
 };
-use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest};
+use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, KernelError};
 
-use crate::plan_tasks::{
-    BULK, Closing, MAX_ROWS, RowPlan, TaskPlan, bulk_request, delivery, destination, request,
-};
-use crate::ports::{Found, Stage, Verb, hold};
-use crate::report::{Failure, FailureId, Word};
+use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
+use crate::ports::{Found, Verb, hold};
+use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    found, settled, sized, step_verb, windowed,
+    found, settled, sized, step_verb,
 };
-use crate::slot::{Attempt, Phase, SlotContext};
+use crate::slot::{Attempt, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
 // kind's candidate count into the high 32 bits and the chosen ordinal into the low 32 bits.
@@ -64,12 +62,6 @@ pub mod witness {
     pub const NAMED_STORED: &str = "step.named_stored";
     pub const BIND_HELD: &str = "authority.bind_held";
     pub const SEND_DENIED: &str = "authority.send_denied";
-    pub const STEP_TOO_LARGE: [&str; 3] = [
-        "bound.park_too_large",
-        "bound.step_too_large",
-        "bound.named_too_large",
-    ];
-    pub const STEP_OTHER: &str = "bound.step_other";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -506,9 +498,6 @@ pub struct Run {
     /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
     sending: Sending,
-    /// Each flag permits one oversized step per slot, in index order: `Park` with an existing open wait,
-    /// `Continue`, and `Park` naming the row's wait.
-    bulk: [bool; 3],
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -524,45 +513,6 @@ pub(crate) struct Held {
     pub(crate) view: Snapshot,
 }
 
-fn over_the_bound(
-    ctx: &mut SlotContext,
-    held: &Held,
-    (form, row): (usize, usize),
-    (handled, wait, then): (Vec<EventId>, Option<WaitRequest>, StepEnd),
-) -> Result<Did, Failure> {
-    let task = held.lease.task;
-    let named = wait.as_ref().map(|wait| wait.correlation_id);
-    attempt(ctx, Attempt("bulk", held.at, row), |ctx| {
-        let effects = (0..BULK).map(bulk_request).collect();
-        let step = Step::new(handled, wait.into_iter().collect(), effects, then);
-        let verb = step_verb(&step);
-        match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
-            Some(Err(KernelError::TooLarge)) => {
-                ctx.count(witness::STEP_TOO_LARGE[form]);
-                windowed(&KernelError::TooLarge, ctx.window(Stage::Cut)).map(Some)
-            }
-            Some(Err(error)) => {
-                ctx.count(witness::STEP_OTHER);
-                let open = |wait: &Wait| {
-                    wait.task == task
-                        && wait.state == WaitState::Open
-                        && named.is_none_or(|id| id == wait.correlation_id)
-                };
-                let unwitnessed =
-                    |view: &Snapshot| then == StepEnd::Park && !view.waits().any(open);
-                class_after(ctx, &error, |view| {
-                    not_running(task)(view) || unwitnessed(view)
-                })
-            }
-            Some(Ok(())) => Err(Failure {
-                id: FailureId::Clause("bound.step".to_owned()),
-                detail: format!("a step of {BULK} intents committed for task {task:?}"),
-            }),
-            None => Ok(None),
-        }
-    })
-}
-
 impl Run {
     #[must_use]
     pub(crate) const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
@@ -570,7 +520,6 @@ impl Run {
             plan,
             again: BTreeSet::new(),
             sending,
-            bulk: [true; 3],
         }
     }
 
@@ -596,14 +545,7 @@ impl Run {
             return Ok(Did::Idle);
         };
         let rows = &self.plan.tasks[held.at].rows;
-        let bulk = self.plan.bulk && ctx.phase() == Phase::Fault;
-        let open = |wait: &Wait| wait.task == held.lease.task && wait.state == WaitState::Open;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
-            if bulk && self.bulk[0] && held.view.waits().any(open) {
-                self.bulk[0] = false;
-                let step = (Vec::new(), None, StepEnd::Park);
-                return over_the_bound(ctx, &held, (0, MAX_ROWS), step);
-            }
             return waits::park(ctx, &held, rows);
         };
         let event = event_at(&held.view, &delivery(held.at, row));
@@ -612,22 +554,6 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
-        let wait = match rows[row] {
-            RowPlan::Wait(wait) => Some(wait),
-            RowPlan::Effect(_) => None,
-        };
-        let named = wait.filter(|wait| held.view.wait(wait.correlation).is_none());
-        let then = match named {
-            _ if !bulk => None,
-            _ if self.bulk[1] => Some((1, StepEnd::Continue)),
-            Some(_) if self.bulk[2] => Some((2, StepEnd::Park)),
-            _ => None,
-        };
-        if let Some((form, then)) = then {
-            self.bulk[form] = false;
-            let wait = wait.map(|wait| waits::request(ctx, &wait, false));
-            return over_the_bound(ctx, &held, (form, row), (vec![event.id], wait, then));
-        }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
             RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
@@ -679,7 +605,7 @@ impl Run {
                     let answer = fenced(ctx, verb, |kernel, lease| {
                         kernel.request_effect(lease, effect)
                     });
-                    if matches!(answer, Some(Ok(_))) {
+                    if let Some(Ok(_)) = answer {
                         found(ctx, Found::Sent)?;
                     }
                     answer.map(|answer| answer.map(|_| ()))
@@ -748,7 +674,9 @@ impl Run {
                 kernel.dispatch(lease, operation)
             });
             hold(&self.sending, SENDING).remove(&operation);
-            settled(ctx, operation, sent.as_ref())?;
+            if let Some(answer) = &sent {
+                settled(ctx, operation, answer)?;
+            }
             let error = sent.and_then(Result::err);
             if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
                 ctx.count(witness::SEND_DENIED);
@@ -868,7 +796,6 @@ mod tests {
             slots: 2,
             findings: 0,
             ahead: false,
-            bulk: false,
             worker: false,
         })
     }
@@ -1844,7 +1771,6 @@ mod tests {
                 slots: 2,
                 findings: 0,
                 ahead: false,
-                bulk: false,
                 worker: false,
             });
             let mut run = Run::new(plan, Sending::default());
@@ -1898,7 +1824,6 @@ mod tests {
                 findings: 0,
                 expected: expected.clone(),
                 ahead: true,
-                bulk: false,
                 worker: false,
             });
             let mut run = Run::new(plan, Sending::default());

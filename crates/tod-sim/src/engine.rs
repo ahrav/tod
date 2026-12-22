@@ -43,7 +43,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, registration, woke,
+    found, grounds, opens, registration, watched, woke,
 };
 use crate::world::World;
 
@@ -155,24 +155,6 @@ impl Acks {
     }
 }
 
-struct Sought {
-    task: TaskId,
-    token: FencingToken,
-    verb: Verb,
-    last: Option<Found>,
-    fresh: Option<Found>,
-    reads: Vec<Reading>,
-}
-
-impl Sought {
-    fn read(&mut self, reading: Reading) {
-        if !self.reads.contains(&reading) {
-            self.fresh = self.last;
-            self.reads.push(reading);
-        }
-    }
-}
-
 /// Episode 2's watch over the stale holder's verb, from the other slot's claim to the verb's end.
 struct StaleWatch {
     holder: SlotId,
@@ -252,9 +234,6 @@ struct Core {
     /// finishing step then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
     sought: BTreeMap<SlotId, Sought>,
-    /// `last_version` records the store's maximum version sampled after `judge` builds the snapshot stored in
-    /// `last`.
-    last_version: u64,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -324,6 +303,12 @@ impl Core {
 
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
+    }
+
+    fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+        let held = self.windows.get(&slot)?;
+        let held = held.iter().find(|held| held.ground.stage() == stage)?;
+        Some(held.window)
     }
 
     fn outside(&self, slot: SlotId) -> u64 {
@@ -554,7 +539,6 @@ fn launch(
         lost_send: None,
         windows: BTreeMap::new(),
         sought: BTreeMap::new(),
-        last_version: 0,
         granted: None,
         lost_answer: None,
         stale: None,
@@ -1277,31 +1261,20 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
-        let version = self.world.host().record_store().max_version();
-        let (before, ordinal, paths, mut open) = {
+        let (before, ordinal, paths, window) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            core.last_version = version;
-            for sought in core.sought.values_mut() {
-                sought.last = found(&after, sought.task, sought.token, &sought.verb);
+            for held in core.windows.values_mut().flatten() {
+                held.take(&after);
             }
-            let open = std::mem::take(&mut core.windows);
-            (before, core.snapshots, core.paths.clone(), open)
+            for sought in core.sought.values_mut() {
+                sought.take(&after);
+            }
+            let finishing = rules.finished.as_ref();
+            let window = finishing.and_then(|mark| core.window(mark.slot, Stage::Protected));
+            (before, core.snapshots, core.paths.clone(), window)
         };
-        for held in open.values_mut().flatten() {
-            held.take(&after);
-        }
-        let passed = rules.finished.as_ref().and_then(|mark| {
-            let held = open.get(&mark.slot)?;
-            let held = held
-                .iter()
-                .find(|held| held.ground.stage() == Stage::Protected)?;
-            Some(held.window)
-        });
-        if !open.is_empty() {
-            self.core().windows = open;
-        }
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
         let registration = rules
@@ -1331,7 +1304,7 @@ impl Run {
             tally = tally.join(woke(before, &after));
         }
         if let Some(mark) = &rules.finished {
-            tally = tally.join(finished(mark, passed));
+            tally = tally.join(finished(mark, window));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1483,6 +1456,7 @@ impl Run {
 /// applies to the commit that creates such a wait.
 /// `admitted` holds a `Dispatch(id)` mark whose applied call puts operation `id` with state `Dispatched`, or a
 /// `Bind` mark whose applied call puts a task.
+/// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1495,11 +1469,6 @@ struct Rules {
 struct Held {
     ground: Ground,
     window: Window,
-    /// `open` initializes all three entries to `ground.holds(state)`. `at[0]` tracks the latest `take` result;
-    /// `at[1]` captures `at[0]` each time `read` receives a previously unseen `Reading`; `at[2]` captures
-    /// `at[1]` at the start of each `read`.
-    at: [bool; 3],
-    reads: Vec<Reading>,
 }
 
 impl Held {
@@ -1507,70 +1476,68 @@ impl Held {
         let mut held = Self {
             ground,
             window: Window::default(),
-            at: [false; 3],
-            reads: Vec::new(),
         };
         held.take(state);
-        held.at = [held.at[0]; 3];
         held
     }
 
     fn take(&mut self, state: &Snapshot) {
-        self.at[0] = self.ground.holds(state);
-        if self.at[0] {
+        if self.ground.holds(state) {
             self.window.refused = true;
         } else {
             self.window.passed = true;
         }
     }
+}
 
-    fn read(&mut self, reading: &Reading) {
-        self.at[2] = self.at[1];
-        if !self.reads.contains(reading) {
-            self.at[1] = self.at[0];
-            self.reads.push(reading.clone());
+/// The watch of a slot's leased `RequestEffect`, `RegisterWait` or `Dispatch`. `last` is `found` in the run's
+/// last judged snapshot, and `fresh` is `last` at the call's last new reading.
+#[derive(Debug)]
+struct Sought {
+    task: TaskId,
+    token: FencingToken,
+    verb: Verb,
+    last: Option<Found>,
+    fresh: Option<Found>,
+    reads: Vec<Reading>,
+}
+
+impl Sought {
+    fn open(lease: &Lease, verb: &Verb, view: &Snapshot) -> Self {
+        let answer = found(view, lease.task, lease.token, verb);
+        Self {
+            task: lease.task,
+            token: lease.token,
+            verb: verb.clone(),
+            last: answer,
+            fresh: answer,
+            reads: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, view: &Snapshot) {
+        self.last = found(view, self.task, self.token, &self.verb);
+    }
+
+    fn read(&mut self, reading: Reading) {
+        if !self.reads.contains(&reading) {
+            self.fresh = self.last;
+            self.reads.push(reading);
         }
     }
 }
 
 impl Engine for Run {
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
-        let core = self.core();
-        let held = core.windows.get(&slot)?;
-        let of = if stage == Stage::Cut {
-            Stage::Size
-        } else {
-            stage
-        };
-        let held = held.iter().find(|held| held.ground.stage() == of)?;
-        Some(if stage == Stage::Cut {
-            Window {
-                passed: !held.at[2],
-                refused: held.at[2],
-            }
-        } else {
-            held.window
-        })
+        self.core().window(slot, stage)
     }
 
-    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+    fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         let mut core = self.core();
-        if !core.flights.contains_key(&slot) {
-            return;
-        }
-        let core = &mut *core;
-        let mut sized = core.windows.get_mut(&slot).into_iter().flatten();
-        let sized = sized.find(|held| held.ground.stage() == Stage::Size);
-        let sought = core.sought.get_mut(&slot);
-        if sized.is_none() && sought.is_none() {
-            return;
-        }
-        let reading = read();
-        if let Some(held) = sized {
-            held.read(&reading);
-        }
-        if let Some(sought) = sought {
-            sought.read(reading);
+        if core.flights.contains_key(&slot)
+            && let Some(sought) = core.sought.get_mut(&slot)
+        {
+            sought.read(read());
         }
     }
 
@@ -1802,6 +1769,9 @@ impl Engine for Run {
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
+        if matches!(call.method, Method::Deliver | Method::Lookup) {
+            self.core().sought.remove(&slot);
+        }
         if self.fail_at_bound() {
             return Grant::Crash;
         }
@@ -1991,9 +1961,6 @@ impl Engine for Run {
         let applied = call.method == Method::Commit && *outcome == Outcome::Done;
         let acked = call.method == Method::Ack && *outcome == Outcome::Done;
         let changed = applied || acked || call.method == Method::Deliver;
-        if applied || matches!(call.method, Method::Deliver | Method::Lookup) {
-            self.core().sought.remove(&slot);
-        }
         let puts: &[Key] = match &call.keys {
             Keys::Puts(puts) => puts,
             _ => &[],
@@ -2094,6 +2061,9 @@ impl Engine for Run {
                 core.count(witness::APPLIED_UNAVAILABLE);
             }
             core.committed[at] = applied;
+            if applied {
+                core.sought.remove(&slot);
+            }
             for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
@@ -2308,36 +2278,18 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
-        let seeks = matches!(
-            verb,
-            Verb::RequestEffect(_) | Verb::RegisterWait(_) | Verb::Dispatch(_)
-        );
-        let sought = lease.filter(|_| seeks && self.oracle == Oracle::On);
-        let sought = sought.map(|lease| {
-            let version = self.world.host().record_store().max_version();
-            let held = {
-                let core = self.core();
-                core.last.clone().filter(|_| core.last_version == version)
-            };
-            let state = held.unwrap_or_else(|| Arc::new(self.world.snapshot()));
-            let last = found(&state, lease.task, lease.token, verb);
-            Sought {
-                task: lease.task,
-                token: lease.token,
-                verb: verb.clone(),
-                last,
-                fresh: last,
-                reads: Vec::new(),
-            }
-        });
         let mut core = self.core();
         core.windows.remove(&slot);
         if !held.is_empty() {
             core.windows.insert(slot, held);
         }
         core.sought.remove(&slot);
-        if let Some(sought) = sought {
-            core.sought.insert(slot, sought);
+        if watched(verb)
+            && self.oracle == Oracle::On
+            && let Some(lease) = lease
+            && let Some(last) = core.last.clone()
+        {
+            core.sought.insert(slot, Sought::open(lease, verb, &last));
         }
         let flight = Flight {
             mark: Mark {

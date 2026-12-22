@@ -354,10 +354,9 @@ pub trait Engine: Send + Sync {
         None
     }
 
-    /// For a live slot, the wrapper calls `reading` once after each record-store read that returns `Ok`: a key
-    /// read, a page of an index entry, of pending events by correlation or of open waits by task. An engine that
-    /// records the read calls `read()`.
-    fn reading(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Reading) {}
+    /// The wrapper calls `reading` after a successful key or page read if the slot is still live. `read` builds
+    /// the `Reading` on demand.
+    fn reading(&self, _slot: SlotId, _read: &dyn Fn() -> Reading) {}
 
     fn found(&self, _slot: SlotId) -> Option<Option<Found>> {
         None
@@ -383,14 +382,21 @@ pub enum PassMark {
     },
 }
 
+/// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
+/// for the `TooLarge` ground.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Found {
-    Sent,
-    Stored(WaitState),
-    Settled(OperationState),
-    Denied,
+pub enum Stage {
+    Protected,
+    Size,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Window {
+    pub passed: bool,
+    pub refused: bool,
+}
+
+/// `Row` identifies a key lookup; each page variant records the query selector and its `after` cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     Row,
@@ -399,6 +405,8 @@ pub enum Asked {
     Open(TaskId, Option<CorrelationId>),
 }
 
+/// A key lookup records the requested key even on a miss, with `None` as its version. A page read records each
+/// returned row's key and version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
     pub asked: Asked,
@@ -406,28 +414,31 @@ pub struct Reading {
 }
 
 impl Reading {
-    fn page(asked: Asked, rows: &[Versioned]) -> Self {
-        let pair = |row: &Versioned| (row.record().key(), Some(row.version()));
+    fn row(key: &Key, held: Option<&Versioned>) -> Self {
+        let rows = vec![(key.clone(), held.map(Versioned::version))];
+        Self {
+            asked: Asked::Row,
+            rows,
+        }
+    }
+
+    fn page(asked: Asked, page: &[Versioned]) -> Self {
+        let rows = page
+            .iter()
+            .map(|row| (row.record().key(), Some(row.version())));
         Self {
             asked,
-            rows: rows.iter().map(pair).collect(),
+            rows: rows.collect(),
         }
     }
 }
 
-/// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
-/// for the `TooLarge` ground.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    Protected,
-    Size,
-    Cut,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Window {
-    pub passed: bool,
-    pub refused: bool,
+pub enum Found {
+    Sent,
+    Stored(WaitState),
+    Settled(OperationState),
+    Denied,
 }
 
 /// Takes `lock` with `try_lock` and recovers a poisoned lock.
@@ -500,10 +511,19 @@ impl Gate {
         }
     }
 
-    fn reading(&self, mut read: impl FnMut() -> Reading) {
-        if !self.is_dead() {
-            self.engine.reading(self.slot, &mut read);
-        }
+    fn reading(&self, read: impl Fn() -> Reading) {
+        self.engine.reading(self.slot, &read);
+    }
+
+    fn paged(
+        &self,
+        method: Method,
+        asked: impl Fn() -> Asked,
+        read: impl FnOnce(Grant) -> Result<Vec<Versioned>, PortError>,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let page = self.pass(&Call::plain(method), read)?;
+        self.reading(|| Reading::page(asked(), &page));
+        Ok(page)
     }
 
     fn pass<T>(
@@ -568,11 +588,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         let call = Call::plain(Method::Get);
         let held = self.gate.pass(&call, |_| self.inner.get(key))?;
-        let version = held.as_ref().map(Versioned::version);
-        self.gate.reading(|| Reading {
-            asked: Asked::Row,
-            rows: vec![(key.clone(), version)],
-        });
+        self.gate.reading(|| Reading::row(key, held.as_ref()));
         Ok(held)
     }
 
@@ -599,15 +615,12 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::PendingByCorrelation);
         let read = |_| {
             self.inner
                 .pending_events_by_correlation(correlation, after, limit)
         };
-        let rows = self.gate.pass(&call, read)?;
-        self.gate
-            .reading(|| Reading::page(Asked::Pending(correlation, after), &rows));
-        Ok(rows)
+        let asked = || Asked::Pending(correlation, after);
+        self.gate.paged(Method::PendingByCorrelation, asked, read)
     }
 
     fn open_waits_of_task(
@@ -616,12 +629,9 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::OpenWaitsOfTask);
         let read = |_| self.inner.open_waits_of_task(task, after, limit);
-        let rows = self.gate.pass(&call, read)?;
-        self.gate
-            .reading(|| Reading::page(Asked::Open(task, after), &rows));
-        Ok(rows)
+        let asked = || Asked::Open(task, after);
+        self.gate.paged(Method::OpenWaitsOfTask, asked, read)
     }
 
     fn records_with(
@@ -630,12 +640,9 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::RecordsWith);
         let read = |_| self.inner.records_with(entry, after, limit);
-        let rows = self.gate.pass(&call, read)?;
-        self.gate
-            .reading(|| Reading::page(Asked::Page(entry.clone(), after.cloned()), &rows));
-        Ok(rows)
+        let asked = || Asked::Page(entry.clone(), after.cloned());
+        self.gate.paged(Method::RecordsWith, asked, read)
     }
 
     fn records_due(
@@ -3036,6 +3043,79 @@ mod tests {
             assert_eq!(rig.engine.seen(), expected, "{outer:?}");
             assert_eq!(rig.engine.unused(), NONE, "{outer:?}");
         }
+    }
+
+    #[test]
+    fn the_store_wrapper_reports_each_ok_key_and_page_read_once_and_no_failed_read_or_scan() {
+        use super::{Asked, Reading};
+        #[derive(Default)]
+        struct Heard {
+            failing: AtomicBool,
+            readings: Mutex<Vec<(SlotId, Reading)>>,
+        }
+        impl Engine for Heard {
+            fn before(&self, _: SlotId, _: &Call) -> Grant {
+                if self.failing.load(Ordering::Relaxed) {
+                    Grant::FailBefore
+                } else {
+                    Grant::Proceed
+                }
+            }
+            fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+            fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+            fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+            fn local(&self, _: SlotId) -> bool {
+                true
+            }
+            fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
+                hold(&self.readings, "readings").push((slot, read()));
+            }
+        }
+        let engine = Arc::new(Heard::default());
+        let adapters = Arc::new(InMemoryPorts::new(5));
+        let (ports, _gate) = slot_ports(A, Arc::clone(&adapters), engine.clone());
+        let (owner, absent) = (task(1), Key::Task(task(2).id));
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let (id, home) = (correlation(), compartment());
+        let wait = Wait::new(id, owner.id, trigger, at(), rule, scope(), home, at());
+        let rows = put(&owner).put(Record::Wait(wait), Expect::Absent);
+        let raw = adapters.record_store();
+        raw.commit(rows).expect("the rows are stored");
+        let (store, limit) = (&ports.record_store, PageLimit::MAX);
+        let (held, waiting) = (Key::Task(owner.id), Key::Wait(id));
+        let entry = IndexEntry::WaitTask(owner.id);
+        let reads = |answers: bool| {
+            let answered = [
+                store.get(&held).is_ok(),
+                store.get(&absent).is_ok(),
+                store.records_with(&entry, None, limit).is_ok(),
+                store.open_waits_of_task(owner.id, Some(id), limit).is_ok(),
+                store.pending_events_by_correlation(id, None, limit).is_ok(),
+                store.scan(RecordKind::Task).is_ok(),
+            ];
+            assert_eq!(answered, [answers; 6]);
+        };
+        reads(true);
+        engine.failing.store(true, Ordering::Relaxed);
+        reads(false);
+        let version = |key: &Key| {
+            let row = raw.get(key).expect("the adapter answers");
+            row.map(|row| row.version())
+        };
+        assert_eq!([version(&held), version(&absent)], [Some(1), None]);
+        let read = |asked, keys: &[&Key]| {
+            let rows = keys.iter().map(|&key| (key.clone(), version(key)));
+            let rows = rows.collect();
+            (A, Reading { asked, rows })
+        };
+        let expected = vec![
+            read(Asked::Row, &[&held]),
+            read(Asked::Row, &[&absent]),
+            read(Asked::Page(entry.clone(), None), &[&waiting]),
+            read(Asked::Open(owner.id, Some(id)), &[]),
+            read(Asked::Pending(id, None), &[]),
+        ];
+        assert_eq!(*hold(&engine.readings, "readings"), expected);
     }
 
     #[test]

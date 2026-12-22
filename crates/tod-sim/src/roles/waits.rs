@@ -170,7 +170,7 @@ fn answered(
     classify(&error, false).map(Some)
 }
 
-pub(crate) fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
+fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
     let now = ctx.world().store_time().as_millis();
     let at = now
         .saturating_add(wait.deadline_ms)
@@ -237,8 +237,8 @@ pub(crate) fn register(
                 let answer = fenced(ctx, verb, |kernel, lease| {
                     kernel.register_wait(lease, request)
                 });
-                if let Some(Ok(state)) = &answer {
-                    found(ctx, Found::Stored(*state))?;
+                if let Some(Ok(state)) = answer {
+                    found(ctx, Found::Stored(state))?;
                 }
                 answer.map(|answer| answer.map(|_| ()))
             }
@@ -374,7 +374,6 @@ mod tests {
             findings: 0,
             expected: ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]),
             ahead: false,
-            bulk: false,
             worker: false,
         });
         (rig, slot, plan, task)

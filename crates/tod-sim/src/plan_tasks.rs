@@ -4,7 +4,6 @@
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::TRANSACTION_BOUND;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
     DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
@@ -72,7 +71,6 @@ pub struct TaskPlan {
     pub findings: usize,
     pub expected: ExpectedWork,
     pub ahead: bool,
-    pub bulk: bool,
     pub worker: bool,
 }
 
@@ -95,16 +93,6 @@ pub fn source() -> SourceId {
 #[must_use]
 pub fn destination(ordinal: usize) -> DestinationId {
     DestinationId::new(DESTINATIONS[ordinal]).expect("a valid destination")
-}
-
-/// With one entry per intent, two additional entries put a `BULK` commit one entry over `TRANSACTION_BOUND`.
-pub const BULK: usize = TRANSACTION_BOUND - 1;
-
-/// Use distinct `n` values within a step to give each intent a distinct `EffectKind`.
-#[must_use]
-pub fn bulk_request(n: usize) -> EffectRequest {
-    let kind = EffectKind::new(&format!("bulk{n}")).expect("a valid label");
-    EffectRequest::new(kind, destination(0), b"bulk".to_vec())
 }
 
 /// The delivery of row `row`'s own arrival in task `task`.
@@ -199,7 +187,6 @@ impl TaskPlan {
             tasks,
             closing,
             ahead: shape.waits.ahead,
-            bulk: false,
             worker: false,
         }
     }

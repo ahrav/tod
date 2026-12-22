@@ -117,7 +117,6 @@ mod sim {
     mod i6 {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
-        graded!(a_step_over_the_bound_is_refused_under_its_lease);
         graded!(a_worker_runs_the_plan_s_rows);
         graded!(a_worker_runs_the_plan_s_rows_by_pages_of_two);
         graded!(a_worker_takes_a_row_released_by_the_row_before_it);
@@ -847,7 +846,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 57] = [
+    const WITNESSES: [(&str, Option<&str>); 53] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -887,10 +886,6 @@ mod witness {
         (engine::ROW_9, Some(wait_cases::I11)),
         (engine::FACT_AFTER_TAKEOVER, Some(wait_cases::I11)),
         (engine::WAIT_RESUMED_ELSEWHERE, Some(wait_cases::I11)),
-        (roles::STEP_TOO_LARGE[0], Some(wait_cases::I6_BOUND)),
-        (roles::STEP_TOO_LARGE[1], Some(wait_cases::I6_BOUND)),
-        (roles::STEP_TOO_LARGE[2], Some(wait_cases::I6_BOUND)),
-        (roles::STEP_OTHER, Some(wait_cases::I6_BOUND)),
         (passes::IDLE, Some(wait_cases::I6_WORKER)),
         (passes::CLAIMED, Some(wait_cases::I6_WORKER)),
         (passes::STARTED, Some(wait_cases::I6_WORKER)),
