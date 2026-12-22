@@ -42,6 +42,7 @@ use tod_core::records::{
 };
 use tod_core::trace::TraceError;
 
+mod connectors;
 mod context;
 mod entries;
 mod gate;
@@ -61,6 +62,7 @@ mod tools;
 mod trace;
 mod worker;
 
+pub use connectors::{Connectors, HostRefusal, Reading};
 pub use worker::{EndCause, PassKind, RequestKind, RunLimits, TakeIn, Turn, Worker, WorkerPass};
 
 pub use intake::{INTAKE_CONNECTION, intake_connection};
