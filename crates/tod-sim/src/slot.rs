@@ -530,6 +530,11 @@ pub enum Ground {
         scope: ScopeId,
         least: usize,
     },
+    Step {
+        task: TaskId,
+        park: bool,
+        wait: Option<CorrelationId>,
+    },
 }
 
 impl Ground {
@@ -537,7 +542,10 @@ impl Ground {
     pub const fn stage(&self) -> Stage {
         match self {
             Self::Unproven(_) => Stage::Protected,
-            Self::TooLarge { .. } | Self::FinishWithWaits { .. } | Self::Walk { .. } => Stage::Size,
+            Self::TooLarge { .. }
+            | Self::FinishWithWaits { .. }
+            | Self::Walk { .. }
+            | Self::Step { .. } => Stage::Size,
         }
     }
 
@@ -554,6 +562,7 @@ impl Ground {
                 ref handled,
             } => oversized_finish(snapshot, task, waits, handled),
             Self::Walk { scope, least } => walked(snapshot, scope) >= least,
+            Self::Step { task, park, wait } => oversized_step(snapshot, task, park, wait),
         }
     }
 }
@@ -614,18 +623,44 @@ fn walked(snapshot: &Snapshot, scope: ScopeId) -> usize {
     seen.len()
 }
 
+fn oversized_step(
+    snapshot: &Snapshot,
+    task: TaskId,
+    park: bool,
+    wait: Option<CorrelationId>,
+) -> bool {
+    let task = snapshot.task(task);
+    let Some(task) = task.filter(|task| task.state == TaskState::Running) else {
+        return false;
+    };
+    if !park {
+        return true;
+    }
+    if let Some(new) = wait.filter(|&id| snapshot.wait(id).is_none()) {
+        return !snapshot.events().any(|event| {
+            event.correlation_id == Some(new)
+                && event.status == EventStatus::Pending
+                && event.compartment == task.compartment
+                && event.task.is_none_or(|bound| bound == task.id)
+        });
+    }
+    let mut waits = snapshot.waits();
+    waits.any(|wait| wait.task == task.id && wait.state == WaitState::Open)
+}
+
 /// `grounds` can produce grounds only when `opens(verb)` returns `true`.
 #[must_use]
 pub const fn opens(verb: &Verb) -> bool {
-    matches!(
-        verb,
+    match verb {
         Verb::Bind(_)
-            | Verb::Dispatch(_)
-            | Verb::CommitStep {
-                then: StepEnd::Finish,
-                ..
-            }
-    )
+        | Verb::Dispatch(_)
+        | Verb::CommitStep {
+            then: StepEnd::Finish,
+            ..
+        } => true,
+        Verb::CommitStep { destinations, .. } => destinations.len() + 2 > TRANSACTION_BOUND,
+        _ => false,
+    }
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
@@ -693,6 +728,11 @@ pub fn grounds(
                 grounds.push(ground);
             }
         }
+        (Verb::CommitStep { then, waits, .. }, Some(lease)) => grounds.push(Ground::Step {
+            task: lease.task,
+            park: *then == StepEnd::Park,
+            wait: waits.first().copied(),
+        }),
         _ => {}
     }
     grounds
@@ -2120,6 +2160,66 @@ mod tests {
                 !ground(63).holds(&absent),
                 "a state that holds no row of the task"
             );
+        }
+
+        #[test]
+        fn a_step_over_the_bound_opens_a_ground_that_holds_beside_a_running_task_and_a_park_s_witness()
+         {
+            use super::StepEnd::{Continue, Park};
+            use tod_core::records::TaskState::{Cancelled, Pending, Running};
+            let lease = step_mark(&[]).lease;
+            let ground = |then, waits: Vec<CorrelationId>| {
+                let verb = |count| Verb::CommitStep {
+                    then,
+                    handled: Vec::new(),
+                    waits: waits.clone(),
+                    destinations: vec![to(0); count],
+                };
+                assert!(!opens(&verb(62)));
+                assert!(opens(&verb(63)));
+                let absent = snapshot(Vec::new());
+                let found = grounds(&verb(63), lease.as_ref(), &absent, true);
+                let [step] = <[Ground; 1]>::try_from(found).expect("one ground of the step");
+                assert_eq!(step.stage(), crate::ports::Stage::Size);
+                step
+            };
+            let continuing = &ground(Continue, Vec::new());
+            let park = &ground(Park, Vec::new());
+            let naming = &ground(Park, vec![correlation()]);
+            let beside = |state, extra: Vec<Record>| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = state;
+                snapshot([Record::Task(held)].into_iter().chain(extra).collect())
+            };
+            let running = |extra| beside(Running, extra);
+            let stored = |state| vec![Record::Wait(wait(state))];
+            let completion = |edit: fn(&mut Event)| {
+                let mut event = event(100, "completion");
+                event.correlation_id = Some(correlation());
+                edit(&mut event);
+                vec![Record::Event(event)]
+            };
+            let handled = completion(|event| event.status = EventStatus::Handled);
+            let apart = completion(|event| event.compartment = CompartmentId::of(root()));
+            let open = || stored(WaitState::Open);
+            let table = [
+                (continuing, running(Vec::new()), true),
+                (continuing, beside(Pending, Vec::new()), false),
+                (continuing, snapshot(Vec::new()), false),
+                (park, running(open()), true),
+                (park, running(Vec::new()), false),
+                (park, running(stored(WaitState::Completed)), false),
+                (park, beside(Cancelled, open()), false),
+                (naming, running(Vec::new()), true),
+                (naming, running(handled), true),
+                (naming, running(apart), true),
+                (naming, running(completion(|_| ())), false),
+                (naming, running(stored(WaitState::TimedOut)), false),
+            ];
+            for (row, (ground, state, holds)) in table.iter().enumerate() {
+                assert_eq!(ground.holds(state), *holds, "row {row}: {ground:?}");
+            }
+            assert!(naming.holds(&running(open())), "the named wait is open");
         }
 
         #[test]
