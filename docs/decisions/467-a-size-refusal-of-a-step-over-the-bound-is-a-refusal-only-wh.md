@@ -146,7 +146,8 @@ or reads the guards and no put, or reads the completions of one page; the size t
 read of the lease behind the refusal is left out. The ground reads the task's state, a park's `Open` wait and a new
 wait's pending completions, and no version of a row that the step puts.
 
-Each of the seven fails by form 0, the park that names no wait. c619w fails at 537 and c620w at 721. The other six
+The seven ticket rows listed under seeds 721, 537 and 438 fail by form 0, the park that names no wait.
+c619w fails at 537 and c620w at 721. The other six
 fail at seeds that the list held: g057, g058, g058s and c630w at 3, c610w at 38 and c632 at 32. The unchanged kernel
 passes the case at every seed of 0 to 1,023. For each of the eleven cases that the list held ahead of the ticket and
 each of those seeds, the whole output line, digest and verdict included, equals that of the default branch at

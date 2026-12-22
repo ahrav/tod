@@ -1766,7 +1766,16 @@ mod tests {
                 sink.store(standing.load(Ordering::Relaxed), Ordering::Relaxed);
             });
             let (before, from) = (slot.world().snapshot(), rig.engine.seen().len());
+            *hold(&rig.engine.operation_reads, "operation reads") = Some(BTreeSet::new());
             assert_eq!(run.step_row(&mut slot), Ok(Did::Acted), "{label}");
+            let ids = hold(&rig.engine.operation_reads, "operation reads")
+                .take()
+                .unwrap();
+            assert_eq!(
+                ids.len(),
+                TRANSACTION_BOUND - 1,
+                "{label}: distinct operations"
+            );
             let wait = waits.first().copied();
             let destinations = vec![to(0); TRANSACTION_BOUND - 1];
             let verb = Verb::CommitStep {
