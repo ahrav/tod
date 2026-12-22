@@ -733,6 +733,7 @@ dependencies = [
  "serde_json",
  "tod-core",
  "tod-kernel",
+ "tod-store-sqlite",
 ]
 
 [[package]]
