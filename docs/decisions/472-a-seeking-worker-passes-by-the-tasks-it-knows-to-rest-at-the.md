@@ -29,12 +29,15 @@ the grant that brings a task's count to the bound to its next step or its cancel
    makes at most one call of `claim` a round, and `SEEK_BOUND_MS` bounds the rounds.
 4. *Leaving.* A walk starts where a call of `claim` gets past the parked tasks with no cursor, and it runs through the
    calls that continue it. At its start the worker drops each task that neither of the two walks before it refused or
-   passed.
+   passed. A walk that ends early, at a grant, at `Unavailable` or `Paused` or at a failed page read, counts as a walk.
+   So behind two walks in a row that end ahead of a listed task's row, the task's next listing draws a claim call. A
+   grant leaves the entry in place, since the raised token already sends the next listing to its claim call.
 5. *The pending scan* passes, with no call, an event with no correlation id whose task the set holds. It takes every
    other event as before. Behind a page whose every row it passed, with the scan still between two pages, `take` reads
    the source's next page in the same call, at most `READ_ON_PAGES` pages a source a call, the taken page among them.
-   Each page read, passed or taken, counts against the scan's counted pages. In a take-in the source's intake runs
-   once, ahead of the first page read.
+   Each page read, passed or taken, counts against the scan's counted pages. While the pending count fails to read, each
+   further page of the call tries that count again. In a take-in the source's intake runs once, ahead of the first page
+   read.
 6. *`Worker::midway`*, the one new public item, answers for the worker's last `pass`. It is true only where that pass
    sought and ended `Idle` at the end of its rounds, each pending page read of the pass answered in contract, and at
    its end the claim walk or a pending scan stands between two pages. A pass whose rounds `SEEK_BOUND_MS` ended is
@@ -57,7 +60,8 @@ ends its first lap inside the count, with no idle wait on the way.
 ## The eight answers the form rests on
 
 The figures of this section that say "measured" are the outside measurement's, taken on a scratch build of this form
-through the service's entry, and no case of this entry holds them.
+through the service's entry, and no case of this entry holds them. This entry records neither their number of runs nor
+the point of a lap at which each was read.
 
 **(a) A refusal leaves nothing owed.** `refuse_at_restart_bound` answers `RestartBound` only where it read the stand's
 note or the note's commit applied. So the set holds a task only behind a refusal whose note stands. A later stand has a
@@ -69,7 +73,8 @@ no longer lists leaves the set by step 4. Until then the scan passes its goal ev
 entry only to retire a cancelled task's event. So that retire comes later: the task leaves at the start of the third
 claim walk behind the one that last refused or passed it, and the first take behind that start whose scan reaches the
 event's page retires it (N2). On the service no walk starts under a pause or beside a held run, so there the retire
-also waits for the walks behind them.
+also waits for the walks behind them. A task that two early ends dropped while the index lists it draws one claim call,
+whose `RestartBound` answer fills its entry again, and a take ahead of that call can read its goal event.
 
 **(c) The bounds.** Where each index holds fewer than 4,096 rows at a page of 64, each a row the walk passes or its
 goal event, no pass skips the wait: one call ends the walk and one ends the scan. Three standing states leave a walk
@@ -78,30 +83,51 @@ between two pages. The loop then steps with no wait between, behind at most 64 s
 - Full pages with a claim answered otherwise than `RestartBound`: a lap of n such pages is n passes.
 - More than one page of pending events that the scan takes and that stay pending. Measured beside 5,000 of them (79
   pages): 65 and 14 passes by turns between two waits, and about 1,100 record store calls a second at rest against 28
-  before. They come from a second worker on the store, a done task whose finish named no event, or a peer that parks
-  with its goal event unnamed. The first deployment makes none of the three.
-- More than 4,096 tasks known to rest, each with a pending goal event, while the two walks end in different passes.
-  Measured at 5,000: 65 passes every 5.5 s and about 1,600 calls a second, against two passes every 5 s while the walks
-  end together.
+  before. The sources known here:
+  - A second worker on the store, a done task whose finish named no event, or a peer that parks with its goal event
+    unnamed. The first deployment makes none of the three.
+  - A completion whose correlation id names no wait that it can complete, for as long as none exists, and an event with
+    no correlation id and no task while a scope of its chain below the store's holds a pause. The first deployment makes
+    neither: its arrivals carry no correlation id, and its pause is the store's.
+  - A wake of this worker that ended with no step. Its task stays under this worker's lease, outside the set where no
+    walk has refused it, and its goal event stays pending for the rest of that lease's term, 30,000 ms at most. The
+    first deployment makes this source on the way of each task to the bound. It stands in this state only where more
+    than one page of such events stands inside one term, and how often that is stands unmeasured.
+- More than 4,096 tasks known to rest, each with a pending goal event, while the two walks end in different passes. A
+  pass takes in ahead of its claim, so the lap that fills the set can leave the scan one pass behind the claim walk.
+  Derived from the code, with the events in the tasks' order, one take a pass and no feed: a start beside 5,000 such
+  tasks stands in this state from its 21st pass on, as one beside 66 does at a page of one (N4), and nothing in a quiet
+  service ends it. A grant clears the claim cursor alone, and a take-in beside a held run or under a pause moves the
+  scan alone, so each can bring the state or end it. Measured at 5,000: 65 passes every 5.5 s and about 1,600 calls a
+  second, against two passes every 5 s while the walks end together.
 
-The 64 passes stand in a row. A grant ends the row and starts the count again, by step 7. So in the first two states,
-while each lap ends in a grant, the loop goes on with no idle wait, and it reads a stop at its next one. A loop whose
-every step has work reads no stop before this entry either; the added steps are the mid-way passes between two grants.
+The 64 passes stand in a row. A grant ends the row and starts the count again, by step 7. So in each of the three
+states, while each lap ends in a grant, the loop goes on with no idle wait, and it reads a stop at its next one. A loop
+whose every step has work reads no stop before this entry either; the added steps are the mid-way passes between two
+grants. With no grant and no unread delivery a stop is read behind at most 65 passes, so its time depends on where in
+that row it is asked for. The guard of the service's cases fails a loop at 65 steps with no wait, so no case of the
+service holds the count of 64: N4 holds it on the worker.
 
 So an event that a later round stored beyond the pending page its pass read, a limit of entry 461, is reached with no
-idle wait while the scan stands between two pages. Behind a scan that ended at its last counted page one idle wait
-stays.
+idle wait while the scan stands between two pages, within the count of 64. Behind a scan that ended at its last counted
+page one idle wait stays, and one follows each 65th pass in a row. An event behind more than 64 pages of events that the
+scan takes therefore waits one idle period for each 65 passes on its way. Derived from the code: beside 10,000 such
+events, 157 pages, a lone arrival that sorts last and wakes the loop from the wait behind the scan's last page is bound
+in the 157th pass, behind two idle waits.
 
 **(d) The loop's wait** follows steps 6 and 8. The one step directly behind a pass that read mid-way comes with no
 wait, so a paused, unread or quiet step can stand one idle period sooner than before. The case S1 holds the paused
 step, which then takes its own wait.
 
-**(e) A start** has an empty set. Beside N standing tasks its first walk takes about N/256 passes with no wait between
-them, and the first arrival is claimed at the end of that walk.
+**(e) A start** has an empty set. Beside N standing tasks its first walk takes about N/256 passes, and the first arrival
+is claimed at the end of that walk. Up to 16,384 tasks no idle wait stands between those passes. Beside more, one idle
+wait follows each 65th mid-way pass in a row.
 
 **(f) Who reads the set.** The claim walk fills and reads it in each round that tries its claim, under that round's
-reading. The pending scan reads it in every take, beside a held run and under a pause too, so a completion behind up to
-63 pages of such events is bound in that take. The walk of parked tasks, `claim_kept`, neither reads nor fills it.
+reading. The pending scan reads it in every take, beside a held run and under a pause too, so a take reaches a completion
+behind up to 63 pages of such events where the scan has the completion's page among its counted pages. A scan that
+resumes at a cursor ends at its last counted page, and the next take starts at the first. The walk of parked tasks,
+`claim_kept`, neither reads nor fills the set.
 
 **(g) Two workers** keep a set each. A grant by the other worker shows another token, so this worker's next listing of
 the task gets its claim call.
@@ -116,10 +142,12 @@ task (N3).
   `records_due` call.
 - *A take's one pending page, with a call for each row.* A take reads up to 64 pending pages a source. It makes no
   call for a row it passes, and it reads on behind a page only where it passed every row, so it takes events from one
-  page a source at most, as before.
+  page a source at most, as before. A passed event saves the reads of its own row and its task's. Its page still reads
+  and decodes its whole record, since the page comes through `records_with`.
 - *The state a worker keeps across passes* gains three items: the resting set, the number of the claim walk, and the
   count of passes in a row that read mid-way. The set holds one entry for each task refused or passed in the last two
-  walks and the running one. All three end with the process.
+  walks and the running one. The store's count of standing tasks alone bounds it, and the start of each walk goes over
+  all of it. All three end with the process.
 
 ## Rule CL-16 of #209, amended by name and provisionally
 
@@ -128,10 +156,11 @@ The rule as the entry `337-the-sentences-that-a-stand-ending-by-time-ends-or-nar
 to four pages in all, and from a dropped cursor claims an eligible task behind k such pages with no idle pass where k
 is at most 3."
 
-What holds now: a seeking worker passes a listed task with no claim call while the task's row rests and shows the token
-of this worker's last refusal of it. A full page whose every row was refused at the bound or passed is read on behind
-in the same call, up to four pages with a claim call and up to 64 with none. From a dropped cursor an eligible task
-behind k full pages of passed tasks is claimed with no idle pass where k is at most 63. A pass that reads mid-way is
+What holds now: a seeking worker passes a listed task with no claim call while the resting set holds the task and the
+task's row rests and shows the token of this worker's last refusal of it. The set drops a task by step 4, also behind
+two walks in a row that ended ahead of its row. A full page whose every row was refused at the bound or passed is read
+on behind in the same call, up to four pages with a claim call and up to 64 with none. From a dropped cursor an eligible
+task behind k full pages of passed tasks is claimed with no idle pass where k is at most 63. A pass that reads mid-way is
 followed by the next with no idle wait on the service, behind at most 64 such passes in a row.
 
 This amendment is provisional. CL-16 keeps its landed wording until the decision panel has ruled on the pull request as
@@ -161,7 +190,7 @@ token its row shows, while it rests. The list is what a search of `docs/decision
 - Line 41: "The one wait a page that stays is the take-in's, which `337-the-limits-of-a-stand-that-ends-by-time.md`
   states with its range by the phase of the take-in's cursor." Now that wait is gone for a page whose every event the
   scan passes, since the take reads on behind it. A page with an event that the scan takes still ends the scan's call,
-  and the next pass follows with no idle wait, within the count of 64.
+  and the next pass follows with no idle wait where the scan stands between two pages, within the count of 64.
 - Line 57: "A seeking pass that meets k full pages of resting tasks ahead of an eligible task, k at most 3, makes k page
   reads and 64 k refused claims more than a pass that starts at that task, and ends `Claimed`; a pass that meets four
   reads four pages, makes 256 refused claims and ends `Idle`." Now that holds for the pass that first meets them. A
@@ -180,10 +209,12 @@ token its row shows, while it rests. The list is what a search of `docs/decision
 
 - Line 32: "The take-in binds a new event one page of a source's pending events a pass (`take_in` of
   `crates/tod-kernel/src/worker/inbox.rs`), and the event of a task at the bound stays pending." Now the event still
-  stays pending, and a take reads on past up to 63 pages of such events to the new event's page.
+  stays pending, and a take reads on past up to 63 pages of such events to the new event's page, where that page is
+  among the scan's counted pages.
 - Line 33: "So the read-on ends the wait of a batch's later claims below four pages, and the first claim of a batch and
   a lone arrival still wait on the take-in's walk of such events." Now the first claim of a batch and a lone arrival
-  wait on that walk only behind pages with an event that the scan takes, or behind more than 63 pages of passed ones.
+  wait on that walk only behind pages with an event that the scan takes, behind more than 63 pages of passed ones, or
+  where the scan's last counted page stands ahead of theirs.
 - Line 35: "Derived from the code of `take_in` and no measurement, for k whole pages of such events that stand
   unchanged, a count of pages that the walk cached over them, a lone arrival whose key sorts last and one take-in a
   pass: an arrival that meets the walk at its start, as a batch meets a new worker, binds behind k idle passes, one that
@@ -211,12 +242,26 @@ token its row shows, while it rests. The list is what a search of `docs/decision
   `216-the-limits-of-the-service-and-its-loop.md` repeats, narrows to the take-in's wait of a batch's first claim and of
   a lone arrival, whose range by the phase of the take-in's cursor the limits' entry states, and to one idle pass for
   each four full pages behind more than three." Now both waits narrow again: the take-in's to pages with an event that
-  the scan takes, and the walk's to tasks that the worker has not refused at their tokens. Neither is an idle period on
-  the service within the count of 64.
+  the scan takes or behind the scan's last counted page, and the walk's to tasks that the worker has not refused at
+  their tokens. Neither is an idle period on the service while the walk or the scan stands between two pages, within the
+  count of 64.
 - Line 132: "**Of `272-a-worker-claims-a-task-it-parked-in-the-pass-that-settles-it.md`.** "and then reads the work
   queue's page as before" narrows: behind the walk of kept tasks, the pass reads up to four pages where each before drew
   `RestartBound` from every claim of a full page." Now the four pages are those with a claim call, and up to 64 with none
   stand beside them.
+- Line 155: "**Of `82-a-seeking-pass-reads-behind-a-full-page-of-refused-claims.md`.** "Each seeking pass reads one page
+  of `ClaimableFrom` at the worker's page limit" and "Each seeking pass reads one page of claimable tasks and stops at
+  its first grant." both narrow to every page but a full one of `RestartBound` answers, as
+  `seeking_passes_claim_behind_a_full_page_of_refused_claims` and `worker_keeps_a_task_it_parked_across_a_busy_store`
+  still read." Now both narrow to every page but a full one whose every row was refused at the bound or passed, within the
+  bounds of step 3.
+- Line 189: "The seek of `crates/tod-kernel/src/worker/mod.rs` and `SEEK_PAGES` carry no rustdoc of the read-on; the
+  read-on's entry states it." Now `SEEK_PAGES` carries a line on the pages with a claim attempt and `READ_ON_PAGES` one on
+  the pages with none. The seek still carries none.
+
+**Of `337-claim-grants-a-task-at-the-restart-bound-behind-a-rest.md`**, line 18: "The test is the private `resting` of
+`crates/tod-kernel/src/leases/mod.rs`; the rest's length is `tod_core::verbs::rest_ms` of the count." Now `resting` is
+visible in the crate, since the claim walk calls it.
 
 **Of `337-the-cases-of-a-stand-that-ends-by-time.md`.**
 
@@ -225,6 +270,9 @@ token its row shows, while it rests. The list is what a search of `docs/decision
   reads." Now behind 256 and 320 the first eligible task is claimed behind one idle pass of four page reads, and each
   of the other three with no idle pass, in a pass of 5 and 6 page reads. Behind each count those three draw the one
   claim call of their pass.
+- Line 19, the row of case 21: "A task whose eight wakes each ended before a step is refused through its rest with its row
+  unchanged, is claimed by the first pass behind the rest and runs to `Done` with a count of 0, with no cancel." Now the
+  first pass inside the rest refuses it and the later ones pass it. The rest of the sentence stands.
 - Line 53: "Case 21's runner refuses eight submits, one in each wake, and then answers; each pass inside the rest reads
   one short page and looks up the stand's note once, and the rest leaves one note; the delivery that woke the task stays
   `Pending` through the rest and behind the recovered run's context, which names the task and that one delivery, and is
@@ -258,10 +306,10 @@ token its row shows, while it rests. The list is what a search of `docs/decision
   to 64 more with none.
 - Line 181: "What a seeking pass does with pending events that are already bound, a page of up to 64 and two row reads
   for each at every rest, now runs once a round." Now the two row reads are made for each such event whose task the set
-  does not hold. An event that the scan passes costs its place on its page.
+  does not hold. An event that the scan passes costs its place on its page, which reads and decodes its whole record.
 
 **Of `461-a-later-round-of-a-seeking-pass-runs-only-what-it-has-to-act.md`.** Where this entry says "each source's
-pending page" of a round (lines 6, 16, 28, 116, 173, 174 and 180), it now reads as up to 64 pages a source, by step 5.
+pending page" of a round (lines 7, 16, 28, 116, 173, 174 and 180), it now reads as up to 64 pages a source, by step 5.
 
 - Line 69: "The first round of the next seeking pass reads one pending page per source and one due page." Now it reads
   up to 64 pending pages a source, reading on behind pages of passed events alone, and one due page.
@@ -299,7 +347,12 @@ pending page" of a round (lines 6, 16, 28, 116, 173, 174 and 180), it now reads 
 - Line 208: "The take-in's own time lies between the pass's judgments and its relay, under the run's lease, where before
   this entry the worker held no run while it took in; one take-in is at most one page a source." Now one page a source
   holds for the arrivals and for the events that the scan takes. The pages of passed events add up to 63 page reads a
-  source to that time.
+  source to that time, and up to 63 more tries of the pending count while that count fails to read.
+- Line 179: "The sentence that the worker "does one bounded piece of work in a pass" (#72's decision 4 and
+  `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`) stands: a pass at the bound makes one take-in of
+  at most one page a source and one relay, as a seeking pass makes its bounded rounds of intake and claims (#418)." Now
+  the work is still bounded: the take-in stores at most one page of arrivals a source and takes events from at most one
+  pending page a source, and it reads up to 64 such pages.
 
 **Of the entries of ticket 82.**
 
@@ -311,6 +364,14 @@ pending page" of a round (lines 6, 16, 28, 116, 173, 174 and 180), it now reads 
 - The same entry, line 9, its second sentence: "An event bound to a task, with no correlation id, is retired where its
   task is stored `Cancelled`." Now that retire waits, for a task in the set, until the task leaves it, as answer (b)
   states.
+- `82-the-take-in-refuses-a-page-outside-the-port-s-contract.md`, line 4: "This narrows
+  `82-the-take-in-binds-what-was-left-pending-and-retires-a-cancel.md`, which reads one page of a source's pending events
+  and acts on each row: the take-in acts on a page only where the page keeps the contract of
+  `RecordStore::records_with`." Now the take-in judges each of up to 64 pages a source by that contract ahead of its use,
+  and it acts on each row that it does not pass.
+- `82-the-pending-count-bounds-each-source-s-scan.md`, line 13, its second sentence: "Each take-in visits each distinct
+  source ID once, in first-occurrence order, so duplicate configuration entries cannot spend multiple pages on the same
+  source." Now the one visit stands, and it can spend up to 64 pages of the source's count.
 - `82-the-worker-keeps-the-submitted-run-and-each-source-s-scan.md`, line 12: "In addition to the phase, lease, run ID,
   deadline and unknown-submit count, intake needs each distinct source's page key and remaining page budget (or a count
   still to retry), and retry state for known completions." Now the resting set, the number of the claim walk and the
@@ -334,6 +395,9 @@ pending page" of a round (lines 6, 16, 28, 116, 173, 174 and 180), it now reads 
 - Line 4: "The service's loop waits one idle period, or until a wake, behind a step that reads idle." Now it waits there
   unless the intake cursor moved with deliveries behind it, as that entry states, or the step ran a pass that reads
   mid-way.
+- Line 7: "The loop reads the cursor's position ahead of each step and, behind an idle step, reads it again with the
+  source's last position on the reader handle." Now the two reads behind an idle step are left out where the step ran a
+  pass that reads mid-way. The read ahead of each step stands, as do the loop's health reads.
 - Line 8: "The wait stays where the cursor did not move, where it reached the last position, and where one of these
   reads fails, so a cursor that cannot move still waits one idle period a step." Now, in each of those three states, a
   pass that reads mid-way is followed by no wait, behind at most 64 such passes in a row.
@@ -363,6 +427,10 @@ committed behind the step's own read.
 - Line 31: "The first seeking pass behind the resume then claims a kept task that stands `Pending`, or else reads the
   first page and claims the first task that `claim` grants, reading on past full pages of `RestartBound` answers as that
   entry states." Now it reads from the kept cursor where the last paused pass kept one, and passes known tasks.
+- Line 36: "A claim that a pause committing inside it answers `Contended` is handled as any `Contended` answer: where it is
+  the last claim of a full page, the pass ends `Idle` with the cursor behind that page, and the next seeking pass under
+  the pause drops that cursor." Now that next pass drops it where it makes a claim, fails a page read or ends its walk. A
+  pass over 64 full pages of known tasks moves it on.
 - Line 52, its second sentence: "Where the walk finishes without a claim, the pass goes on to one page read (a reading of
   the store's clock and one `records_due` call) and, where the page lists a task, one refused claim of the first listed
   task." Now each round that tries its claim goes on to up to 64 such page reads, each behind a full page of known tasks
@@ -392,20 +460,26 @@ The first five stand in the same module, the sixth in `crates/tod/tests/serve.rs
   and fills nothing, its second is refused with its note. Its row is then put again at a higher token. The next pass
   makes one claim call for it, two notes stand, and the pass behind that makes none.
 - N2, `a_cancelled_task_leaves_the_resting_set_and_its_event_is_retired_at_the_fourth_pass`: a task with a pending goal
-  event is refused, passed and then cancelled. The event reads `Pending` behind the next three passes and `Handled`
-  behind the fourth.
+  event is refused, passed by none, one or two further walks and then cancelled. Each time the event reads `Pending`
+  behind the next three passes and `Handled` behind the fourth. Beside a parked task whose claim ends three passes, two
+  of them under the store's pause, no walk starts, and the next walk still passes the standing task.
 - N3, `a_take_reads_on_past_the_goal_events_of_resting_tasks_to_the_completion_behind_them`, at a page of one: the
   second pass reads three pending pages and settles the wait of a resting task. A take-in over two arrivals reads four
   pending pages and stores one arrival. At a page of two, a take stops at a page of one event passed and one taken.
 - N4, `a_pass_reads_64_pages_of_resting_tasks_and_64_of_their_events_and_midway_ends_at_64`, at a page of one: over 65
   known tasks a pass reads 64 claimable and 64 pending pages with no claim call and reads mid-way. The next reads two
   and one and does not. With the first of them stood anew, the page with its claim call leaves the bound of 64 to the
-  pages with none: the pass reads 65. Over 66 half leases `midway` reads true behind passes 1 to 64, false behind the
-  65th and true behind the 66th.
+  pages with none: the pass reads 65. Over 66 tasks at the bound from an empty set, the walk and the scan end their laps
+  by turns from the 19th pass on, and `midway` reads false behind the 65th pass alone. Under the store's pause, beside
+  65 known tasks and two eligible ones, a pass keeps its cursor behind 64 passed pages, and the next ends at its first
+  claim and reads `midway` false; behind the resume the first eligible task is claimed. Over 66 half leases `midway`
+  reads true behind passes 1 to 64, false behind the 65th and true behind the 66th.
 - N5, `midway_reads_false_behind_a_failed_page_read_and_behind_a_quiet_pass`: seven passes over events of tasks under
   another worker's lease read true, false, true, false, true, false, true. The second pass's pending page read fails,
   the fourth's claimable page read fails and the sixth pass is quiet. A pass of two rounds reads false where the pending
-  page read of either round fails, and true where neither does, each time with the scan between two pages.
+  page read of either round fails, and true where neither does, each time with the scan between two pages. With two
+  sources, a take-in whose read fails behind a passed page of the first source still runs the second source's intake, and
+  the next take-in reads the failed page again.
 - S1, `a_pass_that_ends_midway_is_followed_by_no_wait_and_the_paused_step_behind_it_by_one`: 64 half leases end the first
   pass mid-way, and a pause lands at its stop point. The log reads idle step, paused step, wait.
 
@@ -413,7 +487,12 @@ The first five stand in the same module, the sixth in `crates/tod/tests/serve.rs
 
 The due wait behind unread deliveries, and a holder behind the loss of its lease, are each a ticket of its own. This
 entry adds no line for these: a kept place behind the pages of resting tasks; a port read that lists the tasks at the bound;
-a set that outlives the process; a scan that passes by an event whose task runs under another worker's lease; and the
-pass's enrollment in a formal lane. Two sources on one host stand unproven through the service, which wires one: an
+a set that outlives the process; a scan that passes by an event whose task runs under a live lease, another worker's or
+this worker's behind a failed wake; a pending page that comes through a listing with no body; and the pass's enrollment
+in a formal lane. Two sources on one host stand unproven through the service, which wires one: an
 outside run read them on the worker. The simulation rig steps no worker's seeking pass, so its seed set judges nothing
 of this form.
+
+The bench measures `oldest_pending_age` and `recovery_throughput` are fed by the paths that this change touches. Their
+drivers call the kernel's verbs and build no worker, so their readings stand as a control. The outside measurement
+through the service's entry is what reads the form's cost and gain.
