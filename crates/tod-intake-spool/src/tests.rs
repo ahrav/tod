@@ -13125,6 +13125,29 @@ fn a_first_open_refuses_a_log_header_read_with_a_changed_checksum_and_writes_not
 }
 
 #[test]
+fn a_first_open_refuses_a_changed_bit_in_the_second_piece_s_read_and_writes_the_first_piece_alone()
+{
+    for byte in [8, 16, 4_119] {
+        let mut case = case("changed-frame");
+        let (dir, _) = long_log(&mut case);
+        let before = files(&dir);
+        let calls = pieces(log_length(&dir), 4_096);
+        let flip = recorded::Change::Flip(4_120 + byte);
+        recorded::CHANGE.set(Some((calls[4].1, flip)));
+        let open = stepped(&dir, false, || {}, |_| {});
+        recorded::CHANGE.set(None);
+        let leg = format!("byte {byte} of the second piece's second frame");
+        assert_eq!(
+            positioned(),
+            calls[..5],
+            "{leg}: the step's calls end at the second piece's read"
+        );
+        refused_open(&dir, open, (&before.0, &before.1), &long_reads(3), &leg);
+        case.remove();
+    }
+}
+
+#[test]
 fn a_first_open_at_a_count_of_0_refuses_a_log_header_that_fails_its_checksum_and_answers_a_failed_read()
  {
     let mut case = case("changed-header");

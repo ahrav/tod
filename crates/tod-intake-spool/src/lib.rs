@@ -597,6 +597,8 @@ impl IntakeSpool {
     /// When `compare` detects a log/index header mismatch, `whole_header` rejects the log header, or
     /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
+    /// The open returns the same `Failed` before writing the piece containing the first frame whose bytes 8 to 15 differ
+    /// from the index header's salts or whose bytes 16 to 23 differ from the running checksum.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
@@ -1607,6 +1609,10 @@ fn compare(
         log.read_exact_at(bytes, at).map_err(&io)?;
         for one in bytes.chunks(each) {
             sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
+            let running = [sum.0, sum.1].map(u32::to_be_bytes);
+            if one[8..16] != index[32..40] || one[16..24] != *running.as_flattened() {
+                return Err(MISMATCH);
+            }
         }
         log.write_all_at(bytes, at).map_err(&io)?;
         at += bytes.len() as u64;

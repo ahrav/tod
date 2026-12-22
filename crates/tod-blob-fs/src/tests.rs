@@ -12399,6 +12399,50 @@ mod first_use {
 
         #[cfg(target_os = "linux")]
         #[test]
+        fn a_changed_bit_in_the_logs_second_frame_refuses_a_first_get_with_the_header_alone_written()
+         {
+            use super::{overwrite, refused, watched};
+            const FRAME: usize = 512 + 24;
+            for byte in [8, 16, FRAME - 1] {
+                let watched = watched(
+                    &format!("a_changed_bit_in_the_logs_second_frame_{byte}"),
+                    480,
+                    |_| {},
+                );
+                let path = watched.path.clone();
+                let [file, log] = snapshot(&path).map(|kept| kept.expect("the file and its log"));
+                assert_eq!(log[8..12], 512_u32.to_be_bytes(), "the log's page size");
+                let mut changed = log.clone();
+                changed[32 + FRAME + byte] ^= 1;
+                let start = Arc::new(Mutex::new(0));
+                let (to, copy, seen) = (path.clone(), changed.clone(), Arc::clone(&start));
+                watched.arm(move || {
+                    overwrite(&to, &copy);
+                    *seen.lock().expect("lock the count") = written();
+                });
+                watched.taken();
+                let answer = watched.store.get(watched.at, &ContentHash::of(A));
+                let wrote = written() - *start.lock().expect("lock the count");
+                let leg = format!("byte {byte} of the frame changed");
+                let error = answer.expect_err(&leg);
+                let (dir, root, at) = refused(watched, &error, &file, &changed);
+                assert_eq!(wrote, 32, "{leg}: the thread writes the log's header alone");
+                overwrite(&path, &log);
+                let later = open(&root);
+                for payload in [A, B] {
+                    assert_eq!(
+                        later.get(at, &ContentHash::of(payload)),
+                        Ok(Some(payload.to_vec())),
+                        "{leg} back: a later handle reads the peer's payload"
+                    );
+                }
+                drop(later);
+                dir.finish();
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
         fn beside_a_file_of_larger_pages_the_first_use_writes_each_counted_frame_whole() {
             let at = compartment(150);
             let dir = fresh("beside_a_file_of_larger_pages");

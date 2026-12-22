@@ -450,6 +450,8 @@ fn rewrite(
 /// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
 /// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
 /// checksummed and calls `sync` after verifying `aFrameCksum`.
+/// `compare` refuses at `COMPARE` before writing the piece containing the first frame whose `frame[8..16]` differs
+/// from `salts` or whose `frame[16..24]` differs from `running`, the running checksum as two big-endian words.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
@@ -498,6 +500,10 @@ pub(crate) fn compare(
         log.read_exact_at(read, at).map_err(&failed)?;
         for frame in read.chunks_exact(frame) {
             sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
+            let running = [sum.0, sum.1].map(u32::to_be_bytes);
+            if frame[8..16] != *salts || frame[16..24] != *running.as_flattened() {
+                return Err(refused());
+            }
         }
         log.write_all_at(read, at).map_err(&failed)?;
     }

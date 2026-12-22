@@ -10219,6 +10219,32 @@ mod directory_sync {
             }
         }
 
+        #[test]
+        fn a_changed_bit_in_the_log_s_second_frame_is_refused_in_its_salts_its_stored_sum_and_its_page()
+         {
+            for byte in [8, 16, 4_119] {
+                let dir = logged_store("frame-bit");
+                let main = read_live(&dir.join(FILE_NAME));
+                let old = read_log(&dir, u64::MAX);
+                let mut changed = old.clone();
+                changed[32 + 4_120 + byte] ^= 1;
+                let at = dir.clone();
+                let call = stopped(&dir, move || write_over(&at, &changed));
+                assert!(
+                    call.answer.is_err(),
+                    "byte {byte} of the frame changed: the call's answer"
+                );
+                refused(&dir, call, &main);
+                write_over(&dir, &old);
+                let store = SqliteStore::open(&dir, clock()).expect("the next open");
+                sound(&store);
+                whole(&store, subject(1));
+                whole(&store, subject(2));
+                drop(store);
+                remove(&dir);
+            }
+        }
+
         fn entry(dir: &Path) -> Option<(usize, bool)> {
             let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
             let key = (found.dev(), found.ino());

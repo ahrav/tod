@@ -609,6 +609,7 @@ impl SqliteStore {
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
     /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
+    /// At a positive admitted frame count, `from_connection` returns `REFUSED` before writing the piece containing the first frame whose bytes 8 to 15 differ from the index header's salts or whose bytes 16 to 23 differ from the running checksum.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -1276,6 +1277,8 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
 /// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
 /// offset. If `header[16..24]` differs from `*salts` or `whole_header` refuses `header`, `rewrite_prefix` returns
 /// `Ok(None)` before writing.
+/// `rewrite_prefix` returns `Ok(None)` before writing `piece` if any complete frame in `piece` has mismatched salts
+/// (bytes 8 to 15) or a mismatched running checksum (bytes 16 to 23, big-endian).
 fn rewrite_prefix(
     log: &impl FileExt,
     end: u64,
@@ -1298,6 +1301,10 @@ fn rewrite_prefix(
         log.read_exact_at(&mut piece, at)?;
         for each in piece.chunks_exact(frame) {
             sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
+            let running = sum.map(u32::to_be_bytes);
+            if each[8..16] != *salts || each[16..24] != *running.as_flattened() {
+                return Ok(None);
+            }
         }
         log.write_all_at(&piece, at)?;
     }
