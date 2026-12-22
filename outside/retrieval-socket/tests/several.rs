@@ -3,6 +3,9 @@ use std::process::Command;
 
 const DROPPED: &str = "partial [] more=false gaps: notes unavailable dropped";
 
+/// The 100 ms deadline margin applies to individual port calls within a gather.
+const ON_TIME: &str = "port calls past their deadline and 100 ms: 0\t";
+
 fn played(name: &str, numbers: &[&str]) -> String {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}{}", std::process::id()));
     let play = Command::new(env!("CARGO_BIN_EXE_several"))
@@ -35,11 +38,7 @@ fn behind_a_peer_that_reads_no_connection_each_of_four_calls_ends_by_its_deadlin
     let rows = played("deaf", &["20", "100", "0", "4", "100", "4"]);
     let dropped = format!("\t100\t{DROPPED}\n");
     assert_eq!(rows.matches(&dropped).count(), 4, "{rows}");
-    assert_eq!(
-        rows.matches("past the deadline and 100 ms: 0\t").count(),
-        4,
-        "{rows}"
-    );
+    assert_eq!(rows.matches(ON_TIME).count(), 4, "{rows}");
     assert!(!rows.contains("no return"), "{rows}");
 }
 
@@ -48,10 +47,6 @@ fn behind_a_listener_that_accepts_no_connection_each_of_three_calls_ends_by_its_
     let rows = played("stalled", &["20", "30", "0", "5", "100", "3"]);
     let dropped = format!("\t30\t{DROPPED}\n");
     assert_eq!(rows.matches(&dropped).count(), 3, "{rows}");
-    assert_eq!(
-        rows.matches("past the deadline and 100 ms: 0\t").count(),
-        3,
-        "{rows}"
-    );
+    assert_eq!(rows.matches(ON_TIME).count(), 3, "{rows}");
     assert!(!rows.contains("no return"), "{rows}");
 }

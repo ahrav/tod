@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError, mpsc};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use retrieval_port::adapter::Wired;
@@ -16,7 +17,10 @@ use retrieval_socket::routed::Routed;
 use retrieval_socket::scene::{entry, query, told};
 use retrieval_socket::served::HOLD;
 use tod_core::ports::record_store::RecordStore;
-use tod_core::ports::retrieval::{Retrieval, Staging};
+use tod_core::ports::retrieval::{
+    BindAnswer, BindRequest, Call, FindAnswer, FindRequest, ReadAnswer, ReadRequest, Reply,
+    Retrieval, Staging,
+};
 use tod_kernel::Retriever;
 use tod_store_sqlite::SqliteStore;
 
@@ -31,7 +35,45 @@ fn threads() -> usize {
         .unwrap_or(0)
 }
 
-type Row = (u64, usize, String, u128, usize);
+type Row = (u64, usize, String, u128, usize, u64);
+
+/// `past` tracks each thread's maximum port-call overrun in milliseconds. `taken()` resets that thread's maximum.
+struct Timed {
+    inner: Arc<dyn Retrieval>,
+    past: Mutex<HashMap<ThreadId, u64>>,
+}
+
+impl Timed {
+    fn noted<T>(&self, call: Call, reply: impl FnOnce() -> T) -> T {
+        let began = wall().as_millis();
+        let reply = reply();
+        let from = began.max(call.deadline.as_millis());
+        let own = wall().as_millis().saturating_sub(from);
+        let mut past = self.past.lock().unwrap_or_else(PoisonError::into_inner);
+        let greatest = past.entry(std::thread::current().id()).or_default();
+        *greatest = (*greatest).max(own);
+        reply
+    }
+
+    fn taken(&self) -> u64 {
+        let mut past = self.past.lock().unwrap_or_else(PoisonError::into_inner);
+        past.remove(&std::thread::current().id()).unwrap_or(0)
+    }
+}
+
+impl Retrieval for Timed {
+    fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+        self.noted(request.call, || self.inner.bind(request))
+    }
+
+    fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+        self.noted(request.call, || self.inner.find(request))
+    }
+
+    fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+        self.noted(request.call, || self.inner.read(request))
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -89,7 +131,11 @@ fn main() {
     let mut routed = Routed::new(path, Arc::new(wall));
     routed.sending = sending;
     routed.connecting = connecting;
-    let port: Arc<dyn Retrieval> = Arc::new(Wired::new(routed, Flaw::None));
+    let timed = Arc::new(Timed {
+        inner: Arc::new(Wired::new(routed, Flaw::None)),
+        past: Mutex::default(),
+    });
+    let port: Arc<dyn Retrieval> = timed.clone();
     let workspace = 0x00a1_0000_0000_0000_0000_0000_0000_00a1_u128;
     let asked = query("qzvkt", 8, deadline, &["notes"]);
     let mut desks = Vec::new();
@@ -125,16 +171,23 @@ fn main() {
     let (row, rows) = mpsc::channel::<Row>();
     for (place, (mut desk, retriever)) in desks.into_iter().enumerate() {
         let (barrier, row, asked) = (barrier.clone(), row.clone(), asked.clone());
+        let timed = timed.clone();
         std::thread::spawn(move || {
             for round in 0..rounds {
                 barrier.wait();
+                timed.taken();
                 let began = Instant::now();
                 let result = desk.gather(&retriever, 0, &asked);
                 let micros = began.elapsed().as_micros();
-                if row
-                    .send((round, place, told(&result), micros, threads()))
-                    .is_err()
-                {
+                let sent = (
+                    round,
+                    place,
+                    told(&result),
+                    micros,
+                    threads(),
+                    timed.taken(),
+                );
+                if row.send(sent).is_err() {
                     return;
                 }
             }
@@ -149,13 +202,16 @@ fn main() {
     let mut last = vec![String::new(); count];
     let mut counts = vec![BTreeMap::<String, u64>::new(); count];
     let (mut late, mut longest) = (vec![0_u64; count], vec![0.0_f64; count]);
+    let (mut overran, mut furthest) = (vec![0_u64; count], vec![0_u64; count]);
     let (mut most, mut shown, mut heard, mut strange) = (0, 0, false, 0_u64);
     loop {
         match rows.recv_timeout(bound) {
-            Ok((round, place, told, micros, standing)) => {
+            Ok((round, place, told, micros, standing, own)) => {
                 let ms = micros as f64 / 1000.0;
                 late[place] += u64::from(ms > limit);
                 longest[place] = longest[place].max(ms);
+                overran[place] += u64::from(own > margin);
+                furthest[place] = furthest[place].max(own);
                 most = most.max(standing);
                 let other = |letter: &&str| told.contains(&format!("notes:{letter}"));
                 let own = LETTERS[place];
@@ -191,8 +247,9 @@ fn main() {
     }
     for place in 0..count {
         println!(
-            "thread {place}\tpast the deadline and {margin} ms: {}\tlongest ms {:.1}",
-            late[place], longest[place]
+            "thread {place}\tpast the deadline and {margin} ms: {}\tlongest ms {:.1}\tport calls past their \
+             deadline and {margin} ms: {}\tfurthest ms {}",
+            late[place], longest[place], overran[place], furthest[place]
         );
         for (told, count) in &counts[place] {
             println!("\t{count}\t{told}");
