@@ -7941,6 +7941,61 @@ fn stated_window_told(
     }
 }
 
+fn shown_of(path: &Path) -> String {
+    path.display().to_string()
+}
+
+const RULED_MUTES: [&str; 5] = [
+    "document-no-answer-twice",
+    "file-process-gone-twice",
+    "unit-state-twice",
+    "start-not-good-15s-on",
+    "pending-over-ten-seconds-of-feed",
+];
+
+fn ruled_window_told(
+    label: &str,
+    looks: &[Look],
+    on: &[Vec<&'static str>],
+    windows: &[(&str, u64, u64, u64)],
+) {
+    let stated = std::env::var("TOD_WINDOW_STATED_S").unwrap_or_else(|_| "60,30,3".to_owned());
+    for (name, opens, check, horizon) in windows {
+        for length in stated
+            .split(',')
+            .filter_map(|text| text.parse::<u64>().ok())
+        {
+            let end = opens + length * 1_000;
+            let mut muted: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut inside: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
+            let mut behind: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
+            for (look, on) in looks.iter().zip(on) {
+                if look.at < *opens || look.at >= *horizon {
+                    continue;
+                }
+                let at_s = (look.at - opens) as f64 / 1_000.0;
+                for rule in on.iter().copied().filter(|rule| !rule.contains(':')) {
+                    if look.at < end && RULED_MUTES.contains(&rule) {
+                        *muted.entry(rule).or_default() += 1;
+                    } else if look.at < end {
+                        inside.entry(rule).or_insert((0, at_s)).0 += 1;
+                    } else {
+                        behind.entry(rule).or_insert((0, at_s)).0 += 1;
+                    }
+                }
+            }
+            println!(
+                "{label}: ruled window: {name}: stated {length} s from the unit's stop; the check stood \
+                 {:.1} s behind the stop; muted rules on inside, by looks: {muted:?}; other rules on \
+                 inside, by (looks, first second): {inside:?}; rules on from the stated end to {:.1} s \
+                 behind the stop, by (looks, first second): {behind:?}",
+                (*check - opens) as f64 / 1_000.0,
+                (*horizon - opens) as f64 / 1_000.0
+            );
+        }
+    }
+}
+
 fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
     let look = &looks[at];
     let before = at.checked_sub(1).map(|at| &looks[at]);
@@ -15734,8 +15789,17 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             list.len(),
             list.iter().map(|file| file.1).sum::<u64>()
         ));
-        let read = timed_line(&format!("cat {} > /dev/null", store.display()));
-        say(format!("the store's file read once: {read:?}"));
+        let read = if std::env::var_os("TOD_REDEPLOY_COLD").is_some() {
+            let line = format!(
+                "sync; find {} -type f -exec dd if={{}} iflag=nocache count=0 status=none \\;",
+                data(root).display()
+            );
+            format!("dropped from the page cache: {:?}", timed_line(&line))
+        } else {
+            let line = format!("cat {} > /dev/null", store.display());
+            format!("read once: {:?}", timed_line(&line))
+        };
+        say(format!("the store's file {read}"));
         say(format!(
             "the later build's `tod status <data>` by hand: {}; layout {:?}",
             word_of(&new_tod, "status", &data(root), &shown),
@@ -15745,22 +15809,56 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             std::thread::sleep(Duration::from_secs(hold_s));
             say(format!("held {hold_s} s ahead of the unit's start"));
         }
+        let fails = std::env::var("TOD_REDEPLOY_LATER").is_ok_and(|kind| kind == "fails");
+        let failing = held.root().join("failing-exe");
+        if fails {
+            fs::write(&failing, "#!/bin/sh\nexit 1\n").expect("the failing build is written");
+            let mode = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(&failing, mode).expect("the failing build may run");
+        }
         let unit_b_at = now_ms();
-        let unit_b = unit_of(&this_exe, "new");
+        let unit_b = unit_of(if fails { &failing } else { &this_exe }, "new");
         *current.lock().expect("the unit's name") = unit_b.name.clone();
-        let up_b = unit_up(&unit_b, root, limit);
-        say(format!(
-            "the later build's unit: healthy {:?} ms behind its start; the document: {}",
-            up_b.map(|at| at - unit_b_at),
-            document_line(&side)
-        ));
-        wait_until(unit_b_at + 16_000);
-        say(format!(
-            "the check 16 s behind the unit's start: the health file {}; the unit {}",
-            health_of(root),
-            state_of(&unit_b.show())
-        ));
-        wait_until(unit_b_at + raised_s * 1_000);
+        let up_b = if fails {
+            let fail_s = knob("TOD_REDEPLOY_FAIL_S", 40);
+            let mut seen: Vec<(u64, String)> = Vec::new();
+            while now_ms() < unit_b_at + fail_s * 1_000 {
+                let read = format!("{} unit {}", health_of(root), state_of(&unit_b.show()));
+                if seen.last().is_none_or(|last| last.1 != read) {
+                    seen.push((now_ms() - unit_b_at, read));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            say(format!(
+                "the later build's unit ends at each start with status 1; read for {fail_s} s by ms: \
+                 {seen:?}"
+            ));
+            None
+        } else {
+            let up_b = unit_up(&unit_b, root, limit);
+            say(format!(
+                "the later build's unit: healthy {:?} ms behind its start; the document: {}",
+                up_b.map(|at| at - unit_b_at),
+                document_line(&side)
+            ));
+            wait_until(unit_b_at + 16_000);
+            say(format!(
+                "the check 16 s behind the unit's start: the health file {}; the unit {}",
+                health_of(root),
+                state_of(&unit_b.show())
+            ));
+            wait_until(unit_b_at + raised_s * 1_000);
+            up_b
+        };
+        let back_by = std::env::var("TOD_REDEPLOY_BACK_BY").unwrap_or_default();
+        let archive = held.root().join("copy.tar");
+        if back_by == "tar" {
+            let line = format!("tar -C {} -cf {} .", copy.display(), archive.display());
+            say(format!(
+                "the copy archived by `tar -cf`: {:?}",
+                timed_line(&line)
+            ));
+        }
         let stop_b = now_ms();
         let ms = unit_b.stop();
         say(format!(
@@ -15811,13 +15909,22 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             say("no copy: the raised data moved aside; nothing laid".to_owned());
         } else {
             fs::rename(data(root), &retired).expect("data is moved away");
-            let line = format!("{by} {} {}", copy.display(), data(root).display());
+            let (c, d) = (shown_of(&copy), shown_of(&data(root)));
+            let line = match back_by.as_str() {
+                "tar" => format!("mkdir -m 700 {d} && tar -C {d} -xf {}", archive.display()),
+                "rsync" => format!("rsync -a {c}/ {d}/"),
+                "bytes" => format!("cp -a --reflink=never {c} {d}"),
+                _ => format!("{by} {c} {d}"),
+            };
             let laid_copy = timed_line(&line);
+            let synced = std::env::var_os("TOD_REDEPLOY_BACK_SYNC")
+                .map(|_| timed_line(&format!("sync -f {d}")));
             let same = sizes_under(&data(root)) == list;
             lifted(&entry);
             say(format!(
-                "data moved away; the copy laid by `{by}`: {laid_copy:?}; names and sizes equal the \
-                 copy's list: {same}; the entry taken away; layout {:?}",
+                "data moved away; the copy laid by `{line}`: {laid_copy:?}; a sync of the laid data \
+                 directory: {synced:?}; names and sizes equal the copy's list: {same}; the entry \
+                 taken away; layout {:?}",
                 layout()
             ));
         }
@@ -15861,6 +15968,12 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             owed.len(),
             from.elapsed().as_millis(),
             document_line(&side)
+        ));
+        wait_until(unit_c_at + 16_000);
+        say(format!(
+            "the check 16 s behind the unit's start on the way back: the health file {}; the unit {}",
+            health_of(root),
+            state_of(&unit_c.show())
         ));
         wait_until(unit_c_at + back_s * 1_000);
         halt.store(true, Ordering::SeqCst);
@@ -15959,6 +16072,11 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
         ("the check", unit_c_at + 16_000),
     ];
     stated_window_told(label, &looks, &on, &windows);
+    let ruled = [
+        ("the way forward", stop_a, unit_b_at + 16_000, stop_b),
+        ("the way back", stop_b, unit_c_at + 16_000, stop_c),
+    ];
+    ruled_window_told(label, &looks, &on, &ruled);
     let mut outside: BTreeMap<&str, usize> = BTreeMap::new();
     let mut sound_looks = 0_usize;
     for (look, on) in looks.iter().zip(&on) {
