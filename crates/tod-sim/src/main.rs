@@ -31,5 +31,7 @@ fn main() {
         }
     };
     let _ = out.flush();
+    #[cfg(feature = "twin")]
+    let status = tod_sim::twin::closing(status, tod_sim::cli::FAILED);
     std::process::exit(i32::from(status));
 }
