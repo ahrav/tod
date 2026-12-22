@@ -172,6 +172,12 @@ fn ask(
             handed.push(bytes.to_vec());
         }
         handed.push(format!("{reading:?}").into_bytes());
+        if let Reading::Reused(kept) = reading {
+            handed.push(kept.reference.as_str().as_bytes().to_vec());
+            if let Some(revision) = &kept.revision {
+                handed.push(revision.as_str().as_bytes().to_vec());
+            }
+        }
     }
     let reused = consulted.readings.iter().map(|reading| match reading {
         Reading::Reused(kept) => Some(kept.note),
@@ -500,7 +506,12 @@ fn bounds_of(window: Option<Window>) -> Bounds {
 }
 
 fn parse_bounds(from: &str, to: &str) -> Bounds {
-    (from != "-").then(|| (from.parse().unwrap(), to.parse().unwrap()))
+    if from == "-" {
+        assert_eq!(to, "-", "unwindowed bounds require two dashes");
+        None
+    } else {
+        Some((from.parse().unwrap(), to.parse().unwrap()))
+    }
 }
 
 fn meets(read: Bounds, part: Bounds) -> bool {
@@ -940,6 +951,14 @@ mod acceptance {
             ];
             let asked = asked.map(|(h, m, to_h, to_m)| Some((hm(h, m), hm(to_h, to_m))));
             assert_eq!(windows, asked, "the windows asked of telemetry");
+            let catalog = &shared.played[1].asked[0];
+            assert!(catalog.reused.iter().all(Option::is_some));
+            for term in [b"resolve".as_slice(), b"catalog@1"] {
+                assert!(
+                    catalog.handed.iter().any(|value| value == term),
+                    "the disclosure scan receives the reused field {term:?}"
+                );
+            }
             for outcome in [&fresh, &shared] {
                 for (index, played) in outcome.played.iter().enumerate() {
                     for asked in &played.asked {
@@ -1017,7 +1036,9 @@ mod acceptance {
                     .collect();
                 assert!(!kept.is_empty(), "{form:?}: the first task kept notes");
                 let names = |row: &Versioned| match row.record() {
-                    Record::Task(task) => task.id == first.task,
+                    Record::Task(task) => {
+                        task.id == first.task || task.parent_task == Some(first.task)
+                    }
                     Record::Event(event) => event.task == Some(first.task),
                     Record::Wait(wait) => wait.task == first.task,
                     Record::Operation(operation) => operation.task == first.task,
@@ -1025,6 +1046,12 @@ mod acceptance {
                     Record::Note(note) => kept.contains(&note.id),
                     _ => false,
                 };
+                let (mut child, version) = outcome.world.rig.task(fourth.task);
+                child.parent_task = Some(first.task);
+                assert!(
+                    names(&Versioned::new(Record::Task(child), version)),
+                    "a child task row names the first task"
+                );
                 let before: Vec<&Versioned> =
                     fourth.before.iter().filter(|row| names(row)).collect();
                 let after: Vec<&Versioned> = fourth.after.iter().filter(|row| names(row)).collect();
@@ -1079,6 +1106,12 @@ mod acceptance {
                     );
                 }
             }
+        }
+
+        #[test]
+        #[should_panic(expected = "unwindowed bounds require two dashes")]
+        fn unwindowed_statement_with_numeric_end_is_rejected() {
+            parse_bounds("-", "123");
         }
 
         #[test]
