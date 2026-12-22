@@ -1783,6 +1783,37 @@ fn binary(root: &Path, words: &[&str]) -> String {
     )
 }
 
+fn traced_status(root: &Path, scratch: &Path) -> String {
+    let trace = scratch.join(format!("status-{}.trace", now_ms()));
+    let mut command = Command::new("strace");
+    command.args(["-f", "-qq", "-e", "trace=open,openat,openat2", "-o"]);
+    command.arg(&trace).arg(env!("CARGO_BIN_EXE_tod"));
+    command.arg("status").arg(data(root));
+    let Ok(output) = command.stdin(Stdio::null()).output() else {
+        return "strace did not run".to_owned();
+    };
+    let shown = data(root).display().to_string();
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    let _ = fs::remove_file(&trace);
+    let named = |line: &&str| line.contains(&shown) || !line.contains(", \"/");
+    let under: Vec<String> = text
+        .lines()
+        .filter(named)
+        .map(|line| {
+            let call = line.split_once(' ').map_or(line, |(_, call)| call);
+            call.replace(&shown, "<data>")
+        })
+        .collect();
+    let err = String::from_utf8_lossy(&output.stderr).replace(&shown, "<data>");
+    format!(
+        "code={:?} err={:?}; {} opens in all; those under the data directory or by a relative name: \
+         {under:#?}",
+        output.status.code(),
+        err.lines().collect::<Vec<_>>(),
+        text.lines().count()
+    )
+}
+
 fn open_tasks(root: &Path) -> Vec<(String, String)> {
     let opened = stores::open_on(&data(root), tod::load::host_clock()).expect("the stores open");
     let tasks = support::tasks(&opened.records);
@@ -3291,7 +3322,13 @@ fn word_said(data: &Path, stop_at: Option<&str>) -> (Option<i32>, Vec<String>, V
 fn names_under(dir: &Path) -> Vec<String> {
     let listed = fs::read_dir(dir).expect("the directory lists");
     let mut names: Vec<String> = listed
-        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     names.sort();
     names
@@ -3306,7 +3343,10 @@ struct WordRoot {
 
 impl WordRoot {
     fn copied(name: &str, from: &Path) -> Self {
-        let (case, held) = (Case::new(&format!("{name}-root")), Case::new(&format!("{name}-side")));
+        let (case, held) = (
+            Case::new(&format!("{name}-root")),
+            Case::new(&format!("{name}-side")),
+        );
         let mut side = Side::new(held.root(), case.root());
         side.port = free_port();
         let by_reference = format!(
@@ -3314,7 +3354,10 @@ impl WordRoot {
             from.display(),
             case.root().display()
         );
-        assert!(shell(&by_reference), "{name}: the root is copied by reference");
+        assert!(
+            shell(&by_reference),
+            "{name}: the root is copied by reference"
+        );
         let settings = [
             "Restart=always",
             "RestartSec=5s",
@@ -3325,7 +3368,10 @@ impl WordRoot {
             case,
             held,
             side,
-            settings: settings.iter().map(|setting| (*setting).to_owned()).collect(),
+            settings: settings
+                .iter()
+                .map(|setting| (*setting).to_owned())
+                .collect(),
         }
     }
 
@@ -3353,7 +3399,11 @@ impl WordRoot {
             state_of(&unit.show()),
             health_of(self.root()),
             if came { self.spool_line() } else { Vec::new() },
-            if came { document_line(&self.side) } else { "none".to_owned() }
+            if came {
+                document_line(&self.side)
+            } else {
+                "none".to_owned()
+            }
         );
         (unit, came)
     }
@@ -3413,7 +3463,10 @@ fn word_row(kept: &Path, row: &str) {
     match row {
         "drained" | "twice" => {
             all.extend(at.to_its_end(&label));
-            binary_at(&d, &format!("{label}: the binary's status ahead of the word"));
+            binary_at(
+                &d,
+                &format!("{label}: the binary's status ahead of the word"),
+            );
             spool_told(root, &format!("{label}: ahead of the word"));
             let said = word_said(&d, None);
             at.told(&label, &said);
@@ -3436,17 +3489,29 @@ fn word_row(kept: &Path, row: &str) {
                 all.push(id);
             }
             drop(spool);
-            let ahead = spool_told(root, &format!("{label}: three deliveries appended by the library"));
+            let ahead = spool_told(
+                root,
+                &format!("{label}: three deliveries appended by the library"),
+            );
             let said = word_said(&d, None);
             at.told(&label, &said);
             let behind = spool_told(root, &format!("{label}: behind the refused word"));
-            assert_eq!(said.0, Some(1), "{label}: the word on a root with deliveries unread");
-            assert_eq!(ahead, behind, "{label}: a refused word leaves the spool as it stood");
+            assert_eq!(
+                said.0,
+                Some(1),
+                "{label}: the word on a root with deliveries unread"
+            );
+            assert_eq!(
+                ahead, behind,
+                "{label}: a refused word leaves the spool as it stood"
+            );
             let (unit, came) = at.up(&label, "word-drain");
             let rested = came && rests(&at.side, Duration::from_secs(60));
             let took = unit.stop();
             drop(unit);
-            println!("{label}: the unit took the deliveries in: rested={rested}; its stop {took} ms");
+            println!(
+                "{label}: the unit took the deliveries in: rested={rested}; its stop {took} ms"
+            );
             let said = word_said(&d, None);
             at.told(&format!("{label}: behind the drain"), &said);
             assert_eq!(said.0, Some(0), "{label}: the word on the drained root");
@@ -3457,20 +3522,35 @@ fn word_row(kept: &Path, row: &str) {
             let ahead = names_under(&d);
             let said = word_said(&d, None);
             at.told(&format!("{label}: beside the running service"), &said);
-            assert_eq!(said.0, Some(3), "{label}: the word beside a running service");
-            assert_eq!(ahead, names_under(&d), "{label}: the held word changes no name");
+            assert_eq!(
+                said.0,
+                Some(3),
+                "{label}: the word beside a running service"
+            );
+            assert_eq!(
+                ahead,
+                names_under(&d),
+                "{label}: the held word changes no name"
+            );
             let (ids, answers) = at.posts(&format!("{label}-end"), 14);
             all.extend(ids);
             let rested = rests(&at.side, Duration::from_secs(60));
             let said = word_said(&d, None);
-            at.told(&format!("{label}: beside the service at its range's end"), &said);
+            at.told(
+                &format!("{label}: beside the service at its range's end"),
+                &said,
+            );
             println!(
                 "{label}: 14 posts answered {answers:?}; at rest {rested}; the spool line {:?}; the \
                  document: {}",
                 at.spool_line(),
                 document_line(&at.side)
             );
-            assert_eq!(said.0, Some(3), "{label}: the word beside a service at its end");
+            assert_eq!(
+                said.0,
+                Some(3),
+                "{label}: the word beside a service at its end"
+            );
             let took = unit.stop();
             drop(unit);
             let said = word_said(&d, None);
@@ -3514,7 +3594,8 @@ fn word_kills(kept: &Path) {
     let base = WordRoot::copied("word-kill-base", kept);
     let ids = base.to_its_end(label);
     let points = std::env::var("TOD_WORD_KILL_AT");
-    let points = points.unwrap_or_else(|_| "leased,judged,made,closed,exchanged,retired".to_owned());
+    let points =
+        points.unwrap_or_else(|_| "leased,judged,made,closed,exchanged,retired".to_owned());
     let delays = std::env::var("TOD_WORD_KILL_MS").unwrap_or_default();
     let delays = delays.split(',').filter_map(|ms| ms.parse::<u64>().ok());
     let aims = points.split(',').map(|point| (Some(point.to_owned()), 0));
@@ -3533,15 +3614,25 @@ fn word_kills(kept: &Path) {
                 let mut child = command.spawn().expect("the built binary runs");
                 std::thread::sleep(Duration::from_millis(*ms));
                 let _ = child.kill();
-                format!("{:?}", child.wait().map(|status| (status.code(), status.signal())))
+                format!(
+                    "{:?}",
+                    child.wait().map(|status| (status.code(), status.signal()))
+                )
             }
         };
         let names = names_under(&d);
-        binary_at(&d, &format!("{label}: {aim}: the binary's status behind the killed word"));
+        binary_at(
+            &d,
+            &format!("{label}: {aim}: the binary's status behind the killed word"),
+        );
         let (unit, came) = at.up(&format!("{label}: {aim}"), "word-killed");
         let (taken, answers) = at.posts(&format!("{label}-{nth}"), 2);
         let rested = came && rests(&at.side, Duration::from_secs(30));
-        let document = if came { document_line(&at.side) } else { "none".to_owned() };
+        let document = if came {
+            document_line(&at.side)
+        } else {
+            "none".to_owned()
+        };
         let took = unit.stop();
         drop(unit);
         let stands = match (came, taken.len()) {
@@ -3552,7 +3643,10 @@ fn word_kills(kept: &Path) {
         };
         *tally.entry(stands.to_owned()).or_default() += 1;
         let again = word_said(&d, None);
-        let (unit, came_again) = at.up(&format!("{label}: {aim}: behind the word said again"), "word-mended");
+        let (unit, came_again) = at.up(
+            &format!("{label}: {aim}: behind the word said again"),
+            "word-mended",
+        );
         let (more, more_answers) = at.posts(&format!("{label}-{nth}-more"), 2);
         let rested_again = came_again && rests(&at.side, Duration::from_secs(30));
         let document_again = document_line(&at.side);
@@ -3573,7 +3667,11 @@ fn word_kills(kept: &Path) {
         if nth == 0 || std::env::var_os("TOD_WORD_KILL_ROWS").is_some() {
             let all: Vec<String> = ids.iter().chain(&taken).chain(&more).cloned().collect();
             let rows = rows(root, &all);
-            println!("{label}: aim={aim}: the {} keys: rows {}", all.len(), rows.line());
+            println!(
+                "{label}: aim={aim}: the {} keys: rows {}",
+                all.len(),
+                rows.line()
+            );
             assert!(
                 rows.faults.iter().all(|count| *count == 0) && rows.events >= all.len(),
                 "{label}: the rows: {}",
@@ -16891,6 +16989,28 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         }
         let at_a_pass = std::env::var_os("TOD_LIVES_KILL_AT_PASS").is_some();
         let no_tail = std::env::var_os("TOD_LIVES_NO_TAIL").is_some();
+        let one_left = std::env::var_os("TOD_LIVES_ONE_LEFT").is_some_and(|life| life == tag);
+        if one_left && !ids.is_empty() {
+            let main = data(root).join("records/store.db");
+            let (mut met, from) = (None, Instant::now());
+            let limit = Duration::from_secs(knob("TOD_LIVES_ONE_LEFT_LIMIT_S", 240));
+            for nth in 0..60_000_usize {
+                let pair = pair_plain(&main, &data(root));
+                if pair.tail_frames == 1 || from.elapsed() > limit {
+                    met = (pair.tail_frames == 1).then(|| pair.line());
+                    break;
+                }
+                let answered = side.call(&post("/v1/intake", &event(&ids[nth % ids.len()])));
+                repeated += u64::from(matches!(answered, Ok((202, _))));
+                let taken_in = before + count + repeated;
+                let _ = comes_inside(Duration::from_secs(10), || rests_at(taken_in));
+            }
+            println!(
+                "{label}: a: the life {tag}: repeats went on to {repeated}, {} ms, until the record \
+                 store's log held one left-over frame: {met:?}",
+                from.elapsed().as_millis()
+            );
+        }
         if tag == "third-life" && kill && at_a_pass && !ids.is_empty() {
             let main = data(root).join("records/store.db");
             let mut met = None;
@@ -17150,6 +17270,12 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             let reads = told_under(&data(root)).0;
             format!("{said}; the reads behind it: {reads}")
         });
+        if std::env::var_os("TOD_LIVES_TRACE").is_some() {
+            println!(
+                "{label}: row {nth}: a traced status on the laid root: {}",
+                traced_status(root, held.root())
+            );
+        }
         let Up {
             came,
             told: start,

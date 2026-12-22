@@ -5,9 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-use tod_core::records::{
-    CompartmentId, ContentHash, Note, NoteId, ScopeId, SubjectId, Timestamp,
-};
+use tod_core::records::{CompartmentId, ContentHash, Note, NoteId, ScopeId, SubjectId, Timestamp};
 use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
 /// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
@@ -350,15 +348,13 @@ fn row_of(file: &File, root: u32, id: i64, size: usize) -> Found {
     Found::Unread
 }
 
+type Newest = BTreeMap<i64, (i64, Vec<u8>, i64)>;
+
 /// `newest_rows` scans the WAL page images at `last` and retains `(kind, key, version)` from the first matching
 /// cell with the highest version for each rowid. `twice` counts every matching cell after the first for each
 /// rowid.
-fn newest_rows(
-    log: &[u8],
-    last: &BTreeMap<u32, usize>,
-    size: usize,
-) -> Option<(BTreeMap<i64, (i64, Vec<u8>, i64)>, u64)> {
-    let mut newest: BTreeMap<i64, (i64, Vec<u8>, i64)> = BTreeMap::new();
+fn newest_rows(log: &[u8], last: &BTreeMap<u32, usize>, size: usize) -> Option<(Newest, u64)> {
+    let mut newest = Newest::new();
     let mut twice = 0;
     for (number, at) in last {
         let image = log.get(*at..*at + size)?;
@@ -533,7 +529,6 @@ pub(super) fn committed(log: &[u8], page: u64) -> (Vec<(u32, usize)>, u64, u64) 
     }
     (order, commits, last_pages)
 }
-
 
 /// `own` supplies the base database for the WAL at `main`. `by_engine` answers `[read, ahead, changed, odd,
 /// behind]` for the rows in the leaf images of that WAL, or of its first commit, compared with `main` alone.
@@ -718,7 +713,8 @@ fn page_size(main: &Path) -> u64 {
 #[test]
 fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
     let seeds = super::knob("TOD_JUDGE_SEEDS", 12);
-    let under = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("row-read-{}", std::process::id()));
+    let under =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("row-read-{}", std::process::id()));
     fs::create_dir_all(&under).expect("the case's directory");
     let pairs = [
         ("a", "a"),
@@ -734,7 +730,8 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
         ("a", "d"),
         ("a", "e"),
     ];
-    let (mut compared, mut unjudged, mut ahead_pairs, mut differing) = (0_u64, 0_u64, 0_u64, Vec::new());
+    let (mut compared, mut unjudged, mut ahead_pairs, mut differing) =
+        (0_u64, 0_u64, 0_u64, Vec::new());
     let (mut laid_differs, mut laid_ended, mut twice_pairs) = (0_u64, 0_u64, 0_u64);
     for seed in 1..=seeds {
         let mut draw = Draw(seed);
@@ -788,7 +785,10 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
                  as laid={:?}; cells of a rowid behind its first: {:?}",
                 counts(&step_reader),
                 counts(&step_laid),
-                whole.iter().chain(&first).find_map(|told| told.clone().err()),
+                whole
+                    .iter()
+                    .chain(&first)
+                    .find_map(|told| told.clone().err()),
                 step_reader.as_ref().and_then(|step| step.ended.clone()),
                 step_laid.as_ref().and_then(|step| step.ended.clone()),
                 step_reader.as_ref().map(|step| step.twice),
@@ -819,7 +819,10 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
             }
             if main_of == log_of {
                 let sound = by_reader.is_some_and(|(_, ahead)| ahead == 0);
-                assert!(sound, "seed {seed}: a sound pair {main_of} holds no row ahead");
+                assert!(
+                    sound,
+                    "seed {seed}: a sound pair {main_of} holds no row ahead"
+                );
             }
         }
     }
@@ -829,6 +832,9 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
          pairs whose first commit holds a rowid in two cells={twice_pairs}; differing={differing:?}"
     );
     fs::remove_dir_all(&under).expect("the case's directory is removed");
-    assert!(differing.is_empty(), "the reader and the engine differ: {differing:?}");
+    assert!(
+        differing.is_empty(),
+        "the reader and the engine differ: {differing:?}"
+    );
     assert!(ahead_pairs > 0, "no seeded pair holds a row ahead");
 }
