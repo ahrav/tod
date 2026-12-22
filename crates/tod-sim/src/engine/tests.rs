@@ -1510,22 +1510,49 @@ fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
 #[test]
 fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
     use tod_core::ports::record_store::TRANSACTION_BOUND;
+    use tod_core::records::Key;
+    use tod_core::verbs::Step;
 
     use crate::ports::{Stage, Window};
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    let mut ends = vec![StepEnd::Park, StepEnd::Continue];
+    let mut calls = 0;
     let role = holder(move |ctx, _, lease| {
+        calls += 1;
+        if calls == 1 {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(asked.map(|_| ())));
+        }
+        if calls == 3 {
+            let request = wait_request(ctx);
+            let verb = Verb::RegisterWait(request.correlation_id);
+            let stored = ctx.call(verb, Some(&lease), |kernel| {
+                kernel.register_wait(&lease, request)
+            });
+            return Some(taken(stored.map(|_| ())));
+        }
+        if calls > 4 {
+            return None;
+        }
         let verb = Verb::CommitStep {
-            then: ends.pop()?,
+            then: StepEnd::Park,
             handled: Vec::new(),
             waits: Vec::new(),
             destinations: vec![to(0); TRANSACTION_BOUND - 1],
         };
-        let answer = ctx.call(verb, Some(&lease), |_| {
-            Err::<(), _>(KernelError::Unavailable)
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(verb, Some(&lease), |kernel| {
+            if calls == 4 {
+                let park = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
+                kernel.commit_step(&lease, park).expect("the park");
+                store.get(&Key::Task(lease.task)).expect("a read");
+            }
+            Ok(())
         });
-        hold(&sink, "the windows").push(ctx.window(Stage::Cut));
+        let windows = [Stage::Cut, Stage::Size].map(|stage| ctx.window(stage));
+        hold(&sink, "the windows").push(windows);
         Some(taken(answer))
     });
     let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
@@ -1533,7 +1560,9 @@ fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
     let report = run(scenario, CASE, 0, Oracle::On);
     let text = report.failure_text().unwrap_or_default();
     let window = |passed, refused| Some(Window { passed, refused });
-    let expected = [window(false, true), window(true, false)];
+    let unwitnessed = [window(true, false); 2];
+    let parked = [window(false, true), window(true, true)];
+    let expected = [unwitnessed, parked];
     assert_eq!(*hold(&seen, "the windows"), expected, "{text}");
 }
 

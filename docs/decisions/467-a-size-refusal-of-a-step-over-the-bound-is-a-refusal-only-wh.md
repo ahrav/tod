@@ -37,10 +37,11 @@ that entry, and builds the `Reading` once. `Engine::window(slot, Stage::Cut)` an
 The refusal rests on rows that the kernel reads a second time and finds as they were. While the lease stands, the
 ground of a step that the role sends never turns from failing to holding inside the call: a task that stopped running
 runs again under a new token alone, a new wait of the task needs the lease, a settled wait does not open again, and
-the pending completions of an absent wait only grow. So a ground that holds at those second reads held at the last
-new reading, which lies at or ahead of them, and the judge asks it there. The third answer has a reason of its own:
-behind a size refusal the kernel reads the lease's task row once more, so that a lost lease answers by the fence. The
-refusal did not rest on that last read, and where the row moved ahead of it the read is a new one.
+the pending completions of an absent wait only grow. So a ground that holds as the kernel makes those second reads
+held at the last new reading, which is one of them or lies ahead of them, and the judge asks it there. The third
+answer has a reason of its own: behind a size refusal the kernel reads the lease's task row once more, so that a lost
+lease answers by the fence. The refusal did not rest on that last read, and where the row moved ahead of it the read
+is a new one.
 
 **The role form.** `TaskPlan` gains `bulk`, false from `TaskPlan::new` and in every other listed case.
 `plan_tasks::BULK` is `TRANSACTION_BOUND - 1`, 63, and `bulk_request(n)` is an intent of kind `bulk<n>` to the first
