@@ -241,6 +241,7 @@ static AIMED: AtomicUsize = AtomicUsize::new(0);
 static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 static REFUSED_AT: AtomicUsize = AtomicUsize::new(0);
+static LOSE_SEEN: AtomicUsize = AtomicUsize::new(0);
 
 fn number_of(name: &str) -> usize {
     let text = std::env::var(name).unwrap_or_default();
@@ -443,11 +444,14 @@ impl Config {
     /// 512-byte sectors of whole blocks that differ, the sectors that differ at bytes 8 to 23 of frames alone,
     /// and a list. The list names, for each of the first eight blocks of the ninth field, its offset, the frame
     /// whose bytes 8 to 23 differ, that frame's page number and commit mark, and the count of commit frames
-    /// from that frame to the last frame.
-    fn places(&self, fid: u64, fd: c_int, ranges: &str, length: u64) {
+    /// from that frame to the last frame. The count stops at the first frame whose salts differ from the log
+    /// header's salts.
+    /// `SYNCFAULT_LOSE` holds a name suffix, `nth` and `least`, separated by spaces. `places` considers listed
+    /// blocks with a commit-frame count of at least `least` in files whose names end in the configured suffix.
+    fn places(&self, fid: u64, fd: c_int, ranges: &str, length: u64) -> Option<(u64, Vec<u8>)> {
         let name = descriptor_name(fd);
         if std::env::var_os("SYNCFAULT_PLACES").is_none() || !name.ends_with("-wal") {
-            return;
+            return None;
         }
         let live = |buffer: &mut [u8], at: u64| {
             let mut have = 0;
@@ -461,14 +465,14 @@ impl Config {
         };
         let mut head = [0_u8; 32];
         if live(&mut head, 0) != head.len() {
-            return;
+            return None;
         }
         let word = |bytes: &[u8], at: usize| {
             u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
         let frame = u64::from(word(&head, 8)) + 24;
         if frame == 24 {
-            return;
+            return None;
         }
         let copy = fs::File::open(self.shadow.join(format!("data/{fid}"))).ok();
         let durable = |buffer: &mut [u8], at: u64| {
@@ -495,7 +499,7 @@ impl Config {
             }
         }
         if covered.is_empty() {
-            return;
+            return None;
         }
         let frame_of = |at: u64| at.saturating_sub(32) / frame + 1;
         let words = |at: u64| at >= 32 && (8..24).contains(&((at - 32) % frame));
@@ -503,6 +507,13 @@ impl Config {
         let (mut changed, mut whole, mut equal) = (0_u64, 0_u64, 0_u64);
         let (mut sectors, mut sectors_equal) = (0_u64, 0_u64);
         let mut found = String::new();
+        let lose = std::env::var("SYNCFAULT_LOSE").ok();
+        let mut lose = lose.as_deref().unwrap_or_default().split(' ');
+        let suffix = lose.next().filter(|suffix| !suffix.is_empty());
+        let mut number = || lose.next().and_then(|text| text.parse::<u64>().ok());
+        let (nth, least) = (number().unwrap_or(1), number().unwrap_or(1));
+        let aimed = suffix.is_some_and(|suffix| name.ends_with(suffix));
+        let mut kept = None;
         let size = usize::try_from(BLOCK).unwrap_or(4096);
         let (mut new, mut old) = (vec![0_u8; size], vec![0_u8; size]);
         for block in &covered {
@@ -532,10 +543,15 @@ impl Config {
                 equal += 1;
                 if equal <= 8 {
                     let number = frame_of(at);
-                    let mut mark = [0_u8; 8];
+                    let mut mark = [0_u8; 16];
                     let (mut commits, mut own) = (0_u64, (0, 0));
                     for one in number..=last {
-                        if live(&mut mark, 32 + (one - 1) * frame) == mark.len() {
+                        if live(&mut mark, 32 + (one - 1) * frame) != mark.len()
+                            || mark[8..] != head[16..24]
+                        {
+                            break;
+                        }
+                        {
                             commits += u64::from(word(&mark, 4) != 0);
                             if one == number {
                                 own = (word(&mark, 0), word(&mark, 4));
@@ -543,6 +559,16 @@ impl Config {
                         }
                     }
                     found.push_str(&format!(" {from}:{number}:{}:{}:{commits}", own.0, own.1));
+                    let once = self.shadow.join("lost.log");
+                    if aimed && commits >= least && kept.is_none() && !once.exists() {
+                        let seen = LOSE_SEEN.fetch_add(1, Ordering::SeqCst) + 1;
+                        if u64::try_from(seen).is_ok_and(|seen| seen == nth) {
+                            kept = Some((from, old.clone()));
+                            let event = EVENTS.load(Ordering::SeqCst);
+                            let line = format!("{event}\t{name}\t{from}\t{number}\t{commits}\n");
+                            self.append("lost.log", &line);
+                        }
+                    }
                 }
             }
         }
@@ -555,6 +581,7 @@ impl Config {
                 found.trim_start()
             ),
         );
+        kept
     }
 
     fn flush(&self, fid: u64, fd: c_int) {
@@ -565,7 +592,7 @@ impl Config {
         let length = fs::metadata(format!("/proc/self/fd/{fd}"))
             .unwrap_or_else(fatal("read the live length"))
             .len();
-        self.places(fid, fd, &ranges, length);
+        let kept = self.places(fid, fd, &ranges, length);
         let copy = OpenOptions::new()
             .read(true)
             .write(true)
@@ -612,6 +639,10 @@ impl Config {
                     .unwrap_or_else(fatal("write the durable copy"));
                 at += got as u64;
             }
+        }
+        if let Some((at, earlier)) = kept {
+            copy.write_all_at(&earlier, at)
+                .unwrap_or_else(fatal("keep a block of the durable copy"));
         }
         let stood = copy.metadata().map(|found| found.len()).ok();
         if stood != Some(length) {
