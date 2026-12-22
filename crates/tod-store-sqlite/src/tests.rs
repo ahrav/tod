@@ -9751,7 +9751,7 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read() {
+        fn a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_ahead_written_back() {
             let dir = closed_store("dropped-behind");
             let writer = writer(&dir);
             for draw in 2..=5 {
@@ -9784,8 +9784,8 @@ mod directory_sync {
             match started.expect("the stop ran").zip(ended) {
                 Some((started, ended)) => assert_eq!(
                     ended.checked_sub(started),
-                    Some(3_934_632),
-                    "the step wrote back the admitted range"
+                    Some(3_139_472),
+                    "the step wrote back the header and the three whole pieces ahead of the drop"
                 ),
                 None => assert!(no_proc_io(), "a reading of the bytes written failed"),
             }
