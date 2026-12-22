@@ -9441,14 +9441,18 @@ fn tried_within(root: &Path, side: &Side, limit_ms: u128) -> Tried {
     let (lines, said) = (side.lines(), side.text("err").len());
     let from = Instant::now();
     let mut process = plain(root, side);
-    if let Some(dir) = std::env::var_os("TOD_START_TRACE").filter(|_| START_TRACED.load(Ordering::SeqCst))
+    if let Some(dir) =
+        std::env::var_os("TOD_START_TRACE").filter(|_| START_TRACED.load(Ordering::SeqCst))
     {
         let _ = fs::create_dir_all(&dir);
         let to = Path::new(&dir).join(format!("start-{}.strace", now_ms()));
         let mut trace = Command::new("strace");
         trace.args(["-f", "-ttt", "-T", "-o"]).arg(to);
         trace.arg("-p").arg(process.id().to_string());
-        trace.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        trace
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let _ = trace.spawn();
     }
     let (mut up, mut end) = (None, None);
@@ -15164,6 +15168,13 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         laid(&entry, "file");
         fs::rename(data(root), &retired).expect("data is moved away");
         let laying: Vec<bool> = lines.iter().map(|line| shell(line)).collect();
+        if std::env::var_os("TOD_LIVES_DROP_INDEX").is_some() {
+            let index = data(root).join("records/store.db-shm");
+            println!(
+                "{label}: row {nth}: the record store's index file removed behind the laying: {:?}",
+                fs::remove_file(&index).is_ok()
+            );
+        }
         let (brief, told) = told_under(&data(root));
         lifted(&entry);
         let word_first = std::env::var_os("TOD_LIVES_STATUS_FIRST").map(|_| {
