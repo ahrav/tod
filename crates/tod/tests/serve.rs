@@ -4715,15 +4715,11 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         case.finish();
     }
 
-    #[test]
-    fn a_pass_that_ends_midway_is_followed_by_no_wait_and_the_paused_step_behind_it_by_one() {
-        use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+    fn half_leases(case: &Case, clock: &StoreClock) -> tod_store_sqlite::SqliteStore {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
         use tod_core::records::{CompartmentId, Serves, Task, TaskId, Timestamp};
 
-        let case = Case::new("serve-pause-behind-midway");
-        let (layout, clock) = (case.layout(), StoreClock::at(START));
-        assert_eq!(start(&case), 0);
-        let records = support::open_records(&layout, &clock);
+        let records = support::open_records(&case.layout(), clock);
         let scope = support::registered(&records);
         let at = Timestamp::from_millis(START);
         let page = (0..64).fold(Transaction::new(), |page, draw| {
@@ -4733,6 +4729,17 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             page.put(Record::Task(half), Expect::Absent)
         });
         records.commit(page).expect("64 tasks with half a lease");
+        records
+    }
+
+    #[test]
+    fn a_pass_that_ends_midway_is_followed_by_no_wait_and_the_paused_step_behind_it_by_one() {
+        use tod_core::ports::record_store::{RecordKind, RecordStore};
+
+        let case = Case::new("serve-pause-behind-midway");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        assert_eq!(start(&case), 0);
+        let records = half_leases(&case, &clock);
         let rows = || records.scan(RecordKind::Task).expect("a scan");
         let stored = rows();
         assert_eq!(stored.len(), tod::serve::run::PAGE.get());
@@ -4758,6 +4765,42 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         );
         assert_eq!(rows(), stored, "each task stands at its stored version");
         drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_pass_that_ends_midway_is_followed_by_no_wait_and_the_unread_step_behind_it_by_one() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::{Budget, Cost, Scope, Timestamp};
+
+        let case = Case::new("serve-unread-behind-midway");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        assert_eq!(start(&case), 0);
+        drop(half_leases(&case, &clock));
+
+        let log = Log::default();
+        let (logged, at) = (log.stops(), clock.clone());
+        let stops = support::stops(move |stop| {
+            logged(stop);
+            if matches!(stop, Stop::Stepped(Stepped::Passed(_))) {
+                let mut row = Scope::store(Timestamp::from_millis(START));
+                row.budget = Budget::capped_at(Cost::from_billionths(1));
+                let misshapen = Transaction::new().put(Record::Scope(row), Expect::Absent);
+                let records = support::open_records(&layout, &at);
+                records.commit(misshapen).expect("a misshapen store row");
+            }
+        });
+        let host = support::host(&clock, log.wait(|_| Woke::Done), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        let seen = log.seen();
+        assert!(
+            matches!(&seen[..], [
+                Seen::Stepped(Stepped::Passed(pass)),
+                Seen::Stepped(Stepped::Unread),
+                Seen::Waited(period),
+            ] if pass.did == PassKind::Idle && *period == IDLE),
+            "{seen:?}"
+        );
         case.finish();
     }
 }
