@@ -9212,6 +9212,100 @@ mod directory_sync {
                         "{leg}: each byte written is the log's, with each frame's salts and stored sum laid"
                     );
                 }
+                let halves = |bytes: &[u8]| Halves {
+                    bytes: bytes.to_vec(),
+                    changed: None,
+                    served: Cell::new(0),
+                    rest: Cell::new(false),
+                    writes: RefCell::default(),
+                    written: RefCell::default(),
+                };
+                let file = halves(&read);
+                let short = crate::write_prefix(&file, end, FRAME as u64, &salts, &sums[..2]);
+                assert_eq!(
+                    (short.ok(), file.writes.take()),
+                    (Some(false), vec![(0, 983_040), (983_040, 1_048_576)]),
+                    "two sums for three pieces, big-endian sums: {big}"
+                );
+                let other = crate::write_prefix(&file, end, FRAME as u64, &[9; 8], &sums);
+                assert_eq!(
+                    (other.ok(), file.writes.take()),
+                    (Some(false), vec![]),
+                    "salts other than the header's, big-endian sums: {big}"
+                );
+                let whole = 32 + 508 * FRAME;
+                let file = halves(&read[..whole]);
+                let judged = crate::rewrite_prefix(&file, whole as u64, FRAME as u64, &salts);
+                assert_eq!(
+                    judged.ok(),
+                    Some(Some(sums[..2].to_vec())),
+                    "the sums of two whole pieces, big-endian sums: {big}"
+                );
+                let wrote =
+                    crate::write_prefix(&file, whole as u64, FRAME as u64, &salts, &sums[..2]);
+                assert_eq!(
+                    (wrote.ok(), file.writes.take()),
+                    (Some(true), vec![(0, 983_040), (983_040, 1_109_952)]),
+                    "the writes of two whole pieces, big-endian sums: {big}"
+                );
+                assert!(
+                    file.written.take() == laid[..whole],
+                    "two whole pieces, big-endian sums: {big}: the bytes written are the laid log"
+                );
+            }
+        }
+
+        #[test]
+        fn a_failed_read_of_the_second_pass_ends_it_with_the_system_s_error() {
+            use std::cell::Cell;
+
+            struct SecondRead {
+                fails: u64,
+                reads: Cell<u32>,
+                written: Cell<u64>,
+            }
+            impl FileExt for SecondRead {
+                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    let armed = at == self.fails;
+                    self.reads.set(self.reads.get() + u32::from(armed));
+                    if armed && self.reads.get() == 2 {
+                        return Err(std::io::Error::from_raw_os_error(5));
+                    }
+                    bytes.fill(0);
+                    Ok(bytes.len())
+                }
+
+                fn write_at(&self, bytes: &[u8], _: u64) -> std::io::Result<usize> {
+                    self.written.set(self.written.get() + bytes.len() as u64);
+                    Ok(bytes.len())
+                }
+            }
+            let frame = 4_096 + 24;
+            let end = 32 + 600 * frame;
+            for (fails, written) in [(0, 0), (32, 0), (32 + 254 * frame, 983_040)] {
+                let file = SecondRead {
+                    fails,
+                    reads: Cell::new(0),
+                    written: Cell::new(0),
+                };
+                let sums = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+                let sums = sums.expect("the first pass reads").expect("a whole header");
+                assert_eq!(
+                    (file.reads.get(), file.written.get()),
+                    (1, 0),
+                    "the first pass's reads at {fails} and its bytes written"
+                );
+                let answer = crate::write_prefix(&file, end, frame, &[0; 8], &sums);
+                assert_eq!(
+                    answer.map_err(|error| error.raw_os_error()),
+                    Err(Some(5)),
+                    "the second read at {fails} fails"
+                );
+                assert_eq!(
+                    (file.reads.get(), file.written.get()),
+                    (2, written),
+                    "the reads at {fails} and the bytes written ahead of the failure"
+                );
             }
         }
 

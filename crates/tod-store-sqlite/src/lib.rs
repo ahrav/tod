@@ -111,8 +111,9 @@ const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
-/// Cache pages of 4,096, 16,384 and 65,536 bytes each divide `BLOCK`, so a write that ends at a multiple of `BLOCK`
-/// preserves the dirty state of each page in the next block.
+/// A write that ends at a multiple of `BLOCK` preserves the dirty state of bytes beyond the write's end if the kernel
+/// marks and writes back in units that divide `BLOCK`. If the kernel writes back a dirty folio larger than `BLOCK`
+/// whole, the write can send bytes beyond its end to the device.
 const BLOCK: usize = 1 << 16;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
@@ -1246,10 +1247,10 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     }
     let salts = &header[32..40];
     let read = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
-    let Some(sums) = read.filter(|sums| sums.last() == Some(&[word(24), word(28)])) else {
-        return Err(REFUSED);
-    };
-    if !write_prefix(log, end, frame, salts, &sums).map_err(OpenError::io(SYNC_LOG))? {
+    let judged = read.filter(|sums| sums.last() == Some(&[word(24), word(28)]));
+    let write = |sums: Vec<_>| write_prefix(log, end, frame, salts, &sums);
+    let written = judged.map(write).transpose();
+    if written.map_err(OpenError::io(SYNC_LOG))? != Some(true) {
         return Err(REFUSED);
     }
     sync(log).map_err(OpenError::io(SYNC_LOG))
@@ -1305,9 +1306,11 @@ fn rewrite_prefix(
     Ok(Some(sums))
 }
 
-/// `write_prefix` reads each piece again, lays `salts` at bytes 8 to 15 and the running checksum at bytes 16 to 23 of
-/// each frame, and returns `Ok(false)` before writing a piece whose checksum differs from its entry in `sums`. Every
-/// write starts at a multiple of `BLOCK`, and every write but the last ends at one.
+/// `write_prefix` reads the log header again and returns `Ok(false)` before its first write if `header[16..24]` differs
+/// from `*salts` or `whole_header` refuses `header`. It reads each piece again, lays `salts` at bytes 8 to 15 and the
+/// running checksum at bytes 16 to 23 of each frame, and returns `Ok(false)` before writing a piece whose checksum
+/// differs from its entry in `sums`. If the write loop finishes with `at != end`, `write_prefix` returns `Ok(false)`.
+/// Every write starts at a multiple of `BLOCK`, and every write but the last ends at one.
 fn write_prefix(
     log: &impl FileExt,
     end: u64,

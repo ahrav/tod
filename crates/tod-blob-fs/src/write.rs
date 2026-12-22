@@ -59,8 +59,9 @@ pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Res
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
-/// Cache pages of 4,096, 16,384 and 65,536 bytes each divide `BLOCK`, so a write that ends at a multiple of `BLOCK`
-/// preserves the dirty state of each page in the next block.
+/// A write that ends at a multiple of `BLOCK` preserves the dirty state of bytes beyond the write's end if the kernel
+/// marks and writes back in units that divide `BLOCK`. If the kernel writes back a dirty folio larger than `BLOCK`
+/// whole, the write can send bytes beyond its end to the device.
 const BLOCK: usize = 1 << 16;
 
 impl FsBlobStore {
@@ -508,6 +509,9 @@ pub(crate) fn write_prefix(
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<(), Failure> {
     let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
+    if head[16..24] != *salts || !whole_header(head) {
+        return Err(refused());
+    }
     let big = head[3] & 1 == 1;
     let start = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;

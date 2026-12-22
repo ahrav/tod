@@ -87,8 +87,9 @@ const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
 const LOG_SYNC: &str = "sync the spool's log";
 const COMPARE: &str = "compare the log with the engine's index";
-/// Cache pages of 4,096, 16,384 and 65,536 bytes each divide `BLOCK`, so a write that ends at a multiple of `BLOCK`
-/// preserves the dirty state of each page in the next block.
+/// A write that ends at a multiple of `BLOCK` preserves the dirty state of bytes beyond the write's end if the kernel
+/// marks and writes back in units that divide `BLOCK`. If the kernel writes back a dirty folio larger than `BLOCK`
+/// whole, the write can send bytes beyond its end to the device.
 const BLOCK: usize = 1 << 16;
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
@@ -600,6 +601,8 @@ impl IntakeSpool {
     /// When `compare` detects a log/index header mismatch, `whole_header` rejects the log header, or
     /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
+    /// `compare` returns `Err(MISMATCH)` if the running checksum over the admitted frames differs from the checksum in
+    /// the index header, or if a piece's running checksum in the second pass differs from its checksum in the first.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].

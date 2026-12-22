@@ -6176,9 +6176,15 @@ pub(super) mod recorded {
         End,
     }
 
+    fn spared() -> bool {
+        let spared = SPARED.get();
+        SPARED.set(spared.saturating_sub(1));
+        spared > 0
+    }
+
     fn fault(call: &'static str, offset: u64) -> std::io::Result<()> {
         match FAULT.get() {
-            Some(armed) if (armed.0, armed.1) == (call, offset) => {
+            Some(armed) if (armed.0, armed.1) == (call, offset) && !spared() => {
                 Err(std::io::Error::from_raw_os_error(armed.2))
             }
             _ => Ok(()),
@@ -6187,9 +6193,7 @@ pub(super) mod recorded {
 
     fn change(offset: u64) -> Option<(u64, Change)> {
         let change = CHANGE.get().filter(|armed| armed.0 == offset)?;
-        let spared = SPARED.get();
-        SPARED.set(spared.saturating_sub(1));
-        (spared == 0).then_some(change)
+        (!spared()).then_some(change)
     }
 
     pub(crate) trait FileExt {
@@ -13795,13 +13799,7 @@ fn a_first_open_passes_a_log_whose_checksum_words_stand_in_the_other_byte_order(
 
 fn failed_piece(call: &'static str, at: u64, code: i32, made: usize) {
     let mut case = case("failed-piece");
-    let (dir, _) = long_log(&mut case);
-    let most = (1 << 20) / 4_120 * 4_120;
-    let (before, length) = (files(&dir), log_length(&dir));
-    assert!(
-        length > 32 + 2 * most,
-        "the log holds more than two pieces of whole frames"
-    );
+    let (dir, before, length) = four_pieces(&mut case);
     recorded::FAULT.set(Some((call, at, code)));
     let open = stepped(&dir, false, || {}, |_| {});
     recorded::FAULT.set(None);
@@ -13845,6 +13843,12 @@ fn a_failed_read_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the
 fn a_failed_write_of_a_block_of_judged_frames_refuses_the_open_at_the_logs_step_with_the_systems_code()
  {
     failed_piece("write", 983_040, 28, 8);
+}
+
+#[test]
+fn a_failed_second_read_of_a_piece_refuses_the_open_at_the_logs_step_with_the_systems_code() {
+    recorded::SPARED.set(1);
+    failed_piece("read", SECOND, 5, 7);
 }
 
 #[test]
@@ -13914,13 +13918,19 @@ fn a_first_open_refuses_a_changed_page_byte_of_a_later_piece_and_writes_nothing(
 
 #[test]
 fn a_first_open_lays_each_frames_salts_and_stored_checksum_over_changed_ones() {
+    laid_over(&[8, 16]);
+    laid_over(&std::array::from_fn::<_, 16, _>(|byte| 8 + byte));
+}
+
+fn laid_over(flipped: &[usize]) {
     let mut case = case("laid-frames");
     let (dir, before, length) = four_pieces(&mut case);
     let mut changed = before.1.clone();
     for frame in [32, SECOND, length - 4_120] {
         let frame = usize::try_from(frame).expect("a frame's offset");
-        changed[frame + 8] ^= 1;
-        changed[frame + 16] ^= 1;
+        for byte in flipped {
+            changed[frame + byte] ^= 1;
+        }
     }
     let log = log_of(&dir);
     let open = stepped(&dir, false, || {}, once(move || overwrite(&log, &changed)));
@@ -13952,6 +13962,58 @@ fn a_first_open_refuses_a_page_byte_that_changed_behind_its_first_read_ahead_of_
 {
     changed_piece(SECOND, 1, 8);
     changed_piece(32, 1, 6);
+}
+
+#[test]
+fn a_first_open_writes_a_log_of_two_whole_pieces_to_its_end() {
+    let mut case = case("whole-pieces");
+    let (dir, _) = two_commits(&mut case, false);
+    let mut peer = short(&dir);
+    peer.threshold = u64::MAX;
+    let (key, kind) = (DeliveryKey::new("rest"), EventKind::new("failure-bundle"));
+    let (key, kind) = (key.expect("a valid key"), kind.expect("a valid kind"));
+    let rest = Arrival::new(key, kind, Vec::new(), vec![8; 969_000]);
+    let mut read = long_reads(1);
+    read.push(rest);
+    for delivery in &read[3..] {
+        peer.append(&source("producer"), delivery)
+            .expect("append a large delivery");
+    }
+    let kept = peer
+        .lock()
+        .as_ref()
+        .map(|kept| kept.set_db_config(super::HOLD, true));
+    kept.expect("a live connection")
+        .expect("keep the log at the peer's close");
+    drop(peer);
+    let (before, length) = (files(&dir).1, log_length(&dir));
+    assert_eq!(
+        length,
+        SECOND + 1_046_480,
+        "the log's frames fill two pieces of 254"
+    );
+    let open = stepped(&dir, false, || {}, |_| {});
+    let logged = open.logged.clone();
+    let handle = passed_open(&dir, open, length, &read, "two whole pieces");
+    assert!(
+        logged == Some(before),
+        "the log's bytes at the step's sync are those of before the open"
+    );
+    assert_eq!(
+        positioned(),
+        [
+            ("read", 0, 32),
+            ("read", 32, 1_046_480),
+            ("read", SECOND, 1_046_480),
+            ("read", 32, 1_046_480),
+            ("write", 0, 983_040),
+            ("read", SECOND, 1_046_480),
+            ("write", 983_040, 1_109_952),
+        ],
+        "the last write ends at the end of the second piece"
+    );
+    drop(handle);
+    case.remove();
 }
 
 type Profiled = Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;

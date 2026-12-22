@@ -6747,6 +6747,7 @@ mod first_use {
             laid[28..32].copy_from_slice(&sum.1.to_be_bytes());
             let head: [u8; 32] = laid[..32].try_into().expect("a header of 32 bytes");
             let mut read = laid.clone();
+            let mut sums = Vec::new();
             let frames = laid[32..].as_chunks_mut::<FRAME>().0.iter_mut();
             let reads = read[32..].as_chunks_mut::<FRAME>().0;
             for (number, (frame, read)) in (1_u32..).zip(frames.zip(reads)) {
@@ -6760,6 +6761,7 @@ mod first_use {
                 frame[8..16].copy_from_slice(&salts);
                 frame[16..20].copy_from_slice(&sum.0.to_be_bytes());
                 frame[20..24].copy_from_slice(&sum.1.to_be_bytes());
+                sums.push(sum);
             }
             let end = laid.len() as u64;
             let second = 32 + 1_956 * FRAME;
@@ -6807,6 +6809,116 @@ mod first_use {
                 assert!(
                     written == laid[..written.len()],
                     "each byte written is the log's, with each frame's salts and stored sum laid; changed: {changed:?}"
+                );
+            }
+            let halves = |bytes: &[u8]| Halves {
+                bytes: bytes.to_vec(),
+                changed: None,
+                served: Cell::new(0),
+                rest: Cell::new(false),
+                writes: RefCell::default(),
+                written: RefCell::default(),
+            };
+            let mut torn = head;
+            torn[24] ^= 1;
+            for (leg, head, salts) in [
+                ("salts other than the header's", head, &[9; 8][..]),
+                ("salts of 7 bytes", head, &salts[..7]),
+                ("a header that is not whole", torn, &salts[..]),
+            ] {
+                let file = halves(&read);
+                let answer =
+                    crate::write::write_prefix(&file, &head, end, FRAME, salts, sum, failed);
+                let refused = answer
+                    .err()
+                    .and_then(|failure| failure.fault)
+                    .map(|fault| fault.step);
+                assert_eq!(
+                    (refused, file.writes.take()),
+                    (Some("compare the log with the engine's index"), vec![]),
+                    "{leg}: the refusal and the writes ahead of it"
+                );
+            }
+            let whole = second + 1_956 * FRAME;
+            let file = halves(&read[..whole]);
+            let answer = crate::write::write_prefix(
+                &file,
+                &head,
+                whole as u64,
+                FRAME,
+                &salts,
+                sums[3_911],
+                failed,
+            );
+            assert!(answer.is_ok(), "two whole pieces pass");
+            assert_eq!(
+                file.writes.take(),
+                [(0, 983_040), (983_040, 1_113_824)],
+                "the writes of two whole pieces"
+            );
+            assert!(
+                file.written.take() == laid[..whole],
+                "two whole pieces: the bytes written are the laid log"
+            );
+        }
+
+        #[test]
+        fn a_failed_read_of_a_frame_in_either_pass_answers_the_system_s_error() {
+            use std::cell::{Cell, RefCell};
+
+            struct NthRead {
+                fails: (u64, u32),
+                reads: Cell<u32>,
+                writes: RefCell<Vec<(u64, usize)>>,
+            }
+            impl FileExt for NthRead {
+                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    let armed = at == self.fails.0;
+                    self.reads.set(self.reads.get() + u32::from(armed));
+                    if armed && self.reads.get() == self.fails.1 {
+                        return Err(std::io::Error::from_raw_os_error(5));
+                    }
+                    bytes.fill(0);
+                    Ok(bytes.len())
+                }
+
+                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+                    self.writes.borrow_mut().push((at, bytes.len()));
+                    Ok(bytes.len())
+                }
+            }
+            const FRAME: usize = 512 + 24;
+            let (end, second) = (32 + 3_913 * FRAME as u64, 32 + 1_956 * FRAME as u64);
+            let failed = |error: std::io::Error| {
+                crate::Fault::io("the case's read", &error).quarantine(PortErrorKind::Unavailable)
+            };
+            for (fails, writes) in [
+                ((32, 1), vec![]),
+                ((second, 1), vec![]),
+                ((32, 2), vec![]),
+                ((second, 2), vec![(0, 983_040)]),
+            ] {
+                let file = NthRead {
+                    fails,
+                    reads: Cell::new(0),
+                    writes: RefCell::default(),
+                };
+                let (head, salts) = ([0; 32], [0; 8]);
+                let answer =
+                    crate::write::write_prefix(&file, &head, end, FRAME, &salts, (0, 0), failed);
+                let fault = answer
+                    .err()
+                    .and_then(|failure| failure.fault)
+                    .map(|fault| (fault.step, fault.class, fault.code));
+                assert_eq!(
+                    fault,
+                    Some(("the case's read", crate::ErrorClass::Io, 5)),
+                    "the answer to the failed read {fails:?}"
+                );
+                assert_eq!(
+                    file.writes.take(),
+                    writes,
+                    "the writes ahead of the failed read {fails:?}"
                 );
             }
         }
