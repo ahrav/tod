@@ -440,17 +440,25 @@ pub fn judge(
     listed(&data.join(BLOBS), uid)?;
     let mut mains = stores::main_files(data).map_err(refused(Reason::Stores, data.display()))?;
     mains.push(spool_main.clone());
+    let reason = |main: &PathBuf| match *main == spool_main {
+        true => Reason::Spool,
+        false => Reason::Stores,
+    };
     fns.drop_logs(&mains).map_err(|error| match &error {
         stores::Error::Held(main) | stores::Error::Log(main, _) => {
-            let reason = if *main == spool_main {
-                Reason::Spool
-            } else {
-                Reason::Stores
-            };
-            Refusal::new(reason, main.display(), &error)
+            Refusal::new(reason(main), main.display(), &error)
         }
         _ => Refusal::new(Reason::Stores, data.display(), &error),
     })?;
+    for main in &mains {
+        if let Some(read) = (fns.read_pair)(main) {
+            let found = format!(
+                "the main file and its log are not of one life ({read}); \
+                 lay the whole directory of one copy"
+            );
+            return Err(Refusal::new(reason(main), main.display(), found));
+        }
+    }
     let opened = stores::open_on(data, store_clock.clone())
         .map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {

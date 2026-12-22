@@ -9760,6 +9760,7 @@ mod the_status_judges_a_root_as_a_start_does {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::{Command, Stdio};
     use support::Ran;
+    use tod::serve::health::{Reason, Refusal};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::records::{CompartmentId, Key, Position, SourceCursor, SourceId};
 
@@ -10120,6 +10121,93 @@ mod the_status_judges_a_root_as_a_start_does {
                 );
             }
             mode(&main, 0o600);
+            case.finish();
+        }
+    }
+
+    fn bytes_under(data: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        support::files_under(data, &mut files);
+        files.sort();
+        let read = |at: std::path::PathBuf| {
+            let bytes = fs::read(&at).expect("a file of the data directory");
+            (at, bytes)
+        };
+        files.into_iter().map(read).collect()
+    }
+
+    fn lay_an_older_main_file_beside_the_log_of_a_later_life(main: &Path) {
+        let older = fs::read(main).expect("the older main file");
+        let grown = rusqlite::Connection::open(main).expect("a connection of the case");
+        let page: u32 = grown
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("the page size");
+        grown
+            .execute_batch(
+                "CREATE TABLE filler (id INTEGER PRIMARY KEY, body BLOB NOT NULL);
+                 WITH RECURSIVE n (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 10)
+                 INSERT INTO filler SELECT id, zeroblob((SELECT page_size FROM pragma_page_size())) FROM n;",
+            )
+            .expect("a table of the case");
+        grown.close().expect("a clean close");
+        let length = fs::metadata(main).expect("the grown main file").len();
+        let kept = u64::try_from(older.len()).expect("a length");
+        assert!(length >= kept + 8 * u64::from(page), "{length} bytes");
+        let later = rusqlite::Connection::open(main).expect("a second connection");
+        let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        later.set_db_config(held, true).expect("a held close");
+        later
+            .execute(
+                "UPDATE filler SET body = randomblob(length(body)) WHERE id = 1",
+                [],
+            )
+            .expect("a changed row");
+        later.close().expect("the held close");
+        fs::write(main, older).expect("the older main file is laid");
+    }
+
+    #[test]
+    fn s1_a_start_and_the_status_refuse_each_store_s_older_main_file_beside_a_later_log() {
+        for (part, reason) in [
+            ("records", Reason::Stores),
+            ("blobs", Reason::Stores),
+            ("spool", Reason::Spool),
+        ] {
+            let case = Case::new(&format!("status-judged-lives-{part}"));
+            assert_eq!(start(&case), 0, "{part}");
+            let data = case.layout().data().to_path_buf();
+            let main = match part {
+                "records" => data.join(part).join(tod_store_sqlite::FILE_NAME),
+                "blobs" => compartment(&case),
+                _ => data.join(part).join(tod_intake_spool::FILE_NAME),
+            };
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+            let laid = bytes_under(&data);
+            let clock = StoreClock::at(START);
+            let mut host =
+                support::host(&clock, support::done_at_first_wait(), support::no_stops());
+            host.fns.read_pair = tod_store_sqlite::read_pair;
+            assert_eq!(
+                support::entry(support::line(), case.root(), host),
+                1,
+                "{part}"
+            );
+            assert!(
+                bytes_under(&data) == laid,
+                "{part}: the start changed a file"
+            );
+            let unhealthy = support::unhealthy(reason.word());
+            assert_eq!(support::status(&case.layout()), unhealthy, "{part}");
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let judged = tod::serve::wire::judged(&data, lease).map(drop);
+            let found = "the main file and its log are not of one life (cover); \
+                         lay the whole directory of one copy";
+            let refusal = Refusal::new(reason, main.display(), found);
+            assert_eq!(judged, Err(refusal), "{part}");
+            assert!(
+                bytes_under(&data) == laid,
+                "{part}: the judgment changed a file"
+            );
             case.finish();
         }
     }

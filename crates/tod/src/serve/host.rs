@@ -22,6 +22,7 @@ pub struct HostFns {
     pub sole: fn(&Path) -> io::Result<Option<File>>,
     pub advise: fn(&File) -> io::Result<bool>,
     pub leased: fn(&File) -> io::Result<bool>,
+    pub read_pair: fn(&Path) -> Option<&'static str>,
 }
 
 impl HostFns {
@@ -47,6 +48,7 @@ impl HostFns {
             advise: |_| Ok(false),
             #[cfg(not(feature = "host-os"))]
             leased: |_| Ok(false),
+            read_pair: tod_store_sqlite::read_pair,
         }
     }
 
