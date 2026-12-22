@@ -12414,7 +12414,7 @@ mod first_use {
          {
             use super::{overwrite, refused, watched};
             const FRAME: usize = 512 + 24;
-            for byte in [8, 16, FRAME - 1] {
+            for byte in [8, 16, FRAME - 1, 15, 23] {
                 let watched = watched(
                     &format!("a_changed_bit_in_the_logs_second_frame_{byte}"),
                     480,

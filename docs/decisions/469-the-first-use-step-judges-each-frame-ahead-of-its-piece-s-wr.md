@@ -13,7 +13,8 @@ entries stands. The lead of the run ruled the change a ticket on 21 December 202
 form on the same day, and #469 holds it as an addition under package 1, "Records and store" (#19).
 
 Each figure of an outside measurement below is that measurement's row as the lead read it; no step of this ticket ran
-it.
+it. A row that reads this rule ran on the outside seat's own build of the form, ahead of this change's head, so none is a
+reading of the head's production files. The rows on the head are pending at this commit.
 
 ## The rule
 
@@ -64,9 +65,9 @@ piece by the step answers one bit changed, over a log that the page cache and th
 | in a page or in a frame's first 8 bytes | writes the piece back with the wrong byte, then refuses | with no stop, the next open admits the frames ahead of that byte and empties the log: up to 40 of 70 acknowledged puts absent with no word, in each store |
 | in a frame's salts or stored checksum | passes, and writes and syncs the wrong byte | with a stop inside the pass, puts are absent at 8 of 52 stops in the record store, 47 of 75 in the spool and 74 of 100 in the blob store, and at 4 stops no open admits the record store |
 
-Under this rule one changed bit of a piece's read is refused with that piece unwritten, and the log keeps its bytes. The
-rule is no condition of the first deployment, since the fault needs one wrong read by the step at a start beside a
-standing log.
+Over such a log, one changed bit of a piece's read is refused under this rule with that piece unwritten, and the log
+keeps its bytes. The fifth limit below holds the changed byte that the page cache itself keeps. The rule is no condition
+of the first deployment, since the fault needs one wrong read by the step at a start beside a standing log.
 
 The step compares 16 bytes a frame beside a checksum that it already computes. As entries 347 and 348 state, no measure
 of the workspace times the step.
@@ -81,12 +82,17 @@ all pass answers as it did. No public item, port, error value, step text or stat
 ## What an operator does
 
 Behind a wrong read the operator starts the service again: a start whose reads are right comes up with every commit that
-the log holds. In the state of the third limit below, the start behind the refusal comes up with that limit's puts
-absent. That clause rests on one outside row, in which the start behind the refusal read 35 of 40 appends.
+the log holds. A changed byte that reached the device by the fifth limit below is no longer a wrong read, and that start
+loses what the fifth limit states. In the state of the third limit, the start behind the refusal comes up with that
+limit's puts absent. That clause rests on one outside row, on the seat's own build, in which the start behind the refusal
+read 35 of 40 appends.
 
-In that state the start behind the refusal admits the frames ahead of the refused one and then empties the log, and the
-refusal does not tell the state from a wrong read. A copy of the whole root made ahead of that start, with the service
-stopped and each store file beside its log, keeps the frames behind the refused one.
+In that state the start behind the refusal admits the commits that end ahead of the refused frame and then empties the
+log, and the refusal does not tell the state from a wrong read. Where an earlier pass had copied frames at or behind the
+refused one, that start can also leave a store file whose pages are of different commits, as the third limit states. A
+copy of the whole root made ahead of that start, with the service stopped and each store file beside its log, keeps the
+frames behind the refused one. The copy repairs nothing: a start on it admits the same commits and can leave the same
+pages.
 
 A refusal at each start is the state that entry 455 describes under "What an operator does", and its steps stand: a
 read past the page cache, a copy of the whole root, and a restore of the three stores from one copy.
@@ -103,13 +109,43 @@ read past the page cache, a copy of the whole root, and a restore of the three s
    whose step reads the device's bytes refuses, and the put of that frame and every put behind it in that log are
    absent. The step ahead of this entry copies the cached log and keeps them, or loses them where a stop falls inside
    its copy. The stores rest on a volume that tells its owner of a lost write. The next section holds the measured rows.
+
+   Absent puts are the whole cost where no pass had copied a frame at or behind the refused one into the store file. Each
+   store's threshold pass, `PRAGMA main.wal_checkpoint(FULL)`, copies frames and leaves the log in place, so a pass in an
+   earlier life of the process can have copied such frames. The refusing call itself copies none. The start behind it
+   recovers the commits that end ahead of the refused frame, with the copied count at 0 (`68421`, `68483`). Its pass
+   writes the pages of those commits over the store file's and cuts the file to their page count (`69275`, `69285`). The
+   file can then hold an older page beside a page that a later commit wrote, which is no commit's state. A recovery that
+   admits no commit writes no page. Limit 12 of entry 347 and the last row of entry 348's table name this state for a copy
+   that another connection or handle made; under this rule the store's own earlier pass is such a copy as well. Where the
+   engine admitted the whole log and the step alone reads the device's bytes, the step ahead of this entry passes, and
+   its pass, run to its end, leaves the last commit's state. Where the engine's recovery reads the device's bytes too,
+   both steps pass on the shorter log and either can leave such a file. This is read in the code and in the engine's
+   source and not run; the outside rows on this change's head are asked for it.
 4. *An older index header.* Where the step's one read of the index header answers an older header that is whole in both
    copies, the frames behind the older count are judged by no step in that start, under this rule and under the step
    ahead of it alike. The outside row on this change's head is asked for it.
+5. *A changed byte that the page cache keeps in a block that a judged write shares.* A write to the log marks each cached
+   block that it touches for writeback, whole. Two writes of the step touch a block that also holds bytes of a frame not
+   yet judged. The header's 32 bytes share the log's first block with the first frame, or with several where pages are
+   small. A piece that ends inside a block shares that block with the first bytes of the next piece's first frame; a piece
+   that ends on a block's edge shares none. Suppose the engine admitted the log, the device holds it as written, and the
+   cache holds a changed byte of a frame in such a block. The step marks the block and then refuses at that frame, and the
+   kernel can later write the changed byte to the device, though the step wrote nothing of the failing piece. The refusal
+   does not show whether that has happened. A later start whose recovery reads that byte admits the commits that end ahead
+   of that frame and empties the log, so the put of that frame and every put behind it in that log are absent, or the
+   store file is left as the third limit states where an earlier pass had copied such frames. Where the changed byte
+   stands in bytes 8 to 23 and the pages are whole, the step ahead of this entry kept those puts if its pass ran to its
+   end. Where it stands in a page or in a frame's first 8 bytes, that step wrote the whole piece back, and the puts were
+   lost there too. A bit changed in the step's own buffer alone is outside this limit, since no write carries it. This is
+   read in the code and not run. A write order that closes it is a change of the form: the header's write behind the
+   first piece's judgment closes the first block alone, and the third form of "What waits" judges every frame ahead of
+   any write.
 
 ## The third limit as an outside measurement read it
 
-Two instances of the third limit's state were measured with no byte of the log laid by hand:
+Two instances of the third limit's state were measured with no byte of the log laid by hand, each on the outside seat's
+own build of this rule and ahead of this change's head:
 
 - *A batch of the blob store.* A batch's spilled frames held zeros at bytes 8 to 23 ahead of its commit. Where the kernel
   writes the log out ahead of the fill-in and the fill-in's write is lost with no error, the batch answers `Ok` and the
@@ -146,8 +182,10 @@ Road 1, a frame of an earlier generation at the same place, arises by the blob s
 process that only puts, 125 blocks of 4,096 bytes and 14 whole frames held an earlier generation's bytes equal to the new
 ones outside a frame's bytes 8 to 23. That count shows that the road arises, and the table above holds the rate under the
 service's own commits. Where the device keeps such a block and the commit at the refused frame answers its error, no put
-that answered `Ok` is absent at any stop: not under the step ahead of this entry (97 rows), not under this rule (11 rows)
-and not under the third form (97 rows).
+that answered `Ok` is absent in any row: not under the step ahead of this entry (97 rows), not under this rule (11 rows)
+and not under the third form (97 rows). These rows ran on the outside seat's own builds, ahead of this change's head. The
+record that this entry rests on gives the three counts alone. It states neither which stops each count covers nor why
+this rule's count is 11, so the counts claim no coverage of every stop.
 
 ## What waits
 
@@ -166,22 +204,33 @@ The enrollment of the three stores in a formal lane is recorded as later, behind
 
 ## The cases
 
-New cases, one a store, each of three legs in this order: the low bit changed in byte 8 of a frame (a salt), in byte 16
-(the stored checksum) and in the frame's last byte (a page byte). The frame is the second of its piece. Each leg holds
-the refusal, no checkpoint statement, the store's file and the log as the case left them, and a next open that reads
-every commit that the log holds.
+New cases, one a store, each of five legs in this order: the low bit changed in byte 8 of a frame (its salts' first
+word), in byte 16 (its stored checksum's first word), in the frame's last byte (a page byte), in byte 15 (its salts'
+second word) and in byte 23 (its stored checksum's second word). The frame is the second of its piece. Each leg holds the
+refusal, no checkpoint statement, the store's file and the log as the case left them, and a next open that reads every
+commit that the log then holds.
 
 - The record store's
   `a_changed_bit_in_the_log_s_second_frame_is_refused_in_its_salts_its_stored_sum_and_its_page` writes the changed byte
-  into the log at the step's `BEGIN` and holds that nothing is synced.
+  into the log at the step's `BEGIN` and holds that nothing is synced. Behind the refusal's checks the case itself writes
+  the log's admitted bytes back, and the next open runs over those.
 - The spool's
   `a_first_open_refuses_a_changed_bit_in_the_second_piece_s_read_and_writes_the_first_piece_alone` changes the bit in
   what the read of the second piece answers and leaves the file. The step's positioned calls end at that read: the
   header and the first piece are written back, and the second piece is not.
 - The blob store's
   `a_changed_bit_in_the_logs_second_frame_refuses_a_first_get_with_the_header_alone_written` writes the changed byte into
-  the log at the step's `BEGIN` and holds that the thread writes 32 bytes from there to the call's return. It runs on
-  Linux, where the thread's count of written bytes stands.
+  the log at the step's `BEGIN` and holds that the thread writes 32 bytes from there to the call's return. Behind the
+  refusal's checks the case itself writes the log's admitted bytes back, and the later handle opens over those. It runs
+  on Linux, where the thread's count of written bytes stands.
+
+No leg reads what an open over a log that keeps the changed byte answers.
+
+A fourth new case, the record store's `a_frame_that_fails_one_comparison_leaves_its_piece_unwritten`, calls
+`rewrite_prefix` over the log of the record store's case above, served from memory by a file that lists each write. One
+bit changed in byte 8, 15, 16 or 23 of the second frame fails one of the two comparisons alone: the answer is `Ok(None)`,
+and the header's 32 bytes are the only write. Over the unchanged log the header and the piece are written. The case of the
+drop below fails both comparisons at once, so its count does not tell a build that moves one of them behind the write.
 
 Three landed cases change, each in a commit of its own. Two are the record store's, and "The two landed cases of the
 record store" below holds each. The third:
@@ -258,8 +307,9 @@ holds now stands beside it.
   it, that recovery admits the frames ahead of such a frame alone (`67919` to `67921`, `67944` to `67948`), and a later
   frame's page stands only where the pass copied it into the file ahead of the stop; a pass that ends with the log
   truncated leaves no log to recover. Read in the engine's source, not run." Now: the step refuses at such a frame ahead
-  of its piece's write, so no pass runs over it, and each frame that the step writes back holds the salts and the stored
-  checksum that the engine's recovery computes for it.
+  of its piece's write, so the refusing call runs no pass over it, and each frame that the step writes back holds the
+  salts and the stored checksum that the engine's recovery computes for it. An earlier pass of the store can have copied
+  such a frame or a later one, and the third limit above holds what a later start then leaves.
 - `349-`, lines 329 to 339: "The engine's checksum covers a frame header's first 8 bytes and its page, and no frame's
   salts or stored checksum. Two roads can leave other bytes there under an admitted frame's first 8 bytes and page, and
   both pass the comparison: a frame of an earlier generation of the log that holds the same page number, the same commit
@@ -269,9 +319,10 @@ holds now stands beside it.
   checkpoint's first write to `spool.db` to the emptied log's sync, a stop of the process, a failed write of `spool.db`
   or a power loss behind the truncation leaves that log in place, and a later recovery stops at that frame; where the
   checkpoint had written pages of frames behind it, the file can then hold pages that the next checkpoint does not bring
-  back to one state. No run showed either road or measured that sequence." Now: the step refuses both roads, syncs no
-  such frame and runs no checkpoint over it. "The two roads of limit 2 in entry 349" and the third limit above hold what
-  was measured.
+  back to one state. No run showed either road or measured that sequence." Now: the step refuses both roads and syncs no
+  such frame, and the refusing call runs no checkpoint over it. A checkpoint of an earlier life can have copied frames at
+  or behind it, and the file can then hold such pages behind a later start, as the third limit above states. "The two
+  roads of limit 2 in entry 349" and "The third limit as an outside measurement read it" hold what was measured.
 
 ### The two landed cases of the record store
 
@@ -309,8 +360,8 @@ holds now stands beside it.
 
 ### What a refusal leaves
 
-Both sentences stand where the step's reads are right. Behind a wrong read the failing piece and every later one keep
-the log's own bytes.
+Both sentences stand where the step's reads are right. Behind a wrong read the step writes no byte of the failing piece
+or of a later one, so each keeps the log's own bytes, but for the writeback of the fifth limit above.
 
 - `347-`, lines 199 to 201: "A refused call's step has copied no frame: the store file keeps the bytes it held at the
   step, no checkpoint ran in the step, and the log's file holds what the step read."

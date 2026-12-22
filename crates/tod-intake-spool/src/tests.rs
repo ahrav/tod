@@ -13127,7 +13127,7 @@ fn a_first_open_refuses_a_log_header_read_with_a_changed_checksum_and_writes_not
 #[test]
 fn a_first_open_refuses_a_changed_bit_in_the_second_piece_s_read_and_writes_the_first_piece_alone()
 {
-    for byte in [8, 16, 4_119] {
+    for byte in [8, 16, 4_119, 15, 23] {
         let mut case = case("changed-frame");
         let (dir, _) = long_log(&mut case);
         let before = files(&dir);

@@ -10222,10 +10222,12 @@ mod directory_sync {
         #[test]
         fn a_changed_bit_in_the_log_s_second_frame_is_refused_in_its_salts_its_stored_sum_and_its_page()
          {
-            for byte in [8, 16, 4_119] {
+            for byte in [8, 16, 4_119, 15, 23] {
                 let dir = logged_store("frame-bit");
                 let main = read_live(&dir.join(FILE_NAME));
                 let old = read_log(&dir, u64::MAX);
+                assert_eq!(old[8..12], 4_096_u32.to_be_bytes(), "the log's page size");
+                assert_eq!(old.len(), 32 + 2 * 4_120, "the header and two frames");
                 let mut changed = old.clone();
                 changed[32 + 4_120 + byte] ^= 1;
                 let at = dir.clone();
@@ -10242,6 +10244,55 @@ mod directory_sync {
                 whole(&store, subject(2));
                 drop(store);
                 remove(&dir);
+            }
+        }
+
+        #[test]
+        fn a_frame_that_fails_one_comparison_leaves_its_piece_unwritten() {
+            use std::cell::RefCell;
+
+            struct Served {
+                bytes: Vec<u8>,
+                writes: RefCell<Vec<(u64, usize)>>,
+            }
+            impl FileExt for Served {
+                fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    let at = usize::try_from(at).expect("an offset in the log");
+                    bytes.copy_from_slice(&self.bytes[at..at + bytes.len()]);
+                    Ok(bytes.len())
+                }
+
+                fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+                    self.writes.borrow_mut().push((at, bytes.len()));
+                    Ok(bytes.len())
+                }
+            }
+            let dir = logged_store("frame-bit-unwritten");
+            let old = read_log(&dir, u64::MAX);
+            remove(&dir);
+            assert_eq!(old[8..12], 4_096_u32.to_be_bytes(), "the log's page size");
+            assert_eq!(old.len(), 32 + 2 * 4_120, "the header and two frames");
+            let rewritten = |bytes: Vec<u8>| {
+                let writes = RefCell::default();
+                let file = Served { bytes, writes };
+                let sum = crate::rewrite_prefix(&file, 32 + 2 * 4_120, 4_120, &old[16..24]);
+                (sum.expect("the rewrite"), file.writes.into_inner())
+            };
+            let (sum, writes) = rewritten(old.clone());
+            assert!(sum.is_some(), "the control: the unchanged log passes");
+            assert_eq!(
+                writes,
+                [(0, 32), (32, 2 * 4_120)],
+                "the control: the header and the piece are written"
+            );
+            for byte in [8, 15, 16, 23] {
+                let mut changed = old.clone();
+                changed[32 + 4_120 + byte] ^= 1;
+                assert_eq!(
+                    rewritten(changed),
+                    (None, vec![(0, 32)]),
+                    "byte {byte} of the frame changed: the refusal, with the header alone written"
+                );
             }
         }
 
