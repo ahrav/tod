@@ -15772,10 +15772,17 @@ fn a_redeployment_with_a_layout_step_carries_a_feed_across_two_builds_under_the_
             health_of(root)
         ));
         drop(unit_a);
-        say(format!(
-            "the earlier build's `tod status <data>`: {}",
-            word_of(&old_tod, "status", &data(root), &shown)
-        ));
+        if std::env::var_os("TOD_REDEPLOY_NO_STATUS").is_some() {
+            say(format!(
+                "no status ahead of the copy; the files as the stop left them: {:?}",
+                sizes_under(&data(root))
+            ));
+        } else {
+            say(format!(
+                "the earlier build's `tod status <data>`: {}",
+                word_of(&old_tod, "status", &data(root), &shown)
+            ));
+        }
         let copy = held.root().join("copy");
         let by = match std::env::var("TOD_REDEPLOY_COPY_BY").as_deref() {
             Ok("bytes") => "cp -a --reflink=never",
