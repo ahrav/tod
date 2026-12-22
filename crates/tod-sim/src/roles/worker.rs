@@ -32,6 +32,7 @@ pub mod witness {
     pub const ENDED: &str = "pass.ended";
     pub const RENEWED: &str = "pass.renewed";
     pub const HELD_BACK: &str = "pass.held_back";
+    pub const SWEPT: &str = "pass.swept";
 }
 
 const TURNS: u32 = u32::MAX;
@@ -114,6 +115,8 @@ pub struct Stepper {
     parked: Vec<(TaskId, FencingToken)>,
     seeking: bool,
     blind: bool,
+    /// `swept` pairs the stamp at the end of the last counted slack pass with the consecutive pass count.
+    swept: Option<(Stamp, usize)>,
 }
 
 impl Stepper {
@@ -128,7 +131,19 @@ impl Stepper {
             parked: Vec::new(),
             seeking: true,
             blind: false,
+            swept: None,
         }
+    }
+
+    fn sweeps(&mut self, ctx: &SlotContext, before: Stamp) -> bool {
+        let sweeps = ctx.world().sweeps(&source(), PAGE);
+        let so_far = self.swept.take().filter(|held| held.0 == before);
+        let count = so_far.map_or(0, |held| held.1) + 1;
+        if count > sweeps {
+            return false;
+        }
+        self.swept = Some((ctx.stamp(), count));
+        true
     }
 
     fn leases(&self, ctx: &SlotContext) -> Vec<(TaskId, FencingToken)> {
@@ -213,6 +228,7 @@ impl Role for Stepper {
             self.lease = None;
             self.parked.clear();
             (self.seeking, self.blind) = (true, false);
+            self.swept = None;
         }
         let before = ctx.stamp();
         if self.rested == Some(before) {
@@ -267,8 +283,12 @@ impl Role for Stepper {
         });
         let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
         let moved = ctx.stamp() != before;
-        self.rested = (slack || !moved).then_some(ctx.stamp());
-        Ok(if moved && !slack {
+        let sweeping = self.seeking && (slack || !moved) && self.sweeps(ctx, before);
+        if sweeping {
+            ctx.count(witness::SWEPT);
+        }
+        self.rested = ((slack || !moved) && !sweeping).then_some(ctx.stamp());
+        Ok(if (moved && !slack) || sweeping {
             Did::Acted
         } else {
             Did::Idle
@@ -286,6 +306,7 @@ mod tests {
     use super::{Stepper, witness};
     use crate::liveness::{PER_SEEK, PER_WAKE};
     use crate::plan_tasks::{TaskPlan, delivery};
+    use crate::ports::Grant;
     use crate::ports::scripted::Seen;
     use crate::roles::{Did, Role};
     use crate::scenarios::waits::I6_CRASH_SHAPE;
@@ -342,5 +363,43 @@ mod tests {
         assert_eq!(slot.counters().get(witness::CLAIMED), Some(&1));
         assert_eq!(pass(&mut stepper, &mut slot), (Did::Acted, wake));
         assert_eq!(slot.counters().get(witness::STARTED), Some(&1));
+    }
+
+    #[test]
+    fn a_slack_pass_beside_an_untaken_arrival_is_stepped_again_for_two_sweeps() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, "sim::worker::rest", 0);
+        plan.worker = true;
+        let mut stepper = Stepper::new(Arc::new(plan));
+        let world = Arc::clone(&rig.shared.world);
+        let calls = || {
+            let seen = rig.engine.seen();
+            seen.iter()
+                .filter(|seen| matches!(seen, Seen::Before(..)))
+                .count()
+        };
+        let kind = EventKind::new("request").expect("a valid label");
+        let subjects = vec![world.subject(0)];
+        let first = Arrival::new(delivery(0, 0).key().clone(), kind, subjects, b"p".to_vec());
+        world.push(0, first);
+        for nth in 0..3 {
+            rig.engine.grant(A, nth, Grant::FailBefore);
+        }
+        let mut pass = || {
+            let before = calls();
+            let did = stepper.step(&mut slot).expect("a pass fails no line");
+            (did, calls() - before)
+        };
+        assert_eq!(pass(), (Did::Acted, 1), "the first sweep's pass");
+        assert_eq!(pass(), (Did::Acted, 1), "the second sweep's pass");
+        assert_eq!(pass(), (Did::Idle, 1), "two sweeps are spent");
+        assert_eq!(pass(), (Did::Idle, 0), "the role rests");
+        let at = world.store_time().as_millis() + 1;
+        world.move_store(Timestamp::from_millis(at));
+        let (did, _) = pass();
+        assert_eq!(did, Did::Acted, "the pass takes the arrival in");
+        assert_eq!(slot.counters().get(witness::CLAIMED), Some(&1));
+        assert_eq!(slot.counters().get(witness::SWEPT), Some(&2));
     }
 }

@@ -273,6 +273,9 @@ struct Core {
     own: BTreeMap<SlotId, u64>,
     /// `rested` stores `(outside(slot), phase)` from the latest pass for `slot` that ended with `slack == true`.
     rested: BTreeMap<SlotId, (u64, Phase)>,
+    /// `swept` pairs `(outside(slot), phase)` at the end of `slot`'s last counted slack pass with the
+    /// consecutive pass count.
+    swept: BTreeMap<SlotId, ((u64, Phase), usize)>,
     scans: BTreeMap<SlotId, (SourceId, usize)>,
     late: BTreeMap<(SlotId, EventId), (u32, usize, u64)>,
 }
@@ -559,6 +562,7 @@ fn launch(
         pass_calls: [0; 2],
         own: BTreeMap::new(),
         rested: BTreeMap::new(),
+        swept: BTreeMap::new(),
         scans: BTreeMap::new(),
         late: BTreeMap::new(),
     };
@@ -1663,6 +1667,9 @@ impl Engine for Run {
         let read = pass.rounds > 0 && !pass.faulted;
         let left: Vec<EventId> = pass.unbound.iter().copied().filter(free).collect();
         let scan = self.core().scans.get(&slot).cloned();
+        let sweeps = scan
+            .as_ref()
+            .map_or(0, |(source, page)| self.world.sweeps(source, *page));
         let scanned = scan.filter(|_| read && !pass.unbound.is_empty());
         let (page, position, pending) = scanned.map_or((1, 0, 0), |(source, page)| {
             let pending = self.world.pending_events(&source).len();
@@ -1677,9 +1684,17 @@ impl Engine for Run {
         let mut core = self.core();
         if slack {
             let behind = (core.outside(slot), core.phase);
-            core.rested.insert(slot, behind);
+            let so_far = core.swept.remove(&slot).filter(|held| held.0 == behind);
+            let count = so_far.map_or(0, |held| held.1) + 1;
+            if count <= sweeps {
+                core.swept.insert(slot, (behind, count));
+                core.rested.remove(&slot);
+            } else {
+                core.rested.insert(slot, behind);
+            }
         } else {
             core.rested.remove(&slot);
+            core.swept.remove(&slot);
         }
         if started {
             let at = core.phase_index();
