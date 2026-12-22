@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use tod_core::ports::record_store::PageLimit;
+
 use crate::engine::run;
 use crate::faults::Profile;
 use crate::plan_tasks::{Shape, TaskPlan};
@@ -15,6 +17,7 @@ pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
 pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
 pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_lease";
 pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
+pub const I6_PAGED: &str = "sim::i6::a_worker_runs_the_plan_s_rows_by_pages_of_two";
 pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
@@ -78,14 +81,21 @@ fn bounded(seed: u64, oracle: Oracle) -> Report {
     })
 }
 
-fn worked(seed: u64, oracle: Oracle) -> Report {
-    captured(I6_WORKER, seed, || {
-        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, seed);
+const TWO: PageLimit = PageLimit::new(2).expect("the bound admits a page of 2");
+
+fn worked(
+    name: &'static str,
+    seed: u64,
+    oracle: Oracle,
+    stepper: fn(Arc<TaskPlan>) -> Stepper,
+) -> Report {
+    captured(name, seed, || {
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, name, seed);
         plan.worker = true;
         let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
-        let stepper = Stepper::new(Arc::new(plan));
+        let stepper = stepper(Arc::new(plan));
         scenario.slots.push(vec![Box::new(stepper)]);
-        run(scenario, I6_WORKER, seed, oracle)
+        run(scenario, name, seed, oracle)
     })
 }
 
@@ -120,7 +130,12 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I6_WORKER,
             invariant: 6,
-            run: worked,
+            run: |seed, oracle| worked(I6_WORKER, seed, oracle, Stepper::new),
+        },
+        Case {
+            name: I6_PAGED,
+            invariant: 6,
+            run: |seed, oracle| worked(I6_PAGED, seed, oracle, |plan| Stepper::paged(plan, TWO)),
         },
         Case {
             name: I11,

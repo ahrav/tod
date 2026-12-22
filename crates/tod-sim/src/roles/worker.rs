@@ -87,6 +87,7 @@ impl ScriptedPeer for Peer {
 
 pub struct Stepper {
     plan: Arc<TaskPlan>,
+    page: PageLimit,
     seeks: bool,
     slack: Option<(Stamp, Slack)>,
     lease: Option<Leased>,
@@ -102,14 +103,14 @@ fn leases(plan: &TaskPlan, world: &World) -> Vec<(TaskState, Leased)> {
     leases.collect()
 }
 
-fn worker_of(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> Option<Worker> {
+fn worker_of(plan: &Arc<TaskPlan>, page: PageLimit, ctx: &SlotContext) -> Option<Worker> {
     let runner = InMemoryRunner::dropping_ended_logs();
     let (world, plan) = (ctx.shared_world(), Arc::clone(plan));
     runner.on_submit(Box::new(move |task| {
         let (world, plan) = (Arc::clone(&world), Arc::clone(&plan));
         Box::new(Peer { world, plan, task })
     }));
-    let limits = RunLimits::new(u32::MAX, DEADLINE_MS, PAGE);
+    let limits = RunLimits::new(u32::MAX, DEADLINE_MS, page);
     Worker::new(ctx.ports(), Arc::new(runner), vec![source()], limits).ok()
 }
 
@@ -137,8 +138,14 @@ fn held_back(plan: &TaskPlan, world: &World) -> bool {
 impl Stepper {
     #[must_use]
     pub(crate) const fn new(plan: Arc<TaskPlan>) -> Self {
+        Self::paged(plan, PAGE)
+    }
+
+    #[must_use]
+    pub(crate) const fn paged(plan: Arc<TaskPlan>, page: PageLimit) -> Self {
         Self {
             plan,
+            page,
             seeks: true,
             slack: None,
             lease: None,
@@ -178,8 +185,8 @@ impl Role for Stepper {
         if !ctx.is_hired() {
             (self.seeks, self.slack) = (true, None);
             (self.lease, self.kept) = (None, Some(Vec::new()));
-            if let Some(worker) = worker_of(&self.plan, ctx) {
-                ctx.hire(worker, &source(), PAGE);
+            if let Some(worker) = worker_of(&self.plan, self.page, ctx) {
+                ctx.hire(worker, &source(), self.page);
             }
         }
         let before = ctx.stamp();
@@ -212,7 +219,7 @@ impl Role for Stepper {
             return Ok(Did::Acted);
         }
         let sweeps = if seeks {
-            ctx.world().sweeps(&source(), PAGE)
+            ctx.world().sweeps(&source(), self.page)
         } else {
             0
         };
@@ -307,6 +314,44 @@ mod tests {
         assert_eq!(stage.step(), (Did::Acted, PER_WAKE), "a run's start");
         assert_eq!(stage.count(witness::STARTED), 1);
         stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_stepper_s_page_bounds_the_chunk_that_its_worker_takes_in() {
+        for (page, stored) in [(1, 1), (2, 2), (4, 3)] {
+            let mut stage = Stage::new();
+            let page = PageLimit::new(page).expect("a page of rows");
+            stage.role = Stepper::paged(Arc::clone(&stage.role.plan), page);
+            let world = Arc::clone(&stage.rig.shared.world);
+            for key in ["k1", "k2", "k3"] {
+                world.push(0, arrival(key));
+            }
+            assert_eq!(stage.step().0, Did::Acted);
+            let taken = world.pending_events(&source());
+            assert_eq!(taken.len(), stored, "{page:?}");
+            stage.rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_stepper_s_page_sets_the_count_of_its_slack_passes() {
+        for (page, swept) in [(1, 8), (2, 6), (4, 4)] {
+            let mut stage = Stage::new();
+            let page = PageLimit::new(page).expect("a page of rows");
+            stage.role = Stepper::paged(Arc::clone(&stage.role.plan), page);
+            for key in ["k1", "k2", "k3"] {
+                stage.rig.shared.world.push(0, arrival(key));
+            }
+            stage.host().intake(&source(), 3).expect("an intake");
+            for nth in 0..=swept {
+                stage.rig.engine.grant(A, nth, Grant::FailBefore);
+            }
+            for nth in 0..=swept {
+                let did = if nth < swept { Did::Acted } else { Did::Idle };
+                assert_eq!(stage.step(), (did, 1), "{page:?}, pass {nth}");
+            }
+            stage.rig.engine.release();
+        }
     }
 
     #[test]
