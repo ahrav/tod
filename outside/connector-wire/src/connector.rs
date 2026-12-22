@@ -18,6 +18,7 @@ pub struct SourceConnector {
     clock: Arc<AtomicU64>,
     flaw: Option<Flaw>,
     after: bool,
+    at_once: bool,
     missing_down: bool,
     calls: AtomicU64,
     tripped: AtomicBool,
@@ -32,6 +33,7 @@ impl SourceConnector {
             clock,
             flaw,
             after: false,
+            at_once: false,
             missing_down: false,
             calls: AtomicU64::new(0),
             tripped: AtomicBool::new(false),
@@ -42,6 +44,12 @@ impl SourceConnector {
     #[must_use]
     pub fn answering_a_missing_resource_as_unavailable(mut self) -> Self {
         self.missing_down = true;
+        self
+    }
+
+    #[must_use]
+    pub fn reading_at_once(mut self) -> Self {
+        self.at_once = true;
         self
     }
 
@@ -236,13 +244,14 @@ impl Connector for SourceConnector {
         if self.has(Flaw::StopsCallingBehindAnOutage) && self.tripped.load(Ordering::SeqCst) {
             return Answer::unavailable(reference, Timestamp::from_millis(before));
         }
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if self.has(Flaw::AnswersAnEqualReadFromItsLastAnswer)
             && let Some((asked, answer)) = last.as_ref()
             && asked == read
         {
             return answer.clone();
         }
+        let turn = (!self.at_once).then_some(last);
         let query = self.query(read);
         if self.has(Flaw::ReadsTwice) {
             let _ = self.source.ask(&query);
@@ -250,7 +259,10 @@ impl Connector for SourceConnector {
         let reply = self.source.ask(&query);
         let seen = if self.after { self.now() } else { before };
         let answer = self.shape(read, reference, seen, call, reply);
+        let mut last =
+            turn.unwrap_or_else(|| self.last.lock().unwrap_or_else(PoisonError::into_inner));
         *last = Some((read.clone(), answer.clone()));
+        drop(last);
         answer
     }
 }

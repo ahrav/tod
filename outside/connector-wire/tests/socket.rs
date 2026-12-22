@@ -39,6 +39,16 @@ impl Drop for Bench {
 
 impl Bench {
     fn new(name: &str, class: Retention, wait: Option<Duration>, sqlite: bool) -> Self {
+        Self::made(name, class, wait, sqlite, false)
+    }
+
+    fn made(
+        name: &str,
+        class: Retention,
+        wait: Option<Duration>,
+        sqlite: bool,
+        at_once: bool,
+    ) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("s-{name}-{}", wall()));
         std::fs::create_dir_all(&dir).expect("the play's directory");
         let socket = dir.join("s.sock");
@@ -64,6 +74,11 @@ impl Bench {
         });
         let observed = Arc::new(AtomicU64::new(400_000));
         let connector = SourceConnector::new(remote.clone(), observed.clone(), None);
+        let connector = if at_once {
+            connector.reading_at_once()
+        } else {
+            connector
+        };
         let source = Arc::new(Source::default());
         let world = World::around(store, source, observed, Arc::new(connector), class);
         for (time, body) in [(100, "a;"), (150, "b;"), (250, "c;")] {
@@ -103,7 +118,7 @@ impl Bench {
         format!("{queries} queries, {}", outcome(&told))
     }
 
-    fn puts(&self) -> (usize, usize) {
+    fn puts(&self) -> (usize, usize, usize) {
         let puts = self.world.blobs.puts();
         let count = |head: &str, body: &str| {
             let held = |put: &&Vec<u8>| {
@@ -111,7 +126,12 @@ impl Bench {
             };
             puts.iter().filter(held).count()
         };
-        (count("tod kept read v1", "a;"), count("tod reuse v1", ""))
+        let kept = "tod kept read v1";
+        (
+            count(kept, ""),
+            count(kept, "a;"),
+            count("tod reuse v1", ""),
+        )
     }
 }
 
@@ -187,18 +207,20 @@ fn a_source_slower_than_the_lease_with_a_seeker_at_the_term() {
         (first, lease)
     });
     assert_eq!(first, "err LeaseLost");
-    let (kept, statements) = bench.puts();
-    eprintln!("seeker: blobs put by the first holder: {kept} kept forms, {statements} statements");
+    let puts = bench.puts();
+    eprintln!(
+        "seeker: blobs put by the first holder (kept forms, with content, statements): {puts:?}"
+    );
     bench.world.clock.store(400_500, Ordering::SeqCst);
     let next = bench.next(&lease, SPAN);
-    let (kept, statements) = bench.puts();
-    eprintln!("seeker: the next holder: {next}; blobs put in all: {kept} kept forms, {statements}");
+    let puts = bench.puts();
+    eprintln!("seeker: the next holder: {next}; blobs put in all: {puts:?}");
     assert!(next.starts_with("1 queries, ok answered"), "{next}");
     assert!(next.contains("read telemetry n1 100 200"), "{next}");
     assert_eq!(bench.remote.queries(), 2);
 }
 
-fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, usize)) {
+fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, usize, usize)) {
     let bench = Bench::new(name, class, None, true);
     bench.remote.set(mode);
     bench.remote.hold();
@@ -223,7 +245,9 @@ fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, u
     bench.world.clock.store(400_500, Ordering::SeqCst);
     let next = bench.next(&lease, SPAN);
     eprintln!("taken {name}: first holder: {first}");
-    eprintln!("taken {name}: blobs put by the first holder (kept forms, statements): {puts:?}");
+    eprintln!(
+        "taken {name}: blobs put by the first holder (kept forms, with content, statements): {puts:?}"
+    );
     eprintln!("taken {name}: next holder: {next}");
     (first, next, puts)
 }
@@ -232,10 +256,14 @@ fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, u
 fn a_taking_inside_a_call_whose_answer_is_kept_ends_the_question_lease_lost() {
     let (first, next, puts) = taken("kept", Retention::Durable, Mode::Up);
     assert_eq!(first, "err LeaseLost");
-    assert_eq!(puts, (1, 0), "the blob stands ahead of the refused commit");
+    assert_eq!(
+        puts,
+        (1, 1, 0),
+        "the blob stands ahead of the refused commit"
+    );
     assert!(next.starts_with("1 queries, ok answered"), "{next}");
     let (first, _, puts) = taken("notice", Retention::ReferenceOnly, Mode::Up);
-    assert_eq!((first.as_str(), puts), ("err LeaseLost", (0, 0)));
+    assert_eq!((first.as_str(), puts), ("err LeaseLost", (1, 0, 0)));
 }
 
 #[test]
@@ -276,13 +304,18 @@ fn a_taking_inside_a_call_whose_answer_is_not_kept_returns_the_answer() {
         let (first, next, puts) = taken(name, class, mode);
         assert!(first.starts_with("ok "), "{name}: {first}");
         assert!(first.contains(word), "{name}: {first}");
-        assert_eq!(puts, (0, 1), "{name}: the statement is written");
+        assert_eq!(puts, (0, 0, 1), "{name}: the statement is written");
         assert!(next.starts_with("1 queries, ok"), "{name}: {next}");
     }
 }
 
-fn at_once(name: &str, sqlite: bool, windows: [Option<(u64, u64)>; 2], plays: usize) -> [usize; 4] {
-    let bench = Bench::new(name, Retention::Durable, None, sqlite);
+fn at_once(
+    name: &str,
+    (sqlite, gate): (bool, bool),
+    windows: [Option<(u64, u64)>; 2],
+    plays: usize,
+) -> [usize; 4] {
+    let bench = Bench::made(name, Retention::Durable, None, sqlite, gate);
     let mut tally = [0; 4];
     for play in 0..plays {
         let resource = format!("deploys/r{play}");
@@ -290,6 +323,9 @@ fn at_once(name: &str, sqlite: bool, windows: [Option<(u64, u64)>; 2], plays: us
             bench.remote.write(&resource, time, body.as_bytes());
         }
         let (before, barrier) = (bench.remote.queries(), Barrier::new(2));
+        if gate {
+            bench.remote.hold();
+        }
         let told = std::thread::scope(|scope| {
             let ask = |window| {
                 let (bench, barrier, resource) = (&bench, &barrier, &resource);
@@ -299,6 +335,15 @@ fn at_once(name: &str, sqlite: bool, windows: [Option<(u64, u64)>; 2], plays: us
                 })
             };
             let asks = windows.map(ask);
+            let began = Instant::now();
+            while gate && bench.remote.waiting() < 2 {
+                assert!(
+                    began.elapsed() < Duration::from_secs(5),
+                    "both queries arrive"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            bench.remote.release();
             asks.map(|ask| ask.join().expect("a question returns"))
         });
         let queries = bench.remote.queries() - before;
@@ -306,22 +351,22 @@ fn at_once(name: &str, sqlite: bool, windows: [Option<(u64, u64)>; 2], plays: us
         let refused = told.iter().filter(|told| told.starts_with("err")).count();
         let contended = told.iter().filter(|told| *told == "err Contended").count();
         assert_eq!(refused, contended, "{told:?}");
-        let reused = later.matches("reused telemetry").count();
-        let place = match (contended, reused) {
-            (0, 1) => 0,
-            (0, _) => 1,
-            (1, _) => 2,
+        let kept = told.iter().filter(|told| told.contains("kept=n")).count();
+        let place = match (contended, kept) {
+            (0, 2) => 0,
+            (0, 1) => 1,
+            (1, 1) => 2,
             _ => 3,
         };
         tally[place] += 1;
-        if play < 2 || place == 3 {
+        if play < 2 || place == 3 || (place == 2 && tally[2] < 3) {
             eprintln!("at once {name} {play}: {queries} queries; {told:?}; later: {later}");
         }
         assert_eq!(queries, 2, "each question at once calls the source");
     }
     eprintln!(
-        "at once {name}: {plays} plays; both answered and one note reused later {}; both answered and more \
-         notes reused later {}; one question Contended {}; other {}",
+        "at once {name}: {plays} plays; both answered and two notes kept {}; both answered and one note kept \
+         {}; one question Contended {}; other {}",
         tally[0], tally[1], tally[2], tally[3]
     );
     tally
@@ -329,10 +374,16 @@ fn at_once(name: &str, sqlite: bool, windows: [Option<(u64, u64)>; 2], plays: us
 
 #[test]
 fn two_questions_at_once_on_one_resource() {
-    let same = at_once("same", true, [SPAN, SPAN], 40);
-    let halves = at_once("halves", true, [Some((100, 150)), Some((150, 200))], 40);
-    let memory = at_once("memory", false, [SPAN, SPAN], 40);
-    for tally in [same, halves, memory] {
+    let halves = [Some((100, 150)), Some((150, 200))];
+    let tallies = [
+        at_once("same", (true, false), [SPAN, SPAN], 40),
+        at_once("halves", (true, false), halves, 40),
+        at_once("memory", (false, false), [SPAN, SPAN], 40),
+        at_once("gate", (true, true), [SPAN, SPAN], 40),
+        at_once("gate-halves", (true, true), halves, 40),
+        at_once("gate-memory", (false, true), [SPAN, SPAN], 40),
+    ];
+    for tally in tallies {
         assert_eq!(tally[3], 0);
         assert_eq!(tally.iter().sum::<usize>(), 40);
     }
