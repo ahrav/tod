@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use retrieval_port::flaw::Flaw;
+use retrieval_port::frames::{In, READ};
 use retrieval_port::provider::{Id, Provider};
 
 use crate::link::write_frame;
@@ -22,6 +23,9 @@ pub const EARLIER_AHEAD: u8 = 8;
 pub const EARLIER_BEHIND: u8 = 9;
 pub const STALL: u8 = 10;
 pub const HUGE: u8 = 11;
+/// When `In` can read the reply's byte, ID, text, and word, `REJECT` replaces the remaining payload with one
+/// rejection byte: 6 for `READ`, 3 for other tags.
+pub const REJECT: u8 = 12;
 
 pub struct Served {
     pub provider: Provider,
@@ -111,6 +115,15 @@ pub fn serve_data(shared: &Shared, mut stream: UnixStream) {
                 }
             }
             HUGE => drop(stream.write_all(&[0xff; 4])),
+            REJECT => {
+                let mut head = In(&reply);
+                let named = head.byte().and(head.id()).and(head.text()).and(head.word());
+                if named.is_some() {
+                    let kept = reply.len() - head.0.len();
+                    reply.truncate(kept);
+                    reply.push(if tag == READ { 6 } else { 3 });
+                }
+            }
             _ => {}
         }
         let _ = write_frame(&mut stream, &reply);

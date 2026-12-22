@@ -12,6 +12,7 @@ layer = "tool"
 
 [dependencies]
 retrieval-port = { path = "../retrieval-port" }
+model-wire = { path = "../model-wire" }
 tod-core = { path = "../../crates/tod-core" }
 # The feature compiles the kernel's retrieval consumer in, which this crate calls.
 tod-kernel = { path = "../../crates/tod-kernel", features = ["retrieval"] }
