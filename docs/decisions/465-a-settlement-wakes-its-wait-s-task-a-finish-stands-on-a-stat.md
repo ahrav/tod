@@ -47,10 +47,10 @@ can be read empty with no word once a second thread exists. And it is the smalle
 `Open(TaskId, Option<CorrelationId>)` for a page: what was asked for and the key it was asked behind. `rows` holds
 each returned key with its store version, and an absent key with none. Readings are equal by both, so the same
 key at another version is a new reading. `Engine::reading(slot, read)` takes the reading as a closure and has an
-empty default body, so a `Reading` is built only where an engine keeps it. `Gate::reading` calls it for a live
-slot, and `world::Watch` forwards it. The slot's record store wrapper reports once behind each `Ok` of `get`,
-`pending_events_by_correlation`, `open_waits_of_task` and `records_with`: each passes the gate as before,
-reports, then answers. A failed read and every other method report nothing.
+empty default body, so a `Reading` is built only where an engine keeps it. `Gate::reading` calls it behind the
+gate's pass, which admits a live slot alone, and `world::Watch` forwards it. The slot's record store wrapper
+reports once behind each `Ok` of `get`, `pending_events_by_correlation`, `open_waits_of_task` and `records_with`:
+each passes the gate as before, reports, then answers. A failed read and every other method report nothing.
 
 **The watch and `Found`.** `ports::Found` is what the stored rows give a verb as its answer: `Sent`,
 `Stored(WaitState)`, `Settled(OperationState)` or `Denied`. `slot::found(view, task, token, verb)` gives nothing
@@ -104,6 +104,27 @@ and
 The key of a `get` lands in `Reading`. The walk's counters and the window that opens on the last judged snapshot
 still wait, each with the ticket that first changes its code, and no test of the test module of `ports.rs` moves.
 
+**The oracle switch.** In `28-the-oracle-switch-and-the-cost-of-a-snapshot.md`, the exception that the entries of
+issues 425 and 426 state holds for the roles' checks as well. With the oracle off no watch opens, `answer.found`
+judges nothing, and a dispatch's `Denied(Publish)` is a refusal by `classify`. With the oracle on, a
+`Denied(Publish)` where a watch stands and gives another answer than `Denied` is an unclassified error; a
+denial that matches its watch, a denial where no watch stands and a denial of an owner-bound send stay refusals.
+The doc comment of `report::Oracle` keeps its text, and this entry states the exception.
+
+**The order of `dispatch`'s answers.** `24-the-oracle-stays-neutral-where-the-contract-is-open.md` ends with the
+sentence
+
+> No rule reads what the first `dispatch` that meets an unknown outcome returns, the order of `dispatch`'s
+> refusals, or the result of a claim by the current holder or at the exact instant of expiry.
+
+The denial judge and `answer.found` now read part of that order, as
+`11-dispatch-answers-from-an-operation-s-state-only-while-its-ta.md` gives it for the reference kernel: the
+fence stands ahead of the operation's state, and a stored `Confirmed`, `Failed` or `Unknown` answers from the
+state alone ahead of `Denied(Publish)`, which `found` gives only beside an `Intended` or a `Dispatched`
+operation. The sentence's other clauses stand: the watch ends at the slot's `Deliver` or `Lookup` call, so the
+first `dispatch` that meets an unknown outcome stays unjudged, and no rule reads a claim's result. A kernel ticket
+that moves `Denied(Publish)` in that order changes the arm of `Dispatch` in `found` with it.
+
 **The witnesses' equality.** The landed test `every_dev_seed_passes_and_restores_each_move` of
 `tests/authority.rs` compared the two runs of each sweep seed by their digests alone. It now also asserts that
 their witnesses are equal, as the span case's test does. The wrong build that shows why lowers, with the oracle
@@ -122,9 +143,9 @@ snapshot of the request's commit, which holds the grant; the swap changes a fiel
 control ends by `cancel_task`, since the kernel has no verb that cancels an operation, and the end rule accepts
 the operation left `Intended` beside its cancelled task. Its twin,
 `a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error`, takes the same acts to another
-destination, where the host's unjudged act clears the authority of the task's scope: the kernel denies the send,
-the watch stands on no answer, and `settled` fails as `unclassified-error` with `Denied(Publish)`. The twin shows
-the judge's failing branch; it rests on a host commit that the judge does not see, which no listed case makes.
+destination, where the role's dispatch answers `Denied(Publish)` under its mark without calling the kernel while
+the stored rows and the judged snapshot both grant the send: the watch stands on no answer, and `settled` fails as
+`unclassified-error` with `Denied(Publish)`. The twin shows the judge's failing branch on a wrong answer.
 
 **The cost.** With the oracle on, a watched call builds one `Reading` for each of its answered reads, and each
 judged snapshot takes one `found` for each slot's watch. With the oracle off no watch opens and no `Reading` is
@@ -158,4 +179,7 @@ the field `Core.sought` have none: the paragraph "The watch and `Found`" states 
 that the doc of `Sought` would add. The doc comment of `Run::judge` and the module doc of `engine.rs` keep their
 base wording, which says the engine releases its lock before a predicate; the paragraph "The windows judged under
 the lock" states the exception, and the start mark's `found` stands under the lock as well. The doc of
-`slot::woke` says "the wait's task", which the paragraph "The rule `woke`" states for several settlements.
+`Rules.finished` names the locals `done` and `self.world.judged()` of `Engine::after`: it holds the mark of a
+finishing step whose applied commit puts the lease's task in a world with owner links. The doc of
+`Engine::reading` says the wrapper calls it behind a successful key or page read: the paragraph "The read hook"
+names the four methods that report.

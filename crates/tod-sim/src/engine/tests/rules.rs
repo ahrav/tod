@@ -1089,6 +1089,9 @@ fn a_sought_answer_is_taken_at_each_new_read_and_kept_at_a_repeated_one() {
     assert_eq!(sought.fresh, open, "a repeated reading keeps the cut");
     sought.read(row(Some(2)));
     assert_eq!(sought.fresh, done, "the same key at another version");
+    sought.take(&view(Some(WaitState::Open)));
+    sought.read(row(Some(1)));
+    assert_eq!(sought.fresh, done, "a reading repeated behind another");
     let empty = || Reading {
         asked: Asked::Page(IndexEntry::ChildOf(id), None),
         rows: Vec::new(),
@@ -1113,11 +1116,18 @@ type Dispatched = (
     Result<(), Failure>,
 );
 
+type Send = fn(
+    &tod_kernel::Kernel,
+    &tod_core::verbs::Lease,
+    tod_core::records::OperationId,
+) -> Result<tod_core::records::OperationState, tod_kernel::KernelError>;
+
 /// The role takes one action per step under the lease for the first arrival's task. The host grants publish
 /// authority for `to` throughout the task's scope chain.
 fn dispatched_behind(
     to: tod_core::records::DestinationId,
     edit: fn(&crate::slot::SlotContext, &tod_core::verbs::Lease, tod_core::records::OperationId),
+    send: Send,
 ) -> (Report, Option<Dispatched>) {
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::records::EffectKind;
@@ -1163,7 +1173,7 @@ fn dispatched_behind(
             4 => {
                 let id = sent?;
                 let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
-                    kernel.dispatch(&lease, id)
+                    send(kernel, &lease, id)
                 });
                 let watched = ctx.found();
                 let judged = settled(ctx, id, &answer);
@@ -1212,17 +1222,20 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
     use tod_core::records::DestinationId;
     use tod_kernel::{DenialKind, KernelError};
     let owner = DestinationId::new(OWNER).expect("the owner's destination");
-    let (report, seen) = dispatched_behind(owner, |ctx, _, id| {
-        let blobs = ctx.world().host().ports().blob_store;
-        host_put(ctx, &Key::Operation(id), |row| {
-            if let Record::Operation(operation) = row {
-                let swapped = blobs.put(operation.compartment, b"no header");
-                operation.payload_hash = swapped.expect("the blob is stored");
-            }
-        });
-    });
-    let text = report.failure_text().unwrap_or_default();
-    assert_eq!(report.failure, None, "{text}");
+    let (report, seen) = dispatched_behind(
+        owner,
+        |ctx, _, id| {
+            let blobs = ctx.world().host().ports().blob_store;
+            host_put(ctx, &Key::Operation(id), |row| {
+                if let Record::Operation(operation) = row {
+                    let swapped = blobs.put(operation.compartment, b"no header");
+                    operation.payload_hash = swapped.expect("the blob is stored");
+                }
+            });
+        },
+        |kernel, lease, id| kernel.dispatch(lease, id),
+    );
+    passed(&report);
     let (answer, watched, judged) = seen.expect("the role dispatched");
     assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
     assert_eq!(watched, Some(None));
@@ -1231,19 +1244,13 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
 
 #[test]
 fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
-    use tod_core::ports::record_store::Record;
-    use tod_core::records::Authority;
     use tod_kernel::{DenialKind, KernelError};
-    let (report, seen) = dispatched_behind(to(0), |ctx, lease, _| {
-        let scope = ctx.world().task(lease.task).expect("the leased task").scope;
-        host_put(ctx, &Key::Scope(scope), |row| {
-            if let Record::Scope(scope) = row {
-                scope.authority = Authority::empty();
-            }
-        });
-    });
-    let text = report.failure_text().unwrap_or_default();
-    assert_eq!(report.failure, None, "{text}");
+    let (report, seen) = dispatched_behind(
+        to(0),
+        |_, _, _| (),
+        |_, _, _| Err(KernelError::Denied(DenialKind::Publish)),
+    );
+    passed(&report);
     let (answer, watched, judged) = seen.expect("the role dispatched");
     assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
     assert_eq!(watched, Some(None));

@@ -43,7 +43,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, registration, woke,
+    found, grounds, opens, registration, watched, woke,
 };
 use crate::world::World;
 
@@ -1970,11 +1970,7 @@ impl Engine for Run {
             core.windows.insert(slot, held);
         }
         core.sought.remove(&slot);
-        let watched = matches!(
-            verb,
-            Verb::RequestEffect(_) | Verb::RegisterWait(_) | Verb::Dispatch(_)
-        );
-        if watched
+        if watched(verb)
             && self.oracle == Oracle::On
             && let Some(lease) = lease
             && let Some(last) = core.last.clone()

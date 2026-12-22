@@ -493,9 +493,7 @@ impl Gate {
     }
 
     fn reading(&self, read: impl Fn() -> Reading) {
-        if !self.is_dead() {
-            self.engine.reading(self.slot, &read);
-        }
+        self.engine.reading(self.slot, &read);
     }
 
     fn paged(

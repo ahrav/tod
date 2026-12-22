@@ -756,8 +756,8 @@ pub fn wakes(task: &Task) -> Task {
 
 /// Each wait that moves from `Open` in `before` to `Completed` or `TimedOut` in `after` counts one `woke`
 /// premise. Clause `woke.task` fails at the wait's task where its row in `after` differs from `wakes` of its row
-/// in `before`. Clause `woke.put` fails at each task row whose store version differs between the two, unless
-/// that row is the wait's task and `wakes` changes it.
+/// in `before`. When a wait settles, clause `woke.put` fails at each task in `moved`, unless a settled wait
+/// names that task and `wakes` changes its row.
 pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "woke";
     let settled = |id| {
@@ -810,6 +810,14 @@ pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
     tally
 }
 
+#[must_use]
+pub const fn watched(verb: &Verb) -> bool {
+    matches!(
+        verb,
+        Verb::RequestEffect(_) | Verb::RegisterWait(_) | Verb::Dispatch(_)
+    )
+}
+
 /// `found` models the kernel's answer to `verb` for `task` under `token` using `view`. The task's row must be
 /// well-formed, have a lease holder and hold the granted `token`. A `Dispatch` reads the kernel's admission of
 /// a send.
@@ -842,7 +850,9 @@ pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) ->
                 OperationState::Intended | OperationState::Dispatched => {
                     blocked(view, held, &operation.destination).then_some(Found::Denied)
                 }
-                settled => Some(Found::Settled(settled)),
+                settled @ (OperationState::Confirmed
+                | OperationState::Failed
+                | OperationState::Unknown) => Some(Found::Settled(settled)),
             }
         }
         _ => None,
@@ -2640,8 +2650,29 @@ mod tests {
                     assert_eq!(left, (vec![("woke.task", own.clone())], 1));
                     let wide = judge(&from, &at(settled, 2, (awake, 2), 2));
                     assert_eq!(wide, (vec![("woke.put", theirs.clone())], 1));
+                    let mut odd = awake.clone();
+                    odd.exposed = !odd.exposed;
+                    let off = judge(&from, &at(settled, 2, (&odd, 2), 1));
+                    assert_eq!(off, (vec![("woke.task", own.clone())], 1));
                 }
             }
+            let mut far = wait(Open);
+            far.correlation_id = CorrelationId::mint(START, 31).expect("an id");
+            far.task = other;
+            let two = |state, version, (held, by): (&Task, &Task)| {
+                let mut theirs = far.clone();
+                theirs.state = state;
+                let rows = [Record::Wait(wait(state)), Record::Wait(theirs)];
+                let rows = rows
+                    .into_iter()
+                    .chain([held, by].map(|row| Record::Task(row.clone())));
+                let rows = rows.map(|row| Versioned::new(row, version));
+                Snapshot::new(START, rows, Vec::new(), Vec::new())
+            };
+            let (asleep, awake) = (row(other, Waiting, false), row(other, Pending, false));
+            let from = two(Open, 1, (&woken[0].0, &asleep));
+            let both = judge(&from, &two(Completed, 2, (&woken[0].1, &awake)));
+            assert_eq!(both, (vec![], 2), "two settlements in one change");
             let unwoken = [(Pending, false), (Running, true), (Done, false)];
             for held in unwoken.map(|(state, woken)| row(task(), state, woken)) {
                 let from = at(Open, 1, (&held, 1), 1);
@@ -2834,6 +2865,22 @@ mod tests {
             let later = token.successor().expect("a later token");
             let got = found(&plain(Confirmed), task(), later, &dispatch);
             assert_eq!(got, None, "another token");
+            let unbounded: Edit = |held| held.lease_expires_at = None;
+            let got = found(
+                &view(Confirmed, |_| (), unbounded),
+                task(),
+                token,
+                &dispatch,
+            );
+            assert_eq!(got, None, "a lease holder with no expiry");
+            let last = FencingToken::new(u64::MAX).expect("a token");
+            let first: Edit = |held| held.fencing_token = FencingToken::INITIAL;
+            let top: Edit =
+                |held| held.fencing_token = FencingToken::new(u64::MAX).expect("a token");
+            for (edit, reserved) in [(first, FencingToken::INITIAL), (top, last)] {
+                let got = found(&view(Confirmed, |_| (), edit), task(), reserved, &dispatch);
+                assert_eq!(got, None, "the reserved token {reserved:?}");
+            }
         }
     }
 }
