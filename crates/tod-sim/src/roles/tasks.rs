@@ -1791,6 +1791,38 @@ mod tests {
             assert_eq!(counted, [0, 1, 2].map(|at| at == form), "{label}");
             let marks = [&inside, &run.standing].map(|mark| mark.load(Ordering::Relaxed));
             assert_eq!(marks, [1, 0], "{label}");
+            let key = if form == 0 { MAX_ROWS } else { 0 };
+            assert!(slot.tried(Attempt("bulk", 0, key)), "{label}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn no_park_over_the_bound_starts_beside_no_open_wait_or_names_a_stored_wait() {
+        for stored in [false, true] {
+            let label = format!("the row's wait stored: {stored}");
+            let (rig, mut slot, mut run, _) = bulk_rig(stored.then(late_wait));
+            run.bulk[1] = false;
+            if stored {
+                let held = run.held(&slot).expect("a lease");
+                let ahead = waits::register(&mut slot, &held, 0, late_wait(), None, None);
+                assert_eq!(ahead, Ok(Did::Acted), "{label}");
+            }
+            let handled =
+                |run: &Run, slot: &SlotContext| Run::handled(&run.held(slot).expect("a lease"), 0);
+            for _ in 0..2 {
+                if !stored && !handled(&run, &slot) {
+                    assert_eq!(run.step_row(&mut slot), Ok(Did::Acted), "{label}");
+                }
+            }
+            assert_eq!(handled(&run, &slot), !stored, "{label}");
+            let from = rig.engine.seen().len();
+            let stepped = run.step_row(&mut slot).map_err(|failure| failure.id);
+            assert_eq!(stepped, Ok(Did::Acted), "{label}");
+            let started = started(&rig, from);
+            assert_eq!(started.len(), 1, "{label}: {started:?}");
+            assert!(!opens(&started[0].0), "{label}: {started:?}");
+            assert_eq!(run.bulk, [true, false, true], "{label}");
             rig.engine.release();
         }
     }

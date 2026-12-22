@@ -121,8 +121,7 @@ picked in the state that form 1 left is spent with no call. An `Ok` of a step ov
 this entry. The landed rules judge what an applied commit of such a step leaves: `commit_step` reads the store behind
 the call's first applied commit, and `end_operations` fails I2.m for each operation left `Intended`, unless its task is
 cancelled or the operation stands behind a blocked row. The store refuses a commit over the bound, so no such commit is
-reachable with the kernel and the store as they stand. No test of the repository fails where the engine's `reading`
-stops handing a reading to the ground; the planted kernel changes below are what shows it at work. The limit of two
+reachable with the kernel and the store as they stand. The limit of two
 steps in flight keeps no run below the cap by construction. Over seeds 0 to 219,999 the unchanged kernel passes the
 case, and its largest run makes 1,151 port calls, at seed 64,729; that is a sample and bounds no other seed. A limit of
 one leaves more room, and six of the 13 distinct planted kernels below then pass every seed of 0 to 1,023.
@@ -138,6 +137,14 @@ of the ticket, and three lines hold them, each the first failing seed of its row
   puts the wait; and g055, that check dropped as it is added;
 - seed 537: g060 and g060s, that second read not made, which are one kernel;
 - seed 438: g061, the second read of the intents, the handled events and the task made and its answer left unused.
+
+The probe of the ticket planted one more change: the size branch answers `TooLarge` with none of its three second
+reads made. It fails the case at 22 seeds of 0 to 1,023, as `unclassified-error`, and at none that the list held, so
+seed 115, the first of them, is a fourth line. Seven other changes of the probe pass the case at each of those
+seeds, so the case judges none of them: the second read leaves out the task's row, the intents or the handled events,
+or reads the guards and no put, or reads the completions of one page; the size test refuses from 64 entries on; the
+read of the lease behind the refusal is left out. The ground reads the task's state, a park's `Open` wait and a new
+wait's pending completions, and no version of a row that the step puts.
 
 Each of the seven fails by form 0, the park that names no wait. c619w fails at 537 and c620w at 721. The other six
 fail at seeds that the list held: g057, g058, g058s and c630w at 3, c610w at 38 and c632 at 32. The unchanged kernel

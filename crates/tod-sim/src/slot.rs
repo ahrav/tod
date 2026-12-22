@@ -2193,6 +2193,9 @@ mod tests {
             let continuing = &ground(Continue, Vec::new());
             let park = &ground(Park, Vec::new());
             let naming = &ground(Park, vec![correlation()]);
+            let later = CorrelationId::mint(START, 27).expect("a time inside the id range");
+            let two = ground(Park, vec![correlation(), later]);
+            assert_eq!(two, *naming, "the first wait that the step names");
             let beside = |state, extra: Vec<Record>| {
                 let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
                 held.state = state;
