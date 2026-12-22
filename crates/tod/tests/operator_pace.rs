@@ -3396,6 +3396,23 @@ fn word_said(data: &Path, stop_at: Option<&str>) -> (Option<i32>, Vec<String>, V
     (code, out, err, from.elapsed().as_millis())
 }
 
+fn word_filtered(data: &Path) -> (Option<i32>, Vec<String>, Vec<String>, u128) {
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--quiet", "--wait", "--pipe", "--collect"]);
+    command.args(["-p", "SystemCallFilter=~renameat2"]);
+    command.args(["-p", "SystemCallErrorNumber=EINVAL"]);
+    command.arg(env!("CARGO_BIN_EXE_tod"));
+    command.arg("replace-spool").arg(data).stdin(Stdio::null());
+    let from = Instant::now();
+    let output = command.output().expect("the manager runs the built binary");
+    let lines = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (out, err) = (lines(&output.stdout), lines(&output.stderr));
+    (output.status.code(), out, err, from.elapsed().as_millis())
+}
+
 fn names_under(dir: &Path) -> Vec<String> {
     let listed = fs::read_dir(dir).expect("the directory lists");
     let mut names: Vec<String> = listed
@@ -3416,6 +3433,7 @@ struct WordRoot {
     held: Case,
     side: Side,
     settings: Vec<String>,
+    served: Option<Served>,
 }
 
 impl WordRoot {
@@ -3441,6 +3459,7 @@ impl WordRoot {
             "StartLimitIntervalSec=0",
             "UMask=0077",
         ];
+        let served = std::env::var_os("TOD_WORD_SERVE").map(|_| Served::new(&side, 60));
         Self {
             case,
             held,
@@ -3449,7 +3468,25 @@ impl WordRoot {
                 .iter()
                 .map(|setting| (*setting).to_owned())
                 .collect(),
+            served,
         }
+    }
+
+    fn at_rest(&self, limit: Duration) -> bool {
+        if self.served.is_none() {
+            return rests(&self.side, limit);
+        }
+        let level = || {
+            let read = health_through(&self.side).ok();
+            read.is_some_and(|read| read.pending == Some(0) && read.leases == 0)
+                && unread_now(&self.side, CALL) == Some(0)
+        };
+        comes_inside(limit, || {
+            level() && {
+                std::thread::sleep(Duration::from_secs(1));
+                level()
+            }
+        })
     }
 
     fn root(&self) -> &Path {
@@ -3465,7 +3502,10 @@ impl WordRoot {
 
     fn up(&self, label: &str, hint: &str) -> (Unit, bool) {
         let (lines, from) = (self.side.lines(), now_ms());
-        let unit = Unit::service(hint, &self.settings, self.root(), &self.side);
+        let unit = match &self.served {
+            Some(served) => served.unit(hint, self.root(), &self.side),
+            None => Unit::service(hint, &self.settings, self.root(), &self.side),
+        };
         let came = comes_inside(Duration::from_secs(20), || {
             self.side.lines() > lines && health_through(&self.side).is_ok()
         });
@@ -3503,7 +3543,7 @@ impl WordRoot {
         let (unit, came) = self.up(label, "word-fill");
         assert!(came, "{label}: the unit comes up over the kept root");
         let (ids, answers) = self.posts(&format!("{label}-end"), 14);
-        let rested = rests(&self.side, Duration::from_secs(60));
+        let rested = self.at_rest(Duration::from_secs(60));
         println!(
             "{label}: 14 posts to the range's end answered {answers:?}; at rest {rested}; the status's \
              spool line: {:?}",
@@ -3511,7 +3551,10 @@ impl WordRoot {
         );
         let took = unit.stop();
         drop(unit);
-        println!("{label}: the unit's stop at the end: {took} ms");
+        println!(
+            "{label}: the unit's stop at the end: {took} ms; the files under data behind it: {:?}",
+            sizes_under(&data(self.root()))
+        );
         ids
     }
 
@@ -3634,13 +3677,41 @@ fn word_row(kept: &Path, row: &str) {
             at.told(&format!("{label}: behind the stop of {took} ms"), &said);
             assert_eq!(said.0, Some(0), "{label}: the word on the stopped root");
         }
+        "refused" => {
+            all.extend(at.to_its_end(&label));
+            let ahead = names_under(&d);
+            let said = word_filtered(&d);
+            at.told(
+                &format!("{label}: under a filter that answers renameat2 with EINVAL"),
+                &said,
+            );
+            assert_eq!(said.0, Some(1), "{label}: the word where the exchange is refused");
+            println!(
+                "{label}: the names under data ahead of the refused word: {ahead:?}; the spool directory \
+                 holds: {:?}",
+                names_under(&d.join("spool"))
+            );
+            spool_told(root, &format!("{label}: behind the refused word"));
+            let (unit, came) = at.up(&label, "word-refused");
+            assert!(came, "{label}: the start behind the refused word");
+            let (_, answers) = at.posts(&format!("{label}-old"), 2);
+            let took = unit.stop();
+            drop(unit);
+            println!(
+                "{label}: the start behind the refused word took two new keys as {answers:?}; its stop \
+                 {took} ms"
+            );
+            let said = word_said(&d, None);
+            at.told(&format!("{label}: the word again with no filter"), &said);
+            assert_eq!(said.0, Some(0), "{label}: the word on the stopped root");
+        }
         _ => panic!("{label}: no such row"),
     }
     let (unit, came) = at.up(&label, "word-again");
     assert!(came, "{label}: the start behind the word");
     let (new_ids, new_answers) = at.posts(&format!("{label}-new"), 8);
     let repeats = posted(&at.side, &all[..all.len().min(4)]);
-    let rested = rests(&at.side, Duration::from_secs(60));
+    let rested = at.at_rest(Duration::from_secs(60));
     println!(
         "{label}: behind the word: new keys answered {new_answers:?}; repeats of keys handled ahead of it \
          answered {repeats:?}; at rest {rested}; the spool line {:?}; the document: {}",
@@ -14696,7 +14767,7 @@ fn a_first_start_or_word_of_this_build_over_a_kept_root_is_timed_and_tried_again
     side.port = free_port();
     let side = side;
     let d = shown(&data(root));
-    if arm == "read-once" {
+    if arm == "read-once" || std::env::var_os("TOD_RAISE_READ_FIRST").is_some() {
         let read = format!("find {d} -type f -exec cat {{}} + > /dev/null");
         println!(
             "{label}: each file under data read once: {:?}",
