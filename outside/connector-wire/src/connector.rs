@@ -18,6 +18,7 @@ pub struct SourceConnector {
     clock: Arc<AtomicU64>,
     flaw: Option<Flaw>,
     after: bool,
+    missing_down: bool,
     calls: AtomicU64,
     tripped: AtomicBool,
     last: Mutex<Option<(Read, Answer)>>,
@@ -31,10 +32,17 @@ impl SourceConnector {
             clock,
             flaw,
             after: false,
+            missing_down: false,
             calls: AtomicU64::new(0),
             tripped: AtomicBool::new(false),
             last: Mutex::new(None),
         }
+    }
+
+    #[must_use]
+    pub fn answering_a_missing_resource_as_unavailable(mut self) -> Self {
+        self.missing_down = true;
+        self
     }
 
     #[must_use]
@@ -141,6 +149,13 @@ impl SourceConnector {
             Some(_) if self.has(Flaw::PartStatesTheWindowAsked) => Some(asked),
             Some(end) => Window::new(asked.from(), Timestamp::from_millis(end)),
             None if self.has(Flaw::WholeStatesNoWindow) => None,
+            None if self.has(Flaw::StatesTheSpanOfItsRows) && !rows.is_empty() => {
+                let (first, last) = (rows[0].at, rows[rows.len() - 1].at);
+                Window::new(
+                    Timestamp::from_millis(first),
+                    Timestamp::from_millis(last + 1),
+                )
+            }
             None if rows.len() == held && self.has(Flaw::WholeResourceStatesNoWindow) => None,
             None => Some(self.widened(asked).unwrap_or(asked)),
         });
@@ -195,6 +210,9 @@ impl SourceConnector {
                 Answer::unavailable(reference, at)
             }
             Reply::Forbidden => Answer::denied(reference, at),
+            Reply::NoSuchResource if self.missing_down => {
+                Answer::unavailable(reference, Timestamp::from_millis(seen))
+            }
             Reply::NoSuchResource => nothing(Timestamp::from_millis(seen)),
             rows @ Reply::Rows { .. } => self.rows(read, reference, seen, call, rows),
         }

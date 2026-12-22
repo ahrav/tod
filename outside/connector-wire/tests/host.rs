@@ -298,3 +298,25 @@ fn two_guesses_decide_what_a_later_question_reuses() {
         "missing fresh: statement read telemetry n2 - -",
     ]);
 }
+
+#[test]
+fn a_missing_resource_answered_unavailable_is_not_kept() {
+    let (source, clock) = Default::default();
+    let make = |source, clock| {
+        SourceConnector::new(source, clock, None).answering_a_missing_resource_as_unavailable()
+    };
+    let w = World::over(None, source, clock, make, Retention::Durable);
+    w.clock.store(1_000, Ordering::SeqCst);
+    read(&w, "missing", "deploys/web", None);
+    w.source.write("deploys/web", 500, b"first;".to_vec());
+    later(&w, "missing", "deploys/web", None);
+    later(&w, "missing again", "deploys/web", None);
+    said(&[
+        "missing: answered Unavailable window=none observed=1000 revision=none kept=- bytes=-",
+        "missing later: 1 queries",
+        "missing later: answered Whole(Unstated) window=none observed=1000 revision=w1 kept=n1 bytes=\"first;\"",
+        "missing later: statement read telemetry n1 - -",
+        "missing again later: 0 queries",
+        "missing again later: statement reused telemetry n1 - -",
+    ]);
+}

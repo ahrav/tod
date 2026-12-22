@@ -37,12 +37,13 @@ fn play(
     }
     world.clock.store(400_000, Ordering::SeqCst);
     let mut lines = Vec::new();
+    let mut allowance = 0;
     for step in steps {
         let before = world.source.queries().len();
         match step {
             Step::Ask(window, reuse) => {
                 let told = world
-                    .ask(asked(API, *window), 0, *reuse)
+                    .ask(asked(API, *window), allowance, *reuse)
                     .expect("the question returns");
                 let calls = world.source.queries().len() - before;
                 lines.push(format!("ask {window:?} {reuse:?}: {calls} calls"));
@@ -57,6 +58,7 @@ fn play(
                         .map(|line| format!("  statement: {line}")),
                 );
             }
+            Step::Allow(millis) => allowance = *millis,
             Step::Write(at, body) => world.source.write(API, *at, body.as_bytes().to_vec()),
             Step::Stored(name) => {
                 let stored = world.stored(name);
@@ -73,6 +75,7 @@ fn play(
 
 enum Step {
     Ask(Option<(u64, u64)>, Reuse),
+    Allow(u64),
     Write(u64, &'static str),
     Stored(&'static str),
 }
@@ -213,4 +216,69 @@ fn holds(lines: &[String], wanted: &[&str]) {
             "no line reads: {line}"
         );
     }
+}
+
+#[test]
+fn a_whole_answer_that_states_the_span_of_its_rows() {
+    use Step::{Ask, Stored};
+    let rows = [(100, "a;"), (150, "b;"), (250, "c;")];
+    let steps = [
+        Ask(Some((50, 400)), Reuse::Shared),
+        Stored("n1"),
+        Ask(Some((50, 400)), Reuse::Shared),
+        Ask(Some((120, 200)), Reuse::Shared),
+    ];
+    let lines = both(
+        "narrower",
+        Some(Flaw::StatesTheSpanOfItsRows),
+        &rows,
+        &steps,
+    );
+    let wanted = [
+        "  statement: read telemetry n1 50 400",
+        "stored n1: window 100 251 | a;b;c;",
+        "ask Some((50, 400)) Shared: 2 calls",
+        "  statement: reused telemetry n1 100 251",
+        "ask Some((120, 200)) Shared: 0 calls",
+    ];
+    holds(&lines, &wanted);
+}
+
+#[test]
+fn an_allowance_cuts_a_kept_answer_ahead_of_its_observation_time() {
+    use Step::{Allow, Ask};
+    let rows = [(30_000, "a;"), (90_000, "b;"), (150_000, "c;")];
+    let steps = [
+        Ask(Some((70_000, 130_000)), Reuse::Shared),
+        Allow(300_000),
+        Ask(Some((70_000, 130_000)), Reuse::Shared),
+        Allow(400_000),
+        Ask(Some((70_000, 130_000)), Reuse::Shared),
+    ];
+    for flaw in [None, Some(Flaw::StatesAWiderWindowThanItRead)] {
+        let lines = both("allowance", flaw, &rows, &steps);
+        let wanted = [
+            "  statement: reused telemetry n1 70000 100000",
+            "  statement: read telemetry n2 100000 130000",
+            "  statement: read telemetry n3 70000 130000",
+        ];
+        holds(&lines, &wanted);
+    }
+}
+
+#[test]
+fn eight_windowed_reads_that_state_no_window_fill_the_positions() {
+    use Step::Ask;
+    let rows = [(100, "a;"), (150, "b;"), (250, "c;")];
+    let steps: Vec<Step> = (0..9)
+        .map(|_| Ask(Some((100, 200)), Reuse::Shared))
+        .collect();
+    let lines = both("bound", Some(Flaw::WholeStatesNoWindow), &rows, &steps);
+    let wanted = [
+        "  statement: read telemetry n8 100 200",
+        "  statement: read telemetry - 100 200",
+    ];
+    holds(&lines, &wanted);
+    let calls = lines.iter().filter(|line| line.ends_with(": 1 calls"));
+    assert_eq!(calls.count(), 9, "each of the nine questions calls");
 }

@@ -29,10 +29,11 @@ pub enum Flaw {
     PartStatesTheWindowAsked,
     TruncatesLongContent,
     WholeStatesNoWindow,
+    StatesTheSpanOfItsRows,
 }
 
 impl Flaw {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::ReadsTwice,
         Self::AnswersAnEqualReadFromItsLastAnswer,
         Self::StopsCallingBehindAnOutage,
@@ -60,6 +61,7 @@ impl Flaw {
         Self::PartStatesTheWindowAsked,
         Self::TruncatesLongContent,
         Self::WholeStatesNoWindow,
+        Self::StatesTheSpanOfItsRows,
     ];
 
     #[must_use]
@@ -88,6 +90,7 @@ impl Flaw {
                 "trait 6: the reference identifies the resource asked"
             }
             Self::WholeStatesNoWindow
+            | Self::StatesTheSpanOfItsRows
             | Self::WholeResourceStatesNoWindow
             | Self::WidensLongWindows
             | Self::StatesAWiderWindowThanItRead => {
