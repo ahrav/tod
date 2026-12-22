@@ -3073,7 +3073,10 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
         OpenError::JournalMode
     );
     let log = dir.join(format!("{FILE_NAME}-wal"));
-    fs::write(&log, vec![7_u8; 4096]).expect("write a log with no valid frame");
+    let mut made = vec![7_u8; 4096];
+    made[24..28].fill(0x54);
+    made[28..32].fill(0x8c);
+    fs::write(&log, made).expect("write a log with no valid frame");
     fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600");
     drop(SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode"));
     assert!(!log.exists(), "the sole connection's close removes the log");
@@ -3081,6 +3084,38 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
         SqliteStore::open(&dir, clock()).expect_err("rollback mode again"),
         OpenError::JournalMode
     );
+    remove(&parent);
+}
+
+#[test]
+fn a_rollback_mode_store_beside_a_log_whose_header_fails_its_checksum_is_refused_at_each_open() {
+    let parent = fresh("rollback-beside-changed-log");
+    let base_dir = parent.join("base");
+    drop(SqliteStore::create(&base_dir, clock()).expect("create"));
+    Connection::open(base_dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA journal_mode = DELETE")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("switch the copy to rollback mode");
+    let base = fs::read(base_dir.join(FILE_NAME)).expect("read the rollback-mode store");
+    assert_eq!(&base[18..20], &[1, 1], "a rollback-mode header");
+    let dir = parent.join("store");
+    let made = vec![7_u8; 4096];
+    store_beside_log(&dir, &base, 0, &made);
+    for open in ["the first open", "the second open"] {
+        assert_eq!(
+            (
+                SqliteStore::open(&dir, clock()).map(drop),
+                store_and_log(&dir)
+            ),
+            (
+                Err(failed("compare the log with the engine's index")),
+                (Some(base.clone()), Some(made.clone()))
+            ),
+            "{open}: the refusal at the comparison, and the store file and the log keep their bytes"
+        );
+    }
     remove(&parent);
 }
 
@@ -3106,7 +3141,10 @@ fn a_rollback_mode_store_whose_log_the_first_open_emptied_refuses_a_second_call(
         "a rollback-mode header"
     );
     let dir = case.store("store");
-    store_beside_log(&dir, &base, 0, &[7_u8; 4096]);
+    let mut made = [7_u8; 4096];
+    made[24..28].fill(0x54);
+    made[28..32].fill(0x8c);
+    store_beside_log(&dir, &base, 0, &made);
     let log = dir.join(format!("{FILE_NAME}-wal"));
     let first =
         SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode");
