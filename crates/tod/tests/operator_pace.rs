@@ -9421,6 +9421,26 @@ fn a_root_grows_to_a_count_of_arrivals_through_the_listener_and_is_kept() {
     let (ahead, chunk) = (knob("TOD_GROWN_AHEAD", 384), knob("TOD_GROWN_CHUNK", 128));
     let (case, held) = (Case::new("grown-root"), Case::new("grown-side"));
     let root = case.root();
+    let tag = std::env::var("TOD_GROWN_TAG").unwrap_or_else(|_| "g".to_owned());
+    let from_kept = std::env::var_os("TOD_GROWN_ROOT").map(PathBuf::from);
+    if let Some(from) = &from_kept {
+        let by_reference = format!(
+            "cp -a --reflink=always {}/var {}/",
+            from.display(),
+            root.display()
+        );
+        assert!(
+            shell(&by_reference),
+            "{label}: the kept root is copied by reference"
+        );
+        let opened = Instant::now();
+        let said = binary(root, &["status"]);
+        println!(
+            "{label}: the kept root copied by reference; this build's status on the stopped root \
+             in {} ms: {said}",
+            opened.elapsed().as_millis()
+        );
+    }
     let mut side = Side::new(held.root(), root);
     side.port = free_port();
     let side = side;
@@ -9430,7 +9450,7 @@ fn a_root_grows_to_a_count_of_arrivals_through_the_listener_and_is_kept() {
     let mut ids: Vec<String> = Vec::new();
     while asked < count {
         let now = chunk.min(count - asked);
-        ids.extend(burst_of(&side, &format!("g{asked}"), now, &taken));
+        ids.extend(burst_of(&side, &format!("{tag}{asked}"), now, &taken));
         asked += now;
         let from = Instant::now();
         while (ids.len() as u64).saturating_sub(ended_by_the_notes(&side)) > ahead {
@@ -9476,7 +9496,13 @@ fn a_root_grows_to_a_count_of_arrivals_through_the_listener_and_is_kept() {
     println!("{label}: status {}", status_of(root));
     let rows = rows(root, &ids);
     println!("{label}: rows {}", rows.line());
-    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
+    let whole = if from_kept.is_some() {
+        sound
+    } else {
+        rows.whole(ids.len())
+    };
+    assert!(whole, "{label}: the rows: {}", rows.line());
 }
 
 struct Tried {
