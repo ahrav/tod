@@ -15448,6 +15448,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut verdict_states: BTreeMap<String, u64> = BTreeMap::new();
     let mut no_verdict_pairs: Vec<String> = Vec::new();
     let mut leaf_us = Vec::new();
+    let mut leaf_rows: Vec<u64> = Vec::new();
     let mut fourth: BTreeMap<String, u64> = BTreeMap::new();
     let (mut fourth_refused, mut differing) = (Vec::new(), Vec::new());
     let mut seed = knob("TOD_TELL_SEED", 28);
@@ -15582,6 +15583,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                 }
                 if let Some(leaf) = &pair.leaf_step {
                     leaf_us.push(u64::try_from(leaf.us).unwrap_or(u64::MAX));
+                    leaf_rows.push(leaf.rows);
                     let by_engine = pair.fourth(pair.page_step.as_ref());
                     let by_images = pair.fourth(Some(leaf));
                     let as_of = pair.fourth_as_of(Some(leaf));
@@ -15688,6 +15690,12 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         spread(&mut leaf_us),
         fourth_refused.len(),
         differing.len()
+    );
+    let none = leaf_rows.iter().filter(|rows| **rows == 0).count();
+    println!(
+        "{label}: rows of the record table in the page images of the log's first commit, by stop: \
+         {}; stops whose first commit holds no such row: {none}",
+        spread(&mut leaf_rows)
     );
     let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
     assert!(sound, "{label}: the rows: {}", rows.line());
