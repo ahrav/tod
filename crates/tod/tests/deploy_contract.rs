@@ -238,7 +238,12 @@ mod every_start_calls_the_connections_writer {
         ContentHash, ScopeId, Timestamp,
     };
 
-    pub fn built(case: &Case) -> Layout {
+    const ROWS: [(&str, &str, &str); 2] = [
+        ("intake", "intake-spool", INTAKE.manifest),
+        ("tracker", "tracker", TRACKER.manifest),
+    ];
+
+    fn built(case: &Case) -> Layout {
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         let ids = InMemoryClock::new(Timestamp::from_millis(START));
         let opened = tod::serve::setup::set_up(
@@ -254,14 +259,13 @@ mod every_start_calls_the_connections_writer {
         layout
     }
 
-    pub fn stored(records: &dyn RecordStore) -> Vec<Versioned> {
+    fn stored(records: &dyn RecordStore) -> Vec<Versioned> {
         records.scan(RecordKind::Connection).expect("a scan")
     }
 
-    pub fn connection(
+    fn connection(
         scope: ScopeId,
         (id, connector, manifest): (&str, &str, &str),
-        state: ConnectionState,
         at: u64,
     ) -> Connection {
         let mut connection = Connection::new(
@@ -273,7 +277,7 @@ mod every_start_calls_the_connections_writer {
             CompartmentId::of(scope),
             Timestamp::from_millis(at),
         );
-        connection.state = state;
+        connection.state = ConnectionState::Admitted;
         connection
     }
 
@@ -286,17 +290,10 @@ mod every_start_calls_the_connections_writer {
         let opened = tod::stores::open_on(layout.data(), clock.host()).expect("the stores open");
         let scope = support::registered(&opened.records);
         let first = stored(&opened.records);
-        let rows = [
-            ("intake", "intake-spool", INTAKE.manifest),
-            ("tracker", "tracker", TRACKER.manifest),
-        ];
-        let expected = rows.map(|row| {
-            let row = connection(scope, row, ConnectionState::Admitted, START + 7);
-            Record::Connection(row)
-        });
+        let expected = ROWS.map(|row| Record::Connection(connection(scope, row, START + 7)));
         let records: Vec<Record> = first.iter().map(|row| row.record().clone()).collect();
         assert_eq!(records, expected);
-        for (_, _, manifest) in rows {
+        for (_, _, manifest) in ROWS {
             let hash = ContentHash::of(manifest.as_bytes());
             let read = opened.blobs.get(CompartmentId::of(scope), &hash);
             let read = read.expect("a read").expect("the manifest");
@@ -329,8 +326,7 @@ mod every_start_calls_the_connections_writer {
     }
 
     fn planted(scope: ScopeId) -> Record {
-        let row = ("intake", "intake-spool", "planted");
-        Record::Connection(connection(scope, row, ConnectionState::Revoked, START))
+        Record::Connection(connection(scope, ROWS[0], START))
     }
 
     pub fn conflicting(dir: &Path) -> Host {
@@ -367,19 +363,18 @@ mod every_start_calls_the_connections_writer {
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         let out = String::from_utf8_lossy(&ran.stdout);
         let marks = out.lines().filter_map(|line| line.split_once('@'));
-        let marks: Vec<&str> = marks.map(|(_, mark)| mark).collect();
-        let marked = [
-            "written Starting",
-            "planted",
-            "written Unhealthy(Connections)",
-        ];
-        assert_eq!(marks, marked, "each version of the health file");
+        let (hook, written): (Vec<&str>, Vec<&str>) = marks
+            .map(|(_, mark)| mark)
+            .partition(|mark| *mark == "planted");
+        assert_eq!(hook, ["planted"], "the hook fired once: {out}");
+        let versions = ["written Starting", "written Unhealthy(Connections)"];
+        assert_eq!(written, versions, "each version of the health file");
         assert!(!out.contains(tod::serve::STARTED), "no start line: {out}");
-        let key = planted(support::registered(&support::open_records(
-            &layout,
-            &StoreClock::at(START),
-        )))
-        .key();
+        let clock = StoreClock::at(START + 7);
+        let records = support::open_records(&layout, &clock);
+        let planted = planted(support::registered(&records));
+        let key = planted.key();
+        drop(records);
         let found = "the record store's commit of the connections returned an error";
         let line = format!(
             "tod serve: connections: {}: {found}: conflict on {key:?}\n",
@@ -388,17 +383,13 @@ mod every_start_calls_the_connections_writer {
         assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
         assert_eq!(support::status(&layout), support::unhealthy("connections"));
         assert_eq!(stand_in.order(), [""; 0], "no reference is read");
-        let clock = StoreClock::at(START + 7);
         end(&case, &clock, &[]);
         let records = support::open_records(&layout, &clock);
-        let scope = support::registered(&records);
-        let tracker = ("tracker", "tracker", TRACKER.manifest);
-        let tracker = connection(scope, tracker, ConnectionState::Admitted, START + 7);
-        let rows = support::rows(&records, RecordKind::Connection);
+        let tracker = connection(support::registered(&records), ROWS[1], START + 7);
         assert_eq!(
-            rows,
-            [planted(scope), Record::Connection(tracker)],
-            "the next start stores the absent one alone"
+            support::rows(&records, RecordKind::Connection),
+            [planted, Record::Connection(tracker)],
+            "the hook's record is the listed one, and the next start stores the other alone"
         );
         drop(records);
         case.finish();

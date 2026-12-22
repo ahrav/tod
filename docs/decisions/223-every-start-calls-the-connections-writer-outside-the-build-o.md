@@ -22,13 +22,13 @@ of three arms. The service ends and drops every handle. The arm itself, such as 
 sync, is the act of the operator who reads the line, and a unit that restarts the service starts again before that
 act.
 
-## The stored connection is compared with nothing
+## No start compares a stored connection with the listed value
 
-The writer decides by the presence of a key. That file says that the comparison of a stored connection with the listed
-value comes "with the first host binary that calls the writer on a store it did not create", which is this one. This
-ticket leaves the comparison out. No release has changed a constant of `INTAKE` or `TRACKER`, so a record that the
-writer stored holds the listed text. The first change that edits one of those constants brings the comparison, with the
-rule for a store that holds the earlier value.
+The writer decides by the presence of a key, and this ticket adds no comparison. No release has changed a constant of
+`INTAKE` or `TRACKER`, so every record that the writer stored holds the listed text, and the first deployment's head makes
+its stores empty. The first change that edits a constant of `INTAKE` or `TRACKER`, or the stored form of a connection's
+manifest, brings the comparison and its error in the same pull request. Until then a stored connection that differs by
+damage is not told.
 
 ## The cases
 
@@ -38,10 +38,10 @@ In `crates/tod/tests/deploy_contract.rs`:
   alone, reads no connection record, and starts the entry. Both records read whole, `Admitted` under the compartment of
   the registered scope, with their manifests. A second start leaves each version and each field.
 - `a_refused_commit_of_the_writer_ends_the_start_unhealthy_with_connections_at_status_1`: a child runs the entry over
-  such a root. Its store clock, which the writer reads between its puts and its commit, commits a connection under the
-  key `intake` through a second handle, so the writer's commit meets a conflict. The health file is written twice,
+  such a root. Its store clock, which the writer reads between its puts and its commit, commits the listed
+  `intake` through a second handle, once, so the writer's commit meets a conflict. The health file is written twice,
   `starting` and `unhealthy` with `connections`. The status is 1, the line stands whole on standard error, no start line
-  is printed and no reference is read. The next start keeps the planted record and stores `tracker` alone.
+  is printed and no reference is read. The next start stores `tracker` alone, and both records then read as listed.
 
 The ticket names wrapped store handles for the second case. The start holds its stores by their concrete types from the
 open to the loop's fault check, so a wrapped handle would reach a function of its own and leave the start's own path
@@ -58,8 +58,8 @@ Each quoted text keeps its bytes where it stands.
   calls the writer, and under which scope, is question Q14 of the specification, decided with the first deployment's
   ticket." The start calls it, as above.
 - The same file: "The comparison of a stored connection with the listed value, and the error it returns, come with the
-  first host binary that calls the writer on a store it did not create." It comes with the first change of a listed
-  constant.
+  first host binary that calls the writer on a store it did not create." It comes with the first
+  change that edits a constant of `INTAKE` or `TRACKER`, or the stored form of a connection's manifest.
 - `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "the start reads the registration on every start and
   writes nothing". The check of the registration writes nothing. The start then stores each absent connection.
 - `218-a-start-reads-its-three-references-between-the-open-of-data.md`: "The order of a start: `starting`; the set-up and
