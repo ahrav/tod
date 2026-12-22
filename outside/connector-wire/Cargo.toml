@@ -1,0 +1,22 @@
+[package]
+name = "connector-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "One connector of the provisional port Connector over a scripted source of its own, written from the port's documents and suite, with one variant for each stated sentence it breaks and the kernel's source read and question over each."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "tool"
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+# The feature keeps one build of the kernel for this crate and the crate retrieval-socket.
+tod-kernel = { path = "../../crates/tod-kernel", features = ["retrieval"] }
+
+[dev-dependencies]
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+
+[profile.dev]
+opt-level = 1
