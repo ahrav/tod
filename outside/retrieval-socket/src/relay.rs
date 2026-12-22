@@ -29,6 +29,7 @@ pub const TWICE_UP: u8 = 10;
 pub const TWICE_DOWN: u8 = 11;
 pub const SWAP_DOWN: u8 = 12;
 pub const DEAF: u8 = 13;
+pub const DEAF_ALL: u8 = 14;
 
 pub const ARM: u8 = 1;
 pub const HEAR: u8 = 2;
@@ -39,6 +40,8 @@ pub const CLEAR: u8 = 4;
 pub struct Relayed {
     pub armed: Mutex<VecDeque<(u8, u8, u64)>>,
     pub hears: AtomicBool,
+    /// While `deaf` is set, every connection of the relay stops reading requests.
+    pub deaf: AtomicBool,
 }
 
 pub type Shared = Arc<Relayed>;
@@ -67,7 +70,13 @@ const fn halves(value: u64) -> (usize, Duration) {
 pub fn pump(shared: &Relayed, mut down: UnixStream, provider: &Path) {
     let mut up: Option<UnixStream> = None;
     let mut held: Option<Vec<u8>> = None;
-    while let Some(request) = read_frame(&mut down) {
+    loop {
+        while shared.deaf.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Some(request) = read_frame(&mut down) else {
+            return;
+        };
         let tag = request.first().copied().unwrap_or(0);
         let fault = {
             let mut armed = shared.armed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -79,6 +88,10 @@ pub fn pump(shared: &Relayed, mut down: UnixStream, provider: &Path) {
             while !shared.hears.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        if kind == DEAF_ALL {
+            shared.deaf.store(true, Ordering::SeqCst);
+            continue;
         }
         if kind == LOSE_UP {
             return;
@@ -146,7 +159,10 @@ pub fn control(shared: &Relayed, mut stream: UnixStream) {
                     queue.push_back((kind, on, value));
                 }
             }
-            Some(HEAR) => shared.hears.store(true, Ordering::SeqCst),
+            Some(HEAR) => {
+                shared.hears.store(true, Ordering::SeqCst);
+                shared.deaf.store(false, Ordering::SeqCst);
+            }
             Some(CLEAR) => {
                 let mut queue = shared.armed.lock().unwrap_or_else(PoisonError::into_inner);
                 queue.clear();
