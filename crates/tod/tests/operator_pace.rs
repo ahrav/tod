@@ -8455,6 +8455,20 @@ fn play(
                      the open closed {hold} ms on"
                 ))
             }
+            "held" => {
+                let mark = std::env::var_os("TOD_SCRATCH_HOLD").map(PathBuf::from);
+                let made = mark
+                    .as_ref()
+                    .is_some_and(|mark| fs::write(mark, "").is_ok());
+                let limit = Duration::from_secs(60);
+                let taken = mark
+                    .as_ref()
+                    .is_some_and(|mark| comes_inside(limit, || !mark.exists()));
+                plain(format!(
+                    "the mark of a held run laid: {made}; a run took it: {taken}, {} ms behind the act",
+                    now_ms().saturating_sub(fault_at)
+                ))
+            }
             _ => plain("no fault".to_owned()),
         };
         let then_s = knob("TOD_WATCH_THEN_S", 30);
@@ -8646,7 +8660,11 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         interval_s: knob("TOD_UNIT_INTERVAL_S", 86_400),
         bound_mb: knob("TOD_UNIT_BOUND_MB", 128),
     };
-    let settings = arm.settings();
+    let mut settings = arm.settings();
+    if let Some(mark) = std::env::var_os("TOD_SCRATCH_HOLD") {
+        let mark = PathBuf::from(mark);
+        settings.push(format!("Environment=TOD_SCRATCH_HOLD={}", mark.display()));
+    }
     let terms = Terms {
         silent_ms: knob("TOD_WATCH_SILENT_S", 10) * 1_000,
         held_ms: knob("TOD_WATCH_HELD_S", 2) * 1_000,
@@ -14869,20 +14887,6 @@ fn pairs_by(data: &Path, read: fn(&Path, &Path) -> Pair) -> Vec<Pair> {
     mains.map(|main| read(main, data)).collect()
 }
 
-fn spread(values: &mut [u128]) -> String {
-    values.sort_unstable();
-    let last = values.len().saturating_sub(1);
-    let at = |tenths: usize| values.get((values.len() * tenths / 10).min(last));
-    format!(
-        "count={} least={:?} median={:?} ninth_decile={:?} most={:?}",
-        values.len(),
-        values.first(),
-        at(5),
-        at(9),
-        values.last()
-    )
-}
-
 /// `checked` runs the engine's `quick_check` on a scratch copy's main file through a read-only connection
 /// and answers its first line.
 fn checked(main: &Path) -> String {
@@ -14982,11 +14986,12 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                 ended_by_kill(process);
             }
             let pairs = pairs_under(&data(root));
-            read_us.push(pairs.iter().map(|pair| pair.plain_us).sum::<u128>());
+            let all_us = pairs.iter().map(|pair| pair.plain_us).sum::<u128>();
+            read_us.push(u64::try_from(all_us).unwrap_or(u64::MAX));
             for pair in &pairs {
                 let store = pair.name.split('/').next().unwrap_or("").to_owned();
                 if let Some(step) = &pair.page_step {
-                    page_ms.push(step.ms);
+                    page_ms.push(u64::try_from(step.ms).unwrap_or(u64::MAX));
                     let read = if step.ended.is_some() {
                         "ended-in-an-error"
                     } else if step.odd > 0 {
