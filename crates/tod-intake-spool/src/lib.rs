@@ -545,7 +545,8 @@ impl IntakeSpool {
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
-    /// When `compare` detects a log/index header mismatch or `index_header(share, path)` returns `None`, the open
+    /// When `compare` detects a log/index header mismatch, `whole_header` rejects the log header, or
+    /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
@@ -1529,7 +1530,12 @@ fn compare(
     }
     (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
     if frames == 0 {
-        return Ok(());
+        if log.metadata().map_err(&io)?.len() < 32 {
+            return Ok(());
+        }
+        let mut header = [0; 32];
+        log.read_exact_at(&mut header, 0).map_err(&io)?;
+        return whole_header(&header).then_some(()).ok_or(MISMATCH);
     }
     let end = 32 + frames * frame;
     if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
@@ -1537,7 +1543,7 @@ fn compare(
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if header[16..24] != index[32..40] {
+    if header[16..24] != index[32..40] || !whole_header(&header) {
         return Err(MISMATCH);
     }
     log.write_all_at(&header, 0).map_err(&io)?;
@@ -1584,6 +1590,15 @@ fn index_header(share: Option<&Share>, path: &Path) -> Option<[u8; 100]> {
     let mut header = [0; 100];
     entry.index.as_ref()?.read_exact_at(&mut header, 0).ok()?;
     Some(header)
+}
+
+/// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
+/// of bytes 0 to 23 in the byte order that the low bit of byte 3 names.
+fn whole_header(header: &[u8; 32]) -> bool {
+    let stored = |at: usize| {
+        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    checksum(header[3] & 1 == 1, (0, 0), &header[..24]) == (stored(24), stored(28))
 }
 
 /// `checksum` continues the checksum from (`first`, `second`) over complete 8-byte chunks of `bytes`.
