@@ -276,16 +276,19 @@ Each reads as the landed sentence above that states the same.
 
 ## Limits
 
-- Where a connector read and stated a wider window, the caller of that one read is still handed the bytes outside the
-  window it asked. The answer is not kept, and a question's statement says so by the word.
+- When a whole answer states a window wider than the one asked, the caller receives the reading. Under `Durable`,
+  `turn_bytes()` returns the full content, including any bytes outside the requested window. Under `ReferenceOnly` and
+  `Transient`, it returns `Withheld`. The keep stores nothing, and a question's statement includes `window`.
 - The rule judges what an answer states and not what it holds. An answer that states the window asked, or none, is kept
   under the window asked, whether its connector read more than that or less. Where it read less, a later question takes
   the gap as read.
 - The observation time is the connector's claim too, and the keep compares it with no clock of the host. A read with no
   window is kept under any window that its answer states, and that time is then the one cut on what a later question
   reuses.
-- An answer whose stated window is narrower than the window asked carries no word. Its `read` line names the window
-  asked, and a later question reads the edges.
+- A whole answer whose stated window lies strictly inside the window asked contributes no `window` word. Its `read`
+  line names the window asked; `stale` and `withheld` still apply by freshness and declaration. A later shared question
+  can reuse the usable part of a kept `Durable` answer and reads any gaps left by all eligible notes. A `ReferenceOnly`
+  notice supplies no coverage, and a question on a `ReferenceOnly` or `Transient` connection reads the full request.
 - A part whose stated window reaches outside the window asked is judged by neither the keep nor the statement. A part
   is never kept and never carries the word `window`: its statement says `part`, then `stale` where the part is behind
   and `withheld` where its bytes are withheld from the turn. No case of the kernel reads such a part. The port's suite

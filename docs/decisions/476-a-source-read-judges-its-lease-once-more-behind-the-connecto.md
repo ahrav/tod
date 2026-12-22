@@ -32,11 +32,14 @@ them behind a passed first judging. A question that made the call ends in the sa
 This holds for each cover and each declaration, since the line stands ahead of every branch on the answer. The
 connector's log still holds the request, and the gate's fact that the read committed ahead of the call stands.
 
-Two cases of the `connectors` target read it, with one test connector that runs a given step inside its `read` and then
+Three cases of the `connectors` target read it, with one test connector that runs a given step inside its `read` and then
 answers. `a_claim_inside_the_call_ends_the_read_with_nothing_put` claims the task for a second worker behind the
 lease's expiry while a complete answer of a `Durable` connector is on its way.
 `a_cancel_inside_the_call_ends_the_question_with_no_statement` cancels the task while a question's part is on its way.
-With the line left out the first puts one blob, and the second returns `Ok` and puts its statement.
+`a_park_inside_the_call_ends_the_question_with_nothing_kept_and_no_statement` parks the task under the same token
+before the connector returns a complete answer. The question returns `IllegalTransition` and stores neither the answer
+nor a statement. With the check omitted, the claim case puts one blob, the cancel case writes a statement, and the
+park case keeps the answer and writes a statement.
 
 ## The cost
 
@@ -128,9 +131,9 @@ This entry narrows these sentences of the companion:
   other claim inside the call, is kept and reused as before.
 - The second judging reads the lease alone. The task's `exposed` fact, the grant and the connection's state are judged
   ahead of the call and not again.
-- The two cases read a claim over a complete answer and a cancel over a part, each on a `Durable` connector. No case
-  lays a claim or a cancel inside the call under another cover or declaration, and none reads the second judging end in
-  `IllegalTransition` or `Unavailable`.
+- The three cases use `Durable`: a claim and a park during a complete answer, and a cancel during a part. They cover
+  `LeaseLost`, `IllegalTransition` and `TaskCancelled`, respectively. A store failure returning `Unavailable` from the
+  second check remains untested.
 
 ## Doc comments that stand here
 
