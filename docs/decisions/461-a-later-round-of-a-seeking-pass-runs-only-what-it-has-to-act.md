@@ -49,8 +49,9 @@ took a repeat.
 Its limits. No key leaves the list inside a pass (`lose`), so once it holds an event's key every later round of
 that pass runs the pages, also behind the payload's return, as under entry 418. Where those pages find the payload
 still missing, that event gives the round no ground for its claim. The ground does not cover a lost payload that
-no page of the pass has met: a repeat that puts it back runs no page, and the next pass's first round settles its
-wait. An outside seat played that limit on a scratch build: a pass of `(3, 31, Idle, 1, 1)` with the wait `Open`,
+no page of the pass has met. Restoring that payload gives the round no ground of its own to run the pages. A
+later pending or due page can settle the wait when it reaches the completion or the wait. An outside seat
+played that limit on a scratch build: a pass of `(3, 31, Idle, 1, 1)` with the wait `Open`,
 then `Completed` behind the next pass. A flag out of the chunk that says a payload was put back would act in the
 pass; it waits for a root that holds lost payloads behind more than a page of pending events.
 
@@ -65,14 +66,16 @@ The service's loop starts the next pass at once where a pass moved the cursor an
 holds it.
 
 *What a skipped page or claim leaves.* Nothing is lost, and two end states move. What a skipped page or claim
-would have acted on is stored state, which the next pass's first round reads by the clock. Found a pass later,
-among others: a wait that falls due inside the pass; an event or a task that the clock or another handle made
-ready; and the pages behind the first of more than a page of pending events or of due waits. Behind a pass that
+would have acted on stays in the store. The first round of the next seeking pass reads one pending page per
+source and one due page. A wait that falls due inside the pass, or an event or task
+that the clock or another handle made ready, can stand beyond the next pass's pages. Behind a pass that
 ends `Idle` with no delivery unread, the next pass comes with the next wake or the loop's idle wait of 5 s. The
 end states: a wait
 that falls due behind a pass's first round, whose completion a later chunk stores ahead of the next due page,
 ends `Completed`, where under entry 418 a round of repeats between the two times timed it out; and the wait of an
-open call whose job is gone can end `TimedOut` ahead of the walk that would cancel it. No case builds either.
+open call whose job is gone can end `TimedOut` ahead of the walk that would cancel it. The cases
+`a_wait_that_falls_due_in_a_round_of_repeats_is_completed_by_a_later_chunk` and
+`a_gone_call_s_wait_times_out_where_a_later_round_s_walk_would_cancel_it` check those outcomes, respectively.
 
 *The walk of open calls.* No chunk changes the sandbox's report that the walk reads (`serve_parked`), and a stored
 completion is settled by its round's pending page. The skip matters in a later round that has a ground beside open
@@ -298,7 +301,9 @@ pass.
 
 ## The cases this entry adds
 
-Five cases of the same module, on its fixture, each an exact equality:
+The following five cases check the lost payload, the time bound, the claim's clock reading, the open-call walk
+and the empty spool. The same module also checks the wait outcomes above and the lists and scan positions
+the worker keeps at the bound.
 
 - `a_repeat_beside_a_lost_payload_runs_the_pages_and_the_claim_of_its_round`: a parked task's completion is
   stored with its payload armed to read absent twice, and the spool holds 30 repeats of a handled key and a repeat

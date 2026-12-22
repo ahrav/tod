@@ -86,6 +86,7 @@ impl Fixture {
             fail_now: AtomicBool::new(false),
             fail_get: Mutex::new(None),
             fail_summary: AtomicBool::new(false),
+            summary_reads: AtomicUsize::new(0),
             fail_due: Mutex::new(None),
             show_claimable: Mutex::new(None),
             after_now: Mutex::new(None),
@@ -395,6 +396,7 @@ struct Clocked {
     /// after the next commit that applies.
     fail_get: Mutex<Option<(Failing, bool)>>,
     fail_summary: AtomicBool,
+    summary_reads: AtomicUsize,
     /// The count of `records_due` reads that answer before one fails `Unavailable`.
     fail_due: Mutex<Option<usize>>,
     /// The next `ClaimableFrom` read consumes the stored pair and inserts the row at the stored index.
@@ -457,6 +459,7 @@ impl RecordStore for Clocked {
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.summary_reads.fetch_add(1, Ordering::Relaxed);
         if self.fail_summary.swap(false, Ordering::SeqCst) {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -7669,15 +7672,16 @@ mod acceptance {
                         store.due_read_indexes().len(),
                         store.lookups().len(),
                         store.commit_attempts().len(),
+                        fx.clocked.summary_reads.load(Ordering::Relaxed),
                     ]
                 };
-                let since = |fx: &Fixture, from: [usize; 6]| -> [usize; 6] {
+                let since = |fx: &Fixture, from: [usize; 7]| -> [usize; 7] {
                     let to = calls(fx);
                     std::array::from_fn(|kind| to[kind] - from[kind])
                 };
                 push(&fx, "seen", 30);
                 let from = calls(&fx);
-                let other = kernel_on(&fx.rig, fx.store.clone());
+                let other = kernel_of(&fx.rig, fx.clocked.clone(), fx.destination.clone());
                 let taken = other.intake(&fx.rig.source, 30).unwrap();
                 assert_eq!((taken.stored.len(), taken.duplicates), (0, 30), "one chunk");
                 let mut chunk = since(&fx, from);
@@ -7687,13 +7691,14 @@ mod acceptance {
                 let read = seeking_pass(&mut fx, &intake);
                 assert_eq!(read, (2, 30, PassKind::Idle, 1, 1), "30 repeats");
                 let short = since(&fx, from);
+                assert_eq!(short[6], 1, "the first round reads the pending summary");
                 push(&fx, "seen", 60);
                 let from = calls(&fx);
                 let read = seeking_pass(&mut fx, &intake);
                 assert_eq!(read, (3, 60, PassKind::Idle, 1, 1), "60 repeats");
                 let long = since(&fx, from);
-                let round: [usize; 6] = std::array::from_fn(|kind| long[kind] - short[kind]);
-                let what = "the pass over 60 repeats beside the pass over 30, as clock reads, gets, page reads, due reads, lookups and commits";
+                let round: [usize; 7] = std::array::from_fn(|kind| long[kind] - short[kind]);
+                let what = "the pass over 60 repeats beside the pass over 30, as clock reads, gets, page reads, due reads, lookups, commits and pending summaries";
                 assert_eq!(round, chunk, "{what}: one chunk's calls and one clock read");
             }
 
