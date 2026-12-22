@@ -5,7 +5,7 @@ use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{DeliveryId, DeliveryKey, WorkerId};
-use tod_kernel::{EndCause, Kernel, PassKind, RunLimits, Worker, WorkerPass};
+use tod_kernel::{EndCause, Kernel, PassKind, RunLimits, WorkerPass};
 
 use super::{
     CASE, Hooks, arrival, execute, held_pump, one_arrival, passed, pump, run, run_handle, scenario,
@@ -14,13 +14,19 @@ use super::{
 use crate::engine::Run;
 use crate::liveness::PASS_CREDIT;
 use crate::plan_tasks::TaskPlan;
-use crate::ports::{Method, SlotId, hold};
+use crate::ports::{Engine, Grant, Method, PassMark, Slack, SlotId, hold};
 use crate::report::{FailureId, Oracle};
-use crate::roles::Did;
-use crate::roles::worker::Stepper;
+use crate::roles::worker::{Stepper, witness};
+use crate::roles::{Did, Role};
 use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
-use crate::scenarios::{Push, Scenario};
+use crate::scenarios::{Push, Scenario, tasks};
 use crate::slot::{Phase, SlotContext};
+
+const MOST_CALLS: u32 = 8_000;
+const FAULT_STOP: &str =
+    "; the pass credit of the fault phase stopped at its ceiling of 1200 port calls";
+const LIVENESS_STOP: &str =
+    "; the pass credit of the liveness phase stopped at its ceiling of 1200 port calls";
 
 const fn answers(did: PassKind) -> WorkerPass {
     WorkerPass {
@@ -180,10 +186,8 @@ fn spun(
 fn idle_pass(ctx: &mut SlotContext) {
     let page = PageLimit::new(4).expect("a page of four rows");
     if !ctx.is_hired() {
-        let runner = Arc::new(InMemoryRunner::default());
         let limits = RunLimits::new(u32::MAX, u64::MAX, page);
-        let worker = Worker::new(ctx.ports(), runner, vec![source(0)], limits);
-        ctx.hire(worker.expect("a worker"), &source(0), page);
+        ctx.hire(InMemoryRunner::default(), source(0), limits);
     }
     let pass = ctx.pass().expect("the slot's worker");
     assert!(matches!(pass.did, PassKind::Idle | PassKind::Quiet));
@@ -198,6 +202,7 @@ fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_the_liveness_bound() 
         });
         let text = "of 44 port calls, 28 planned and 16 for the passes of its workers";
         assert!(detail.contains(text), "seed {seed}: {detail}");
+        assert!(!detail.contains("ceiling"), "seed {seed}: {detail}");
     }
 }
 
@@ -210,6 +215,7 @@ fn two_slots_that_each_pass_an_idle_worker_end_at_the_liveness_bound() {
         });
         let text = format!("{PASS_CREDIT} for the passes of its workers");
         assert!(detail.contains(&text), "seed {seed}: {detail}");
+        assert!(detail.contains(LIVENESS_STOP), "seed {seed}: {detail}");
     }
 }
 
@@ -226,7 +232,163 @@ fn a_slot_whose_every_pass_is_cheap_and_not_slack_ends_at_the_liveness_bound() {
         });
         let text = format!("{PASS_CREDIT} for the passes of its workers");
         assert!(detail.contains(&text), "seed {seed}: {detail}");
+        assert!(detail.contains(LIVENESS_STOP), "seed {seed}: {detail}");
     }
+}
+
+#[test]
+fn each_phase_s_credit_stops_at_the_ceiling_and_the_failure_names_a_phase_that_lost_credit() {
+    let cap = "the run reached its cap of";
+    let bound = "the liveness phase reached its bound of";
+    let rows = [
+        ([75, 0], MOST_CALLS, [2_400, 0], (cap, 2_400), [false; 2]),
+        ([76, 0], MOST_CALLS, [2_400, 0], (cap, 2_400), [true, false]),
+        ([76, 76], 2_390, [2_390, 1_210], (cap, 3_600), [true; 2]),
+        ([76, 0], 600, [600, 28], (bound, 28), [false; 2]),
+        ([0, 75], 0, [0, 1_228], (bound, 1_228), [false; 2]),
+        ([0, 76], 0, [0, 1_228], (bound, 1_228), [false, true]),
+    ];
+    for (passes, faults, calls, (text, figure), named) in rows {
+        let mut entered = None;
+        let role = script(move |ctx| {
+            let phase = ctx.phase();
+            if entered == Some(phase) {
+                return Ok(Did::Idle);
+            }
+            entered = Some(phase);
+            let (at, most) = match phase {
+                Phase::Fault => (0, faults),
+                Phase::Liveness => (1, MOST_CALLS),
+            };
+            let kernel = Kernel::new(ctx.ports(), ctx.worker());
+            for _ in 0..passes[at] {
+                ctx.marked(|| {
+                    read(&kernel);
+                    answers(PassKind::Claimed)
+                });
+            }
+            let _ = (6 * passes[at]..most).find(|_| ctx.store().now().is_err());
+            Ok(Did::Acted)
+        });
+        let hooks = Hooks {
+            forced: Some(Box::new(|_, _| Some(Grant::Proceed))),
+            ..Hooks::default()
+        };
+        let case = scenario(vec![vec![role]], Vec::new());
+        let (report, _) = execute(case, CASE, 0, Oracle::Off, hooks);
+        let at = format!("{passes:?} passes and {faults} calls");
+        assert_eq!([report.fault_calls, report.liveness_calls], calls, "{at}");
+        let failure = report.failure.expect("the loop reaches the bound");
+        assert_eq!(failure.id, FailureId::LivenessBound, "{at}");
+        let text = format!("{text} {figure} port calls");
+        assert!(failure.detail.starts_with(&text), "{}", failure.detail);
+        let stops = [FAULT_STOP, LIVENESS_STOP].map(|stop| failure.detail.contains(stop));
+        assert_eq!(stops, named, "{}", failure.detail);
+    }
+}
+
+#[test]
+fn an_end_mark_that_holds_both_flags_credits_the_start_and_rests_the_slot() {
+    with_a_stopped_plan(|ctx, kernel, run| {
+        let slot = SlotId(1);
+        run.pass(slot, PassMark::Start);
+        let (started, slack) = (true, true);
+        run.pass(slot, PassMark::End { started, slack });
+        assert_eq!(credit(run), 26);
+        ctx.marked(|| {
+            read(kernel);
+            answers(PassKind::Quiet)
+        });
+        assert_eq!(credit(run), 26, "a rested slot");
+    });
+}
+
+#[test]
+fn a_pass_s_commit_starts_a_task_from_the_one_event_it_binds_to_it() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{
+        CompartmentId, ContentHash, Event, EventId, EventKind, Key, ScopeId, Serves, Task, TaskId,
+    };
+    with_a_stopped_plan(|ctx, _, run| {
+        let at = crate::engine::STORE_START;
+        let scope = ScopeId::mint(at, 1).expect("an id");
+        let home = CompartmentId::of(scope);
+        let task = |n| TaskId::mint(at, n).expect("an id");
+        let event = |n| EventId::mint(at, n).expect("an id");
+        let commit = |put: Option<u128>, events: &[(u128, u128)]| {
+            let rows = put.map(|n| Record::Task(Task::new(task(n), Serves::Goal, scope, home, at)));
+            let bound = events.iter().map(|&(n, of)| {
+                let key = DeliveryKey::new(&format!("e{n}")).expect("a valid key");
+                let kind = EventKind::new("reply").expect("a valid label");
+                let hash = ContentHash::of(b"payload");
+                let delivery = DeliveryId::new(source(0), key);
+                let mut row = Event::new(event(n), delivery, kind, hash, scope, home, at);
+                row.task = Some(task(of));
+                Record::Event(row)
+            });
+            let held = |key: &Key| ctx.world().stored(key).map(|row| row.version());
+            let puts = rows.into_iter().chain(bound);
+            let puts = puts.fold(Transaction::new(), |puts, row| {
+                let expect = held(&row.key()).map_or(Expect::Absent, Expect::Version);
+                puts.put(row, expect)
+            });
+            ctx.store().commit(puts).expect("the commit applies");
+        };
+        let start = |n| run.core().paths.starts.get(&task(n)).copied();
+        ctx.marked(|| {
+            commit(Some(20), &[(30, 20), (31, 20)]);
+            assert_eq!(start(20), None, "two events of one task");
+            commit(Some(21), &[(32, 20)]);
+            assert_eq!(start(21), None, "no event of the task");
+            commit(None, &[(33, 21)]);
+            assert_eq!(start(21), None, "an event without its task");
+            commit(Some(22), &[(34, 22), (35, 20)]);
+            assert_eq!(start(22), Some(event(34)), "one event of the task");
+            commit(Some(22), &[(36, 22)]);
+            assert_eq!(start(22), Some(event(34)), "a later event");
+            answers(PassKind::Claimed)
+        });
+    });
+}
+
+fn worker_s_case(seed: u64) -> (Scenario, SlotId, Stepper) {
+    let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, seed);
+    plan.worker = true;
+    let case = tasks::scenario(&plan, &I6_CRASH_SHAPE);
+    let slot = u16::try_from(case.slots.len()).expect("a small count");
+    (case, SlotId(slot), Stepper::new(Arc::new(plan)))
+}
+
+#[test]
+fn no_pass_of_the_stepper_starts_while_the_engine_holds_its_slot_at_rest() {
+    let rested_starts = Arc::new(AtomicU32::new(0));
+    let mut swept = 0;
+    for seed in 0..32 {
+        let (hooks, handle) = run_handle();
+        let (mut case, slot, mut stepper) = worker_s_case(seed);
+        let count = Arc::clone(&rested_starts);
+        case.slots.push(vec![script(move |ctx| {
+            let run = hold(&handle, "run").upgrade().expect("a live run");
+            let rests = {
+                let core = run.core();
+                core.passes.get(&slot).is_some_and(|passes| {
+                    let pair = (core.changes.wrapping_sub(passes.own), core.phase);
+                    passes.slack == Some((pair, Slack::Rested))
+                })
+            };
+            let counters = ctx.counters();
+            let did = stepper.step(ctx);
+            if rests && ctx.counters() != counters {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            did
+        })]);
+        let (report, _) = execute(case, I6_WORKER, seed, Oracle::On, hooks);
+        passed(&report);
+        swept += report.witnesses.get(witness::SWEPT).copied().unwrap_or(0);
+    }
+    assert!(swept > 0, "a seed of the range sweeps");
+    assert_eq!(rested_starts.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -242,7 +404,7 @@ fn a_taskless_run_s_failure_names_the_intake_cost_that_carries_its_bound() {
             return Ok(Did::Idle);
         }
         ctx.marked(|| answers(PassKind::Started));
-        while ctx.store().now().is_ok() {}
+        let _ = (0..MOST_CALLS).find(|_| ctx.store().now().is_err());
         Ok(Did::Acted)
     });
     let case = scenario(vec![vec![held_pump(2..=2)], vec![role]], waves.collect());
@@ -255,39 +417,48 @@ fn a_taskless_run_s_failure_names_the_intake_cost_that_carries_its_bound() {
 
 #[test]
 fn a_panic_frees_the_run_and_the_world_of_a_stepper_s_worker() {
-    for inside in [false, true] {
+    for (runs, inside) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut case, slot, stepper) = worker_s_case(0);
+        if !runs {
+            case.arrivals.clear();
+            case.expected = ExpectedWork::new(Vec::new());
+        }
         let (hooks, handle) = run_handle();
         let world = Arc::new(Mutex::new(Weak::new()));
         let sink = Arc::clone(&world);
-        let fall = move || {
+        let fall_where = move |reached: bool| {
             let run = hold(&handle, "run").upgrade().expect("a live run");
-            *hold(&sink, "world") = Arc::downgrade(&run.world);
-            panic!("a planned panic");
-        };
-        let plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
-        let stepper = Box::new(Stepper::new(Arc::new(plan)));
-        let step = fall.clone();
-        let beside = script(move |ctx| {
-            if !inside && ctx.phase() == Phase::Liveness {
-                step();
+            let evidence = Arc::clone(&run.core().evidence[usize::from(slot.0)]);
+            let count = |name| hold(&evidence, "evidence").counters.get(name).copied();
+            let holds_a_run = count(witness::STARTED) > count(witness::ENDED);
+            if reached && holds_a_run == runs {
+                *hold(&sink, "world") = Arc::downgrade(&run.world);
+                panic!("a planned panic");
             }
+        };
+        let step = fall_where.clone();
+        let beside = script(move |ctx| {
+            step(!inside && (runs || ctx.phase() == Phase::Liveness));
             Ok(Did::Idle)
         });
+        let method = if runs { Method::Deliver } else { Method::Read };
         let hooks = Hooks {
-            watch: Some(Box::new(move |_, call, _, _| {
-                if inside && call.method == Method::Read {
-                    fall();
-                }
+            watch: Some(Box::new(move |of, call, _, _| {
+                fall_where(inside && of == slot && call.method == method);
             })),
+            forced: Some(Box::new(|_, _| Some(Grant::Proceed))),
             ..hooks
         };
-        let case = scenario(vec![vec![stepper], vec![beside]], Vec::new());
+        case.slots.push(vec![Box::new(stepper)]);
+        case.slots.push(vec![beside]);
         let (report, run) = execute(case, CASE, 0, Oracle::Off, hooks);
+        let at = format!("a held run {runs}, inside a pass {inside}");
         let failure = report.failure.expect("the panic is reported");
-        assert_eq!(failure.id, FailureId::Panic, "{}", failure.detail);
-        assert!(run.upgrade().is_none(), "inside {inside}: the run");
+        let failure = (failure.id, failure.detail.as_str());
+        assert_eq!(failure, (FailureId::Panic, "a planned panic"), "{at}");
+        assert!(run.upgrade().is_none(), "{at}: the run");
         let world = hold(&world, "world").upgrade();
-        assert!(world.is_none(), "inside {inside}: the world");
+        assert!(world.is_none(), "{at}: the world");
     }
 }
 
@@ -296,7 +467,7 @@ fn a_started_pass_raises_the_bound_of_its_phase_and_the_run_s_cap() {
     let rows = [
         (
             false,
-            u32::MAX,
+            MOST_CALLS,
             [1_226, 0],
             "the run reached its cap of 1226 port calls across both phases",
         ),
@@ -331,7 +502,7 @@ fn a_started_pass_raises_the_bound_of_its_phase_and_the_run_s_cap() {
             let most = if phase == Phase::Fault {
                 faults
             } else {
-                u32::MAX
+                MOST_CALLS
             };
             let _ = (0..most).find(|_| ctx.store().now().is_err());
             Ok(Did::Acted)

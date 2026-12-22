@@ -142,17 +142,23 @@ pub(crate) fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Opti
     ours.next().is_none().then_some(first)
 }
 
-pub(crate) fn next_row(
-    view: &Snapshot,
-    at: usize,
-    rows: usize,
-    task: TaskId,
-) -> Option<(usize, Option<&Event>)> {
-    let event = |row| event_at(view, &delivery(at, row));
-    let is_handled = |row| event(row).is_some_and(|event| super::handled(event, task));
-    let row = (0..rows).find(|&row| !is_handled(row))?;
-    let ready = |event: &&Event| event.task == Some(task) && event.status == EventStatus::Pending;
-    Some((row, event(row).filter(ready)))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextRow {
+    AllHandled,
+    Blocked,
+    Ready(usize, EventId),
+}
+
+pub(crate) fn next_row(view: &Snapshot, at: usize, rows: usize, task: TaskId) -> NextRow {
+    for row in 0..rows {
+        let event = event_at(view, &delivery(at, row)).filter(|event| event.task == Some(task));
+        match event.map(|event| (event.status, event.id)) {
+            Some((EventStatus::Handled, _)) => {}
+            Some((EventStatus::Pending, id)) => return NextRow::Ready(row, id),
+            _ => return NextRow::Blocked,
+        }
+    }
+    NextRow::AllHandled
 }
 
 fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
@@ -597,31 +603,32 @@ impl Run {
         let bulk = self.plan.bulk
             && ctx.phase() == Phase::Fault
             && self.standing.load(Ordering::Relaxed) < STANDING;
-        let Some((row, event)) = next_row(&held.view, held.at, rows.len(), held.lease.task) else {
-            if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
-                return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
+        let (row, event) = match next_row(&held.view, held.at, rows.len(), held.lease.task) {
+            NextRow::Ready(row, event) => (row, event),
+            NextRow::Blocked => return Ok(Did::Idle),
+            NextRow::AllHandled => {
+                if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
+                    return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
+                }
+                return waits::park(ctx, &held, rows);
             }
-            return waits::park(ctx, &held, rows);
-        };
-        let Some(event) = event else {
-            return Ok(Did::Idle);
         };
         let form = if self.bulk[1] { 1 } else { 2 };
         let new = |wait: WaitRow| held.view.wait(wait.correlation).is_none();
         let fits = form == 1 || matches!(rows[row], RowPlan::Wait(wait) if new(wait));
         if bulk && self.bulk[form] && fits {
             if !ctx.tried(Attempt("bulk", held.at, row)) {
-                return self.over_the_bound(ctx, &held, form, row, Some(event.id));
+                return self.over_the_bound(ctx, &held, form, row, Some(event));
             }
             self.bulk[form] = false;
         }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
-            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
+            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event),
         };
         let stored = operation_at(&held.view, held.lease.task, to).is_some();
         let ahead = ("request", self.plan.ahead);
-        let Some(step) = step_form(ctx, (held.at, row), event.id, ahead, stored) else {
+        let Some(step) = step_form(ctx, (held.at, row), event, ahead, stored) else {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)

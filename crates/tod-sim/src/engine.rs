@@ -172,7 +172,7 @@ enum Passing {
     #[default]
     Outside,
     Due,
-    Counted,
+    Spent,
 }
 
 #[derive(Default)]
@@ -201,6 +201,8 @@ struct Core {
     passes: BTreeMap<SlotId, Passes>,
     /// Port calls per phase that `Run::fail_at_bound` adds to `RUN_BOUND`.
     credit: [u32; 2],
+    /// `clipped[phase]` stays true once `credited` computes a sum above `PASS_CREDIT` for that phase.
+    clipped: [bool; 2],
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
     /// Per phase, the port calls, and the role steps that acted with no port call.
@@ -295,6 +297,7 @@ impl Core {
         let phase = self.phase_index();
         let credit = self.credit[phase].saturating_add(calls);
         self.credit[phase] = credit.min(PASS_CREDIT);
+        self.clipped[phase] |= credit > PASS_CREDIT;
     }
 
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
@@ -517,6 +520,7 @@ fn launch(
         intake_cost: crate::liveness::IntakeCost::default(),
         passes: BTreeMap::new(),
         credit: [0; 2],
+        clipped: [false; 2],
         calls: vec![0; n],
         spent: [0; 2],
         silent: [0; 2],
@@ -659,15 +663,17 @@ impl Run {
         }
         let [fault, liveness] = core.credit;
         let cap = RUN_BOUND.saturating_add(fault).saturating_add(liveness);
-        let detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
+        let mut clipped = core.clipped;
+        let mut detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
             format!("the run reached its cap of {cap} port calls across both phases")
         } else if core.phase == Phase::Liveness
             && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
             let planned = self.planned_bound;
-            let tasked = !self.expected.tasks.is_empty() && intake > 0;
-            let terms = match (tasked, liveness) {
+            let adds_intake = !self.expected.tasks.is_empty() && intake > 0;
+            clipped[0] = false;
+            let terms = match (adds_intake, liveness) {
                 (false, 0) => String::new(),
                 (true, 0) => {
                     format!(" {planned} planned and {intake} for the intake of its arrivals,")
@@ -692,6 +698,13 @@ impl Run {
             return false;
         };
         drop(core);
+        for (phase, clipped) in ["fault", "liveness"].into_iter().zip(clipped) {
+            if clipped {
+                detail += &format!(
+                    "; the pass credit of the {phase} phase stopped at its ceiling of {PASS_CREDIT} port calls"
+                );
+            }
+        }
         crate::liveness::conclude_bound(self, detail);
         true
     }
@@ -1226,7 +1239,7 @@ impl Run {
             && let Some(passes) = core.passes.get_mut(&slot)
             && passes.passing == Passing::Due
         {
-            passes.passing = Passing::Counted;
+            passes.passing = Passing::Spent;
             core.credited(PER_SEEK);
         }
         match (grant, call.method) {
@@ -1594,7 +1607,7 @@ impl Engine for Run {
         let earlier = passes.slack.filter(|(pair, _)| *pair == at);
         let earlier = earlier.map(|(_, slack)| slack);
         match mark {
-            PassMark::Start if earlier == Some(Slack::Rested) => passes.passing = Passing::Counted,
+            PassMark::Start if earlier == Some(Slack::Rested) => passes.passing = Passing::Spent,
             PassMark::Start => passes.passing = Passing::Due,
             PassMark::End { started, slack } => {
                 passes.passing = Passing::Outside;

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
@@ -14,7 +15,7 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
-use tod_kernel::{Kernel, KernelError, PassKind, Worker, WorkerPass};
+use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, Worker, WorkerPass};
 
 use crate::ports::{Engine, Found, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
@@ -77,6 +78,13 @@ pub struct SlotContext {
     lease: Option<Lease>,
     /// `refill` drops `hired`.
     hired: Option<Worker>,
+}
+
+pub(crate) const fn is_slack(did: &PassKind) -> bool {
+    match did {
+        PassKind::Idle | PassKind::Quiet => true,
+        PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) | PassKind::Ended(_) => false,
+    }
 }
 
 impl SlotContext {
@@ -202,9 +210,9 @@ impl SlotContext {
         self.hired.is_some()
     }
 
-    pub(crate) fn hire(&mut self, worker: Worker, source: &SourceId, page: PageLimit) {
-        self.scans(source, page);
-        self.hired = Some(worker);
+    pub(crate) fn hire(&mut self, runner: InMemoryRunner, source: SourceId, limits: RunLimits) {
+        self.scans(&source, limits.page);
+        self.hired = Worker::new(self.ports(), Arc::new(runner), vec![source], limits).ok();
     }
 
     pub(crate) fn pass(&mut self) -> Option<WorkerPass> {
@@ -219,7 +227,7 @@ impl SlotContext {
         engine.pass(self.slot, PassMark::Start);
         let pass = run();
         let started = pass.did == PassKind::Started;
-        let slack = matches!(pass.did, PassKind::Idle | PassKind::Quiet);
+        let slack = is_slack(&pass.did);
         engine.pass(self.slot, PassMark::End { started, slack });
         pass
     }
