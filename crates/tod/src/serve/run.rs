@@ -1,6 +1,6 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
@@ -230,6 +230,20 @@ pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 /// The intake's handler calls the host's `Wake` after each append returns.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+pub fn waking() -> (Wait, Wake) {
+    let (wake, woken) = mpsc::sync_channel(1);
+    let wait = Box::new(move |period| {
+        let _ = woken.recv_timeout(period);
+        Woke::Again
+    });
+    let wake = Arc::new(move || {
+        let _ = wake.try_send(());
+    });
+    (wait, wake)
+}
+
+pub type Stopping = Box<dyn Fn() -> bool + Send>;
+
 pub struct Faults {
     records: Arc<SqliteStore>,
     blobs: Arc<FsBlobStore>,
@@ -311,6 +325,7 @@ pub fn run(
     mut stepper: Stepper,
     faults: &Faults,
     mut wait: Wait,
+    stopping: &Stopping,
     stops: &Stops,
     health: &mut HealthFile,
     board: &Board,
@@ -318,6 +333,9 @@ pub fn run(
     let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
     loop {
+        if stopping() {
+            return 0;
+        }
         let before = position(&*store);
         let stepped = stepper.step();
         faults.counted(&stepped);

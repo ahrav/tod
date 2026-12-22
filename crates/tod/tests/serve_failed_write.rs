@@ -122,7 +122,15 @@ fn first_host(
         wait(period)
     });
     let (wait, stops) = support::guarded(wait, stops);
-    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+    let status = run::run(
+        stepper,
+        &faults,
+        wait,
+        &support::unstopped(),
+        &stops,
+        &mut health,
+        &board,
+    );
     let line = reads.line();
     println!("{line}");
     println!(

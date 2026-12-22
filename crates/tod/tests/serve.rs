@@ -1908,6 +1908,7 @@ mod sv_16_the_peer_asks_twice {
             store_clock: _,
             wait: _,
             wake: _,
+            stopping: _,
             stops: _,
             fns: _,
             read_deadline,
@@ -2949,7 +2950,15 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = run::run(
+            stepper,
+            &faults,
+            wait,
+            &support::unstopped(),
+            &stops,
+            &mut health,
+            &board,
+        );
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -3052,7 +3061,15 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, support::no_stops());
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = run::run(
+            stepper,
+            &faults,
+            wait,
+            &support::unstopped(),
+            &stops,
+            &mut health,
+            &board,
+        );
         assert_eq!((status, waits.load(Ordering::SeqCst)), (1, 7));
         let data = layout.data().to_path_buf();
         let named = || faults.named(&data).map(|refusal| refusal.to_string());
@@ -3130,7 +3147,15 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = run::run(
+            stepper,
+            &faults,
+            wait,
+            &support::unstopped(),
+            &stops,
+            &mut health,
+            &board,
+        );
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let counts: Vec<serde_json::Value> = seen.iter().map(|(count, _)| count.clone()).collect();
@@ -3227,7 +3252,15 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = run::run(
+            stepper,
+            &faults,
+            wait,
+            &support::unstopped(),
+            &stops,
+            &mut health,
+            &board,
+        );
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
@@ -3474,7 +3507,15 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         });
         let wait = Box::new(|_| Woke::Done);
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = run::run(
+            stepper,
+            &faults,
+            wait,
+            &support::unstopped(),
+            &stops,
+            &mut health,
+            &board,
+        );
         let last = producer.last(&source).expect("last");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
@@ -4655,7 +4696,15 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
         assert_eq!(
-            run::run(stepper, &faults, wait, &stops, &mut health, &board),
+            run::run(
+                stepper,
+                &faults,
+                wait,
+                &support::unstopped(),
+                &stops,
+                &mut health,
+                &board
+            ),
             0
         );
         let seen = log.seen();

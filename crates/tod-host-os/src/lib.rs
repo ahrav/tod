@@ -7,6 +7,9 @@
 pub mod cache;
 #[allow(unsafe_code)]
 pub mod nowait;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub mod signals;
 
 use std::fmt;
 use std::fs::File;

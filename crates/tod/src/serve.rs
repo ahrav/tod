@@ -40,7 +40,7 @@ use self::{
 #[cfg(feature = "host-os")]
 use self::{
     host::HostFns,
-    run::{Wait, Wake},
+    run::{Stopping, Wait, Wake},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
@@ -50,12 +50,31 @@ pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub wake: Wake,
+    pub stopping: Stopping,
     pub stops: Stops,
     pub fns: HostFns,
     #[cfg(feature = "listener-https")]
     pub read_deadline: std::time::Duration,
     #[cfg(feature = "listener-https")]
     pub read_wait: tod_reference_reader::Wait,
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+impl Host {
+    pub fn system() -> std::io::Result<Self> {
+        let (wait, wake) = run::waking();
+        let woken = wake.clone();
+        Ok(Self {
+            store_clock: Arc::new(tod_store_sqlite::system_clock),
+            wait,
+            wake,
+            stopping: Box::new(tod_host_os::signals::stopping(move || woken())?),
+            stops: Arc::new(|_| {}),
+            fns: HostFns::system(),
+            read_deadline: READ_DEADLINE,
+            read_wait: Box::new(tod_reference_reader::Ended::within),
+        })
+    }
 }
 
 /// The deadline of each read of a referenced value.
@@ -323,8 +342,15 @@ pub fn entry(
     settled_flag.store(true, Ordering::Release);
     board.post(&stepper, &health);
     let receipt = announcer.release();
-    let wait = host.wait;
-    let status = run::run(stepper, &faults, wait, &host.stops, &mut health, &board);
+    let status = run::run(
+        stepper,
+        &faults,
+        host.wait,
+        &host.stopping,
+        &host.stops,
+        &mut health,
+        &board,
+    );
     if status != 0 {
         if let Some(refusal) = faults.named(wired.layout.data()) {
             said(refusal);
