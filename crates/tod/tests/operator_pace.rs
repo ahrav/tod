@@ -12829,6 +12829,13 @@ fn a_status_in_a_loop_of_its_own_beside_a_tools_laying_of_a_kept_root_is_read_wi
                     instants[1] = epoch_us();
                     let laying = timed_line(&line_of(tool));
                     instants[2] = epoch_us();
+                    if std::env::var_os("TOD_LOOP_SYNC").is_some() {
+                        let synced = timed_line(&format!("sync -f {d}"));
+                        println!(
+                            "{label}: y: arm={arm} tool={tool} round={round} a sync of the data \
+                             directory's file system behind the laying: {synced:?}"
+                        );
+                    }
                     halt.store(true, Ordering::SeqCst);
                     for one in loops.into_iter().chain(readers) {
                         one.join().expect("a loop ends");
