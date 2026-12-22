@@ -10273,13 +10273,25 @@ mod first_use {
                 0,
                 "the busy timeout reads 0 behind the pass"
             );
-            let held = held_briefly(&path);
+            let bound = Duration::from_millis(2_500);
+            let holder = open_file(&path).expect("open a further connection");
+            holder
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            let (release, released) = mpsc::channel::<()>();
+            let holding = thread::spawn(move || {
+                let _ = released.recv_timeout(bound);
+                holder
+                    .execute_batch("ROLLBACK")
+                    .expect("give the write lock back");
+            });
             let start = Instant::now();
             let answer = store.lock().open[&at]
                 .connection
                 .execute_batch("BEGIN IMMEDIATE; ROLLBACK");
             let spent = start.elapsed();
-            held.join().expect("the holder gives the lock back");
+            drop(release);
+            holding.join().expect("the holder gives the lock back");
             assert_eq!(
                 answer.map_err(|error| error.sqlite_error_code()),
                 Err(Some(ErrorCode::DatabaseBusy)),
@@ -10288,6 +10300,10 @@ mod first_use {
             assert!(
                 spent >= WAIT,
                 "behind the pass the statement that takes the write lock waits at least the handle's wait of {WAIT:?} before it answers busy: {spent:?}; it runs on the handle's connection because a put at the bound runs its own pass, under the pass's own handler, ahead of the write"
+            );
+            assert!(
+                spent < bound,
+                "the busy answer comes while the peer holds the lock, which it gives back by itself behind {bound:?}: {spent:?}"
             );
             reader
                 .execute_batch("COMMIT")
