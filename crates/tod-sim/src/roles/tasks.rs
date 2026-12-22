@@ -134,7 +134,7 @@ pub(crate) fn ordinal(snapshot: &Snapshot, plan: &TaskPlan, task: TaskId) -> Opt
 }
 
 /// The one operation of `task` at the destination of fixture ordinal `to`.
-fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Option<&Operation> {
+pub(crate) fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Option<&Operation> {
     let to = destination(to);
     let ours = snapshot.operations();
     let mut ours = ours.filter(|op| op.task == task && op.destination == to);
@@ -264,8 +264,9 @@ impl Slot {
     ) -> Result<Did, Failure> {
         for at in order(ctx, KIND_ROLE_ORDER, 3) {
             let did = match at {
-                0 => self.pump.step(ctx)?,
                 1 => self.host.step(ctx)?,
+                _ if self.host.plan.worker => Did::Idle,
+                0 => self.pump.step(ctx)?,
                 _ => self.run.step(ctx)?,
             };
             tried(ctx, at, did);
@@ -348,6 +349,9 @@ impl Host {
     }
 
     fn bind(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        if self.plan.worker {
+            return Ok(Did::Idle);
+        }
         let snapshot = ctx.world().snapshot();
         let mut candidates = Vec::new();
         for at in 0..self.plan.tasks.len() {
@@ -899,6 +903,7 @@ mod tests {
             findings: 0,
             ahead: false,
             bulk: false,
+            worker: false,
         })
     }
 
@@ -2214,6 +2219,7 @@ mod tests {
                 findings: 0,
                 ahead: false,
                 bulk: false,
+                worker: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -2267,6 +2273,7 @@ mod tests {
                 expected: expected.clone(),
                 ahead: true,
                 bulk: false,
+                worker: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
