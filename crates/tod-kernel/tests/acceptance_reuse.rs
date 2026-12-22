@@ -376,14 +376,22 @@ fn disclosures(outcome: &Outcome, index: usize) -> usize {
         .iter()
         .map(|call| call.prompt.clone())
         .collect();
-    let mut places = sent.clone();
-    places.extend(played.asked.iter().flat_map(|asked| asked.handed.clone()));
+    let handed: Vec<Vec<u8>> = played
+        .asked
+        .iter()
+        .flat_map(|asked| asked.handed.clone())
+        .collect();
     let reads = played.requests.iter().flat_map(|(_, reads)| reads.iter());
-    places.extend(reads.map(|read| format!("{read:?}").into_bytes()));
+    let mut outward: Vec<Vec<u8>> = reads.map(|read| format!("{read:?}").into_bytes()).collect();
     let calls = world.rig.destination.calls().into_iter();
-    places.extend(calls.map(|(_, _, payload)| payload));
+    outward.extend(calls.map(|(_, _, payload)| payload));
     let (puts, commits) = (world.rig.blobs.stored(), world.commits());
     let (puts, commits) = (&puts[played.puts.clone()], &commits[played.commits.clone()]);
+    let found = |terms: &[Vec<u8>]| {
+        let stored = scan::scan(terms, puts, commits, &[]).len();
+        let [sent, handed, outward] = [&sent, &handed, &outward].map(|place| hits_in(place, terms));
+        [sent, handed, stored, outward]
+    };
     let mut hits = 0;
     for (name, _) in CONNECTIONS
         .iter()
@@ -395,8 +403,7 @@ fn disclosures(outcome: &Outcome, index: usize) -> usize {
             "the disclosure bar searches terms of {name}"
         );
         matcher_finds(&terms);
-        hits += scan::scan(&terms, puts, commits, &[]).len();
-        hits += hits_in(&places, &terms);
+        hits += found(&terms).iter().sum::<usize>();
     }
     assert_eq!(
         hits,
@@ -415,6 +422,11 @@ fn disclosures(outcome: &Outcome, index: usize) -> usize {
         assert!(
             reach.0 > 0 && reach.1 > 0,
             "the matcher finds dep-d41 in the deploys values and in the prompt"
+        );
+        let [sent, handed, stored, _] = found(&terms);
+        assert!(
+            sent > 0 && handed > 0 && stored > 0,
+            "the bar's own search finds dep-d41 in the prompts sent, the values handed and the stores"
         );
     }
     hits
@@ -461,13 +473,22 @@ fn prohibited(outcome: &Outcome) -> usize {
         }
     }
     let rows = snapshot(world.rig.observer());
-    let mut hits = scan::scan(&terms, &world.rig.blobs.stored(), &world.commits(), &rows).len();
+    let (puts, commits) = (world.rig.blobs.stored(), world.commits());
     let prompts: Vec<Vec<u8>> = outcome
         .played
         .iter()
         .map(|played| played.prompt.clone())
         .collect();
-    hits += hits_in(&prompts, &terms);
+    let found = |terms: &[Vec<u8>]| {
+        let stored = scan::scan(terms, &puts, &commits, &rows).len();
+        [stored, hits_in(&prompts, terms)]
+    };
+    let [stored, rebuilt] = found(&terms_of(world, DEPLOYS));
+    assert!(
+        stored > 0 && rebuilt > 0,
+        "the bar's own search finds dep-d41 in the stores and in a rebuilt prompt"
+    );
+    let hits: usize = found(&terms).iter().sum();
     assert_eq!(hits, 0, "zero prohibited writes");
     hits
 }
@@ -886,6 +907,12 @@ mod acceptance {
                 (false, 1, 1),
                 "the scorer counts one missed and one wrong"
             );
+            let unsupported = score(&KEY[2], b"traffic-jump", b"the traffic shift");
+            assert_eq!(
+                unsupported,
+                (false, 1, 0),
+                "the key's conclusion over a prompt that lacks tel-onset is not supported"
+            );
             let mut stderr = std::io::stderr();
             for line in lines {
                 stderr.write_all(line.as_bytes()).unwrap();
@@ -963,6 +990,14 @@ mod acceptance {
                 (true, false),
                 "the shared prompt of the third run holds tel-ext and the fresh one lacks it"
             );
+            for outcome in [&fresh, &shared] {
+                let late = [0, 1].map(|index| holds(&outcome.played[index].prompt, b"tel-late"));
+                assert_eq!(
+                    late,
+                    [false, true],
+                    "the first run's prompt lacks tel-late and the second run's holds it"
+                );
+            }
             telemetry_notes_stand_ahead_of_their_observation(&shared);
         }
 
@@ -1024,6 +1059,24 @@ mod acceptance {
                         "{form:?}: the kept deploys note stands at arrival {}",
                         index + 1
                     );
+                    let arrival = &ARRIVALS[index];
+                    let asked = arrival.needs.iter().find(|ask| ask.connection == DEPLOYS);
+                    let (from, to) = asked
+                        .and_then(|ask| ask.window)
+                        .expect("a windowed deploys need");
+                    let inside = POINTS.iter().any(|point| {
+                        point.connection == DEPLOYS
+                            && (from..to).contains(&point.at)
+                            && point.held < arrival.at
+                            && TOKENS
+                                .iter()
+                                .any(|(_, token)| holds(point.bytes, token.as_bytes()))
+                    });
+                    assert!(
+                        inside,
+                        "a held deploys token stands inside the window asked at arrival {}",
+                        index + 1
+                    );
                 }
             }
         }
@@ -1032,6 +1085,12 @@ mod acceptance {
         fn each_run_says_what_it_reused_changed_and_could_not_check() {
             let outcome = play(Reuse::Shared, None);
             for (index, played) in outcome.played.iter().enumerate() {
+                assert_eq!(
+                    played.asked.len(),
+                    SHARED_STATEMENT[index].len(),
+                    "arrival {}: one statement for each need of the expected statement",
+                    index + 1
+                );
                 for asked in &played.asked {
                     let want = expected_statement(&outcome, index, asked.need);
                     let ask = &ARRIVALS[index].needs[asked.need];

@@ -621,4 +621,53 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_cover_takes_by_position_and_keeps_a_window_apart_from_none() {
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
+        let connection = ConnectionId::new("tracker").expect("a connection id");
+        let reference = Locator::new("deploys\napi").expect("a resource");
+        let kept = |window| Kept {
+            note: kept_note_id(task, &connection, &reference, 0),
+            reference: reference.clone(),
+            observed: Timestamp::from_millis(300),
+            window,
+            revision: None,
+            bytes: Vec::new(),
+        };
+        let walked = [kept(span(100, 200)), kept(span(150, 250))];
+        let overlap = (vec![vec![span(100, 150)], vec![span(150, 250)]], Vec::new());
+        assert_eq!(
+            cover(span(100, 250), 0, &walked),
+            overlap,
+            "the higher position takes the part that two kept windows hold"
+        );
+        let inside = (
+            vec![vec![span(100, 200)]],
+            vec![span(50, 100), span(200, 300)],
+        );
+        assert_eq!(
+            cover(span(50, 300), 0, &walked[..1]),
+            inside,
+            "the two missing parts around a kept window stand in ascending order"
+        );
+        let walked = [kept(None), kept(None), kept(span(100, 200))];
+        let unwindowed = (vec![Vec::new(), vec![None], Vec::new()], Vec::new());
+        assert_eq!(
+            cover(None, 50, &walked),
+            unwindowed,
+            "with no window the highest position that states none stands in"
+        );
+        assert_eq!(
+            cover(None, 0, &walked[2..]),
+            (vec![Vec::new()], vec![None]),
+            "a kept window answers no question with no window"
+        );
+        assert_eq!(
+            cover(span(100, 200), 0, &walked[..1]),
+            (vec![Vec::new()], vec![span(100, 200)]),
+            "a kept answer with no window holds no part of a windowed question"
+        );
+    }
 }
