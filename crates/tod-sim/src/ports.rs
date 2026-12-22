@@ -3016,6 +3016,79 @@ mod tests {
     }
 
     #[test]
+    fn the_store_wrapper_reports_each_ok_key_and_page_read_once_and_no_failed_read_or_scan() {
+        use super::{Asked, Reading};
+        #[derive(Default)]
+        struct Heard {
+            failing: AtomicBool,
+            readings: Mutex<Vec<(SlotId, Reading)>>,
+        }
+        impl Engine for Heard {
+            fn before(&self, _: SlotId, _: &Call) -> Grant {
+                if self.failing.load(Ordering::Relaxed) {
+                    Grant::FailBefore
+                } else {
+                    Grant::Proceed
+                }
+            }
+            fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+            fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+            fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+            fn local(&self, _: SlotId) -> bool {
+                true
+            }
+            fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
+                hold(&self.readings, "readings").push((slot, read()));
+            }
+        }
+        let engine = Arc::new(Heard::default());
+        let adapters = Arc::new(InMemoryPorts::new(5));
+        let (ports, _gate) = slot_ports(A, Arc::clone(&adapters), engine.clone());
+        let (owner, absent) = (task(1), Key::Task(task(2).id));
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let (id, home) = (correlation(), compartment());
+        let wait = Wait::new(id, owner.id, trigger, at(), rule, scope(), home, at());
+        let rows = put(&owner).put(Record::Wait(wait), Expect::Absent);
+        let raw = adapters.record_store();
+        raw.commit(rows).expect("the rows are stored");
+        let (store, limit) = (&ports.record_store, PageLimit::MAX);
+        let (held, waiting) = (Key::Task(owner.id), Key::Wait(id));
+        let entry = IndexEntry::WaitTask(owner.id);
+        let reads = |answers: bool| {
+            let answered = [
+                store.get(&held).is_ok(),
+                store.get(&absent).is_ok(),
+                store.records_with(&entry, None, limit).is_ok(),
+                store.open_waits_of_task(owner.id, Some(id), limit).is_ok(),
+                store.pending_events_by_correlation(id, None, limit).is_ok(),
+                store.scan(RecordKind::Task).is_ok(),
+            ];
+            assert_eq!(answered, [answers; 6]);
+        };
+        reads(true);
+        engine.failing.store(true, Ordering::Relaxed);
+        reads(false);
+        let version = |key: &Key| {
+            let row = raw.get(key).expect("the adapter answers");
+            row.map(|row| row.version())
+        };
+        assert_eq!([version(&held), version(&absent)], [Some(1), None]);
+        let read = |asked, keys: &[&Key]| {
+            let rows = keys.iter().map(|&key| (key.clone(), version(key)));
+            let rows = rows.collect();
+            (A, Reading { asked, rows })
+        };
+        let expected = vec![
+            read(Asked::Row, &[&held]),
+            read(Asked::Row, &[&absent]),
+            read(Asked::Page(entry.clone(), None), &[&waiting]),
+            read(Asked::Open(owner.id, Some(id)), &[]),
+            read(Asked::Pending(id, None), &[]),
+        ];
+        assert_eq!(*hold(&engine.readings, "readings"), expected);
+    }
+
+    #[test]
     fn the_lock_helper_names_a_held_lock_and_recovers_a_poisoned_one() {
         let lock = Mutex::new(7);
         let held = catch_unwind(AssertUnwindSafe(|| {

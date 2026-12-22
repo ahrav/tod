@@ -2682,6 +2682,15 @@ mod tests {
             }
             let asleep = &woken[0].0;
             let from = at(Open, 1, (asleep, 1), 1);
+            let rows = from.records().values().cloned();
+            let rows = rows.filter(|row| row.record().key() != Key::Task(other));
+            let alone = Snapshot::new(START, rows, Vec::new(), Vec::new());
+            let born = judge(&alone, &at(Completed, 2, (&woken[0].1, 2), 1));
+            assert_eq!(
+                born,
+                (vec![("woke.put", theirs.clone())], 1),
+                "a task row that the change creates"
+            );
             let unsettled = judge(&from, &at(Open, 1, (asleep, 2), 2));
             assert_eq!(unsettled, (vec![], 0), "a change that settles no wait");
             let cancelled = judge(&from, &at(Cancelled, 2, (asleep, 2), 1));
@@ -2716,7 +2725,8 @@ mod tests {
             let unproven = ("admitted.finish", Concern::Key(Key::Task(task())));
             let windows = [
                 (Some(passed), vec![]),
-                (Some(refused), vec![unproven]),
+                (Some(refused), vec![unproven.clone()]),
+                (Some(Window::default()), vec![unproven]),
                 (None, vec![]),
             ];
             for (window, failed) in windows {

@@ -1114,6 +1114,7 @@ type Dispatched = (
     Result<tod_core::records::OperationState, tod_kernel::KernelError>,
     Option<Option<crate::ports::Found>>,
     Result<(), Failure>,
+    Option<Option<crate::ports::Found>>,
 );
 
 type Send = fn(
@@ -1177,7 +1178,9 @@ fn dispatched_behind(
                 });
                 let watched = ctx.found();
                 let judged = settled(ctx, id, &answer);
-                *hold(&sink, "seen") = Some((answer, watched, judged));
+                let idle = ctx.call(Verb::CancelTask(lease.task), None, |_| Ok(()));
+                idle.expect("a verb that calls no port");
+                *hold(&sink, "seen") = Some((answer, watched, judged, ctx.found()));
                 Some(Ok(None))
             }
             5 => {
@@ -1236,10 +1239,11 @@ fn a_send_to_the_owner_that_its_header_alone_denies_is_left_unjudged() {
         |kernel, lease, id| kernel.dispatch(lease, id),
     );
     passed(&report);
-    let (answer, watched, judged) = seen.expect("the role dispatched");
+    let (answer, watched, judged, later) = seen.expect("the role dispatched");
     assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
     assert_eq!(watched, Some(None));
     assert_eq!(judged, Ok(()));
+    assert_eq!(later, None, "a start mark drops the slot's watch");
 }
 
 #[test]
@@ -1251,7 +1255,7 @@ fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
         |_, _, _| Err(KernelError::Denied(DenialKind::Publish)),
     );
     passed(&report);
-    let (answer, watched, judged) = seen.expect("the role dispatched");
+    let (answer, watched, judged, later) = seen.expect("the role dispatched");
     assert_eq!(answer, Err(KernelError::Denied(DenialKind::Publish)));
     assert_eq!(watched, Some(None));
     let unclassified = Failure {
@@ -1259,4 +1263,5 @@ fn a_denied_send_whose_stored_rows_admit_it_fails_as_an_unclassified_error() {
         detail: "Denied(Publish)".to_owned(),
     };
     assert_eq!(judged, Err(unclassified));
+    assert_eq!(later, None, "a start mark drops the slot's watch");
 }
