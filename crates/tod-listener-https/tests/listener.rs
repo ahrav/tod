@@ -202,6 +202,7 @@ struct Script {
     after_step: Duration,
     failed: Vec<usize>,
     late_out: Vec<u8>,
+    interrupted: Option<(bool, usize, Duration)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,6 +246,7 @@ impl Duplex {
             after_step: Duration::ZERO,
             failed: Vec::new(),
             late_out: Vec::new(),
+            interrupted: None,
         })))
     }
 
@@ -315,6 +317,13 @@ impl Duplex {
         let mut guard = self.0.borrow_mut();
         let script = &mut *guard;
         let answering = !script.client.is_handshaking();
+        if let Some((of_the_answer, left @ 1.., takes)) = script.interrupted
+            && of_the_answer == answering
+        {
+            script.interrupted = Some((answering, left - 1, takes));
+            script.elapsed += takes;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if script.zero == Zero::Always || (script.zero == Zero::Answer && answering) {
             script.zeros += 1;
             assert!(
@@ -2373,6 +2382,42 @@ fn a_write_that_takes_no_byte_ends_the_connection_on_a_still_clock() {
             assert!(script.received.is_empty(), "{version:?} {closed:?}");
             assert!(!unframed(&script.wire), "{version:?} {closed:?}");
             assert_eq!(script.elapsed, Duration::ZERO, "{version:?} {closed:?}");
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_write_goes_on_until_its_deadline() {
+    let keys = keys();
+    let second = Duration::from_secs(1);
+    for version in VERSIONS {
+        for (answering, deadline) in [(false, HEAD), (true, ANSWER)] {
+            for (count, outcome, received) in [
+                (3, Outcome::Refused, REFUSAL),
+                (100, Outcome::Closed(Closed::Deadline), &b""[..]),
+            ] {
+                let row = format!("{version:?} {answering} {count}");
+                let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+                let duplex = Duplex::new(&client(&keys, version), head, usize::MAX, Duration::ZERO);
+                duplex.script().interrupted = Some((answering, count, second));
+                assert_eq!(duplex.served(&listener(&keys)), outcome, "{row}");
+                let script = duplex.script();
+                assert_eq!(script.received, received, "{row}");
+                let ended = if received.is_empty() {
+                    deadline
+                } else {
+                    3 * second
+                };
+                assert_eq!(script.elapsed, ended, "{row}: the clock at the end");
+                assert!(!unframed(&script.wire), "{row}");
+                let limited = script.calls.matches("LW").count();
+                assert_eq!(
+                    limited,
+                    script.calls.matches('W').count(),
+                    "{row}: {}",
+                    script.calls
+                );
+            }
         }
     }
 }

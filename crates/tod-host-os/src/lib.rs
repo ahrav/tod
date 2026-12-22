@@ -5,6 +5,9 @@
 
 #[allow(unsafe_code)]
 pub mod cache;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub mod dumps;
 #[allow(unsafe_code)]
 pub mod nowait;
 #[cfg(unix)]

@@ -44,12 +44,14 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   those four and the three references, for `serve` alone. The latter file's "the closed list holds four reads in
   `src/main.rs`" reads seven in the same way.
 - `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "or `root` for the four places ahead of the first
-  health file". The stop signals that cannot be set up are a fifth. "Two functions print" gains `serve::start`, which
-  prints that line through `serve::said`.
+  health file". The core dumps that cannot be ended are a fifth and the stop signals that cannot be set up a sixth.
+  "Two functions print" gains `serve::start`, which prints both lines through `serve::said`.
 - `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md`: "Ahead of the listener's start the process has one
   thread". A process that `main` starts has two: the second waits for the byte of a stop signal and opens nothing. Such a
   process also holds the two ends of that pipe, so a start under a limit of open files meets the limit two descriptors
-  earlier than the entry alone does.
+  earlier than the entry alone does. The shadow case's closed list of descriptors holds what the wiring builds. These two
+  stand beside it, and `the_host_s_own_values_open_the_two_ends_of_one_pipe_and_no_other_descriptor` holds that
+  `Host::system` opens no third.
 - `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "`main` converts the one `Exit` of each arm once", as
   `220-the-sentences-of-decision-71-that-the-command-load-ends.md` has it "of either arm". The arm of `serve` has no
   `Exit`: `main` ends with the status that `serve::start` answers.
@@ -58,4 +60,5 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   send a stop signal and the one of the built binary's start. They need
   `CARGO_TARGET_TMPDIR` on XFS, as the cases of `load` do.
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "None of them reaches a file" holds for what the
-  service writes. A core file of the process would hold them, which `223-the-binary-takes-the-word-serve.md` states.
+  service writes, and for a core file of the service's process, which `serve::start` rules out. It does not hold for a dump
+  of the platform's client that a `core_pattern` hands to a program, as `223-the-binary-takes-the-word-serve.md` states.

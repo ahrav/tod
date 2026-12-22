@@ -283,13 +283,18 @@ pub fn entry(
     let Ok(args) = args::parse(words) else {
         return usage();
     };
+    served(&args, root, host, references, client)
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn served(args: &args::Args, root: &Path, host: Host, references: References, client: &Path) -> u8 {
     let reads = Reads {
         references,
         client: std::path::absolute(client).unwrap_or_else(|_| client.to_path_buf()),
         deadline: host.read_deadline,
         wait: host.read_wait,
     };
-    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, reads, host.fns)
+    let Some(wired) = wire::wire(args, root, &host.store_clock, &host.stops, reads, host.fns)
     else {
         return 1;
     };
@@ -369,11 +374,16 @@ pub fn entry(
     status
 }
 
+/// `values` holds `TOD_TLS_KEY`, `TOD_TLS_CERT`, and `TOD_FRONT_CERT`, in that order. `None` denotes an unset
+/// reference.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -> u8 {
-    if args::parse(words.clone()).is_err() {
+    let Ok(args) = args::parse(words) else {
         return usage();
+    };
+    if let Err(error) = tod_host_os::dumps::forbid() {
+        return said(rooted("the core dumps", error));
     }
     let host = match Host::system() {
         Ok(host) => host,
@@ -382,5 +392,5 @@ pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -
     let named = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());
     let [key, chain, anchor] = values.map(named);
     let references = References { key, chain, anchor };
-    entry(words, root, host, references, Path::new(CLIENT_PROGRAM))
+    served(&args, root, host, references, Path::new(CLIENT_PROGRAM))
 }

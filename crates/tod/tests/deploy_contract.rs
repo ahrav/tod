@@ -4,6 +4,7 @@ mod support;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,7 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{self, Stepped, Woke};
 use tod::serve::stop::Stop;
 use tod_core::ports::record_store::RecordKind;
+use tod_core::records::TaskState;
 use tod_core::verbs::LEASE_TERM_MS;
 use tod_kernel::{EndCause, PassKind};
 
@@ -27,23 +29,37 @@ fn child() {
     };
     let dir = std::env::current_dir().expect("the child's working directory");
     if role == "second" {
-        let host = Host::system().expect("the first host's own values");
+        let mut host = Host::system().expect("the first host's own values");
         assert_eq!(host.read_deadline, tod::serve::READ_DEADLINE);
-        std::process::exit(i32::from(tod::serve::start(
-            words,
-            &dir,
-            [None, None, None],
-        )));
+        let woke = (host.wait)(Duration::ZERO);
+        assert_eq!(woke, Woke::Again, "a period with no wake ends the wait");
+        let status = tod::serve::start(words, &dir, [None, None, None]);
+        println!("@core {}", core());
+        std::process::exit(i32::from(status));
+    }
+    if role == "descriptors" {
+        the_stop_signal::descriptors();
+        std::process::exit(0);
     }
     let host = match role.as_str() {
         "busy" => the_stop_signal::busy(),
         "idle" => the_stop_signal::idle(),
+        "held" => the_stop_signal::held(),
+        "late" => the_stop_signal::late(),
         "conflict" => every_start_calls_the_connections_writer::conflicting(&dir),
         other => panic!("an unknown role {other}"),
     };
     let (references, client) = support::given();
     let status = tod::serve::entry(words, &dir, host, references, &client);
     std::process::exit(i32::from(status));
+}
+
+fn core() -> String {
+    let limits = std::fs::read_to_string("/proc/self/limits").expect("the process's limits");
+    let core = limits.lines().find(|line| line.starts_with("Max core"));
+    let core: Vec<&str> = core.expect("the core limit").split_whitespace().collect();
+    let owner = std::fs::metadata("/proc/self/status").expect("the process's own entry");
+    format!("{} owner {}", core.join(" "), owner.uid())
 }
 
 fn start_until_idle(case: &Case, clock: &StoreClock, delivered: &[&str]) {
@@ -86,6 +102,12 @@ mod the_stop {
             let seen: Vec<_> = log.seen().iter().map(word).collect();
             assert_eq!(seen, busy[..last], "every step and wait of the loop");
             assert_eq!(support::status(&case.layout()), support::healthy());
+            let records = support::open_records(&case.layout(), &clock);
+            let tasks = support::tasks(&records);
+            let waiting = tasks.iter().filter(|task| task.lease_holder.is_none());
+            let waiting = waiting.filter(|task| task.state == TaskState::Pending);
+            assert_eq!(waiting.count(), 1, "one arrival is unclaimed: {tasks:?}");
+            drop(records);
             clock.advance(LEASE_TERM_MS + 1);
             start_until_idle(&case, &clock, &["a", "b"]);
             case.finish();
@@ -116,6 +138,7 @@ mod the_stop {
         let (wait, stops) = (log.wait(|_| Woke::Done), log.stops());
         let status = run::run(stepper, &faults, wait, &asked, &stops, &mut health, &board);
         assert_eq!((status, log.seen().len()), (0, 0), "{:?}", log.seen());
+        assert_eq!(support::events(&*opened.records), [], "no step ran");
         drop((board, faults, producer, opened, health, lock));
         case.finish();
     }
@@ -124,11 +147,22 @@ mod the_stop {
 mod the_stop_signal {
     use super::*;
 
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use tod_reference_reader::Fault;
+
     const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
     const SIGINT: i32 = 2;
 
-    pub fn busy() -> Host {
+    fn system() -> Host {
+        tod_host_os::dumps::forbid().expect("the service's own policy");
         let mut host = Host::system().expect("the host's own values");
+        host.read_deadline = support::DEADLINE;
+        host
+    }
+
+    pub fn busy() -> Host {
+        let mut host = system();
         let asked = Arc::clone(&host.stop_asked);
         host.stops = support::stops(move |stop| {
             if let Stop::Stepped(_) = stop {
@@ -141,8 +175,27 @@ mod the_stop_signal {
         host
     }
 
+    pub fn held() -> Host {
+        let mut host = busy();
+        let (asked, read) = (Arc::clone(&host.stop_asked), AtomicBool::new(false));
+        host.stop_asked = Arc::new(move || {
+            let stop = asked();
+            if stop && !read.swap(true, Ordering::SeqCst) {
+                println!("@stopping");
+            }
+            stop
+        });
+        host
+    }
+
+    pub fn late() -> Host {
+        let mut host = system();
+        host.read_deadline = Duration::ZERO;
+        host
+    }
+
     pub fn idle() -> Host {
-        let mut host = Host::system().expect("the host's own values");
+        let mut host = system();
         let mut wait = std::mem::replace(&mut host.wait, support::done_at_first_wait());
         host.wait = Box::new(move |_| {
             println!("@waiting");
@@ -157,14 +210,12 @@ mod the_stop_signal {
         log.expect("the spool's log").len()
     }
 
+    fn request(id: &str) -> Vec<u8> {
+        support::post("/v1/intake", support::arrival(id).payload())
+    }
+
     fn post(address: SocketAddr, client: &Arc<rustls::ClientConfig>, id: &str) {
-        let arrival = support::arrival(id);
-        let (payload, principal) = (arrival.payload(), "case-front-caller");
-        let head = format!(
-            "POST /v1/intake HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        );
-        let answer = support::exchange(address, client, &[head.as_bytes(), payload].concat());
+        let answer = support::exchange(address, client, &request(id));
         assert_eq!(support::parts(&answer).0, ACCEPTED, "{id}");
     }
 
@@ -174,12 +225,8 @@ mod the_stop_signal {
         support::give(&mut command, &stand_in, &support::references());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = support::Child::start(command, role);
-        let address = loop {
-            let line = child.line(support::OUT, "");
-            if let Some(address) = support::started(&line) {
-                break address;
-            }
-        };
+        let address = child.address();
+        let address = address.unwrap_or_else(|stopped| panic!("{}", stopped.why));
         (child.keeping(stand_in), address)
     }
 
@@ -237,6 +284,101 @@ mod the_stop_signal {
     }
 
     #[test]
+    fn a_request_in_service_at_a_stop_signal_is_answered_202_and_stands_at_the_next_start() {
+        use std::io::Write;
+
+        for signal in [support::SIGTERM, SIGINT] {
+            let case = Case::new("deploy-stop-held");
+            let (keys, layout) = (support::keys(), case.layout());
+            let (mut child, address) = started(&case, &keys, "held");
+            child.line(support::OUT, "@stepped");
+            let mut talk = support::shaken(address, &support::client(&keys, true));
+            let request = request("a");
+            let (last, held) = request.split_last().expect("a request");
+            let sent = talk.write_all(held).and_then(|()| talk.flush());
+            sent.expect("the request but its last byte");
+            assert!(child.signal(signal), "the signal is sent");
+            child.line(support::OUT, "@stopping");
+            let sent = talk.write_all(&[*last]).and_then(|()| talk.flush());
+            sent.expect("the last byte behind the loop's last read of the stop");
+            let answer = support::parts(&support::answered(talk)).0;
+            assert_eq!(answer, ACCEPTED, "signal {signal}");
+            let ran = child.ended();
+            assert_eq!(ran.status.code(), Some(0), "signal {signal}: {ran:?}");
+            assert_eq!(lines(&ran, "@stepped"), 1, "no pass behind the stop");
+            assert_eq!(log(&layout), 0, "signal {signal}: the last close");
+            let clock = StoreClock::at(tod_store_sqlite::system_clock().as_millis());
+            start_until_idle(&case, &clock, &["a"]);
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn the_host_s_own_read_wait_ends_a_read_that_stands_at_its_deadline() {
+        let case = Case::new("deploy-read-late");
+        let mut stand_in = support::StandIn::new();
+        stand_in.hold(support::KEY);
+        let mut command = support::rerun("child", "late", case.root(), &LINE);
+        support::give(&mut command, &stand_in, &support::references());
+        let ran = support::ran_with(command, "late", "");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = format!(
+            "tod serve: listener: the key reference: {}\n",
+            Fault::Late.word()
+        );
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"));
+        case.finish();
+    }
+
+    type Held = BTreeMap<PathBuf, (PathBuf, u32)>;
+
+    fn table() -> Held {
+        let table = std::fs::read_dir("/proc/self/fd").expect("the descriptor table");
+        let paths = table.map(|entry| entry.expect("an entry").path());
+        let held = paths.map(|path| {
+            let target = std::fs::read_link(&path).expect("the descriptor's target");
+            let info = path.to_string_lossy().replace("/fd/", "/fdinfo/");
+            let info = std::fs::read_to_string(info).expect("the descriptor's flags");
+            let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+            let flags = flags.and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok());
+            (path, (target, flags.expect("the flags")))
+        });
+        let mut held: Held = held.collect();
+        held.retain(|_, (target, _)| !target.starts_with("/proc"));
+        held
+    }
+
+    pub fn descriptors() {
+        const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+        let before = table();
+        let _host = Host::system().expect("the host's own values");
+        let mut made = table();
+        made.retain(|path, held| before.get(path) != Some(held));
+        let made: Vec<(PathBuf, u32)> = made.into_values().collect();
+        let [(pipe, one), (same, other)] = &made[..] else {
+            panic!("two descriptors: {made:?}");
+        };
+        assert!(pipe.to_string_lossy().starts_with("pipe:"), "{made:?}");
+        assert_eq!(pipe, same, "the two ends of one pipe");
+        assert_eq!((one ^ other) & 3, 1, "a read end and a write end: {made:?}");
+        assert_ne!(one & other & CLOSES_ON_EXEC, 0, "both close on exec");
+        println!("@descriptors");
+    }
+
+    #[test]
+    fn the_host_s_own_values_open_the_two_ends_of_one_pipe_and_no_other_descriptor() {
+        let case = Case::new("deploy-descriptors");
+        let command = support::rerun("child", "descriptors", case.root(), &LINE);
+        let ran = support::ran_with(command, "descriptors", "");
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(out.contains("@descriptors"), "the child ran: {out}");
+        case.finish();
+    }
+
+    #[test]
     fn a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period() {
         let (mut wait, wake) = run::waking();
         let (answer, answers) = mpsc::channel();
@@ -260,12 +402,19 @@ mod the_stop_signal {
         let found = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
         let refused = format!("tod serve: root: the stop signals: {found}\n");
         let usage = format!("{}\n", tod::serve::args::USAGE);
-        for (words, status, line) in [(&LINE[..], 1, refused), (&LINE[2..], 2, usage)] {
+        let forbidden = "Max core file size 0 0 bytes owner 0".to_owned();
+        for (words, status, line, policy) in [
+            (&LINE[..], 1, refused, forbidden),
+            (&LINE[2..], 2, usage, core()),
+        ] {
             let case = Case::new("deploy-stop-second");
             let command = support::rerun("child", "second", case.root(), words);
             let ran = support::ran_with(command, "second", "");
             assert_eq!(ran.status.code(), Some(status), "{ran:?}");
             assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            let out = String::from_utf8_lossy(&ran.stdout);
+            let seen = out.lines().find_map(|line| line.split_once("@core "));
+            assert_eq!(seen.map(|(_, seen)| seen), Some(policy.as_str()), "{out}");
             assert_eq!(support::listing(case.root()), [], "no path is touched");
             case.finish();
         }

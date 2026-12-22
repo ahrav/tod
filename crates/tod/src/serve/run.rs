@@ -230,18 +230,24 @@ pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 /// The intake's handler calls the host's `Wake` after each append returns.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Each call of the returned `Wait` answers `Woke::Again` at the first of three events: a wake that the channel holds
+/// or receives, the end of the period, and the drop of the last `Wake`.
 pub fn waking() -> (Wait, Wake) {
     let (wake, woken) = mpsc::sync_channel(1);
-    let wait = Box::new(move |period| {
-        let _ = woken.recv_timeout(period);
-        Woke::Again
-    });
     let wake = Arc::new(move || {
         let _ = wake.try_send(());
     });
-    (wait, wake)
+    (wait_on(woken), wake)
 }
 
+fn wait_on(woken: mpsc::Receiver<()>) -> Wait {
+    Box::new(move |period| {
+        let _ = woken.recv_timeout(period);
+        Woke::Again
+    })
+}
+
+/// `run` calls `stop_asked()` at the start of each pass and returns 0 if the call returns true.
 pub type StopAsked = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct Faults {
@@ -391,11 +397,29 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, due};
+    use super::{ALERTS_MS, Woke, due, wait_on};
+    use std::sync::mpsc::{self, TrySendError};
+    use std::time::Duration;
     use tod_core::records::Timestamp;
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
+    }
+
+    #[test]
+    fn a_wait_with_no_period_stands_until_a_wake_reaches_it() {
+        let (wake, woken) = mpsc::sync_channel(0);
+        let waiting = std::thread::spawn(move || {
+            let mut wait = wait_on(woken);
+            [wait(Duration::MAX), wait(Duration::MAX)]
+        });
+        for wait in ["first", "second"] {
+            while let Err(refused) = wake.try_send(()) {
+                assert_eq!(refused, TrySendError::Full(()), "the {wait} wait stands");
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(waiting.join().expect("each wait ends"), [Woke::Again; 2]);
     }
 
     #[test]

@@ -32,7 +32,8 @@ pub fn on_stop(wake: impl FnOnce() + Send + 'static) -> io::Result<fn() -> bool>
         // SAFETY: `action` is valid for reading throughout the call, and `libc::sigaction` accepts a null pointer for
         // the old action. With `sa_flags` set to `SA_RESTART` alone, `libc::sigaction` expects the one-argument C
         // handler signature that `stop` implements. The atomic operations and the `write` call of `stop` are
-        // async-signal-safe.
+        // async-signal-safe. `on_stop` initializes `WAKING` before installing `stop`, so `WAKING.get` in `stop` takes
+        // the initialized, lock-free path. Every call in `stop` is panic-free and allocation-free.
         if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -41,9 +42,20 @@ pub fn on_stop(wake: impl FnOnce() + Send + 'static) -> io::Result<fn() -> bool>
 }
 
 extern "C" fn stop(_: libc::c_int) {
+    // SAFETY: `libc::__errno_location` returns a pointer to the calling thread's `errno`, valid for the thread's life.
+    #[cfg(target_os = "linux")]
+    let (errno, held) = unsafe {
+        let errno = libc::__errno_location();
+        (errno, errno.read())
+    };
     if !STOPPED.swap(true, Ordering::SeqCst)
         && let Some(mut waking) = WAKING.get()
     {
         let _ = waking.write(&[0]);
+    }
+    // SAFETY: `errno` points to the `errno` of the thread that runs `stop`.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        errno.write(held);
     }
 }

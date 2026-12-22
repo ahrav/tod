@@ -13,6 +13,7 @@ pub enum Line {
     Drill(Drill),
     Hold(Hold),
     Version,
+    /// The words behind `serve`, which `serve::start` parses.
     Serve(Vec<OsString>),
 }
 

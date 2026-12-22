@@ -41,8 +41,10 @@ the spool. A later change costs one level raise of `TraceEntry`.
 
 ## What stays as it is
 
-The layouts of the record store, the blob store and the spool move by the rules of their own entries, such as
-`36-layout-steps-under-user-version.md`. The level raise above is the rule of record bodies alone. Key bytes and the bytes
+The record store's layout moves by the steps of `36-layout-steps-under-user-version.md`, from an older layout that the binary
+knows. The blob store and the spool have no such steps. The blob store requires layout 1 in the marker of its root at the
+open and in each compartment's file at its first use, and the spool's open refuses every `user_version` but 1. A change of
+either layout therefore says how a standing store moves and what a rollback finds. The level raise above is the rule of record bodies alone. Key bytes and the bytes
 of index columns never change, as `34-the-rules-that-keep-stored-bytes-stable.md` has it.
 
 ## The texts this ends or narrows

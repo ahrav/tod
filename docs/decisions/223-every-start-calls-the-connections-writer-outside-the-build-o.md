@@ -8,8 +8,9 @@ and the first `healthy`. This answers question Q14 of issue #189's specification
 and under which scope.
 
 The call stands outside the build of `data`. The build runs once, at a first start, and a kill between its rename and
-the call leaves a root with no connection record. The next start's call completes that root. A start over a root that
-holds both records reads two keys and commits nothing. The scope is that of the compartment which the check of
+the call leaves a root with no connection record. The next start's call completes that root. The issue's list of files names
+`crates/tod/src/serve/run.rs` for the call. It stands in `crates/tod/src/serve/wire.rs`, where the start opens its stores. A start
+over a root that holds both records reads two keys and commits nothing. The scope is that of the compartment which the check of
 the registration answers, so no start reads the registration again for it.
 
 An error of the writer ends the start `unhealthy` with the reason `connections` at status 1. The line is
@@ -18,18 +19,27 @@ An error of the writer ends the start `unhealthy` with the reason `connections` 
 
 and it stands beside the table of `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`. After an
 error of the blob store's put, `192-a-writer-stores-the-two-connections-and-their-manifests.md` binds the caller to one
-of three arms. The service ends and drops every handle. The arm itself, such as the copy of a root behind a failed
-sync, is the act of the operator who reads the line, and a unit that restarts the service starts again before that
-act.
+of three arms, and to a read of `FsBlobStore::fault` ahead of the drop of the handle. The start drops its handles without
+that read. Its line holds the fault's text for a person. The arm itself, such as the copy of a root behind a failed sync,
+is the act of the operator who reads the line. A unit that restarts the service starts again before that act: the new
+handle holds no fault, so the start puts the manifest and commits its record again on the same root. The loop's own exit on a blob fault leaves the same restart. No mark in the
+root holds the next start back. Such a hold would cover both exits and is no part of this ticket.
 
 ## No start compares a stored connection with the listed value
 
-The writer decides by the presence of a key, and this ticket adds no comparison. No release has changed a constant of
-`INTAKE` or `TRACKER`, so every record that the writer stored holds the listed text, and the first deployment's head makes
-its stores empty. The first change that edits a constant of `INTAKE` or `TRACKER`, or the stored form of a connection's
-manifest, brings the comparison and its error in the same pull request. That change also says how the row of a standing store
-moves, since the writer stores absent keys alone. Until then a stored connection that differs by damage, or that a later
-release wrote, is not told.
+The writer decides by the presence of a key, and this ticket adds no comparison. The first deployment's head makes its
+stores empty, so each record of them holds what this head's writer stores: the listed text, the scope that the start passes
+with that scope's compartment, and the state `Admitted`. The comparison and its error come in one pull request with the
+first change that edits one of these:
+
+- a constant of `INTAKE` or `TRACKER`;
+- the stored form of a connection's manifest;
+- the scope that the start passes, the state that the writer sets, or any other field of the record that the writer would
+  then store otherwise for the same registered scope. `created_at` is no such field.
+
+That change also says how the row of a standing store moves, since the writer stores absent keys alone. It leaves a row whose
+state a later act moved, such as a revoked connection, in that state. Until then a stored connection that differs by damage, or
+that a later release wrote, is not told.
 
 ## The cases
 
@@ -60,7 +70,10 @@ Each quoted text keeps its bytes where it stands.
   ticket." The start calls it, as above.
 - The same file: "The comparison of a stored connection with the listed value, and the error it returns, come with the
   first host binary that calls the writer on a store it did not create." It comes with the first
-  change that edits a constant of `INTAKE` or `TRACKER`, or the stored form of a connection's manifest.
+  change of what the writer stores, as the section on the comparison lists it.
+- The same file: "After an `Error::Blob` from the on-disk pair, the caller reads `FsBlobStore::fault` on the blob store's
+  handle before it drops the handle." The start drops its handles without that read, and a unit's restart repeats the put
+  and the commit ahead of any copy, as above.
 - `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "the start reads the registration on every start and
   writes nothing". The check of the registration writes nothing. The start then stores each absent connection.
 - `218-a-start-reads-its-three-references-between-the-open-of-data.md`: "The order of a start: `starting`; the set-up and
