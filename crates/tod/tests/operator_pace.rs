@@ -14616,6 +14616,7 @@ struct Pair {
     leaf_step: Option<Step>,
     prefix: bool,
     strays: Vec<(u32, u8, usize, bool)>,
+    wrote: Option<(u32, u8)>,
     as_of: Option<usize>,
 }
 
@@ -15540,16 +15541,22 @@ fn prefixes_of(main: &Path, scratch: &Path, from: usize, engine: bool) -> Vec<(u
     let Ok(file) = File::options().write(true).open(&copy) else {
         return told;
     };
+    let mut wrote = None;
     for (nth, (number, at)) in last.iter().enumerate() {
         if nth >= from {
-            told.push(read(nth));
+            let (written, mut pair) = read(nth);
+            pair.wrote = wrote;
+            told.push((written, pair));
         }
         let place = (u64::from(*number) - 1) * page;
         if file.write_all_at(&log[*at..*at + size], place).is_err() {
             return told;
         }
+        wrote = Some((*number, log[*at + if *number == 1 { 100 } else { 0 }]));
     }
-    told.push(read(last.len()));
+    let (written, mut pair) = read(last.len());
+    pair.wrote = wrote;
+    told.push((written, pair));
     let _ = fs::remove_dir_all(scratch);
     told
 }
@@ -15623,6 +15630,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let (mut prefix_odd, mut prefix_refused) = (Vec::new(), Vec::new());
     let (mut prefix_logs, mut prefix_states, mut prefix_odd_logs) = (0_u64, 0_u64, 0_u64);
     let mut strays: BTreeMap<String, u64> = BTreeMap::new();
+    let mut odd_edges: Vec<String> = Vec::new();
     let mut count_strays = |place: &str, pair: &Pair| {
         let Some(leaf) = pair.leaf_step.as_ref() else {
             return;
@@ -15867,6 +15875,25 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     let states = prefixes_of(&main, &scratch, from_page, prefix_engine);
                     prefix_logs += u64::from(!states.is_empty());
                     let mut any_odd = false;
+                    let mut was_odd = false;
+                    for (written, state) in &states {
+                        let is_odd = state.leaf_step.as_ref().is_some_and(|leaf| leaf.odd > 0);
+                        if is_odd != was_odd {
+                            let edge = if is_odd { "begin" } else { "end" };
+                            let kind = state.wrote.map(|(_, kind)| kind);
+                            *prefix_tally
+                                .entry(format!(
+                                    "odd rows {edge} behind the write of a page of type {kind:02x?}"
+                                ))
+                                .or_default() += 1;
+                            odd_edges.push(format!(
+                                "stop {nth}: odd rows {edge} at {written} of {} pages, behind the \
+                                 write of {:?}",
+                                state.logged, state.wrote
+                            ));
+                        }
+                        was_odd = is_odd;
+                    }
                     for (written, state) in &states {
                         count_strays("a written prefix", state);
                         let leaf = state.leaf_step.as_ref();
@@ -16007,6 +16034,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         shown(&odd_pairs),
         ruled_refused.len(),
         shown(&ruled_refused)
+    );
+    println!(
+        "{label}: where the odd rows begin and end along the written prefixes: {odd_edges:#?}"
     );
     println!(
         "{label}: each prefix of a log's pages written in page order into a copy of the pair: logs \
