@@ -137,7 +137,7 @@ fn kind(label: &'static str) -> TraceKind {
 /// # Panics
 ///
 /// `derive` panics if `mint` returns `None`. The six-byte timestamp fits in 48 bits.
-fn derive<T>(
+pub(crate) fn derive<T>(
     mint: fn(Timestamp, u128) -> Option<T>,
     role: &str,
     task: TaskId,
