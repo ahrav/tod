@@ -146,8 +146,9 @@ impl Kept for Connection {}
 /// `entry.faulted` is false and `entry.gate` is `None`, and then calls `run_checkpoint` with `truncate_sql`,
 /// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes. When `run_checkpoint` returns
 /// `Checkpoint::Complete` beside either result of restoring the busy timeout, `IntakeSpool::drop` opens the log
-/// by path and calls `log_sync` on the opened file. `admit_as` sets `log_sync` to `File::sync_all`. A failed
-/// open or a failed `log_sync` sets `entry.faulted` where `entry.lowered` is set.
+/// by path and calls `log_sync` on the opened file while holding `entry.gate`. `admit_as` sets `log_sync` to
+/// `File::sync_all`. A failed open or a failed `log_sync` sets `entry.faulted` where `entry.lowered` is set. The
+/// `_gate` guard releases `entry.gate` when `IntakeSpool::drop` returns, before the connection closes.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -169,7 +170,7 @@ pub struct IntakeSpool {
     threshold_sql: &'static str,
     truncate_sql: &'static str,
     commit_sql: &'static str,
-    // `admit_as` sets `log_sync` to `File::sync_all`; unit tests substitute their own sync functions.
+    // Unit tests replace the `log_sync` that `admit_as` sets with their own sync functions.
     log_sync: fn(&File) -> std::io::Result<()>,
 }
 

@@ -152,25 +152,47 @@ frames, in the case `an_older_spool_main_file_laid_beside_the_log_of_a_killed_ne
 
 ## The outside rows
 
-An outside measurement read a scratch form of this change that stands in no commit. These are its rows as the lead
-read them; no step of this ticket ran them. This entry holds no record of how that measurement makes the image of a
-power loss, so none of its rows is stated here as a power cut on a device.
+An outside measurement ran these rows, and no step of ticket 470 ran one. On 22 December it read three builds:
 
-- On the default branch, with the restore refused and a write lost by the volume with no error beneath a lowered
-  acknowledgement, 40 of 40 appends were absent behind a clean close and a power loss, in 5 of 5 runs.
-- On the scratch form, with the restore refused and the write lost, a stop ahead of each of the close's events read
-  the 5 appends behind the acknowledgement absent at 20 stops and all 40 at 2 stops. The 20 are the stops up to the
-  main file's sync, and the 2 stand between that sync and the close's sync of the log.
-- The text of ticket 470 gives the time of the close at 1,002 frames as the same: 9.5 to 17.9 ms against 12.3 to
-  19.2 ms. It names no form, no arm of the restore, no count of runs and no volume for either range, so the ranges
-  establish no equal time and no cost of the added sync. By the form, the close gains one open and one sync where the
-  statement completed and the restore failed, and its work at every other end stays as it was.
+- the default branch at `e50ddda5`;
+- this change: the default branch with the production code of commit `9778f9f9`. The fixes of the review panel's two
+  rounds stand behind that commit and change comments alone in that code;
+- this change with an `admit_as` that sets a function that answers `Ok` and syncs nothing.
 
-The measurement runs its rows again on this change's head: the four cells of the restore (refused, sound) and the
-write (lost with no error, whole), the stops as a pattern and not as counts, and the two plants of the close's sync.
-The pattern has the appends behind the acknowledgement absent at each stop up to the main file's sync, every append at
-each stop between that sync and the close's sync, and none with no stop.
-The counts of those rows stand in the pull request's description.
+Each run appends 35 deliveries, acknowledges 10 positions with the synchronous level lowered, appends 5 more and
+closes. The measurement then counts which of the 40 appends its image of a power loss lacks. The live files lacked
+none in any row. This entry holds no record of how the measurement loses a write or makes that image, so no row is
+stated here as a power cut on a device.
+
+Appends absent on the image behind a clean close, in 5 runs a cell that read the same:
+
+| Restore of the busy timeout | The acknowledgement's write | Default branch | This change | This change, its sync syncs nothing |
+|---|---|---|---|---|
+| refused | lost with no error | 40 | 0 | 40 |
+| refused | whole | 0 | 0 | 0 |
+| sound | lost with no error | 0 | 0 | 40 |
+| sound | whole | 0 | 0 | 0 |
+
+Appends absent on the image of a stop ahead of each of the close's events, with the restore refused and the write lost:
+
+| Stop | Default branch | This change |
+|---|---|---|
+| ahead of each of 20 events: the log's sync, its copy into the main file, the main file's truncation and its sync | the 5 behind the acknowledgement | the 5 behind the acknowledgement |
+| ahead of the log's truncation | 40 | 40 |
+| ahead of the close's sync of the emptied log | 40; the close has ended | 40 |
+| none | 40 | 0 |
+
+Ticket 470 asks the stops as a pattern and not as counts: the 5 absent at each stop up to the main file's sync, all 40
+at each stop between that sync and the close's sync, and none with no stop. A scratch form of this change that stands
+in no commit had read the same counts.
+
+The third build stands for a close with its sync left out. A sync made only where the restore passed is the default
+branch's rule, so the default branch's column is its reading; the measurement built no such form on this change.
+
+The text of ticket 470 gives the time of the close at 1,002 frames as the same: 9.5 to 17.9 ms against 12.3 to
+19.2 ms. It names no form, no arm of the restore, no count of runs and no volume for either range, so the ranges
+establish no equal time and no cost of the added sync. By the form, the close gains one open and one sync where the
+statement completed and the restore failed, and its work at every other end stays as it was.
 
 ## Stated limits
 
@@ -182,9 +204,11 @@ The counts of those rows stand in the pull request's description.
 - No case and no outside row joins a refused restore with a failed open or sync of the log. The first case reads the
   mark with the restore sound, and one place of the drop sets it in both arms. With the mark set only where the
   restore passed, every case of the crate passes.
-- The case of the function that `admit_as` sets tells a function that syncs nothing from one that calls the system's
-  sync. It does not tell `File::sync_all` from `File::sync_data` and shows no durability; the outside rows of a lost
-  write judge that.
+- The case of the function that `admit_as` sets reads two answers on Linux: success on the log and `EINVAL` on the null
+  device. It tells a function that syncs nothing from one that calls the system's sync, and it shows no durability.
+  The outside rows of a lost write tell a function that syncs nothing from the built one by the appends absent on their
+  image. No case and no outside row that this entry names plants `File::sync_data`, so none tells it from
+  `File::sync_all`.
 - No case judges that no sync follows `Failed`, a failed first read of the busy timeout, or `Held` beside a refused
   restore. With a sync behind those three ends, every case of the crate passes. Such a sync would cost time and lose
   nothing. The landed row `held` of the case that takes the log's name away judges that none follows `Held` beside a
