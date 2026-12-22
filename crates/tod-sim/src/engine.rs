@@ -26,7 +26,7 @@ use tod_core::records::{
     CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
     SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_core::verbs::{IntakeHealth, LEASE_TERM_MS, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
@@ -34,8 +34,8 @@ use crate::faults::{
 };
 use crate::liveness::{PASS_CREDIT, PER_SEEK, PER_WAKE};
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, PassMark,
-    Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Leased, Method, OperationPut, Outcome,
+    PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -54,6 +54,8 @@ pub const KIND_LIVENESS_CLOCK: u16 = 0x0302;
 
 pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
+pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
+pub const RENEW_FROM_MS: u64 = LEASE_TERM_MS / 4 * 3;
 
 pub mod witness;
 
@@ -167,7 +169,7 @@ type Roles = Vec<ManuallyDrop<Box<dyn Role>>>;
 /// The count of changes outside the slot, `Core.changes` less `Passes.own`, and the phase at a pass mark.
 type Pair = (u64, Phase);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Passing {
     #[default]
     Outside,
@@ -175,7 +177,7 @@ enum Passing {
     Counted,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Passes {
     passing: Passing,
     /// Subtracting `own` from `core.changes` keeps the change component of `at` stable when both counters advance
@@ -183,6 +185,34 @@ struct Passes {
     own: u64,
     slack: Option<(Pair, Slack)>,
     scans: Option<(SourceId, PageLimit)>,
+    faulted: bool,
+    read_intake: bool,
+    start: AtStart,
+    unsure: Option<Leased>,
+    unbound: BTreeMap<EventId, Sweep>,
+}
+
+#[derive(Debug, Default)]
+struct AtStart {
+    lease: Option<Leased>,
+    /// At the start mark, `least` records `after(at, LEASE_TERM_MS)` when `due` is true.
+    least: Option<Timestamp>,
+    spared: Option<Timestamp>,
+    kept: Vec<Leased>,
+    woken: Vec<(Leased, Timestamp)>,
+    unbound: Vec<EventId>,
+    sweep: Sweep,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Sweep {
+    passes: usize,
+    pending: usize,
+    position: u64,
+}
+
+const fn after(at: Timestamp, ms: u64) -> Timestamp {
+    Timestamp::from_millis(at.as_millis().saturating_add(ms))
 }
 
 struct Seat {
@@ -1577,33 +1607,41 @@ impl Engine for Run {
     }
 
     fn scans(&self, slot: SlotId, source: &SourceId, page: PageLimit) {
-        self.core().passes.entry(slot).or_default().scans = Some((source.clone(), page));
+        let mut core = self.core();
+        let passes = core.passes.entry(slot).or_default();
+        passes.scans = Some((source.clone(), page));
+        passes.unbound.clear();
     }
 
-    fn pass(&self, slot: SlotId, mark: PassMark) {
-        let scans = match mark {
-            PassMark::End { slack: true, .. } => {
-                self.core().passes.get(&slot).and_then(|p| p.scans.clone())
-            }
-            _ => None,
-        };
-        let sweeps = scans.map_or(0, |(source, page)| self.world.sweeps(&source, page));
-        let core = &mut *self.core();
-        let passes = core.passes.entry(slot).or_default();
+    fn pass(&self, slot: SlotId, mark: PassMark<'_>) {
+        let mut core = self.core();
+        let mut passes = core.passes.remove(&slot).unwrap_or_default();
         let at = (core.changes.wrapping_sub(passes.own), core.phase);
+        drop(core);
         let earlier = passes.slack.filter(|(pair, _)| *pair == at);
         let earlier = earlier.map(|(_, slack)| slack);
         match mark {
-            PassMark::Start if earlier == Some(Slack::Rested) => passes.passing = Passing::Counted,
-            PassMark::Start => passes.passing = Passing::Due,
+            PassMark::Start { lease, kept } => {
+                passes.start = self.at_start(&passes, lease, kept);
+                (passes.faulted, passes.read_intake) = (false, false);
+                passes.passing = if earlier == Some(Slack::Rested) {
+                    Passing::Counted
+                } else {
+                    Passing::Due
+                };
+            }
             PassMark::End { started, slack } => {
+                self.discharge(slot, &mut passes);
+                let scans = passes.scans.as_ref().filter(|_| slack);
+                let sweeps = scans.map_or(0, |(source, page)| self.world.sweeps(source, *page));
                 passes.passing = Passing::Outside;
                 passes.slack = slack.then(|| (at, Slack::then(earlier, sweeps)));
                 if started {
-                    core.credited(PER_WAKE);
+                    self.core().credited(PER_WAKE);
                 }
             }
         }
+        self.core().passes.insert(slot, passes);
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
@@ -1765,6 +1803,10 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        if let Some(passes) = core.passes.get_mut(&slot) {
+            passes.faulted |= answer.grant != Grant::Proceed;
+            passes.read_intake |= call.method == Method::Read;
+        }
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
         }
@@ -2204,6 +2246,115 @@ impl Engine for Run {
 }
 
 impl Run {
+    fn stands(&self, (task, token): Leased, state: TaskState) -> Option<Timestamp> {
+        let held = self.world.task(task)?;
+        let stands = held.state == state && held.fencing_token == token;
+        held.lease_expires_at.filter(|_| stands)
+    }
+
+    fn at_start(&self, passes: &Passes, lease: Option<Leased>, kept: &[Leased]) -> AtStart {
+        let at = self.world.store_time();
+        let page = passes.scans.as_ref().map_or(kept.len(), |(_, p)| p.get());
+        let last = kept.iter().rev().take(page);
+        let woken =
+            last.filter_map(|&entry| Some((entry, self.stands(entry, TaskState::Pending)?)));
+        let mut start = AtStart {
+            lease,
+            kept: kept.to_vec(),
+            woken: woken.collect(),
+            ..AtStart::default()
+        };
+        if let Some(expiry) = lease.and_then(|lease| self.stands(lease, TaskState::Running)) {
+            let due = after(at, RENEW_BY_MS) >= expiry;
+            let early = after(at, RENEW_FROM_MS) < expiry && lease != passes.unsure;
+            start.least = due.then(|| after(at, LEASE_TERM_MS));
+            start.spared = early.then_some(expiry);
+        }
+        if let Some((source, _)) = &passes.scans {
+            let pending = self.world.pending_events(source);
+            start.sweep.pending = pending.len();
+            start.sweep.position = self.stored_position(source);
+            let unbound = pending.into_iter();
+            let unbound = unbound.filter(|e| e.task.is_none() && e.correlation_id.is_none());
+            start.unbound = unbound.map(|event| event.id).collect();
+        }
+        start
+    }
+
+    fn discharge(&self, slot: SlotId, passes: &mut Passes) {
+        let at = self.world.store_time();
+        let bound = self.bound(passes);
+        let resumed = self.resumed(passes, at);
+        let start = &passes.start;
+        let lease = start.lease;
+        let expiry = lease.and_then(|lease| self.stands(lease, TaskState::Running));
+        let least = start.least.filter(|_| !passes.faulted).zip(expiry);
+        let renewed = least.map(|(least, expiry)| expiry >= least);
+        let spared = start.spared.filter(|read| after(at, RENEW_FROM_MS) < *read);
+        let spared = spared.zip(expiry).map(|(read, expiry)| expiry == read);
+        let rules = [
+            (witness::BIND_OWED, "bind.late", bound),
+            (witness::RESUME_OWED, "resume.late", resumed),
+            (witness::RENEWAL_OWED, "renewal.late", renewed),
+            (witness::RENEWAL_SPARED, "renewal.early", spared),
+        ];
+        for (premise, rule, met) in rules {
+            let Some(met) = met else { continue };
+            self.core().count(premise);
+            if !met && self.oracle == Oracle::On {
+                let (slot, ms) = (slot.0, at.as_millis());
+                self.fail(Failure {
+                    id: FailureId::Clause(rule.to_owned()),
+                    detail: format!("a pass of slot {slot} ended at {ms} ms with {passes:?}"),
+                });
+            }
+        }
+        passes.unsure = lease.filter(|_| passes.faulted);
+    }
+
+    fn resumed(&self, passes: &Passes, at: Timestamp) -> Option<bool> {
+        let again = passes.start.kept.iter().any(|&(task, token)| {
+            let held = self.world.task(task);
+            held.is_some_and(|held| held.state == TaskState::Running && held.fencing_token != token)
+        });
+        let waits = |entry| self.stands(entry, TaskState::Pending).is_some();
+        let mut woken = passes.start.woken.iter();
+        let owed = woken.any(|&(entry, expiry)| expiry >= at && (again || waits(entry)));
+        (owed && !passes.faulted).then_some(again)
+    }
+
+    fn bound(&self, passes: &mut Passes) -> Option<bool> {
+        let (source, page) = passes.scans.as_ref()?;
+        let pending = self.world.pending_events(source);
+        let stands = |id: &EventId| pending.iter().any(|e| e.id == *id && e.task.is_none());
+        passes.unbound.retain(|id, _| stands(id));
+        if passes.faulted {
+            passes.unbound.values_mut().for_each(|s| s.passes = 0);
+        }
+        if passes.faulted || !passes.read_intake {
+            return None;
+        }
+        let start = &passes.start;
+        for id in start.unbound.iter().filter(|id| stands(id)) {
+            passes.unbound.entry(*id).or_insert(start.sweep);
+        }
+        let end = Sweep {
+            passes: 0,
+            pending: pending.len(),
+            position: self.stored_position(source),
+        };
+        let mut met = true;
+        for sweep in passes.unbound.values_mut() {
+            if sweep.position == end.position {
+                sweep.passes += 1;
+                met &= sweep.passes < 2 * sweep.pending.div_ceil(page.get());
+            } else {
+                *sweep = end;
+            }
+        }
+        (end.position == start.sweep.position && !start.unbound.is_empty()).then_some(met)
+    }
+
     fn judged(&self, changed: bool, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         if changed && self.oracle == Oracle::On {
             self.judge(fence, rules);

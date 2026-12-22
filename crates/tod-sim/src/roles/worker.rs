@@ -7,10 +7,10 @@ use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{OperationState, TaskId, TaskState};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd};
-use tod_kernel::{PassKind, RunLimits, Worker};
+use tod_kernel::{EndCause, PassKind, RunLimits, Worker};
 
 use crate::plan_tasks::{RowPlan, TaskPlan, request, source};
-use crate::ports::Slack;
+use crate::ports::{Leased, Slack};
 use crate::report::Failure;
 use crate::roles::tasks::{next_row, operation_at, ordinal};
 use crate::roles::waits::request_in;
@@ -89,6 +89,17 @@ pub struct Stepper {
     plan: Arc<TaskPlan>,
     seeks: bool,
     slack: Option<(Stamp, Slack)>,
+    lease: Option<Leased>,
+    /// `kept` stores the worker's parked leases, oldest first. `follow` sets `kept` to `None` when it finds zero or
+    /// multiple newly claimed tasks.
+    kept: Option<Vec<Leased>>,
+}
+
+fn leases(plan: &TaskPlan, world: &World) -> Vec<(TaskState, Leased)> {
+    let firsts = plan.expected.tasks.iter().filter_map(|t| t.rows.first());
+    let tasks = firsts.filter_map(|row| world.task(world.unique_event(&row.delivery)?.task?));
+    let leases = tasks.map(|task| (task.state, (task.id, task.fencing_token)));
+    leases.collect()
 }
 
 fn worker_of(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> Option<Worker> {
@@ -130,6 +141,31 @@ impl Stepper {
             plan,
             seeks: true,
             slack: None,
+            lease: None,
+            kept: None,
+        }
+    }
+
+    fn follow(&mut self, did: &PassKind, before: &[(TaskState, Leased)], world: &World) {
+        match did {
+            PassKind::Claimed if self.kept.is_some() => {
+                let mut claimed = leases(&self.plan, world);
+                claimed.retain(|(state, lease)| {
+                    *state == TaskState::Running && before.iter().all(|(_, stood)| stood != lease)
+                });
+                if let [(_, lease)] = claimed[..] {
+                    self.lease = Some(lease);
+                } else {
+                    (self.lease, self.kept) = (None, None);
+                }
+            }
+            PassKind::Idle | PassKind::Ended(_) => {
+                let ended = self.lease.take();
+                if let (PassKind::Ended(EndCause::Parked), Some(kept)) = (did, &mut self.kept) {
+                    kept.extend(ended);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -141,6 +177,7 @@ impl Role for Stepper {
         }
         if !ctx.is_hired() {
             (self.seeks, self.slack) = (true, None);
+            (self.lease, self.kept) = (None, Some(Vec::new()));
             if let Some(worker) = worker_of(&self.plan, ctx) {
                 ctx.hire(worker, &source(), PAGE);
             }
@@ -151,9 +188,12 @@ impl Role for Stepper {
         if earlier == Some(Slack::Rested) || held_back(&self.plan, ctx.world()) {
             return Ok(Did::Idle);
         }
-        let Some(pass) = ctx.pass() else {
+        let kept = self.kept.as_deref().filter(|_| self.seeks);
+        let before_pass = leases(&self.plan, ctx.world());
+        let Some(pass) = ctx.pass(self.lease, kept.unwrap_or_default()) else {
             return Ok(Did::Idle);
         };
+        self.follow(&pass.did, &before_pass, ctx.world());
         let after = ctx.stamp();
         let (counter, slack, seeks) = match pass.did {
             PassKind::Idle => (witness::IDLE, true, true),

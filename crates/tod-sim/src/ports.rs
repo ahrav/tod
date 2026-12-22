@@ -363,15 +363,23 @@ pub trait Engine: Send + Sync {
     }
 
     /// `marked` sends `PassMark::Start` before `run` and `PassMark::End` after `run` returns.
-    fn pass(&self, _slot: SlotId, _mark: PassMark) {}
+    fn pass(&self, _slot: SlotId, _mark: PassMark<'_>) {}
 
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
 }
 
+pub type Leased = (TaskId, FencingToken);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassMark {
-    Start,
-    End { started: bool, slack: bool },
+pub enum PassMark<'a> {
+    Start {
+        lease: Option<Leased>,
+        kept: &'a [Leased],
+    },
+    End {
+        started: bool,
+        slack: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
