@@ -337,11 +337,15 @@ fn timed(dir: &Path, log: &Path, count: u64, clock: tod_store_sqlite::HostClock)
         };
         line(log, &format!("T\t{n}\t{at}"));
         let put = Transaction::new().put(subject(u128::from(n) + 1), Expect::Absent);
-        if let Err(error) = store.commit(put) {
+        let began = std::time::Instant::now();
+        let committed = store.commit(put);
+        let spent = began.elapsed().as_micros();
+        if let Err(error) = committed {
             line(log, &format!("C\t{n}\tERR\t{error:?}"));
             return ExitCode::FAILURE;
         }
         line(log, &format!("C\t{n}\tOK"));
+        line(log, &format!("D\t{n}\t{spent}"));
     }
     ExitCode::SUCCESS
 }
