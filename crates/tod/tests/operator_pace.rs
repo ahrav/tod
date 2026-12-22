@@ -78,6 +78,10 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).expect("a time in milliseconds")
 }
 
+fn built_read(_main: &Path) -> Option<Option<&'static str>> {
+    None
+}
+
 fn scratch_calls() -> Vec<u64> {
     Vec::new()
 }
@@ -15373,6 +15377,8 @@ struct Pair {
     wrote: Option<(u32, u8)>,
     as_of: Option<usize>,
     ahead: Option<(u64, u64)>,
+    built: Option<Option<&'static str>>,
+    built_us: u128,
 }
 
 /// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
@@ -15916,8 +15922,12 @@ fn committed(log: &[u8], page: u64) -> (Vec<(u32, usize)>, u64, u64) {
 /// file, the log's committed frames, and the main file's copy of each page that the log holds.
 fn timed_plain(main: &Path, under: &Path) -> Pair {
     let from = Instant::now();
+    let built = built_read(main);
+    let built_us = from.elapsed().as_micros();
+    let from = Instant::now();
     let mut pair = pair_plain(main, under);
     pair.plain_us = from.elapsed().as_micros();
+    (pair.built, pair.built_us) = (built, built_us);
     pair
 }
 
@@ -16152,7 +16162,7 @@ impl Pair {
              fourth_ruled_by_engine={} fourth_ruled_by_images={} \
              held_above_a_page_not_held={:?} fourth_with_four_passed_over_by_engine={} \
              fourth_with_four_passed_over_by_images={} rows_read_and_ahead_of_the_logs_last_image={:?} \
-             fourth_with_the_row_clause_by_images={}",
+             fourth_with_the_row_clause_by_images={} built_read={:?} built_read_us={}",
             self.name,
             self.page,
             self.main_pages,
@@ -16189,7 +16199,9 @@ impl Pair {
             self.fourth_over(self.page_step.as_ref(), 4),
             self.fourth_over(self.leaf_step.as_ref(), 4),
             self.ahead,
-            self.fourth_ahead(self.leaf_step.as_ref(), 4)
+            self.fourth_ahead(self.leaf_step.as_ref(), 4),
+            self.built,
+            self.built_us
         )
     }
 
@@ -16447,6 +16459,8 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut strays: BTreeMap<String, u64> = BTreeMap::new();
     let mut odd_edges: Vec<String> = Vec::new();
     let mut four_refused: Vec<String> = Vec::new();
+    let mut built_tally: BTreeMap<String, u64> = BTreeMap::new();
+    let mut built_spoke: Vec<String> = Vec::new();
     let mut count_strays = |place: &str, pair: &Pair| {
         let Some(leaf) = pair.leaf_step.as_ref() else {
             return;
@@ -16649,6 +16663,15 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                             .or_default() += 1;
                     }
                 }
+                let built = pair
+                    .built
+                    .map_or_else(|| "not read".to_owned(), |answer| format!("{answer:?}"));
+                *built_tally
+                    .entry(format!("a stop, {store}: the built read: {built}"))
+                    .or_default() += 1;
+                if matches!(pair.built, Some(Some(_))) {
+                    built_spoke.push(format!("stop {nth} {kind} {store}: {}", pair.line()));
+                }
                 if let Some(leaf) = &pair.leaf_step {
                     leaf_us.push(u64::try_from(leaf.us).unwrap_or(u64::MAX));
                     leaf_rows.push(leaf.rows);
@@ -16745,6 +16768,18 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     }
                     for (written, state) in &states {
                         count_strays("a written prefix", state);
+                        let answer = state
+                            .built
+                            .map_or_else(|| "not read".to_owned(), |answer| format!("{answer:?}"));
+                        *built_tally
+                            .entry(format!(
+                                "a written prefix, records: the built read: {answer}"
+                            ))
+                            .or_default() += 1;
+                        if matches!(state.built, Some(Some(_))) && built_spoke.len() < 40 {
+                            built_spoke
+                                .push(format!("a written prefix of stop {nth}: {}", state.line()));
+                        }
                         let leaf = state.leaf_step.as_ref();
                         let (built, by_rule) = (state.fourth(leaf), state.fourth_ruled(leaf));
                         prefix_states += 1;
@@ -16874,6 +16909,10 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         "{label}: pages of which the main file holds the log's last image above a page of which it \
          does not, and the rule's answer by the form with file reads where at most that many such \
          pages are passed over: {strays:#?}"
+    );
+    println!(
+        "{label}: the built read of each pair, by place and store: {built_tally:#?}; the pairs it \
+         spoke of: {built_spoke:#?}"
     );
     println!(
         "{label}: the fourth read's answer as built and as ruled, by stop, state and form: \
@@ -17210,8 +17249,15 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
                     .iter()
                     .map(|pair| {
                         format!(
-                            "{}: {} us, log {} bytes, {} frames, {} left-over frames",
-                            pair.name, pair.plain_us, pair.log_bytes, pair.frames, pair.tail_frames
+                            "{}: the built read {:?} in {} us, then the plain reads in {} us, log {} bytes, \
+                             {} frames, {} left-over frames",
+                            pair.name,
+                            pair.built,
+                            pair.built_us,
+                            pair.plain_us,
+                            pair.log_bytes,
+                            pair.frames,
+                            pair.tail_frames
                         )
                     })
                     .collect();
