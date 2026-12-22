@@ -1601,6 +1601,7 @@ fn main() {
             Some("soak-attack") => attack::wave(&root),
             Some("soak-probe") => attack::probe(&root),
             Some("soak-ask") => attack::ask(&root),
+            Some("soak-tell") => attack::tell(),
             Some("soak-judge") => attack::judge(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),

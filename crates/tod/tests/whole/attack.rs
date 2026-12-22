@@ -41,6 +41,8 @@ const IDS: &str = "TOD_WHOLE_ATTACK_IDS";
 const BURST: &str = "TOD_WHOLE_ATTACK_BURST";
 const DIFFER: &str = "TOD_WHOLE_ATTACK_DIFFER";
 const PERIOD_MS: &str = "TOD_WHOLE_ATTACK_PERIOD_MS";
+const COMMAND: &str = "TOD_WHOLE_ATTACK_COMMAND";
+const TASK: &str = "TOD_WHOLE_ATTACK_TASK";
 const PRINCIPAL: &str = "x-tod-principal: case-front-caller";
 
 fn count(name: &str, default: u64) -> u64 {
@@ -540,6 +542,33 @@ fn sample(health: &Path) -> String {
     )
 }
 
+/// `told` posts `body` to the operator endpoint. It returns the request's start in Unix milliseconds and a
+/// summary combining local elapsed time (`took_us`), HTTP status (`code`), and response body fields (`exit`,
+/// `out`, `err`).
+fn told(client: &Client, body: &str) -> (u128, String) {
+    let head = format!(
+        "POST /v1/operator HTTP/1.1\r\nHost: localhost\r\n{PRINCIPAL}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let request = [head.as_bytes(), body.as_bytes()].concat();
+    let (began, tried) = (unix_ms(), Instant::now());
+    let (code, answer) = client.post(&request);
+    let took = tried.elapsed().as_micros();
+    let document: serde_json::Value = serde_json::from_slice(&answer).unwrap_or_default();
+    let lines = |name: &str| {
+        let lines = document[name].as_array().map(Vec::as_slice).unwrap_or_default();
+        let lines: Vec<&str> = lines.iter().filter_map(serde_json::Value::as_str).collect();
+        lines.join(" | ")
+    };
+    let fields = format!(
+        "took_us={took} code={code} exit={} out=[{}] err=[{}]",
+        document["exit"],
+        lines("out"),
+        lines("err")
+    );
+    (began, fields)
+}
+
 /// `ask` checks for `root/ask.stop` before each `status` request to the operator endpoint and returns if the
 /// path exists. The `PERIOD_MS` delay starts after `ask` logs each `status` result as one line of `ask.log`.
 pub fn ask(root: &Path) {
@@ -547,30 +576,21 @@ pub fn ask(root: &Path) {
     let log = Log::new(&root.join("ask.log"));
     let stop = root.join("ask.stop");
     let every = Duration::from_millis(count(PERIOD_MS, 500));
-    let body = r#"{"v":1,"command":"status"}"#;
-    let head = format!(
-        "POST /v1/operator HTTP/1.1\r\nHost: localhost\r\n{PRINCIPAL}\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    );
-    let request = [head.as_bytes(), body.as_bytes()].concat();
     while !stop.exists() {
-        let (began, tried) = (unix_ms(), Instant::now());
-        let (code, answer) = client.post(&request);
-        let took = tried.elapsed().as_micros();
-        let document: serde_json::Value = serde_json::from_slice(&answer).unwrap_or_default();
-        let lines = |name: &str| {
-            let lines = document[name].as_array().map(Vec::as_slice).unwrap_or_default();
-            let lines: Vec<&str> = lines.iter().filter_map(serde_json::Value::as_str).collect();
-            lines.join(" | ")
-        };
-        log.line(&format!(
-            "a t_ms={began} took_us={took} code={code} exit={} out=[{}] err=[{}]",
-            document["exit"],
-            lines("out"),
-            lines("err")
-        ));
+        let (began, fields) = told(&client, r#"{"v":1,"command":"status"}"#);
+        log.line(&format!("a t_ms={began} {fields}"));
         std::thread::sleep(every);
     }
+}
+
+/// `tell` posts one request to the operator endpoint and prints the summary of `told` on one line. `COMMAND`
+/// sets the request's `command`, with `status` as the default, and a set `TASK` adds the request's `task`.
+pub fn tell() {
+    let command = std::env::var(COMMAND).unwrap_or_else(|_| "status".to_owned());
+    let task = std::env::var(TASK).map_or_else(|_| String::new(), |task| format!(r#","task":"{task}""#));
+    let body = format!(r#"{{"v":1,"command":"{command}"{task}}}"#);
+    let (began, fields) = told(&Client::new(), &body);
+    println!("tell t_ms={began} command={command} {fields}");
 }
 
 /// The probe reads the health endpoint each `PERIOD_MS` on a thread of its own a read, and the service's
