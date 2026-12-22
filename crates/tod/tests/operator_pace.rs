@@ -16203,7 +16203,10 @@ fn check_told(label: &str, reads: &[BackRead]) {
     }
     let healthy = |read: &BackRead| read.1 == "healthy/-/alive=true";
     let first = reads.iter().find(|read| healthy(read)).map(|read| read.0);
-    let answered = reads.iter().find(|read| read.2.is_some()).map(|read| read.0);
+    let answered = reads
+        .iter()
+        .find(|read| read.2.is_some())
+        .map(|read| read.0);
     println!(
         "{label}: check: the health file read healthy under a live process first {first:?} ms behind \
          the unit's start; the document answered first at {answered:?} ms; reads: {}",
