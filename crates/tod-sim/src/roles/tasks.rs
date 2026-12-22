@@ -1615,6 +1615,39 @@ mod tests {
     }
 
     #[test]
+    fn a_step_over_the_bound_is_classed_by_the_cut_of_its_slot() {
+        let window = |refused: bool| {
+            let passed = !refused;
+            Some(Window { passed, refused })
+        };
+        let unclassified = Err((FailureId::UnclassifiedError, "TooLarge".to_owned()));
+        let rows = [
+            (Stage::Cut, window(false), unclassified),
+            (Stage::Cut, window(true), Ok(Did::Acted)),
+            (Stage::Size, window(false), Ok(Did::Acted)),
+        ];
+        for (stage, held, answer) in rows {
+            let label = format!("the window {held:?} of {stage:?}");
+            let rig = windowed_rig(1, stage, held);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut bulk = (*plan(expected.clone(), None)).clone();
+            bulk.bulk = true;
+            let mut run = Run::new(Arc::new(bulk), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let stepped = run.step_row(&mut slot);
+            let stepped = stepped.map_err(|failure| (failure.id, failure.detail));
+            assert_eq!(stepped, answer, "{label}");
+            let sized = slot.counters().get(witness::STEP_TOO_LARGE[1]).copied();
+            assert_eq!(sized, Some(1), "{label}");
+            assert_eq!(run.bulk, [true, false, true], "{label}");
+            assert_eq!(slot.world().task_operations(task), [], "{label}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
     fn a_send_denied_by_a_pause_or_a_missing_grant_is_counted_and_a_send_that_commits_is_not() {
         let rig = rig();
         let world = Arc::clone(&rig.shared.world);

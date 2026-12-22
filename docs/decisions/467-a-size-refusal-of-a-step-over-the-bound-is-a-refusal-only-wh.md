@@ -31,12 +31,16 @@ copies `at[0]` into `at[1]` and keeps the reading. Readings are equal by what wa
 version, as `465-a-settlement-wakes-its-wait-s-task-a-finish-stands-on-a-stat.md` states. `Run`'s `reading` hands
 each reading of a slot with a verb in flight to the slot's first held ground of stage `Size` and to the watch of
 that entry, and builds the `Reading` once. `Engine::window(slot, Stage::Cut)` answers for that ground a window with
-`refused` as `at[2]` and `passed` as its negation. The two bits of the landed window stay as they were.
+`refused` as `at[2]` and `passed` as its negation. `Cut` is the stage of no ground, so what decision 426 says of
+`Stage` and of `Run`'s `window` holds for `Protected` and `Size`. The two bits of the landed window stay as they were.
 
-A repeated reading shows that its rows stood still since the call first read them, so every row that the call has
-read holds its value at the last new reading, and the ground is asked there. The third answer has a reason of its
-own: behind a size refusal the kernel reads the lease's task row once more, so that a lost lease answers by the
-fence. The refusal did not rest on that last read, and where the row moved ahead of it the read is a new one.
+The refusal rests on rows that the kernel reads a second time and finds as they were. While the lease stands, the
+ground of a step that the role sends never turns from failing to holding inside the call: a task that stopped running
+runs again under a new token alone, a new wait of the task needs the lease, a settled wait does not open again, and
+the pending completions of an absent wait only grow. So a ground that holds at those second reads held at the last
+new reading, which lies at or ahead of them, and the judge asks it there. The third answer has a reason of its own:
+behind a size refusal the kernel reads the lease's task row once more, so that a lost lease answers by the fence. The
+refusal did not rest on that last read, and where the row moved ahead of it the read is a new one.
 
 **The role form.** `TaskPlan` gains `bulk`, false from `TaskPlan::new` and in every other listed case.
 `plan_tasks::BULK` is `TRANSACTION_BOUND - 1`, 63, and `bulk_request(n)` is an intent of kind `bulk<n>` to the first
@@ -82,7 +86,7 @@ Such a step now has a size window, and the role that sends it judges its `TooLar
 > The cost is one snapshot of the world at each bind, dispatch and finishing step with the oracle on, and no decision is drawn for it; with the oracle off no window opens.
 
 The snapshot is now built at a step over the bound as well, and with the oracle on a verb with a size ground builds
-one `Reading` for each of its answered reads.
+one `Reading` for each read that the wrapper reports.
 
 > Every other verb gets no size ground.
 
@@ -95,7 +99,8 @@ the wildcard arm.
 
 **Limits.** The cut serves a step over the bound alone. No role sends a step of 63 named intents of which some are
 stored. The case `sim::i4::a_size_refusal_rests_on_one_state_of_the_chain` does not set `bulk`, since its plan draws
-effect rows alone and no park of it has a witness wait. An `Ok` of a step over the bound is judged by no clause. No
+effect rows alone and no park of it has a witness wait. Forms 1 and 2 share one attempt key at a row, so a form 2
+picked in the state that form 1 left is spent with no call. An `Ok` of a step over the bound is judged by no clause. No
 test of the repository fails where the engine's `reading` stops handing a reading to the ground; the planted kernel
 changes below are what shows it at work.
 

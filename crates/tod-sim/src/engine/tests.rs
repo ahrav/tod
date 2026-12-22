@@ -1508,6 +1508,36 @@ fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
 }
 
 #[test]
+fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
+    use tod_core::ports::record_store::TRANSACTION_BOUND;
+
+    use crate::ports::{Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut ends = vec![StepEnd::Park, StepEnd::Continue];
+    let role = holder(move |ctx, _, lease| {
+        let verb = Verb::CommitStep {
+            then: ends.pop()?,
+            handled: Vec::new(),
+            waits: Vec::new(),
+            destinations: vec![to(0); TRANSACTION_BOUND - 1],
+        };
+        let answer = ctx.call(verb, Some(&lease), |_| {
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        hold(&sink, "the windows").push(ctx.window(Stage::Cut));
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    let report = run(scenario, CASE, 0, Oracle::On);
+    let text = report.failure_text().unwrap_or_default();
+    let window = |passed, refused| Some(Window { passed, refused });
+    let expected = [window(false, true), window(true, false)];
+    assert_eq!(*hold(&seen, "the windows"), expected, "{text}");
+}
+
+#[test]
 fn a_held_ground_keeps_its_answer_at_the_last_new_read_and_ahead_of_the_last_read() {
     use tod_core::ports::record_store::{Record, Versioned};
     use tod_core::predicates::Snapshot;

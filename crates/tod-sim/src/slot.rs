@@ -2220,6 +2220,18 @@ mod tests {
                 assert_eq!(ground.holds(state), *holds, "row {row}: {ground:?}");
             }
             assert!(naming.holds(&running(open())), "the named wait is open");
+            let other = || TaskId::mint(START, 26).expect("a time inside the id range");
+            let mut foreign = wait(WaitState::Open);
+            foreign.task = other();
+            let foreign = running(vec![Record::Wait(foreign)]);
+            assert!(!park.holds(&foreign), "an open wait of another task");
+            let unbound = running(completion(|event| event.task = None));
+            assert!(!naming.holds(&unbound), "an unbound completion");
+            let mut bound = event(100, "completion");
+            bound.correlation_id = Some(correlation());
+            bound.task = Some(other());
+            let bound = running(vec![Record::Event(bound)]);
+            assert!(naming.holds(&bound), "a completion bound to another task");
         }
 
         #[test]
