@@ -1900,7 +1900,11 @@ fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
     let (inside, moved) = (span(FROM + 100, TO - 100), span(FROM + 100, TO + 100));
     let wide = span(FROM - 100, TO);
     let (as_asked, as_stated) = (Some("2000000 2000600"), Some("2000100 2000500"));
-    let full = span(FROM, TO);
+    let full = &windowed(RESOURCE);
+    let open = &Read {
+        window: None,
+        ..full.clone()
+    };
     let rows = [
         (Durable, complete, full, None, as_asked, ""),
         (Durable, complete, full, inside, as_stated, ""),
@@ -1911,25 +1915,21 @@ fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
         (Durable, lagging, full, wide, None, "stale window"),
         (ReferenceOnly, complete, full, None, as_asked, "withheld"),
         (ReferenceOnly, complete, full, inside, as_stated, "withheld"),
-        (Durable, complete, None, wide, Some("1999900 2000600"), ""),
+        (Durable, complete, open, wide, Some("1999900 2000600"), ""),
     ];
     let world = World::new();
     let (task, _) = world.rig.task(world.lease.task);
-    for (row, (declared, freshness, window, stated, kept, words)) in (1..).zip(rows) {
+    for (row, (declared, freshness, read, stated, kept, words)) in (1..).zip(rows) {
         let c = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
         let mut connectors = Connectors::default();
         let registered = Registered::new(Arc::new(WholeStating(freshness, stated)), declared);
         assert!(connectors.register(c.clone(), registered));
         let before = world.rig.blobs.stored().len();
-        let read = Read {
-            window,
-            ..windowed(RESOURCE)
-        };
-        let consulted = ask(&world, &connectors, &need(&c, &read), Reuse::Fresh);
+        let consulted = ask(&world, &connectors, &need(&c, read), Reuse::Fresh);
         let name = c.as_str();
         let first = position_id(world.lease.task, &c, RESOURCE, 0).to_string();
         let note = kept.map_or("-", |_| &first);
-        let asked = window.map_or("- -", |_| "2000000 2000600");
+        let asked = read.window.map_or("- -", |_| "2000000 2000600");
         let mut statement = format!("tod reuse v1\nread {name} {note} {asked}\n");
         for word in words.split_whitespace() {
             statement += &format!("unchecked {name} {word}\n");

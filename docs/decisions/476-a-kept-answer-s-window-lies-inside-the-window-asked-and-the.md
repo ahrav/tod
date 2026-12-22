@@ -59,12 +59,17 @@ is committed.
 The notice follows the rule as the answer does, since it holds a window line too.
 
 **The stored form** writes the rule's window in its window line, for an answer and for a notice. Each line, word, order
-and alphabet of version 1 stays, and so does the version line `tod kept read v1`. One value differs: an answer that
-states no window to a read that asked one is stored under the window asked, where it was stored as `window none`.
-`Kept::window`, which the arithmetic reads, is that window line.
+and alphabet of version 1 stays, and so does the version line `tod kept read v1`. `Kept::window`, which the arithmetic
+reads, is that window line. What the line says changes:
 
-A reader cannot tell a blob of this rule from one that the keep wrote before it. The version line stays all the same,
-since no product code registers a connector and so no store holds an earlier blob. Once one is registered, a build from
+- `window none` said that the answer states no window. It now says that the read asked none too: an answer that states
+  no window to a read that asked one is stored under the window asked, where it was stored as `window none`.
+- Two bounds were the window that the answer states, compared with nothing. They are now the rule's window, which lies
+  inside the window asked where the read asked one.
+
+A reader cannot tell a blob of this rule from one that the keep wrote before it, and it may conclude something else from
+each. This is a change of meaning, by the test in the section on the version line. The version line stays for one
+reason: no product code registers a connector, so no store holds an earlier blob. Once one is registered, a build from
 before this rule may not write to a store that a later build reads.
 
 ## The word
@@ -82,20 +87,38 @@ answer's stated window is one that the rule does not keep, and pushes it last, b
 
 ## The version line stays `tod reuse v1`
 
-Two reasons. No statement stands in a store behind a reader: no product code registers a connector, no run reaches one,
-and no production code reads a statement. A second version line would also change the first line of every statement
-literal of the landed cases. The one parser of its lines in the repository, the comparison of the first case in
-`crates/tod-kernel/tests/acceptance_reuse.rs`, takes any word behind `unchecked`. Its rule 4 then compares the words
-with the script's own, and no connector of that script brings the new word.
+Two reasons. No statement stands in a store behind a reader: `Kernel::consult_connector` writes the statement, no
+product code calls it, and no production code reads a statement. A second version line would also change the first line
+of every statement literal of the landed cases. The one parser of its lines in the repository, the comparison of the
+first case in `crates/tod-kernel/tests/acceptance_reuse.rs`, takes any word behind `unchecked`. Its rule 4 then compares
+the words with the script's own, and no connector of that script brings the new word.
 
 From the first connector that product code registers, a change of a line word, of an `unchecked` word, of their order or
 of an alphabet takes a new number, and `tod reuse v2` is the next one.
 
-From that same connector on, a change of what a value of a line means takes a new number too, though each line, word,
-order and alphabet stays. This holds for each form on its own: `tod kept read v2` for the stored form and
-`tod reuse v2` for the statement. A change that writes another value and leaves every meaning as it was stays in the
-version. The entry of a change of meaning says how its reader takes what stands under version 1, and that reader gives
-a version 1 blob no guarantee that its writer did not give.
+For the statement this rule starts at the first product code that calls `Kernel::consult_connector`, where that comes
+ahead of the first registered connector: a question that the host refuses stores a statement with the word `refused`,
+and needs no connector registered. For the stored form the rule starts at the first registered connector, since the
+keep runs behind a registered entry alone.
+
+From the same two starts, a change of what a value of a line or the absence of a line means takes a new number too,
+though each line, word, order and alphabet stays. This holds for each form on its own: `tod kept read v2` for the
+stored form and `tod reuse v2` for the statement. The entry of a change of meaning says how its reader takes what
+stands under version 1, and that reader gives a version 1 blob no guarantee that its writer did not give.
+
+The test of a change of meaning is what a reader may conclude from the same bytes, written by the build before the
+change and by the build after it. Where the two conclusions differ, the change is one of meaning, also where the writer
+alone changes. Where they are equal, as for a change that writes another value and leaves every guarantee as it was,
+the version stays.
+
+By that test this ticket changes a meaning in each form:
+
+- In the stored form, the window line, as "The keep" says.
+- In the statement, the absence of the new word. A whole answer's call with no `unchecked <connection> window` now says
+  that the answer states no window that reaches outside the window asked. It said nothing on that before.
+
+Both forms stay at version 1 because no store holds a blob of an earlier build. That reason ends for each form where its
+rule starts: a change of meaning from there on takes a new number.
 
 ## The landed sentences
 
@@ -145,9 +168,10 @@ Lines 102 to 104, a question with no window:
 > allowance has no effect. A kept answer that states a window never answers a question with no window, and one that
 > states none has no usable part for a question over a window.
 
-"States" reads as the stored form's window line. An answer kept as `window none` stands in for a question with no
-window. An answer that stated no window to a windowed read is kept under the window asked: it never answers a question
-with no window, and it can have a usable part for a question over a window.
+"States" reads as the stored form's window line, which is the reader's side of that line's change of meaning. An answer
+kept as `window none` stands in for a question with no window. An answer that stated no window to a windowed read is
+kept under the window asked: it never answers a question with no window, and it can have a usable part for a question
+over a window.
 
 Lines 88 to 89, what is never reused:
 
@@ -172,7 +196,8 @@ Lines 79 to 80, the window line of the stored form:
 > answer that states no window.
 
 `window none` stands only where the read asked no window and the answer states none. Every other kept answer or notice
-has its two bounds, by the rule above.
+has its two bounds, by the rule above. This is a change of meaning, which stays at version 1 for the reason that "The
+keep" gives.
 
 Lines 11 to 17, the keep's order and what is not kept:
 
@@ -195,7 +220,8 @@ Lines 124 to 126, what takes a new number:
 > number, and a reader of a later version reads version 1 too.
 
 The sentence stands. From the first connector that product code registers, a change of what a value means is a form of a
-new number too, as the section on the version line says.
+new number too, as the section on the version line says. This ticket's change of the window line comes ahead of that
+connector, so it stays at version 1.
 
 ### `449-the-host-s-list-holds-each-connector-s-declaration-and-one-h.md`
 
