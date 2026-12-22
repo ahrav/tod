@@ -15372,6 +15372,7 @@ struct Pair {
     strays: Vec<(u32, u8, usize, bool)>,
     wrote: Option<(u32, u8)>,
     as_of: Option<usize>,
+    ahead: Option<(u64, u64)>,
 }
 
 /// `Step::changed` counts `record` rows present after the first WAL commit whose `version` differs from the
@@ -15709,6 +15710,48 @@ fn row_of(file: &File, root: u32, id: i64, size: usize) -> Found {
     Found::Unread
 }
 
+fn ahead_of_the_log(main: &Path, page: u64) -> Option<(u64, u64)> {
+    let log = fs::read(format!("{}-wal", main.display())).ok()?;
+    let size = usize::try_from(page).ok()?;
+    let (order, _, _) = committed(&log, page);
+    let last: BTreeMap<u32, usize> = order.into_iter().collect();
+    let file = File::open(main).ok()?;
+    let root = record_root(&file, size)?;
+    let mut newest: BTreeMap<i64, (i64, Vec<u8>, i64)> = BTreeMap::new();
+    for (number, at) in &last {
+        let image = log.get(*at..*at + size)?;
+        for (id, cell) in leaf_cells(image, *number == 1, 3) {
+            let Some((columns, 18..)) = cell else {
+                continue;
+            };
+            let [
+                Column::Whole(kind),
+                Column::Bytes(key),
+                Column::Whole(version),
+            ] = &columns[..]
+            else {
+                continue;
+            };
+            let held = newest.entry(id).or_insert((*kind, key.clone(), *version));
+            if *version > held.2 {
+                *held = (*kind, key.clone(), *version);
+            }
+        }
+    }
+    let (mut read, mut ahead) = (0, 0);
+    for (id, (kind, key, version)) in &newest {
+        if let Found::Row(held) = row_of(&file, root, *id, size)
+            && let [Column::Whole(k), Column::Bytes(named), Column::Whole(v)] = &held[..]
+            && k == kind
+            && named == key
+        {
+            read += 1;
+            ahead += u64::from(v > version);
+        }
+    }
+    Some((read, ahead))
+}
+
 fn leafed(main: &Path, page: u64) -> Option<Step> {
     let log = fs::read(format!("{}-wal", main.display())).ok()?;
     let end = first_commit_end(&log, page)?;
@@ -15891,6 +15934,7 @@ fn pair_of(main: &Path, under: &Path) -> Pair {
     }
     if records && std::env::var_os("TOD_STEP_LEAVES").is_some() {
         pair.leaf_step = leafed(main, pair.page);
+        pair.ahead = ahead_of_the_log(main, pair.page);
     }
     pair
 }
@@ -16107,7 +16151,8 @@ impl Pair {
              held_as_of_a_commit_at_frames={:?} fourth_as_of_a_commit_by_images={} \
              fourth_ruled_by_engine={} fourth_ruled_by_images={} \
              held_above_a_page_not_held={:?} fourth_with_four_passed_over_by_engine={} \
-             fourth_with_four_passed_over_by_images={}",
+             fourth_with_four_passed_over_by_images={} rows_read_and_ahead_of_the_logs_last_image={:?} \
+             fourth_with_the_row_clause_by_images={}",
             self.name,
             self.page,
             self.main_pages,
@@ -16142,8 +16187,20 @@ impl Pair {
             self.fourth_ruled(self.leaf_step.as_ref()),
             self.strays,
             self.fourth_over(self.page_step.as_ref(), 4),
-            self.fourth_over(self.leaf_step.as_ref(), 4)
+            self.fourth_over(self.leaf_step.as_ref(), 4),
+            self.ahead,
+            self.fourth_ahead(self.leaf_step.as_ref(), 4)
         )
+    }
+
+    fn fourth_ahead(&self, step: Option<&Step>, most: usize) -> &'static str {
+        let answer = self.fourth_over(step, most);
+        let ruled = answer.ends_with("-rule") || answer.ends_with("-held");
+        if ruled && matches!(self.ahead, Some((_, 1..))) {
+            "refused-by-a-row-ahead-of-the-log"
+        } else {
+            answer
+        }
     }
 
     fn fourth(&self, step: Option<&Step>) -> &'static str {
@@ -16288,6 +16345,7 @@ fn prefixes_of(main: &Path, scratch: &Path, from: usize, engine: bool) -> Vec<(u
     let read = |written: usize| {
         let mut pair = timed_plain(&copy, scratch);
         pair.leaf_step = leafed(&copy, page);
+        pair.ahead = ahead_of_the_log(&copy, page);
         let leaf = pair.leaf_step.as_ref();
         if engine || leaf.is_some_and(|step| step.odd > 0 || step.ended.is_some()) {
             pair.page_step = stepped_by(&copy, page, &scratch.join("step"), true);
@@ -16394,6 +16452,22 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             return;
         };
         let many = pair.strays.len().min(9);
+        let ahead = match pair.ahead {
+            None => "not read",
+            Some((_, 0)) => "none",
+            Some(_) => "some",
+        };
+        *strays
+            .entry(format!(
+                "{place}: rows of the main file ahead of the log's last image: {ahead}"
+            ))
+            .or_default() += 1;
+        *strays
+            .entry(format!(
+                "{place}: with the row clause and at most 4 passed over: {}",
+                pair.fourth_ahead(Some(leaf), 4)
+            ))
+            .or_default() += 1;
         *strays
             .entry(format!("{place}: pairs with {many} such pages"))
             .or_default() += 1;
@@ -16425,7 +16499,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         let by_engine = pair
             .fourth_over(pair.page_step.as_ref(), 4)
             .starts_with("refused");
-        if by_images || by_engine {
+        if by_images || by_engine || matches!(pair.ahead, Some((_, 1..))) {
             four_refused.push(format!("{place}: {}", pair.line()));
         }
     };
