@@ -7,7 +7,7 @@ use crate::faults::Profile;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::plan_waits::{Rows, Waits};
 use crate::report::{Case, Oracle, Report};
-use crate::roles::worker::Stepper;
+use crate::roles::worker::{SHORT_PAGE, Stepper};
 use crate::scenarios::tasks::{captured, run_shape, scenario};
 
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
@@ -15,6 +15,7 @@ pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
 pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
 pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_lease";
 pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
+pub const I6_PAGED: &str = "sim::i6::a_worker_runs_the_plan_s_rows_by_pages_of_two";
 pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
@@ -83,14 +84,18 @@ fn bound(seed: u64, oracle: Oracle) -> Report {
     })
 }
 
-fn worker(seed: u64, oracle: Oracle) -> Report {
-    captured(I6_WORKER, seed, || {
-        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, seed);
+fn stepped(name: &'static str, page: Option<usize>, seed: u64, oracle: Oracle) -> Report {
+    captured(name, seed, || {
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, name, seed);
         plan.worker = true;
         let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
-        let stepper = Stepper::new(Arc::new(plan));
+        let plan = Arc::new(plan);
+        let stepper = page.map_or_else(
+            || Stepper::new(Arc::clone(&plan)),
+            |page| Stepper::paged(Arc::clone(&plan), page),
+        );
         scenario.slots.push(vec![Box::new(stepper)]);
-        run(scenario, I6_WORKER, seed, oracle)
+        run(scenario, name, seed, oracle)
     })
 }
 
@@ -120,7 +125,12 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I6_WORKER,
             invariant: 6,
-            run: worker,
+            run: |seed, oracle| stepped(I6_WORKER, None, seed, oracle),
+        },
+        Case {
+            name: I6_PAGED,
+            invariant: 6,
+            run: |seed, oracle| stepped(I6_PAGED, Some(SHORT_PAGE), seed, oracle),
         },
         Case {
             name: I11,

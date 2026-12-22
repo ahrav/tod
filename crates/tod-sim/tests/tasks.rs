@@ -119,6 +119,7 @@ mod sim {
         graded!(stale_holder_is_fenced_inside_a_verb);
         graded!(a_step_over_the_bound_is_refused_under_its_lease);
         graded!(a_worker_runs_the_plan_s_rows);
+        graded!(a_worker_runs_the_plan_s_rows_by_pages_of_two);
     }
     mod i11 {
         graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
@@ -845,7 +846,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 54] = [
+    const WITNESSES: [(&str, Option<&str>); 56] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -900,6 +901,8 @@ mod witness {
         (engine::RESUME, Some(wait_cases::I6_WORKER)),
         (engine::BIND, Some(wait_cases::I6_WORKER)),
         (passes::SWEPT, Some(wait_cases::I6_WORKER)),
+        (engine::BIND, Some(wait_cases::I6_PAGED)),
+        (passes::SWEPT, Some(wait_cases::I6_PAGED)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
