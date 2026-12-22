@@ -1595,6 +1595,7 @@ fn main() {
             Some("soak-check") => std::process::exit(copy::check(&root)),
             Some("soak-check-loop") => std::process::exit(copy::check_loop(&root)),
             Some("soak-backup-loop") => std::process::exit(copy::backup_loop(&root)),
+            Some("soak-lock") => std::process::exit(copy::lock(&root)),
             Some("soak-word") => std::process::exit(word::word(&root)),
             Some("soak-post") => attack::feed(&root),
             Some("soak-attack") => attack::wave(&root),

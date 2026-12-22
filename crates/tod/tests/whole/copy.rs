@@ -30,6 +30,7 @@ const LOOP_PAUSE_MS: &str = "TOD_WHOLE_LOOP_PAUSE_MS";
 const LOOP_HOLD: &str = "TOD_WHOLE_LOOP_HOLD";
 const LOOP_STORES: &str = "TOD_WHOLE_LOOP_STORES";
 const LOOP_STOP: &str = "soak.loops.stop";
+const LOCK_MS: &str = "TOD_WHOLE_LOCK_MS";
 const ENGINE_FILE: &str = ".db";
 const STORES: &str = "records,blobs,spool";
 
@@ -296,4 +297,31 @@ pub fn backup_loop(root: &Path) -> i32 {
     let took = began.elapsed().as_millis();
     println!("backup-loop runs={runs} by_status={by_status:?} kept={kept} took_ms={took}");
     i32::from(kept > 0)
+}
+
+/// `lock` takes the record store's write lock with `BEGIN IMMEDIATE` from a connection of its own process,
+/// keeps it for `TOD_WHOLE_LOCK_MS` and releases it with `ROLLBACK`, so the store's rows stay as they were.
+/// It waits up to 60 s for the lock and prints one line with the Unix milliseconds of the ask, the grant and
+/// the release. It returns 3 when the lock was not granted.
+pub fn lock(root: &Path) -> i32 {
+    let lasts = Duration::from_millis(number(LOCK_MS).unwrap_or(1_000) as u64);
+    let records = data_of(root).join(RECORDS).join("store.db");
+    let asked = unix_ms();
+    let held = source(&records, Duration::from_secs(60)).and_then(|connection| {
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(connection)
+    });
+    let granted = unix_ms();
+    match held {
+        Ok(held) => {
+            std::thread::sleep(lasts);
+            let released = held.execute_batch("ROLLBACK").map(|()| unix_ms());
+            println!("lock asked_ms={asked} granted_ms={granted} released={released:?}");
+            i32::from(released.is_err())
+        }
+        Err(error) => {
+            println!("lock asked_ms={asked} refused_ms={granted} error={error}");
+            3
+        }
+    }
 }
