@@ -13,7 +13,7 @@ use tod_store_sqlite::SqliteStore;
 
 use crate::desk::{Desk, list, wall, words};
 use crate::hooked::Hooked;
-use crate::link::{Mend, Reading, Sending, Socket, Wait};
+use crate::link::{Mend, Reading, Sending, Socket, Wait, Waiting};
 use crate::relay::Relay;
 use crate::remote::Remote;
 use crate::routed::Routed;
@@ -108,7 +108,12 @@ impl Scene {
     }
 
     pub fn routed(program: &Path, dir: &Path, people: &[Identity]) -> Self {
-        let routed = Routed::new(dir.join("data.sock"), Arc::new(wall));
+        Self::routed_by(program, dir, people, Waiting::BySocket)
+    }
+
+    pub fn routed_by(program: &Path, dir: &Path, people: &[Identity], waiting: Waiting) -> Self {
+        let mut routed = Routed::new(dir.join("data.sock"), Arc::new(wall));
+        routed.waiting = waiting;
         Self::over(
             program,
             dir,

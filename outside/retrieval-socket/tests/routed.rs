@@ -4,6 +4,7 @@ use retrieval_port::frames::FIND;
 use retrieval_port::seeded::principals;
 use retrieval_port::set::{directory, load};
 use retrieval_socket::factory::Socketed;
+use retrieval_socket::link::Waiting;
 use retrieval_socket::scene::{Scene, query};
 use retrieval_socket::served::{DIE_INSIDE, EARLIER_AHEAD, SHORT, SILENT, STALL};
 use tod_core::ports::retrieval::conformance;
@@ -22,26 +23,36 @@ fn program() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_provider"))
 }
 
+const FORMS: [(Waiting, &str); 2] = [(Waiting::BySocket, "s"), (Waiting::ByThread, "t")];
+
 #[test]
 fn the_suite_passes_over_the_routed_adapter_and_plays_every_step() {
     let set = load(&directory()).expect("the six files load");
-    let made = Socketed::routed(program(), &scratch("rsuite"));
-    let played = conformance(&made, &set);
-    assert_eq!(played.not_played, Vec::<String>::new());
-    let calls = set.steps().filter(|step| step.stage.is_none()).count();
-    assert_eq!(played.calls.len(), calls);
+    for (waiting, name) in FORMS {
+        let made = Socketed::routed_by(program(), &scratch(&format!("rsuite{name}")), waiting);
+        let played = conformance(&made, &set);
+        assert_eq!(played.not_played, Vec::<String>::new(), "{waiting:?}");
+        let calls = set.steps().filter(|step| step.stage.is_none()).count();
+        assert_eq!(played.calls.len(), calls, "{waiting:?}");
+    }
 }
 
 #[test]
 fn the_routed_adapter_serves_the_call_behind_each_fault() {
-    let mut scene = Scene::routed(program(), &scratch("rsides"), &[principals()[0]]);
+    for (waiting, name) in FORMS {
+        served_behind_each_fault(waiting, &scratch(&format!("rsides{name}")));
+    }
+}
+
+fn served_behind_each_fault(waiting: Waiting, dir: &Path) {
+    let mut scene = Scene::routed_by(program(), dir, &[principals()[0]], waiting);
     let lay = |scene: &Scene| {
         scene.record(0, "notes", "k1", "qzvkt one");
         scene.record(0, "notes", "k2", "qzvkt two");
     };
     lay(&scene);
     let asked = query("qzvkt", 8, 200, &["notes"]);
-    assert_eq!(scene.timed(0, &asked).0, WHOLE);
+    assert_eq!(scene.timed(0, &asked).0, WHOLE, "{waiting:?}");
     for (kind, value, told) in [
         (EARLIER_AHEAD, 0, WHOLE),
         (SILENT, 0, DROPPED),
@@ -49,8 +60,12 @@ fn the_routed_adapter_serves_the_call_behind_each_fault() {
         (SHORT, 3, UNAVAILABLE),
     ] {
         scene.remote.arm(kind, FIND, value);
-        assert_eq!(scene.timed(0, &asked).0, told, "fault {kind}");
-        assert_eq!(scene.timed(0, &asked).0, WHOLE, "behind fault {kind}");
+        assert_eq!(scene.timed(0, &asked).0, told, "fault {kind} {waiting:?}");
+        assert_eq!(
+            scene.timed(0, &asked).0,
+            WHOLE,
+            "behind fault {kind} {waiting:?}"
+        );
     }
     scene.remote.arm(DIE_INSIDE, FIND, 5);
     assert_eq!(scene.timed(0, &asked).0, UNAVAILABLE);

@@ -67,6 +67,7 @@ pub enum Sending {
 pub enum Waiting {
     BySocket,
     ByPoll,
+    ByThread,
 }
 
 #[derive(Default)]

@@ -43,6 +43,27 @@ fn behind_a_peer_that_reads_no_connection_each_of_four_calls_ends_by_its_deadlin
 }
 
 #[test]
+fn with_a_reading_thread_each_of_four_calls_ends_inside_25_ms_of_its_deadline() {
+    let own = ["a", "b", "c", "d"];
+    let rows = played("quiet-thread", &["100", "50", "4", "0", "25", "4"]);
+    for letter in own {
+        let whole = format!("\t50\twhole [notes:{letter}1@r1,notes:{letter}2@r1] more=false\n");
+        assert!(rows.contains(&whole), "{letter} in {rows}");
+    }
+    for (name, lay) in [("deaf-one-thread", "1"), ("deaf-thread", "4")] {
+        let rows = played(name, &["20", "100", "4", lay, "25", "4"]);
+        let inside = "port calls past their deadline and 25 ms: 0\t";
+        assert_eq!(rows.matches(inside).count(), 4, "{rows}");
+        assert!(rows.contains(DROPPED), "{rows}");
+        assert!(
+            rows.contains("results with another call's keys 0\n"),
+            "{rows}"
+        );
+        assert!(!rows.contains("no return"), "{rows}");
+    }
+}
+
+#[test]
 fn behind_a_listener_that_accepts_no_connection_each_of_three_calls_ends_by_its_deadline() {
     let rows = played("stalled", &["20", "30", "0", "5", "100", "3"]);
     let dropped = format!("\t30\t{DROPPED}\n");

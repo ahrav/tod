@@ -8,7 +8,7 @@ use tod_core::ports::retrieval::{Declined, Factory, Retrieval, Revision, Staging
 use tod_core::records::Timestamp;
 
 use crate::desk::wall;
-use crate::link::{Mend, Reading, Socket, Wait};
+use crate::link::{Mend, Reading, Socket, Wait, Waiting};
 use crate::remote::Remote;
 use crate::routed::Routed;
 use crate::served::SILENT;
@@ -34,8 +34,13 @@ impl Socketed {
     }
 
     pub fn routed(program: &Path, dir: &Path) -> Self {
+        Self::routed_by(program, dir, Waiting::BySocket)
+    }
+
+    pub fn routed_by(program: &Path, dir: &Path, waiting: Waiting) -> Self {
         let remote = Remote::start(program, dir);
-        let routed = Routed::new(remote.data(), Arc::new(wall));
+        let mut routed = Routed::new(remote.data(), Arc::new(wall));
+        routed.waiting = waiting;
         Self {
             port: Box::new(Wired::new(routed, Flaw::None)),
             remote,

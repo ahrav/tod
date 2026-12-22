@@ -90,7 +90,11 @@ fn main() {
     let mut routed = Routed::new(path, Arc::new(wall));
     routed.sending = sending;
     routed.connecting = connecting;
-    routed.waiting = [Waiting::BySocket, Waiting::ByPoll][usize::from(form == 3)];
+    routed.waiting = match form {
+        3 => Waiting::ByPoll,
+        4 => Waiting::ByThread,
+        _ => Waiting::BySocket,
+    };
     let timed = Arc::new(Timed::new(Arc::new(Wired::new(routed, Flaw::None))));
     let port: Arc<dyn Retrieval> = timed.clone();
     let workspace = 0x00a1_0000_0000_0000_0000_0000_0000_00a1_u128;
@@ -161,10 +165,12 @@ fn main() {
     let (mut late, mut longest) = (vec![0_u64; count], vec![0.0_f64; count]);
     let (mut overran, mut furthest) = (vec![0_u64; count], vec![0_u64; count]);
     let (mut most, mut shown, mut heard, mut strange) = (0, 0, false, 0_u64);
+    let mut every = Vec::new();
     loop {
         match rows.recv_timeout(bound) {
             Ok((round, place, told, micros, standing, own)) => {
                 let ms = micros as f64 / 1000.0;
+                every.push(micros);
                 late[place] += u64::from(ms > limit);
                 longest[place] = longest[place].max(ms);
                 overran[place] += u64::from(own > margin * 1_000);
@@ -215,6 +221,14 @@ fn main() {
             println!("\t{count}\t{told}");
         }
     }
+    every.sort_unstable();
+    let at = |share: usize| every.get(every.len() * share / 100).copied().unwrap_or(0);
+    println!(
+        "gathers {}\tmedian microseconds {}\tninety-ninth of a hundred {}",
+        every.len(),
+        at(50),
+        at(99)
+    );
     let (standing, requests) = (threads(), remote.log().len());
     println!(
         "most threads {most}\tthreads at the end {standing}\trequests at the provider {requests}\tresults with another call's keys {strange}"
