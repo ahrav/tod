@@ -15389,21 +15389,25 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             let kind = ["term", "kill", "pass"][usize::try_from(nth % 3).expect("a kind")];
             let from = Instant::now();
             let reader_ms = knob("TOD_TELL_READER_MS", 0);
-            let reader = (kind == "pass" && reader_ms > 0).then(|| {
-                std::thread::sleep(Duration::from_millis(reader_ms));
-                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
-                let path = data(root).join("records/store.db");
-                let held = rusqlite::Connection::open_with_flags(path, flags).and_then(|other| {
-                    other.execute_batch("BEGIN")?;
-                    let _: i64 =
-                        other.query_row("SELECT count(*) FROM meta", [], |row| row.get(0))?;
-                    Ok(other)
+            let reader = ((kind == "pass" || std::env::var_os("TOD_TELL_READER_ALL").is_some())
+                && reader_ms > 0)
+                .then(|| {
+                    std::thread::sleep(Duration::from_millis(reader_ms));
+                    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+                    let path = data(root).join("records/store.db");
+                    let held =
+                        rusqlite::Connection::open_with_flags(path, flags).and_then(|other| {
+                            other.execute_batch("BEGIN")?;
+                            let _: i64 =
+                                other
+                                    .query_row("SELECT count(*) FROM meta", [], |row| row.get(0))?;
+                            Ok(other)
+                        });
+                    *said
+                        .entry(format!("a reader beside the service held={}", held.is_ok()))
+                        .or_default() += 1;
+                    held.ok()
                 });
-                *said
-                    .entry(format!("a reader beside the service held={}", held.is_ok()))
-                    .or_default() += 1;
-                held.ok()
-            });
             if kind == "pass" {
                 let aim = (1_000 - draw(4)) * frame;
                 let grown = || fs::metadata(&record_log).map_or(0, |meta| meta.len()) >= aim;
