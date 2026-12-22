@@ -1507,6 +1507,48 @@ fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
     assert_eq!(*hold(&seen, "the windows"), [window, window], "{text}");
 }
 
+#[test]
+fn a_held_ground_keeps_its_answer_at_the_last_new_read_and_ahead_of_the_last_read() {
+    use tod_core::ports::record_store::{Record, Versioned};
+    use tod_core::predicates::Snapshot;
+    use tod_core::records::{CompartmentId, Key, ScopeId, Serves, Task, TaskId};
+
+    use crate::ports::{Asked, Reading, Window};
+    use crate::slot::Ground;
+    let at = super::STORE_START;
+    let id = TaskId::mint(at, 1).expect("a valid time");
+    let scope = ScopeId::mint(at, 2).expect("a valid time");
+    let row = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+    let state = |rows: Vec<Record>| {
+        let rows = rows.into_iter().map(|row| Versioned::new(row, 1));
+        Snapshot::new(at, rows, Vec::new(), Vec::new())
+    };
+    let (holding, failing) = (state(Vec::new()), state(vec![Record::Task(row)]));
+    let reading = |version| Reading {
+        asked: Asked::Row,
+        rows: vec![(Key::Task(id), Some(version))],
+    };
+    let mut held = super::Held::open(Ground::Unproven(id), &holding);
+    assert_eq!(held.at, [true, true, true]);
+    held.take(&failing);
+    assert_eq!(held.at, [false, true, true], "a judged state");
+    held.read(&reading(1));
+    assert_eq!(held.at, [false, false, true], "a new reading");
+    held.read(&reading(1));
+    assert_eq!(held.at, [false, false, false], "a repeated reading");
+    held.take(&holding);
+    assert_eq!(held.at, [true, false, false], "the ground holds again");
+    held.read(&reading(1));
+    assert_eq!(held.at, [true, false, false], "a repeated reading");
+    held.read(&reading(2));
+    assert_eq!(held.at, [true, true, false], "the key at a new version");
+    let both = Window {
+        passed: true,
+        refused: true,
+    };
+    assert_eq!(held.window, both);
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

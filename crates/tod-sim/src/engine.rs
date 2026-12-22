@@ -266,9 +266,17 @@ impl Core {
     }
 
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+        let cut = stage == Stage::Cut;
+        let stage = if cut { Stage::Size } else { stage };
         let held = self.windows.get(&slot)?;
         let held = held.iter().find(|held| held.ground.stage() == stage)?;
-        Some(held.window)
+        let [.., refused] = held.at;
+        let passed = !refused;
+        Some(if cut {
+            Window { passed, refused }
+        } else {
+            held.window
+        })
     }
 }
 
@@ -1401,10 +1409,14 @@ struct Rules {
     finished: Option<Mark>,
 }
 
+/// `at[0]` holds the latest `ground.holds` result from `take`. `at[1]` captures `at[0]` when `read` first sees a
+/// distinct `Reading`. `at[2]` holds the value of `at[1]` at entry to the last `read`.
 #[derive(Debug)]
 struct Held {
     ground: Ground,
     window: Window,
+    at: [bool; 3],
+    reads: Vec<Reading>,
 }
 
 impl Held {
@@ -1412,16 +1424,28 @@ impl Held {
         let mut held = Self {
             ground,
             window: Window::default(),
+            at: [false; 3],
+            reads: Vec::new(),
         };
         held.take(state);
+        held.at = [held.at[0]; 3];
         held
     }
 
     fn take(&mut self, state: &Snapshot) {
-        if self.ground.holds(state) {
+        self.at[0] = self.ground.holds(state);
+        if self.at[0] {
             self.window.refused = true;
         } else {
             self.window.passed = true;
+        }
+    }
+
+    fn read(&mut self, reading: &Reading) {
+        self.at[2] = self.at[1];
+        if !self.reads.contains(reading) {
+            self.at[1] = self.at[0];
+            self.reads.push(reading.clone());
         }
     }
 }
@@ -1469,11 +1493,22 @@ impl Engine for Run {
     }
 
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
-        let mut core = self.core();
-        if core.flights.contains_key(&slot)
-            && let Some(sought) = core.sought.get_mut(&slot)
-        {
-            sought.read(read());
+        let core = &mut *self.core();
+        if !core.flights.contains_key(&slot) {
+            return;
+        }
+        let mut held = core.windows.get_mut(&slot).into_iter().flatten();
+        let held = held.find(|held| held.ground.stage() == Stage::Size);
+        let sought = core.sought.get_mut(&slot);
+        if held.is_none() && sought.is_none() {
+            return;
+        }
+        let reading = read();
+        if let Some(held) = held {
+            held.read(&reading);
+        }
+        if let Some(sought) = sought {
+            sought.read(reading);
         }
     }
 

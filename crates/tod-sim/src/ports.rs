@@ -364,11 +364,13 @@ pub trait Engine: Send + Sync {
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
-/// for the `TooLarge` ground.
+/// for the `TooLarge` ground, and `Cut` for the `Size` ground's answer ahead of the call's last read, where
+/// `refused` holds that answer and `passed` its negation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Protected,
     Size,
+    Cut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
