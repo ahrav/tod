@@ -8519,9 +8519,21 @@ fn play(
                 let taken = mark
                     .as_ref()
                     .is_some_and(|mark| comes_inside(limit, || !mark.exists()));
+                let taken_ms = now_ms().saturating_sub(fault_at);
+                let restart_s = knob("TOD_WATCH_HELD_RESTART_S", 0);
+                let restarted = (restart_s > 0).then(|| {
+                    wait_until(fault_at + restart_s * 1_000);
+                    let from = now_ms();
+                    let (restarted, _) = ctl(&["restart", &unit.name]);
+                    format!(
+                        "a restart by the manager {} ms behind the act: {restarted}, in {} ms",
+                        from.saturating_sub(fault_at),
+                        now_ms().saturating_sub(from)
+                    )
+                });
                 plain(format!(
-                    "the mark of a held run laid: {made}; a run took it: {taken}, {} ms behind the act",
-                    now_ms().saturating_sub(fault_at)
+                    "the mark of a held run laid: {made}; a run took it: {taken}, {taken_ms} ms \
+                     behind the act; {restarted:?}"
                 ))
             }
             _ => plain("no fault".to_owned()),
