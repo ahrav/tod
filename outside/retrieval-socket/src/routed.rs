@@ -1,18 +1,18 @@
 //! `Routed` matches buffered replies to the sending thread by reply tag and request ID.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use retrieval_port::adapter::Transport;
 use retrieval_port::frames::REPLY;
 use tod_core::records::Timestamp;
 
-use crate::link::{Framed, Reading, SLICE, Sending, whole, write_frame};
+use crate::link::{Framed, Reading, SLICE, Sending, Waiting, whole, write_frame};
 
 type Named = (u8, [u8; 16]);
 
@@ -34,6 +34,7 @@ pub struct Routed {
     clock: Reading,
     pub sending: Sending,
     pub connecting: Sending,
+    pub waiting: Waiting,
     opening: Mutex<Option<mpsc::Receiver<Option<UnixStream>>>>,
     writer: Mutex<Option<UnixStream>>,
     state: Mutex<State>,
@@ -44,6 +45,42 @@ fn named(frame: &[u8], reply: u8) -> Option<Named> {
     Some((frame.first()? | reply, frame.get(1..17)?.try_into().ok()?))
 }
 
+fn polled<T>(length: Duration, mut act: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let began = Instant::now();
+    loop {
+        match act() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock && began.elapsed() < length => {
+                std::thread::sleep(POLL);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn sent(stream: &mut UnixStream, frame: &[u8], length: Duration) -> bool {
+    let Ok(count) = u32::try_from(frame.len()) else {
+        return false;
+    };
+    let mut bytes = count.to_be_bytes().to_vec();
+    bytes.extend(frame);
+    let (mut done, began) = (0, Instant::now());
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    while done < bytes.len() {
+        match stream.write(&bytes[done..]) {
+            Ok(0) => return false,
+            Ok(count) => done += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock && began.elapsed() < length => {
+                std::thread::sleep(POLL);
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 impl Routed {
     pub fn new(path: PathBuf, clock: Reading) -> Self {
         Self {
@@ -51,6 +88,7 @@ impl Routed {
             clock,
             sending: Sending::ByDeadline,
             connecting: Sending::ByDeadline,
+            waiting: Waiting::BySocket,
             opening: Mutex::default(),
             writer: Mutex::default(),
             state: Mutex::default(),
@@ -136,8 +174,14 @@ impl Routed {
             let Some(stream) = writer.as_mut() else {
                 return false;
             };
-            let timed = stream.set_write_timeout(Some(left)).is_ok();
-            if timed && write_frame(stream, frame).is_ok() {
+            let wrote = match self.waiting {
+                Waiting::BySocket => {
+                    let timed = stream.set_write_timeout(Some(left)).is_ok();
+                    timed && write_frame(stream, frame).is_ok()
+                }
+                Waiting::ByPoll => sent(stream, frame, left),
+            };
+            if wrote {
                 return true;
             }
             *writer = None;
@@ -154,9 +198,14 @@ impl Routed {
 
     fn read(&self, mut stream: UnixStream, slice: Duration) -> MutexGuard<'_, State> {
         let mut bytes = [0_u8; 4096];
-        let read = stream
-            .set_read_timeout(Some(slice))
-            .and_then(|()| stream.read(&mut bytes));
+        let read = match self.waiting {
+            Waiting::BySocket => stream
+                .set_read_timeout(Some(slice))
+                .and_then(|()| stream.read(&mut bytes)),
+            Waiting::ByPoll => stream
+                .set_nonblocking(true)
+                .and_then(|()| polled(slice, || stream.read(&mut bytes))),
+        };
         let mut state = self.state();
         state.reading = false;
         let waited = |kind| matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut);

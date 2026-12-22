@@ -9,7 +9,7 @@ use retrieval_port::adapter::Wired;
 use retrieval_port::flaw::Flaw;
 use retrieval_port::made::identity;
 use retrieval_socket::desk::{Desk, list, wall};
-use retrieval_socket::link::Sending;
+use retrieval_socket::link::{Sending, Waiting};
 use retrieval_socket::relay::{DEAF, DEAF_ALL, Knob, Relay};
 use retrieval_socket::remote::Remote;
 use retrieval_socket::routed::Routed;
@@ -90,6 +90,7 @@ fn main() {
     let mut routed = Routed::new(path, Arc::new(wall));
     routed.sending = sending;
     routed.connecting = connecting;
+    routed.waiting = [Waiting::BySocket, Waiting::ByPoll][usize::from(form == 3)];
     let timed = Arc::new(Timed::new(Arc::new(Wired::new(routed, Flaw::None))));
     let port: Arc<dyn Retrieval> = timed.clone();
     let workspace = 0x00a1_0000_0000_0000_0000_0000_0000_00a1_u128;

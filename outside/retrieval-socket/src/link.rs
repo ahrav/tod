@@ -63,6 +63,12 @@ pub enum Sending {
     Unbounded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiting {
+    BySocket,
+    ByPoll,
+}
+
 #[derive(Default)]
 pub(crate) struct Link {
     pub(crate) stream: Option<UnixStream>,
