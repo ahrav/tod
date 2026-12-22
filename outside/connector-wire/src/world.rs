@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::connector::{Read, Window};
+use tod_core::ports::connector::{Connector, Read, Window};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
@@ -19,7 +19,7 @@ use tod_kernel::{Connectors, Kernel, KernelError, Need, Reading, Reuse};
 use crate::connector::SourceConnector;
 use crate::flaw::Flaw;
 use crate::recorded::Recorded;
-use crate::source::Source;
+use crate::source::{Asks, Source};
 
 pub struct World {
     pub kernel: Kernel,
@@ -87,7 +87,18 @@ impl World {
         store: Option<Arc<dyn RecordStore>>,
         source: Arc<Source>,
         clock: Arc<AtomicU64>,
-        make: impl FnOnce(Arc<Source>, Arc<AtomicU64>) -> SourceConnector,
+        make: impl FnOnce(Arc<dyn Asks>, Arc<AtomicU64>) -> SourceConnector,
+        class: Retention,
+    ) -> Self {
+        let connector = Arc::new(make(source.clone(), clock.clone()));
+        Self::around(store, source, clock, connector, class)
+    }
+
+    pub fn around(
+        store: Option<Arc<dyn RecordStore>>,
+        source: Arc<Source>,
+        clock: Arc<AtomicU64>,
+        connector: Arc<dyn Connector>,
         class: Retention,
     ) -> Self {
         let mut ports = InMemoryPorts::new(11).ports();
@@ -137,7 +148,6 @@ impl World {
         let lease = kernel.claim(task).expect("a new task is claimable");
         let run = RunId::mint(now, 0x400).expect("the clock lies inside the id range");
         let mut list = Connectors::default();
-        let connector = Arc::new(make(source.clone(), clock.clone()));
         assert!(list.register(connection.clone(), Registered::new(connector, class)));
         Self {
             kernel,
@@ -216,15 +226,35 @@ impl World {
         Ok(self.told(&reading))
     }
 
+    /// The second kernel shares the record store and the blob store of `self.kernel` under a worker id of its own.
+    #[must_use]
+    pub fn second(&self) -> Kernel {
+        let mut ports = InMemoryPorts::new(12).ports();
+        ports.record_store = self.store.clone();
+        ports.blob_store = self.blobs.clone();
+        let now = self.store.now().expect("the store reads its clock");
+        let worker = WorkerId::mint(now, 0x301).expect("the clock lies inside the id range");
+        Kernel::new(ports, worker)
+    }
+
     pub fn ask(&self, read: Read, allowance_ms: u64, reuse: Reuse) -> Result<Told, KernelError> {
+        self.ask_as(&self.kernel, &self.lease, read, allowance_ms, reuse)
+    }
+
+    pub fn ask_as(
+        &self,
+        kernel: &Kernel,
+        lease: &Lease,
+        read: Read,
+        allowance_ms: u64,
+        reuse: Reuse,
+    ) -> Result<Told, KernelError> {
         let need = Need {
             connection: self.connection.clone(),
             read,
             allowance_ms,
         };
-        let consulted =
-            self.kernel
-                .consult_connector(&self.list, &self.lease, self.run, &need, reuse)?;
+        let consulted = kernel.consult_connector(&self.list, lease, self.run, &need, reuse)?;
         let readings = consulted
             .readings
             .iter()

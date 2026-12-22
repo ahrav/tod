@@ -5,4 +5,5 @@ pub mod flaw;
 pub mod recorded;
 pub mod rows;
 pub mod source;
+pub mod wire;
 pub mod world;

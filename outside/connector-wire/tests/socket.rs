@@ -1,0 +1,339 @@
+use std::path::Path;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use connector_wire::connector::SourceConnector;
+use connector_wire::source::{Mode, Source};
+use connector_wire::wire::Remote;
+use connector_wire::world::{Told, World, asked, at};
+use tod_core::ports::record_store::RecordStore;
+use tod_core::retention::Retention;
+use tod_core::verbs::Lease;
+use tod_kernel::{Kernel, KernelError, Reuse};
+use tod_store_sqlite::SqliteStore;
+
+const API: &str = "deploys/api";
+const SPAN: Option<(u64, u64)> = Some((100, 200));
+
+fn wall() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis() as u64)
+}
+
+struct Bench {
+    world: World,
+    remote: Arc<Remote>,
+    other: Kernel,
+    skew: Arc<AtomicU64>,
+    child: Child,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.remote.stop();
+        let _ = self.child.wait();
+    }
+}
+
+impl Bench {
+    fn new(name: &str, class: Retention, wait: Option<Duration>, sqlite: bool) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("s-{name}-{}", wall()));
+        std::fs::create_dir_all(&dir).expect("the play's directory");
+        let socket = dir.join("s.sock");
+        let child = Command::new(env!("CARGO_BIN_EXE_source"))
+            .arg(&socket)
+            .spawn()
+            .expect("the source process starts");
+        let remote = Arc::new(Remote::new(socket, wait));
+        let began = Instant::now();
+        while !remote.up() {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the source serves"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let skew = Arc::new(AtomicU64::new(0));
+        let moved = skew.clone();
+        let clock = move || at(wall() + moved.load(Ordering::SeqCst));
+        let store = sqlite.then(|| {
+            let store = SqliteStore::create(&dir.join("store"), Arc::new(clock));
+            Arc::new(store.expect("the directory takes a store")) as Arc<dyn RecordStore>
+        });
+        let observed = Arc::new(AtomicU64::new(400_000));
+        let connector = SourceConnector::new(remote.clone(), observed.clone(), None);
+        let source = Arc::new(Source::default());
+        let world = World::around(store, source, observed, Arc::new(connector), class);
+        for (time, body) in [(100, "a;"), (150, "b;"), (250, "c;")] {
+            remote.write(API, time, body.as_bytes());
+        }
+        let other = world.second();
+        Self {
+            world,
+            remote,
+            other,
+            skew,
+            child,
+        }
+    }
+
+    fn left(&self) -> u64 {
+        let now = self.world.store.now().expect("the store reads its clock");
+        let expires = self.world.lease.expires_at.as_millis();
+        expires.saturating_sub(now.as_millis())
+    }
+
+    fn step(&self, millis: u64) {
+        self.skew.fetch_add(millis, Ordering::SeqCst);
+    }
+
+    fn ask(&self, resource: &str, window: Option<(u64, u64)>) -> Result<Told, KernelError> {
+        self.world.ask(asked(resource, window), 0, Reuse::Shared)
+    }
+
+    fn next(&self, lease: &Lease, window: Option<(u64, u64)>) -> String {
+        let before = self.remote.queries();
+        let read = asked(API, window);
+        let told = self
+            .world
+            .ask_as(&self.other, lease, read, 0, Reuse::Shared);
+        let queries = self.remote.queries() - before;
+        format!("{queries} queries, {}", outcome(&told))
+    }
+
+    fn puts(&self) -> (usize, usize) {
+        let puts = self.world.blobs.puts();
+        let count = |head: &str, body: &str| {
+            let held = |put: &&Vec<u8>| {
+                put.starts_with(head.as_bytes()) && String::from_utf8_lossy(put).contains(body)
+            };
+            puts.iter().filter(held).count()
+        };
+        (count("tod kept read v1", "a;"), count("tod reuse v1", ""))
+    }
+}
+
+fn outcome(told: &Result<Told, KernelError>) -> String {
+    match told {
+        Ok(told) => format!(
+            "ok {} || {}",
+            told.readings.join(" ; "),
+            told.statement.join(" | ")
+        ),
+        Err(error) => format!("err {error:?}"),
+    }
+}
+
+#[test]
+fn a_source_slower_than_the_lease_with_no_seeker_and_with_a_bounded_wait() {
+    let bench = Bench::new("slow", Retention::Durable, None, true);
+    bench.remote.delay(400);
+    bench.step(bench.left().saturating_sub(150));
+    let began = Instant::now();
+    let first = outcome(&bench.ask(API, SPAN));
+    let (millis, left) = (began.elapsed().as_millis(), bench.left());
+    eprintln!("slow, no seeker: {first} in {millis} ms, lease left {left} ms");
+    assert!(first.starts_with("ok answered Whole(Unstated)"), "{first}");
+    assert!(first.contains("kept=n1"), "{first}");
+    assert_eq!((left, bench.remote.queries()), (0, 1));
+    let again = outcome(&bench.ask(API, SPAN));
+    let renewed = bench.world.kernel.renew(&bench.world.lease).is_ok();
+    eprintln!("slow, no seeker, again: {again}; a renewal behind the term {renewed}");
+    assert!(again.contains("reused telemetry n1 100 200"), "{again}");
+
+    let bench = Bench::new(
+        "bound",
+        Retention::Durable,
+        Some(Duration::from_millis(100)),
+        true,
+    );
+    bench.remote.delay(400);
+    let began = Instant::now();
+    let cut = outcome(&bench.ask(API, SPAN));
+    let millis = began.elapsed().as_millis();
+    eprintln!("slow, wait bounded at 100 ms: {cut} in {millis} ms");
+    assert!(cut.contains("unchecked telemetry unavailable"), "{cut}");
+    assert!((100..300).contains(&millis), "{millis}");
+    bench.remote.delay(0);
+    let later = outcome(&bench.ask(API, SPAN));
+    eprintln!("slow, wait bounded, later: {later}");
+    assert!(later.contains("read telemetry n1 100 200"), "{later}");
+}
+
+#[test]
+fn a_source_slower_than_the_lease_with_a_seeker_at_the_term() {
+    let bench = Bench::new("seek", Retention::Durable, None, true);
+    bench.remote.delay(400);
+    bench.step(bench.left().saturating_sub(150));
+    let task = bench.world.lease.task;
+    let (first, lease) = std::thread::scope(|scope| {
+        let seeker = scope.spawn(|| {
+            let began = Instant::now();
+            loop {
+                if let Ok(lease) = bench.other.claim(task) {
+                    return (lease, began.elapsed().as_millis());
+                }
+                assert!(began.elapsed() < Duration::from_secs(5), "the claim lands");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let began = Instant::now();
+        let first = outcome(&bench.ask(API, SPAN));
+        let millis = began.elapsed().as_millis();
+        let (lease, claimed) = seeker.join().expect("the seeker ends");
+        eprintln!("seeker: the claim at {claimed} ms; the first holder: {first} in {millis} ms");
+        (first, lease)
+    });
+    assert_eq!(first, "err LeaseLost");
+    let (kept, statements) = bench.puts();
+    eprintln!("seeker: blobs put by the first holder: {kept} kept forms, {statements} statements");
+    bench.world.clock.store(400_500, Ordering::SeqCst);
+    let next = bench.next(&lease, SPAN);
+    let (kept, statements) = bench.puts();
+    eprintln!("seeker: the next holder: {next}; blobs put in all: {kept} kept forms, {statements}");
+    assert!(next.starts_with("1 queries, ok answered"), "{next}");
+    assert!(next.contains("read telemetry n1 100 200"), "{next}");
+    assert_eq!(bench.remote.queries(), 2);
+}
+
+fn taken(name: &str, class: Retention, mode: Mode) -> (String, String, (usize, usize)) {
+    let bench = Bench::new(name, class, None, true);
+    bench.remote.set(mode);
+    bench.remote.hold();
+    let task = bench.world.lease.task;
+    let (first, lease, puts) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| outcome(&bench.ask(API, SPAN)));
+        let began = Instant::now();
+        while bench.remote.waiting() == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the query arrives"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        bench.step(bench.left() + 1);
+        let lease = bench.other.claim(task).expect("a claim behind the term");
+        bench.remote.release();
+        let first = first.join().expect("the first holder returns");
+        (first, lease, bench.puts())
+    });
+    bench.remote.set(Mode::Up);
+    bench.world.clock.store(400_500, Ordering::SeqCst);
+    let next = bench.next(&lease, SPAN);
+    eprintln!("taken {name}: first holder: {first}");
+    eprintln!("taken {name}: blobs put by the first holder (kept forms, statements): {puts:?}");
+    eprintln!("taken {name}: next holder: {next}");
+    (first, next, puts)
+}
+
+#[test]
+fn a_taking_inside_a_call_whose_answer_is_kept_ends_the_question_lease_lost() {
+    let (first, next, puts) = taken("kept", Retention::Durable, Mode::Up);
+    assert_eq!(first, "err LeaseLost");
+    assert_eq!(puts, (1, 0), "the blob stands ahead of the refused commit");
+    assert!(next.starts_with("1 queries, ok answered"), "{next}");
+    let (first, _, puts) = taken("notice", Retention::ReferenceOnly, Mode::Up);
+    assert_eq!((first.as_str(), puts), ("err LeaseLost", (0, 0)));
+}
+
+#[test]
+fn a_taking_inside_a_call_whose_answer_is_not_kept_returns_the_answer() {
+    let cells = [
+        (
+            "part",
+            Retention::Durable,
+            Mode::Cut,
+            "unchecked telemetry part",
+        ),
+        (
+            "stale",
+            Retention::Durable,
+            Mode::Lagging,
+            "unchecked telemetry stale",
+        ),
+        (
+            "denied",
+            Retention::Durable,
+            Mode::Refuses,
+            "unchecked telemetry denied",
+        ),
+        (
+            "down",
+            Retention::Durable,
+            Mode::Down,
+            "unchecked telemetry unavailable",
+        ),
+        (
+            "passing",
+            Retention::Transient,
+            Mode::Up,
+            "unchecked telemetry withheld",
+        ),
+    ];
+    for (name, class, mode, word) in cells {
+        let (first, next, puts) = taken(name, class, mode);
+        assert!(first.starts_with("ok "), "{name}: {first}");
+        assert!(first.contains(word), "{name}: {first}");
+        assert_eq!(puts, (0, 1), "{name}: the statement is written");
+        assert!(next.starts_with("1 queries, ok"), "{name}: {next}");
+    }
+}
+
+fn at_once(name: &str, sqlite: bool, windows: [Option<(u64, u64)>; 2], plays: usize) -> [usize; 4] {
+    let bench = Bench::new(name, Retention::Durable, None, sqlite);
+    let mut tally = [0; 4];
+    for play in 0..plays {
+        let resource = format!("deploys/r{play}");
+        for (time, body) in [(100, "a;"), (150, "b;"), (250, "c;")] {
+            bench.remote.write(&resource, time, body.as_bytes());
+        }
+        let (before, barrier) = (bench.remote.queries(), Barrier::new(2));
+        let told = std::thread::scope(|scope| {
+            let ask = |window| {
+                let (bench, barrier, resource) = (&bench, &barrier, &resource);
+                scope.spawn(move || {
+                    barrier.wait();
+                    outcome(&bench.ask(resource, window))
+                })
+            };
+            let asks = windows.map(ask);
+            asks.map(|ask| ask.join().expect("a question returns"))
+        });
+        let queries = bench.remote.queries() - before;
+        let later = outcome(&bench.ask(&resource, SPAN));
+        let refused = told.iter().filter(|told| told.starts_with("err")).count();
+        let contended = told.iter().filter(|told| *told == "err Contended").count();
+        assert_eq!(refused, contended, "{told:?}");
+        let reused = later.matches("reused telemetry").count();
+        let place = match (contended, reused) {
+            (0, 1) => 0,
+            (0, _) => 1,
+            (1, _) => 2,
+            _ => 3,
+        };
+        tally[place] += 1;
+        if play < 2 || place == 3 {
+            eprintln!("at once {name} {play}: {queries} queries; {told:?}; later: {later}");
+        }
+        assert_eq!(queries, 2, "each question at once calls the source");
+    }
+    eprintln!(
+        "at once {name}: {plays} plays; both answered and one note reused later {}; both answered and more \
+         notes reused later {}; one question Contended {}; other {}",
+        tally[0], tally[1], tally[2], tally[3]
+    );
+    tally
+}
+
+#[test]
+fn two_questions_at_once_on_one_resource() {
+    let same = at_once("same", true, [SPAN, SPAN], 40);
+    let halves = at_once("halves", true, [Some((100, 150)), Some((150, 200))], 40);
+    let memory = at_once("memory", false, [SPAN, SPAN], 40);
+    for tally in [same, halves, memory] {
+        assert_eq!(tally[3], 0);
+        assert_eq!(tally.iter().sum::<usize>(), 40);
+    }
+}

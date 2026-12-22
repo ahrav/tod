@@ -98,6 +98,16 @@ impl Source {
     }
 }
 
+pub trait Asks: Send + Sync {
+    fn ask(&self, query: &Query) -> Reply;
+}
+
+impl Asks for Source {
+    fn ask(&self, query: &Query) -> Reply {
+        Self::ask(self, query)
+    }
+}
+
 impl Source {
     pub fn ask(&self, query: &Query) -> Reply {
         let mut state = self.lock();

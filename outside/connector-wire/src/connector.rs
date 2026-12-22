@@ -8,13 +8,13 @@ use tod_core::records::{Locator, Timestamp};
 use tod_core::retention::Content;
 
 use crate::flaw::Flaw;
-use crate::source::{Query, Reply, Row, Source};
+use crate::source::{Asks, Query, Reply, Row};
 
 pub const MINUTE: u64 = 60_000;
 pub const LONG: usize = 4_096;
 
 pub struct SourceConnector {
-    source: Arc<Source>,
+    source: Arc<dyn Asks>,
     clock: Arc<AtomicU64>,
     flaw: Option<Flaw>,
     after: bool,
@@ -26,7 +26,7 @@ pub struct SourceConnector {
 
 impl SourceConnector {
     #[must_use]
-    pub fn new(source: Arc<Source>, clock: Arc<AtomicU64>, flaw: Option<Flaw>) -> Self {
+    pub fn new(source: Arc<dyn Asks>, clock: Arc<AtomicU64>, flaw: Option<Flaw>) -> Self {
         Self {
             source,
             clock,
