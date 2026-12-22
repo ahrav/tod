@@ -10,22 +10,25 @@ use TaskState::Running;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
-    DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, Task, TaskId, TaskState,
+    CorrelationId, DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId,
+    OperationState, Receipt, Serves, Task, TaskId, TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, KernelError};
 
-use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
-use crate::ports::{Found, Verb, hold};
+use crate::plan_tasks::{
+    BULK, Closing, MAX_ROWS, RowPlan, TaskPlan, bulk_request, delivery, destination, request,
+};
+use crate::plan_waits::WaitRow;
+use crate::ports::{Found, Stage, Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    found, settled, sized, step_verb,
+    found, settled, sized, step_verb, windowed,
 };
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, Phase, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
 // kind's candidate count into the high 32 bits and the chosen ordinal into the low 32 bits.
@@ -62,6 +65,12 @@ pub mod witness {
     pub const NAMED_STORED: &str = "step.named_stored";
     pub const BIND_HELD: &str = "authority.bind_held";
     pub const SEND_DENIED: &str = "authority.send_denied";
+    pub const STEP_TOO_LARGE: [&str; 3] = [
+        "bound.park_too_large",
+        "bound.step_too_large",
+        "bound.named_too_large",
+    ];
+    pub const STEP_OTHER: &str = "bound.step_other";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -175,6 +184,13 @@ pub(crate) fn class_after(
 
 pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
+}
+
+fn open_wait(view: &Snapshot, task: TaskId, id: Option<CorrelationId>) -> bool {
+    let mut open = view
+        .waits()
+        .filter(|wait| wait.task == task && wait.state == WaitState::Open);
+    open.any(|wait| id.is_none_or(|id| wait.correlation_id == id))
 }
 
 /// `Some(Some(event))` selects the step; `Some(None)` selects the call ahead of the step under attempt `name`.
@@ -494,6 +510,7 @@ pub struct Run {
     /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
     sending: Sending,
+    bulk: [bool; 3],
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -516,6 +533,7 @@ impl Run {
             plan,
             again: BTreeSet::new(),
             sending,
+            bulk: [true; 3],
         }
     }
 
@@ -541,7 +559,11 @@ impl Run {
             return Ok(Did::Idle);
         };
         let rows = &self.plan.tasks[held.at].rows;
+        let bulk = self.plan.bulk && ctx.phase() == Phase::Fault;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
+            if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
+                return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
+            }
             return waits::park(ctx, &held, rows);
         };
         let event = event_at(&held.view, &delivery(held.at, row));
@@ -550,6 +572,12 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
+        let form = if self.bulk[1] { 1 } else { 2 };
+        let new = |wait: WaitRow| held.view.wait(wait.correlation).is_none();
+        let fits = form == 1 || matches!(rows[row], RowPlan::Wait(wait) if new(wait));
+        if bulk && self.bulk[form] && fits {
+            return self.over_the_bound(ctx, &held, form, row, Some(event.id));
+        }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
             RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
@@ -560,6 +588,53 @@ impl Run {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)
+    }
+
+    /// `form` 0 parks with an existing open wait. Forms 1 and 2 handle `event` and name the wait when `row` selects
+    /// `RowPlan::Wait`. Form 1 continues; form 2 parks.
+    fn over_the_bound(
+        &mut self,
+        ctx: &mut SlotContext,
+        held: &Held,
+        form: usize,
+        row: usize,
+        event: Option<EventId>,
+    ) -> Result<Did, Failure> {
+        self.bulk[form] = false;
+        let named = match self.plan.tasks[held.at].rows.get(row) {
+            Some(RowPlan::Wait(wait)) => Some(waits::request(ctx, wait, false)),
+            _ => None,
+        };
+        let (task, id) = (held.lease.task, named.as_ref().map(|w| w.correlation_id));
+        let parks = form != 1;
+        let then = if parks {
+            StepEnd::Park
+        } else {
+            StepEnd::Continue
+        };
+        let intents = (0..BULK).map(bulk_request).collect();
+        let (handled, waits) = (event.into_iter().collect(), named.into_iter().collect());
+        let step = Step::new(handled, waits, intents, then);
+        attempt(ctx, Attempt("bulk", held.at, row), |ctx| {
+            let verb = step_verb(&step);
+            match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
+                Some(Err(error @ KernelError::TooLarge)) => {
+                    ctx.count(witness::STEP_TOO_LARGE[form]);
+                    windowed(&error, ctx.window(Stage::Cut)).map(Some)
+                }
+                Some(Err(error)) => {
+                    ctx.count(witness::STEP_OTHER);
+                    class_after(ctx, &error, |view| {
+                        not_running(task)(view) || (parks && !open_wait(view, task, id))
+                    })
+                }
+                Some(Ok(())) if parks => {
+                    ctx.drop_lease();
+                    Ok(None)
+                }
+                Some(Ok(())) | None => Ok(None),
+            }
+        })
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
@@ -792,6 +867,7 @@ mod tests {
             slots: 2,
             findings: 0,
             ahead: false,
+            bulk: false,
         })
     }
 
@@ -1766,6 +1842,7 @@ mod tests {
                 slots: 2,
                 findings: 0,
                 ahead: false,
+                bulk: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1818,6 +1895,7 @@ mod tests {
                 findings: 0,
                 expected: expected.clone(),
                 ahead: true,
+                bulk: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));

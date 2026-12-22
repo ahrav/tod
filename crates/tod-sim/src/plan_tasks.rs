@@ -4,6 +4,7 @@
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
+use tod_core::ports::record_store::TRANSACTION_BOUND;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
     DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
@@ -23,6 +24,7 @@ pub const MAX_ROWS: usize = 8;
 pub const MAX_TASK_ROWS: u64 = 3;
 /// A task holds one effect row at most at each destination.
 pub const EFFECT_ROWS: u64 = 2;
+pub const BULK: usize = TRANSACTION_BOUND - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowPlan {
@@ -71,6 +73,7 @@ pub struct TaskPlan {
     pub findings: usize,
     pub expected: ExpectedWork,
     pub ahead: bool,
+    pub bulk: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -186,6 +189,7 @@ impl TaskPlan {
             tasks,
             closing,
             ahead: shape.waits.ahead,
+            bulk: false,
         }
     }
 
@@ -226,4 +230,10 @@ impl TaskPlan {
 pub fn request(to: usize, payload: Vec<u8>) -> EffectRequest {
     let kind = EffectKind::new("send").expect("a valid label");
     EffectRequest::new(kind, destination(to), payload)
+}
+
+#[must_use]
+pub fn bulk_request(n: usize) -> EffectRequest {
+    let kind = EffectKind::new(&format!("bulk{n}")).expect("a valid label");
+    EffectRequest::new(kind, destination(0), b"bulk".to_vec())
 }
