@@ -2122,6 +2122,39 @@ pub unsafe extern "C" fn openat64(
     })
 }
 
+type Control = unsafe extern "C" fn(c_int, c_int, usize) -> c_int;
+
+/// With `SYNCFAULT_NO_LEASE` set, `no_lease` returns true for an `F_SETLEASE` command whose argument is not
+/// `F_UNLCK` and sets `errno` to `EINVAL`.
+fn no_lease(command: c_int, argument: usize) -> bool {
+    let asked = command == libc::F_SETLEASE && argument != libc::F_UNLCK as usize;
+    let refused = asked && std::env::var_os("SYNCFAULT_NO_LEASE").is_some();
+    if refused {
+        unsafe { *libc::__errno_location() = libc::EINVAL };
+    }
+    refused
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut rest: ...) -> c_int {
+    let argument = unsafe { rest.next_arg::<usize>() };
+    if no_lease(command, argument) {
+        return -1;
+    }
+    let call = real!("fcntl", Control);
+    unsafe { call(fd, command, argument) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcntl64(fd: c_int, command: c_int, mut rest: ...) -> c_int {
+    let argument = unsafe { rest.next_arg::<usize>() };
+    if no_lease(command, argument) {
+        return -1;
+    }
+    let call = real!("fcntl64", Control);
+    unsafe { call(fd, command, argument) }
+}
+
 fn dropped(at: c_int, path: *const c_char, call: impl FnOnce() -> c_int) -> c_int {
     let before = entry(at, path);
     let done = call();
