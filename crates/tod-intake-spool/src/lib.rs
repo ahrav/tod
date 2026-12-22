@@ -146,8 +146,8 @@ impl Kept for Connection {}
 /// `entry.faulted` is false and `entry.gate` is `None`, and then calls `run_checkpoint` with `truncate_sql`,
 /// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes. When `run_checkpoint` returns
 /// `Checkpoint::Complete` beside either result of restoring the busy timeout, `IntakeSpool::drop` opens the log
-/// by path and calls `log_sync` on it; a failed open or a failed `log_sync` sets `entry.faulted` where
-/// `entry.lowered` is set.
+/// by path and calls `log_sync` on the opened file. `admit_as` sets `log_sync` to `File::sync_all`. A failed
+/// open or a failed `log_sync` sets `entry.faulted` where `entry.lowered` is set.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -1460,6 +1460,10 @@ fn checkpoint(
     checkpoint_answer(statement, restored, patient)
 }
 
+/// `run_checkpoint` returns an outer `Err` when the first `timeout` call fails, before it runs `sql`. Otherwise it
+/// returns the checkpoint's outcome beside the result of restoring and rereading the busy timeout.
+/// If `busy_handler` fails, `run_checkpoint` records `Checkpoint::Held` and proceeds directly to restoring the
+/// busy timeout.
 fn run_checkpoint(
     connection: &mut Connection,
     sql: &str,
@@ -1491,6 +1495,9 @@ fn run_checkpoint(
     Ok((answer, restored))
 }
 
+/// A checkpoint failure takes precedence over a restoration error, and a restoration error takes precedence over
+/// `Checkpoint::Complete` and `Checkpoint::Held`. Where both fail, `patient == true` yields
+/// `Ok(Checkpoint::Failed(error))`; `patient == false` yields `Err(error)`.
 fn checkpoint_answer(
     answer: Checkpoint,
     restored: rusqlite::Result<Duration>,

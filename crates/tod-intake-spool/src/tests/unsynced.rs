@@ -2672,3 +2672,57 @@ fn a_sole_owner_s_last_close_syncs_the_emptied_log_where_the_restore_of_the_busy
     );
     case.remove();
 }
+
+thread_local! {
+    static MAIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static GATES: std::cell::RefCell<Vec<Option<std::thread::ThreadId>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn gate_noting_sync(log: &File) -> std::io::Result<()> {
+    let share = MAIN.with_borrow(|main| main.as_deref().and_then(Share::take));
+    let gate = share.and_then(|share| share.with(|entry| entry.gate));
+    GATES.with_borrow_mut(|gates| gates.push(gate));
+    passing_sync(log)
+}
+
+#[test]
+fn a_sole_owner_s_last_close_syncs_the_emptied_log_inside_the_gate_that_it_took() {
+    let mut case = case("sole-close-sync-gated");
+    let (dir, mut owner) = owned(&mut case);
+    lower(&owner);
+    MAIN.set(Some(dir.join(FILE_NAME)));
+    owner.log_sync = gate_noting_sync;
+    let (stood, me) = (log_length(&dir) > 32, std::thread::current().id());
+    drop(owner);
+    assert_eq!(
+        (stood, SYNCED.take(), GATES.take()),
+        (true, vec![0], vec![Some(me)]),
+        "the log held frames ahead of the drop, the close called the handle's sync one time, on the log at 0 bytes, \
+         and the dropping thread held the file's gate at that call"
+    );
+    case.remove();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sync_that_a_built_handle_keeps_passes_on_the_log_and_answers_the_system_s_error_on_the_null_device()
+ {
+    let mut case = case("sole-close-built-sync");
+    let (dir, owner) = owned(&mut case);
+    owner
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    let synced = |path: &Path| {
+        let file = File::open(path).expect("open the file as the close opens the log");
+        (owner.log_sync)(&file).map_err(|error| error.raw_os_error())
+    };
+    assert_eq!(
+        (synced(&log_of(&dir)), synced(Path::new("/dev/null"))),
+        (Ok(()), Err(Some(22))),
+        "the function that a built handle keeps passes on the log and answers EINVAL on the null device, which has \
+         no sync"
+    );
+    drop(owner);
+    case.remove();
+}

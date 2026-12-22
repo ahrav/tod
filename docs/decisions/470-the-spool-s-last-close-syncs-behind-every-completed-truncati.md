@@ -39,6 +39,9 @@ callers of `checkpoint` (`run` at a full log, `copy` at the threshold, the first
 statements and get the same answer for every pair of the statement's answer and the restore's result; no line of
 their call sites changes.
 
+The table is for a spool in the write-ahead mode, which `create` sets. The last of the stated limits gives the end of
+a file that an outside client has put in the rollback journal mode.
+
 ## What a caller sees
 
 The arm of a completed statement beside a failed restore is all that changes for a caller:
@@ -52,18 +55,24 @@ The arm of a completed statement beside a failed restore is all that changes for
 
 ## The cases
 
-In `crates/tod-intake-spool/src/tests/unsynced.rs` a function of the test module stands in `log_sync`. It keeps the
-log's length at each call, so the list of lengths is also the count of calls, and then syncs the log or answers an
-error.
+In `crates/tod-intake-spool/src/tests/unsynced.rs` a function of the test module stands in `log_sync` in the first
+three cases. It keeps the log's length at each call, so the list of lengths is also the count of calls, and then syncs
+the log or answers an error.
 
 - `a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_a_lowered_file` reads the count, the
   length and the mark in three rows: a lowered acknowledgement with a passing sync, a lowered acknowledgement with a
   failing sync, and no acknowledgement with a failing sync. The mark stands in the second row alone.
 - `a_sole_owner_s_last_close_syncs_the_emptied_log_where_the_restore_of_the_busy_timeout_fails` has an authorizer
   deny the restore's read of the busy timeout and reads one call of the sync, on the log at 0 bytes.
+- `a_sole_owner_s_last_close_syncs_the_emptied_log_inside_the_gate_that_it_took` reads the entry's gate at the sync's
+  call and finds the dropping thread there. A peer that joins between the truncation and the sync is what that order
+  guards.
+- `the_sync_that_a_built_handle_keeps_passes_on_the_log_and_answers_the_system_s_error_on_the_null_device` calls the
+  function that `admit_as` set, on Linux: it passes on the log and answers `EINVAL` on `/dev/null`, which has no sync.
 
-With the sync left out and the open of the log kept, both are red. With the sync made only where the restore passed,
-the second alone is red.
+With the sync left out and the open of the log kept, the first three are red. With the sync made only where the
+restore passed, the second alone is red. With the gate released ahead of the sync, the third alone is red. With a
+function in `admit_as` that syncs nothing, the fourth alone is red.
 
 ## What the form and the seam were weighed against
 
@@ -144,21 +153,24 @@ frames, in the case `an_older_spool_main_file_laid_beside_the_log_of_a_killed_ne
 ## The outside rows
 
 An outside measurement read a scratch form of this change that stands in no commit. These are its rows as the lead
-read them; no step of this ticket ran them.
+read them; no step of this ticket ran them. This entry holds no record of how that measurement makes the image of a
+power loss, so none of its rows is stated here as a power cut on a device.
 
 - On the default branch, with the restore refused and a write lost by the volume with no error beneath a lowered
   acknowledgement, 40 of 40 appends were absent behind a clean close and a power loss, in 5 of 5 runs.
 - On the scratch form, with the restore refused and the write lost, a stop ahead of each of the close's events read
   the 5 appends behind the acknowledgement absent at 20 stops and all 40 at 2 stops. The 20 are the stops up to the
   main file's sync, and the 2 stand between that sync and the close's sync of the log.
-- The time of the close at 1,002 frames was read as the same: 9.5 to 17.9 ms against 12.3 to 19.2 ms. The ticket's
-  text names no form for either range.
+- The text of ticket 470 gives the time of the close at 1,002 frames as the same: 9.5 to 17.9 ms against 12.3 to
+  19.2 ms. It names no form, no arm of the restore, no count of runs and no volume for either range, so the ranges
+  establish no equal time and no cost of the added sync. By the form, the close gains one open and one sync where the
+  statement completed and the restore failed, and its work at every other end stays as it was.
 
 The measurement runs its rows again on this change's head: the four cells of the restore (refused, sound) and the
 write (lost with no error, whole), the stops as a pattern and not as counts, and the two plants of the close's sync.
 The pattern has the appends behind the acknowledgement absent at each stop up to the main file's sync, every append at
 each stop between that sync and the close's sync, and none with no stop.
-Those rows are pending at this commit, and their counts stand in the pull request's description.
+The counts of those rows stand in the pull request's description.
 
 ## Stated limits
 
@@ -168,12 +180,15 @@ Those rows are pending at this commit, and their counts stand in the pull reques
 - Behind every end that leaves a log, the next first open syncs it. The close's sync guards the time between a clean
   close and that open. A power cut between the truncation and the close's sync stays the limit that entry 456 states.
 - No case and no outside row joins a refused restore with a failed open or sync of the log. The first case reads the
-  mark with the restore sound, and one place of the drop sets it in both arms.
-- Both new cases set `log_sync`, so no case of the repository judges the function that `admit_as` sets. With a
-  function there that syncs nothing, every case of the crate passes; the outside rows of a lost write read the sync
-  that production calls.
-- No case judges that the sync stands inside the gate, or that no sync follows `Failed`. The landed row `held` of the
-  case that takes the log's name away judges that none follows `Held`.
+  mark with the restore sound, and one place of the drop sets it in both arms. With the mark set only where the
+  restore passed, every case of the crate passes.
+- The case of the function that `admit_as` sets tells a function that syncs nothing from one that calls the system's
+  sync. It does not tell `File::sync_all` from `File::sync_data` and shows no durability; the outside rows of a lost
+  write judge that.
+- No case judges that no sync follows `Failed`, a failed first read of the busy timeout, or `Held` beside a refused
+  restore. With a sync behind those three ends, every case of the crate passes. Such a sync would cost time and lose
+  nothing. The landed row `held` of the case that takes the log's name away judges that none follows `Held` beside a
+  sound restore.
 - The outside rows refuse the restore by a switch of their own build. The restore refused by an authorizer under
   those rows, and the service's stop on this form, are unrun.
 - The case of the start reads the laying's quiet end: its three small deliveries keep every page that differs in the
@@ -181,3 +196,10 @@ Those rows are pending at this commit, and their counts stand in the pull reques
   the engine's code 11. No case holds that end.
 - A kill inside the close's own checkpoint has no case. The spool's enrollment in a formal lane is recorded as later,
   behind the first milestone's gate.
+- A spool file that an outside client has put in the rollback journal mode has no log, and the opens admit it. The
+  engine answers the truncating statement there with the row 0, -1, -1 and truncates nothing. `run_checkpoint` reads
+  the first column alone, so the drop takes the statement as completed, fails to open the log and sets the mark where
+  `lowered` is set, though no sync failed. The mark leaves with the entry, and the next open passes. Until then
+  `replacement` on a closed handle of that file answers `Failed` at "find the spool's log clear of a failed sync". The
+  close of entry 456 reads the same where the restore passes; this change adds the arm of a failed restore. No code of
+  the workspace puts a spool in that mode, and no case holds this end.
