@@ -24,6 +24,7 @@ pub(super) struct Step {
     pub(super) rows: u64,
     pub(super) lacking: u64,
     pub(super) us: u128,
+    pub(super) twice: u64,
 }
 
 /// `first_commit_end` returns the exclusive end offset of the first commit frame after validating the WAL
@@ -349,15 +350,17 @@ fn row_of(file: &File, root: u32, id: i64, size: usize) -> Found {
     Found::Unread
 }
 
-pub(super) fn ahead_of_the_log(main: &Path, page: u64) -> Option<(u64, u64)> {
-    let log = fs::read(format!("{}-wal", main.display())).ok()?;
-    let size = usize::try_from(page).ok()?;
-    let (order, _, _) = committed(&log, page);
-    let last: BTreeMap<u32, usize> = order.into_iter().collect();
-    let file = File::open(main).ok()?;
-    let root = record_root(&file, size)?;
+/// `newest_rows` scans the WAL page images at `last` and retains `(kind, key, version)` from the first matching
+/// cell with the highest version for each rowid. `twice` counts every matching cell after the first for each
+/// rowid.
+fn newest_rows(
+    log: &[u8],
+    last: &BTreeMap<u32, usize>,
+    size: usize,
+) -> Option<(BTreeMap<i64, (i64, Vec<u8>, i64)>, u64)> {
     let mut newest: BTreeMap<i64, (i64, Vec<u8>, i64)> = BTreeMap::new();
-    for (number, at) in &last {
+    let mut twice = 0;
+    for (number, at) in last {
         let image = log.get(*at..*at + size)?;
         for (id, cell) in leaf_cells(image, *number == 1, 3) {
             let Some((columns, 18..)) = cell else {
@@ -371,12 +374,30 @@ pub(super) fn ahead_of_the_log(main: &Path, page: u64) -> Option<(u64, u64)> {
             else {
                 continue;
             };
-            let held = newest.entry(id).or_insert((*kind, key.clone(), *version));
-            if *version > held.2 {
-                *held = (*kind, key.clone(), *version);
+            match newest.get_mut(&id) {
+                None => {
+                    newest.insert(id, (*kind, key.clone(), *version));
+                }
+                Some(held) => {
+                    twice += 1;
+                    if *version > held.2 {
+                        *held = (*kind, key.clone(), *version);
+                    }
+                }
             }
         }
     }
+    Some((newest, twice))
+}
+
+pub(super) fn ahead_of_the_log(main: &Path, page: u64) -> Option<(u64, u64)> {
+    let log = fs::read(format!("{}-wal", main.display())).ok()?;
+    let size = usize::try_from(page).ok()?;
+    let (order, _, _) = committed(&log, page);
+    let last: BTreeMap<u32, usize> = order.into_iter().collect();
+    let file = File::open(main).ok()?;
+    let root = record_root(&file, size)?;
+    let (newest, _) = newest_rows(&log, &last, size)?;
     let (mut read, mut ahead) = (0, 0);
     for (id, (kind, key, version)) in &newest {
         if let Found::Row(held) = row_of(&file, root, *id, size)
@@ -414,41 +435,30 @@ pub(super) fn leafed(main: &Path, page: u64) -> Option<Step> {
     }
     let mut unread = 0_u64;
     if let Some(root) = record_root(&file, size) {
-        for (number, at) in &last {
-            for (id, cell) in leaf_cells(&log[*at..*at + size], *number == 1, 3) {
-                let Some((columns, 18..)) = cell else {
-                    continue;
-                };
-                let [
-                    Column::Whole(kind),
-                    Column::Bytes(key),
-                    Column::Whole(version),
-                ] = &columns[..]
-                else {
-                    continue;
-                };
-                step.rows += 1;
-                match row_of(&file, root, id, size) {
-                    Found::Row(held) => match &held[..] {
-                        [Column::Whole(k), Column::Bytes(named), Column::Whole(v)]
-                            if k == kind && named == key =>
-                        {
-                            step.changed += u64::from(v != version);
-                            step.odd += u64::from(*version > v.saturating_add(1));
-                            step.behind += u64::from(version < v);
-                        }
-                        _ => {
-                            step.changed += 1;
-                            step.odd += 1;
-                        }
-                    },
-                    Found::Absent => {
-                        step.changed += 1;
-                        step.lacking += 1;
-                        step.odd += u64::from(*version > 1);
+        let (newest, twice) = newest_rows(&log, &last, size)?;
+        step.twice = twice;
+        for (id, (kind, key, version)) in &newest {
+            step.rows += 1;
+            match row_of(&file, root, *id, size) {
+                Found::Row(held) => match &held[..] {
+                    [Column::Whole(k), Column::Bytes(named), Column::Whole(v)]
+                        if k == kind && named == key =>
+                    {
+                        step.changed += u64::from(v != version);
+                        step.odd += u64::from(*version > v.saturating_add(1));
+                        step.behind += u64::from(version < v);
                     }
-                    Found::Unread => unread += 1,
+                    _ => {
+                        step.changed += 1;
+                        step.odd += 1;
+                    }
+                },
+                Found::Absent => {
+                    step.changed += 1;
+                    step.lacking += 1;
+                    step.odd += u64::from(*version > 1);
                 }
+                Found::Unread => unread += 1,
             }
         }
     } else {
@@ -725,7 +735,7 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
         ("a", "e"),
     ];
     let (mut compared, mut unjudged, mut ahead_pairs, mut differing) = (0_u64, 0_u64, 0_u64, Vec::new());
-    let (mut laid_differs, mut laid_ended) = (0_u64, 0_u64);
+    let (mut laid_differs, mut laid_ended, mut twice_pairs) = (0_u64, 0_u64, 0_u64);
     for seed in 1..=seeds {
         let mut draw = Draw(seed);
         let case = under.join(format!("seed-{seed}"));
@@ -775,13 +785,15 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
                 "judge: seed={seed} main={main_of} log={log_of} (read, ahead): engine={ahead_engine:?} \
                  reader={by_reader:?}; first commit (changed, odd, behind): engine={step_engine:?} \
                  reader={:?} the engine over the pair as laid={:?}; ended: engine={:?} reader={:?} \
-                 as laid={:?}",
+                 as laid={:?}; cells of a rowid behind its first: {:?}",
                 counts(&step_reader),
                 counts(&step_laid),
                 whole.iter().chain(&first).find_map(|told| told.clone().err()),
                 step_reader.as_ref().and_then(|step| step.ended.clone()),
                 step_laid.as_ref().and_then(|step| step.ended.clone()),
+                step_reader.as_ref().map(|step| step.twice),
             );
+            twice_pairs += u64::from(step_reader.as_ref().is_some_and(|step| step.twice > 0));
             match ahead_engine {
                 Some(engine) => {
                     compared += 1;
@@ -814,7 +826,7 @@ fn the_engine_counts_what_the_reader_of_leaf_pages_counts_over_seeded_stores() {
     println!(
         "judge: seeds={seeds} compared={compared} unjudged={unjudged} pairs_with_a_row_ahead={ahead_pairs} \
          the engine over the pair as laid: differs={laid_differs} ended={laid_ended}; \
-         differing={differing:?}"
+         pairs whose first commit holds a rowid in two cells={twice_pairs}; differing={differing:?}"
     );
     fs::remove_dir_all(&under).expect("the case's directory is removed");
     assert!(differing.is_empty(), "the reader and the engine differ: {differing:?}");

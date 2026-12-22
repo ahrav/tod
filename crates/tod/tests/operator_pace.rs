@@ -3271,6 +3271,339 @@ fn a_replacement_spool_at_the_ranges_end_under_the_unit_takes_new_keys_and_repea
     held.finish();
 }
 
+fn word_said(data: &Path, stop_at: Option<&str>) -> (Option<i32>, Vec<String>, Vec<String>, u128) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg("replace-spool").arg(data).stdin(Stdio::null());
+    if let Some(point) = stop_at {
+        command.env("TOD_SCRATCH_REPLACE_KILL", point);
+    }
+    let from = Instant::now();
+    let output = command.output().expect("the built binary runs");
+    let lines = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (out, err) = (lines(&output.stdout), lines(&output.stderr));
+    let code = output.status.code();
+    (code, out, err, from.elapsed().as_millis())
+}
+
+fn names_under(dir: &Path) -> Vec<String> {
+    let listed = fs::read_dir(dir).expect("the directory lists");
+    let mut names: Vec<String> = listed
+        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+struct WordRoot {
+    case: Case,
+    held: Case,
+    side: Side,
+    settings: Vec<String>,
+}
+
+impl WordRoot {
+    fn copied(name: &str, from: &Path) -> Self {
+        let (case, held) = (Case::new(&format!("{name}-root")), Case::new(&format!("{name}-side")));
+        let mut side = Side::new(held.root(), case.root());
+        side.port = free_port();
+        let by_reference = format!(
+            "cp -a --reflink=always {}/var {}/",
+            from.display(),
+            case.root().display()
+        );
+        assert!(shell(&by_reference), "{name}: the root is copied by reference");
+        let settings = [
+            "Restart=always",
+            "RestartSec=5s",
+            "StartLimitIntervalSec=0",
+            "UMask=0077",
+        ];
+        Self {
+            case,
+            held,
+            side,
+            settings: settings.iter().map(|setting| (*setting).to_owned()).collect(),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.case.root()
+    }
+
+    fn spool_line(&self) -> Vec<String> {
+        let said = word_through(&self.side, "status", None);
+        let lines = said.map(|said| said.out).unwrap_or_default();
+        let named = |line: &String| line.starts_with("spool ");
+        lines.into_iter().filter(named).collect()
+    }
+
+    fn up(&self, label: &str, hint: &str) -> (Unit, bool) {
+        let (lines, from) = (self.side.lines(), now_ms());
+        let unit = Unit::service(hint, &self.settings, self.root(), &self.side);
+        let came = comes_inside(Duration::from_secs(20), || {
+            self.side.lines() > lines && health_through(&self.side).is_ok()
+        });
+        println!(
+            "{label}: the unit {hint}: up={came} {} ms behind its start; the unit {}; the health file {}; \
+             the status's spool line: {:?}; the document: {}",
+            now_ms() - from,
+            state_of(&unit.show()),
+            health_of(self.root()),
+            if came { self.spool_line() } else { Vec::new() },
+            if came { document_line(&self.side) } else { "none".to_owned() }
+        );
+        (unit, came)
+    }
+
+    fn posts(&self, prefix: &str, count: u64) -> (Vec<String>, BTreeMap<String, u64>) {
+        let (mut ids, mut answers) = (Vec::new(), BTreeMap::new());
+        for nth in 0..count {
+            let id = format!("{prefix}-{nth}");
+            let answered = self.side.call(&post("/v1/intake", &event(&id)));
+            let code = answered.map_or_else(|cause| cause, |(code, _)| code.to_string());
+            if code == "202" {
+                ids.push(id);
+            }
+            *answers.entry(code).or_default() += 1;
+        }
+        (ids, answers)
+    }
+
+    fn to_its_end(&self, label: &str) -> Vec<String> {
+        let (unit, came) = self.up(label, "word-fill");
+        assert!(came, "{label}: the unit comes up over the kept root");
+        let (ids, answers) = self.posts(&format!("{label}-end"), 14);
+        let rested = rests(&self.side, Duration::from_secs(60));
+        println!(
+            "{label}: 14 posts to the range's end answered {answers:?}; at rest {rested}; the status's \
+             spool line: {:?}",
+            self.spool_line()
+        );
+        let took = unit.stop();
+        drop(unit);
+        println!("{label}: the unit's stop at the end: {took} ms");
+        ids
+    }
+
+    fn told(&self, label: &str, said: &(Option<i32>, Vec<String>, Vec<String>, u128)) {
+        println!(
+            "{label}: the word: code={:?} out={:?} err={:?} in {} ms; under data: {:?}",
+            said.0,
+            said.1,
+            said.2,
+            said.3,
+            names_under(&data(self.root()))
+        );
+    }
+
+    fn finish(self) {
+        self.case.finish();
+        self.held.finish();
+    }
+}
+
+fn word_row(kept: &Path, row: &str) {
+    let label = format!("word-{row}");
+    let at = WordRoot::copied(&label, kept);
+    let (root, d) = (at.root(), data(at.root()));
+    let mut all: Vec<String> = Vec::new();
+    match row {
+        "drained" | "twice" => {
+            all.extend(at.to_its_end(&label));
+            binary_at(&d, &format!("{label}: the binary's status ahead of the word"));
+            spool_told(root, &format!("{label}: ahead of the word"));
+            let said = word_said(&d, None);
+            at.told(&label, &said);
+            assert_eq!(said.0, Some(0), "{label}: the word on a drained root");
+            if row == "twice" {
+                let again = word_said(&d, None);
+                at.told(&format!("{label}: a second time"), &again);
+            }
+            spool_told(root, &format!("{label}: behind the word"));
+            binary_at(&d, &format!("{label}: the binary's status behind the word"));
+        }
+        "unread" => {
+            let source = support::source();
+            let spool = tod_intake_spool::IntakeSpool::open(&d.join("spool"));
+            let spool = spool.expect("the stopped root's spool opens");
+            for nth in 0..3 {
+                let id = format!("{label}-appended-{nth}");
+                let appended = spool.append(&source, &support::arrival(&id));
+                assert!(appended.is_ok(), "{label}: an append by the library");
+                all.push(id);
+            }
+            drop(spool);
+            let ahead = spool_told(root, &format!("{label}: three deliveries appended by the library"));
+            let said = word_said(&d, None);
+            at.told(&label, &said);
+            let behind = spool_told(root, &format!("{label}: behind the refused word"));
+            assert_eq!(said.0, Some(1), "{label}: the word on a root with deliveries unread");
+            assert_eq!(ahead, behind, "{label}: a refused word leaves the spool as it stood");
+            let (unit, came) = at.up(&label, "word-drain");
+            let rested = came && rests(&at.side, Duration::from_secs(60));
+            let took = unit.stop();
+            drop(unit);
+            println!("{label}: the unit took the deliveries in: rested={rested}; its stop {took} ms");
+            let said = word_said(&d, None);
+            at.told(&format!("{label}: behind the drain"), &said);
+            assert_eq!(said.0, Some(0), "{label}: the word on the drained root");
+        }
+        "beside" => {
+            let (unit, came) = at.up(&label, "word-beside");
+            assert!(came, "{label}: the unit comes up");
+            let ahead = names_under(&d);
+            let said = word_said(&d, None);
+            at.told(&format!("{label}: beside the running service"), &said);
+            assert_eq!(said.0, Some(3), "{label}: the word beside a running service");
+            assert_eq!(ahead, names_under(&d), "{label}: the held word changes no name");
+            let (ids, answers) = at.posts(&format!("{label}-end"), 14);
+            all.extend(ids);
+            let rested = rests(&at.side, Duration::from_secs(60));
+            let said = word_said(&d, None);
+            at.told(&format!("{label}: beside the service at its range's end"), &said);
+            println!(
+                "{label}: 14 posts answered {answers:?}; at rest {rested}; the spool line {:?}; the \
+                 document: {}",
+                at.spool_line(),
+                document_line(&at.side)
+            );
+            assert_eq!(said.0, Some(3), "{label}: the word beside a service at its end");
+            let took = unit.stop();
+            drop(unit);
+            let said = word_said(&d, None);
+            at.told(&format!("{label}: behind the stop of {took} ms"), &said);
+            assert_eq!(said.0, Some(0), "{label}: the word on the stopped root");
+        }
+        _ => panic!("{label}: no such row"),
+    }
+    let (unit, came) = at.up(&label, "word-again");
+    assert!(came, "{label}: the start behind the word");
+    let (new_ids, new_answers) = at.posts(&format!("{label}-new"), 8);
+    let repeats = posted(&at.side, &all[..all.len().min(4)]);
+    let rested = rests(&at.side, Duration::from_secs(60));
+    println!(
+        "{label}: behind the word: new keys answered {new_answers:?}; repeats of keys handled ahead of it \
+         answered {repeats:?}; at rest {rested}; the spool line {:?}; the document: {}",
+        at.spool_line(),
+        document_line(&at.side)
+    );
+    let took = unit.stop();
+    drop(unit);
+    all.extend(new_ids);
+    spool_told(root, &format!("{label}: at rest"));
+    let rows = rows(root, &all);
+    println!(
+        "{label}: the last stop {took} ms; under data: {:?}; the {} keys answered 202 or appended: rows {}",
+        names_under(&d),
+        all.len(),
+        rows.line()
+    );
+    assert!(
+        rows.faults.iter().all(|count| *count == 0) && rows.events >= all.len(),
+        "{label}: the rows: {}",
+        rows.line()
+    );
+    at.finish();
+}
+
+fn word_kills(kept: &Path) {
+    let label = "word-kill";
+    let base = WordRoot::copied("word-kill-base", kept);
+    let ids = base.to_its_end(label);
+    let points = std::env::var("TOD_WORD_KILL_AT");
+    let points = points.unwrap_or_else(|_| "leased,judged,made,closed,exchanged,retired".to_owned());
+    let delays = std::env::var("TOD_WORD_KILL_MS").unwrap_or_default();
+    let delays = delays.split(',').filter_map(|ms| ms.parse::<u64>().ok());
+    let aims = points.split(',').map(|point| (Some(point.to_owned()), 0));
+    let aims: Vec<(Option<String>, u64)> = aims.chain(delays.map(|ms| (None, ms))).collect();
+    let mut tally: BTreeMap<String, u64> = BTreeMap::new();
+    for (nth, (point, ms)) in aims.iter().enumerate() {
+        let at = WordRoot::copied(&format!("word-kill-{nth}"), base.root());
+        let (root, d) = (at.root(), data(at.root()));
+        let aim = point.clone().unwrap_or_else(|| format!("{ms} ms"));
+        let ended = match point {
+            Some(point) => format!("{:?}", word_said(&d, Some(point.as_str()))),
+            None => {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+                command.arg("replace-spool").arg(&d).stdin(Stdio::null());
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+                let mut child = command.spawn().expect("the built binary runs");
+                std::thread::sleep(Duration::from_millis(*ms));
+                let _ = child.kill();
+                format!("{:?}", child.wait().map(|status| (status.code(), status.signal())))
+            }
+        };
+        let names = names_under(&d);
+        binary_at(&d, &format!("{label}: {aim}: the binary's status behind the killed word"));
+        let (unit, came) = at.up(&format!("{label}: {aim}"), "word-killed");
+        let (taken, answers) = at.posts(&format!("{label}-{nth}"), 2);
+        let rested = came && rests(&at.side, Duration::from_secs(30));
+        let document = if came { document_line(&at.side) } else { "none".to_owned() };
+        let took = unit.stop();
+        drop(unit);
+        let stands = match (came, taken.len()) {
+            (false, _) => "the start did not come up",
+            (true, 2) => "the start came up over the new spool",
+            (true, 0) => "the start came up over the old spool at its end",
+            (true, _) => "the start came up and took a part of the posts",
+        };
+        *tally.entry(stands.to_owned()).or_default() += 1;
+        let again = word_said(&d, None);
+        let (unit, came_again) = at.up(&format!("{label}: {aim}: behind the word said again"), "word-mended");
+        let (more, more_answers) = at.posts(&format!("{label}-{nth}-more"), 2);
+        let rested_again = came_again && rests(&at.side, Duration::from_secs(30));
+        let document_again = document_line(&at.side);
+        let _ = unit.stop();
+        drop(unit);
+        println!(
+            "{label}: aim={aim}: the killed word ended {ended}; under data: {names:?}; {stands}; two new \
+             keys answered {answers:?}; rested={rested}; the document: {document}; the stop {took} ms; the \
+             word said again: code={:?} out={:?} err={:?}; under data: {:?}; the start behind it \
+             came={came_again}; two more keys answered {more_answers:?}; rested={rested_again}; the \
+             document: {document_again}; keys answered 202 in all: {}",
+            again.0,
+            again.1,
+            again.2,
+            names_under(&d),
+            ids.len() + taken.len() + more.len()
+        );
+        if nth == 0 || std::env::var_os("TOD_WORD_KILL_ROWS").is_some() {
+            let all: Vec<String> = ids.iter().chain(&taken).chain(&more).cloned().collect();
+            let rows = rows(root, &all);
+            println!("{label}: aim={aim}: the {} keys: rows {}", all.len(), rows.line());
+            assert!(
+                rows.faults.iter().all(|count| *count == 0) && rows.events >= all.len(),
+                "{label}: the rows: {}",
+                rows.line()
+            );
+        }
+        at.finish();
+    }
+    println!("{label}: {} kills: {tally:?}", aims.len());
+    base.finish();
+}
+
+#[test]
+fn the_binarys_word_replaces_a_drained_spool_on_a_stopped_root_alone() {
+    let Some(kept) = std::env::var_os("TOD_WORD_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    if !manager() {
+        return;
+    }
+    let rows = std::env::var("TOD_WORD_ROWS");
+    let rows = rows.unwrap_or_else(|_| "drained,unread,beside,twice,kill".to_owned());
+    for row in rows.split(',') {
+        match row {
+            "kill" => word_kills(&kept),
+            row => word_row(&kept, row),
+        }
+    }
+}
+
 #[test]
 fn a_replacement_made_inside_a_feed_leaves_what_the_old_spool_held_unread() {
     if !range_cases() {
