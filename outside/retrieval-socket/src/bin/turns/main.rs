@@ -21,7 +21,6 @@ use crate::cells::{Act, Cell, Lay, cells};
 
 fn turned(turn: &Result<EvidenceTurn, KernelError>) -> String {
     match turn {
-        Ok(EvidenceTurn::Expired) => "expired".to_owned(),
         Ok(EvidenceTurn::Model(ModelOutcome::Answered { stop, charge, .. })) => {
             format!("answered {stop:?} charge {}", charge.billionths())
         }
@@ -29,6 +28,7 @@ fn turned(turn: &Result<EvidenceTurn, KernelError>) -> String {
             format!("faulted {recovery:?} charge {}", charge.billionths())
         }
         Ok(EvidenceTurn::Model(ModelOutcome::OverLimit)) => "over the limit".to_owned(),
+        Ok(other) => format!("{other:?}").to_lowercase(),
         Err(error) => format!("error {error:?}"),
     }
 }
@@ -136,9 +136,11 @@ fn play(program: &Path, dir: &Path, cell: &Cell, deadline: u64) -> String {
         bench.skew.fetch_add(left - 100, Ordering::SeqCst);
         hands.step = 101;
     }
+    let tally = bench.tally.tally();
     let began = Instant::now();
     let result = bench.gather(0, &asked);
     let gathered = began.elapsed();
+    let walked = bench.tally.tally().since(tally);
     if let Lay::TurnAt(at) = cell.lay {
         std::thread::sleep(Duration::from_millis(at).saturating_sub(began.elapsed()));
     }
@@ -155,7 +157,9 @@ fn play(program: &Path, dir: &Path, cell: &Cell, deadline: u64) -> String {
         Lay::Limit(limit) => limit,
         _ => u64::MAX,
     };
+    let tally = bench.tally.tally();
     let turn = items.map(|items| bench.turn_within(0, b"own qzown ", &items, limit));
+    let cost = bench.tally.tally().since(tally);
     let took = began.elapsed().saturating_sub(at);
     let arrived = *arrived.lock().unwrap_or_else(PoisonError::into_inner);
     let arrived = arrived.map_or_else(String::new, |at| ms(at.duration_since(began)));
@@ -181,7 +185,7 @@ fn play(program: &Path, dir: &Path, cell: &Cell, deadline: u64) -> String {
     let moved = row.scope == people[1].principal().scope();
     let said = said.lock().unwrap_or_else(PoisonError::into_inner).clone();
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{arrived}\t{wrote}\t{}\t{:?}\t{billed}\t{}\t{}\t{}\t{moved}\t{}\t{}\t{:?}\t{said}\t{warm} / {warmed}",
+        "{}\t{}\t{}\t{}\t{}\t{arrived}\t{wrote}\t{}\t{:?}\t{billed}\t{}\t{}\t{}\t{moved}\t{}\t{}\t{:?}\t{said}\t{warm} / {warmed}\t{}\t{}",
         told(&result),
         ms(gathered),
         ms(at),
@@ -195,6 +199,8 @@ fn play(program: &Path, dir: &Path, cell: &Cell, deadline: u64) -> String {
         bench.hook.reads() - reads,
         received.count(),
         gaps,
+        walked.words(),
+        cost.words(),
     )
 }
 
@@ -206,7 +212,7 @@ fn main() {
     let program = std::env::current_exe().expect("the program's path");
     let program = program.with_file_name("provider");
     println!(
-        "cell\tplay\tgather\tms\tturn starts at ms\tturn\tms\tmodel provider received at ms\tblob puts of the turn\tmodel requests\thanded\tbilled\tsettled/holds: root, own, sibling\texposed\tread_private\ttask row moved\tReads asked\tReads at the provider\tgap entries\thook\twarm-up\tdeadline {deadline}"
+        "cell\tplay\tgather\tms\tturn starts at ms\tturn\tms\tmodel provider received at ms\tblob puts of the turn\tmodel requests\thanded\tbilled\tsettled/holds: root, own, sibling\texposed\tread_private\ttask row moved\tReads asked\tReads at the provider\tgap entries\thook\twarm-up\tstore calls of the gather\tstore calls of the turn\tdeadline {deadline}"
     );
     for (place, cell) in cells(deadline).into_iter().enumerate() {
         if only != u64::MAX && only != place as u64 {

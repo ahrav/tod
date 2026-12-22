@@ -13,15 +13,16 @@ use retrieval_port::adapter::Wired;
 use retrieval_port::flaw::Flaw;
 use tod_core::identity::Identity;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-use tod_core::ports::retrieval::Retrieval;
+use tod_core::ports::retrieval::{Retrieval, SourceName};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, Key, RunId, Scope, ScopeId, Serves, Task, TaskId,
-    Timestamp, WorkerId,
+    Authority, Budget, Claim, ClaimId, CompartmentId, Cost, Key, RunId, Scope, ScopeId, Serves,
+    Statement, SubjectId, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::{Lease, ModelPolicy};
 use tod_kernel::{
-    EvidenceTurn, GatherQuery, Gathered, Item, Kernel, KernelError, Retriever, evidence_turn,
+    EvidenceTurn, GatherQuery, Gathered, Item, Kernel, KernelError, Retention, Retriever,
+    evidence_turn,
 };
 use tod_store_sqlite::SqliteStore;
 
@@ -31,6 +32,7 @@ use crate::kept::Kept;
 use crate::link::{Mend, Reading, Socket, Wait};
 use crate::remote::Remote;
 use crate::served::wall_ms;
+use crate::tally::Tallied;
 
 pub struct Place {
     pub identity: Identity,
@@ -42,6 +44,7 @@ pub struct Place {
 pub struct Bench {
     pub remote: Remote,
     pub store: Arc<dyn RecordStore>,
+    pub tally: Arc<Tallied>,
     pub kernel: Arc<Kernel>,
     /// `other` is a second worker over the same record store.
     pub other: Arc<Kernel>,
@@ -90,6 +93,18 @@ impl Bench {
         cap: u64,
         make: Option<&dyn Fn(Reading) -> Arc<dyn Retrieval>>,
     ) -> Self {
+        Self::listed(program, dir, people, cap, make, false)
+    }
+
+    /// With `ranked`, the host's list holds Tod's source `tod` as durable, so a Find ranks the kept claims.
+    pub fn listed(
+        program: &Path,
+        dir: &Path,
+        people: &[Identity],
+        cap: u64,
+        make: Option<&dyn Fn(Reading) -> Arc<dyn Retrieval>>,
+        ranked: bool,
+    ) -> Self {
         let skew = Arc::new(AtomicU64::new(0));
         let stepped = skew.clone();
         let clock: Reading = Arc::new(move || {
@@ -107,6 +122,8 @@ impl Bench {
         let hook = Arc::new(Hooked::new(port));
         let store = SqliteStore::create(&dir.join("store"), clock.clone());
         let store: Arc<dyn RecordStore> = Arc::new(store.expect("the directory takes a store"));
+        let tally = Arc::new(Tallied::over(store));
+        let store: Arc<dyn RecordStore> = tally.clone();
         let prices = Prices::default();
         let (model, line) = ModelProvider::start(prices.clone());
         let adapter = WireModel::new(line, prices, Duration::from_millis(1_000));
@@ -153,11 +170,16 @@ impl Bench {
                 run,
             });
         }
-        let retriever = Arc::new(Retriever::new(Some(hook.clone()), list()));
+        let mut sources = list();
+        if ranked {
+            sources.insert(SourceName::tod(), Retention::Durable);
+        }
+        let retriever = Arc::new(Retriever::new(Some(hook.clone()), sources));
         retriever.enable();
         Self {
             remote,
             store,
+            tally,
             kernel,
             other,
             blobs,
@@ -220,5 +242,67 @@ impl Bench {
             Some(Record::Spend(spend)) => (spend.settled.billionths(), spend.holds.len()),
             _ => (0, 0),
         }
+    }
+}
+
+impl Bench {
+    /// `claim` puts a `Verified` claim of `subject` whose origin run is the first place's run.
+    pub fn claim(
+        &self,
+        draw: u128,
+        subject: SubjectId,
+        text: &str,
+        (scope, compartment): (ScopeId, CompartmentId),
+        untrusted: bool,
+    ) -> Key {
+        let at = self.store.now().expect("the store reads its clock");
+        let id = ClaimId::mint(at, draw).expect("the clock lies inside the id range");
+        let statement = Statement::new(text).expect("a statement inside its bound");
+        let run = self.places[0].run;
+        let mut claim = Claim::new(
+            id,
+            subject,
+            statement,
+            run,
+            untrusted,
+            scope,
+            compartment,
+            at,
+        );
+        claim.state = tod_core::records::ClaimState::Verified;
+        let put = Transaction::new().put(Record::Claim(claim), Expect::Absent);
+        self.store.commit(put).expect("the store takes a new claim");
+        Key::Claim(id)
+    }
+
+    /// `rewrite` panics if the claim's version changes between the read and the commit.
+    pub fn rewrite(&self, key: &Key, change: impl FnOnce(&mut Claim)) {
+        let row = self.store.get(key).expect("the store reads");
+        let row = row.expect("the claim row stands");
+        let version = row.version();
+        let Record::Claim(mut claim) = row.into_record() else {
+            panic!("a claim key holds a claim");
+        };
+        change(&mut claim);
+        let put = Transaction::new().put(Record::Claim(claim), Expect::Version(version));
+        self.store.commit(put).expect("the store takes the claim");
+    }
+
+    /// `grant` panics if the scope's version changes between the read and the commit.
+    pub fn grant(&self, scope: ScopeId, compartment: CompartmentId) {
+        let row = self.store.get(&Key::Scope(scope)).expect("the store reads");
+        let row = row.expect("the scope row stands");
+        let version = row.version();
+        let Record::Scope(mut held) = row.into_record() else {
+            panic!("a scope key holds a scope");
+        };
+        held.authority = held.authority.with_read(compartment);
+        let put = Transaction::new().put(Record::Scope(held), Expect::Version(version));
+        self.store.commit(put).expect("the store takes the scope");
+    }
+
+    pub fn subject(&self) -> SubjectId {
+        let at = self.store.now().expect("the store reads its clock");
+        SubjectId::mint(at, 0x900).expect("the clock lies inside the id range")
     }
 }
