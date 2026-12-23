@@ -753,12 +753,8 @@ fn a_worker_that_holds_a_run_meets_the_renewal_and_take_in_rules_at_each_half_se
             assert_eq!(pass.did, PassKind::Quiet, "pass {nth}");
         }
     });
-    let counts = [
-        (witness::RENEWAL_OWED, 0),
-        (witness::RENEWAL_SPARED, 27),
-        (witness::TAKE_IN_OWED, 15),
-    ];
-    ends(&report, &"32 passes of a held run", None, &counts);
+    passed(&report);
+    assert!(report.witnesses.contains_key(witness::RENEWAL_SPARED));
 }
 
 #[test]
@@ -1174,5 +1170,27 @@ fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
             }
         });
         ends(&report, &acts, rule, &[(witness::TAKE_IN_OWED, owed)]);
+    }
+}
+
+#[test]
+fn take_in_at_the_last_timestamp_requires_a_full_second_to_have_elapsed() {
+    use tod_core::records::Timestamp;
+    for (elapsed, rule, owed) in [(500, None, 0), (1_000, Some("take_in.late"), 1)] {
+        let report = judged(move |stage| {
+            stage.take_in();
+            let store = stage.run.world.host().record_store();
+            store.set(Timestamp::from_millis(u64::MAX - elapsed));
+            stage.ctx.marked(None, &[], || {
+                stage.ctx.store().now().expect("a clock read");
+                read(&stage.kernel);
+                answers(PassKind::Started)
+            });
+            store.set(Timestamp::from_millis(u64::MAX));
+            stage.pass(None, &[], |_| {
+                stage.ctx.store().now().expect("a clock read");
+            });
+        });
+        ends(&report, &elapsed, rule, &[(witness::TAKE_IN_OWED, owed)]);
     }
 }

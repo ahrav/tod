@@ -2330,7 +2330,9 @@ impl Run {
             .filter(|read| after(at, RENEW_FROM_MS) < *read);
         let spared_met = spared.zip(expiry).map(|(read, expiry)| expiry == read);
         let times = current.reading.zip(worker.reference);
-        let due = times.is_some_and(|(reading, last)| reading >= after(last, TAKE_IN_BY_MS));
+        let due = times.is_some_and(|(reading, last)| {
+            reading.as_millis().saturating_sub(last.as_millis()) >= TAKE_IN_BY_MS
+        });
         let owed = due && worker.holds_run && !faulted && !take_in_exempt;
         let take_in_met = owed.then_some(current.read_intake);
         let rules = [
