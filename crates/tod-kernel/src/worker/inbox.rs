@@ -102,8 +102,9 @@ impl Worker {
             for row in rows.into_iter().filter(|row| !known(row)) {
                 if let Some(task) = goal_event_task(&row) {
                     match retire(&self.kernel, row.id, task) {
-                        Ok(retired) => done.retired += usize::from(retired),
-                        Err(_) => read_on = false,
+                        Ok(Retire::Retired) => done.retired += 1,
+                        Ok(Retire::Left) => {}
+                        Ok(Retire::Unclaimed) | Err(_) => read_on = false,
                     }
                 } else {
                     read_on = false;
@@ -356,6 +357,12 @@ fn goal_event_task(row: &PendingEvent) -> Option<TaskId> {
     row.task.filter(|_| row.correlation_id.is_none())
 }
 
+enum Retire {
+    Retired,
+    Unclaimed,
+    Left,
+}
+
 fn counts(done: &TakeIn) -> [usize; 5] {
     let lost = done.lost.len();
     [done.bound, done.offered, done.retired, done.settled, lost]
@@ -401,27 +408,30 @@ fn settle(
 /// and that task is `Cancelled` and well formed. Each attempt loads the task first and loads the event only after the
 /// task passes both checks. The commit updates the event only if the event and task versions still match the versions
 /// read by the attempt.
-fn retire(kernel: &Kernel, event: EventId, task: TaskId) -> Result<bool, KernelError> {
+fn retire(kernel: &Kernel, event: EventId, task: TaskId) -> Result<Retire, KernelError> {
     kernel.attempt(|| {
         let key = Key::Task(task);
         let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
-            return Ok(Plan::Done(false));
+            return Ok(Plan::Done(Retire::Left));
         };
+        if owner.state == TaskState::Pending {
+            return Ok(Plan::Done(Retire::Unclaimed));
+        }
         if owner.state != TaskState::Cancelled || !owner.is_well_formed() {
-            return Ok(Plan::Done(false));
+            return Ok(Plan::Done(Retire::Left));
         }
         let Some((mut held, version)) = kernel.load::<Event>(&Key::Event(event))? else {
-            return Ok(Plan::Done(false));
+            return Ok(Plan::Done(Retire::Left));
         };
         let read = (held.status, held.task, held.correlation_id);
         if read != (EventStatus::Pending, Some(task), None) {
-            return Ok(Plan::Done(false));
+            return Ok(Plan::Done(Retire::Left));
         }
         held.status = EventStatus::Handled;
         let commit = Transaction::new()
             .put(Record::Event(held), Expect::Version(version))
             .check(key, Expect::Version(task_version));
-        Ok(Plan::Commit(commit, true))
+        Ok(Plan::Commit(commit, Retire::Retired))
     })
 }
 

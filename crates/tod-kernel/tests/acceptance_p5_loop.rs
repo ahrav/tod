@@ -7666,6 +7666,45 @@ mod acceptance {
         }
 
         #[test]
+        fn a_page_with_a_claimable_task_s_goal_event_ends_the_read_on_and_the_pass_claims() {
+            use PassKind::{Claimed, Idle};
+            let none: &[u64] = &[];
+            for (standing, paused, expected) in [
+                (none, false, [(Claimed, [1], false), (Claimed, [1], false)]),
+                (
+                    &[0, 1, 3],
+                    false,
+                    [(Claimed, [2], false), (Claimed, [1], false)],
+                ),
+                (none, true, [(Idle, [1], false), (Idle, [1], false)]),
+            ] {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+                let source = fx.rig.source.clone();
+                for n in 0..5 {
+                    if standing.contains(&n) {
+                        held(&fx, &source, n);
+                    } else {
+                        goal(&fx, n);
+                    }
+                }
+                fx.play(tod_seed(), |_| finisher());
+                set_store_pause(&fx, paused);
+                for pass in expected {
+                    let claims = pass.0 == Claimed;
+                    assert_eq!(
+                        scan_pass(&mut fx, [&source]),
+                        pass,
+                        "{standing:?} of 5 held, paused {paused}: the pass ends at the page of the first pending task it reads"
+                    );
+                    if claims {
+                        let [.., last] = [(); 3].map(|()| fx.did());
+                        assert_eq!(last, PassKind::Ended(EndCause::Finished));
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn a_rest_that_ends_between_two_rounds_is_judged_by_the_reading_of_the_round_that_claims() {
             let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
             let (task, _) = standing(&fx, 0);
