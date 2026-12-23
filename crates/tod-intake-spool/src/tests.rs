@@ -12532,7 +12532,7 @@ fn a_first_open_refuses_a_long_log_whose_device_copy_ends_inside_the_third_piece
 }
 
 #[test]
-fn a_first_open_passes_a_long_log_and_writes_each_piece_of_whole_frames_back_once() {
+fn a_first_open_passes_a_log_of_four_pieces_and_reads_each_piece_and_writes_each_byte_once() {
     let mut case = case("kept-pieces");
     let (dir, _) = long_log(&mut case);
     let (before, length) = (files(&dir).1, log_length(&dir));
@@ -13852,7 +13852,7 @@ fn a_first_open_makes_no_positioned_call_at_the_end_of_the_admitted_frames() {
     assert_eq!(
         positioned(),
         pieces(length, 4_096),
-        "the step's positioned calls end with the write of the last piece"
+        "the step's positioned calls end with the write that ends at the admitted range's end"
     );
     drop(handle);
     case.remove();
@@ -13907,12 +13907,18 @@ fn four_writes(length: u64) -> Vec<(&'static str, u64, usize)> {
 }
 
 #[test]
-fn a_first_open_refuses_a_changed_page_byte_of_a_later_piece_and_writes_nothing() {
+fn a_first_open_refuses_a_changed_page_byte_of_a_later_piece_and_writes_back_the_blocks_ahead_of_it()
+ {
     let (case, dir, before, length, open) = changed_piece(SECOND, 0);
     let leg = "a page byte of the second piece changed";
-    assert_eq!(positioned(), four_reads(length), "{leg}: the step's calls");
+    assert_eq!(
+        positioned(),
+        [four_reads(length), vec![("write", 0, 983_040)]].concat(),
+        "{leg}: the step's calls"
+    );
     let found = std::fs::metadata(log_of(&dir)).and_then(|found| found.modified());
-    assert_eq!(found.ok(), Some(PAST), "{leg}: the log's time stands");
+    let moved = found.ok().map(|found| found != PAST);
+    assert_eq!(moved, Some(true), "{leg}: the log's time moved");
     refused_open(&dir, open, (&before.0, &before.1), &long_reads(3), leg);
     case.remove();
 }
@@ -14143,6 +14149,122 @@ fn a_log_that_ends_at_8_mib_is_judged_whole_and_one_of_a_frame_more_is_written_p
     assert_eq!(32 + 1_971 * FRAME, 8 << 20, "1,971 frames end at the bound");
     drop((descriptor, share));
     case.remove();
+}
+
+type Compared = (Result<(), OpenError>, u32, Vec<(&'static str, u64, usize)>);
+
+fn compared(name: &str, frame: usize, bytes: &[u8]) -> Compared {
+    let mut case = case(name);
+    let file = case.database(case.path().join("made.db"));
+    std::fs::write(&file, b"made").expect("write the made file");
+    let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
+    let count = u32::try_from((bytes.len() - 32) / frame).expect("a count");
+    let header = [made(count), made(count), vec![0; 40]].concat();
+    std::fs::write(&index, &header).expect("write the made index");
+    std::fs::write(&log, bytes).expect("write the made log");
+    let descriptor = File::options().read(true).write(true).open(&log);
+    let descriptor = descriptor.expect("open the made log");
+    let share = super::Share::take(&file).expect("a share of the made file");
+    let synced = std::cell::Cell::new(0);
+    let sync = |_: &File| {
+        synced.set(synced.get() + 1);
+        Ok(())
+    };
+    drop(positioned());
+    let answer = super::compare(Some(&share), &file, &descriptor, frame as u64, &sync);
+    let calls = positioned();
+    assert!(
+        std::fs::read(&log).expect("read the made log") == bytes,
+        "{name}: each byte written is the byte read at its offset"
+    );
+    drop((descriptor, share));
+    case.remove();
+    (answer, synced.get(), calls)
+}
+
+fn sound_log(frame: usize, frames: usize) -> Vec<u8> {
+    let mut log = vec![0; 32 + frames * frame];
+    log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+    let mut sum = summed(false, (0, 0), &log[..24]);
+    log[24..28].copy_from_slice(&sum.0.to_be_bytes());
+    log[28..32].copy_from_slice(&sum.1.to_be_bytes());
+    for (number, each) in (1_u32..).zip(log[32..].chunks_exact_mut(frame)) {
+        for word in each.as_chunks_mut::<4>().0 {
+            *word = number.to_be_bytes();
+        }
+        sum = summed(false, summed(false, sum, &each[..8]), &each[24..]);
+        each[8..16].fill(0);
+        each[16..20].copy_from_slice(&sum.0.to_be_bytes());
+        each[20..24].copy_from_slice(&sum.1.to_be_bytes());
+    }
+    log
+}
+
+fn reads_of(length: usize, frame: usize) -> Vec<(&'static str, u64, usize)> {
+    let mut calls = pieces(length as u64, frame as u64 - 24);
+    calls.retain(|call| call.0 == "read");
+    calls
+}
+
+#[test]
+fn a_refused_log_below_8_mib_is_written_back_as_read_in_whole_blocks_that_end_ahead_of_the_broken_frame()
+ {
+    const FRAME: usize = 4_096 + 24;
+    let live = sound_log(FRAME, 600);
+    let (broken, later) = (32 + 300 * FRAME, 32 + 500 * FRAME);
+    let mut legs = Vec::new();
+    for byte in [0, 8, 15, 16, 19, 20, 23, 24, FRAME - 1] {
+        let mut bytes = live.clone();
+        bytes[broken + byte] ^= 1;
+        bytes[later + 24] ^= 1;
+        let writes = vec![("write", 0, 1_048_576), ("write", 1_048_576, 131_072)];
+        legs.push((format!("mended-byte-{byte}"), FRAME, bytes, writes));
+    }
+    let mut early = live.clone();
+    early[32 + 15 * FRAME + 24] ^= 1;
+    legs.push(("mended-first-block".to_owned(), FRAME, early, vec![]));
+    let whole = vec![
+        ("write", 0, 1_048_576),
+        ("write", 1_048_576, 1_048_576),
+        ("write", 2_097_152, 327_680),
+    ];
+    legs.push(("mended-no-broken-frame".to_owned(), FRAME, live, whole));
+    let short = sound_log(FRAME, 15);
+    legs.push(("mended-61832-bytes".to_owned(), FRAME, short, vec![]));
+    let mut wide = sound_log(65_504, 3);
+    wide[65_536 + 24] ^= 1;
+    let bound = vec![("write", 0, 65_536)];
+    legs.push(("mended-at-a-bound".to_owned(), 65_504, wide, bound));
+    for (leg, frame, bytes, writes) in legs {
+        assert_eq!(
+            compared(&leg, frame, &bytes),
+            (
+                Err(REFUSAL),
+                0,
+                [reads_of(bytes.len(), frame), writes].concat()
+            ),
+            "{leg}: the refusal, with no sync, behind each read and then the writes"
+        );
+    }
+}
+
+#[test]
+fn a_failed_write_behind_a_refusal_ends_the_writes_and_the_answer_stays_the_refusal() {
+    const FRAME: usize = 4_096 + 24;
+    let mut bytes = sound_log(FRAME, 600);
+    bytes[32 + 300 * FRAME + 24] ^= 1;
+    for at in [0, 1_048_576] {
+        recorded::FAULT.set(Some(("write", at, 28)));
+        let answer = compared("failed-mend", FRAME, &bytes);
+        recorded::FAULT.set(None);
+        let ahead = (at > 0).then_some(("write", 0, 1_048_576));
+        let calls = [reads_of(bytes.len(), FRAME), ahead.into_iter().collect()].concat();
+        assert_eq!(
+            answer,
+            (Err(REFUSAL), 0, calls),
+            "the refusal behind a failed write at {at}, with no sync and the calls ahead of it"
+        );
+    }
 }
 
 type Profiled = Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;

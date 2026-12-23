@@ -9081,6 +9081,7 @@ mod directory_sync {
         struct ChangesAtASecondRead {
             bytes: Vec<u8>,
             fails: Option<(&'static str, u64)>,
+            accepts: Option<usize>,
             served: std::cell::Cell<u64>,
             rest: std::cell::Cell<bool>,
             calls: std::cell::RefCell<Vec<(&'static str, u64, usize)>>,
@@ -9111,8 +9112,10 @@ mod directory_sync {
                     return Err(std::io::Error::from_raw_os_error(5));
                 }
                 self.calls.borrow_mut().push(("write", at, bytes.len()));
-                self.written.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
+                let accepted = self.accepts.unwrap_or(bytes.len()).min(bytes.len());
+                let mut written = self.written.borrow_mut();
+                written.extend_from_slice(&bytes[..accepted]);
+                Ok(accepted)
             }
         }
 
@@ -9367,6 +9370,206 @@ mod directory_sync {
             }
             drop(store);
             remove(&dir);
+        }
+
+        const SALTS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+        fn sound_log(frame: usize, frames: usize) -> (Vec<u8>, [u32; 2]) {
+            let mut log = vec![0; 32 + frames * frame];
+            log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            log[16..24].copy_from_slice(&SALTS);
+            let mut sum = crate::checksum([0, 0], &log[..24], false);
+            log[24..28].copy_from_slice(&sum[0].to_be_bytes());
+            log[28..32].copy_from_slice(&sum[1].to_be_bytes());
+            for (number, each) in (1_u32..).zip(log[32..].chunks_exact_mut(frame)) {
+                for word in each.as_chunks_mut::<4>().0 {
+                    *word = number.to_be_bytes();
+                }
+                sum = crate::checksum(sum, &each[..8], false);
+                sum = crate::checksum(sum, &each[24..], false);
+                each[8..16].copy_from_slice(&SALTS);
+                each[16..20].copy_from_slice(&sum[0].to_be_bytes());
+                each[20..24].copy_from_slice(&sum[1].to_be_bytes());
+            }
+            (log, sum)
+        }
+
+        #[test]
+        fn a_refused_log_below_8_mib_is_written_back_as_read_in_whole_blocks_that_end_ahead_of_the_broken_frame()
+         {
+            const FRAME: usize = 4_096 + 24;
+            let (live, sum) = sound_log(FRAME, 600);
+            let (broken, later) = (32 + 300 * FRAME, 32 + 500 * FRAME);
+            let mut legs = Vec::new();
+            for byte in [0, 8, 15, 16, 19, 20, 23, 24, FRAME - 1] {
+                let mut bytes = live.clone();
+                bytes[broken + byte] ^= 1;
+                bytes[later + 24] ^= 1;
+                let writes = vec![("write", 0, 1_048_576), ("write", 1_048_576, 131_072)];
+                legs.push((
+                    format!("byte {byte} of frame 301"),
+                    FRAME,
+                    bytes,
+                    sum,
+                    writes,
+                ));
+            }
+            let mut early = live.clone();
+            early[32 + 15 * FRAME + 24] ^= 1;
+            let leg = "a frame that starts in the first block".to_owned();
+            legs.push((leg, FRAME, early, sum, vec![]));
+            let whole = vec![
+                ("write", 0, 1_048_576),
+                ("write", 1_048_576, 1_048_576),
+                ("write", 2_097_152, 327_680),
+            ];
+            let other = [sum[0] ^ 1, sum[1]];
+            legs.push(("no broken frame".to_owned(), FRAME, live, other, whole));
+            let (short, sum) = sound_log(FRAME, 15);
+            let other = [sum[0], sum[1] ^ 1];
+            legs.push((
+                "a log of 61,832 bytes".to_owned(),
+                FRAME,
+                short,
+                other,
+                vec![],
+            ));
+            let (mut wide, sum) = sound_log(65_504, 3);
+            wide[65_536 + 24] ^= 1;
+            let leg = "a frame that starts at a block's bound".to_owned();
+            legs.push((leg, 65_504, wide, sum, vec![("write", 0, 65_536)]));
+            for (leg, frame, bytes, sum, writes) in legs {
+                let (end, frame) = (bytes.len() as u64, frame as u64);
+                let written: usize = writes.iter().map(|write| write.2).sum();
+                let file = ChangesAtASecondRead {
+                    bytes: bytes.clone(),
+                    ..Default::default()
+                };
+                let answer = crate::write_prefix(&file, end, frame, &SALTS, sum);
+                assert_eq!(answer.ok(), Some(false), "{leg}: the refusal");
+                assert_eq!(
+                    file.calls.take(),
+                    [vec![("read", 0, 32)], piece_reads(end, frame), writes].concat(),
+                    "{leg}: each read, then the writes"
+                );
+                assert!(
+                    file.written.take() == bytes[..written],
+                    "{leg}: each byte written is the byte read at its offset"
+                );
+            }
+        }
+
+        #[test]
+        fn a_failed_write_behind_a_refusal_ends_the_writes_and_the_answer_stays_the_refusal() {
+            const FRAME: usize = 4_096 + 24;
+            let (mut bytes, sum) = sound_log(FRAME, 600);
+            bytes[32 + 300 * FRAME + 24] ^= 1;
+            let end = bytes.len() as u64;
+            let reads = [vec![("read", 0, 32)], piece_reads(end, FRAME as u64)].concat();
+            for (at, accepts, written) in [
+                (0, None, 0),
+                (524_288, Some(524_288), 524_288),
+                (1_048_576, None, 1_048_576),
+            ] {
+                let file = ChangesAtASecondRead {
+                    bytes: bytes.clone(),
+                    fails: Some(("write", at)),
+                    accepts,
+                    ..Default::default()
+                };
+                let answer = crate::write_prefix(&file, end, FRAME as u64, &SALTS, sum);
+                assert_eq!(
+                    answer.map_err(|error| error.raw_os_error()),
+                    Ok(false),
+                    "the answer behind a failed write at {at}"
+                );
+                let ahead = (at > 0).then_some(("write", 0, 1_048_576));
+                assert_eq!(
+                    file.calls.take(),
+                    [reads.clone(), ahead.into_iter().collect()].concat(),
+                    "the calls ahead of a failed write at {at}"
+                );
+                assert!(
+                    file.written.take() == bytes[..written],
+                    "the bytes written ahead of a failed write at {at}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_torn_header_or_other_salts_above_8_mib_are_refused_behind_the_headers_read_alone() {
+            const FRAME: usize = 4_096 + 24;
+            let (live, sum) = sound_log(FRAME, 2_040);
+            let end = live.len() as u64;
+            assert!(end > 8 << 20, "the log ends above 8 MiB: {end}");
+            for (leg, torn, salts, answer) in [
+                ("no change", None, SALTS, true),
+                ("a torn first word", Some(24), SALTS, false),
+                ("a torn second word", Some(31), SALTS, false),
+                ("other salts", None, [9; 8], false),
+            ] {
+                let mut bytes = live.clone();
+                if let Some(at) = torn {
+                    bytes[at] ^= 1;
+                }
+                let file = ChangesAtASecondRead {
+                    bytes,
+                    ..Default::default()
+                };
+                let wrote = crate::write_prefix(&file, end, FRAME as u64, &salts, sum);
+                assert_eq!(wrote.ok(), Some(answer), "{leg}: the answer");
+                let calls = if answer {
+                    each_piece_and_its_write_in_turn(end, FRAME as u64)
+                } else {
+                    vec![("read", 0, 32)]
+                };
+                assert_eq!(file.calls.take(), calls, "{leg}: the calls");
+                let written = if answer { &live[..] } else { &[] };
+                assert!(file.written.take() == written, "{leg}: the bytes written");
+            }
+        }
+
+        #[test]
+        fn a_write_below_8_mib_that_takes_a_part_goes_on_from_there_and_a_failed_retry_ends_the_step()
+         {
+            const FRAME: usize = 4_096 + 24;
+            let (live, sum) = sound_log(FRAME, 600);
+            let end = live.len() as u64;
+            let writes = [
+                ("write", 0, 1_048_576),
+                ("write", 524_288, 524_288),
+                ("write", 1_048_576, 1_048_576),
+                ("write", 1_572_864, 524_288),
+                ("write", 2_097_152, 374_880),
+            ];
+            for (fails, answer, made, written) in [
+                (None, Ok(true), 5, live.len()),
+                (Some(("write", 524_288)), Err(Some(5)), 1, 524_288),
+                (Some(("write", 1_572_864)), Err(Some(5)), 3, 1_572_864),
+            ] {
+                let file = ChangesAtASecondRead {
+                    bytes: live.clone(),
+                    fails,
+                    accepts: Some(524_288),
+                    ..Default::default()
+                };
+                let wrote = crate::write_prefix(&file, end, FRAME as u64, &SALTS, sum);
+                assert_eq!(
+                    wrote.map_err(|error| error.raw_os_error()),
+                    answer,
+                    "writes that take 524,288 bytes at most, of which {fails:?} fails"
+                );
+                let reads = [vec![("read", 0, 32)], piece_reads(end, FRAME as u64)].concat();
+                assert_eq!(
+                    file.calls.take(),
+                    [&reads[..], &writes[..made]].concat(),
+                    "each write goes on where the one ahead of it stopped; {fails:?} fails"
+                );
+                assert!(
+                    file.written.take() == live[..written],
+                    "the bytes accepted are the log's in their order; {fails:?} fails"
+                );
+            }
         }
 
         #[test]
@@ -10043,7 +10246,8 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_drop_behind_the_step_s_first_piece_is_refused_with_no_byte_written() {
+        fn a_drop_behind_the_step_s_first_piece_is_refused_with_the_blocks_ahead_of_the_break_written_back_as_read()
+         {
             let dir = closed_store("dropped-behind");
             let writer = writer(&dir);
             for draw in 2..=5 {
@@ -10071,13 +10275,13 @@ mod directory_sync {
             let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
             refused(&dir, call, &main);
             let moved = time.ok().map(|time| time != fixed());
-            assert_eq!(moved, Some(false), "the log's time stands");
+            assert_eq!(moved, Some(true), "the log's time moved");
             let started = stop.lock().expect("the count").take();
             match started.expect("the stop ran").zip(ended) {
                 Some((started, ended)) => assert_eq!(
                     ended.checked_sub(started),
-                    Some(0),
-                    "the step wrote no byte"
+                    Some(3_145_728),
+                    "the step wrote the whole blocks ahead of the first frame that the copy lacks"
                 ),
                 None => assert!(no_proc_io(), "a reading of the bytes written failed"),
             }

@@ -536,8 +536,9 @@ pub(crate) fn write_prefix(
     Ok(())
 }
 
-/// `lay_prefix` returns `Ok(false)` before writing to `log` if `sum` differs from `frame_cksum`. Each write starts at a
-/// multiple of `16 * BLOCK`, and only the last write can be shorter than that.
+/// If `sum == frame_cksum`, `lay_prefix` writes all of `kept` with `head[16..24]` and the running checksum in bytes 8 to
+/// 23 of each frame, and returns `Ok(true)` or a write error. Otherwise it writes the bytes it read in the whole
+/// blocks of `BLOCK` bytes below `sound`, stops at the first write that fails, and returns `Ok(false)`.
 pub(crate) fn lay_prefix(
     log: &impl FileExt,
     head: &[u8; 32],
@@ -552,23 +553,38 @@ pub(crate) fn lay_prefix(
     let mut kept = Vec::new();
     kept.try_reserve_exact(length)?;
     kept.extend_from_slice(head);
-    kept.resize(length, 0);
-    for (at, read) in (32..).step_by(piece).zip(kept[32..].chunks_mut(piece)) {
-        log.read_exact_at(read, at)?;
-        for each in read.chunks_exact_mut(frame) {
+    let (mut chains, mut sound, mut chained) = (true, 32, sum);
+    while kept.len() < length {
+        let at = kept.len();
+        kept.resize(length.min(at + piece), 0);
+        log.read_exact_at(&mut kept[at..], at as u64)?;
+        for each in kept[at..].chunks_exact(frame) {
             sum = checksum(big, checksum(big, sum, &each[..8]), &each[24..]);
-            each[8..16].copy_from_slice(&head[16..24]);
-            each[16..20].copy_from_slice(&sum.0.to_be_bytes());
-            each[20..24].copy_from_slice(&sum.1.to_be_bytes());
+            let (first, second) = (sum.0.to_be_bytes(), sum.1.to_be_bytes());
+            let stored = each[16..20] == first && each[20..24] == second;
+            chains &= stored && each[8..16] == head[16..24];
+            if chains {
+                (sound, chained) = (sound + frame, sum);
+            }
         }
     }
-    if sum != frame_cksum {
-        return Ok(false);
+    let passed = sum == frame_cksum;
+    if passed {
+        for each in kept[sound..].chunks_exact_mut(frame) {
+            chained = checksum(big, checksum(big, chained, &each[..8]), &each[24..]);
+            each[8..16].copy_from_slice(&head[16..24]);
+            each[16..20].copy_from_slice(&chained.0.to_be_bytes());
+            each[20..24].copy_from_slice(&chained.1.to_be_bytes());
+        }
+    } else {
+        kept.truncate(sound / BLOCK * BLOCK);
     }
-    for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
-        log.write_all_at(blocks, at)?;
+    let mut writes = (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK));
+    let written = writes.try_for_each(|(at, blocks)| log.write_all_at(blocks, at));
+    if passed {
+        written?;
     }
-    Ok(true)
+    Ok(passed)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

@@ -613,6 +613,7 @@ impl SqliteStore {
     /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, `Ok(None)` from `rewrite_prefix`, a final checksum that differs from `word(24)` and `word(28)`, or `Ok(false)` from `write_prefix` yields the same error. For `frames == 0` and `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// When `end <= SHORT` and `kept.try_reserve_exact(length)` fails in `lay_prefix`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG`, class `ErrorClass::Io` and code 0 before a write to the log.
+    /// When `end <= SHORT` and `sum != judged` in `lay_prefix`, `from_connection` returns `OpenError::setting(COMPARE)` even if `log.write_all_at` fails.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
     /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
@@ -1320,8 +1321,9 @@ fn write_prefix(
     Ok(rewrite_prefix(log, end, frame, salts)? == Some(judged))
 }
 
-/// If `sum != judged`, `lay_prefix` returns `Ok(false)` before calling `log.write_all_at`. Every write starts at a
-/// multiple of `BLOCK`, and every write but the last ends at one.
+/// If `sum == judged`, `lay_prefix` writes all of `kept` with `salts` and the running checksum in bytes 8 to 23 of each
+/// frame, and returns `Ok(true)` or the error of a write. Otherwise it writes the bytes it read in the whole blocks of
+/// `BLOCK` bytes below `sound`, stops at the first write that fails, and returns `Ok(false)`.
 fn lay_prefix(
     log: &impl FileExt,
     end: u64,
@@ -1342,23 +1344,37 @@ fn lay_prefix(
     let mut kept = Vec::new();
     kept.try_reserve_exact(length)?;
     kept.extend_from_slice(&header);
-    kept.resize(length, 0);
-    for (at, piece) in (32..).step_by(span).zip(kept[32..].chunks_mut(span)) {
-        log.read_exact_at(piece, at)?;
-        for each in piece.chunks_exact_mut(frame) {
+    let (mut chains, mut sound, mut chained) = (true, 32, sum);
+    while kept.len() < length {
+        let at = kept.len();
+        kept.resize(length.min(at + span), 0);
+        log.read_exact_at(&mut kept[at..], at as u64)?;
+        for each in kept[at..].chunks_exact(frame) {
             sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
-            each[8..16].copy_from_slice(salts);
-            each[16..20].copy_from_slice(&sum[0].to_be_bytes());
-            each[20..24].copy_from_slice(&sum[1].to_be_bytes());
+            let [first, second] = sum.map(u32::to_be_bytes);
+            chains &= each[8..16] == *salts && each[16..20] == first && each[20..24] == second;
+            if chains {
+                (sound, chained) = (sound + frame, sum);
+            }
         }
     }
-    if sum != judged {
-        return Ok(false);
+    let passed = sum == judged;
+    if passed {
+        for each in kept[sound..].chunks_exact_mut(frame) {
+            chained = checksum(checksum(chained, &each[..8], big), &each[24..], big);
+            each[8..16].copy_from_slice(salts);
+            each[16..20].copy_from_slice(&chained[0].to_be_bytes());
+            each[20..24].copy_from_slice(&chained[1].to_be_bytes());
+        }
+    } else {
+        kept.truncate(sound / BLOCK * BLOCK);
     }
-    for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
-        log.write_all_at(blocks, at)?;
+    let mut writes = (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK));
+    let written = writes.try_for_each(|(at, blocks)| log.write_all_at(blocks, at));
+    if passed {
+        written?;
     }
-    Ok(true)
+    Ok(passed)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

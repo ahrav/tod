@@ -604,6 +604,7 @@ impl IntakeSpool {
     /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The open returns the same error if the final checksum over the admitted frames differs from the index header's.
+    /// When `end <= SHORT` and that checksum differs, the open returns the same error even if a write of the log fails.
     /// When `end <= SHORT` and `kept.try_reserve_exact(length)` fails, the open returns `Failed` at "sync the spool's log"
     /// with code 0 before it writes to the log.
     /// The mode checks resolve entries by name, so the
@@ -1614,24 +1615,37 @@ fn compare(
         let reserved = kept.try_reserve_exact(length);
         reserved.map_err(|error| io(error.into()))?;
         kept.extend_from_slice(&header);
-        kept.resize(length, 0);
-        for (at, bytes) in (32..).step_by(most).zip(kept[32..].chunks_mut(most)) {
-            log.read_exact_at(bytes, at).map_err(&io)?;
-            for one in bytes.chunks_mut(size(frame)) {
+        let (mut chains, mut sound, mut chained) = (true, 32, sum);
+        while kept.len() < length {
+            let at = kept.len();
+            kept.resize(length.min(at + most), 0);
+            log.read_exact_at(&mut kept[at..], at as u64).map_err(&io)?;
+            for one in kept[at..].chunks(size(frame)) {
                 sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
-                one[8..16].copy_from_slice(&index[32..40]);
-                one[16..20].copy_from_slice(&sum.0.to_be_bytes());
-                one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+                let (first, second) = (sum.0.to_be_bytes(), sum.1.to_be_bytes());
+                let stored = one[16..20] == first && one[20..24] == second;
+                chains &= stored && one[8..16] == index[32..40];
+                if chains {
+                    (sound, chained) = (sound + one.len(), sum);
+                }
             }
         }
-        if sum != (word(24), word(28)) {
-            return Err(MISMATCH);
+        let passed = sum == (word(24), word(28));
+        if passed {
+            for one in kept[sound..].chunks_mut(size(frame)) {
+                chained = checksum(big, checksum(big, chained, &one[..8]), &one[24..]);
+                one[8..16].copy_from_slice(&index[32..40]);
+                one[16..20].copy_from_slice(&chained.0.to_be_bytes());
+                one[20..24].copy_from_slice(&chained.1.to_be_bytes());
+            }
+        } else {
+            kept.truncate(sound / BLOCK * BLOCK);
         }
-        for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
-            log.write_all_at(blocks, at).map_err(&io)?;
-        }
+        let mut writes = (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK));
+        let written = writes.try_for_each(|(at, blocks)| log.write_all_at(blocks, at));
         drop(kept);
-        return sync(log).map_err(&io);
+        passed.then_some(()).ok_or(MISMATCH)?;
+        return written.and_then(|()| sync(log)).map_err(&io);
     }
     log.write_all_at(&header, 0).map_err(&io)?;
     let (mut piece, each) = (vec![0; size(end - 32)], size(frame));

@@ -6967,6 +6967,187 @@ mod first_use {
             );
         }
 
+        fn sound_log(frame: usize, frames: usize) -> (Vec<u8>, (u32, u32)) {
+            let mut log = vec![0; 32 + frames * frame];
+            log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            log[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            let mut sum = crate::write::checksum(false, (0, 0), &log[..24]);
+            log[24..28].copy_from_slice(&sum.0.to_be_bytes());
+            log[28..32].copy_from_slice(&sum.1.to_be_bytes());
+            for (number, each) in (1_u32..).zip(log[32..].chunks_exact_mut(frame)) {
+                for word in each.as_chunks_mut::<4>().0 {
+                    *word = number.to_be_bytes();
+                }
+                sum = crate::write::checksum(false, sum, &each[..8]);
+                sum = crate::write::checksum(false, sum, &each[24..]);
+                each[8..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                each[16..20].copy_from_slice(&sum.0.to_be_bytes());
+                each[20..24].copy_from_slice(&sum.1.to_be_bytes());
+            }
+            (log, sum)
+        }
+
+        fn written_prefix(
+            file: &ChangesAtASecondRead,
+            frame: usize,
+            sum: (u32, u32),
+        ) -> Option<Option<(&'static str, i32)>> {
+            let head: [u8; 32] = file.bytes[..32].try_into().expect("a header of 32 bytes");
+            let (end, salts) = (file.bytes.len() as u64, &head[16..24]);
+            let answer =
+                crate::write::write_prefix(file, &head, end, frame, salts, sum, failed_call);
+            answer.err().map(step_and_code)
+        }
+
+        #[test]
+        fn a_refused_log_below_8_mib_is_written_back_as_read_in_whole_blocks_that_end_ahead_of_the_broken_frame()
+         {
+            const FRAME: usize = 4_096 + 24;
+            let (live, sum) = sound_log(FRAME, 600);
+            let (broken, later) = (32 + 300 * FRAME, 32 + 500 * FRAME);
+            let mut legs = Vec::new();
+            for byte in [0, 8, 15, 16, 19, 20, 23, 24, FRAME - 1] {
+                let mut bytes = live.clone();
+                bytes[broken + byte] ^= 1;
+                bytes[later + 24] ^= 1;
+                let writes = vec![("write", 0, 1_048_576), ("write", 1_048_576, 131_072)];
+                legs.push((
+                    format!("byte {byte} of frame 301"),
+                    FRAME,
+                    bytes,
+                    sum,
+                    writes,
+                ));
+            }
+            let mut early = live.clone();
+            early[32 + 15 * FRAME + 24] ^= 1;
+            let leg = "a frame that starts in the first block".to_owned();
+            legs.push((leg, FRAME, early, sum, vec![]));
+            let whole = vec![
+                ("write", 0, 1_048_576),
+                ("write", 1_048_576, 1_048_576),
+                ("write", 2_097_152, 327_680),
+            ];
+            let other = (sum.0 ^ 1, sum.1);
+            legs.push(("no broken frame".to_owned(), FRAME, live, other, whole));
+            let (short, sum) = sound_log(FRAME, 15);
+            let other = (sum.0, sum.1 ^ 1);
+            legs.push((
+                "a log of 61,832 bytes".to_owned(),
+                FRAME,
+                short,
+                other,
+                vec![],
+            ));
+            let (mut wide, sum) = sound_log(65_504, 3);
+            wide[65_536 + 24] ^= 1;
+            let leg = "a frame that starts at a block's bound".to_owned();
+            legs.push((leg, 65_504, wide, sum, vec![("write", 0, 65_536)]));
+            for (leg, frame, bytes, sum, writes) in legs {
+                let written: usize = writes.iter().map(|write| write.2).sum();
+                let file = ChangesAtASecondRead {
+                    bytes: bytes.clone(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    written_prefix(&file, frame, sum),
+                    Some(Some(COMPARISON)),
+                    "{leg}: the refusal"
+                );
+                assert_eq!(
+                    file.calls.take(),
+                    [piece_reads(bytes.len() as u64, frame as u64), writes].concat(),
+                    "{leg}: each read, then the writes"
+                );
+                assert!(
+                    file.written.take() == bytes[..written],
+                    "{leg}: each byte written is the byte read at its offset"
+                );
+            }
+        }
+
+        #[test]
+        fn a_refused_comparison_that_writes_blocks_back_tries_no_sync_and_leaves_the_logs_bytes() {
+            const FRAME: usize = 4_096 + 24;
+            let (mut bytes, sum) = sound_log(FRAME, 600);
+            bytes[32 + 300 * FRAME + 24] ^= 1;
+            let dir = fresh("a_refused_comparison_that_writes_blocks_back");
+            let path = dir.made_file(dir.join("log"));
+            fs::write(&path, &bytes).expect("write the made log");
+            let log = File::options().read(true).write(true).open(&path);
+            let log = log.expect("open the made log");
+            let past = std::time::UNIX_EPOCH;
+            log.set_modified(past).expect("set the log's time");
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&600_u32.to_ne_bytes());
+            index[24..28].copy_from_slice(&sum.0.to_ne_bytes());
+            index[28..32].copy_from_slice(&sum.1.to_ne_bytes());
+            index[32..40].copy_from_slice(&bytes[16..24]);
+            let own = crate::write::checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            let syncs = std::cell::Cell::new(0);
+            let sync = |_: &File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let answer = crate::write::compare(&log, Some(index), 4_096, &sync, failed_call);
+            let time = log.metadata().and_then(|found| found.modified());
+            assert_eq!(
+                (answer.err().map(step_and_code), syncs.get()),
+                (Some(Some(COMPARISON)), 0),
+                "the refusal, with no sync"
+            );
+            assert_eq!(
+                time.ok().map(|time| time != past),
+                Some(true),
+                "the log's time moved"
+            );
+            assert!(
+                fs::read(&path).expect("read the made log") == bytes,
+                "the log keeps its bytes"
+            );
+            drop(log);
+            dir.finish();
+        }
+
+        #[test]
+        fn a_failed_write_behind_a_refusal_ends_the_writes_and_the_answer_stays_the_refusal() {
+            const FRAME: usize = 4_096 + 24;
+            let (mut bytes, sum) = sound_log(FRAME, 600);
+            bytes[32 + 300 * FRAME + 24] ^= 1;
+            let reads = piece_reads(bytes.len() as u64, FRAME as u64);
+            for (at, accepts, written) in [
+                (0, None, 0),
+                (524_288, Some(524_288), 524_288),
+                (1_048_576, None, 1_048_576),
+            ] {
+                let file = ChangesAtASecondRead {
+                    bytes: bytes.clone(),
+                    fails: Some(("write", at)),
+                    accepts,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    written_prefix(&file, FRAME, sum),
+                    Some(Some(COMPARISON)),
+                    "the answer behind a failed write at {at}"
+                );
+                let ahead = (at > 0).then_some(("write", 0, 1_048_576));
+                assert_eq!(
+                    file.calls.take(),
+                    [reads.clone(), ahead.into_iter().collect()].concat(),
+                    "the calls ahead of a failed write at {at}"
+                );
+                assert!(
+                    file.written.take() == bytes[..written],
+                    "the bytes written ahead of a failed write at {at}"
+                );
+            }
+        }
+
         #[test]
         fn a_log_that_ends_at_8_mib_is_judged_whole_and_one_of_a_frame_more_is_written_piece_by_piece()
          {
