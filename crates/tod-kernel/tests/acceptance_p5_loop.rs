@@ -95,6 +95,7 @@ impl Fixture {
             gets: AtomicUsize::new(0),
             pending_of_calls: AtomicUsize::new(0),
             pending_record_reads: AtomicUsize::new(0),
+            wait_index_reads: AtomicUsize::new(0),
         });
         let own = rig.ports.worker();
         let at = START.checked_add_signed(skew).unwrap();
@@ -415,6 +416,7 @@ struct Clocked {
     gets: AtomicUsize,
     pending_of_calls: AtomicUsize,
     pending_record_reads: AtomicUsize,
+    wait_index_reads: AtomicUsize,
 }
 
 impl RecordStore for Clocked {
@@ -490,6 +492,7 @@ impl RecordStore for Clocked {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        self.wait_index_reads.fetch_add(1, Ordering::Relaxed);
         self.inner
             .pending_events_by_correlation(correlation, after, limit)
     }
@@ -500,6 +503,7 @@ impl RecordStore for Clocked {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        self.wait_index_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.open_waits_of_task(task, after, limit)
     }
 
@@ -7816,7 +7820,24 @@ mod acceptance {
             let pages = store.page_reads().len() + store.due_read_indexes().len();
             let summaries = fx.clocked.summary_reads.load(Ordering::Relaxed);
             let clock = store.clock_reads();
-            [clock, clock + rows + pages + summaries]
+            let waits = fx.clocked.wait_index_reads.load(Ordering::Relaxed);
+            [clock, clock + rows + pages + summaries + waits]
+        }
+
+        #[test]
+        fn store_calls_counts_completion_and_open_wait_listings() {
+            let fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            let (task, _) = goal(&fx, 0);
+            let id = fx.rig.correlation();
+            let before = store_calls(&fx)[1];
+            fx.clocked
+                .pending_events_by_correlation(id, None, PageLimit::MAX)
+                .unwrap();
+            let after = store_calls(&fx)[1];
+            fx.clocked
+                .open_waits_of_task(task, None, PageLimit::MAX)
+                .unwrap();
+            assert_eq!((after - before, store_calls(&fx)[1] - after), (1, 1));
         }
 
         fn leased_goal(fx: &Fixture, n: u64, lease: impl Fn(&mut Task)) -> TaskId {
