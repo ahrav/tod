@@ -7774,6 +7774,43 @@ mod acceptance {
         }
 
         #[test]
+        fn a_later_round_s_take_ends_its_read_on_at_a_pending_task_s_goal_event() {
+            let mut fx = Fixture::new(limits(200, LONG, 31), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..62 {
+                if n % 31 > 0 {
+                    held(&fx, &source, n);
+                    continue;
+                }
+                fx.rig.ports.clock().set(Timestamp::from_millis(START + n));
+                let lease = fx.rig.leased_task(&format!("parked-{n}"));
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                settle(&fx, &format!("done-{n}"), awaited);
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 62));
+            for n in 0..31 {
+                push_unmatched(&fx, n);
+            }
+            let stored = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Event).unwrap().len();
+            let events = stored(&fx);
+            let first = scan_pass(&mut fx, [&source]);
+            assert_eq!(
+                (first, stored(&fx) - events),
+                ((PassKind::Idle, [2], true), 31),
+                "two rounds store 30 arrivals and one, and each round's take ends at its page of a pending task's goal event and 30 held ones"
+            );
+            assert_eq!(
+                scan_pass(&mut fx, [&source]),
+                (PassKind::Idle, [1], false),
+                "the next pass lists the page of the 31 arrivals"
+            );
+        }
+
+        #[test]
         fn a_rest_that_ends_between_two_rounds_is_judged_by_the_reading_of_the_round_that_claims() {
             let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
             let (task, _) = standing(&fx, 0);

@@ -113,6 +113,9 @@ By count, on this code over the in-memory adapters at a page of 64, in a scratch
 | 10,000 | 157 | 3 | 4,173, 4,170 and 1,847 | 3 | 0 |
 | 5,000 | 79 | 2 | 4,173 and 929 | 2 | 0 |
 
+An outside measurement of 23 December on this draft's production code read the rows of entry 472 at 512 and 768 standing
+tasks as on this ticket's base, one run a row.
+
 ## The limits
 
 **The pass grows.** Beside 10,000 held events a lap is three passes of up to 64 listings and 4,096 reads of a task's row
@@ -135,8 +138,8 @@ times that were read of all three. `take_in` reads on past such pages, as item 4
 and reads `Running`, so end (g) does not see it. The source known here is a runner whose submits fail for a while: each
 wake ends with no step and leaves its task under this worker's lease. Once 4,000 such leases have run out, a pass that
 claims one makes 4,076 to 4,080 calls by the same count, 63 of them listings, where it made 143 to 146. An outside
-measurement of 23 December on this change's draft read 4,081 where this ticket's base makes 144. Each claim takes one task
-out of that state. No time of it stands here.
+measurement of 23 December on this draft's production code read 4,081 record store calls for such a pass where this
+ticket's base makes 144. Each claim takes one task out of that state. No time of it stands here.
 
 **Other starts end their two walks apart.** Under answer (c) of entry 472 the claim walk and the scan can end their laps in
 different passes, and the loop then steps 65 passes in a row with no wait. Which counts of standing tasks stand in that
@@ -481,6 +484,10 @@ are its pending pages by source.
 - N11, `a_take_in_beside_a_held_run_reads_on_past_pending_tasks_goal_events_to_the_completion`, at a page of one: a worker
   holds a run, and behind the goal events of the run's task and of 65 `Pending` tasks stand those of a waiting task and its
   completion. The run's next two take-ins list 64 and four pages, and the second settles the wait.
+- N12, `a_later_round_s_take_ends_its_read_on_at_a_pending_task_s_goal_event`, at a page of 31: two pages hold the goal
+  event of a task that parked and was settled and 30 held events each, and 31 arrivals wait at the source. The pass stores
+  30 arrivals and then one, so its second round takes again. It lists two pages, one a round, ends `Idle` and reads
+  mid-way, and the next pass lists the arrivals' page.
 
 The ticket numbers the first seven so, and no N5 stands among them. N9 came with end (g), by the lead's ruling. N10 and N11
 came with review round 1, as did the unit case `a_deferred_row_counts_for_a_wait_exactly_where_completes_accepts_its_event`
@@ -489,6 +496,10 @@ landed cases of `crates/tod-kernel/tests/worker_inbox.rs` hold two more rules wi
 `a_deferred_id_is_offered_the_completion_its_search_finds`
 and `an_unread_event_of_another_task_withholds_no_timeout` the bind ahead of an offer, and
 `a_page_outside_the_ports_contract_binds_nothing_and_keeps_the_cursor` the page's check.
+
+N12 came with the mutation run. `cargo mutants` over the changed lines of `inbox.rs` left none of its 49 mutants that
+compile alive, and of 21 hand plants one passed every case: end (g) held in a pass's first round alone. N12 is red under
+it, with three listings where it expects two. The pull request's description holds the runs.
 
 ## What waits
 
