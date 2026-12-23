@@ -15588,7 +15588,8 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         let no_tail = std::env::var_os("TOD_LIVES_NO_TAIL").is_some();
         let one_left = std::env::var_os("TOD_LIVES_ONE_LEFT").is_some_and(|life| life == tag);
         if one_left && !ids.is_empty() {
-            let main = data(root).join("records/store.db");
+            let aimed = aimed_store();
+            let main = data(root).join(aimed_main(&data(root)));
             let (mut met, from) = (None, Instant::now());
             let limit = Duration::from_secs(knob("TOD_LIVES_ONE_LEFT_LIMIT_S", 240));
             for nth in 0..60_000_usize {
@@ -15597,14 +15598,23 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
                     met = (pair.tail_frames == 1).then(|| pair.line());
                     break;
                 }
-                let answered = side.call(&post("/v1/intake", &event(&ids[nth % ids.len()])));
-                repeated += u64::from(matches!(answered, Ok((202, _))));
+                let id = if aimed == "blobs" {
+                    format!("{tag}-aim-{nth}")
+                } else {
+                    ids[nth % ids.len()].clone()
+                };
+                let answered = side.call(&post("/v1/intake", &event(&id)));
+                let good = matches!(answered, Ok((202, _)));
+                repeated += u64::from(good);
+                if good && aimed == "blobs" {
+                    ids.push(id);
+                }
                 let taken_in = before + count + repeated;
                 let _ = comes_inside(Duration::from_secs(10), || rests_at(taken_in));
             }
             println!(
-                "{label}: a: the life {tag}: repeats went on to {repeated}, {} ms, until the record \
-                 store's log held one left-over frame: {met:?}",
+                "{label}: a: the life {tag}: posts went on to {repeated}, {} ms, until the log of {aimed} \
+                 held one left-over frame: {met:?}",
                 from.elapsed().as_millis()
             );
         }
@@ -15791,6 +15801,10 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             format!("the record store's main file as the root stands beside the logs of {name}");
         rows.push((what, vec![whole(name), over(&r, "records")]));
     }
+    for store in ["blobs", "spool"] {
+        let what = format!("the main file of {store} as the root stands beside the logs of copy-2");
+        rows.push((what, vec![whole("copy-2"), over(&r, store)]));
+    }
     let only: Option<Vec<usize>> = std::env::var("TOD_LIVES_ROW")
         .ok()
         .map(|rows| rows.split(',').filter_map(|row| row.parse().ok()).collect());
@@ -15827,9 +15841,10 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             );
         }
         if std::env::var_os("TOD_LIVES_DROP_INDEX").is_some() {
-            let index = data(root).join("records/store.db-shm");
+            let name = aimed_main(&data(root));
+            let index = data(root).join(format!("{name}-shm"));
             println!(
-                "{label}: row {nth}: the record store's index file removed behind the laying: {:?}",
+                "{label}: row {nth}: the index file of {name} removed behind the laying: {:?}",
                 fs::remove_file(&index).is_ok()
             );
         }
@@ -15970,6 +15985,17 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
     }
     case.finish();
     held.finish();
+}
+
+fn aimed_store() -> String {
+    std::env::var("TOD_LIVES_ONE_LEFT_STORE").unwrap_or_else(|_| "records".to_owned())
+}
+
+fn aimed_main(data: &Path) -> String {
+    let aimed = aimed_store();
+    let mut names = pairs_under(data).into_iter().map(|pair| pair.name);
+    let named = names.find(|name| name.starts_with(aimed.as_str()));
+    named.unwrap_or_else(|| "records/store.db".to_owned())
 }
 
 fn big_arrival(id: &str, body: usize) -> tod_core::ports::intake::Arrival {
