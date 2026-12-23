@@ -6,7 +6,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
-use super::{TakeIn, WALK_PERIOD_MS, Worker};
+use super::{READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
 use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
@@ -46,11 +46,19 @@ impl Worker {
         consumed
     }
 
-    pub(super) fn take(&mut self, ahead: Ahead, done: &mut TakeIn) {
+    /// `take` skips each event with no `correlation_id` whose task is in `resting_set`. When it skips every row of a page and
+    /// the source's `scan` stays set, `take` reads the source's next page only if `pages < READ_ON_PAGES`. `take` returns
+    /// `false` when a pending page read fails or its page fails `in_contract`.
+    pub(super) fn take(&mut self, ahead: Ahead, done: &mut TakeIn) -> bool {
         let page = self.limits.page;
         let mut deferred = Vec::new();
-        for (source, scan) in &mut self.sources {
-            if ahead == Ahead::Intake {
+        let known = |row: &Versioned| {
+            matches!(row.record(), Record::Event(event) if event.correlation_id.is_none()
+                && event.task.is_some_and(|task| self.resting_set.contains_key(&task)))
+        };
+        let (mut at, mut pages, mut all_read) = (0, 0, true);
+        while let Some((source, scan)) = self.sources.get_mut(at) {
+            if ahead == Ahead::Intake && pages == 0 {
                 let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
                 let _ = self.kernel.intake_into(source, page.get(), &mut intake);
                 done.stored += intake.stored.len();
@@ -68,7 +76,10 @@ impl Worker {
             let listed = |row: &Record| index_entries(row).contains(&entry).then(|| row.key());
             let rows = match store.records_with(&entry, after, page) {
                 Ok(rows) if in_contract(&rows, after, page, listed) => rows,
-                _ => continue,
+                _ => {
+                    (at, pages, all_read) = (at + 1, 0, false);
+                    continue;
+                }
             };
             *scan = match rows.last() {
                 Some(last) if rows.len() == page.get() && left.is_none_or(|left| left > 1) => {
@@ -76,7 +87,12 @@ impl Worker {
                 }
                 _ => None,
             };
-            for row in rows {
+            pages += 1;
+            if scan.is_some() && pages < READ_ON_PAGES && rows.iter().all(known) {
+                continue;
+            }
+            (at, pages) = (at + 1, 0);
+            for row in rows.into_iter().filter(|row| !known(row)) {
                 if let Record::Event(event) = row.into_record()
                     && take_event(&self.kernel, &event, done).is_some()
                 {
@@ -93,6 +109,7 @@ impl Worker {
             let _ = self.walk_open_calls(&deferred, done);
         }
         self.lost.clone_from(&done.lost);
+        all_read
     }
 
     /// Returns the `lost` list of the last take-in and leaves the worker's list empty.

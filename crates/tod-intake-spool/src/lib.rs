@@ -143,10 +143,12 @@ impl Kept for Connection {}
 /// handle and begins waiting for the engine's lock. Use a separate handle per producer thread to avoid waiting
 /// for the handle.
 /// On drop, a handle claims `entry.gate` when `entry.owned()` is true, `entry.closing` equals `entry.shares`,
-/// `entry.faulted` is false and `entry.gate` is `None`, and then runs `checkpoint` with `truncate_sql`,
-/// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes. Where `checkpoint` answers
-/// `Ok(Checkpoint::Complete)`, `IntakeSpool::drop` opens the log by path and calls `sync_all`; either failure
-/// sets `entry.faulted` where `entry.lowered` is set.
+/// `entry.faulted` is false and `entry.gate` is `None`, and then calls `run_checkpoint` with `truncate_sql`,
+/// `PRAGMA main.wal_checkpoint(TRUNCATE)`, before its connection closes. When `run_checkpoint` returns
+/// `Checkpoint::Complete` beside either result of restoring the busy timeout, `IntakeSpool::drop` opens the log
+/// by path and calls `log_sync` on the opened file while holding `entry.gate`. `admit_as` sets `log_sync` to
+/// `File::sync_all`. A failed open or a failed `log_sync` sets `entry.faulted` where `entry.lowered` is set. The
+/// `_gate` guard releases `entry.gate` when `IntakeSpool::drop` returns, before the connection closes.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
@@ -168,6 +170,8 @@ pub struct IntakeSpool {
     threshold_sql: &'static str,
     truncate_sql: &'static str,
     commit_sql: &'static str,
+    // Unit tests replace the `log_sync` that `admit_as` sets with their own sync functions.
+    log_sync: fn(&File) -> std::io::Result<()>,
 }
 
 struct LiveConnection {
@@ -327,12 +331,17 @@ impl Drop for IntakeSpool {
         }
         // `_gate` releases the gate when this function returns, before the fields drop and the connection closes.
         let _gate = Gate(Some(file));
-        let answer = checkpoint(connection, self.truncate_sql, false);
-        if let Ok(Checkpoint::Complete) = answer
-            && let Err(_) = File::open(sidecar(&self.path, "-wal")).and_then(|log| log.sync_all())
+        let ran = run_checkpoint(connection, self.truncate_sql, false);
+        // On `Checkpoint::Complete`, `IntakeSpool::drop` attempts to sync the log even if restoring the busy
+        // timeout fails.
+        if let Ok((Checkpoint::Complete, _)) = ran
+            && let Err(_) =
+                File::open(sidecar(&self.path, "-wal")).and_then(|log| (self.log_sync)(&log))
         {
             connection.file(|entry| entry.faulted = entry.faulted || entry.lowered);
         }
+        let answer =
+            ran.and_then(|(statement, restored)| checkpoint_answer(statement, restored, false));
         if let Ok(Checkpoint::Failed(error)) | Err(error) = answer {
             connection.file(|entry| entry.meets(&error));
         }
@@ -912,6 +921,7 @@ impl IntakeSpool {
             threshold_sql: "PRAGMA main.wal_checkpoint(FULL)",
             truncate_sql: "PRAGMA main.wal_checkpoint(TRUNCATE)",
             commit_sql: "COMMIT",
+            log_sync: File::sync_all,
         })
     }
 
@@ -1447,6 +1457,19 @@ fn checkpoint(
     sql: &str,
     patient: bool,
 ) -> rusqlite::Result<Checkpoint> {
+    let (statement, restored) = run_checkpoint(connection, sql, patient)?;
+    checkpoint_answer(statement, restored, patient)
+}
+
+/// `run_checkpoint` returns an outer `Err` when the first `timeout` call fails, before it runs `sql`. Otherwise it
+/// returns the checkpoint's outcome beside the result of restoring and rereading the busy timeout.
+/// If `busy_handler` fails, `run_checkpoint` records `Checkpoint::Held` and proceeds directly to restoring the
+/// busy timeout.
+fn run_checkpoint(
+    connection: &mut Connection,
+    sql: &str,
+    patient: bool,
+) -> rusqlite::Result<(Checkpoint, rusqlite::Result<Duration>)> {
     let wait = timeout(connection)?;
     let interrupt = connection.get_interrupt_handle();
     let started = std::time::Instant::now();
@@ -1470,6 +1493,17 @@ fn checkpoint(
     let restored = connection
         .busy_timeout(wait)
         .and_then(|()| timeout(connection));
+    Ok((answer, restored))
+}
+
+/// A checkpoint failure takes precedence over a restoration error, and a restoration error takes precedence over
+/// `Checkpoint::Complete` and `Checkpoint::Held`. Where both fail, `patient == true` yields
+/// `Ok(Checkpoint::Failed(error))`; `patient == false` yields `Err(error)`.
+fn checkpoint_answer(
+    answer: Checkpoint,
+    restored: rusqlite::Result<Duration>,
+    patient: bool,
+) -> rusqlite::Result<Checkpoint> {
     match (answer, restored) {
         (failed @ Checkpoint::Failed(_), Err(_)) if patient => Ok(failed),
         (Checkpoint::Failed(error), Err(_)) => Err(error),

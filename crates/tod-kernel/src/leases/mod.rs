@@ -41,7 +41,7 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
 /// A task with `grants_since_step >= RESTART_BOUND` rests through the deadline
 /// `lease_expires_at + rest_ms(grants_since_step)`. If `lease_expires_at` is `None` or the sum exceeds `u64::MAX`,
 /// the task rests for every `now`.
-fn resting(task: &Task, now: Timestamp) -> bool {
+pub(crate) fn resting(task: &Task, now: Timestamp) -> bool {
     if task.grants_since_step < RESTART_BOUND {
         return false;
     }

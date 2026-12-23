@@ -147,7 +147,11 @@ pub fn cases() -> Vec<Case> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::plan_tasks::RowPlan;
+    use crate::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE};
 
     #[test]
     fn each_worker_case_steps_its_worker_at_its_own_page() {
@@ -167,5 +171,29 @@ mod tests {
             assert!((0..8).all(|seed| equals(seed, own)), "{name}: its page");
             assert!(!(0..8).all(|seed| equals(seed, other)), "{name}: a control");
         }
+    }
+
+    #[test]
+    fn the_bound_case_runs_a_plan_of_mixed_rows_on_two_to_three_slots_with_a_cancel_set_of_one() {
+        let cases = cases();
+        let case = cases.iter().find(|case| case.name == I6_BOUND);
+        let case = case.expect("the case is listed");
+        assert_eq!(I6_BOUND_SHAPE.profile, I6_CRASH_SHAPE.profile);
+        let (mut slots, mut kinds) = (BTreeSet::new(), BTreeSet::new());
+        for seed in 0..64 {
+            let plan = TaskPlan::new(&I6_BOUND_SHAPE, I6_BOUND, seed);
+            let cancelled = plan.tasks.iter().filter(|task| task.cancelled).count();
+            assert_eq!(cancelled, 1, "seed {seed}");
+            slots.insert(plan.slots);
+            let rows = plan.tasks.iter().flat_map(|task| &task.rows);
+            kinds.extend(rows.map(|row| matches!(row, RowPlan::Wait(_))));
+            let report = (case.run)(seed, Oracle::Off);
+            let records = report.trace.records().iter();
+            let plans = records.filter(|d| (KIND_PLAN..=KIND_PLAN_DEADLINE).contains(&d.kind));
+            let recorded: Vec<(u16, u64)> = plans.map(|d| (d.kind, d.value)).collect();
+            assert_eq!(recorded, plan.decisions(), "seed {seed}");
+        }
+        assert_eq!(slots.into_iter().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [false, true]);
     }
 }
