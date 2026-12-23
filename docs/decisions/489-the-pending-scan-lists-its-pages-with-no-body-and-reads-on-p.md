@@ -21,11 +21,12 @@ worker's live lease.
    that read `Pending` in that source at the listing, with neither its body nor its version. `take` refuses a page with
    more rows than its limit, or with an id that does not rise strictly above the cursor and above the row ahead of it.
    The source's scan then ends for the call and keeps its cursor, as behind a failed read. That each row is a pending
-   event of the source is the port's own answer.
+    event of the source is the port's own answer. A take offers the listed correlation id: intake copies it from the
+    arrival when it creates the event, and every kernel verb preserves it.
 2. *A taken row is read ahead of each write.* A listed row decides three things with no read of its event: that the scan
    passes it by; that a goal event stays as it is, where the task that the row names does not read `Cancelled` and well
-   formed; and what the deferred list below holds back. The record that a later read answers is what the take binds, offers
-   or retires.
+    formed; and what the deferred list below holds back. Binding and retirement use the event record read at that step;
+    settlement checks the event against the wait named by the listed correlation id.
    - *A goal event of a task* goes to `retire` with its listed task. Each attempt reads the task's row first and goes on
      only where it reads `Cancelled` and well formed, so beside any other task no event is read. It then reads the event,
      and it ends with no commit unless the event reads `Pending`, names that task and carries no correlation id. The
