@@ -15,6 +15,9 @@ mod row_read;
 #[path = "operator_pace/failed_commit.rs"]
 mod failed_commit;
 
+#[path = "operator_pace/first_use.rs"]
+mod first_use;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15544,7 +15547,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     let scratch = beside.join(format!("cuts-{}", std::process::id()));
                     let main = data(root).join(&pair.name);
                     for (state, answer) in cuts_of(&main, &scratch, cuts, cut_in_place, &mut draw) {
-                        let silent = answer == "Some(None)";
+                        let silent = answer == "None";
                         if !silent && !state.contains("other bytes") && cut_spoke.len() < 40 {
                             cut_spoke.push(format!("stop {nth} {kind} {store}: {state}: {answer}"));
                         }
