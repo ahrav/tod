@@ -14955,7 +14955,11 @@ fn cuts_of(
     for (number, base) in &bases {
         let last = tail[ahead..through].iter().filter(|one| one.0 == *number);
         let valid = order.iter().filter(|one| one.0 == *number);
-        let later = last.map(|one| one.1).chain(valid.map(|one| one.1));
+        let valid: Vec<usize> = valid.map(|one| one.1).collect();
+        if valid.is_empty() {
+            continue;
+        }
+        let later = last.map(|one| one.1).chain(valid);
         candidates.push((*number, *base, later.collect(), "tail"));
     }
     let copied = plain.copied.unwrap_or(0);
