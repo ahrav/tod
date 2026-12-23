@@ -722,6 +722,64 @@ fn a_pass_in_the_last_half_of_its_lease_s_term_owes_a_renewal() {
         let counts = [(witness::RENEWAL_OWED, owed), (witness::RENEWAL_SPARED, 0)];
         ends(&passed_behind(ms, 0, renews), &row, rule, &counts);
     }
+    let report = judged(|stage| {
+        let (_, lease) = stage.claim();
+        stage.tick(15_000);
+        stage.pass(Some(&lease), &[], |_| stage.fail_a_call());
+        stage.pass(Some(&lease), &[], |_| ());
+    });
+    let counts = [(witness::RENEWAL_OWED, 1), (witness::RENEWAL_SPARED, 0)];
+    let row = "a faulted pass, then one that renews nothing";
+    ends(&report, &row, Some("renewal.late"), &counts);
+}
+
+#[test]
+fn a_worker_that_holds_a_run_meets_the_renewal_and_take_in_rules_at_each_half_second() {
+    let report = judged(|stage| {
+        let page = PageLimit::new(1).expect("a page of one row");
+        let limits = RunLimits::new(u32::MAX, u64::MAX, page);
+        stage.ctx.hire(InMemoryRunner::default(), source(0), limits);
+        let mut lease = None;
+        for did in [PassKind::Claimed, PassKind::Started] {
+            let pass = stage.ctx.pass(lease, &[]).expect("the slot's worker");
+            assert_eq!(pass.did, did);
+            let bound = stage.run.world.pending_events(&source(0));
+            let task = bound[0].task.and_then(|task| stage.run.world.task(task));
+            lease = task.map(|task| (task.id, task.fencing_token));
+        }
+        for nth in 1..=32 {
+            stage.tick(500);
+            let pass = stage.ctx.pass(lease, &[]).expect("the slot's worker");
+            assert_eq!(pass.did, PassKind::Quiet, "pass {nth}");
+        }
+    });
+    let counts = [
+        (witness::RENEWAL_OWED, 0),
+        (witness::RENEWAL_SPARED, 27),
+        (witness::TAKE_IN_OWED, 15),
+    ];
+    ends(&report, &"32 passes of a held run", None, &counts);
+}
+
+#[test]
+fn a_fault_under_one_token_of_a_task_excuses_no_early_renewal_under_its_next() {
+    let report = judged(|stage| {
+        let parked = stage.park(0);
+        stage.tick(1);
+        stage.wake(0);
+        let lease = stage.kernel.claim(parked.0).expect("a second claim");
+        stage.tick(1);
+        stage.ctx.marked(Some(parked), &[], || {
+            stage.fail_a_call();
+            answers(PassKind::Quiet)
+        });
+        stage.pass(Some(&lease), &[], |kernel| {
+            kernel.renew(&lease).expect("a renewal");
+        });
+    });
+    let counts = [(witness::RENEWAL_SPARED, 1)];
+    let row = "a fault under the parked token, then a renewal under the next";
+    ends(&report, &row, Some("renewal.early"), &counts);
 }
 
 #[test]
@@ -902,7 +960,7 @@ fn an_end_mark_that_breaks_several_rules_keeps_the_first_of_them() {
 
 #[test]
 fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
-    use Act::{Answer, Bind, Fail, FailUnread, Hire, Outside, Read, Rest, Store};
+    use Act::{Answer, Bind, Fail, FailUnread, Finish, Hire, Outside, Read, Rest, Store};
     #[derive(Debug)]
     enum Act {
         Read,
@@ -914,9 +972,10 @@ fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
         Outside,
         Hire,
         Answer,
+        Finish,
     }
     const LATE: Option<&str> = Some("bind.late");
-    let rows: [(usize, usize, &[Act], _, u64); 14] = [
+    let rows: [(usize, usize, &[Act], _, u64); 17] = [
         (1, 1, &[Read, Read], LATE, 2),
         (1, 1, &[Read, Bind], None, 2),
         (1, 1, &[Read, Fail, Read, Bind], None, 3),
@@ -931,6 +990,9 @@ fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
         (1, 1, &[Bind, Answer, Read, Read, Read, Read], None, 1),
         (1, 1, &[Store, Read, Read, Read], None, 3),
         (1, 1, &[Read, FailUnread, Read], None, 2),
+        (1, 1, &[Read, Answer, Read, Read, Read, Read, Read], LATE, 6),
+        (1, 1, &[Read, Store, Finish, Read, Read], LATE, 3),
+        (2, 1, &[Read, Finish, Fail, Read, Read], None, 3),
     ];
     for (events, page, acts, rule, owed) in rows {
         let report = judged(move |stage| {
@@ -959,6 +1021,15 @@ fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
                         stage.take_in();
                     }
                     Hire => stage.scans(page),
+                    Finish => {
+                        let task = stage.kernel.bind(event).expect("a bind");
+                        let lease = stage.kernel.claim(task.expect("a new task"));
+                        let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+                        assert_eq!(
+                            stage.kernel.commit_step(&lease.expect("a claim"), step),
+                            Ok(())
+                        );
+                    }
                 }
             }
         });
@@ -1025,7 +1096,7 @@ fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
 
 #[test]
 fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
-    use Act::{Blind, End, Fail, FailThenTick, Hire, Quiet, Read, Start, Tick};
+    use Act::{Blind, End, Fail, FailThenTick, Hire, Quiet, Read, Renew, Start, Tick};
     #[derive(Debug)]
     enum Act {
         Read,
@@ -1037,9 +1108,11 @@ fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
         Blind,
         Hire,
         Tick(u64),
+        Renew,
     }
     const LATE: Option<&str> = Some("take_in.late");
-    let rows: [(&[Act], _, u64); 9] = [
+    let rows: [(&[Act], _, u64); 10] = [
+        (&[Read, Start, Tick(1_000), Renew, Quiet], LATE, 1),
         (&[Read, Start, Tick(1_000), Quiet], LATE, 1),
         (&[Read, Start, Hire, Read, Tick(1_000), Quiet], None, 0),
         (&[Read, Hire, Start, Tick(1_000), Quiet], None, 0),
@@ -1087,6 +1160,15 @@ fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
                         stage.ctx.marked(lease, &[], || answers(PassKind::Quiet));
                     }
                     Hire => stage.scans(1),
+                    Renew => {
+                        stage.ctx.marked(lease, &[], || {
+                            stage.ctx.store().now().expect("a clock read");
+                            WorkerPass {
+                                renewed: true,
+                                did: PassKind::Quiet,
+                            }
+                        });
+                    }
                     Tick(ms) => stage.tick(*ms),
                 }
             }

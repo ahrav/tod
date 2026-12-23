@@ -375,6 +375,9 @@ mod tests {
         assert_eq!(stage.mark_of(witness::CLAIMED), (None, vec![]));
         let third = stage.stored();
         assert_eq!(stage.mark_of(witness::STARTED), (Some(third), vec![]));
+        let world = Arc::clone(&stage.rig.shared.world);
+        stage.role.follow(&PassKind::Idle, &[], &world);
+        assert_eq!(stage.role.lease, None, "an idle pass");
         stage.rig.engine.release();
     }
 
@@ -463,6 +466,13 @@ mod tests {
             assert_eq!(stage.step().0, Did::Acted, "{page:?}");
             let taken = world.pending_events(&source());
             assert_eq!(taken.len(), stored, "{page:?}");
+            for key in ["k4", "k5", "k6"] {
+                world.push(0, arrival(key));
+            }
+            stage.slot.refill(0);
+            assert_eq!(stage.step().0, Did::Acted, "{page:?}, a second hire");
+            let taken = world.pending_events(&source());
+            assert_eq!(taken.len(), 2 * stored, "{page:?}, a second hire");
             stage.rig.engine.release();
         }
     }

@@ -178,6 +178,35 @@ mod tests {
     }
 
     #[test]
+    fn each_worker_case_records_the_plan_drawn_under_its_own_name() {
+        use super::{I6_PAGED, I6_WORKER};
+        use crate::plan_waits::KIND_PLAN_TASK;
+        let wide = |value: usize| u64::try_from(value).expect("small");
+        let drawn = |under, seed| {
+            let plan = TaskPlan::new(&I6_CRASH_SHAPE, under, seed);
+            let tasks = plan.tasks.iter().map(|task| {
+                let finding = task.finding.map_or(0, |finding| wide(finding) + 1);
+                (finding << 32) | (u64::from(task.cancelled) << 16) | wide(task.rows.len())
+            });
+            tasks.collect::<Vec<_>>()
+        };
+        for (name, other) in [(I6_WORKER, I6_PAGED), (I6_PAGED, I6_WORKER)] {
+            let case = cases().into_iter().find(|case| case.name == name);
+            let case = case.expect("a listed case");
+            let mut differs = false;
+            for seed in 0..8 {
+                let report = (case.run)(seed, Oracle::Off);
+                let records = report.trace.records().iter();
+                let tasks = records.filter(|d| d.kind == KIND_PLAN_TASK);
+                let recorded: Vec<u64> = tasks.map(|d| d.value).collect();
+                assert_eq!(recorded, drawn(name, seed), "{name} seed {seed}");
+                differs |= recorded != drawn(other, seed);
+            }
+            assert!(differs, "{name}: a control");
+        }
+    }
+
+    #[test]
     fn the_bound_case_runs_a_plan_of_mixed_rows_on_two_to_three_slots_with_a_cancel_set_of_one() {
         let cases = cases();
         let case = cases.iter().find(|case| case.name == I6_BOUND);
