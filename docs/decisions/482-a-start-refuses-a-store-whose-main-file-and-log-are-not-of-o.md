@@ -146,8 +146,9 @@ open answers `NotRegularFile`. The spool's open answers `Failed` at the step tha
 refuses an index of another kind ahead of it. The blob store answers `NotRegularFile` at the first call that names
 the compartment: for the registered compartment that is the start's own read of the blob of no bytes, and for every
 other compartment it is a later call, so such a start comes up. A main file's name of another kind is refused by
-`judge` ahead of the reads. `leased` and the drill's holder take their list from `setup::every_main_file`, which judges
-no file's kind, so there each of these names is left to the store's own open or to the call that names the compartment.
+`judge` ahead of the reads. `leased` and the drill's holder take their list from `setup::every_main_file`. It requires
+the spool's directory entry, when present, to be a directory and omits the spool when the entry is absent. It leaves
+the kinds of individual files to the reader, the store's own open or the call that names the compartment.
 The words and the holder open no spool, so such a name in the spool's directory is left to the next start.
 
 **A log header that fails its checksum.** No frame is valid, and `tail` still reads the left-over frames. The first-use
@@ -164,9 +165,8 @@ The blob store's and the spool's files are read by a function of the record stor
 engine's three file forms and no table or schema, so one function serves the three stores, and a copy in each
 adapter would be the same code three times. `291-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`
 says, at line 23, "adapters share no code", and `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`
-says the same of the blob store at line 20. That stands: no adapter calls another, none gains a dependency, and the
-service, which holds all three, hands each main file to the one reader. The service's crate gains no reader of the
-engine's file format.
+says the same of the blob store at line 20. That stands: no adapter calls another. The record store uses `libc` for
+the target's file-open flags. The service hands each main file to the same reader in the record store's adapter.
 
 `read_pair` calls the adapter's landed `checksum`, `whole_header`, `sidecar` and `regular` as they stand and reads
 the log in pieces of `PIECE`. Its walk of the log frame by frame, its read of the index by name and its reads of the
@@ -377,19 +377,6 @@ case's own on the log across two words, and S7 across one.
   of 22 December on this change's production code laid a newer record store file alone beside the last copy's log with
   exactly one left-over frame. It passed the three reads in 3 runs of 3, and one of the three starts came up `healthy`
   over a record store whose own check fails. A read over the record store's table, in a ticket of its own, tells it.
-- **What the narrower rules of `tail` and `index` no longer tell.** Each count here comes from one run of a scratch
-  harness of a session of this change. None is an acceptance row, and none is a detection rate, since some of the
-  layings are pairs that a sound life leaves too.
-  - The chain of checksums and the cut page, as round 1's fix built them, against the draft. Behind a writer that rolls
-    back a third of its spilled transactions: of 1,963 layings behind a kill the draft told 644 and that fix 575; of
-    8,606 copied layings, 4,270 and 4,092. With no rollback each told 4,591 of 8,614. The frames of a rolled-back
-    transaction behind the last commit of the generation before break the chain, which silences `tail`.
-  - The compare by bytes and the last older transaction, as round 2's fix built them, against the head before it. The
-    same writer: of 1,953 layings behind a kill that head told 617 and this form 533; of 11,505 copied layings, 5,574
-    and 5,146; with no rollback, of 11,500, 6,370 and 5,890. A second writer of short lives and large transactions: of
-    9,166 layings, 1,781 and 1,058. That writer's logs often hold few transactions of the generation before, and the last
-    of them is no witness here. The compare by bytes alone, in two runs of its own, told each laying that the head before
-    told: 597 behind a kill and 5,574 copied ones. So the misses come from that transaction.
 - **A refusal with no loss measured.** The spool's main file of the last copy beside the standing log is refused; 2
   starts of 2 over that laying came up whole before this change.
 - **Behind a power cut,** by reading and not measured, `tail` and `index` can speak on a pair that the engine recovers. The

@@ -10437,6 +10437,22 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn the_pair_list_requires_a_directory_at_the_spools_name_when_present() {
+        let case = Case::new("pair-list-spool-directory");
+        let data = case.root();
+        let spool = data.join("spool");
+        let listed = || tod::serve::setup::every_main_file(data);
+        let bare = listed().expect("a bare store root");
+        assert!(!bare.contains(&spool.join(tod_intake_spool::FILE_NAME)));
+        std::os::unix::fs::symlink("absent", &spool).expect("a link at the spool's name");
+        assert_eq!(
+            listed().unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        case.finish();
+    }
+
+    #[test]
     fn s8_pause_resume_and_cancel_answer_and_keep_a_sound_spool_whose_log_holds_frames() {
         let task = "0123456789abcdef0123456789abcdef";
         let absent = format!("tod cancel: {task}: no task stands at the id\n");

@@ -739,6 +739,7 @@ dependencies = [
 name = "tod-store-sqlite"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "tod-core",
 ]

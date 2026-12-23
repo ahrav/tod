@@ -112,19 +112,7 @@ const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const PAIR_FRAMES: u64 = 1 << 20;
-const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
-    0
-} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
-    0o4000 | 0o100_000
-} else if cfg!(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "riscv64"
-)) {
-    0o4000 | 0o400_000
-} else {
-    0
-};
+const READ_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOFOLLOW;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";

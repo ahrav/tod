@@ -396,10 +396,18 @@ fn open(
     judge(layout.data(), layout.user(), store_clock, lease, fns)
 }
 
-/// `every_main_file` includes the compartment, record store, and spool main files.
+/// `every_main_file` includes the spool's main file when its directory exists, after the compartment and record files.
 pub fn every_main_file(data: &Path) -> io::Result<Vec<PathBuf>> {
-    let spool = stores::resolve(&data.join(SPOOL).join(tod_intake_spool::FILE_NAME))?;
-    Ok([stores::main_files(data)?, vec![spool]].concat())
+    let data = stores::resolve(data)?;
+    let mut mains = stores::main_files(&data)?;
+    let spool = data.join(SPOOL);
+    match fs::symlink_metadata(&spool) {
+        Ok(found) if found.is_dir() => mains.push(spool.join(tod_intake_spool::FILE_NAME)),
+        Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(mains)
 }
 
 pub fn reason(main: &Path) -> Reason {
