@@ -919,6 +919,46 @@ mod witness {
         cases.iter().filter(judged).map(|case| case.name).collect()
     }
 
+    fn swept_alone(cases: &[Case]) -> Vec<String> {
+        let begins_another = |case: &&Case| {
+            let mut others = cases.iter().filter(|other| other.name != case.name);
+            others.any(|other| other.name.starts_with(case.name))
+        };
+        let swept = cases.iter().filter(begins_another).flat_map(|case| {
+            let rows = WITNESSES.iter().filter(|row| row.1 == Some(case.name));
+            let rows: Vec<_> = rows.copied().collect();
+            sweep(&[*case], ORACLE_SEED, &rows, &[])
+        });
+        swept.collect()
+    }
+
+    fn listed(name: &str) -> Case {
+        let mut cases = crate::cases().into_iter();
+        cases.find(|case| case.name == name).expect("a listed case")
+    }
+
+    #[test]
+    fn a_case_whose_name_begins_another_s_meets_its_witness_rows_itself() {
+        let silent = Case {
+            run: |seed, oracle| {
+                let mut report = (listed(wait_cases::I6_WORKER).run)(seed, oracle);
+                report.witnesses.clear();
+                report
+            },
+            ..listed(wait_cases::I6_WORKER)
+        };
+        let missed = swept_alone(&[silent, listed(wait_cases::I6_PAGED)]);
+        let rows = WITNESSES.iter();
+        let asked: Vec<_> = rows
+            .filter(|row| row.1 == Some(wait_cases::I6_WORKER))
+            .map(|(witness, _)| format!("the witness {witness} never occurred in"))
+            .collect();
+        assert_eq!(missed.len(), asked.len(), "{missed:?}");
+        for (missed, asked) in missed.iter().zip(&asked) {
+            assert!(missed.starts_with(asked), "{missed}");
+        }
+    }
+
     #[test]
     fn dev_seeds_reach_every_witness() {
         let premises = [
@@ -927,6 +967,8 @@ mod witness {
             ("fact_paths", "sim::i11::"),
         ];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        let found = swept_alone(&crate::cases());
         assert!(found.is_empty(), "{}", found.join("\n"));
         for seed in [ORACLE_SEED, FAULT_SEED] {
             let judged = judged_with_the_oracle_off(&crate::cases(), seed);

@@ -144,3 +144,28 @@ pub fn cases() -> Vec<Case> {
         },
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_worker_case_steps_its_worker_at_its_own_page() {
+        type Make = fn(Arc<TaskPlan>) -> Stepper;
+        fn at<const ROWS: usize>(plan: Arc<TaskPlan>) -> Stepper {
+            Stepper::paged(plan, PageLimit::new(ROWS).expect("a page of rows"))
+        }
+        let pages: [(_, Make, Make); 2] =
+            [(I6_WORKER, at::<4>, at::<2>), (I6_PAGED, at::<2>, at::<4>)];
+        for (name, own, other) in pages {
+            let case = cases().into_iter().find(|case| case.name == name);
+            let case = case.expect("a listed case");
+            let equals = |seed, stepper| {
+                let expected = worked(name, seed, Oracle::Off, stepper);
+                (case.run)(seed, Oracle::Off).digest() == expected.digest()
+            };
+            assert!((0..8).all(|seed| equals(seed, own)), "{name}: its page");
+            assert!(!(0..8).all(|seed| equals(seed, other)), "{name}: a control");
+        }
+    }
+}

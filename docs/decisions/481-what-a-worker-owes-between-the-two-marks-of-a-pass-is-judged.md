@@ -15,20 +15,24 @@ passes and from the stored rows of the planned tasks:
 - Behind a pass of kind `Claimed` the lease is the one planned task that stands `Running` under a token it did not stand
   under ahead of the pass. The role keeps it through `Started`, `Quiet` and `Relayed` and drops it behind `Idle` and
   `Ended`.
-- A lease whose pass answered `Ended(EndCause::Parked)` joins the kept list. The role hands the list at a pass that
-  seeks and an empty one at every other. The list restates the worker's `kept`, so a kernel ticket that changes what a
-  worker keeps changes it too.
+- A lease whose pass answered `Ended(EndCause::Parked)` joins the kept list, and no later claim takes it out. The
+  role hands the list at a pass that seeks and an empty one at every other. The worker's own `kept` drops its oldest
+  task at a full page and drops a task that it claims from there. So the last page of the role's list holds no task
+  that the worker dropped for room, and it can hold one that the worker claimed again. A kernel ticket that changes
+  what a worker keeps changes this reading too.
 - Where a claim leaves no such task or more than one, the role names no lease and hands no kept list until its worker is
   made anew. A new worker starts with no lease and an empty list.
 
 **How a rule is judged.** The engine reads the world at both marks with its lock released, and no predicate joins
-`Run::judge`. `at` is the store's time at a mark, and a row stands under a token where its `fencing_token` is that
-token. A fault met the pass where a port call of the slot between the marks got another grant than `Grant::Proceed`. The pass
-read the intake where an intake `Read` of the slot was granted between the marks.
-Each rule counts a premise that held as a witness, with the oracle on or off. With the oracle on, a broken rule fails
-the run by `FailureId::Clause` of its name. Where one end mark breaks several, the run keeps the first of `bind.late`,
-`resume.late`, `renewal.late` and `renewal.early`. A call of `Engine::scans` is the sign of a new worker, and the engine
-then drops its counts of unbound events.
+`Run::judge`. It takes the slot's entry out of its core for a mark and puts it back behind those reads. One thread
+runs a run, so nothing reads the entry between. `at` is the store's time at a mark, and a row stands under a token
+where its `fencing_token` is that token. A fault met the pass where a port call of the slot between the marks got
+another grant than `Grant::Proceed`. The pass read the intake where an intake `Read` of the slot was granted between
+the marks. Each rule counts a premise that held as a witness, with the oracle on or off. With the oracle on, a broken
+rule fails the run by `FailureId::Clause` of its name. Where one end mark breaks several, the run keeps the first of
+`bind.late`, `resume.late`, `renewal.late` and `renewal.early`, and
+`an_end_mark_that_breaks_several_rules_keeps_the_first_of_them` holds that order. A call of `Engine::scans` is the
+sign of a new worker, and the engine then drops its counts of unbound events.
 
 **`renewal.late`.** At the start mark the row of the lease's task stands `Running` under the lease's token, and `at`
 plus `engine::RENEW_BY_MS`, half of `LEASE_TERM_MS`, is at or past the row's expiry. At the end mark of a pass that no
@@ -75,7 +79,14 @@ steps the worker at a page of 2. `Stepper::paged` takes the page as a value and 
 `Engine::scans` and to `World::sweeps`; `Stepper::new` keeps `PAGE`, 4. At a page of 2 a source holds more than a page
 of pending events while nothing arrives. A kernel whose pending scan keeps no cursor behind a full page,
 `rows.len() != page.get()` in `Worker::take`, passes the case of issue 473 at each of the seeds 0 to 1,023 and fails
-this one by `bind.late` at 94 of them. The case adds no entry to `WITNESSES`.
+this one by `bind.late` at 94 of them. The test `each_worker_case_steps_its_worker_at_its_own_page` holds the page of
+both cases: at the seeds 0 to 7 each gives the digests of a run at its own page, and not all those of a run at the
+other's.
+
+The case adds no entry to `WITNESSES`. Its name begins with the whole name of the case of issue 473, and `report::sweep`
+reads the second field of an entry as the beginning of a case's name, so this case alone would meet the entries of that
+one. `dev_seeds_reach_every_witness` therefore sweeps a case whose name begins another's once more by itself, with the
+entries that give its whole name.
 
 **`take_in.late`.** `PassMark::End` gains two values: `renewed`, the field of the `WorkerPass`, and `ended`, true for a
 pass that answered `Ended`. The engine keeps for a slot whether its worker holds a run, which an end mark with `started`
@@ -144,7 +155,33 @@ A kernel whose `take_in_due` answers `false` now fails by `take_in.late`. Under 
 > A clause on a held run's take-in and the rig's rows for the kernel's ticket on a seeking worker's walks wait each for
 > the ticket that first needs them.
 
-The clause stands here, and the rows wait still.
+The clause stands here, and the rows wait still. Under "Limits", on the kernels that the probe stage of issue 473
+planted:
+
+> The case judges the stored state at each change and the end conditions, and no count of passes or port calls for a
+> row.
+
+> Four fail a line of the seeds 0 to 1,023 and eleven pass each line. Five of the eleven reach
+> the plan's stored work by another order or extent of the worker's walks: a take-in ahead of the first chunks, a
+> source's slot closed where its chunk asks for another, a pending scan that ends a page early, a parked task that is
+> not kept and a claim walk that goes on behind a claim that answered unavailable. One never renews a lease, and one
+> claimant steps, so no other worker takes the expired lease.
+
+The case is now judged at each pass's end mark too. `bind.late` counts passes beside an unbound event; no rule counts
+the passes or the port calls of a planned row. Two of the eleven were planted again under the rules of this entry, and
+both fail: a kernel that never renews a lease by `renewal.late`, and one that keeps no parked task by `resume.late`. The
+other nine were not run again.
+
+`28-the-oracle-switch-and-the-cost-of-a-snapshot.md` says what `Oracle::Off` turns off:
+
+> The
+> switch turns off the predicates, the call rules and the end conditions alone: every other failure, such as a
+> bound, a panic, `not-live` or an unclassified error of a role step, fails a run with the oracle off too.
+
+The rules of this entry are one more kind that the switch turns off. Their premises are counted as witnesses both ways,
+and the other failures that the sentence names fail a run with the oracle off as before. The doc comment of
+`report::Oracle` holds the same list and keeps its text, since `report.rs` is no file of this change, and this entry
+states the exception.
 
 **Limits.** The figures of this paragraph come from an independent measurement on the default branch at `e50ddda5`,
 whose worker is the one that the control read.
@@ -158,6 +195,18 @@ whose worker is the one that the control read.
 - The excuse of `resume.late` also holds beside a task that this worker parked once and whose later run it lost, since that
   task stands `Running` under its later token until the lease expires. No such pass was met at the seeds 0 to 9,215 of the
   case.
+- The role's list holds one entry for each committed park, and `resume.late` reads its last page. The entry of a task that
+  the worker claimed again or finished stays, so a task that parks twice can push an older kept task out of that page.
+  The rule then leaves the older one unjudged. It fails no correct kernel for it.
+- Where a claim leaves no newly claimed task or more than one, `renewal.late`, `renewal.early` and `resume.late` have no
+  premise from behind that pass until the worker is made anew. `bind.late` and `take_in.late` still judge the worker. No
+  claim of the control did so, at the seeds 0 to 65,535 of both cases and 0 to 9,215 of the first at pages of 1, 2 and
+  8. No counter of the role shows it, and
+  `a_claim_that_leaves_no_task_or_two_newly_claimed_stops_the_tracking_until_the_next_hire` holds it.
+- A fault on any port call of a pass excuses that pass from `renewal.late`, `resume.late`, `bind.late` and `take_in.late`.
+  A failed read of the source or a failed acknowledgement does so too, though a worker still scans and claims behind it.
+  A kernel that leaves its scan or its claim out only behind such a fault fails none of the four in that pass. Its passes
+  without a fault are judged.
 - No line shows that `Engine::scans` drops the counts of `bind.late`. A new worker follows a crash, and the pass that
   crashed has set each count to zero. A row of the rule's test holds the drop.
 - The kernel's own tests alone hold the one-line changes of the worker's two files that fail no rig line. With the rule
@@ -174,21 +223,25 @@ whose worker is the one that the control read.
 - For `RequestEffect(to)` the `found` of issue 465 reads any operation of the task to the destination, since the stored
   row holds no kind. This entry changes no line for it.
 
-**Limits of a held run's take-in.** The figures come from the same measurement.
+**Limits of a held run's take-in.** The figures come from the same measurement. The two builds of the first limit were read on
+the code of this change.
 
-- The rig's clock moves to listed instants, so no line stands on the second of the take-in: a strict comparison in
-  `take_in_due` and a `TAKE_IN_MS` of 1,001 gave the unchanged kernel's lines. The test
+- The rig's clock moves to listed instants, so no line of the two cases at the seeds 0 to 1,023 stands on the second of
+  the take-in: under a strict comparison in `take_in_due`, and under a `TAKE_IN_MS` of 1,001, each keeps the unchanged
+  kernel's digest and verdict. The test
   `a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one` pins the rule's own boundary, and three cases of the
   kernel's `acceptance::p5::take_in_beside_a_run` fail both changes.
-- A take-in of a held run that skips the pending scan fails by `bind.late`, in 26 and 16 lines of 9,216 in the two cases,
-  and fails 37 of the kernel's tests. One that skips the due page fails no line and 22 of them.
+- A take-in of a held run that skips the pending scan fails by `bind.late`, in 26 and 16 lines of the two cases at the
+  seeds 0 to 9,215, and fails 37 of the kernel's tests. One that skips the due page fails no line and 22 of them.
 - No line shows that `Engine::scans` drops the reference: the pass that crashed has set it, and a new worker starts
-  a run only behind a seeking pass, which sets it again.
-- The excuse of a pass that ends its run is unobserved. Only an end at the run's deadline skips a take-in that is due,
-  and no run of the role reaches its deadline.
+  a run only behind a seeking pass, which sets it again. A row of
+  `a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in` holds the drop, and one more holds that of the held
+  run.
+- The excuse of a pass that ends its run is unobserved in the listed cases. Only an end at the run's deadline skips a
+  take-in that is due, and no run of the role reaches its deadline. A row of the same test holds the excuse with an end
+  mark that the test makes.
 - A pass that renews is not judged, so a kernel whose take-in is skipped at such a pass fails no line. The rule over such
-  a pass waits for a later ticket, which reads the renewal's answer at the end mark: the measurement read that kernel red
-  in 5,482 of 27,648 lines under that form.
+  a pass waits for a later ticket, which reads the renewal's answer at the end mark.
 
 **What waits.** Each has no line here and no ticket: the witness of the due wait's loss and a rule on when a due wait is
 settled, with the kernel round's ticket on the due wait; the owner-bound arm of the settled judge read at the watch's
@@ -197,3 +250,13 @@ due page's choice in a rig case; the twin of record stores as a feature of the r
 turn, which comes back where a kernel whose `seek` starts no later round fails a line or an assertion there and in
 neither other case; a rule excused under a pause, with a case that holds an operator's slot; and a case whose plan holds
 tasks at the restart bound.
+
+**Doc comments the comment check refused.** Each is left out or stands at its base wording, and this entry says what it
+would have said. `engine::RENEW_FROM_MS`, in three wordings: `renewal.early` judges a lease with more than this figure
+left at both marks, and the kernel's `RENEW_AHEAD_MS` is below it, as it is above `RENEW_BY_MS`. The five witness names:
+each counts the passes that meet the premise of its rule, with either setting of the oracle, and no successful renewal,
+claim, bind or intake read. `PassMark::Start.kept`: the last page of the list gives the woken entries, and a later run of
+any entry meets `resume.late`. `PassMark::End.renewed` is `WorkerPass::renewed`, true where the pass called `renew`,
+whatever `renew` answered, and `ended` is true for each cause of an end. `Stepper.kept`: a later claim leaves the earlier
+lease in the list. `Run::count_sweeps`: at the end mark of a slot whose page the engine was told it moves the counts, also
+where it answers that no premise held.
