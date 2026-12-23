@@ -351,7 +351,7 @@ fn opened(
     let entropy = Arc::new(InMemoryEntropy::new(seed));
     let worker = WorkerId::mint(at, entropy.next_u128()).ok_or(Held::Failed)?;
     let clock: HostClock = Arc::new(move || at);
-    let mains = stores::main_files(layout.data()).map_err(failed)?;
+    let mains = setup::every_main_file(layout.data()).map_err(failed)?;
     if fns.read_pairs(&mains).is_some() {
         return Err(Held::Failed);
     }
@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn the_holder_opens_no_store_where_a_read_speaks_for_a_compartment_file() {
+    fn the_holder_opens_no_store_where_a_read_speaks_for_a_compartment_file_or_the_spool() {
         let binary = std::env::current_exe().expect("the test binary");
         let case = Scratch::fresh(binary.parent().unwrap(), "drill-pairs").expect("a case");
         let mut world = World::build(case.path(), Drill::KillAfterAccept, !SEED).expect("a world");
@@ -569,6 +569,8 @@ mod tests {
             (above == Some(crate::stores::BLOBS.as_ref())).then_some("cover")
         };
         assert_eq!(holds(compartment), Err(Held::Failed));
+        let spool = |main: &Path| main.ends_with("spool/spool.db").then_some("cover");
+        assert_eq!(holds(spool), Err(Held::Failed), "the spool's main file");
         assert_eq!(
             holds(|_| None),
             Ok(task),

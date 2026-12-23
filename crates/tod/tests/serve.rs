@@ -10390,6 +10390,85 @@ mod the_status_judges_a_root_as_a_start_does {
         }
         case.finish();
     }
+
+    #[test]
+    fn s7_pause_resume_and_cancel_refuse_the_spool_s_older_main_file_with_the_start_s_refusal() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let case = Case::new("status-judged-lives-words-spool");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        lay_an_older_main_file_beside_the_log_of_a_later_life(&spool);
+        write_and_keep_the_log(&records, "UPDATE meta SET clock_mark = clock_mark + 1");
+        let laid = bytes_under(&data);
+        let lease = tod::stores::lock(&data).expect("the root's lease");
+        let judged = tod::serve::wire::judged(&data, lease).map(drop);
+        let refusal = judged.expect_err("the start's refusal").to_string();
+        let named = format!("spool: {}: the main file and its log", spool.display());
+        assert!(refusal.starts_with(&named), "{refusal}");
+        let (above, relative) = (data.parent().expect("a parent"), Path::new("data"));
+        for (name, root, id) in [
+            ("pause", data.as_path(), None),
+            ("resume", &data, None),
+            ("cancel", &data, Some(task)),
+            ("pause", relative, None),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg(name).arg(root).args(id).current_dir(above);
+            let ran = support::ran(command, name);
+            let line = format!("tod {name}: the stores did not open: {refusal}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name} {}", root.display());
+            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+            assert!(bytes_under(&data) == laid, "{name} changed a file");
+        }
+        let log = fs::File::open(log_of(&spool)).expect("the later log");
+        let ran = word("pause", &data, None);
+        let line = format!(
+            "tod pause: the stores did not open: no sole lease stood on {} or its log\n",
+            spool.display()
+        );
+        let found = (ran.status.code(), stderr(&ran));
+        assert_eq!(found, (Some(1), line), "beside an open log of the spool");
+        assert!(bytes_under(&data) == laid, "pause changed a file");
+        drop(log);
+        case.finish();
+    }
+
+    #[test]
+    fn s8_pause_resume_and_cancel_answer_and_keep_a_sound_spool_whose_log_holds_frames() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let absent = format!("tod cancel: {task}: no task stands at the id\n");
+        let case = Case::new("status-judged-lives-words-sound");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        write_and_keep_the_log(&spool, "UPDATE base SET position = position + 1");
+        write_and_keep_the_log(&spool, "UPDATE base SET position = position - 1");
+        let length = fs::metadata(log_of(&spool)).expect("the log").len();
+        assert!(length > 32, "a log of {length} bytes");
+        let kept = bytes_under(&data.join("spool"));
+        for (name, id, code, err) in [
+            ("pause", None, 0, ""),
+            ("resume", None, 0, ""),
+            ("cancel", Some(task), 1, absent.as_str()),
+        ] {
+            let ran = word(name, &data, id);
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(code), err.to_owned()), "{name}");
+            let printed = ran.stdout.starts_with(b"status at_ms=");
+            assert_eq!(printed, code == 0, "{name}: {ran:?}");
+            assert!(
+                bytes_under(&data.join("spool")) == kept,
+                "{name} changed the spool"
+            );
+        }
+        let lease = tod::stores::lock(&data).expect("the root's lease");
+        let judged = tod::serve::wire::judged(&data, lease).map(drop);
+        assert_eq!(judged, Ok(()), "a start takes the root");
+        case.finish();
+    }
 }
 
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {

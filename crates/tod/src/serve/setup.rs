@@ -396,6 +396,19 @@ fn open(
     judge(layout.data(), layout.user(), store_clock, lease, fns)
 }
 
+/// `every_main_file` includes the compartment, record store, and spool main files.
+pub fn every_main_file(data: &Path) -> io::Result<Vec<PathBuf>> {
+    let spool = stores::resolve(&data.join(SPOOL).join(tod_intake_spool::FILE_NAME))?;
+    Ok([stores::main_files(data)?, vec![spool]].concat())
+}
+
+pub fn reason(main: &Path) -> Reason {
+    match main.ends_with(tod_intake_spool::FILE_NAME) {
+        true => Reason::Spool,
+        false => Reason::Stores,
+    }
+}
+
 pub fn judge(
     data: &Path,
     uid: u32,
@@ -412,7 +425,7 @@ pub fn judge(
         (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
-        (spool_main.clone(), false, Reason::Spool),
+        (spool_main, false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
@@ -438,12 +451,7 @@ pub fn judge(
         return Err(Refusal::new(Reason::Spool, index.display(), stated(found)));
     }
     listed(&data.join(BLOBS), uid)?;
-    let mut mains = stores::main_files(data).map_err(refused(Reason::Stores, data.display()))?;
-    mains.push(spool_main.clone());
-    let reason = |main: &PathBuf| match *main == spool_main {
-        true => Reason::Spool,
-        false => Reason::Stores,
-    };
+    let mains = every_main_file(data).map_err(refused(Reason::Stores, data.display()))?;
     fns.drop_logs(&mains).map_err(|error| match &error {
         stores::Error::Held(main) | stores::Error::Log(main, _) => {
             Refusal::new(reason(main), main.display(), &error)
