@@ -558,7 +558,12 @@ impl Unit {
         command.args(["--user", "--quiet", "--no-block", "-p", "Type=exec"]);
         command.arg(format!("--unit={name}"));
         command.arg(format!("--working-directory={}", root.display()));
+        let journal = std::env::var_os("TOD_PACE_UNIT_JOURNAL").is_some();
         for (stream, name) in [("StandardOutput", "out"), ("StandardError", "err")] {
+            if journal && stream == "StandardError" {
+                command.args(["-p", "StandardError=journal"]);
+                continue;
+            }
             let path = side.dir.join(name);
             command.args(["-p", &format!("{stream}=append:{}", path.display())]);
         }
@@ -567,6 +572,9 @@ impl Unit {
         }
         for (name, value) in given(side) {
             command.arg(format!("--setenv={name}={value}"));
+        }
+        if std::env::var_os("TOD_PACE_IGNORE_XFSZ").is_some() {
+            command.args(["/usr/bin/env", "--ignore-signal=XFSZ"]);
         }
         command.arg(exe).args(words());
         made(command, &name);
@@ -16034,6 +16042,118 @@ fn spill_life(label: &str, root: &Path, side: &Side, count: u64, ids: &mut Vec<S
         sizes_under(&d),
         brief.join(" ")
     );
+}
+
+#[test]
+fn a_blob_store_fault_under_the_unit_is_read_behind_the_units_restart() {
+    let label = "fault";
+    if std::env::var_os("TOD_FAULT_WALK").is_none() || !manager() {
+        return;
+    }
+    let (case, held) = (Case::new("fault-root"), Case::new("fault-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    build(root, &side);
+    let settings = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .map(str::to_owned);
+    let up = |lines: usize| {
+        comes_inside(Duration::from_secs(30), || {
+            side.lines() >= lines && health_through(&side).is_ok()
+        })
+    };
+    let lines = side.lines();
+    let unit = Unit::service("fault-fill", &settings, root, &side);
+    assert!(
+        up(lines + 1),
+        "{label}: the unit comes up over the new root"
+    );
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let mut ids = burst_of(&side, "fault", knob("TOD_FAULT_KEYS", 40), &taken);
+    let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+    let took = unit.stop();
+    drop(unit);
+    let d = data(root);
+    let body = usize::try_from(knob("TOD_LIVES_SPILL_BODY", 1_000_000)).unwrap_or(1_000_000);
+    let limit = knob("TOD_LIVES_SPILL_LIMIT", 1_572_864);
+    let spool = tod_intake_spool::IntakeSpool::open(&d.join("spool"));
+    let spool = spool.expect("the stopped root's spool opens");
+    for nth in 0..4 {
+        let id = format!("fault-spill-{nth}");
+        let answer = spool.append(&support::source(), &big_arrival(&id, body));
+        assert!(answer.is_ok(), "{label}: an append by the library");
+        ids.push(id);
+    }
+    drop(spool);
+    println!(
+        "{label}: a first life of {} keys rested={rested}, its stop {took} ms; four deliveries of {body} \
+         bytes appended by the library; a file size limit of {limit} bytes at the healthy write",
+        ids.len() - 4
+    );
+    side.put(FILE_LIMIT, &format!("{limit} Healthy\n"));
+    let (began, lines) = (now_ms(), side.lines());
+    let unit = Unit::service("fault", &settings, root, &side);
+    let failed = comes_inside(Duration::from_secs(20), || {
+        health_of(root).starts_with("unhealthy")
+    });
+    let at_fault = now_ms() - began;
+    let _ = fs::remove_file(side.dir.join(FILE_LIMIT));
+    let told = |unit: &Unit| {
+        let journal: Vec<String> = unit
+            .journal()
+            .iter()
+            .map(|(at, said)| format!("{:+} ms {said}", i128::from(*at) - i128::from(began)))
+            .collect();
+        let status = word_through(&side, "status", None);
+        let status = status.map_or_else(|cause| vec![cause], |said| said.out);
+        format!(
+            "the health file {}; the unit {}; the document: {}; the status through the endpoint: \
+             {status:?}; the unit's journal: {journal:#?}",
+            health_of(root),
+            state_of(&unit.show()),
+            document_text(&side)
+        )
+    };
+    println!(
+        "{label}: the fault: the health file read unhealthy={failed} {at_fault} ms behind the unit's \
+         start; {}",
+        told(&unit)
+    );
+    let back = up(lines + 2);
+    let back_ms = now_ms() - began;
+    let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
+    println!(
+        "{label}: the restart: up={back} {back_ms} ms behind the first start, rested={rested}; {}",
+        told(&unit)
+    );
+    std::thread::sleep(Duration::from_secs(knob("TOD_FAULT_LATER_S", 20)));
+    println!(
+        "{label}: later: {}; the journal's settings and size: {:?}",
+        told(&unit),
+        said_by(
+            "journalctl --user --disk-usage 2>&1; systemd-analyze cat-config systemd/journald.conf \
+             2>/dev/null | grep -v '^#' | grep -v '^$' | tr '\n' ' '"
+        )
+    );
+    let took = unit.stop();
+    drop(unit);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: the last stop {took} ms; the binary's status on the stopped root: {}; the {} keys: \
+         rows {}",
+        binary(root, &["status"]),
+        ids.len(),
+        rows.line()
+    );
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
 }
 
 fn word_of(binary: &Path, word: &str, dir: &Path, shown: &str) -> String {
