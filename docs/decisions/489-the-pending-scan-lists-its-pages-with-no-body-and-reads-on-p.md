@@ -48,8 +48,10 @@ worker's live lease.
    - (d) a listing that failed or that item 1 refused,
    - (e) the 64th page listed for the source in the call, `READ_ON_PAGES`,
    - (f) the scan's last page: its last counted one, or one shorter than the limit,
-   - (g) in a seeking pass's take, a page on which the retire read a task that is `Pending`. The retire reads that row for
-     its own test, so this end costs no call. `take_in` reads on past such a page.
+   - (g) in a seeking pass's take, a page on which the retire read a task that is `Pending` or *run out*. A run-out task
+     reads `Running` under a well-formed lease whose expiry stands before the pass's reading of the store's clock, and it
+     does not rest at the restart bound. The retire reads that row for its own test, and it takes the reading that the pass
+     stored ahead of its take, so this end costs no call. `take_in` reads on past such a page.
 
    An *ending page* below is one of kind (a), (b), (c) or (g). The rest of its rows are taken as before. A pass whose claim
    ends with no grant, no pause and no failed call reads mid-way behind an ending page and behind (e) where the cursor
@@ -57,24 +59,40 @@ worker's live lease.
    events with more counted behind them reads mid-way, and the service's loop steps again with no wait. Two bounds stay.
    Ending pages move the scan one page a pass, as before. The count of `MIDWAY_PASSES`, 64, stays too, so beyond 64 passes
    of 64 pages one idle wait stands.
-4. *Why a `Pending` task ends it.* The rule passes goal events that stand for long: those of tasks under another worker's
-   lease and those of tasks at rest. A `Pending` task waits for a claim alone, and a seeking pass makes its take ahead of
-   its claim, so without end (g) each claim would first read the rows of up to 4,096 tasks that wait for theirs. With it a
-   pass beside such tasks reads one page of them a source, as before, and ends in a claim where its walk reaches one.
+4. *Why a `Pending` or a run-out task ends it.* The rule passes goal events that stand for long: those of tasks under
+   another worker's lease and those of tasks at rest. A `Pending` task waits for a claim alone, and so does a run-out one. A
+   seeking pass makes its take ahead of its claim, so without end (g) each claim would first read the rows of up to 4,096
+   tasks that wait for theirs. With it a pass beside such tasks reads one page of them a source, as before, and ends in a
+   claim where its walk reaches one.
    - *No held or resting task reads `Pending`*, by the code. `claim` stores `Running` in the commit that sets the lease and
      raises `grants_since_step`, and nothing else raises that count. A task becomes `Pending` as `bind_event` makes it, with
      a count of 0, or out of `Waiting`. It enters `Waiting` by a step's park alone, and each step stores the count as 0. So a
      task whose count stands at the restart bound is `Running` until a step or a cancel ends its stand.
-   - *A `Pending` task that this worker cannot claim yet* is one that parked and was settled while its last holder's lease
-     still runs, or any `Pending` task under the store's pause. In a seeking pass a page with such a task's pending goal
-     event ends the read-on too, and the pass can then end with no claim, one page further, as before this entry. Where its
-     claim answers `Paused`, the pass reads not mid-way.
+   - *A run-out task* is one whose wake ended with neither a park nor a finish, such as behind a runner that refuses its
+     submit, and whose lease then ran out. Two outside measurements of 23 December, on this draft's production code ahead of
+     the rule, are its reason. A pass that claimed one of 4,000 such tasks made about 4,080 record store calls where this
+     ticket's base makes 144, and all 4,000 were done behind 53.5 s where the base takes 26.5 s. Through the service's entry,
+     with a runner that refuses every submit beside 4,000 goals, a claiming pass made 4,079 calls where the base makes 143,
+     and no task came to stand at the restart bound inside 323 s where the base brings all 4,000 there in 247 s. The loop took
+     one idle wait and then none for 293 s, so a stop that it reads at an idle wait did not return inside 15 s, where the base
+     returns in 124 ms. "The limits" hold the rule's own price.
+   - *What reads on as before*: a task whose lease still runs at the pass's reading, one whose lease stands exactly at its
+     expiry, one that rests at the bound, a `Waiting` one, and one with half a lease, which `claim` refuses. A later round's
+     take judges by the same reading as the first, so a lease that runs out inside a pass ends a read-on from the next pass
+     on.
+   - *A task that this worker cannot claim yet* is one that parked and was settled while its last holder's lease still runs,
+     or any `Pending` or run-out task under the store's pause. In a seeking pass a page with such a task's pending goal event
+     ends the read-on too, and the pass can then end with no claim, one page further, as before this entry. Where its claim
+     answers `Paused`, the pass reads not mid-way.
    - *The end holds for a seeking pass's take alone*, since the claim that follows it is the reason. A later round's take
      holds it too, though that round can find no ground for a claim. `take_in` has no claim behind it: it runs beside a held
      run once per 1,000 ms at most, and at each step of the service that finds the store paused. There a completion or an
      arrival behind 100 pages of `Pending` tasks' goal events is reached in the second take-in, where one page a take-in
-     would need about 100. The cost is read from the code and not measured: a take-in beside a held run can read up to 64
-     pages of tasks' rows a source, once a second, under the run's lease.
+     would need about 100. An outside measurement of 23 December on this draft's production code read both sides of it. A
+     completion behind 6,400 such events settled at the second take-in, where the same code with the end on every take needed
+     74. A take-in beside 4,000 such events and a held run then made 4,073 to 4,078 record store calls and took 15.1 to 24.9
+     ms on disk, where that code made 74 to 79 calls in 2.4 to 13.0 ms. It comes at most once a second while such a backlog
+     stands beside a held run, and it runs under the run's lease.
 
 The rule of the resting set, the claim walk, the type of the scan's cursor and `Kernel::pending_events` stay, and so does
 the hold of `480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`. The deferred test repeats the two
@@ -134,12 +152,12 @@ store reads no body.
 this entry. The first build of this form held no end (g) and made 4,076 to 4,080. The pull request's description holds the
 times that were read of all three. `take_in` reads on past such pages, as item 4 says, and makes no claim.
 
-**A backlog of tasks whose leases ran out is read ahead of each claim.** Such a task is claimable below the restart bound
-and reads `Running`, so end (g) does not see it. The source known here is a runner whose submits fail for a while: each
-wake ends with no step and leaves its task under this worker's lease. Once 4,000 such leases have run out, a pass that
-claims one makes 4,076 to 4,080 calls by the same count, 63 of them listings, where it made 143 to 146. An outside
-measurement of 23 December on this draft's production code read 4,081 record store calls for such a pass where this
-ticket's base makes 144. Each claim takes one task out of that state. No time of it stands here.
+**Tasks whose leases still run do not end the read-on.** Behind a runner that refuses every submit each wake leaves its task
+under this worker's lease for one term, and a claiming pass reads the rows of those tasks up to the first page with a task
+to claim. An outside measurement of 23 December read this price of the rule of item 4 on a scratch form of it over this
+draft's production code: beside 4,000 such tasks a claiming pass made 842 to 897 record store calls in the mean, where this
+ticket's base makes 143. All 4,000 came to the bound as on the base, with the last claim at 245 s, and the stop returned in
+145 ms. The rows on the code that holds the rule are owed by the outside seat.
 
 **Other starts end their two walks apart.** Under answer (c) of entry 472 the claim walk and the scan can end their laps in
 different passes, and the loop then steps 65 passes in a row with no wait. Which counts of standing tasks stand in that
@@ -489,8 +507,24 @@ are its pending pages by source.
   30 arrivals and then one, so its second round takes again. It lists two pages, one a round, ends `Idle` and reads
   mid-way, and the next pass lists the arrivals' page.
 
-The ticket numbers the first seven so, and no N5 stands among them. N9 came with end (g), by the lead's ruling. N10 and N11
-came with review round 1, as did the unit case `a_deferred_row_counts_for_a_wait_exactly_where_completes_accepts_its_event`
+- N13, `a_page_with_a_run_out_task_s_goal_event_ends_the_read_on_and_the_pass_claims`, at a page of two: two pages hold the
+  goal events of four tasks that read `Running`, and behind them stands a claimable task's event. Over four run-out tasks the
+  pass lists one page, ends `Claimed` with the task behind them and makes 20 record store calls, 7 of them clock readings.
+  With the rule left out it lists three and makes 25, with the same 7. It reads one page too where the tasks' rest at the
+  bound is over by 1 ms, and under the store's pause, where it ends `Idle` and not mid-way in 16 calls. It reads three pages
+  in 25 calls, and claims, over tasks at the last millisecond of that rest, at their lease's expiry, 1 ms ahead of it, with
+  no holder, and `Waiting`.
+- N14, `a_later_round_s_take_ends_its_read_on_at_a_run_out_task_s_goal_event`, at a page of 31: as N12, with a run-out task
+  on each of the two pages, whose claims in the first round meet eight conflicts each. The pass lists two pages, one a
+  round, ends `Idle` and reads mid-way, and the next lists the arrivals' page and claims.
+- N15, `a_take_in_beside_a_held_run_reads_on_past_run_out_tasks_goal_events`, at a page of two: behind the goal events of a
+  held run's task and of four run-out tasks stands an arrival. The run's next take-in lists three pages and binds it.
+- N16, `a_worker_whose_submits_are_refused_claims_each_run_out_task_once_and_then_waits`, at a page of two: four run-out
+  tasks and a runner that refuses each submit. Four passes list 1, 1, 2 and 2 pages and claim one task each. The fifth lists
+  two, ends `Idle` and reads not mid-way, where the service's loop takes its idle wait and reads a stop.
+
+The ticket numbers the first seven so, and no N5 stands among them. N9 came with end (g), by the lead's ruling. N13 to N16
+came with its rule on run-out tasks. N10 and N11 came with review round 1, as did the unit case `a_deferred_row_counts_for_a_wait_exactly_where_completes_accepts_its_event`
 of `inbox.rs`: over each pair of a compartment and a task it reads the same answer of `deferrals_for` and `completes`. Three
 landed cases of `crates/tod-kernel/tests/worker_inbox.rs` hold two more rules with no change:
 `a_deferred_id_is_offered_the_completion_its_search_finds`
@@ -499,12 +533,13 @@ and `an_unread_event_of_another_task_withholds_no_timeout` the bind ahead of an 
 
 N12 came with the mutation run. `cargo mutants` over the changed lines of `inbox.rs` left none of its 49 mutants that
 compile alive, and of 21 hand plants one passed every case: end (g) held in a pass's first round alone. N12 is red under
-it, with three listings where it expects two. The pull request's description holds the runs.
+it, with three listings where it expects two. The rule on run-out tasks came behind that run, which read none of its lines.
+The pull request's description holds the runs and the plants on that rule.
 
 ## What waits
 
 Each of these is outside this entry: the count of 64 mid-way passes raised or dropped; a scan that passes an event of a
-held task with no read of its task; a read-on that ends at a task whose lease ran out below the restart bound; the host verb
+held task with no read of its task; the host verb
 `pending_events` over `pending_of`; a doc comment on `pending_of` in the port; a case that reads the bytes of a worker's pass
 over the SQLite store; and a forwarding body of `pending_of` in the rig's wrapper of the record store. The bench measures
 build no worker, so none of them reads a line of this form.

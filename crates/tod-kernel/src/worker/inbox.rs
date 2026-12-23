@@ -11,6 +11,7 @@ use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement}
 
 use super::{NOTED_WAITS, READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
+use crate::leases::resting;
 use crate::tasks::Reach;
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{
@@ -101,7 +102,7 @@ impl Worker {
             let before = counts(done);
             for row in rows.into_iter().filter(|row| !known(row)) {
                 if let Some(task) = goal_event_task(&row) {
-                    match retire(&self.kernel, row.id, task) {
+                    match retire(&self.kernel, row.id, task, self.taken_at) {
                         Ok(Retire::Retired) => done.retired += 1,
                         Ok(Retire::Left) => {}
                         Ok(Retire::Unclaimed) => read_on &= ahead == Ahead::Intake,
@@ -360,9 +361,10 @@ fn goal_event_task(row: &PendingEvent) -> Option<TaskId> {
 
 enum Retire {
     Retired,
-    /// `retire` returns `Unclaimed` when it reads the task as `Pending`.
+    /// `retire` returns `Unclaimed` for a `Pending` task, and for a well-formed `Running` task whose
+    /// `lease_expires_at` is below `now` and for which `resting` returns `false`.
     Unclaimed,
-    /// `retire` returns `Left` for a `Running` task whether or not its lease has expired.
+    /// `retire` returns `Left` for a `Running` task whose `lease_expires_at` is at or past `now`.
     Left,
 }
 
@@ -411,13 +413,22 @@ fn settle(
 /// and that task is `Cancelled` and well formed. Each attempt loads the task first and loads the event only after the
 /// task passes both checks. The commit updates the event only if the event and task versions still match the versions
 /// read by the attempt.
-fn retire(kernel: &Kernel, event: EventId, task: TaskId) -> Result<Retire, KernelError> {
+fn retire(
+    kernel: &Kernel,
+    event: EventId,
+    task: TaskId,
+    now: Timestamp,
+) -> Result<Retire, KernelError> {
     kernel.attempt(|| {
         let key = Key::Task(task);
         let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
             return Ok(Plan::Done(Retire::Left));
         };
-        if owner.state == TaskState::Pending {
+        let ran_out = owner.state == TaskState::Running
+            && owner.is_well_formed()
+            && owner.lease_expires_at.is_some_and(|expiry| expiry < now)
+            && !resting(&owner, now);
+        if ran_out || owner.state == TaskState::Pending {
             return Ok(Plan::Done(Retire::Unclaimed));
         }
         if owner.state != TaskState::Cancelled || !owner.is_well_formed() {

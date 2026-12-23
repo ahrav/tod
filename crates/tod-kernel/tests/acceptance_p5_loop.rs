@@ -7810,6 +7810,166 @@ mod acceptance {
             );
         }
 
+        fn store_calls(fx: &Fixture) -> [usize; 2] {
+            let store = &fx.store;
+            let rows = store.gets().len() + store.lookups().len() + store.commit_attempts().len();
+            let pages = store.page_reads().len() + store.due_read_indexes().len();
+            let summaries = fx.clocked.summary_reads.load(Ordering::Relaxed);
+            let clock = store.clock_reads();
+            [clock, clock + rows + pages + summaries]
+        }
+
+        fn leased_goal(fx: &Fixture, n: u64, lease: impl Fn(&mut Task)) -> TaskId {
+            let (task, _) = standing(fx, n);
+            let (mut row, _) = fx.rig.task(task);
+            row.grants_since_step = RESTART_BOUND - 1;
+            lease(&mut row);
+            fx.rig.put(Record::Task(row));
+            task
+        }
+
+        #[test]
+        fn a_page_with_a_run_out_task_s_goal_event_ends_the_read_on_and_the_pass_claims() {
+            use PassKind::{Claimed, Idle};
+            type Lease<'a> = &'a dyn Fn(&mut Task);
+            type Read = ((PassKind, [usize; 1], bool), [usize; 2]);
+            const ENDS: Read = ((Claimed, [1], false), [7, 20]);
+            const PAUSED: Read = ((Idle, [1], false), [6, 16]);
+            const READS_ON: Read = ((Claimed, [3], false), [7, 25]);
+            let rest = tod_core::verbs::rest_ms(RESTART_BOUND);
+            let now = START + rest + LEASE_TERM_MS;
+            let until = |at: u64| Some(Timestamp::from_millis(at));
+            let at_the_bound = |row: &mut Task, expiry: u64| {
+                row.grants_since_step = RESTART_BOUND;
+                row.lease_expires_at = until(expiry);
+            };
+            let legs: [(&str, Lease<'_>, Read); 8] = [
+                ("ran out", &|_| {}, ENDS),
+                ("ran out, the store paused", &|_| {}, PAUSED),
+                ("rested", &|row| at_the_bound(row, now - rest - 1), ENDS),
+                ("rests", &|row| at_the_bound(row, now - rest), READS_ON),
+                (
+                    "at its expiry",
+                    &|row| row.lease_expires_at = until(now),
+                    READS_ON,
+                ),
+                (
+                    "runs",
+                    &|row| row.lease_expires_at = until(now + 1),
+                    READS_ON,
+                ),
+                ("no holder", &|row| row.lease_holder = None, READS_ON),
+                ("waits", &|row| row.state = TaskState::Waiting, READS_ON),
+            ];
+            for (what, lease, expected) in legs {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+                let source = fx.rig.source.clone();
+                for n in 0..4 {
+                    leased_goal(&fx, n, |row| {
+                        row.lease_expires_at = until(now - 1);
+                        lease(row);
+                    });
+                }
+                let (behind, _) = goal(&fx, 4);
+                fx.at(now - START);
+                let claims = expected.0.0 == Claimed;
+                set_store_pause(&fx, !claims);
+                let before = store_calls(&fx);
+                let pass = scan_pass(&mut fx, [&source]);
+                let after = store_calls(&fx);
+                let made: [usize; 2] = std::array::from_fn(|at| after[at] - before[at]);
+                assert_eq!(
+                    (pass, made),
+                    expected,
+                    "{what}: a pass beside two pages of such tasks and a claimable one behind them, its clock readings and its record store calls"
+                );
+                let claimed = fx.rig.task(behind).0.state == TaskState::Running;
+                assert_eq!(claimed, claims, "{what}: the claim takes the task behind");
+            }
+        }
+
+        #[test]
+        fn a_later_round_s_take_ends_its_read_on_at_a_run_out_task_s_goal_event() {
+            let mut fx = Fixture::new(limits(200, LONG, 31), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..62 {
+                if n % 31 > 0 {
+                    held(&fx, &source, n);
+                } else {
+                    let task = leased_goal(&fx, n, |_| {});
+                    contend(&fx, task);
+                }
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 62));
+            for n in 0..31 {
+                push_unmatched(&fx, n);
+            }
+            let stored = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Event).unwrap().len();
+            let events = stored(&fx);
+            let first = scan_pass(&mut fx, [&source]);
+            assert_eq!(
+                fx.store.ran().before_commit,
+                16,
+                "both claims are contended"
+            );
+            assert_eq!(
+                (first, stored(&fx) - events),
+                ((PassKind::Idle, [2], true), 31),
+                "two rounds store 30 arrivals and one, and each round's take ends at its page of a run-out task's goal event and 30 held ones"
+            );
+            assert_eq!(
+                scan_pass(&mut fx, [&source]),
+                (PassKind::Claimed, [1], false),
+                "the next pass lists the page of the 31 arrivals and claims a run-out task"
+            );
+        }
+
+        #[test]
+        fn a_take_in_beside_a_held_run_reads_on_past_run_out_tasks_goal_events() {
+            let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            fx.task("run");
+            fx.play(tod_seed(), |_| Role::once(vec![Step::Hang]));
+            fx.start();
+            for n in 1..5 {
+                leased_goal(&fx, n, |_| {});
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 5));
+            let lone = fx.rig.take_in(arrival("lone"));
+            fx.at(1_000);
+            let pages = pending_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Quiet, "the run is held");
+            assert_eq!(
+                (
+                    pending_pages(&fx) - pages,
+                    fx.rig.event(lone).task.is_some()
+                ),
+                (3, true),
+                "the run's own event and four run-out tasks' ones, then the arrival, which the take-in binds"
+            );
+        }
+
+        #[test]
+        fn a_worker_whose_submits_are_refused_claims_each_run_out_task_once_and_then_waits() {
+            let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..4 {
+                leased_goal(&fx, n, |row| row.grants_since_step = 1);
+            }
+            let claiming = [(); 4].map(|()| {
+                let (did, [pages], _) = scan_pass(&mut fx, [&source]);
+                assert_eq!(did, PassKind::Claimed);
+                fx.runner
+                    .fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted));
+                pages
+            });
+            assert_eq!(
+                (claiming, scan_pass(&mut fx, [&source])),
+                ([1, 1, 2, 2], (PassKind::Idle, [2], false)),
+                "each claim's take ends at the first page of a task still to claim, and behind the fourth the pass ends idle and not mid-way, where the service takes an idle wait"
+            );
+        }
+
         #[test]
         fn a_rest_that_ends_between_two_rounds_is_judged_by_the_reading_of_the_round_that_claims() {
             let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
