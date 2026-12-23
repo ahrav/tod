@@ -16129,7 +16129,10 @@ fn a_blob_store_fault_under_the_unit_is_read_behind_the_units_restart() {
         health_of(root).starts_with("unhealthy")
     });
     let at_fault = now_ms() - began;
-    let _ = fs::remove_file(side.dir.join(FILE_LIMIT));
+    let stand = knob("TOD_FAULT_STAND_S", 0);
+    if stand == 0 {
+        let _ = fs::remove_file(side.dir.join(FILE_LIMIT));
+    }
     let told = |unit: &Unit| {
         let journal: Vec<String> = unit
             .journal()
@@ -16151,6 +16154,14 @@ fn a_blob_store_fault_under_the_unit_is_read_behind_the_units_restart() {
          start; {}",
         told(&unit)
     );
+    if stand > 0 {
+        std::thread::sleep(Duration::from_secs(stand));
+        println!(
+            "{label}: the limit stood {stand} s behind that read: {}",
+            told(&unit)
+        );
+        let _ = fs::remove_file(side.dir.join(FILE_LIMIT));
+    }
     let back = up(lines + 2);
     let back_ms = now_ms() - began;
     let rested = comes_inside(Duration::from_secs(60), || at_rest(&side));
