@@ -354,6 +354,8 @@ of the break. Each sentence is quoted whole from its entry, with its lines.
   offset from the buffer that was summed." Now: each frame of a piece enters the running checksum, and no piece is
   written until the last frame has entered it. The writes are of the buffer that was summed, on a pass with the salts
   and stored sums laid.
+- Line 42: "No second read of a piece stands between its sum and its write." This holds at both lengths. The short
+  path retains the piece in its buffer while it reads the remaining frames.
 - Lines 43 to 44: "Behind the last piece it compares the running checksum with the index header's. Where they are
   equal it syncs the log through the step's sync function; where they differ it refuses." Now: where they are equal it
   writes the buffer and then syncs the log; where they differ it writes back the whole blocks ahead of the break as read
@@ -374,12 +376,20 @@ of the break. Each sentence is quoted whole from its entry, with its lines.
   the case has a new name, and the step's thread wrote 3,145,728 bytes, the 48 whole blocks ahead of offset 3,147,712,
   where the copy stops holding the log. The log's modification time has moved, as there; the log, the refusal and what
   the later `open` reads hold.
+- Lines 549 to 552: "`a_failed_read_or_write_of_the_log_ends_the_rewrite_with_the_system_s_error` calls `rewrite_prefix` over a file of
+  the case's own that fails one read or one write with the code 5: the header's read, the header's write, the
+  second piece's read and the second piece's write each answer that error, the first two with 0 bytes written and
+  the last two with 1,046,512; with no failure the call answers the sum and writes the whole range." This case still
+  calls `rewrite_prefix` directly. On the short path a failed read of the second piece returns before any write.
 - Lines 563 to 567: "A piece written back from a second read of it through the step's descriptor, behind its sum,
   turns `the_second_write_puts_back_no_piece_longer_than_1_mib` red at `next read offset` (left 32, right 1,046,512):
   that case's file checks the offset of each read. A change of the log's bytes between two reads of one piece inside
   the step has no case, since the crate gives a case no call between them; the diff shows each piece written from the
   buffer that was summed." Now: that case holds the long log's path. For a short log a case's file answers other
   bytes at a second read, and the case pins the calls and the bytes written.
+- Lines 576 to 577: "Each `open` and `from_connection` beside a log that holds admitted frames runs the engine's checksum over the bytes it
+  reads to write back." Both paths compute the checksum. On a passing short log the step computes it again from the
+  first frame with different stored salts or checksum, using the bytes already in memory.
 - Lines 580 to 583: "A refused call that passes the index, length and salts checks does the passing call's read,
   checksum and write-back of the admitted range under the write lock, with no sync and no pass, so its cost stays
   under a passing call's; a refusal ahead of the salts check writes nothing, and a retry over an unchanged log and
@@ -412,6 +422,11 @@ of the break. Each sentence is quoted whole from its entry, with its lines.
   that ends with the log truncated leaves no log to recover." Now: the step lays those bytes from the index's salts
   and its own running sum. Such a frame still passes, and behind the step's sync a recovery admits it. A stop inside
   the step's writes, ahead of that sync, can leave it on the device as it was.
+- Lines 309 to 311: "A first `get` beside N admitted frames reads and writes back 32 + N x (page size + 24)
+  bytes under the write lock, syncs the log, runs the truncating pass and syncs it again; the service's start
+  pays it at its first read of a compartment." The byte count and syncs still describe a successful first use.
+  A short log whose final checksum differs is read in full; only the whole blocks before the break are written,
+  and the refusal performs no sync or checkpoint. If every frame chains, the refusal writes every whole block instead.
 
 ### Of entry 349
 
