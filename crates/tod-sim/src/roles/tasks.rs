@@ -134,12 +134,31 @@ pub(crate) fn ordinal(snapshot: &Snapshot, plan: &TaskPlan, task: TaskId) -> Opt
 }
 
 /// The one operation of `task` at the destination of fixture ordinal `to`.
-fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Option<&Operation> {
+pub(crate) fn operation_at(snapshot: &Snapshot, task: TaskId, to: usize) -> Option<&Operation> {
     let to = destination(to);
     let ours = snapshot.operations();
     let mut ours = ours.filter(|op| op.task == task && op.destination == to);
     let first = ours.next()?;
     ours.next().is_none().then_some(first)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextRow {
+    AllHandled,
+    Blocked,
+    Ready(usize, EventId),
+}
+
+pub(crate) fn next_row(view: &Snapshot, at: usize, rows: usize, task: TaskId) -> NextRow {
+    for row in 0..rows {
+        let event = event_at(view, &delivery(at, row)).filter(|event| event.task == Some(task));
+        match event.map(|event| (event.status, event.id)) {
+            Some((EventStatus::Handled, _)) => {}
+            Some((EventStatus::Pending, id)) => return NextRow::Ready(row, id),
+            _ => return NextRow::Blocked,
+        }
+    }
+    NextRow::AllHandled
 }
 
 fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
@@ -149,7 +168,7 @@ fn receipt_of(snapshot: &Snapshot, operation: &Operation) -> Option<Receipt> {
     write.map(|write| write.receipt.clone())
 }
 
-fn payload(ctx: &SlotContext, held: &Operation) -> Option<Vec<u8>> {
+pub(super) fn payload(ctx: &SlotContext, held: &Operation) -> Option<Vec<u8>> {
     let blobs = ctx.world().host().ports().blob_store;
     let payload = blobs.get(held.compartment, &held.payload_hash);
     payload.ok().flatten()
@@ -230,6 +249,7 @@ fn stored_with(ctx: &SlotContext, key: &Key, receipt: &Receipt) -> bool {
 /// order in which it tries the three, one draw below six from the slot's workload stream that is recorded under
 /// `KIND_ROLE_ORDER` as a Lehmer code over the list pump, host, run. The step tries them in that order up to the
 /// first that acts, and tries no further role once the slot is dead.
+/// When `plan.worker` is true, `step_noting` reports `Did::Idle` to `tried` for each pump or run turn it reaches.
 pub struct Slot {
     pump: Pump,
     host: Host,
@@ -264,6 +284,7 @@ impl Slot {
     ) -> Result<Did, Failure> {
         for at in order(ctx, KIND_ROLE_ORDER, 3) {
             let did = match at {
+                0 | 2 if self.host.plan.worker => Did::Idle,
                 0 => self.pump.step(ctx)?,
                 1 => self.host.step(ctx)?,
                 _ => self.run.step(ctx)?,
@@ -348,6 +369,9 @@ impl Host {
     }
 
     fn bind(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        if self.plan.worker {
+            return Ok(Did::Idle);
+        }
         let snapshot = ctx.world().snapshot();
         let mut candidates = Vec::new();
         for at in 0..self.plan.tasks.len() {
@@ -566,9 +590,7 @@ impl Run {
     /// The row's event is `Handled` and bound to the lease's task.
     fn handled(held: &Held, row: usize) -> bool {
         let event = event_at(&held.view, &delivery(held.at, row));
-        event.is_some_and(|event| {
-            event.status == EventStatus::Handled && event.task == Some(held.lease.task)
-        })
+        event.is_some_and(|event| super::handled(event, held.lease.task))
     }
 
     /// The step for the first row whose event is not handled, once that event reads as bound to the lease's
@@ -581,34 +603,32 @@ impl Run {
         let bulk = self.plan.bulk
             && ctx.phase() == Phase::Fault
             && self.standing.load(Ordering::Relaxed) < STANDING;
-        let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
-            if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
-                return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
+        let (row, event) = match next_row(&held.view, held.at, rows.len(), held.lease.task) {
+            NextRow::Ready(row, event) => (row, event),
+            NextRow::Blocked => return Ok(Did::Idle),
+            NextRow::AllHandled => {
+                if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
+                    return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
+                }
+                return waits::park(ctx, &held, rows);
             }
-            return waits::park(ctx, &held, rows);
-        };
-        let event = event_at(&held.view, &delivery(held.at, row));
-        let Some(event) = event.filter(|event| {
-            event.task == Some(held.lease.task) && event.status == EventStatus::Pending
-        }) else {
-            return Ok(Did::Idle);
         };
         let form = if self.bulk[1] { 1 } else { 2 };
         let new = |wait: WaitRow| held.view.wait(wait.correlation).is_none();
         let fits = form == 1 || matches!(rows[row], RowPlan::Wait(wait) if new(wait));
         if bulk && self.bulk[form] && fits {
             if !ctx.tried(Attempt("bulk", held.at, row)) {
-                return self.over_the_bound(ctx, &held, form, row, Some(event.id));
+                return self.over_the_bound(ctx, &held, form, row, Some(event));
             }
             self.bulk[form] = false;
         }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
-            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
+            RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event),
         };
         let stored = operation_at(&held.view, held.lease.task, to).is_some();
         let ahead = ("request", self.plan.ahead);
-        let Some(step) = step_form(ctx, (held.at, row), event.id, ahead, stored) else {
+        let Some(step) = step_form(ctx, (held.at, row), event, ahead, stored) else {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)
@@ -899,6 +919,7 @@ mod tests {
             findings: 0,
             ahead: false,
             bulk: false,
+            worker: false,
         })
     }
 
@@ -1362,6 +1383,34 @@ mod tests {
         assert_eq!(state, OperationState::Unknown);
         let id = rig.shared.world.task_operations(task)[0].id;
         (expected, task, id)
+    }
+
+    #[test]
+    fn a_worker_s_plan_keeps_the_host_s_cancel_and_its_receipts() {
+        for closing in [None, Some(Closing::Reconcile)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let (expected, task, id) = lost_answer(&rig, &mut slot);
+            let plan = plan(expected, closing);
+            let plan = Arc::new(TaskPlan {
+                worker: true,
+                ..(*plan).clone()
+            });
+            let role = &mut Slot::all(&plan)[0];
+            if closing.is_some() {
+                assert_eq!(role.step(&mut slot), Ok(Did::Acted), "the cancel");
+                let state = world.task(task).map(|held| held.state);
+                assert_eq!(state, Some(TaskState::Cancelled));
+                assert_eq!(stored(&world, id).state, OperationState::Unknown);
+            }
+            let receipt = receipt_of(&world.snapshot(), &stored(&world, id));
+            assert!(receipt.is_some(), "{closing:?}: a held write");
+            assert_eq!(role.step(&mut slot), Ok(Did::Acted), "{closing:?}");
+            let held = stored(&world, id);
+            assert_eq!((held.state, held.receipt), (Confirmed, receipt));
+            rig.engine.release();
+        }
     }
 
     #[test]
@@ -2214,6 +2263,7 @@ mod tests {
                 findings: 0,
                 ahead: false,
                 bulk: false,
+                worker: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -2267,6 +2317,7 @@ mod tests {
                 expected: expected.clone(),
                 ahead: true,
                 bulk: false,
+                worker: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
