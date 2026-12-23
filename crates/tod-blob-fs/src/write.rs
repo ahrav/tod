@@ -454,8 +454,8 @@ fn rewrite(
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
 /// the log and index headers have different salts, `whole_header` rejects the log header, or the running checksum
 /// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
-/// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
-/// checksummed and calls `sync` after verifying `aFrameCksum`.
+/// at least 32 bytes and `whole_header` rejects its first 32.
+/// When the admitted frame count is above 0, `compare` calls `sync(log)` after `write_prefix` returns `Ok(())`.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,

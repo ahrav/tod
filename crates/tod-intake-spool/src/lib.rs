@@ -604,6 +604,8 @@ impl IntakeSpool {
     /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The open returns the same error if the final checksum over the admitted frames differs from the index header's.
+    /// When `end <= SHORT` and `kept.try_reserve_exact(length)` fails, the open returns `Failed` at "sync the spool's log"
+    /// with code 0 before it writes to the log.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
@@ -1628,6 +1630,7 @@ fn compare(
         for (at, blocks) in (0..).step_by(16 * BLOCK).zip(kept.chunks(16 * BLOCK)) {
             log.write_all_at(blocks, at).map_err(&io)?;
         }
+        drop(kept);
         return sync(log).map_err(&io);
     }
     log.write_all_at(&header, 0).map_err(&io)?;

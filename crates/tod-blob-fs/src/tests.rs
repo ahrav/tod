@@ -6708,6 +6708,7 @@ mod first_use {
         struct ChangesAtASecondRead {
             bytes: Vec<u8>,
             fails: Option<(&'static str, u64)>,
+            accepts: Option<usize>,
             served: std::cell::Cell<u64>,
             rest: std::cell::Cell<bool>,
             calls: std::cell::RefCell<Vec<(&'static str, u64, usize)>>,
@@ -6738,8 +6739,10 @@ mod first_use {
                     return Err(std::io::Error::from_raw_os_error(5));
                 }
                 self.calls.borrow_mut().push(("write", at, bytes.len()));
-                self.written.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
+                let accepted = self.accepts.unwrap_or(bytes.len()).min(bytes.len());
+                let mut written = self.written.borrow_mut();
+                written.extend_from_slice(&bytes[..accepted]);
+                Ok(accepted)
             }
         }
 
@@ -6815,6 +6818,46 @@ mod first_use {
             ];
             let whole = [&three[..], &writes].concat();
             let ends = [&two[..], &writes[..1], &[("write", 1_048_576, 1_048_288)]].concat();
+            let halves = [
+                ("write", 0, 1_048_576),
+                ("write", 524_288, 524_288),
+                ("write", 1_048_576, 1_048_576),
+                ("write", 1_572_864, 524_288),
+                ("write", 2_097_152, 248),
+            ];
+            for (fails, answer, made, length) in [
+                (None, None, 5, laid.len()),
+                (
+                    Some(("write", 524_288)),
+                    Some(Some(("the case's call", 5))),
+                    1,
+                    524_288,
+                ),
+            ] {
+                let file = ChangesAtASecondRead {
+                    bytes: read.clone(),
+                    fails,
+                    accepts: Some(524_288),
+                    ..Default::default()
+                };
+                let (end, sum) = (laid.len() as u64, sums[3_912]);
+                let wrote =
+                    crate::write::write_prefix(&file, &head, end, FRAME, &salts, sum, failed_call);
+                assert_eq!(
+                    wrote.err().map(step_and_code),
+                    answer,
+                    "writes that take 524,288 bytes at most, of which {fails:?} fails"
+                );
+                assert_eq!(
+                    file.calls.take(),
+                    [&three[..], &halves[..made]].concat(),
+                    "each write goes on where the one ahead of it stopped; {fails:?} fails"
+                );
+                assert!(
+                    file.written.take() == laid[..length],
+                    "the bytes accepted are the laid ones in their order; {fails:?} fails"
+                );
+            }
             let mut torn = head;
             torn[24] ^= 1;
             let (first, third) = (32 + 24, 2_096_864 + 24);
@@ -7610,6 +7653,78 @@ mod first_use {
                         "{leg}: the bytes written are the bytes read"
                     );
                 }
+                let salts = &live[16..24];
+                for (made, length) in [(0, 0), (3, 1_048_448), (4, 1_048_448)] {
+                    let (call, at, _) = calls[made];
+                    let file = ChangesAtASecondRead {
+                        bytes: live.clone(),
+                        fails: Some((call, at)),
+                        ..Default::default()
+                    };
+                    let answer = crate::write::write_prefix(
+                        &file,
+                        &head,
+                        end,
+                        FRAME,
+                        salts,
+                        sum,
+                        failed_call,
+                    );
+                    assert_eq!(
+                        answer.err().map(step_and_code),
+                        Some(Some(("the case's call", 5))),
+                        "the answer to a failed {call} at {at}"
+                    );
+                    assert_eq!(
+                        file.calls.take(),
+                        calls[..made],
+                        "the calls ahead of a failed {call} at {at}"
+                    );
+                    assert!(
+                        file.written.take() == live[..length],
+                        "the bytes written ahead of a failed {call} at {at}"
+                    );
+                }
+                let mut other = live.clone();
+                other[3] ^= 1;
+                let big = other[3] & 1 == 1;
+                let mut own = crate::write::checksum(big, (0, 0), &other[..24]);
+                other[24..28].copy_from_slice(&own.0.to_be_bytes());
+                other[28..32].copy_from_slice(&own.1.to_be_bytes());
+                let turned: [u8; 32] = other[..32].try_into().expect("a header of 32 bytes");
+                for frame in other[32..].as_chunks::<FRAME>().0 {
+                    own = crate::write::checksum(big, own, &frame[..8]);
+                    own = crate::write::checksum(big, own, &frame[24..]);
+                }
+                assert_ne!(own, sum, "the two word orders give two sums");
+                for (leg, given, refusal) in [
+                    ("its own order's sum", own, None),
+                    ("the first order's sum", sum, Some(Some(COMPARISON))),
+                ] {
+                    let file = ChangesAtASecondRead {
+                        bytes: other.clone(),
+                        ..Default::default()
+                    };
+                    let answer = crate::write::write_prefix(
+                        &file,
+                        &turned,
+                        end,
+                        FRAME,
+                        salts,
+                        given,
+                        failed_call,
+                    );
+                    assert_eq!(
+                        answer.err().map(step_and_code),
+                        refusal,
+                        "a header of the other word order beside {leg}"
+                    );
+                    assert_eq!(file.calls.take(), calls, "the calls beside {leg}");
+                    assert!(
+                        file.written.take() == other,
+                        "the bytes written are the bytes read beside {leg}"
+                    );
+                }
                 let mut named = vec![STORED];
                 named.extend(payloads.iter().map(Vec::as_slice));
                 assert_eq!(
@@ -7632,10 +7747,10 @@ mod first_use {
                     end > 32 + 4 * 1_048_416,
                     "the log spans five pieces or more: {end} bytes"
                 );
-                let across = 32 + (983_040 - 32) / frame * frame;
+                let across = 32 + (2_097_152 - 32) / frame * frame;
                 assert!(
-                    (across + 24..across + frame).contains(&983_040),
-                    "the frame at {across} runs across the first write's end"
+                    (across + 24..across + frame).contains(&2_097_152),
+                    "the frame at {across} runs across the second write's end"
                 );
                 let mut changed = before.clone();
                 for frame in [32, across, 32 + 1_048_416, end - frame] {

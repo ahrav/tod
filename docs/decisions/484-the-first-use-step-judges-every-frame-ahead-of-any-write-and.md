@@ -56,16 +56,23 @@ In the record store `write_prefix` chooses the path, `lay_prefix` is the first a
 second. `compare` turns every answer but a pass into the refusal, with no sync. In the blob store `write_prefix`
 chooses the path and holds the second, and `lay_prefix` is the first. `write_prefix` refuses ahead of any call where
 the salts it was given differ from the header's or the header is not whole, which `compare` has judged ahead of the
-call. In the spool `compare` holds both.
+call. `lay_prefix` of the blob store judges nothing of the header it is given: `write_prefix`, its one caller, does so
+ahead of the call, and in both stores `write_prefix` alone holds `lay_prefix` to a short log. In the spool `compare`
+holds both paths.
 
 ## The bound
 
 8 MiB stands above the logs that the stores' own passes leave. The record store and the spool run a pass from 1,000
 frames on, which at the engine's page of 4,096 bytes end at 4,120,032 bytes, and the blob store from 1,024,000 bytes
 of pages on. A log grows past that where a reader or a refused pass holds the copy back, or where one commit is large.
-A first use of a short log then holds the admitted range once in memory, so three stores that open together hold at
-most 24 MiB for it. No page size of the engine gives a range that ends at 8 MiB itself, since no frame length of 536
-to 65,560 bytes divides 8,388,576; the cases at the bound use frames of 4,256 bytes, 1,971 of which end there.
+A first use of a short log then holds the admitted range once in memory, at most 8 MiB, and frees it when its writes
+end. The record store and the spool run the step in their open, and the blob store at the first put or get of each
+compartment, one at a time under its handle's lock. The service's start opens the record store and then the spool on
+one thread, so one such buffer stands at a time there. First uses that run at once on separate handles hold one buffer
+each: one handle of each of the three stores holds at most 24 MiB together, and each further handle adds up to 8 MiB.
+These figures count the step's own buffers and not the process's resident memory, which has no reading on this form.
+No page size of the engine gives a range that ends at 8 MiB itself, since no frame length of 536 to 65,560 bytes
+divides 8,388,576; the cases at the bound use frames of 4,256 bytes, 1,971 of which end there.
 
 ## The kernel's part
 
@@ -101,8 +108,10 @@ cannot drop it ahead of the sync. An earlier form of this ticket judged every fr
 piece again in a second. It left a piece's pages clean between the two reads, and where the kernel drops them there,
 the second read answers the device's bytes, the step refuses, and a put that answered `Ok` is absent at a later start.
 
-A short log's bytes now stand in the step's own buffer from their one read to their write, so no drop of the cache's
-pages behind that read reaches them, and nothing is written ahead of the judgement of the last frame.
+A short log that the step goes on to write now has its bytes in the step's own buffer from their one read to their
+write, so no drop of the cache's pages behind that read reaches them. Nothing is written ahead of the judgement of the
+last frame. Where the step refuses, the buffer goes with nothing written, and "What the form gives up" states what
+that can cost.
 
 An outside measurement read both states on 22 December 2026, over a scratch form that holds the bytes as this one does
 and shares no line with it:
@@ -113,23 +122,35 @@ and shares no line with it:
 | stale bytes on the device, with the log's clean pages dropped behind the first read of a piece: 12 rows | in 0 | in 12 | in 0 |
 
 In the second kind of row the form that read twice left 337 or 338 of 490 puts absent in the record store and 109 or
-110 of 190 appends in the spool, and it cut a compartment's log at 1,956 or 1,958 of 6,104 frames. The default branch
-loses the same where the drop comes ahead of its read of the piece.
+110 of 190 appends in the spool, and it cut a compartment's log at 1,956 or 1,958 of 6,104 frames; this entry has no
+length of those logs. Where the drop comes ahead of its read of the piece the default branch refuses too, behind the
+writes of the pieces ahead of that one.
 
 **These rows are of a scratch form, and the rows on this change's head are pending at this commit**, on both sides of
 the bound and beside the default branch. An outside measurement runs them, and the pull request's description carries
-their readings before it lands. Every row rests on a model in which a write marks its whole page and the write-back
-writes marked pages whole, on a host of 4,096-byte pages.
+their readings before it lands. No row yet drops a later piece ahead of its read while an earlier piece stands in the
+cache alone, which is the state of the second point of "What the form gives up"; the description lists it as open.
+Every row rests on a model in which a write marks its whole page and the write-back writes marked pages whole, on a
+host of 4,096-byte pages.
 
 ## What the form gives up
 
 - **Memory at a first use of a short log**: the admitted range once, at most 8 MiB, where the landed step held one
-  piece of at most 1 MiB. The outside measurement read about 4 MB more than on the default branch for a first use over
-  a log of 4 MB, on the scratch form.
+  piece of at most 1 MiB. By the code a first use over 1,000 admitted frames of a 4,096-byte page asks for a buffer of
+  4,120,032 bytes where the landed step asked for 1,046,480, which is 3,073,552 bytes more. These are sizes of the
+  step's buffer and not resident memory.
+- **The pieces read ahead of a refusal.** The landed step wrote each piece back right behind its read, so behind a
+  refusal those pages were dirty and the write-back could carry them to the device. A refused short log has no byte
+  written, by a differing sum or a failed read alike, so a page that an earlier refused sync left clean and off the
+  device stays clean. Where the kernel then drops it, a later start can miss puts that answered `Ok` behind frames that
+  the earlier refused sync left off the device, and puts under `Durability::NoSync` in the blob store. The landed
+  step's write-back could have kept them and did not promise it, since neither form syncs at the refusal. A commit
+  whose own sync failed answered its error. A retry while those pages are still cached can write and sync the admitted
+  range, so the loss needs a further drop or a reboot ahead of that retry. As read from the code; no row.
 - **16 bytes of each frame of a short log as the log held them.** The step writes a frame's salts and stored sum from
   its own computation, so a changed byte there is laid anew and the open passes.
-- **One path.** A log's length decides which of the two states above it is safe against, and the two paths hold two
-  loops over the frames in each store.
+- **One path.** A log's length decides which of the two states above it is safe against, for a short log where the step
+  does not refuse, and the two paths hold two loops over the frames in each store.
 
 The time of a first use has no reading on this form. It reads and writes the admitted range once, as the landed step
 does, and it also fills the buffer with zeros ahead of the reads.
@@ -140,12 +161,21 @@ does, and it also fills the buffer with zeros ahead of the reads.
   reach the device behind the refusal, and puts that answered `Ok` are then absent at the next start.
 - **The kernel's condition of the block rule**, as "The kernel's part" states. No row: the outside model marks pages of
   4,096 bytes.
-- **A failed allocation** of a short log's buffer fails the first use at the log's I/O step, with nothing written. The
-  next first use tries it again. On a kernel that overcommits memory the reservation can pass and the process can be
-  killed where it fills the buffer, still ahead of the first write; no measurement ran a first use under a memory bound
-  that cannot hold the log.
+- **A failed allocation** of a short log's buffer fails the first use at the log's I/O step with code 0, with nothing
+  written. In the record store and the spool the open fails, and the next open tries it again. In the blob store it
+  quarantines the handle as a failed read of the log does: where it is the handle's first fault, each later put of one
+  or more payloads, in every compartment, and each `get` of a compartment whose first use has not passed answer that
+  quarantine, and a `get` of a used compartment still answers. A new handle tries the first use again, and memory may
+  still be short. On a kernel that overcommits memory the reservation can pass and the process can be killed where it
+  fills the buffer, still ahead of the first write.
+- **Memory pressure from the buffer itself.** The step fills the whole buffer ahead of its first read of a frame. Under
+  a memory limit that this fill reaches, the kernel can drop the log's clean pages there; where an earlier refused sync
+  left them off the device, the step then reads the device's bytes and refuses. The landed step filled at most 1 MiB
+  ahead of its first read. As read from the code: no measurement ran a first use under a memory bound that cannot hold
+  the buffer beside the cached log.
 - A drop of the log's clean pages ahead of the step's read of them, over a device that lacks them: the step reads the
-  device's bytes and refuses, as landed.
+  device's bytes and refuses. The answer is the landed one. What stands behind it is not, as "What the form gives up"
+  states in its point on the pieces read ahead of a refusal.
 - A wrong read that leaves the running sum equal passes: the engine's checksum is the one judge of a frame's first
   8 bytes and page. As read; no row.
 - The engine's own wrong read at a start stays the stated limit of entry 455, in its point on a wrong read by the
@@ -168,7 +198,8 @@ No measurement ran the service's own start over a byte changed in the cache or a
 
 A first use beside a sound log answers as it did and leaves the same bytes. Beside a short log whose frames differ
 from what the engine admitted it is refused as it was, now with the log's bytes and its modification time as they
-stood. Beside a short log whose admitted frames hold other bytes at bytes 8 to 23 alone it still passes, and the log
+stood. Pages that an earlier refused sync left clean and off the device stay so behind that refusal, and a reboot drops
+them. Beside a short log whose admitted frames hold other bytes at bytes 8 to 23 alone it still passes, and the log
 then holds the engine's own bytes there. Beside a long log nothing changes. No public item, port, error value, step
 text or statement changes, and the operator's acts at a refusal stay those of entry 455.
 
@@ -190,7 +221,10 @@ The spool holds the same through its opens: `a_first_open_refuses_a_changed_page
 `a_first_open_lays_each_frames_salts_and_stored_checksum_over_changed_ones`,
 `a_first_open_writes_a_log_of_two_whole_pieces_to_its_end`,
 `a_first_open_beside_a_log_above_8_mib_reads_and_writes_each_piece_in_turn_and_refuses_a_changed_page` and the case at
-the bound under the name above. No case fails the spool's own reservation. The blob store also holds
+the bound under the name above. In a test binary of its own, `tests/reservation.rs`,
+`a_first_open_that_cannot_reserve_the_logs_bytes_fails_at_the_logs_step_and_writes_nothing` fails the spool's
+reservation through an open: its global allocator refuses one armed size and holds the crate's one `unsafe` code. The
+blob store also holds
 `the_comparison_lays_each_frames_salts_and_stored_checksum_over_changed_ones`.
 
 Ten landed cases change an expectation, and the pull request's description names each with its old and its new value.
@@ -269,8 +303,8 @@ with each frame's salts and stored sum laid. Each sentence is quoted whole from 
   writes the buffer and then syncs the log; where they differ it refuses with nothing written.
 - Lines 199 to 201: "A refused call's step has copied no frame: the store file keeps the bytes it held at the step,
   no checkpoint ran in the step, and the log's file holds what the step read. The pieces that the step wrote back
-  hold the bytes it read, with no sync behind them." Now: a refused call has written no byte of the log; the rest
-  holds.
+  hold the bytes it read, with no sync behind them." Now: a refused call has written no byte of the log and leaves the
+  sound pieces it read as clean as they were; the rest holds.
 - Lines 305 to 307: "A frame of an earlier generation of the log with the admitted frame's page number, commit mark
   and page passes the comparison with other bytes there; a later recovery would end its prefix ahead of that frame."
   Now: such a frame passes the comparison, and the step lays the admitted salts and stored sum over those bytes, so
@@ -310,7 +344,8 @@ with each frame's salts and stored sum laid. Each sentence is quoted whole from 
   was refused. The second reason stands.
 - Lines 208 to 210: "A refused call has copied no frame: the compartment's file keeps its bytes, no checkpoint ran,
   the pieces that the step wrote back hold the bytes it read with no sync behind them, and the handle's close leaves
-  both files as they are." Now: a refused call has written no byte of the log; the rest holds.
+  both files as they are." Now: a refused call has written no byte of the log and leaves the sound pieces it read as
+  clean as they were; the rest holds.
 - Lines 271 to 276: "The step writes each frame's bytes 8 to 23 back as it read them, so a frame whose salts or
   stored checksum are not the ones the engine's recovery computes for it, a frame of an earlier generation among
   them, passes the comparison. Behind a stop inside the pass that leaves the log to a recovery that rebuilds the
@@ -334,7 +369,8 @@ with each frame's salts and stored sum laid. Each sentence is quoted whole from 
   buffer from offset 0 and then syncs the log so.
 - Lines 189 to 190: "A refused open has copied no frame: the spool's file keeps its bytes, no checkpoint ran, and the
   log's file holds what the step read. The pieces that the step wrote back hold the bytes it read, with no sync
-  behind them." Now: a refused open has written no byte of the log; the rest holds.
+  behind them." Now: a refused open has written no byte of the log and leaves the sound pieces it read as clean as they
+  were; the rest holds.
 - Lines 235 to 245, in the clause on the log's calls, lines 237 to 238: "its control (passed, the record of the log's
   calls the header's read and write and then one read and one write of each piece of whole frames)". Now: that record
   is the header's read, one read of each of the four pieces, and then four writes, at 0, 1,048,576, 2,097,152 and
@@ -378,8 +414,9 @@ with each frame's salts and stored sum laid. Each sentence is quoted whole from 
 - Line 39: "The refusal by the frames' running checksum stays behind the frames' writes." Now: that refusal stands
   ahead of the step's first write.
 - Line 140, in its point: "the pages of the log beyond its header under a wrong read: the volume's own block check; no
-  row." Now: a wrong read of a page by the step is refused with nothing written, unless it leaves the running sum
-  equal. The engine's own wrong read stays the limit of that entry's later point.
+  row." Now: a wrong read of a page by the step is refused with nothing written, the sound pieces read ahead of it
+  included, unless it leaves the running sum equal. The engine's own wrong read stays the limit of that entry's later
+  point.
 - Lines 268 to 270, under "Now:": "where they are equal and the header is whole it writes the header back and starts
   the running checksum over the header's first 24 bytes; where they differ or the header is not whole it refuses and
   writes nothing." Now: as the point of lines 38 to 39 of entry 347 above.

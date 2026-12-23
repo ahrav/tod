@@ -13859,6 +13859,7 @@ fn a_first_open_makes_no_positioned_call_at_the_end_of_the_admitted_frames() {
 }
 
 const SECOND: u64 = 1_046_512;
+const PAST: std::time::SystemTime = std::time::UNIX_EPOCH;
 
 fn four_pieces(case: &mut Scratch) -> (PathBuf, (Vec<u8>, Vec<u8>), u64) {
     let (dir, _) = long_log(case);
@@ -13874,6 +13875,9 @@ fn four_pieces(case: &mut Scratch) -> (PathBuf, (Vec<u8>, Vec<u8>), u64) {
 fn changed_piece(at: u64, spared: u32) -> (Scratch, PathBuf, (Vec<u8>, Vec<u8>), u64, Stepped) {
     let mut case = case("changed-piece");
     let (dir, before, length) = four_pieces(&mut case);
+    let log = File::options().write(true).open(log_of(&dir));
+    log.and_then(|log| log.set_modified(PAST))
+        .expect("set the log's time");
     recorded::CHANGE.set(Some((at, recorded::Change::Flip(24))));
     recorded::SPARED.set(spared);
     let open = stepped(&dir, false, || {}, |_| {});
@@ -13907,6 +13911,8 @@ fn a_first_open_refuses_a_changed_page_byte_of_a_later_piece_and_writes_nothing(
     let (case, dir, before, length, open) = changed_piece(SECOND, 0);
     let leg = "a page byte of the second piece changed";
     assert_eq!(positioned(), four_reads(length), "{leg}: the step's calls");
+    let found = std::fs::metadata(log_of(&dir)).and_then(|found| found.modified());
+    assert_eq!(found.ok(), Some(PAST), "{leg}: the log's time stands");
     refused_open(&dir, open, (&before.0, &before.1), &long_reads(3), leg);
     case.remove();
 }
@@ -14049,6 +14055,25 @@ fn a_first_open_beside_a_log_above_8_mib_reads_and_writes_each_piece_in_turn_and
         ("write", SECOND, 1_046_480),
     ];
     assert_eq!((calls.len(), &calls[..6]), (20, &start[..]), "the calls");
+    for (made, code) in [(1, 28), (4, 5), (5, 28)] {
+        let (call, at, _) = calls[made];
+        recorded::FAULT.set(Some((call, at, code)));
+        let open = stepped(&dir, false, || {}, |_| {});
+        recorded::FAULT.set(None);
+        let failed = OpenError::Failed {
+            step: "sync the spool's log",
+            code,
+        };
+        assert_eq!(
+            (open.opened.map(drop), open.record, positioned()),
+            (
+                Err(failed),
+                vec![("BEGIN", 0), ("ROLLBACK", 0)],
+                calls[..made].to_vec()
+            ),
+            "a failed {call} at {at}: the system's code behind the calls ahead of it, with no sync"
+        );
+    }
     recorded::CHANGE.set(Some((32 + 8 * 1_046_480, recorded::Change::Flip(24))));
     let open = stepped(&dir, false, || {}, |_| {});
     recorded::CHANGE.set(None);
@@ -14102,6 +14127,17 @@ fn a_log_that_ends_at_8_mib_is_judged_whole_and_one_of_a_frame_more_is_written_p
             (compared, positioned()),
             (Ok(()), expected),
             "a log of zeros in {count} frames that ends at {end}"
+        );
+        let failing = |_: &File| Err(std::io::Error::from_raw_os_error(5));
+        let compared = super::compare(Some(&share), &file, &descriptor, FRAME, &failing);
+        let failed = OpenError::Failed {
+            step: "sync the spool's log",
+            code: 5,
+        };
+        assert_eq!(
+            (compared, positioned()),
+            (Err(failed), pieces(end, FRAME - 24)),
+            "a failed sync of a log that ends at {end}, behind every write"
         );
     }
     assert_eq!(32 + 1_971 * FRAME, 8 << 20, "1,971 frames end at the bound");
