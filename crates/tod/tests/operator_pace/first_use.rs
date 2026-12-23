@@ -161,13 +161,13 @@ fn sampled(label: &str, nth: u64, root: &Path, side: &Side) {
     let exe = std::env::current_exe().expect("the test binary's path");
     let trace = side.dir.join(format!("trace-{nth}"));
     let mut command = Command::new("strace");
-    command.args(["-f", "-ttt", "-o"]).arg(&trace);
+    command.args(["-f", "-y", "-ttt", "-o"]).arg(&trace);
     command.args(["-e", "trace=pread64,pwrite64,fsync,fdatasync"]);
     for log in ["records/store.db-wal", "spool/spool.db-wal"] {
         command.arg("-P").arg(data(root).join(log));
     }
-    command.args(["-e", "inject=pread64:delay_enter=20000"]);
-    command.args(["-e", "inject=fsync,fdatasync:delay_enter=200000"]);
+    command.args(["-e", "inject=pread64:delay_enter=1000"]);
+    command.args(["-e", "inject=fsync,fdatasync:delay_enter=100000"]);
     command
         .arg(exe)
         .args(words())
@@ -180,24 +180,29 @@ fn sampled(label: &str, nth: u64, root: &Path, side: &Side) {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         since.map_or(0, |since| since.as_micros())
     };
+    let traced = || {
+        let text = fs::read_to_string(&trace).unwrap_or_default();
+        let first = text.split_whitespace().next();
+        first.and_then(|pid| pid.parse::<u32>().ok())
+    };
     let lines = side.lines();
     let mut process = command.spawn().expect("the tracer runs");
-    let children = format!("/proc/{0}/task/{0}/children", process.id());
     let (from, mut child) = (Instant::now(), None);
     let mut samples: Vec<(u128, u64)> = Vec::new();
     while from.elapsed() < Duration::from_secs(60) && side.lines() <= lines {
-        if child.is_none() {
-            let listed = fs::read_to_string(&children).unwrap_or_default();
-            child = listed.split_whitespace().next().and_then(|pid| pid.parse::<u32>().ok());
-        }
+        child = child.or_else(traced);
         if let Some(rss) = child.and_then(|pid| status_kb(pid, "VmRSS")) {
             samples.push((epoch(), rss));
         }
-        std::thread::sleep(Duration::from_micros(300));
+        std::thread::sleep(Duration::from_micros(200));
     }
+    let came = side.lines() > lines;
+    let child = child.or_else(traced);
     let peak = child.and_then(|pid| status_kb(pid, "VmHWM"));
-    if let Some(pid) = child {
-        let _ = support::signal(pid, support::SIGTERM);
+    let ended = child.map(|pid| support::signal(pid, support::SIGTERM));
+    let gone = |process: &mut std::process::Child| matches!(process.try_wait(), Ok(Some(_)));
+    if !comes_inside(Duration::from_secs(20), || gone(&mut process)) {
+        let _ = child.map(|pid| support::signal(pid, 9));
     }
     let _ = process.wait();
     let text = fs::read_to_string(&trace).unwrap_or_default();
@@ -214,14 +219,37 @@ fn sampled(label: &str, nth: u64, root: &Path, side: &Side) {
             continue;
         };
         let entered = seconds * 1_000_000 + micros;
-        let inside = samples.iter().find(|(read, _)| *read >= entered + 5_000);
+        let args = call.split(") = ").next().unwrap_or(call);
+        let mut last = args.rsplit(", ");
+        let (offset, count) = (last.next().unwrap_or(""), last.next().unwrap_or(""));
+        let large = count.parse::<u64>().is_ok_and(|count| count >= 65_536);
+        if !(large || call.contains("sync(")) {
+            continue;
+        }
+        let log = if call.contains("spool.db-wal") {
+            "the spool's log"
+        } else {
+            "the record store's log"
+        };
+        let name = call.split('(').next().unwrap_or("");
+        let inside = samples.iter().find(|(read, _)| *read >= entered + 300);
         let rss = inside.map(|(_, rss)| *rss);
-        let call: String = call.chars().take(40).collect();
-        told.push(format!("{call}: VmRSS {rss:?} kB 5 ms inside the call's delay"));
+        let ms = entered.saturating_sub(samples.first().map_or(entered, |first| first.0)) / 1_000;
+        let sized = if large {
+            format!(" of {count} bytes at {offset}")
+        } else {
+            String::new()
+        };
+        told.push(format!("{ms} ms: {name} on {log}{sized}: VmRSS {rss:?} kB"));
     }
+    let low = samples.iter().map(|sample| sample.1).min();
+    let high = samples.iter().map(|sample| sample.1).max();
     println!(
-        "{label}: start {nth}: a start traced with each read of the two logs held 20 ms at its entry and \
-         each sync 200 ms; {} samples of VmRSS; VmHWM at the start line {peak:?} kB; the calls: {told:#?}",
+        "{label}: start {nth}: a start traced with each read of the two logs held 1 ms at its entry and \
+         each sync 100 ms; the service's process {child:?}; its start line came={came}; {} samples of \
+         VmRSS from {low:?} to {high:?} kB; VmHWM at the start line {peak:?} kB; ended by SIGTERM: \
+         {ended:?}; the reads and writes of 65,536 bytes or more and the syncs, each with the first \
+         sample 0.3 ms inside its entry: {told:#?}",
         samples.len()
     );
 }
