@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
     Case, Side, at_rest, binary, comes_inside, data, ended_by_kill, ended_by_term, file, free_port,
@@ -157,6 +157,75 @@ fn status_kb(pid: u32, name: &str) -> Option<u64> {
         .ok()
 }
 
+fn sampled(label: &str, nth: u64, root: &Path, side: &Side) {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let trace = side.dir.join(format!("trace-{nth}"));
+    let mut command = Command::new("strace");
+    command.args(["-f", "-ttt", "-o"]).arg(&trace);
+    command.args(["-e", "trace=pread64,pwrite64,fsync,fdatasync"]);
+    for log in ["records/store.db-wal", "spool/spool.db-wal"] {
+        command.arg("-P").arg(data(root).join(log));
+    }
+    command.args(["-e", "inject=pread64:delay_enter=20000"]);
+    command.args(["-e", "inject=fsync,fdatasync:delay_enter=200000"]);
+    command
+        .arg(exe)
+        .args(words())
+        .envs(given(side))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(file(side, "out"))
+        .stderr(file(side, "err"));
+    let epoch = || {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        since.map_or(0, |since| since.as_micros())
+    };
+    let lines = side.lines();
+    let mut process = command.spawn().expect("the tracer runs");
+    let children = format!("/proc/{0}/task/{0}/children", process.id());
+    let (from, mut child) = (Instant::now(), None);
+    let mut samples: Vec<(u128, u64)> = Vec::new();
+    while from.elapsed() < Duration::from_secs(60) && side.lines() <= lines {
+        if child.is_none() {
+            let listed = fs::read_to_string(&children).unwrap_or_default();
+            child = listed.split_whitespace().next().and_then(|pid| pid.parse::<u32>().ok());
+        }
+        if let Some(rss) = child.and_then(|pid| status_kb(pid, "VmRSS")) {
+            samples.push((epoch(), rss));
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let peak = child.and_then(|pid| status_kb(pid, "VmHWM"));
+    if let Some(pid) = child {
+        let _ = support::signal(pid, support::SIGTERM);
+    }
+    let _ = process.wait();
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    let mut told = Vec::new();
+    for line in text.lines().filter(|line| !line.contains("resumed")) {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(_), Some(at), Some(call)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some((seconds, micros)) = at.split_once('.') else {
+            continue;
+        };
+        let (Ok(seconds), Ok(micros)) = (seconds.parse::<u128>(), micros.parse::<u128>()) else {
+            continue;
+        };
+        let entered = seconds * 1_000_000 + micros;
+        let inside = samples.iter().find(|(read, _)| *read >= entered + 5_000);
+        let rss = inside.map(|(_, rss)| *rss);
+        let call: String = call.chars().take(40).collect();
+        told.push(format!("{call}: VmRSS {rss:?} kB 5 ms inside the call's delay"));
+    }
+    println!(
+        "{label}: start {nth}: a start traced with each read of the two logs held 20 ms at its entry and \
+         each sync 200 ms; {} samples of VmRSS; VmHWM at the start line {peak:?} kB; the calls: {told:#?}",
+        samples.len()
+    );
+}
+
 fn killed_at(root: &Path, side: &Side, log: &Path, nth: u64) -> String {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut command = Command::new("strace");
@@ -196,6 +265,9 @@ fn started(label: &str, nth: u64, from: &Path, ids: &[String]) {
     side.port = free_port();
     let side = side;
     let ahead = sizes(root);
+    if std::env::var_os("TOD_BOUND_SAMPLE").is_some() {
+        sampled(label, nth, root, &side);
+    }
     if let Ok(aimed) = std::env::var("TOD_BOUND_KILL_LOG") {
         let log = data(root).join(aimed);
         let kills: Vec<String> = (1..=knob("TOD_BOUND_KILLS", 0))
