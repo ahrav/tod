@@ -7149,6 +7149,48 @@ mod first_use {
         }
 
         #[test]
+        fn a_log_below_8_mib_that_breaks_at_bytes_8_to_23_behind_its_first_frame_passes_with_each_frame_laid()
+         {
+            const FRAME: usize = 4_096 + 24;
+            let (laid, sum) = sound_log(FRAME, 600);
+            let end = laid.len() as u64;
+            let mut legs = Vec::new();
+            for byte in [8, 15, 16, 19, 20, 23] {
+                legs.push((
+                    format!("byte {byte} of frame 301"),
+                    300..301,
+                    byte..byte + 1,
+                ));
+            }
+            let leg = "bytes 8 to 23 of frame 301 and of each frame behind it".to_owned();
+            legs.push((leg, 300..600, 8..24));
+            legs.push(("byte 16 of the last frame".to_owned(), 599..600, 16..17));
+            for (leg, frames, flipped) in legs {
+                let mut bytes = laid.clone();
+                let changed = bytes[32..].as_chunks_mut::<FRAME>().0.iter_mut();
+                for each in changed.skip(frames.start).take(frames.len()) {
+                    for byte in &mut each[flipped.clone()] {
+                        *byte ^= 1;
+                    }
+                }
+                let file = ChangesAtASecondRead {
+                    bytes,
+                    ..Default::default()
+                };
+                assert_eq!(written_prefix(&file, FRAME, sum), None, "{leg}: the pass");
+                assert_eq!(
+                    file.calls.take(),
+                    each_piece_then_the_writes(end, FRAME as u64)[1..],
+                    "{leg}: each read, then the writes"
+                );
+                assert!(
+                    file.written.take() == laid,
+                    "{leg}: the bytes written hold each frame's salts and running checksum"
+                );
+            }
+        }
+
+        #[test]
         fn a_log_that_ends_at_8_mib_is_judged_whole_and_one_of_a_frame_more_is_written_piece_by_piece()
          {
             const FRAME: u64 = 4_256;

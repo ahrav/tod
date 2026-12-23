@@ -13946,15 +13946,24 @@ fn a_first_open_reads_each_piece_of_a_log_below_8_mib_once_and_writes_what_it_re
 
 #[test]
 fn a_first_open_lays_each_frames_salts_and_stored_checksum_over_changed_ones() {
-    laid_over(&[8, 16]);
-    laid_over(&std::array::from_fn::<_, 16, _>(|byte| 8 + byte));
+    laid_over(32, &[8, 16]);
+    laid_over(32, &std::array::from_fn::<_, 16, _>(|byte| 8 + byte));
 }
 
-fn laid_over(flipped: &[usize]) {
+#[test]
+fn a_first_open_lays_each_frame_from_a_break_behind_the_first_frame_on() {
+    const BEHIND: u64 = 32 + 100 * 4_120;
+    for byte in [8, 15, 16, 19, 20, 23] {
+        laid_over(BEHIND, &[byte]);
+    }
+    laid_over(BEHIND, &std::array::from_fn::<_, 16, _>(|byte| 8 + byte));
+}
+
+fn laid_over(first: u64, flipped: &[usize]) {
     let mut case = case("laid-frames");
     let (dir, before, length) = four_pieces(&mut case);
     let mut changed = before.1.clone();
-    for frame in [32, SECOND, length - 4_120] {
+    for frame in [first, SECOND, length - 4_120] {
         let frame = usize::try_from(frame).expect("a frame's offset");
         for byte in flipped {
             changed[frame + byte] ^= 1;
