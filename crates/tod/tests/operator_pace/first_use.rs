@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    Case, Side, at_rest, comes_inside, data, ended_by_kill, ended_by_term, free_port, knob,
+    Case, Side, at_rest, binary, comes_inside, data, ended_by_kill, ended_by_term, free_port, knob,
     pair_plain, pairs_by, plain, post, rows, shell, start, support,
 };
 
@@ -55,6 +55,18 @@ fn made(label: &str, kept: &Path, keep: Option<&Path>) -> (PathBuf, Vec<String>,
     assert!(
         by_reference(kept, &root),
         "{label}: the kept root is copied"
+    );
+    let read = format!(
+        "find {} -type f -exec cat {{}} + > /dev/null",
+        data(&root).display()
+    );
+    let read = shell(&read);
+    let opened = Instant::now();
+    let said = binary(&root, &["status"]);
+    println!(
+        "{label}: the kept root copied; each file read once: {read}; this build's status on the \
+         stopped root in {} ms: {said}",
+        opened.elapsed().as_millis()
     );
     let mut side = Side::new(side_case.root(), &root);
     side.port = free_port();
