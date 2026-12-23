@@ -118,6 +118,7 @@ mod sim {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
         graded!(a_step_over_the_bound_is_refused_under_its_lease);
+        graded!(a_worker_runs_the_plan_s_rows);
     }
     mod i11 {
         graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
@@ -839,11 +840,12 @@ mod witness {
     use tod_sim::report::{Case, Decision, Oracle, sweep};
     use tod_sim::roles::tasks::witness as roles;
     use tod_sim::roles::waits::witness as waits;
+    use tod_sim::roles::worker::witness as worker;
     use tod_sim::scenarios::tasks::{I2, I2_SHAPE, run_shape};
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 43] = [
+    const WITNESSES: [(&str, Option<&str>); 49] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -887,6 +889,12 @@ mod witness {
         (roles::STEP_TOO_LARGE[1], Some(wait_cases::I6_BOUND)),
         (roles::STEP_TOO_LARGE[2], Some(wait_cases::I6_BOUND)),
         (roles::STEP_OTHER, Some(wait_cases::I6_BOUND)),
+        (worker::IDLE, Some(wait_cases::I6_WORKER)),
+        (worker::CLAIMED, Some(wait_cases::I6_WORKER)),
+        (worker::STARTED, Some(wait_cases::I6_WORKER)),
+        (worker::RELAYED, Some(wait_cases::I6_WORKER)),
+        (worker::ENDED, Some(wait_cases::I6_WORKER)),
+        (worker::SWEPT, Some(wait_cases::I6_WORKER)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
