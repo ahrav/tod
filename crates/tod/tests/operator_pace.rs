@@ -12,6 +12,9 @@ mod support;
 #[path = "operator_pace/row_read.rs"]
 mod row_read;
 
+#[path = "operator_pace/failed_commit.rs"]
+mod failed_commit;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -14887,6 +14890,162 @@ fn prefixes_of(main: &Path, scratch: &Path, from: usize, engine: bool) -> Vec<(u
     told
 }
 
+/// `cuts_of` requests reflink copies in `scratch` for `main` and its existing `-wal` and `-shm` files.
+fn cuts_of(
+    main: &Path,
+    scratch: &Path,
+    most: usize,
+    in_place: bool,
+    draw: &mut dyn FnMut(u64) -> u64,
+) -> Vec<(String, String)> {
+    use std::os::unix::fs::FileExt;
+
+    let mut told = Vec::new();
+    let _ = fs::remove_dir_all(scratch);
+    let Some(name) = main.file_name() else {
+        return told;
+    };
+    let copy = scratch.join(name);
+    let mut laid = fs::create_dir_all(scratch).is_ok();
+    for end in ["", "-wal", "-shm"] {
+        let (source, target) = (main.display(), copy.display());
+        let stands = Path::new(&format!("{source}{end}")).exists();
+        let line = format!("cp --reflink=always {source}{end} {target}{end}");
+        laid = laid && (!stands || shell(&line));
+    }
+    let log = fs::read(format!("{}-wal", copy.display())).unwrap_or_default();
+    let plain = pair_plain(&copy, scratch);
+    let Some(size) = usize::try_from(plain.page)
+        .ok()
+        .filter(|size| laid && *size >= 512)
+    else {
+        return told;
+    };
+    let (order, _, _) = committed(&log, plain.page);
+    let frame = 24 + size;
+    let now_salt = big_word(&log, 16);
+    let mut tail: Vec<(u32, usize, bool)> = Vec::new();
+    let mut before: Option<Vec<u8>> = None;
+    let mut at = 32 + order.len() * frame;
+    while log.len() >= 32 && at + frame <= log.len() {
+        let head = &log[at..at + 24];
+        let first = big_word(head, 8);
+        if first == now_salt {
+            at += frame;
+            continue;
+        }
+        let salts = head[8..16].to_vec();
+        if first != now_salt.wrapping_sub(1) || *before.get_or_insert(salts.clone()) != salts {
+            break;
+        }
+        tail.push((big_word(head, 0), at + 24, big_word(head, 4) != 0));
+        at += frame;
+    }
+    let ends: Vec<usize> = (1..=tail.len()).filter(|nth| tail[nth - 1].2).collect();
+    let (ahead, through) = match ends[..] {
+        [.., ahead, through] => (ahead, through),
+        [through] => (0, through),
+        [] => (0, 0),
+    };
+    let mut candidates: Vec<(u32, usize, Vec<usize>, &str)> = Vec::new();
+    let mut bases: BTreeMap<u32, usize> = BTreeMap::new();
+    for (number, at, _) in tail.iter().take(ahead).skip(1) {
+        bases.insert(*number, *at);
+    }
+    for (number, base) in &bases {
+        let last = tail[ahead..through].iter().filter(|one| one.0 == *number);
+        let valid = order.iter().filter(|one| one.0 == *number);
+        let later = last.map(|one| one.1).chain(valid.map(|one| one.1));
+        candidates.push((*number, *base, later.collect(), "tail"));
+    }
+    let copied = plain.copied.unwrap_or(0);
+    let mut floor: BTreeMap<u32, usize> = BTreeMap::new();
+    for (number, at) in order.iter().take(copied) {
+        floor.insert(*number, *at);
+    }
+    for (number, base) in &floor {
+        let later = order.iter().skip(copied).filter(|one| one.0 == *number);
+        candidates.push((*number, *base, later.map(|one| one.1).collect(), "index"));
+    }
+    candidates.retain(|(number, _, later, _)| {
+        !later.is_empty() && u64::from(*number) <= plain.main_pages
+    });
+    let Ok(file) = File::options().read(true).write(true).open(&copy) else {
+        return told;
+    };
+    let image = |at: usize| &log[at..at + size];
+    let answer =
+        || built_read(&copy).map_or_else(|| "not read".to_owned(), |told| format!("{told:?}"));
+    let half = u64::try_from(size / 2).unwrap_or(256);
+    let mut kept: Option<(u64, Vec<u8>, String)> = None;
+    for _ in 0..most.min(candidates.len()) {
+        let pick = usize::try_from(draw(candidates.len() as u64)).unwrap_or(0);
+        let (number, base, later, read) = candidates.swap_remove(pick);
+        let place = (u64::from(number) - 1) * plain.page;
+        let mut stood = vec![0_u8; size];
+        if file.read_exact_at(&mut stood, place).is_err() {
+            continue;
+        }
+        let base = image(base);
+        let whole = |made: &[u8]| made == base || later.iter().any(|at| made == image(*at));
+        let mut states: Vec<(String, Vec<u8>)> = Vec::new();
+        states.push((
+            "a page of other bytes".to_owned(),
+            base.iter().map(|byte| !byte).collect(),
+        ));
+        let newest = image(*later.last().expect("a later image"));
+        let drawn = 1 + usize::try_from(draw(plain.page - 1)).unwrap_or(0);
+        for cut in [1, size / 2 + 1, size - 1, drawn] {
+            let made = [&newest[..cut], &base[cut..]].concat();
+            let kind = format!(
+                "cut once off a 4,096 boundary, one whole image={}",
+                whole(&made)
+            );
+            states.push((kind, made));
+        }
+        let middle = later
+            .iter()
+            .rev()
+            .map(|at| image(*at))
+            .find(|one| *one != newest);
+        if let Some(middle) = middle {
+            let first = 1 + usize::try_from(draw(half - 1)).unwrap_or(0);
+            let second = size / 2 + 1 + usize::try_from(draw(half - 2)).unwrap_or(0);
+            let made = [&newest[..first], &middle[first..second], &base[second..]].concat();
+            let kind = format!("cut twice, one whole image={}", whole(&made));
+            states.push((kind, made));
+        }
+        for (kind, made) in &states {
+            if file.write_all_at(made, place).is_ok() {
+                told.push((
+                    format!("a page that the {read} read names: {kind}"),
+                    answer(),
+                ));
+            }
+        }
+        let _ = file.write_all_at(&stood, place);
+        if let Some((kind, made)) = states.pop() {
+            kept = Some((
+                place,
+                made,
+                format!("a page that the {read} read names: {kind}"),
+            ));
+        }
+    }
+    if let Some((place, made, kind)) = kept.filter(|_| in_place) {
+        let real = File::options().write(true).open(main);
+        let wrote = real.is_ok_and(|real| real.write_all_at(&made, place).is_ok());
+        let said =
+            built_read(main).map_or_else(|| "not read".to_owned(), |told| format!("{told:?}"));
+        told.push((
+            format!("written into the root itself ({wrote}): {kind}"),
+            said,
+        ));
+    }
+    let _ = fs::remove_dir_all(scratch);
+    told
+}
+
 #[test]
 fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_service() {
     let label = "tell";
@@ -14961,6 +15120,10 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut four_refused: Vec<String> = Vec::new();
     let mut built_tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut built_spoke: Vec<String> = Vec::new();
+    let cuts = usize::try_from(knob("TOD_TELL_CUTS", 0)).unwrap_or(0);
+    let cut_in_place = std::env::var_os("TOD_TELL_CUT_IN_PLACE").is_some();
+    let mut cut_tally: BTreeMap<String, u64> = BTreeMap::new();
+    let mut cut_spoke: Vec<String> = Vec::new();
     let mut count_strays = |place: &str, pair: &Pair| {
         let [size, _, counter, ..] = pair.verdicts();
         *strays
@@ -15372,6 +15535,20 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     }
                     prefix_odd_logs += u64::from(any_odd);
                 }
+                if cuts > 0 && pair.commits > 0 {
+                    let beside = data(root).ancestors().nth(4).unwrap_or(root).to_path_buf();
+                    let scratch = beside.join(format!("cuts-{}", std::process::id()));
+                    let main = data(root).join(&pair.name);
+                    for (state, answer) in cuts_of(&main, &scratch, cuts, cut_in_place, &mut draw) {
+                        let silent = answer == "Some(None)";
+                        if !silent && !state.contains("other bytes") && cut_spoke.len() < 40 {
+                            cut_spoke.push(format!("stop {nth} {kind} {store}: {state}: {answer}"));
+                        }
+                        *cut_tally
+                            .entry(format!("{store}: {state}: {answer}"))
+                            .or_default() += 1;
+                    }
+                }
                 *tally
                     .entry(format!("{kind} {store} {}", pair.state()))
                     .or_default() += 1;
@@ -15502,6 +15679,16 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         shown(&prefix_odd),
         prefix_refused.len(),
         shown(&prefix_refused)
+    );
+    println!(
+        "{label}: made pages in a copy of each stop's pair, by store, read and state, with the built \
+         read's answer: {cut_tally:#?}; cut pages that it spoke of: {} {cut_spoke:#?}",
+        cut_spoke.len()
+    );
+    let said_by_starts = fs::read_to_string(side.dir.join("err")).unwrap_or_default();
+    println!(
+        "{label}: lines of the starts' standard error that name a refusal of a pair: {}",
+        said_by_starts.matches("not of one life").count()
     );
     let sound = rows.faults.iter().all(|count| *count == 0) && rows.events >= ids.len();
     assert!(sound, "{label}: the rows: {}", rows.line());
