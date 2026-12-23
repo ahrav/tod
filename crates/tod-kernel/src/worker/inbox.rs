@@ -104,7 +104,8 @@ impl Worker {
                     match retire(&self.kernel, row.id, task) {
                         Ok(Retire::Retired) => done.retired += 1,
                         Ok(Retire::Left) => {}
-                        Ok(Retire::Unclaimed) | Err(_) => read_on = false,
+                        Ok(Retire::Unclaimed) => read_on &= ahead == Ahead::Intake,
+                        Err(_) => read_on = false,
                     }
                 } else {
                     read_on = false;
@@ -359,7 +360,9 @@ fn goal_event_task(row: &PendingEvent) -> Option<TaskId> {
 
 enum Retire {
     Retired,
+    /// `retire` returns `Unclaimed` when it reads the task as `Pending`.
     Unclaimed,
+    /// `retire` returns `Left` for a `Running` task whether or not its lease has expired.
     Left,
 }
 
@@ -440,12 +443,59 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use tod_core::ports::record_store::PageLimit;
+    use tod_core::ports::record_store::{PageLimit, PendingEvent};
     use tod_core::ports::runner::InMemoryRunner;
     use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::records::{CorrelationId, Position, SourceId, Timestamp};
+    use tod_core::records::{
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
+        EventId, EventKind, Position, ScopeId, SourceId, TaskId, Timestamp, Trigger, Wait,
+    };
 
+    use crate::tasks::completes;
     use crate::worker::{RunLimits, Worker};
+
+    #[test]
+    fn a_deferred_row_counts_for_a_wait_exactly_where_completes_accepts_its_event() {
+        let at = Timestamp::from_millis(1);
+        let scopes = [1, 2].map(|draw| ScopeId::mint(at, draw).expect("a scope id"));
+        let [own, other] = scopes.map(CompartmentId::of);
+        let [waiting, stranger] = [3, 4].map(|draw| TaskId::mint(at, draw).expect("a task id"));
+        let correlation = CorrelationId::mint(at, 5).expect("a correlation id");
+        let deadline = Timestamp::from_millis(100);
+        let wait = Wait::new(
+            correlation,
+            waiting,
+            Trigger::CompletionEvent,
+            deadline,
+            CancelRule::WithTask,
+            scopes[0],
+            own,
+            at,
+        );
+        let source = SourceId::new("ci").expect("a source id");
+        let key = DeliveryKey::new("done").expect("a delivery key");
+        let id = EventId::mint(at, 6).expect("an event id");
+        let kind = EventKind::new("build").expect("an event kind");
+        let hash = ContentHash::of(b"payload");
+        let delivery = DeliveryId::new(source, key);
+        let mut event = Event::new(id, delivery, kind, hash, scopes[0], own, at);
+        event.correlation_id = Some(correlation);
+        let mut accepted = 0;
+        for compartment in [own, other] {
+            for task in [None, Some(waiting), Some(stranger)] {
+                (event.compartment, event.task) = (compartment, task);
+                let rows = [PendingEvent::of(&event)];
+                let counts = super::deferrals_for(&rows, &wait).count();
+                let completes = usize::from(completes(&event, &wait).is_ok());
+                assert_eq!(counts, completes, "{compartment:?} {task:?}");
+                accepted += completes;
+            }
+        }
+        assert_eq!(
+            accepted, 2,
+            "the wait's compartment, unbound or bound to its task"
+        );
+    }
 
     #[test]
     fn a_new_wait_at_4_096_notes_drops_every_note() {

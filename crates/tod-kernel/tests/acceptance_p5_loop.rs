@@ -7638,6 +7638,12 @@ mod acceptance {
                 "the first pass ends at the page of the failed task read and keeps its cursor behind it"
             );
             assert_eq!(fx.store.ran().read_faults, 1, "the read failed");
+            fx.store
+                .fail_get_of(Key::Task(tasks[0]), PortErrorKind::Unavailable);
+            let pages = pending_pages(&fx);
+            fx.worker.take_in();
+            assert_eq!(pending_pages(&fx) - pages, 1, "a take-in ends there too");
+            assert_eq!(fx.store.ran().read_faults, 2, "the read failed again");
 
             for contended in [false, true] {
                 let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
@@ -7650,7 +7656,18 @@ mod acceptance {
                     fx.store
                         .fail_get_of(Key::Event(event), PortErrorKind::Unavailable);
                 }
+                let attempts = fx.store.commit_attempts().len();
                 let first = scan_pass(&mut fx, [&source]);
+                let ran = fx.store.ran();
+                if contended {
+                    assert_eq!((ran.before_get, ran.before_commit), (1, 8), "each hook ran");
+                    let conflict = Err(CommitError::Conflict(Key::Task(task)));
+                    let tried = &fx.store.commit_attempts()[attempts..];
+                    let conflicts = tried.iter().filter(|tried| **tried == conflict).count();
+                    assert_eq!(conflicts, 8, "a Contended retire: {tried:?}");
+                } else {
+                    assert_eq!(ran.read_faults, 1, "the event's read failed");
+                }
                 assert_eq!(
                     (first, fx.store.reads(&Key::Task(rows[1].0))),
                     ((PassKind::Idle, [1], true), 1),
@@ -7702,6 +7719,58 @@ mod acceptance {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn a_pending_task_under_a_live_lease_ends_the_read_on_and_the_pass_reads_mid_way() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let source = fx.rig.source.clone();
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            settle(&fx, "done", awaited);
+            for n in 1..3 {
+                held(&fx, &source, n);
+            }
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            assert!(!fx.listed(lease.task), "its last holder's lease still runs");
+            assert_eq!(
+                [(); 2].map(|()| scan_pass(&mut fx, [&source])),
+                [(PassKind::Idle, [1], true), (PassKind::Idle, [2], false)],
+                "a pass with no claim ends at the pending task's page, and the next reads the two behind it"
+            );
+        }
+
+        #[test]
+        fn a_take_in_beside_a_held_run_reads_on_past_pending_tasks_goal_events_to_the_completion() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            fx.task("run");
+            fx.play(tod_seed(), |_| Role::once(vec![Step::Hang]));
+            fx.start();
+            for n in 1..=65 {
+                goal(&fx, n);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 66));
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 67));
+            fx.rig.take_in(arrival("done").with_correlation_id(awaited));
+            let read = [1_000, 2_000].map(|at| {
+                fx.at(at);
+                let pages = pending_pages(&fx);
+                assert_eq!(fx.did(), PassKind::Quiet, "the run is held at {at}");
+                (pending_pages(&fx) - pages, fx.rig.wait(awaited).state)
+            });
+            assert_eq!(
+                read,
+                [(64, WaitState::Open), (4, WaitState::Completed)],
+                "the run's own event and 63 pending tasks' ones, then two more, the waiting task's and the completion"
+            );
         }
 
         #[test]
