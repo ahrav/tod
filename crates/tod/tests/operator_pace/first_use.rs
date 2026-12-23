@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     Case, Side, at_rest, binary, comes_inside, data, ended_by_kill, ended_by_term, file, free_port,
-    given, knob, pair_plain, pairs_by, plain, post, rows, shell, start, support, words,
+    given, knob, pair_plain, pairs_by, plain, post, rows, shell, start, stores, support, words,
 };
 
 fn sized(id: &str, body: usize) -> Vec<u8> {
@@ -248,6 +248,29 @@ fn started(label: &str, nth: u64, from: &Path, ids: &[String]) {
     side_case.finish();
 }
 
+fn opened_alone(label: &str, nth: u64, from: &Path) {
+    let case = Case::new("bound-open");
+    let root = case.root();
+    assert!(by_reference(from, root), "{label}: the made root is copied");
+    let ahead = sizes(root);
+    let began = Instant::now();
+    let stores = stores::open_on(&data(root), tod::load::host_clock());
+    let stores_us = began.elapsed().as_micros();
+    let stores_said = stores.as_ref().map(|_| ()).map_err(ToString::to_string);
+    drop(stores);
+    let began = Instant::now();
+    let spool = tod_intake_spool::IntakeSpool::open(&data(root).join("spool"));
+    let spool_us = began.elapsed().as_micros();
+    let spool_said = spool.as_ref().map(|_| ()).map_err(ToString::to_string);
+    drop(spool);
+    println!(
+        "{label}: open {nth}: the pairs ahead of it: {ahead:?}; the two stores opened in {stores_us} us \
+         ({stores_said:?}); the spool opened in {spool_us} us ({spool_said:?}); the pairs behind: {:?}",
+        sizes(root)
+    );
+    case.finish();
+}
+
 #[test]
 fn a_start_over_logs_near_the_first_use_bound_is_read_for_its_memory_and_time() {
     let label = "bound";
@@ -259,6 +282,9 @@ fn a_start_over_logs_near_the_first_use_bound_is_read_for_its_memory_and_time() 
     if let Some(from) = std::env::var_os("TOD_BOUND_FROM").map(PathBuf::from) {
         let ids = fs::read_to_string(from.join("ids.txt")).unwrap_or_default();
         let ids: Vec<String> = ids.lines().map(str::to_owned).collect();
+        for nth in 0..knob("TOD_BOUND_OPENS", 0) {
+            opened_alone(label, nth, &from);
+        }
         for nth in 0..starts {
             started(label, nth, &from, &ids);
         }
