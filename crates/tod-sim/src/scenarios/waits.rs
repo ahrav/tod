@@ -1,16 +1,20 @@
 //! The wait rows of the `tasks` scenario.
 
+use std::sync::Arc;
+
 use crate::engine::run;
 use crate::faults::Profile;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::plan_waits::{Rows, Waits};
 use crate::report::{Case, Oracle, Report};
+use crate::roles::worker::Stepper;
 use crate::scenarios::tasks::{captured, run_shape, scenario};
 
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
 pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
 pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
 pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_lease";
+pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
 pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
@@ -74,6 +78,17 @@ fn bounded(seed: u64, oracle: Oracle) -> Report {
     })
 }
 
+fn worked(seed: u64, oracle: Oracle) -> Report {
+    captured(I6_WORKER, seed, || {
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, seed);
+        plan.worker = true;
+        let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+        let stepper = Stepper::new(Arc::new(plan));
+        scenario.slots.push(vec![Box::new(stepper)]);
+        run(scenario, I6_WORKER, seed, oracle)
+    })
+}
+
 pub const I11_SHAPE: Shape = Shape {
     tasks: (2, 4),
     ..I6_CRASH_SHAPE
@@ -101,6 +116,11 @@ pub fn cases() -> Vec<Case> {
             name: I6_BOUND,
             invariant: 6,
             run: bounded,
+        },
+        Case {
+            name: I6_WORKER,
+            invariant: 6,
+            run: worked,
         },
         Case {
             name: I11,
