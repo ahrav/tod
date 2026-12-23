@@ -165,8 +165,8 @@ The blob store's and the spool's files are read by a function of the record stor
 engine's three file forms and no table or schema, so one function serves the three stores, and a copy in each
 adapter would be the same code three times. `291-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`
 says, at line 23, "adapters share no code", and `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`
-says the same of the blob store at line 20. That stands: no adapter calls another. The record store uses `libc` for
-the target's file-open flags. The service hands each main file to the same reader in the record store's adapter.
+says the same of the blob store at line 20. That stands: no adapter calls another, none gains a dependency, and the
+service hands each main file to the same reader in the record store's adapter.
 
 `read_pair` calls the adapter's landed `checksum`, `whole_header`, `sidecar` and `regular` as they stand and reads
 the log in pieces of `PIECE`. Its walk of the log frame by frame, its read of the index by name and its reads of the
