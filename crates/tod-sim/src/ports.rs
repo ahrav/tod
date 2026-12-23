@@ -365,7 +365,7 @@ pub trait Engine: Send + Sync {
     /// `marked` sends `PassMark::Start` before `run` and `PassMark::End` after `run` returns.
     fn pass(&self, _slot: SlotId, _mark: PassMark<'_>) {}
 
-    /// `Run::scans` stores `source` and `page` and resets the slot's `WorkerHistory`.
+    /// Call `scans` once per new worker. A second call resets the live worker's `WorkerHistory`.
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
 }
 
@@ -374,6 +374,7 @@ pub type Leased = (TaskId, FencingToken);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassMark<'a> {
     Start {
+        /// Both renewal rules require `lease` to identify a `Running` task at pass start.
         lease: Option<Leased>,
         kept: &'a [Leased],
     },

@@ -152,7 +152,7 @@ impl Stepper {
             seeks: true,
             slack: None,
             lease: None,
-            kept: None,
+            kept: Some(Vec::new()),
         }
     }
 
@@ -186,8 +186,7 @@ impl Role for Stepper {
             return Ok(Did::Idle);
         }
         if !ctx.is_hired() {
-            (self.seeks, self.slack) = (true, None);
-            (self.lease, self.kept) = (None, Some(Vec::new()));
+            *self = Self::paged(Arc::clone(&self.plan), self.page);
             let limits = RunLimits::new(u32::MAX, DEADLINE_MS, self.page);
             ctx.hire(runner_of(&self.plan, ctx), source(), limits);
         }
@@ -239,7 +238,7 @@ impl Role for Stepper {
 mod tests {
     use super::*;
     use crate::liveness::{PER_SEEK, PER_WAKE};
-    use crate::plan_waits::{WaitRow, completion, completions, correlation};
+    use crate::plan_waits::{WaitRow, completion, correlation};
     use crate::ports::Grant;
     use crate::roles::claim;
     use crate::roles::faults::grant_delivery;
@@ -248,6 +247,7 @@ mod tests {
     use crate::scenarios::View;
     use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
     use crate::world::testing::{A, Rig, START, arrival, rig};
+    use tod_core::predicates::PlannedTask;
     use tod_core::records::{Timestamp, WorkerId};
     use tod_core::verbs::{SettleOutcome, Settlement};
     use tod_kernel::Kernel;
@@ -319,21 +319,23 @@ mod tests {
 
     impl Stage {
         fn mark_of(&mut self, kind: &str) -> Marked {
+            self.mark_in(kind, "")
+        }
+
+        fn mark_in(&mut self, kind: &str, leg: &str) -> Marked {
             let before = self.count(kind);
             self.rig.engine.take_starts();
             self.role.step(&mut self.slot).expect("no failure");
-            assert_eq!(self.count(kind), before + 1, "a pass of kind {kind}");
+            assert_eq!(self.count(kind), before + 1, "a pass of kind {kind} {leg}");
             let mut starts = self.rig.engine.take_starts();
-            assert_eq!(starts.len(), 1, "one start mark: {starts:?}");
+            assert_eq!(starts.len(), 1, "one start mark: {starts:?} {leg}");
             starts.remove(0)
         }
 
         fn stored(&self) -> Leased {
-            let world = &self.rig.shared.world;
-            let delivery = &self.role.plan.expected.tasks[0].rows[0].delivery;
-            let event = world.unique_event(delivery).expect("the first event");
-            let task = world.task(event.task.expect("a bound event"));
-            let task = task.expect("the first task");
+            let planned = &self.role.plan.expected.tasks[0];
+            let first = first_task(planned, &self.rig.shared.world);
+            let (_, task) = first.expect("the first task");
             (task.id, task.fencing_token)
         }
 
@@ -378,10 +380,16 @@ mod tests {
 
     #[test]
     fn a_claim_that_leaves_no_task_or_two_newly_claimed_stops_the_tracking_until_the_next_hire() {
+        use crate::plan_waits::completions;
         for two in [false, true] {
+            let leg = &format!("two newly claimed: {two}");
             let mut stage = Stage::new();
             stage.arrive(0);
-            assert_eq!(stage.mark_of(witness::CLAIMED), (None, vec![]));
+            assert_eq!(
+                stage.mark_in(witness::CLAIMED, leg),
+                (None, vec![]),
+                "{leg}"
+            );
             let first = stage.stored();
             let world = Arc::clone(&stage.rig.shared.world);
             let plan = Arc::clone(&stage.role.plan);
@@ -394,25 +402,32 @@ mod tests {
                 host.claim(task.expect("a new task")).expect("a claim");
             }
             let mut before = leases(&plan, &world);
-            assert_eq!(before.len(), 1 + usize::from(two));
+            assert_eq!(before.len(), 1 + usize::from(two), "{leg}");
             before.retain(|_| !two);
             stage.role.follow(&PassKind::Claimed, &before, &world);
-            assert_eq!((stage.role.lease, &stage.role.kept), (None, &None));
+            assert_eq!((stage.role.lease, &stage.role.kept), (None, &None), "{leg}");
             let mut before = leases(&plan, &world);
             before.retain(|(_, lease)| *lease != first);
             stage.role.follow(&PassKind::Claimed, &before, &world);
-            let text = "a later claim of one task";
             assert_eq!(
                 (stage.role.lease, &stage.role.kept),
                 (None, &None),
-                "{text}"
+                "a later claim of one task, {leg}"
             );
-            assert_eq!(stage.mark_of(witness::STARTED), (None, vec![]));
+            assert_eq!(
+                stage.mark_in(witness::STARTED, leg),
+                (None, vec![]),
+                "{leg}"
+            );
             stage.slot.refill(0);
             stage.wait(50_000);
-            assert_eq!(stage.mark_of(witness::CLAIMED), (None, vec![]));
-            assert!(stage.role.lease.is_some(), "the next worker's claim");
-            assert_eq!(stage.role.kept, Some(vec![]));
+            assert_eq!(
+                stage.mark_in(witness::CLAIMED, leg),
+                (None, vec![]),
+                "{leg}"
+            );
+            assert!(stage.role.lease.is_some(), "the next worker's claim, {leg}");
+            assert_eq!(stage.role.kept, Some(vec![]), "{leg}");
             stage.rig.engine.release();
         }
     }
@@ -445,7 +460,7 @@ mod tests {
             for key in ["k1", "k2", "k3"] {
                 world.push(0, arrival(key));
             }
-            assert_eq!(stage.step().0, Did::Acted);
+            assert_eq!(stage.step().0, Did::Acted, "{page:?}");
             let taken = world.pending_events(&source());
             assert_eq!(taken.len(), stored, "{page:?}");
             stage.rig.engine.release();

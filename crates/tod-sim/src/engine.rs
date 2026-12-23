@@ -54,10 +54,13 @@ pub const KIND_LIVENESS_CLOCK: u16 = 0x0302;
 
 pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
-/// Lease renewal is due when at most `RENEW_BY_MS` milliseconds remain before expiry.
+/// `renewal.late` judges a pass whose lease has at most `RENEW_BY_MS` milliseconds left at the start mark.
+/// The kernel's renewal threshold satisfies `RENEW_BY_MS < RENEW_AHEAD_MS < RENEW_FROM_MS`.
 pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
 pub const RENEW_FROM_MS: u64 = LEASE_TERM_MS / 4 * 3;
-/// A take-in is due only if at least `TAKE_IN_BY_MS` milliseconds have elapsed since the previous take-in.
+/// `take_in.late` requires `current.read_intake` when `current.reading` is at least `TAKE_IN_BY_MS` milliseconds
+/// after `worker.reference`, `worker.holds_run` is true, and both `faulted` and `take_in_exempt` are false.
+/// `TAKE_IN_BY_MS` equals the kernel's `TAKE_IN_MS`.
 pub const TAKE_IN_BY_MS: u64 = 1_000;
 
 pub mod witness;
@@ -2327,7 +2330,7 @@ impl Run {
             .filter(|read| after(at, RENEW_FROM_MS) < *read);
         let spared_met = spared.zip(expiry).map(|(read, expiry)| expiry == read);
         let times = current.reading.zip(worker.reference);
-        let due = times.is_some_and(|(read, last)| read >= after(last, TAKE_IN_BY_MS));
+        let due = times.is_some_and(|(reading, last)| reading >= after(last, TAKE_IN_BY_MS));
         let owed = due && worker.holds_run && !faulted && !take_in_exempt;
         let take_in_met = owed.then_some(current.read_intake);
         let rules = [
@@ -2369,18 +2372,18 @@ impl Run {
 
     fn count_sweeps(&self, passes: &mut Passes) -> Option<bool> {
         let (source, page) = passes.scans.as_ref()?;
-        let (start, counts) = (&passes.current, &mut passes.worker.unbound);
+        let (current, counts) = (&passes.current, &mut passes.worker.unbound);
         let pending = self.world.pending_events(source);
         let stands = |id: &EventId| pending.iter().any(|e| e.id == *id && e.task.is_none());
         counts.retain(|id, _| stands(id));
-        if start.faulted {
+        if current.faulted {
             counts.values_mut().for_each(|s| s.passes = 0);
         }
-        if start.faulted || !start.read_intake {
+        if current.faulted || !current.read_intake {
             return None;
         }
-        for id in start.unbound.iter().filter(|id| stands(id)) {
-            counts.entry(*id).or_insert(start.sweep);
+        for id in current.unbound.iter().filter(|id| stands(id)) {
+            counts.entry(*id).or_insert(current.sweep);
         }
         let end = Sweep {
             passes: 0,
@@ -2396,7 +2399,7 @@ impl Run {
                 *sweep = end;
             }
         }
-        (end.position == start.sweep.position && !start.unbound.is_empty()).then_some(met)
+        (end.position == current.sweep.position && !current.unbound.is_empty()).then_some(met)
     }
 
     fn judged(&self, changed: bool, fence: Option<(TaskId, FencingToken)>, rules: Rules) {

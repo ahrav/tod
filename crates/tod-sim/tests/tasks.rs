@@ -932,22 +932,17 @@ mod witness {
         swept.collect()
     }
 
-    fn listed(name: &str) -> Case {
-        let mut cases = crate::cases().into_iter();
-        cases.find(|case| case.name == name).expect("a listed case")
-    }
-
     #[test]
     fn a_case_whose_name_begins_another_s_meets_its_witness_rows_itself() {
+        use tod_sim::report::Report;
         let silent = Case {
-            run: |seed, oracle| {
-                let mut report = (listed(wait_cases::I6_WORKER).run)(seed, oracle);
-                report.witnesses.clear();
-                report
-            },
-            ..listed(wait_cases::I6_WORKER)
+            name: wait_cases::I6_WORKER,
+            invariant: 6,
+            run: |seed, _| Report::new(wait_cases::I6_WORKER, seed),
         };
-        let missed = swept_alone(&[silent, listed(wait_cases::I6_PAGED)]);
+        let mut cases = wait_cases::cases().into_iter();
+        let paged = cases.find(|case| case.name == wait_cases::I6_PAGED);
+        let missed = swept_alone(&[silent, paged.expect("a listed case")]);
         let rows = WITNESSES.iter();
         let asked: Vec<_> = rows
             .filter(|row| row.1 == Some(wait_cases::I6_WORKER))
@@ -960,6 +955,12 @@ mod witness {
     }
 
     #[test]
+    fn each_case_whose_name_begins_another_s_reaches_its_own_witnesses() {
+        let found = swept_alone(&crate::cases());
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    #[test]
     fn dev_seeds_reach_every_witness() {
         let premises = [
             ("end_work", "sim::i2::"),
@@ -967,8 +968,6 @@ mod witness {
             ("fact_paths", "sim::i11::"),
         ];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
-        assert!(found.is_empty(), "{}", found.join("\n"));
-        let found = swept_alone(&crate::cases());
         assert!(found.is_empty(), "{}", found.join("\n"));
         for seed in [ORACLE_SEED, FAULT_SEED] {
             let judged = judged_with_the_oracle_off(&crate::cases(), seed);

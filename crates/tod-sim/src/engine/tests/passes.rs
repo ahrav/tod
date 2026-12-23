@@ -747,7 +747,12 @@ fn a_pass_in_the_first_quarter_of_its_lease_s_term_keeps_the_expiry() {
 
 #[test]
 fn a_renewal_made_again_behind_a_lost_answer_is_no_early_renewal() {
-    for row @ (passes, rule, spared) in [(1, None, 0), (2, Some("renewal.early"), 1)] {
+    let rows = [
+        (0, 1, None, 0),
+        (0, 2, Some("renewal.early"), 1),
+        (1, 1, None, 0),
+    ];
+    for row @ (faulted, passes, rule, spared) in rows {
         let report = judged(move |stage| {
             let (_, lease) = stage.claim();
             stage.tick(15_000);
@@ -755,10 +760,15 @@ fn a_renewal_made_again_behind_a_lost_answer_is_no_early_renewal() {
             stage.pass(Some(&lease), &[], |kernel| {
                 assert_eq!(kernel.renew(&lease), Err(KernelError::Unavailable));
             });
-            for _ in 0..passes {
+            for _ in 0..faulted {
+                stage.tick(2);
+                stage.pass(Some(&lease), &[], |_| stage.fail_a_call());
+            }
+            for nth in 1..=passes {
                 stage.tick(2);
                 stage.pass(Some(&lease), &[], |kernel| {
-                    kernel.renew(&lease).expect("a renewal made again");
+                    let again = kernel.renew(&lease);
+                    assert!(again.is_ok(), "renewal {nth} made again: {again:?}");
                 });
             }
         });
@@ -773,12 +783,15 @@ fn a_renewal_made_again_behind_a_lost_answer_is_no_early_renewal() {
 
 #[test]
 fn a_seeking_pass_owes_the_claim_of_a_woken_task_its_worker_parked() {
-    use Act::{Claim, Fail, Nothing};
+    use Act::{Cancel, Claim, Fail, Nothing, Tick, Wake};
     #[derive(Debug, Clone, Copy)]
     enum Act {
         Nothing,
         Claim,
         Fail,
+        Tick,
+        Wake,
+        Cancel,
     }
     let rows = [
         (1, Nothing, Some("resume.late"), 1),
@@ -786,16 +799,24 @@ fn a_seeking_pass_owes_the_claim_of_a_woken_task_its_worker_parked() {
         (1, Fail, None, 0),
         (30_000, Nothing, Some("resume.late"), 1),
         (30_001, Nothing, None, 0),
+        (30_000, Tick, None, 0),
+        (1, Wake, None, 0),
+        (1, Cancel, None, 0),
     ];
     for row @ (ms, act, rule, owed) in rows {
         let report = judged(move |stage| {
             let parked = stage.park(0);
             stage.tick(ms);
-            stage.wake(0);
+            if !matches!(act, Wake) {
+                stage.wake(0);
+            }
             stage.pass(None, &[parked], |kernel| match act {
                 Nothing => {}
                 Claim => assert!(kernel.claim(parked.0).is_ok()),
                 Fail => stage.fail_a_call(),
+                Tick => stage.tick(1),
+                Wake => stage.wake(0),
+                Cancel => assert_eq!(kernel.cancel_task(parked.0), Ok(())),
             });
         });
         ends(&report, &row, rule, &[(witness::RESUME_OWED, owed)]);
@@ -826,7 +847,7 @@ fn a_seeking_pass_owes_a_claim_for_the_last_page_of_its_kept_list_and_any_kept_t
                     kernel.claim(older.0).expect("a claim");
                 }
             });
-            if !wakes_both {
+            if !wakes_both && rule.is_none() {
                 stage.wake(1);
             }
         });
@@ -881,12 +902,13 @@ fn an_end_mark_that_breaks_several_rules_keeps_the_first_of_them() {
 
 #[test]
 fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
-    use Act::{Answer, Bind, Fail, Hire, Outside, Read, Rest, Store};
+    use Act::{Answer, Bind, Fail, FailUnread, Hire, Outside, Read, Rest, Store};
     #[derive(Debug)]
     enum Act {
         Read,
         Rest,
         Fail,
+        FailUnread,
         Store,
         Bind,
         Outside,
@@ -894,7 +916,7 @@ fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
         Answer,
     }
     const LATE: Option<&str> = Some("bind.late");
-    let rows: [(usize, usize, &[Act], _, u64); 12] = [
+    let rows: [(usize, usize, &[Act], _, u64); 14] = [
         (1, 1, &[Read, Read], LATE, 2),
         (1, 1, &[Read, Bind], None, 2),
         (1, 1, &[Read, Fail, Read, Bind], None, 3),
@@ -907,13 +929,15 @@ fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
         (2, 2, &[Read, Read], LATE, 2),
         (3, 2, &[Read, Read, Read], None, 3),
         (1, 1, &[Bind, Answer, Read, Read, Read, Read], None, 1),
+        (1, 1, &[Store, Read, Read, Read], None, 3),
+        (1, 1, &[Read, FailUnread, Read], None, 2),
     ];
     for (events, page, acts, rule, owed) in rows {
         let report = judged(move |stage| {
             stage.scans(page);
             let event = stage.take_in();
             (1..events).for_each(|nth| stage.arrive(&format!("k{nth}")));
-            let pass = |act: &dyn Fn(&Kernel)| stage.pass(None, &[], act);
+            let pass = |run: &dyn Fn(&Kernel)| stage.pass(None, &[], run);
             for act in acts {
                 match act {
                     Read => pass(&read),
@@ -922,6 +946,7 @@ fn two_seeking_passes_over_one_page_owe_the_bind_of_its_pending_event() {
                         read(kernel);
                         stage.fail_a_call();
                     }),
+                    FailUnread => pass(&|_| stage.fail_a_call()),
                     Store => pass(&|_| stage.arrive("k9")),
                     Bind => pass(&|kernel| {
                         read(kernel);
@@ -958,9 +983,9 @@ fn a_worker_whose_bind_fails_once_a_sweep_owes_no_bind() {
                 if puts.iter().any(|key| matches!(key, Key::Task(_))));
             puts_a_task.then_some(Grant::FailBefore)
         });
-        for _ in 0..9 {
+        for nth in 1..=9 {
             let pass = stage.ctx.pass(None, &[]).expect("the slot's worker");
-            assert_eq!(pass.did, PassKind::Idle);
+            assert_eq!(pass.did, PassKind::Idle, "pass {nth}");
         }
     });
     ends(&report, &"nine passes", None, &[(witness::BIND_OWED, 6)]);
@@ -975,7 +1000,7 @@ fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
         (0, 999, false, false, None, 0),
         (1, 998, false, false, Some("take_in.late"), 1),
     ];
-    for row @ (within, between, reads, renewed, rule, owed) in rows {
+    for row @ (within, between, takes_in, renews, rule, owed) in rows {
         let report = judged(move |stage| {
             let (_, lease) = stage.claim();
             let lease = Some((lease.task, lease.token));
@@ -992,7 +1017,7 @@ fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
             pass(true, false, PassKind::Idle);
             pass(false, false, PassKind::Started);
             stage.tick(between);
-            pass(reads, renewed, PassKind::Quiet);
+            pass(takes_in, renews, PassKind::Quiet);
         });
         ends(&report, &row, rule, &[(witness::TAKE_IN_OWED, owed)]);
     }
@@ -1000,7 +1025,7 @@ fn a_pass_of_a_held_run_owes_a_take_in_a_second_after_the_last_one() {
 
 #[test]
 fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
-    use Act::{End, Fail, Hire, Quiet, Read, Start, Tick};
+    use Act::{Blind, End, Fail, FailThenTick, Hire, Quiet, Read, Start, Tick};
     #[derive(Debug)]
     enum Act {
         Read,
@@ -1008,11 +1033,13 @@ fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
         Quiet,
         End,
         Fail,
+        FailThenTick,
+        Blind,
         Hire,
         Tick(u64),
     }
     const LATE: Option<&str> = Some("take_in.late");
-    let rows: [(&[Act], _, u64); 7] = [
+    let rows: [(&[Act], _, u64); 9] = [
         (&[Read, Start, Tick(1_000), Quiet], LATE, 1),
         (&[Read, Start, Hire, Read, Tick(1_000), Quiet], None, 0),
         (&[Read, Hire, Start, Tick(1_000), Quiet], None, 0),
@@ -1024,15 +1051,21 @@ fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
             LATE,
             1,
         ),
+        (&[Read, Start, Tick(1_000), Blind], None, 0),
+        (
+            &[Read, Start, Tick(1_000), FailThenTick, Tick(999), Quiet],
+            None,
+            0,
+        ),
     ];
     for (acts, rule, owed) in rows {
         let report = judged(move |stage| {
             let (_, lease) = stage.claim();
             let lease = Some((lease.task, lease.token));
-            let pass = |act: &dyn Fn(), did| {
+            let pass = |run: &dyn Fn(), did| {
                 stage.ctx.marked(lease, &[], || {
                     stage.ctx.store().now().expect("a clock read");
-                    act();
+                    run();
                     answers(did)
                 });
             };
@@ -1043,6 +1076,16 @@ fn a_new_worker_a_faulted_pass_and_the_end_of_a_run_owe_no_take_in() {
                     Quiet => pass(&|| (), PassKind::Quiet),
                     End => pass(&|| (), PassKind::Ended(EndCause::PeerGone)),
                     Fail => pass(&|| stage.fail_a_call(), PassKind::Quiet),
+                    FailThenTick => {
+                        let run = || {
+                            stage.fail_a_call();
+                            stage.tick(1);
+                        };
+                        pass(&run, PassKind::Quiet);
+                    }
+                    Blind => {
+                        stage.ctx.marked(lease, &[], || answers(PassKind::Quiet));
+                    }
                     Hire => stage.scans(1),
                     Tick(ms) => stage.tick(*ms),
                 }

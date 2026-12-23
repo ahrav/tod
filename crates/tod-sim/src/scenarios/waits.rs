@@ -149,12 +149,14 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::*;
-    use crate::plan_tasks::RowPlan;
+    use super::{I6_BOUND, I6_BOUND_SHAPE, I6_CRASH_SHAPE, cases};
+    use crate::plan_tasks::{RowPlan, TaskPlan};
     use crate::plan_waits::{KIND_PLAN, KIND_PLAN_DEADLINE};
+    use crate::report::Oracle;
 
     #[test]
     fn each_worker_case_steps_its_worker_at_its_own_page() {
+        use super::{Arc, I6_PAGED, I6_WORKER, PageLimit, Stepper, worked};
         type Make = fn(Arc<TaskPlan>) -> Stepper;
         fn at<const ROWS: usize>(plan: Arc<TaskPlan>) -> Stepper {
             Stepper::paged(plan, PageLimit::new(ROWS).expect("a page of rows"))
@@ -164,12 +166,14 @@ mod tests {
         for (name, own, other) in pages {
             let case = cases().into_iter().find(|case| case.name == name);
             let case = case.expect("a listed case");
-            let equals = |seed, stepper| {
-                let expected = worked(name, seed, Oracle::Off, stepper);
-                (case.run)(seed, Oracle::Off).digest() == expected.digest()
+            let listed = [0, 1, 2, 3, 4, 5, 6, 7].map(|seed| (case.run)(seed, Oracle::Off));
+            let differs = |stepper| {
+                let at = |seed| worked(name, seed, Oracle::Off, stepper).digest();
+                let mut seeds = listed.iter().map(|report| (report.seed, report.digest()));
+                seeds.find(|(seed, digest)| at(*seed) != *digest)
             };
-            assert!((0..8).all(|seed| equals(seed, own)), "{name}: its page");
-            assert!(!(0..8).all(|seed| equals(seed, other)), "{name}: a control");
+            assert_eq!(differs(own), None, "{name}: a seed off its page");
+            assert!(differs(other).is_some(), "{name}: a control");
         }
     }
 
