@@ -210,8 +210,13 @@ fn started(label: &str, nth: u64, from: &Path, ids: &[String]) {
     let lines = side.lines();
     let began = Instant::now();
     let process = plain(root, &side);
-    let up = comes_inside(Duration::from_secs(120), || side.lines() > lines);
-    let up_ms = began.elapsed().as_millis();
+    let mut up = false;
+    while !up && began.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_micros(500));
+        up = side.lines() > lines;
+    }
+    let up_ms = began.elapsed().as_micros() / 100;
+    let up_ms = format!("{}.{}", up_ms / 10, up_ms % 10);
     let at_up = (
         status_kb(process.id(), "VmHWM"),
         status_kb(process.id(), "VmRSS"),
