@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    Case, Side, at_rest, binary, comes_inside, data, ended_by_kill, ended_by_term, free_port, knob,
-    pair_plain, pairs_by, plain, post, rows, shell, start, support,
+    Case, Side, at_rest, binary, comes_inside, data, ended_by_kill, ended_by_term, file, free_port,
+    given, knob, pair_plain, pairs_by, plain, post, rows, shell, start, support, words,
 };
 
 fn sized(id: &str, body: usize) -> Vec<u8> {
@@ -156,6 +157,37 @@ fn status_kb(pid: u32, name: &str) -> Option<u64> {
         .ok()
 }
 
+fn killed_at(root: &Path, side: &Side, log: &Path, nth: u64) -> String {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut command = Command::new("strace");
+    command
+        .args(["-f", "-qq", "-o", "/dev/null", "-e", "trace=pwrite64", "-P"])
+        .arg(log)
+        .arg("-e")
+        .arg(format!("inject=pwrite64:signal=KILL:when={nth}"))
+        .arg(exe)
+        .args(words())
+        .envs(given(side))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(file(side, "out"))
+        .stderr(file(side, "err"));
+    let mut process = command.spawn().expect("the tracer runs");
+    let lines = side.lines();
+    let from = Instant::now();
+    let gone = |process: &mut std::process::Child| matches!(process.try_wait(), Ok(Some(_)));
+    let ended = comes_inside(Duration::from_secs(30), || gone(&mut process));
+    if !ended {
+        let _ = support::signal(process.id(), support::SIGTERM);
+    }
+    let status = process.wait().map(|status| status.to_string());
+    let came = side.lines() > lines;
+    format!(
+        "write {nth}: ended by itself={ended} in {} ms ({status:?}), its start line came={came}",
+        from.elapsed().as_millis()
+    )
+}
+
 fn started(label: &str, nth: u64, from: &Path, ids: &[String]) {
     let (case, side_case) = (Case::new("bound-start"), Case::new("bound-start-side"));
     let root = case.root();
@@ -164,6 +196,17 @@ fn started(label: &str, nth: u64, from: &Path, ids: &[String]) {
     side.port = free_port();
     let side = side;
     let ahead = sizes(root);
+    if let Ok(aimed) = std::env::var("TOD_BOUND_KILL_LOG") {
+        let log = data(root).join(aimed);
+        let kills: Vec<String> = (1..=knob("TOD_BOUND_KILLS", 0))
+            .map(|write| killed_at(root, &side, &log, write))
+            .collect();
+        println!(
+            "{label}: start {nth}: kills at a write of {}: {kills:#?}; the pairs behind them: {:?}",
+            log.display(),
+            sizes(root)
+        );
+    }
     let lines = side.lines();
     let began = Instant::now();
     let process = plain(root, &side);
