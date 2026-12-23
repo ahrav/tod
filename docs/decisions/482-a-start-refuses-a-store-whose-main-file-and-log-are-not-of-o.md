@@ -9,8 +9,8 @@ that lays the main file of one copy beside the log of another was taken with no 
 laying came up `healthy` with a handled event gone, 4 times of 4. The runbook's rule, that a put-back lays the whole
 data directory of one copy, was the one guard, and this check stands behind it. In that measurement the three reads
 told 15 layings of 15, and 8 of 8 of a compartment's or the spool's file, and refused none of 2,670 sound pairs. It
-read `tail` over every frame of the generation before, by their salts alone. The form here leaves the first of them
-out and checks the checksums of the others (below), and the outside seat runs its rows again on this form.
+read `tail` over every frame of the generation before, by their salts alone. The form here takes fewer of those frames
+as witnesses and accepts a page that a kill cut (below), and the outside seat runs its rows again on this form.
 
 The words of this file. A *store* is the record store (`records/store.db`), a compartment file of the blob store
 (under `blobs/`) or the spool (`spool/spool.db`). Its *main file*, its *log* (`-wal`) and the engine's *index*
@@ -34,14 +34,15 @@ the order `cover`, `index`, `tail`, or nothing. It reads the engine's published 
   page size, two salts and a checksum. Each frame is a header of 24 bytes and a page. *The valid frames* run from
   the first frame, each with the header's salts, the running checksum and a page number above 0, up to the last
   *commit frame* among them, which is a frame whose size field is above 0. *The last commit's size* is that field.
-  Under a header that fails its own checksum no frame is valid.
+  Under a header that fails its own checksum no frame is valid. The engine too ends its valid frames at page 0.
 - **The left-over frames.** Of the frames behind the valid ones, each that holds the header's first salt is skipped,
   wherever it stands, and the frames of the generation before that stand ahead of it count for nothing. *The frames of
   the generation before* are the others, as long as their first salt is the header's less one (wrapping) and their
   salts are those of the first of them, up to the last commit frame among them. Each behind the first must carry the
   running checksum that continues the stored one of the frame ahead of it. Where one does not, no frame of the
-  generation before counts. *The left-over frames* are the frames of the generation before without the first of them. A
-  whole pass and a log that then started anew leave them.
+  generation before counts. *The left-over frames* are the frames of the generation before without the first of them,
+  and *the last older transaction* is those of them behind the last commit frame but one. A whole pass and a log that
+  then started anew leave them.
 - **The index.** Its first 136 bytes, used only where the two copies of its header (bytes 0 to 47 and 48 to 95) are
   equal and hold the log header's salts at bytes 32 to 39. *The copied count* is its word at byte 96, in the host's
   byte order, and at most the count of the valid frames.
@@ -54,11 +55,13 @@ the order `cover`, `index`, `tail`, or nothing. It reads the engine's published 
 - **`index`** speaks where a page named by one of the first *copied count* valid frames is absent from the main file,
   or stands there as neither the image of the last of those frames that names it nor the image of a later valid
   frame that names it.
-- **`tail`** speaks where the main file holds a page that a left-over frame names as neither that page's last
-  left-over image nor the image of a valid frame that names it. A page that the main file does not hold is passed by.
+- **`tail`** speaks where the main file holds a page that a left-over frame ahead of the last older transaction names,
+  as none of these: that page's last image among those frames, its images in the last older transaction, and the images
+  of the valid frames that name it. A page that the main file does not hold is passed by.
 
-At pages above 4,096 bytes `index` and `tail` also accept the front of one of those images, in whole pieces of 4,096
-bytes, ahead of the rest of an earlier one. The paragraph "A page that a kill cut" says why.
+Both `index` and `tail` also accept a page that holds parts of several of those images, where each part comes from an
+image at least as new as the part behind it: the front of a later image ahead of the rest of an earlier one, at any byte
+and any count of times. The paragraph "A page that a kill cut" says why.
 
 **Why no sound pair meets one.** A life's log names every page that the life adds past the main file's end, but the
 lock page. A pass raises the copied count only behind its writes of those frames' last images, and a later pass
@@ -69,20 +72,34 @@ sentence: every pass that a handle runs copies every frame or none
 `161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md` for the spool). The argument holds for files that the
 service's own connections left, since the service makes each by a store's `open` or `create`.
 
-**A page that a kill cut.** A pass writes each page front to back with one call. By reading, Linux copies that call's
-bytes into its cache by pieces that end at multiples of 4,096 bytes or more, and a kill can end the call between two
-pieces. A page of 4,096 bytes or less lies inside one piece, so it holds one image whole. A larger page can hold the
-front of the image that the pass was writing ahead of the rest of the image before. No adapter makes such a store: the
-record store and the spool keep the engine's 4,096 bytes and a compartment has 512. A page that fits this form is no
-proof that one life left it.
+**A page that a kill cut.** A pass writes each page front to back with one call. Read from `fs/iomap/buffered-io.c` of
+Linux v6.12 and v6.18, the buffered write of XFS, and not reproduced: the call copies the page into the system's cache
+part by part, and a kill can end it between two parts. A part ends at a multiple of 4,096 bytes or more. It can also
+end at any byte, where the copy from the process's memory stops short; the kernel then keeps the bytes copied so far. So
+a page of any size can hold the front of the image that the pass was writing ahead of the rest of the image before. A
+later life's pass can be cut in the same page nearer to its front, which leaves parts of three images. The compare takes
+a page's images from the oldest to the newest, and each extends the matched end of the page toward its first byte. A
+page that fits this form is one that kills can leave and no proof that one life left it: a laying with those bytes passes
+too.
 
 **Why a broken checksum silences `tail`.** A commit that fails behind its writes, as at a failed sync of the log, leaves
 frames with the generation's salts and a commit's size that the engine never counted. A shorter commit then overwrites
 the front of them, and a later pass and a log that started anew leave the rest behind the generation's true last
-commit. Their salts tell nothing, and the checksum does: it continues the overwritten frame's and not the standing
-one's. A frame whose image was partly replaced breaks the chain as well. A run that ended ahead of the break could
-hold an earlier image as a page's last one, so the whole run counts for nothing. The check covers a frame behind a
-frame of the same generation. The first one has no such neighbor and stands out for that reason too.
+commit. Their salts tell nothing. The checksum tells them while the frame ahead of the break still stands: it continues
+the overwritten frame's and not the standing one's. A frame whose image was partly replaced breaks the chain as well. A
+run that ended ahead of the break could hold an earlier image as a page's last one, so the whole run counts for nothing.
+The check covers a frame behind a frame of the same generation. The first one has no such neighbor and stands out for
+that reason too.
+
+**Why the last older transaction is no witness.** In two states a failed commit's frames continue the chain. No later
+commit of that generation overwrote their front, so they follow the last frame that the engine counted; or the new
+generation has overwritten the frame at the break, so they stand alone. No pass copied such a frame, and the main file
+holds the image ahead of it. In both states these frames are the last transaction of the generation before, since the
+next commit of that generation starts at the first of them. So `tail` judges no page by that transaction alone, and it
+takes the transaction's images as later ones, since in the usual state the engine counted it and a pass copied it. The
+states are read from the engine's source and not reproduced. They need a second handle on the store that commits and
+passes behind the failed one. The three files do not tell them from a laying that lacks this one transaction, so such a
+laying passes `tail`.
 
 **Why the first frame of the generation before is left out.** By a ruling of the lead of 22 December, on two grounds.
 The first is a state that a kill can leave, by reading and not reproduced. The engine writes a frame's 24-byte header
@@ -92,22 +109,33 @@ anew, a kill between the two parts of that write leaves a new page number and si
 image of another page. The engine drops that frame, and `tail` over it can refuse a sound pair at every start. The
 log is overwritten from front to back, so only the first frame of the generation before can be cut this way. The second
 ground holds without that state: this frame is the one whose link to the frame ahead of it cannot be checked, since the
-new generation has overwritten that one, and a frame whose page number no check can tie to its image is no witness against the
-main file. A refusal of a sound store costs more than a miss of a rare laying: it repeats at every start, and the
-operator then lays an older copy over a store that had lost nothing.
+new generation has overwritten that one, and a frame whose page number no check can tie to its image is no witness
+against the main file. A refusal of a sound store costs more than a miss of a rare laying: it repeats at every start, and
+the operator then lays an older copy over a store that had lost nothing.
+
+**Why the frames ahead of a skipped frame count for nothing.** A frame behind the valid ones whose first salt is the
+header's stands in the place of a frame of the generation before. The frame behind it has no link that can be checked, so
+it is a first frame of its run and is left out, and the replaced frame can have named a page with a later image than the
+frames ahead of it hold. Those frames would then judge the main file by an image that is not the page's last, so the run
+starts anew behind the skipped frame. A laying that only the frames ahead of it would tell passes `tail`. By reading and
+not measured: the engine writes the new generation from the front without a gap, so older frames ahead of such a frame
+need bytes that no write of the engine leaves. Scope item 1 of issue 482 skips that frame and counts all the others, so
+this rule departs from it.
 
 **What is silence.** Every other state answers nothing, and the store's own open judges it as before:
 
-- no log, or one of at most 32 bytes, which ends the call ahead of any open; a log header without the magic or without
-  the main file's page size;
+- no log, or one of at most 32 bytes, which ends the call ahead of any open, since a close of the main file would drop
+  the process's locks on it for a log that holds no frame; a log header without the magic or without the main file's
+  page size;
 - a main file shorter than its header, or with a page size that is none of the engine's;
 - the main file's, the log's or the index's name holding another kind of file than a regular one;
 - a log of more than 2^20 whole frames by its length, judged ahead of the walk;
-- any read error, which ends the call.
+- any read error, a failed open among them, and a name that holds another file at the open than at its check, each of
+  which ends the call.
 
 With no valid commit frame `cover` and `index` are silent, and `tail` reads the left-over frames as elsewhere. That
-covers a log of its header alone and a header that fails its checksum. No index, one shorter than 136 bytes or one
-that fails its two conditions silences `index` alone.
+covers a new log header ahead of older frames alone and a header that fails its checksum. No index, one shorter than
+136 bytes or one that fails its two conditions silences `index` alone.
 
 **The bound.** 2^20 frames is the constant `PAIR_FRAMES`, and the walk takes its bound as an argument. A life of the
 record store or of a compartment leaves fewer: at most about 500,800, by 256 MiB of log and one transaction at
@@ -118,13 +146,15 @@ open answers `NotRegularFile`. The spool's open answers `Failed` at the step tha
 refuses an index of another kind ahead of it. The blob store answers `NotRegularFile` at the first call that names
 the compartment: for the registered compartment that is the start's own read of the blob of no bytes, and for every
 other compartment it is a later call, so such a start comes up. A main file's name of another kind is refused by
-`judge` ahead of the reads.
+`judge` ahead of the reads. `leased` and the drill's holder take their list from `stores::main_files`, which judges no
+file's kind, so there each of these names is left to the store's own open or to the call that names the compartment.
 
 **A log header that fails its checksum.** No frame is valid, and `tail` still reads the left-over frames. The first-use
 step of `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` refuses such a header too. For the
 record store, the spool and the registered compartment that step runs inside the start, so a silent `tail` would change
 the line that an operator reads and not the end of the start. For every other compartment the step runs at the first
-call that names it, so there `tail` refuses a start that would otherwise come up.
+call that names it, so there `tail` refuses a start that would otherwise come up. The words and the drill's holder open
+the record store alone at their open, so there the same holds for each compartment, the registered one among them.
 
 ## Where the function stands
 
@@ -142,7 +172,10 @@ main file's pages are its own: `rewrite_prefix` checks no frame and writes each 
 through a handle's registry entry, and `compare` writes the log back.
 
 **It runs only where no connection of the process holds a store's file.** The function opens each file read-only,
-reads at offsets and closes inside the call; it takes no lock and writes nothing. A close of any descriptor of a file
+reads at offsets and closes inside the call; it takes no lock and writes nothing. On Linux it opens without following a
+link and without waiting on a pipe, as the step of issue 386 does, and it reads a file only where the opened one has
+the device and the inode of the entry that it checked: on the road of the words no check of the directories' owner and
+mode stands ahead of the reads. A close of any descriptor of a file
 drops the process's record locks on that file, the engine's among them, which is the rule of
 `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md` for its own step. Each caller
 of `HostFns::read_pairs` meets it. A test's process that holds a store's handle meets it by the function it hands in:
@@ -156,12 +189,12 @@ and opens the main file, the log and the index outside the list `SHARES` of the 
 `HostFns` gains the member `read_pair`, and `HostFns::system` gives the adapter's function. `HostFns::read_pairs` calls
 it for a list of main files in order and answers the first path that a read speaks for, with the refusal's text.
 `setup::judge` hands it every compartment file, the record store's main file and the spool's, in that order, behind the
-release of `drop_logs` and ahead of `stores::open_on`. `tod load concurrent` and `tod drill` hand the system's functions to the
-set-up, so the reads run there too, on roots that those words made.
+release of `drop_logs` and ahead of `stores::open_on`. `tod load concurrent` and `tod drill` hand the system's functions
+to the set-up, so the reads run there too, on roots that those words made.
 
 The six benches of the measure gate call `tod::burst::bench`, `tod::footprint::bench`, `tod::recovery::bench` and
-`tod::print_budget_line`, and none of them calls `setup::judge`, so the measure gate's readings hold no figure of the
-reads. The figure that the reads feed is the start's time to `healthy` under R5 of issue 209's specification, and
+`tod::print_budget_line`, and none of them calls `HostFns::read_pairs`, so the measure gate's readings hold no figure of
+the reads. The figure that the reads feed is the start's time to `healthy` under R5 of issue 209's specification, and
 acceptance line 5 of issue 482 times the reads on their own.
 
 At the first answer `judge` returns a `Refusal`. Its reason is `spool` for the spool's main file and `stores` for
@@ -238,6 +271,40 @@ Each file below keeps its bytes. Each sentence stands whole, with what holds now
   one descriptor on the index of each store file, shared among its handles on that file." And line 422, on the entry of
   issue 277: "It reads so still: the one close stands behind the last connection's." Both stand for the handles.
   `read_pair` opens the index by name once more and closes it inside the call.
+- `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, line 34: "`pause`, `resume` and `cancel`, and
+  `status` on a bare store root, open as before." Lines 185 and 186 say it again: "`pause`, `resume`, `cancel` and
+  `status` on a bare store root open as before." They still open through `stores::open`. Ahead of it, and behind
+  `stores::main_files` and `drop_logs`, which print their own causes first, they run the reads over each compartment file
+  and the record store's main file, and over no pair of the spool. Where a read speaks, the word prints its refusal at
+  status 1 and opens no store.
+- The same file, lines 158 and 159: "behind the fixed reason the line holds the clause of a newer store, or for `status`
+  on a service's data directory the refusal, which names an entry." And lines 175 to 177: "behind the fixed line each of
+  the four words prints the clause of a newer record store, and `status` on a service's data directory prints the
+  judgment's refusal." Behind the fixed line the reads' refusal stands too, for each of the four words, and it names a
+  main file.
+- `429-a-word-finds-its-service-by-its-resolved-root-and-prints-the.md`, lines 52 and 53: "A word whose stores do not open
+  prints one line on standard error, in one write, at status 1: `tod <word>: the stores did not open`, and behind it, by
+  the first that applies:". Its four clauses are of an open that failed. A read's refusal comes ahead of the open and is
+  a clause beside those four: the line `tod <word>: the stores did not open: <refusal>`, at status 1. The arm of `main`
+  that prints it writes it with `writeln!`, as it did for `status`, so "in one write" is no statement on this line.
+- The same file, lines 70 and 71: "The arm of a held root, the arm of `status`'s refusal and the two arms that run a word
+  over opened stores keep their bytes." The second is now the arm of each word's refusal. And lines 198 to 201: "behind
+  the fixed line a word prints the first clause of this entry's order that applies (the clause of a newer record store,
+  under `status` the leftovers' clause, then the cause where an error is at hand), and `status` on a service's data
+  directory prints the judgment's refusal." A read's refusal stands ahead of that order for every word.
+- `222-the-holder-the-hidden-word-its-three-arguments-and-the-marke.md`, lines 73 to 75: "With the marker in place the
+  holder opens the stores of the drill's world under the directory alone, at `var/tod/data`: the record store and the
+  blob store through `stores::open_on`, with the record store on a clock fixed at the reading it was given, and the sink
+  through the hooked form." Behind its checks of the root, and ahead of that open, the holder runs the reads over each
+  compartment file and the record store's main file. It runs no `drop_logs`. Where a read speaks it ends at status 1 with
+  no output and opens no store.
+- `305-a-root-has-one-owning-process.md`, line 52: "Free: the command runs as before, and the lease drops behind the
+  command's ports." And line 95: "On a root whose lease is free each command runs as before". On a free root whose stores
+  are laid each command now ends at status 1.
+- `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, lines 24 to 26: "the producer's
+  `IntakeSpool::open` inside it, the drill's `holder` and the recovery driver's `drive` do not run it: each is a second
+  handle beside a live one." It stands for the step of that issue. The drill's holder, whose function is now named
+  `opened`, runs the three reads, since it is a process of its own with no connection open.
 - `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`, from line 43: "The lines, with the root
   `/r`, behind `tod serve: `:". Its table gains this row:
 
@@ -247,38 +314,43 @@ Each file below keeps its bytes. Each sentence stands whole, with what holds now
 
 ## The cases
 
-Eighteen cases of `crates/tod-store-sqlite/src/tests.rs`, in the module `a_pair_of_two_lives`, and six of
-`crates/tod/tests/serve.rs`. S3, S4 and S5 start the built binary in the form of that file's landed cases. No other case
-of these starts a process, sends a signal or sleeps. Each laying is an image of whole files, read behind closes and
-written anew. The three cases of the log's size limit stand under "Limits". A16 alone keeps a connection open across the
-call, and S5 keeps a descriptor of the case's own on the log across two words.
+Twenty-one cases of `crates/tod-store-sqlite/src/tests.rs`, in the module `a_pair_of_two_lives`, six of
+`crates/tod/tests/serve.rs`, and one in the tests of `crates/tod/src/drill/kill.rs`. S3, S4 and S5 start the built
+binary in the form of that file's landed cases, and A21 starts `mkfifo`. No other case of these starts a process, sends
+a signal or sleeps. Each laying is an image of whole files, read behind closes and written anew. The three cases of the
+log's size limit stand under "Limits". A16 alone keeps a connection open across the call, and S5 keeps a descriptor of
+the case's own on the log across two words.
 
 | Case | What it holds |
 |---|---|
 | A1 | `cover` tells a main file that lacks pages which its log's last commit counts, also with no index file, and one whose last page lacks one byte where no frame names that page |
-| A2 | `index` tells a main file that lacks the frames which its index counts as copied |
-| A3 | `tail` tells a main file that lacks the page of the left-over frames, also beside an index of 100 bytes, with no index file, behind a frame that holds the header's salts, and with frames of the generation before on both sides of such a frame; a cut header behind such a frame answers nothing |
-| A4 | sound pairs answer nothing: a kill at rest, between a pass and the next commit, inside a second pass, behind a log that started anew, inside the next pass, with a frame of the generation before behind its last commit frame, with a frame of a third pair of salts, with frames of two generations before, a log that names every page past the main file's end, and the pass over those pages; the last one without its last page is told by `index` |
+| A2 | `index` tells a main file that lacks the frames which its index counts as copied, also where the log ends inside a frame; with a count of 0 such a log answers nothing |
+| A3 | `tail` tells a main file that lacks the page of the left-over frames, also beside an index of 100 bytes, with no index file, ahead of a frame of other salts (an older first one, another second one), behind a frame that holds the header's salts, and with frames of the generation before on both sides of such a frame; a cut header behind such a frame, and older frames ahead of it alone, answer nothing |
+| A4 | sound pairs answer nothing: a kill at rest, between a pass and the next commit, inside a second pass, behind a log that started anew, behind a new log header or a new frame header alone, inside and behind the next pass, with a frame of the generation before behind its last commit frame, with frames of a third pair of salts, with frames of two generations before, a log that names every page past the main file's end, and the pass over those pages. Told are the older main file beside a new header alone, a main file with the image behind the last commit frame, and the last pair without its last page |
 | A5 | `cover` leaves the lock page out and counts its two neighbors, at pages of 4,096 and of 512 bytes |
 | A6 | a link at the log's name and a main file of 50 bytes answer nothing |
 | A7 | a log of three frames is walked at a bound of 3 and not at a bound of 2 |
 | A8 | `tail` answers nothing where the first frame of the generation before holds a new page number and size ahead of its old salts and image |
 | A9 | `index` judges the frames that its count covers, at counts of 1, 2 and 3 over one main file and at one above the valid frames; an index whose header copies differ, or of other salts, answers nothing |
-| A10 | `index` and `tail` each judge a log of 300 frames, two pieces and two pages: the sound pairs answer nothing, and an older image of the higher page or the lower page's image in its place is told; a failed commit's frames that begin with the second piece silence `tail` |
+| A10 | `index` and `tail` each judge a log of 300 frames, two pieces and two pages: the sound pairs answer nothing, and an older image of the higher page or the lower page's image in its place is told; a failed commit's frames that begin with the second piece silence `tail`; behind a pass over the new generation an older image of page 1 is told |
 | A11 | `tail` passes a page by that the main file does not hold |
 | A12 | the valid frames end at a frame of another checksum, salt, image or page 0, and at the last commit frame; a header that fails its checksum leaves none, and one of another magic or page size gives no walk |
 | A13 | at pages of 8,192 bytes `index` and `tail` answer nothing where a kill cut the page, and tell a front ahead of a rest that no such kill leaves |
-| A14 | `tail` answers nothing behind a failed commit's frame and behind a frame whose image was partly replaced, the page's last or an inner one, and the engine's recovery reads the same mark there as in the sound pair |
+| A14 | `tail` answers nothing behind the frames of one failed commit or of two that a shorter commit cut, behind a failed commit that continues the chain, beside the end of a failed commit alone, and behind a frame whose image was partly replaced, the page's last or an inner one; the engine's recovery reads the same mark in each pair of the last three states as in the sound pair |
 | A15 | the answer is the first word that speaks, where two or three of the reads speak |
 | A16 | a log of 0, 31 or 32 bytes beside a live connection answers nothing, and the connection's locks stand |
 | A17 | a log of 2^20 whole frames by its length is read, and `cover` tells its laying; a log of one frame more answers nothing |
-| A18 | at pages of 65,536 bytes, which the main file's header names by the word 1, the sound pairs answer nothing and `index` tells its laying |
+| A18 | at pages of 65,536 bytes, which the main file's header names by the word 1, the sound pairs answer nothing, one of them with a page cut at byte 61,440, and `index` tells its laying and a page with a byte that no image holds |
+| A19 | at pages of 4,096, 8,192 and 16,384 bytes `index` and `tail` answer nothing where one kill or two cut the page at its quarters, also where the pass skipped an image, and the engine recovers the newest image; each tells an earlier front ahead of a later part, and a byte that no image holds |
+| A20 | an index of mode 0000 ends the call, over a pair at rest and over a laying that `tail` tells; a user whom the mode does not bind reads the laying as told |
+| A21 | a name that holds a link to the checked file, another file of the same bytes or a pipe at the open answers nothing |
 | S1 | a start and `wire::judged` refuse the record store, the registered compartment and the spool, each by `cover`, and the data directory holds the same files with the same bytes behind both |
 | S2 | over a root with all three laid, the refusal names the compartment, then the record store, then the spool, as each log ahead is taken away |
 | S3 | `status`, `pause`, `resume` and `cancel` of the binary each refuse the record store and the registered compartment by `cover` with one line at status 1, and the data directory holds the same files with the same bytes behind each word; over a sound root whose record store's log holds frames each word answers as before |
 | S4 | the drill's holder over a marked root whose record store is laid ends at status 1 with no output, and the data directory holds the same files with the same bytes |
 | S5 | over a laid record store whose log the case holds open, `status` and `pause` of the binary each answer the line of `drop_logs`, `no sole lease stood on`, and change no file; behind the close of that descriptor each answers the reads' refusal by `cover` |
 | S6 | `setup::judge` over a sound root, with a function in the place of `read_pair` that answers `index` for the record store's main file or `tail` for the spool's, answers the refusal with that word, that file's path and the reason `stores` or `spool` |
+| `the_holder_opens_no_store_where_a_read_speaks_for_a_compartment_file` | the drill's holder refuses where the read speaks for a compartment file alone, and holds its task over the same root where no read speaks |
 
 ## Limits
 
@@ -291,18 +363,30 @@ call, and S5 keeps a descriptor of the case's own on the log across two words.
   Every one of the three reads passed each laying: `tod status` ended at status 0 and the start came up `healthy`, with
   9 of 17 and 21 of 41 handled events gone. The put-back's rule forbids the laying. This change adds no further read: a
   read over the record store's table, in a ticket of its own, tells both (see "What waits").
-- **What the two narrower rules of `tail` and `index` no longer tell.** The builder's own scratch run on the head of
-  round 1's fix, which is the builder's run and no acceptance row: behind a writer that rolls back a third of its
-  spilled transactions, 69 of 644 layings behind a kill and 178 of 4,270 copied layings that the draft's reads told are
-  no longer told. With no rollback both heads tell 4,591 of 4,591. The frames of a rolled-back transaction behind the
-  last commit of the generation before break the chain of checksums, which silences `tail`.
+- **What the narrower rules of `tail` and `index` no longer tell.** Each count here comes from one run of a scratch
+  harness of a session of this change. None is an acceptance row, and none is a detection rate, since some of the
+  layings are pairs that a sound life leaves too.
+  - The chain of checksums and the cut page, as round 1's fix built them, against the draft. Behind a writer that rolls
+    back a third of its spilled transactions: of 1,963 layings behind a kill the draft told 644 and that fix 575; of
+    8,606 copied layings, 4,270 and 4,092. With no rollback each told 4,591 of 8,614. The frames of a rolled-back
+    transaction behind the last commit of the generation before break the chain, which silences `tail`.
+  - The compare by bytes and the last older transaction, as round 2's fix built them, against the head before it. The
+    same writer: of 1,953 layings behind a kill that head told 617 and this form 533; of 11,505 copied layings, 5,574
+    and 5,146; with no rollback, of 11,500, 6,370 and 5,890. A second writer of short lives and large transactions: of
+    9,166 layings, 1,781 and 1,058. That writer's logs often hold few transactions of the generation before, and the last
+    of them is no witness here. The compare by bytes alone, in two runs of its own, told each laying that the head before
+    told: 597 behind a kill and 5,574 copied ones. So the misses come from that transaction.
 - **A refusal with no loss measured.** The spool's main file of the last copy beside the standing log is refused; 2
   starts of 2 over that laying came up whole before this change.
-- **Behind a power cut,** by reading, `tail` can speak on a pair that the engine recovers: a main page torn under a
-  left-over frame. A damaged salt can also end the frames of the generation before ahead of a page's last image, which
-  no checksum tells. The specification claims nothing for a power cut.
+- **Behind a power cut,** by reading and not measured, `tail` and `index` can speak on a pair that the engine recovers. The
+  parts of a page that a pass wrote can reach the device in any order, so a main page can hold a later image behind an
+  earlier one, which no kill of a process leaves: the rule of "A page that a kill cut" covers the system's cache alone.
+  `tail` then judges the page under a left-over frame. `index` judges it where the index file stands on the device with a
+  copied count above 0 under the log's salts, which the engine never syncs; an absent index or an unusable one silences
+  it. A damaged salt can also end the frames of the generation before ahead of a page's last image, which no checksum
+  tells. The specification claims nothing for a power cut.
 - **What a checksum tells.** A left-over frame that continues the chain is whole behind the frame ahead of it. That is no
-  proof that the engine counted it or that a pass copied it.
+  proof that the engine counted it or that a pass copied it, which is why the last older transaction is no witness.
 - **A log that `journal_size_limit` cut.** Read from the engine's source and not measured: with that limit at 0 or above
   on the connection that makes the first commit of a log that starts anew, that commit can cut the log's end. An
   earlier image of a page can then stand as its last one while the main file holds the later image, and `tail` can speak
@@ -318,17 +402,30 @@ call, and S5 keeps a descriptor of the case's own on the log across two words.
   the log. The walk ends at the first of them, unless the header's first salt is 0 or 1, so the frames of the
   generation before behind it go unread and `tail` passes a laying that they would tell. A zero alone does not say
   which generation wrote the frame, so the walk does not skip it.
-- **One frame of the generation before.** A laying whose log holds exactly one such frame passes `tail`, and so does a
-  laying that only the first such frame would tell.
+- **One transaction of the generation before.** A laying that only the first frame of the generation before or its last
+  transaction would tell passes `tail`. So does each laying whose log holds one frame or one transaction of that
+  generation.
 - **A broken checksum among the frames of the generation before.** It silences `tail`, so a laying beside such a log
   passes that read.
 - **What the reads cost.** A store with no log, or with an empty one, costs a few metadata calls. Every other log within
   the bound is read from its first frame, up to its last whole one, and `index` and `tail` then read the pages and the
   images that they compare. The time grows with the bytes of the root's logs and with the count of stores that have
-  one. The step of issue 386 has just advised the system to drop those logs' cached pages, so the reads can come from
-  the device. A compartment's log keeps its bytes until a call names the compartment, so each start and each word on
-  a stopped root can walk it again, up to 256 MiB for each such compartment. No figure stands
-  here: acceptance line 5 of issue 482 is measured outside the repository on roots that its report names.
+  one. On the roads of `setup::judge` and `leased` the step of issue 386 has just advised the system to drop those logs'
+  cached pages, so the reads can come from the device; the drill's holder runs no such step. A compartment's log keeps
+  its bytes until a call names the compartment, so each start and each word on a stopped root can walk it again, up to
+  256 MiB for each such compartment.
+- **What acceptance line 5 of issue 482 times.** One call of `HostFns::read_pairs` with the system's functions over a
+  root's main files, from the return of `drop_logs` to its own return, on a root that a stop of a fed service left. The
+  row is the greatest of the timed starts and names their count, the head, the kind of stop, each store that had a log,
+  that log's bytes and its valid, copied and older frames, and how much of the main files and of the logs was cached
+  ahead of the reads: the advice of `drop_logs` is no proof that a page left the cache. A root with every file out of the
+  cache, a repeated read and a root with no log are rows of their own. The time of this call is no statement on the time
+  to `healthy`. No figure stands here: the pull request's description holds them.
+- **A word's hold of the root's lease.** `leased` runs the reads inside its hold of the data directory's lease, so a word
+  on a stopped root holds it longer by their time. A start waits for that lease by `LEASE_TRIES` requested pauses of
+  `LEASE_PAUSE`, with no place in a queue, and the figures behind those two constants in
+  `382-a-start-waits-for-the-lease-of-its-data-directory.md` were taken ahead of these reads. No hold of a word with the
+  reads was measured beside a start, so this file states no size of a log that the wait still covers.
 - **A main file that shrinks inside a log's generation,** as in a store with auto-vacuum set. Read from the code and
   not measured: `index` can speak on such a sound pair. No adapter of the repository sets that mode or vacuums.
 - **A pass that a reader cuts short.** Read from the engine's source: such a pass skips a page whose last frame stands
@@ -337,9 +434,13 @@ call, and S5 keeps a descriptor of the case's own on the log across two words.
   by the rule of issues 161, 291 and 292. A connection that a caller hands to the record store or the blob store keeps
   its caller's automatic checkpoint and can; the service hands none. Another tool's automatic checkpoint beside a live
   reader could too, and constraint C6 of issue 19 lets no other engine open a live store.
-- **A copied count that outlives its log.** A writer killed inside the engine's restart of the log, while another process
-  holds the index, can leave the old count under the new salts, as the entry of issue 291 states in its limit 9. `index`
-  can then speak on that sound pair. One process holds a root's stores, so its kill leaves no such holder.
+- **A copied count that outlives its log.** A writer killed inside the engine's restart of the log, while a peer process
+  keeps the index, can leave the old count under the new salts, as the entry of issue 291 states in its limit 9. `index`
+  can then speak on that sound pair once the peer has committed frames under that count. The first deployment keeps one
+  process a store, so a kill of the service leaves no such peer. The drill's root has two processes, the drill's own and
+  its holder. The scripted drill kills the holder behind its report, where it waits outside the engine's restart, and
+  opens no store behind that kill. A kill from outside inside that restart, with a later read of that root by a word or
+  by the holder's own, can still reach the state.
 
 ## What waits
 

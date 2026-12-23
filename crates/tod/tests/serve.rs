@@ -10136,6 +10136,20 @@ mod the_status_judges_a_root_as_a_start_does {
         files.into_iter().map(read).collect()
     }
 
+    fn log_of(main: &Path) -> std::path::PathBuf {
+        let mut log = main.as_os_str().to_owned();
+        log.push("-wal");
+        log.into()
+    }
+
+    fn write_and_keep_the_log(main: &Path, sql: &str) {
+        let writer = rusqlite::Connection::open(main).expect("a connection of the case");
+        let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        writer.set_db_config(held, true).expect("a held close");
+        writer.execute(sql, []).expect("a written row");
+        writer.close().expect("the held close");
+    }
+
     fn lay_an_older_main_file_beside_the_log_of_a_later_life(main: &Path) {
         let older = fs::read(main).expect("the older main file");
         let grown = rusqlite::Connection::open(main).expect("a connection of the case");
@@ -10153,16 +10167,10 @@ mod the_status_judges_a_root_as_a_start_does {
         let length = fs::metadata(main).expect("the grown main file").len();
         let kept = u64::try_from(older.len()).expect("a length");
         assert!(length >= kept + 8 * u64::from(page), "{length} bytes");
-        let later = rusqlite::Connection::open(main).expect("a second connection");
-        let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-        later.set_db_config(held, true).expect("a held close");
-        later
-            .execute(
-                "UPDATE filler SET body = randomblob(length(body)) WHERE id = 1",
-                [],
-            )
-            .expect("a changed row");
-        later.close().expect("the held close");
+        write_and_keep_the_log(
+            main,
+            "UPDATE filler SET body = randomblob(length(body)) WHERE id = 1",
+        );
         fs::write(main, older).expect("the older main file is laid");
     }
 
@@ -10232,9 +10240,7 @@ mod the_status_judges_a_root_as_a_start_does {
             let refused = judged.expect_err("a refusal").to_string();
             let named = format!("{}: {}: the main file", reason.word(), main.display());
             assert!(refused.starts_with(&named), "{refused}");
-            let mut log = main.clone().into_os_string();
-            log.push("-wal");
-            fs::remove_file(log).expect("take the log away");
+            fs::remove_file(log_of(main)).expect("take the log away");
         }
         case.finish();
     }
@@ -10272,16 +10278,10 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(ran.stdout.is_empty(), "{part}: {name}: {ran:?}");
                 assert!(bytes_under(&data) == laid, "{part}: {name} changed a file");
             }
-            let log = |main: &Path| format!("{}-wal", main.display());
-            fs::remove_file(log(&main)).expect("take the later log away");
+            fs::remove_file(log_of(&main)).expect("take the later log away");
             for (name, id, code, err) in words {
-                let held = rusqlite::Connection::open(&records).expect("a connection of the case");
-                let keep = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-                held.set_db_config(keep, true).expect("a held close");
-                held.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
-                    .expect("a written row");
-                held.close().expect("the held close");
-                let length = fs::metadata(log(&records)).expect("the log").len();
+                write_and_keep_the_log(&records, "UPDATE meta SET clock_mark = clock_mark + 1");
+                let length = fs::metadata(log_of(&records)).expect("the log").len();
                 assert!(length > 32, "{part}: {name}: a log of {length} bytes");
                 let ran = word(name, &data, id);
                 let found = (ran.status.code(), stderr(&ran));
@@ -10325,7 +10325,7 @@ mod the_status_judges_a_root_as_a_start_does {
         let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
         lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
         let laid = bytes_under(&data);
-        let log = fs::File::open(format!("{}-wal", main.display())).expect("the later log");
+        let log = fs::File::open(log_of(&main)).expect("the later log");
         let held = format!("no sole lease stood on {} or its log", main.display());
         let pair = format!(
             "stores: {}: the main file and its log are not of one life (cover); \

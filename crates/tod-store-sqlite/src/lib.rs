@@ -112,6 +112,19 @@ const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const PAIR_FRAMES: u64 = 1 << 20;
+const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+    0
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o4000 | 0o100_000
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    0o4000 | 0o400_000
+} else {
+    0
+};
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
@@ -1327,12 +1340,13 @@ fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
 #[must_use]
 pub fn read_pair(main: &Path) -> Option<&'static str> {
     let (log, index) = (sidecar(main, "-wal"), sidecar(main, "-shm"));
-    let held = regular(main).ok()??.len();
-    if regular(&log).ok()??.len() <= LOG_HEADER {
+    let (named, logged) = (regular(main).ok()??, regular(&log).ok()??);
+    if logged.len() <= LOG_HEADER {
         return None;
     }
-    let indexed = regular(&index).ok()?.map_or(0, |found| found.len());
-    let (main, log) = (File::open(main).ok()?, File::open(&log).ok()?);
+    let indexed = regular(&index).ok()?;
+    let (main, log) = (same_file(main, &named)?, same_file(&log, &logged)?);
+    let held = main.metadata().ok()?.len();
     let mut header = [0; 100];
     main.read_exact_at(&mut header, 0).ok()?;
     let size = match u16::from_be_bytes([header[16], header[17]]) {
@@ -1352,7 +1366,7 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if uncovered(size, pages, valid.last, &named) {
         return Some("cover");
     }
-    let count = copied(&index, indexed, salts).ok()?;
+    let count = copied(&index, indexed.as_ref(), salts)?;
     let (first, later) = valid.frames.split_at(count.min(valid.frames.len()));
     let pair = Pair {
         main,
@@ -1364,11 +1378,24 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if pair.strays(first, later).ok()? || first.iter().any(past) {
         return Some("index");
     }
-    // An interrupted header write can leave the first frame in `older` with a new page number but its old salts and
-    // page image.
-    let left = older.frames.get(1..).unwrap_or_default();
-    let stray = pair.strays(left, &valid.frames).ok()?;
+    // `strays` takes the page images of the last transaction in `older` as later images. Only pages named before that
+    // transaction can trigger `"tail"`.
+    let (left, last) = older.frames.split_at(older.before);
+    let stray = pair.strays(left, &[last, &valid.frames].concat()).ok()?;
     stray.then_some("tail")
+}
+
+/// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
+/// `path` changes.
+fn same_file(path: &Path, named: &fs::Metadata) -> Option<File> {
+    let mut options = OpenOptions::new();
+    let file = options
+        .read(true)
+        .custom_flags(READ_FLAGS)
+        .open(path)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    ((found.dev(), found.ino()) == (named.dev(), named.ino())).then_some(file)
 }
 
 fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
@@ -1378,18 +1405,21 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
 }
 
 /// `copied` returns the word at byte 96 of the index, the count of frames that a checkpoint copied. It returns 0
-/// where `length` is below 136, where the header's two copies differ, or where bytes 32 to 39 differ from `salts`.
-fn copied(index: &Path, length: u64, salts: [u8; 8]) -> std::io::Result<usize> {
+/// where `named` is `None` or its length is below 136, where the header's two copies differ, or where bytes 32 to 39
+/// differ from `salts`. It returns `None` where the open or the read fails.
+fn copied(index: &Path, named: Option<&fs::Metadata>, salts: [u8; 8]) -> Option<usize> {
     let mut header = [0; 136];
-    if length < 136 {
-        return Ok(0);
-    }
-    File::open(index)?.read_exact_at(&mut header, 0)?;
+    let Some(named) = named.filter(|named| named.len() >= 136) else {
+        return Some(0);
+    };
+    same_file(index, named)?
+        .read_exact_at(&mut header, 0)
+        .ok()?;
     if header[..48] != header[48..96] || header[32..40] != salts {
-        return Ok(0);
+        return Some(0);
     }
     let count = u32::from_ne_bytes(header.as_chunks::<4>().0[24]);
-    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    Some(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
 struct Pair {
@@ -1401,8 +1431,9 @@ struct Pair {
 
 impl Pair {
     /// `strays` compares each page that `first` names and the main file holds with that page's last image in `first`
-    /// and its images in `later`, in pieces of at most 4,096 bytes. It returns `Ok(false)` where each such page
-    /// equals one of those images, or holds the leading pieces of one and the trailing pieces of an earlier one.
+    /// and then with its images in `later`. It visits `later` in order. Each image extends the matched suffix by the
+    /// number of consecutive matching bytes immediately before it, which can be zero. `strays` returns `Ok(false)`
+    /// where the matched suffix of each such page is the whole page.
     fn strays(&self, first: &[(u32, u64)], later: &[(u32, u64)]) -> std::io::Result<bool> {
         let mut offsets = BTreeMap::new();
         for &(page, at) in first {
@@ -1414,7 +1445,6 @@ impl Pair {
             }
         }
         let size = usize::try_from(self.size).unwrap_or(PIECE);
-        let piece = size.min(4_096);
         let (mut stands, mut image) = (vec![0; size], vec![0; size]);
         'pages: for (page, named) in offsets {
             let before = u64::from(page).checked_sub(1);
@@ -1422,16 +1452,14 @@ impl Pair {
                 continue;
             };
             self.main.read_exact_at(&mut stands, before * self.size)?;
-            let mut rest = 0;
+            let mut open = size;
             for at in named {
                 self.log.read_exact_at(&mut image, at)?;
-                let pieces = image.chunks(piece).zip(stands.chunks(piece));
-                let same = pieces.map(|(one, other)| one == other);
-                let front = same.clone().take_while(|same| *same).count();
-                if front + rest >= size / piece {
+                if image[..open] == stands[..open] {
                     continue 'pages;
                 }
-                rest = rest.max(same.rev().take_while(|same| *same).count());
+                let ends = image[..open].iter().rev().zip(stands[..open].iter().rev());
+                open -= ends.take_while(|(one, other)| one == other).count();
             }
             return Ok(true);
         }
@@ -1439,11 +1467,13 @@ impl Pair {
     }
 }
 
-/// `frames` stores `(page number, page-image offset in the log)` pairs. `committed` is the count of frames up to the
-/// last commit frame, and `last` is that frame's size field, the database's size in pages.
+/// `frames` stores `(page number, page-image offset in the log)` pairs. `before` counts frames through the penultimate
+/// commit frame, and `committed` counts frames through the last one. `last` is the last commit frame's size field, the
+/// database's size in pages.
 #[derive(Default)]
 struct Run {
     frames: Vec<(u32, u64)>,
+    before: usize,
     committed: usize,
     last: u32,
 }
@@ -1452,7 +1482,8 @@ impl Run {
     fn push(&mut self, page: u32, last: u32, at: u64) {
         self.frames.push((page, at));
         if last > 0 {
-            (self.committed, self.last) = (self.frames.len(), last);
+            (self.before, self.committed) = (self.committed, self.frames.len());
+            self.last = last;
         }
     }
 }
@@ -1467,9 +1498,10 @@ struct Walked {
 /// unknown, for more than `bound` whole frames by the log's length, and for a failed read. `valid` holds the leading
 /// frames that carry the header's salts, a page number above 0 and the running checksum; it is empty under a header
 /// that fails its own checksum. `older` holds the later frames whose first salt is the header's less one (wrapping)
-/// and whose salts and checksum continue those of the preceding frame in `older`. A later frame with the header's
-/// first salt empties `older`, and the walk goes on. A frame with other salts ends the walk. A checksum in `older`
-/// that fails empties `older` and ends the walk. Both runs end at their last commit frame.
+/// and whose salts and checksum continue those of the preceding frame. `older` starts with the second frame of such a
+/// run. A later frame with the header's first salt empties `older`, and the walk goes on. A frame with other salts
+/// ends the walk. A checksum that breaks the run empties `older` and ends the walk. Both runs end at their last commit
+/// frame.
 fn walk(log: &File, size: u64, bound: u64) -> Option<Walked> {
     let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
     let behind = log.metadata().ok()?.len().checked_sub(LOG_HEADER)?;
@@ -1511,8 +1543,12 @@ fn walk(log: &File, size: u64, bound: u64) -> Option<Walked> {
                 older = Run::default();
                 break 'log;
             } else {
+                // An interrupted header write can leave the first frame of a run with a new page number but its old
+                // salts and page image.
+                if ahead.is_some() {
+                    older.push(page, last, offset);
+                }
                 ahead = Some((held, stored));
-                older.push(page, last, offset);
             }
         }
     }

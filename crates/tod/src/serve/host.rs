@@ -58,6 +58,11 @@ impl HostFns {
 
     /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns
     /// that path and a refusal's text that names `read`.
+    ///
+    /// The caller must close all connections to files in `mains` across all threads in its process before calling
+    /// `read_pairs`: `tod_store_sqlite::read_pair` opens and closes these files, and closing a descriptor drops the
+    /// process's record locks on that file.
+    #[must_use]
     pub fn read_pairs<'a>(&self, mains: &'a [PathBuf]) -> Option<(&'a PathBuf, String)> {
         mains.iter().find_map(|main| {
             let read = (self.read_pair)(main)?;

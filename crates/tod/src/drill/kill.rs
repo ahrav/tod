@@ -547,6 +547,37 @@ mod tests {
     }
 
     #[test]
+    fn the_holder_opens_no_store_where_a_read_speaks_for_a_compartment_file() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let case = Scratch::fresh(binary.parent().unwrap(), "drill-pairs").expect("a case");
+        let mut world = World::build(case.path(), Drill::KillAfterAccept, !SEED).expect("a world");
+        let mut judge = Judge::default();
+        let event = taken_in(&mut world, &mut judge, "trigger", None, true).expect("an event");
+        let task = world.kernel.bind(event).expect("a bind").expect("a task");
+        world.mark().expect("the marker");
+        let at = Clock::now(&*world.clock);
+        let holds = |read_pair| {
+            let fns = HostFns {
+                read_pair,
+                ..HostFns::system()
+            };
+            let accepted: Accepted = Box::new(|_: &_, _: &_, _: &_| {});
+            opened(world.root(), at, SEED, accepted, fns).map(|(_, task)| task)
+        };
+        let compartment = |main: &Path| {
+            let above = main.parent().and_then(Path::file_name);
+            (above == Some(crate::stores::BLOBS.as_ref())).then_some("cover")
+        };
+        assert_eq!(holds(compartment), Err(Held::Failed));
+        assert_eq!(
+            holds(|_| None),
+            Ok(task),
+            "the same world with silent reads"
+        );
+        removed(case, world);
+    }
+
+    #[test]
     fn a_holder_that_returned_from_its_dispatch_reads_invalid_and_plays_no_successor() {
         let returns = Box::new(|_: &_, _: &_, _: &_| {});
         let (case, world, judge, facts, seen) = played("drill-returned", returns);

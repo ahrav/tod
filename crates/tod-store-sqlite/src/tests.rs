@@ -11557,7 +11557,7 @@ mod directory_sync {
     mod a_pair_of_two_lives {
         use std::collections::BTreeSet;
         use std::fs::{self, File};
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::path::Path;
 
         use rusqlite::Connection;
@@ -11567,7 +11567,9 @@ mod directory_sync {
         use super::super::{clock, connect, remove, subject};
         use super::open_empties_the_log::{commit_frame, locks, put, write_image};
         use super::{closed_store, log};
-        use crate::{FILE_NAME, PIECE, SqliteStore, checksum, read_pair, uncovered, walk};
+        use crate::{
+            FILE_NAME, PIECE, SqliteStore, checksum, read_pair, same_file, uncovered, walk,
+        };
 
         const PAGE: usize = 4_096;
         const FRAME: usize = PAGE + 24;
@@ -11630,6 +11632,11 @@ mod directory_sync {
             fn count(&mut self, copied: u32) {
                 self.index[96..100].copy_from_slice(&copied.to_ne_bytes());
             }
+
+            fn uncommit(&mut self, n: usize) {
+                let at = self.frame(n).0;
+                self.log[at + 4..at + 8].fill(0);
+            }
         }
 
         fn image(main: &[u8], log: &[u8], index: &[u8]) -> std::path::PathBuf {
@@ -11655,6 +11662,15 @@ mod directory_sync {
             let read = read_pair(&dir.join(FILE_NAME));
             remove(&dir);
             read
+        }
+
+        fn recovered(files: &Files, query: &str) -> i64 {
+            let dir = image(&files.main, &files.log, &files.index);
+            let engine = Connection::open(dir.join(FILE_NAME)).expect("the engine opens");
+            let found = engine.query_row(query, [], |row| row.get(0));
+            engine.close().expect("a clean close");
+            remove(&dir);
+            found.expect("a value")
         }
 
         fn held(dir: &Path) -> Connection {
@@ -11708,6 +11724,7 @@ mod directory_sync {
         enum Second {
             Passes,
             PassesAndCommits,
+            PassesAndCommitsTwice,
         }
 
         fn lives(marks: u16, second: Second) -> (Files, Files) {
@@ -11738,8 +11755,13 @@ mod directory_sync {
             let second = held(dir);
             let count = u32::from(marks);
             assert_eq!(whole_pass(&second), [0, count, count]);
-            if then == Second::PassesAndCommits {
-                write(&second, marks);
+            let more = match then {
+                Second::Passes => 0,
+                Second::PassesAndCommits => 1,
+                Second::PassesAndCommitsTwice => 2,
+            };
+            for n in marks..marks + more {
+                write(&second, n);
             }
             drop(second);
             let second = Files::of(dir);
@@ -11747,7 +11769,7 @@ mod directory_sync {
             assert_eq!(second.main.len(), older.len(), "the file's size is kept");
             assert_eq!(second.log.len(), first.log.len(), "each frame stands");
             let anew = second.log[..32] != first.log[..32];
-            assert_eq!(anew, then == Second::PassesAndCommits, "a log anew");
+            assert_eq!(anew, then != Second::Passes, "a log anew");
             (first, second)
         }
 
@@ -11757,7 +11779,7 @@ mod directory_sync {
             wide.execute_batch(&format!(
                 "PRAGMA journal_mode = DELETE; PRAGMA page_size = {size}; VACUUM;
                  PRAGMA journal_mode = WAL;
-                 CREATE TABLE wide (body BLOB NOT NULL); INSERT INTO wide VALUES (zeroblob(6000));"
+                 CREATE TABLE wide (body BLOB NOT NULL); INSERT INTO wide VALUES (zeroblob({size} - 384));"
             ))
             .expect("a store of wider pages");
             drop(wide);
@@ -11765,9 +11787,13 @@ mod directory_sync {
         }
 
         fn write_wide(connection: &Connection, n: u16) {
-            let body = [u8::try_from(n).expect("a mark") + 1; 6_000];
+            let length =
+                connection.query_row("SELECT length(body) FROM wide", [], |row| row.get(0));
+            let length: u32 = length.expect("the row's length");
+            let mark = u8::try_from(n).expect("a mark") + 1;
+            let body = vec![mark; usize::try_from(length).expect("a length")];
             connection
-                .execute("UPDATE wide SET body = ?1", [&body[..]])
+                .execute("UPDATE wide SET body = ?1", [body])
                 .expect("commit a frame of the wide table");
         }
 
@@ -11797,11 +11823,16 @@ mod directory_sync {
             let (first, second) = lives(3, Second::Passes);
             let read = answer(&first.main, &first.log, &second.index);
             assert_eq!(read, Some("index"));
+            let cut = &first.log[..frame(2) + 1_000];
+            let kept = answer(&first.main, cut, &first.index);
+            assert_eq!(kept, None, "a log that ends inside its third frame");
+            let told = answer(&first.main, cut, &second.index);
+            assert_eq!(told, Some("index"), "the two whole frames of that log");
         }
 
         #[test]
         fn a3_tail_tells_an_older_main_file_that_lacks_a_left_over_frames_page() {
-            let (first, second) = lives(3, Second::PassesAndCommits);
+            let (first, second) = lives(4, Second::PassesAndCommits);
             let read = |index: &[u8]| answer(&first.main, &second.log, index);
             assert_eq!(read(&second.index), Some("tail"));
             assert_eq!(read(&second.index[..100]), Some("tail"), "a short index");
@@ -11810,25 +11841,39 @@ mod directory_sync {
                 Some("tail"),
                 "no index"
             );
-            let (first, mut five) = lives(5, Second::PassesAndCommits);
-            let sound = five.main.clone();
-            five.main = first.main;
-            five.log.copy_within(16..24, frame(1) + 8);
-            let told = Some("tail");
+            let (first, mut six) = lives(6, Second::PassesAndCommits);
+            let mut ended = six.clone();
+            ended.log.copy_within(16..24, frame(4) + 8);
             assert_eq!(
-                self::read(&five),
+                self::read(&ended),
+                None,
+                "older frames ahead of such a frame"
+            );
+            let sound = six.main.clone();
+            six.main = first.main;
+            let told = Some("tail");
+            let salt = word(&six.log, 16).wrapping_sub(2).to_be_bytes();
+            let mut other = six.clone();
+            other.log[frame(5) + 8..frame(5) + 12].copy_from_slice(&salt);
+            assert_eq!(self::read(&other), told, "ahead of an older first salt");
+            let mut other = six.clone();
+            other.log[frame(5) + 12] ^= 1;
+            assert_eq!(self::read(&other), told, "ahead of another second salt");
+            six.log.copy_within(16..24, frame(1) + 8);
+            assert_eq!(
+                self::read(&six),
                 told,
                 "behind a frame of the header's salts"
             );
-            five.pass(1);
-            assert_eq!(self::read(&five), told, "that frame fails the checksum");
-            five.log
+            six.pass(1);
+            assert_eq!(self::read(&six), told, "that frame fails the checksum");
+            six.log
                 .copy_within(frame(3) + 8..frame(3) + 16, frame(1) + 8);
-            five.log.copy_within(16..24, frame(2) + 8);
-            assert_eq!(self::read(&five), told, "on both sides of such a frame");
-            five.main = sound;
-            five.log[frame(3)..frame(3) + 4].copy_from_slice(&1_u32.to_be_bytes());
-            assert_eq!(self::read(&five), None, "a cut header behind such a frame");
+            six.log.copy_within(16..24, frame(2) + 8);
+            assert_eq!(self::read(&six), told, "on both sides of such a frame");
+            six.main = sound;
+            six.log[frame(3)..frame(3) + 4].copy_from_slice(&1_u32.to_be_bytes());
+            assert_eq!(self::read(&six), None, "a cut header behind such a frame");
         }
 
         #[test]
@@ -11838,28 +11883,43 @@ mod directory_sync {
             assert_eq!(read(&second), None, "a kill between a pass and a commit");
             second.count(2);
             assert_eq!(read(&second), None, "a kill inside a second pass");
-            let (_, restarted) = lives(4, Second::PassesAndCommits);
+            let (first, restarted) = lives(5, Second::PassesAndCommits);
             assert_eq!(
                 read(&restarted),
                 None,
                 "a kill behind a log that started anew"
             );
+            for (length, place) in [
+                (32, "a new log header ahead of the whole generation before"),
+                (56, "a new frame header ahead of an old page"),
+            ] {
+                let log = [&restarted.log[..length], &first.log[length..]].concat();
+                let sound = answer(&restarted.main, &log, &restarted.index);
+                assert_eq!(sound, None, "{place}");
+                let told = answer(&first.main, &log, &restarted.index);
+                assert_eq!(told, Some("tail"), "{place}: an older main file");
+            }
             let mut anew = restarted.clone();
             anew.pass(0);
             assert_eq!(read(&anew), None, "a kill inside the next pass");
+            anew.count(1);
+            assert_eq!(read(&anew), None, "a kill behind the next pass");
             let mut cut = restarted.clone();
-            cut.log[frame(3) + 4..frame(3) + 8].fill(0);
-            cut.seal(3, 2);
-            cut.pass(2);
+            cut.uncommit(4);
+            cut.seal(4, 3);
             let behind = "a frame of the generation before, behind its last commit frame";
+            assert_eq!(read(&cut), Some("tail"), "{behind}: its image");
+            cut.pass(3);
             assert_eq!(read(&cut), None, "{behind}");
             let mut mixed = restarted.clone();
-            mixed.log[frame(3) + 12] ^= 1;
+            for n in [3, 4] {
+                mixed.log[frame(n) + 12] ^= 1;
+            }
             mixed.pass(2);
-            assert_eq!(read(&mixed), None, "a frame of a third pair of salts");
+            assert_eq!(read(&mixed), None, "frames of a third pair of salts");
             let mut old = restarted;
             let salt = word(&old.log, 16).wrapping_sub(2).to_be_bytes();
-            for n in 1..4 {
+            for n in 1..5 {
                 old.log[frame(n) + 8..frame(n) + 12].copy_from_slice(&salt);
             }
             old.pass(2);
@@ -11927,7 +11987,7 @@ mod directory_sync {
 
         #[test]
         fn a8_tail_leaves_out_the_first_frame_of_the_generation_before_whose_header_was_cut() {
-            let (_, mut anew) = lives(3, Second::PassesAndCommits);
+            let (_, mut anew) = lives(4, Second::PassesAndCommits);
             let named = word(&anew.log, frame(1));
             assert_ne!(named, 1, "the marks name another page");
             let pages = u32::try_from(anew.main.len() / PAGE).expect("a count");
@@ -11999,6 +12059,12 @@ mod directory_sync {
                     failed.pass(edge - 1);
                     let place = "a failed commit's frames from the second piece on";
                     assert_eq!(read(&failed), None, "{place}");
+                    let mut passed = files.clone();
+                    passed.pass(0);
+                    passed.count(1);
+                    assert_eq!(read(&passed), None, "a kill behind the next pass");
+                    passed.main[..PAGE].copy_from_slice(&rest.main[..PAGE]);
+                    assert_eq!(read(&passed), Some(told), "an older image of page 1");
                 }
                 files.pass(3);
                 assert_eq!(
@@ -12014,7 +12080,7 @@ mod directory_sync {
 
         #[test]
         fn a11_tail_passes_by_a_page_that_the_main_file_does_not_hold() {
-            let (first, second) = lives(3, Second::PassesAndCommits);
+            let (first, second) = lives(4, Second::PassesAndCommits);
             let mut files = Files {
                 main: first.main,
                 ..second
@@ -12023,6 +12089,7 @@ mod directory_sync {
             let past = u32::try_from(files.main.len() / PAGE).expect("a count") + 1;
             files.log[frame(2)..frame(2) + 4].copy_from_slice(&past.to_be_bytes());
             files.seal(2, 1);
+            files.seal(3, 2);
             assert_eq!(read(&files), None, "the page behind its last");
         }
 
@@ -12089,32 +12156,43 @@ mod directory_sync {
 
         #[test]
         fn a14_a_broken_checksum_between_two_older_frames_silences_tail() {
-            let mark = |files: &Files| {
-                let dir = image(&files.main, &files.log, &files.index);
-                let engine = Connection::open(dir.join(FILE_NAME)).expect("the engine opens");
-                let mark = engine.query_row("SELECT clock_mark FROM meta", [], |row| {
-                    row.get::<_, i64>(0)
-                });
-                engine.close().expect("a clean close");
-                remove(&dir);
-                mark.expect("the clock mark")
-            };
-            let (_, sound) = lives(5, Second::PassesAndCommits);
+            let mark = |files: &Files| recovered(files, "SELECT clock_mark FROM meta");
+            let (first, sound) = lives(6, Second::PassesAndCommits);
             let mut failed = sound.clone();
             failed.seal(4, 2);
+            failed.seal(5, 4);
             failed.pass(3);
-            assert_eq!(read(&failed), None, "a failed commit's frame");
-            for (n, place) in [(4, "last"), (3, "inner")] {
+            assert_eq!(read(&failed), None, "the frames of two failed commits");
+            failed.uncommit(4);
+            failed.seal(4, 2);
+            failed.seal(5, 4);
+            assert_eq!(read(&failed), None, "a failed commit's frames");
+            for (n, place) in [(5, "last"), (4, "inner")] {
                 let mut damaged = sound.clone();
                 damaged.log[frame(n) + 2_000..frame(n) + 2_100].fill(0xa5);
                 assert_eq!(read(&damaged), None, "{place}: a partly replaced image");
                 assert_eq!(mark(&damaged), mark(&sound), "{place}: what recovery reads");
             }
+            let mut chained = sound.clone();
+            chained.pass(4);
+            let place = "a failed commit behind the last one that the engine counted";
+            assert_eq!(read(&chained), None, "{place}");
+            assert_eq!(mark(&chained), mark(&sound), "{place}");
+            let mut alone = sound.clone();
+            for n in 1..5 {
+                alone.uncommit(n);
+                alone.seal(n, n - 1);
+            }
+            alone.seal(5, 4);
+            alone.main = first.main;
+            let place = "the end of a failed commit alone";
+            assert_eq!(read(&alone), None, "{place}");
+            assert_eq!(mark(&alone), mark(&sound), "{place}");
         }
 
         #[test]
         fn a15_the_first_read_that_speaks_is_the_answer() {
-            let (first, second) = lives(3, Second::PassesAndCommits);
+            let (first, second) = lives(4, Second::PassesAndCommits);
             let mut files = Files {
                 main: first.main,
                 ..second
@@ -12175,6 +12253,95 @@ mod directory_sync {
             assert_eq!(read(&second), None, "a kill between a pass and a commit");
             let read = answer(&first.main, &first.log, &second.index);
             assert_eq!(read, Some("index"));
+            let mut cut = second;
+            cut.count(2);
+            cut.pass(1);
+            cut.pass_front(2, 15 * PAGE);
+            assert_eq!(self::read(&cut), None, "a kill behind the fifteenth part");
+            let page = usize::try_from(word(&cut.log, cut.frame(0).0)).expect("a page's number");
+            cut.main[(page - 1) * 65_536 + 8 * PAGE] ^= 1;
+            let told = self::read(&cut);
+            assert_eq!(told, Some("index"), "a byte that no image holds");
+        }
+
+        #[test]
+        fn a19_a_page_that_one_kill_or_two_cut_at_any_byte_is_told_by_no_read() {
+            for size in [4_096_u16, 8_192, 16_384] {
+                let part = usize::from(size / 4);
+                let store = || wide_store(u32::from(size));
+                let (_, mut index) = lives_of(&store(), 3, Second::Passes, write_wide);
+                index.count(1);
+                let (_, tail) = lives_of(&store(), 5, Second::PassesAndCommitsTwice, write_wide);
+                assert_eq!(tail.frame(0).1, usize::from(size), "the page size");
+                for (told, files, [oldest, middle, newest], mark) in
+                    [("index", index, [0, 1, 2], 3), ("tail", tail, [3, 0, 1], 7)]
+                {
+                    let laid = |fronts: &[(usize, usize)]| {
+                        let mut files = files.clone();
+                        files.pass(oldest);
+                        for (n, parts) in fronts {
+                            files.pass_front(*n, parts * part);
+                        }
+                        files
+                    };
+                    let one = laid(&[(newest, 2)]);
+                    assert_eq!(read(&one), None, "{told}, {size}: one cut");
+                    let mut two = laid(&[(middle, 3), (newest, 1)]);
+                    assert_eq!(read(&two), None, "{told}, {size}: two cuts");
+                    let query = format!("SELECT length(rtrim(hex(body), '0{mark}')) FROM wide");
+                    assert_eq!(recovered(&two, &query), 0, "{told}, {size}: recovery");
+                    let swapped = laid(&[(newest, 3), (middle, 1)]);
+                    let place = "an earlier front ahead of a later middle";
+                    assert_eq!(read(&swapped), Some(told), "{told}, {size}: {place}");
+                    let at = files.frame(0).0;
+                    let page = usize::try_from(word(&files.log, at)).expect("a page's number");
+                    two.main[(page - 1) * usize::from(size) + 2 * part] ^= 0x80;
+                    let place = "a byte that no image holds";
+                    assert_eq!(read(&two), Some(told), "{told}, {size}: {place}");
+                }
+            }
+        }
+
+        #[test]
+        fn a20_an_index_that_cannot_be_opened_ends_the_call() {
+            let (rest, _) = lives(3, Second::Passes);
+            let (first, second) = lives(4, Second::PassesAndCommits);
+            let laid = Files {
+                main: first.main,
+                ..second
+            };
+            for (files, readable) in [(rest, None), (laid, Some("tail"))] {
+                assert_eq!(read(&files), readable, "an index that opens");
+                let dir = image(&files.main, &files.log, &files.index);
+                let index = dir.join(format!("{FILE_NAME}-shm"));
+                fs::set_permissions(&index, fs::Permissions::from_mode(0o000)).expect("mode 0000");
+                let told = File::open(&index).ok().and(readable);
+                assert_eq!(read_pair(&dir.join(FILE_NAME)), told, "mode 0000");
+                remove(&dir);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a21_a_name_that_changes_behind_its_check_opens_no_other_file() {
+            let dir = closed_store("pair-names");
+            let (name, moved) = (dir.join(FILE_NAME), dir.join("moved"));
+            let named = fs::symlink_metadata(&name).expect("the main file's entry");
+            let opens = || same_file(&name, &named).is_some();
+            assert!(opens(), "the file that was named");
+            fs::rename(&name, &moved).expect("move the main file");
+            symlink(&moved, &name).expect("a link at its name");
+            assert!(!opens(), "a link to the file that was named");
+            fs::remove_file(&name).expect("take the link away");
+            fs::copy(&moved, &name).expect("a copy at its name");
+            assert!(!opens(), "another file of the same bytes");
+            fs::remove_file(&name).expect("take the copy away");
+            let made = std::process::Command::new("mkfifo").arg(&name).status();
+            assert!(made.expect("run mkfifo").success(), "a pipe at its name");
+            assert!(!opens(), "a pipe with no writer");
+            fs::rename(&moved, &name).expect("move the main file back over the pipe");
+            assert!(opens(), "the file that was named, back at its name");
+            remove(&dir);
         }
     }
 }
