@@ -9414,6 +9414,11 @@ mod directory_sync {
                     writes,
                 ));
             }
+            let mut apart = live.clone();
+            apart[32 + 100 * FRAME + 8] ^= 1;
+            apart[32 + 550 * FRAME + 24] ^= 1;
+            let leg = "byte 8 of frame 101 and a page byte two pieces behind it".to_owned();
+            legs.push((leg, FRAME, apart, sum, vec![("write", 0, 393_216)]));
             let mut early = live.clone();
             early[32 + 15 * FRAME + 24] ^= 1;
             let leg = "a frame that starts in the first block".to_owned();

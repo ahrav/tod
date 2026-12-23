@@ -14229,6 +14229,11 @@ fn a_refused_log_below_8_mib_is_written_back_as_read_in_whole_blocks_that_end_ah
         let writes = vec![("write", 0, 1_048_576), ("write", 1_048_576, 131_072)];
         legs.push((format!("mended-byte-{byte}"), FRAME, bytes, writes));
     }
+    let mut apart = live.clone();
+    apart[32 + 100 * FRAME + 8] ^= 1;
+    apart[32 + 550 * FRAME + 24] ^= 1;
+    let first = vec![("write", 0, 393_216)];
+    legs.push(("mended-two-pieces-apart".to_owned(), FRAME, apart, first));
     let mut early = live.clone();
     early[32 + 15 * FRAME + 24] ^= 1;
     legs.push(("mended-first-block".to_owned(), FRAME, early, vec![]));
