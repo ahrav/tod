@@ -15702,7 +15702,10 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
         cut_spoke.len()
     );
     let said_by_starts = fs::read_to_string(side.dir.join("err")).unwrap_or_default();
-    for line in said_by_starts.lines().filter(|line| line.contains("scratch-time:")) {
+    for line in said_by_starts
+        .lines()
+        .filter(|line| line.contains("scratch-time:"))
+    {
         println!("{label}: a start said: {line}");
     }
     println!(
