@@ -3,6 +3,7 @@
 //! slot's workload stream.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use OperationState::{Confirmed, Dispatched, Intended};
@@ -10,22 +11,25 @@ use TaskState::Running;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
-    DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId, OperationState, Receipt,
-    Serves, Task, TaskId, TaskState,
+    CorrelationId, DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId,
+    OperationState, Receipt, Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, KernelError};
 
-use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
-use crate::ports::{Found, Verb, hold};
+use crate::plan_tasks::{
+    BULK, Closing, MAX_ROWS, RowPlan, TaskPlan, bulk_request, delivery, destination, request,
+};
+use crate::plan_waits::WaitRow;
+use crate::ports::{Found, Stage, Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    found, settled, sized, step_verb,
+    found, settled, sized, step_verb, windowed,
 };
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, Ground, Phase, SlotContext, open_wait};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
 // kind's candidate count into the high 32 bits and the chosen ordinal into the low 32 bits.
@@ -62,6 +66,12 @@ pub mod witness {
     pub const NAMED_STORED: &str = "step.named_stored";
     pub const BIND_HELD: &str = "authority.bind_held";
     pub const SEND_DENIED: &str = "authority.send_denied";
+    pub const STEP_TOO_LARGE: [&str; 3] = [
+        "bound.park_too_large",
+        "bound.step_too_large",
+        "bound.named_too_large",
+    ];
+    pub const STEP_OTHER: &str = "bound.step_other";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -177,6 +187,22 @@ pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
     move |snapshot| matches!(snapshot.task(task), Some(held) if held.state != Running)
 }
 
+fn step_moved(
+    task: TaskId,
+    park: bool,
+    wait: Option<CorrelationId>,
+) -> impl FnOnce(&Snapshot) -> bool {
+    move |view| {
+        let new = wait.is_some_and(|id| view.wait(id).is_none());
+        let admitted = if new {
+            Ground::Step { task, park, wait }.holds(view)
+        } else {
+            open_wait(view, task, wait)
+        };
+        not_running(task)(view) || (park && !admitted)
+    }
+}
+
 /// `Some(Some(event))` selects the step; `Some(None)` selects the call ahead of the step under attempt `name`.
 pub(crate) fn step_form(
     ctx: &mut SlotContext,
@@ -215,13 +241,17 @@ impl Slot {
     #[must_use]
     pub(crate) fn all(plan: &Arc<TaskPlan>) -> Vec<Self> {
         let sending = Sending::default();
+        let standing = Arc::default();
         let slot = |_| Self {
             pump: Pump {
                 batch: 1..=3,
                 hold: Box::new(|_| false),
             },
             host: Host::new(Arc::clone(plan)),
-            run: Run::new(Arc::clone(plan), Arc::clone(&sending)),
+            run: Run {
+                standing: Arc::clone(&standing),
+                ..Run::new(Arc::clone(plan), Arc::clone(&sending))
+            },
         };
         (0..plan.slots).map(slot).collect()
     }
@@ -494,6 +524,8 @@ pub struct Run {
     /// The rows, by plan ordinal and row, that this slot requested again.
     again: BTreeSet<(usize, usize)>,
     sending: Sending,
+    bulk: [bool; 3],
+    standing: Arc<AtomicUsize>,
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -501,6 +533,9 @@ pub struct Run {
 pub(crate) type Sending = Arc<Mutex<BTreeSet<OperationId>>>;
 
 const SENDING: &str = "the dispatches in flight";
+
+/// `Run::step_row` skips the three bulk forms while `standing` is at least `STANDING`.
+const STANDING: usize = 2;
 
 /// The lease's task with its plan ordinal, where the slot holds a lease value on a planned task.
 pub(crate) struct Held {
@@ -511,11 +546,13 @@ pub(crate) struct Held {
 
 impl Run {
     #[must_use]
-    pub(crate) const fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
+    pub(crate) fn new(plan: Arc<TaskPlan>, sending: Sending) -> Self {
         Self {
             plan,
             again: BTreeSet::new(),
             sending,
+            bulk: [true; 3],
+            standing: Arc::default(),
         }
     }
 
@@ -541,7 +578,13 @@ impl Run {
             return Ok(Did::Idle);
         };
         let rows = &self.plan.tasks[held.at].rows;
+        let bulk = self.plan.bulk
+            && ctx.phase() == Phase::Fault
+            && self.standing.load(Ordering::Relaxed) < STANDING;
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
+            if bulk && self.bulk[0] && open_wait(&held.view, held.lease.task, None) {
+                return self.over_the_bound(ctx, &held, 0, MAX_ROWS, None);
+            }
             return waits::park(ctx, &held, rows);
         };
         let event = event_at(&held.view, &delivery(held.at, row));
@@ -550,6 +593,15 @@ impl Run {
         }) else {
             return Ok(Did::Idle);
         };
+        let form = if self.bulk[1] { 1 } else { 2 };
+        let new = |wait: WaitRow| held.view.wait(wait.correlation).is_none();
+        let fits = form == 1 || matches!(rows[row], RowPlan::Wait(wait) if new(wait));
+        if bulk && self.bulk[form] && fits {
+            if !ctx.tried(Attempt("bulk", held.at, row)) {
+                return self.over_the_bound(ctx, &held, form, row, Some(event.id));
+            }
+            self.bulk[form] = false;
+        }
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
             RowPlan::Wait(wait) => return waits::step_row(ctx, &held, row, wait, event.id),
@@ -560,6 +612,54 @@ impl Run {
             return Ok(Did::Idle);
         };
         self.request(ctx, &held, row, to, step)
+    }
+
+    /// `form` 0 parks with an existing open wait. Forms 1 and 2 handle `event` and name the wait when `row` selects
+    /// `RowPlan::Wait`. Form 1 continues; form 2 parks.
+    fn over_the_bound(
+        &mut self,
+        ctx: &mut SlotContext,
+        held: &Held,
+        form: usize,
+        row: usize,
+        event: Option<EventId>,
+    ) -> Result<Did, Failure> {
+        self.bulk[form] = false;
+        let named = match self.plan.tasks[held.at].rows.get(row) {
+            Some(RowPlan::Wait(wait)) => Some(waits::request(ctx, wait, false)),
+            _ => None,
+        };
+        let (task, id) = (held.lease.task, named.as_ref().map(|w| w.correlation_id));
+        let parks = form != 1;
+        let then = if parks {
+            StepEnd::Park
+        } else {
+            StepEnd::Continue
+        };
+        let intents = (0..BULK).map(bulk_request).collect();
+        let (handled, waits) = (event.into_iter().collect(), named.into_iter().collect());
+        let step = Step::new(handled, waits, intents, then);
+        attempt(ctx, Attempt("bulk", held.at, row), |ctx| {
+            let verb = step_verb(&step);
+            self.standing.fetch_add(1, Ordering::Relaxed);
+            let answer = fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step));
+            self.standing.fetch_sub(1, Ordering::Relaxed);
+            match answer {
+                Some(Err(error @ KernelError::TooLarge)) => {
+                    ctx.count(witness::STEP_TOO_LARGE[form]);
+                    windowed(&error, ctx.window(Stage::Cut)).map(Some)
+                }
+                Some(Err(error)) => {
+                    ctx.count(witness::STEP_OTHER);
+                    class_after(ctx, &error, step_moved(task, parks, id))
+                }
+                Some(Ok(())) if parks => {
+                    ctx.drop_lease();
+                    Ok(None)
+                }
+                Some(Ok(())) | None => Ok(None),
+            }
+        })
     }
 
     /// `request_effect` for the row, or with `step` the step that handles that event and carries the intent.
@@ -759,6 +859,7 @@ mod tests {
 
     use super::*;
     use crate::plan_tasks::PlanTask;
+    use crate::plan_waits::{completion, correlation};
     use crate::ports::scripted::{Scripted, Seen};
     use crate::ports::{Grant, Method, Outcome, SlotId};
     use crate::ports::{Stage, Window};
@@ -770,12 +871,17 @@ mod tests {
     };
     use crate::roles::tests::windowed_rig;
     use crate::scenarios::tasks::{I2, I2_SHAPE};
+    use crate::slot::{grounds, opens};
     use crate::world::World;
     use crate::world::testing::{A, B, Rig, START, arrival, rig, source, to};
     use tod_core::ports::entropy::InMemoryEntropy;
-    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
+    use tod_core::ports::record_store::{
+        Expect, Record, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
+    };
     use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
-    use tod_core::records::{Authority, DeliveryKey, Scope, ScopeId, WorkerId};
+    use tod_core::records::{
+        Authority, CancelRule, DeliveryKey, Scope, ScopeId, Trigger, Wait, WaitState, WorkerId,
+    };
     use tod_kernel::Kernel;
 
     /// A plan of one goal-serving task with one effect row at the first destination. With `closing` the plan
@@ -792,6 +898,7 @@ mod tests {
             slots: 2,
             findings: 0,
             ahead: false,
+            bulk: false,
         })
     }
 
@@ -1539,6 +1646,346 @@ mod tests {
     }
 
     #[test]
+    fn a_step_over_the_bound_is_classed_by_the_cut_of_its_slot() {
+        let window = |refused: bool| {
+            let passed = !refused;
+            Some(Window { passed, refused })
+        };
+        let unclassified = Err((FailureId::UnclassifiedError, "TooLarge".to_owned()));
+        let rows = [
+            (Stage::Cut, window(false), unclassified),
+            (Stage::Cut, window(true), Ok(Did::Acted)),
+            (Stage::Size, window(false), Ok(Did::Acted)),
+        ];
+        for (stage, held, answer) in rows {
+            let label = format!("the window {held:?} of {stage:?}");
+            let rig = windowed_rig(1, stage, held);
+            let mut slot = rig.slot(A, 0);
+            let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+            let expected = ExpectedWork::new(vec![planned]);
+            let mut bulk = (*plan(expected.clone(), None)).clone();
+            bulk.bulk = true;
+            let mut run = Run::new(Arc::new(bulk), Sending::default());
+            assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+            let stepped = run.step_row(&mut slot);
+            let stepped = stepped.map_err(|failure| (failure.id, failure.detail));
+            assert_eq!(stepped, answer, "{label}");
+            let sized = slot.counters().get(witness::STEP_TOO_LARGE[1]).copied();
+            assert_eq!(sized, Some(1), "{label}");
+            assert_eq!(run.bulk, [true, false, true], "{label}");
+            assert_eq!(slot.world().task_operations(task), [], "{label}");
+            rig.engine.release();
+        }
+    }
+
+    fn bulk_rig(wait: Option<WaitRow>) -> (Rig, SlotContext, Run, TaskId) {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (mut planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let mut rows = vec![RowPlan::Effect(0)];
+        if let Some(wait) = wait {
+            let row = Row::new(delivery(0, 0), RowKind::Wait(wait.correlation));
+            planned = PlannedTask::new(vec![row], false);
+            rows = vec![RowPlan::Wait(wait)];
+        }
+        let expected = ExpectedWork::new(vec![planned]);
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        let mut plan = (*plan(expected, None)).clone();
+        plan.tasks[0].rows = rows;
+        plan.bulk = true;
+        (
+            rig,
+            slot,
+            Run::new(Arc::new(plan), Sending::default()),
+            task,
+        )
+    }
+
+    fn late_wait() -> WaitRow {
+        WaitRow {
+            correlation: correlation(0, 0),
+            class: crate::plan_waits::Class::Late,
+            deadline_ms: 20_000,
+            ahead: false,
+        }
+    }
+
+    fn first_event(slot: &SlotContext) -> EventId {
+        let view = slot.world().snapshot();
+        event_at(&view, &delivery(0, 0))
+            .expect("the row's event")
+            .id
+    }
+
+    fn register_late(run: &Run, slot: &mut SlotContext) {
+        let (held, event) = (run.held(slot).expect("a lease"), first_event(slot));
+        let stored = waits::register(slot, &held, 0, late_wait(), Some(event), None);
+        assert_eq!(stored, Ok(Did::Acted));
+    }
+
+    fn complete(rig: &Rig, slot: &mut SlotContext, task: TaskId) {
+        let key = completion(0, 0).key().as_str().to_owned();
+        let arrival = arrival(&key).with_correlation_id(correlation(0, 0));
+        rig.shared.world.push(0, arrival.with_task(task));
+        let taken = slot.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 4));
+        assert_eq!(taken.expect("an intake").stored.len(), 1);
+    }
+
+    fn started(rig: &Rig, from: usize) -> Vec<(Verb, Option<Lease>)> {
+        let seen = rig.engine.seen().into_iter().skip(from);
+        let starts = seen.filter_map(|entry| match entry {
+            Seen::Start(A, verb, lease) => Some((verb, lease)),
+            _ => None,
+        });
+        starts.collect()
+    }
+
+    #[test]
+    fn each_step_over_the_bound_starts_the_verb_of_its_form_and_opens_one_ground_that_holds() {
+        let (wait, id) = (late_wait(), late_wait().correlation);
+        let rows = [
+            (1, None, StepEnd::Continue, Vec::new()),
+            (1, Some(wait), StepEnd::Continue, vec![id]),
+            (2, Some(wait), StepEnd::Park, vec![id]),
+            (0, Some(wait), StepEnd::Park, Vec::new()),
+        ];
+        for (form, row, then, waits) in rows {
+            let label = format!("form {form} at {row:?}");
+            let (rig, mut slot, mut run, task) = bulk_rig(row);
+            let mut handled = vec![first_event(&slot)];
+            if form == 0 {
+                register_late(&run, &mut slot);
+                handled.clear();
+            }
+            run.bulk[1] = form != 2;
+            let mut spent = run.bulk;
+            spent[form] = false;
+            let (standing, inside) = (Arc::clone(&run.standing), Arc::new(AtomicUsize::new(0)));
+            let sink = Arc::clone(&inside);
+            rig.engine.nest(A, before_calls(&rig, A), move || {
+                sink.store(standing.load(Ordering::Relaxed), Ordering::Relaxed);
+            });
+            let (before, from) = (slot.world().snapshot(), rig.engine.seen().len());
+            *hold(&rig.engine.operation_reads, "operation reads") = Some(BTreeSet::new());
+            assert_eq!(run.step_row(&mut slot), Ok(Did::Acted), "{label}");
+            let ids = hold(&rig.engine.operation_reads, "operation reads")
+                .take()
+                .unwrap();
+            assert_eq!(
+                ids.len(),
+                TRANSACTION_BOUND - 1,
+                "{label}: distinct operations"
+            );
+            let wait = waits.first().copied();
+            let destinations = vec![to(0); TRANSACTION_BOUND - 1];
+            let verb = Verb::CommitStep {
+                then,
+                handled,
+                waits,
+                destinations,
+            };
+            let lease = slot.lease().cloned();
+            assert_eq!(
+                started(&rig, from),
+                [(verb.clone(), lease.clone())],
+                "{label}"
+            );
+            let park = then == StepEnd::Park;
+            let found = grounds(&verb, lease.as_ref(), &before, false);
+            assert_eq!(found, [Ground::Step { task, park, wait }], "{label}");
+            assert!(found[0].holds(&before), "{label}");
+            assert_eq!(run.bulk, spent, "{label}");
+            let counters = slot.counters();
+            let counted = witness::STEP_TOO_LARGE.map(|name| counters.contains_key(name));
+            assert_eq!(counted, [0, 1, 2].map(|at| at == form), "{label}");
+            let marks = [&inside, &run.standing].map(|mark| mark.load(Ordering::Relaxed));
+            assert_eq!(marks, [1, 0], "{label}");
+            let key = if form == 0 { MAX_ROWS } else { 0 };
+            assert!(slot.tried(Attempt("bulk", 0, key)), "{label}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn no_park_over_the_bound_starts_beside_no_open_wait_or_names_a_stored_wait() {
+        for stored in [false, true] {
+            let label = format!("the row's wait stored: {stored}");
+            let (rig, mut slot, mut run, _) = bulk_rig(stored.then(late_wait));
+            run.bulk[1] = false;
+            if stored {
+                let held = run.held(&slot).expect("a lease");
+                let ahead = waits::register(&mut slot, &held, 0, late_wait(), None, None);
+                assert_eq!(ahead, Ok(Did::Acted), "{label}");
+            }
+            let handled =
+                |run: &Run, slot: &SlotContext| Run::handled(&run.held(slot).expect("a lease"), 0);
+            for _ in 0..2 {
+                if !stored && !handled(&run, &slot) {
+                    assert_eq!(run.step_row(&mut slot), Ok(Did::Acted), "{label}");
+                }
+            }
+            assert_eq!(handled(&run, &slot), !stored, "{label}");
+            let from = rig.engine.seen().len();
+            let stepped = run.step_row(&mut slot).map_err(|failure| failure.id);
+            assert_eq!(stepped, Ok(Did::Acted), "{label}");
+            let started = started(&rig, from);
+            assert_eq!(started.len(), 1, "{label}: {started:?}");
+            assert!(!opens(&started[0].0), "{label}: {started:?}");
+            assert_eq!(run.bulk, [true, false, true], "{label}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn no_step_over_the_bound_starts_in_the_liveness_phase_or_beside_two_others_in_flight() {
+        for (phase, standing, starts) in [
+            (Phase::Liveness, 0, false),
+            (Phase::Fault, 2, false),
+            (Phase::Fault, 1, true),
+        ] {
+            for form in [0, 1] {
+                let label = format!("{phase:?}, standing {standing}, form {form}");
+                let (rig, mut slot, mut run, _) = bulk_rig(Some(late_wait()));
+                if form == 0 {
+                    register_late(&run, &mut slot);
+                }
+                slot.set_phase(phase);
+                run.standing.store(standing, Ordering::Relaxed);
+                let from = rig.engine.seen().len();
+                assert_eq!(run.step_row(&mut slot), Ok(Did::Acted), "{label}");
+                let opened = started(&rig, from).iter().any(|(verb, _)| opens(verb));
+                assert_eq!(opened, starts, "{label}");
+                let flags = [0, 1, 2].map(|at| !(starts && at == form));
+                assert_eq!(run.bulk, flags, "{label}");
+                rig.engine.release();
+            }
+        }
+        let plan = Arc::new(TaskPlan::new(&I2_SHAPE, I2, 0));
+        let slots = Slot::all(&plan);
+        let shared = |slot: &Slot| Arc::ptr_eq(&slot.run.standing, &slots[0].run.standing);
+        assert!(slots.iter().all(shared), "one count for each scenario");
+        assert!(!shared(&Slot::all(&plan)[0]), "one count for each scenario");
+    }
+
+    #[test]
+    fn a_named_park_whose_key_is_held_is_spent_and_the_row_s_own_step_goes_on() {
+        let (rig, mut slot, mut run, _) = bulk_rig(Some(late_wait()));
+        let stamp = slot.stamp();
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!((run.bulk, slot.stamp()), ([true, false, true], stamp));
+        let from = rig.engine.seen().len();
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Acted));
+        assert_eq!(run.bulk, [true, false, false]);
+        let started = started(&rig, from);
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert!(!opens(&started[0].0), "{started:?}");
+        let stored = slot.world().read(&Key::Wait(correlation(0, 0)));
+        assert!(stored.is_some(), "the row's own call stores its wait");
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_step_over_the_bound_reads_a_move_from_a_state_that_refuses_the_step() {
+        let continuing = moves(|task| step_moved(task, false, None));
+        assert_eq!(continuing, [true, false, true, true, true, false]);
+        assert_eq!(moves(|task| step_moved(task, true, None)), [true; 6]);
+        let naming = moves(|task| step_moved(task, true, Some(correlation(0, 0))));
+        assert_eq!(naming, [true, false, true, true, true, true]);
+        let named = Some(correlation(0, 0));
+        let (open, done) = (WaitState::Open, WaitState::Completed);
+        let rows = [
+            (true, None, vec![(1, open, true)], false, false),
+            (true, None, vec![(1, done, true)], false, true),
+            (true, None, vec![(1, open, false)], false, true),
+            (true, named, vec![], true, true),
+            (true, named, vec![(0, open, true)], false, false),
+            (
+                true,
+                named,
+                vec![(0, done, true), (1, open, true)],
+                false,
+                true,
+            ),
+            (true, named, vec![(1, open, true)], false, false),
+            (true, named, vec![(1, open, true)], true, true),
+            (false, named, vec![], true, false),
+        ];
+        for (park, wait, stored, completed, moved) in rows {
+            let label = format!("park {park} naming {wait:?} by {stored:?}, {completed}");
+            let rig = rig();
+            let mut slot = rig.slot(A, 0);
+            let (_, task) = planned(&rig, &mut slot);
+            store_state(&rig.shared.world, task, Running);
+            let held = rig.shared.world.task(task).expect("the task");
+            let mut puts = Transaction::new();
+            for (row, state, own) in stored {
+                let foreign = TaskId::mint(START, 77).expect("an id");
+                let mut wait = Wait::new(
+                    correlation(0, row),
+                    if own { task } else { foreign },
+                    Trigger::CompletionEvent,
+                    START,
+                    CancelRule::WithTask,
+                    held.scope,
+                    held.compartment,
+                    START,
+                );
+                wait.state = state;
+                puts = puts.put(Record::Wait(wait), Expect::Absent);
+            }
+            let store = rig.shared.world.host().record_store();
+            store.commit(puts).expect("the waits");
+            if completed {
+                complete(&rig, &mut slot, task);
+            }
+            let illegal = KernelError::IllegalTransition;
+            let class = class_after(&slot, &illegal, step_moved(task, park, wait));
+            let class = class.map_err(|failure| failure.id);
+            let expected = if moved {
+                Ok(Some(Class::Moved))
+            } else {
+                Err(FailureId::UnclassifiedError)
+            };
+            assert_eq!(class, expected, "{label}");
+            rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_named_park_answered_illegal_transition_fails_with_no_pending_completion_behind_it() {
+        let mut last = None;
+        for expected in [
+            Ok(Did::Acted),
+            Err((FailureId::UnclassifiedError, "IllegalTransition".to_owned())),
+        ] {
+            let (rig, mut slot, mut run, task) = bulk_rig(Some(late_wait()));
+            complete(&rig, &mut slot, task);
+            run.bulk[1] = false;
+            if let Some(last) = last {
+                let world = Arc::clone(&rig.shared.world);
+                rig.engine.nest(A, last, move || {
+                    let view = world.snapshot();
+                    let event = event_at(&view, &completion(0, 0)).expect("the completion");
+                    let held = &view.records()[&Key::Event(event.id)];
+                    let mut event = event.clone();
+                    event.status = EventStatus::Handled;
+                    let expect = Expect::Version(held.version());
+                    let put = Transaction::new().put(Record::Event(event), expect);
+                    let store = world.host().record_store();
+                    store.commit(put).expect("the completion's put");
+                });
+            }
+            let stepped = run.step_row(&mut slot);
+            let stepped = stepped.map_err(|failure| (failure.id, failure.detail));
+            assert_eq!(stepped, expected);
+            let other = slot.counters().get(witness::STEP_OTHER).copied();
+            assert_eq!(other, Some(1));
+            last = before_calls(&rig, A).checked_sub(1);
+            rig.engine.release();
+        }
+    }
+
+    #[test]
     fn a_send_denied_by_a_pause_or_a_missing_grant_is_counted_and_a_send_that_commits_is_not() {
         let rig = rig();
         let world = Arc::clone(&rig.shared.world);
@@ -1766,6 +2213,7 @@ mod tests {
                 slots: 2,
                 findings: 0,
                 ahead: false,
+                bulk: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1818,6 +2266,7 @@ mod tests {
                 findings: 0,
                 expected: expected.clone(),
                 ahead: true,
+                bulk: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));

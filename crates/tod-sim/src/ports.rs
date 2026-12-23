@@ -367,11 +367,13 @@ pub trait Engine: Send + Sync {
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
-/// for the `TooLarge` ground.
+/// for the `TooLarge` ground, and `Cut` for the `Size` ground's answer at the call's last new reading ahead of
+/// its last read. For `Cut`, `refused` holds that answer and `passed` its negation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Protected,
     Size,
+    Cut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -802,6 +804,8 @@ pub(crate) mod scripted {
 
     #[derive(Default)]
     pub(crate) struct Scripted {
+        pub(crate) operation_reads:
+            Mutex<Option<std::collections::BTreeSet<tod_core::records::OperationId>>>,
         grants: Mutex<BTreeMap<(SlotId, u32), Grant>>,
         steps: Mutex<BTreeMap<(SlotId, u32), Step>>,
         calls: Mutex<BTreeMap<SlotId, u32>>,
@@ -933,6 +937,16 @@ pub(crate) mod scripted {
     }
 
     impl Engine for Scripted {
+        fn reading(&self, _: SlotId, read: &dyn Fn() -> super::Reading) {
+            if let Some(ids) = hold(&self.operation_reads, "operation reads").as_mut() {
+                for (key, _) in read().rows {
+                    if let tod_core::records::Key::Operation(id) = key {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+
         fn before(&self, slot: SlotId, call: &Call) -> Grant {
             drop(hold(&self.active, "active watch"));
             let nth = {

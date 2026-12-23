@@ -54,8 +54,9 @@ the grant that brings a task's count to the bound to its next step or its cancel
 Each bound of 64 pages is a call's and no pass's: a pass of several rounds that each have a ground for their pages and
 their claim can read up to 64 passed pages in each of them.
 
-The count is 64 since the set fills by four pages a pass. A start beside up to 16,384 standing tasks, 64 passes of 256,
-ends its first lap inside the count, with no idle wait on the way.
+The count allows 64 consecutive mid-way passes without an idle wait. With exactly 16,384 standing tasks, no feed
+and 64 rows a page, those passes each refuse 256 tasks. Pass 64 leaves the cursor after the last full page. Pass 65
+reads the empty page that ends the first lap, with no idle wait before that read.
 
 ## The eight answers the form rests on
 
@@ -146,6 +147,69 @@ the task gets its claim call.
 **(h) No wait stays unsettled.** An answer's event carries a correlation id, so the scan takes it as before whatever its
 task (N3).
 
+## The decision panel's reading of the pull request as built
+
+The decision panel ruled on 22 December 2026 and passed the pull request as built, two seats of two. Each time and each
+measured count of this section is an outside measurement of 22 December through the service's entry, and no case of this
+entry holds one. A figure that says "derived" was not measured.
+
+1. *The amendment* of CL-16 stands as this entry words it.
+2. *The row of Scope item 7 at 5,000 and 10,000 pending events of tasks under another worker's lease* is read so: a lone
+   arrival's run starts inside one idle period and a second at every point of a lap but the slow point, where it waits
+   one idle period for each 65 passes of its lap, two at 10,000 and one at 5,000. The row is met with this reading, and
+   the slow point is a stated limit.
+3. *Four stated limits.*
+   - The slow point, as a window and no instant. A quiet lap beside 10,000 such events is 65, 65 and 27 passes with
+     three idle waits, so about a third of lone arrivals in that state take the two waits. That third is derived from the
+     stop rows. Measured at the slow point, five trials each: 10.3 to 10.7 s at 10,000 and 5.1 to 5.4 s at 5,000.
+     Measured elsewhere in the lap: 48 to 119 ms. The default branch's wait in that state, about 13 minutes, is derived
+     from the landed entry.
+   - Stretches with no idle wait while runs are granted: 81, 94 and 171 passes measured, where 65 is the most with no
+     grant.
+   - Large bodies, with the stop beside the pass. Beside 1,023 tasks whose pending events hold about 1.04 MB each, an
+     idle pass takes 3.1 to 4.1 s and a stop 5,318 ms where the tasks stand at the bound, and a pass takes 504 ms and a
+     stop 8,123 ms where they are under another worker's lease. The ticket's row of a stop inside 1 s is a row at small
+     bodies. The shipped endpoint gives an arrival no subject, so the first deployment holds no event of that size.
+   - A cancel of a task that the worker keeps as resting is answered at once and is durable. The cancelled task's event
+     stands as pending for about three idle periods, 14.5 s under a unit, since the set drops a task only behind two
+     claim walks that did not meet it.
+4. *The rows of Scope item 7 under a unit*, with tasks stood by real runs of the kernel's own worker.
+   - At 8 and 64 standing tasks the pull request's build keeps level with a feed of 30 new keys a second and claims a
+     lone arrival in 5 to 6 ms.
+   - At 512 and 768 it holds 0 or 1 pending above the standing count and claims a lone arrival in 6 to 8 ms, where the
+     default branch stands 906 and 1,208 behind.
+   - The token's row reads the ticket's ninth and 1,025th note. The one note more is the pause note of the row's set-up.
+
+   These rows take the place of the made rows with no unit, which the next section still names as such.
+5. *What waits*, with a holder and a date. The count of 64 raised or dropped, or a scan that passes by events of held
+   tasks, stands in the source of the kernel round's next ticket: the lead holds it, and the source is due by
+   24 December. A take-in that lists the pending pages with no body comes to the decision panel as a production change.
+   A change of a production line of this form comes back to the panel.
+
+## Three limits by outside measurement
+
+Each figure of this section is an outside measurement of 22 December on this pull request's production code. No case
+of this entry holds one.
+
+*An idle pass beside standing tasks with large event bodies.* A take-in reads on past up to 64 pending pages, and each
+page comes whole through `records_with`, with the body of each event. Beside 1,023 standing tasks whose pending goal
+events hold about 1.04 MB each, an idle pass takes 3.1 to 4.1 s where the default branch takes 0.49 s, a lone arrival
+is claimed 4.1 to 6.4 s behind its send, and a stop takes 5.3 s. That is about 4 ms for each MiB of bodies passed by:
+0.27 s a pass at bodies of 64 KiB and 1.0 s at 256 KiB. The shipped endpoint gives an arrival no subject, so the first
+deployment holds no event of that size. A take-in that lists the pending pages with no body is a ticket of the
+kernel's round behind this one.
+
+*The slow point of a lap, through the service's entry.* Beside 10,000 pending events of tasks under another worker's
+lease, a lone arrival that sorts last and wakes the loop from the wait behind the scan's last page starts its run 10.3
+to 10.7 s behind its send, behind two idle waits and 157 steps, in 5 of 5 trials. Beside 5,000 such events it starts
+5.1 to 5.4 s behind its send, behind one idle wait. An arrival elsewhere in the lap starts 48 to 119 ms behind its
+send. A stop laid at the first step behind an idle wait returns in 346 to 613 ms over 16 trials.
+
+*The rows at 512 and 768 standing tasks.* Over three runs the pending count read at most 1 above the standing count in
+503 reads, a lone arrival's run started 8 to 10 ms behind its send in 28 of 28 trials, and an idle pass at rest made 36
+record store calls at 512 standing tasks and 48 at 768. These are made rows through the service's entry with no unit.
+The rows under a unit, with tasks stood by real runs, take their place in point 4 of the section above.
+
 ## The figures the form narrows
 
 - *A call's four pages.* `SEEK_PAGES` counts the pages on which a call of `claim` makes a claim call. A page with none
@@ -157,10 +221,10 @@ task (N3).
   and decodes its whole record, since the page comes through `records_with`.
 - *The state a worker keeps across passes* gains three items: the resting set, the number of the claim walk, and the
   count of passes in a row that read mid-way. The set holds one entry for each task refused or passed in the last two
-  walks and the running one. The store's count of standing tasks alone bounds it, and the start of each walk goes over
-  all of it. All three end with the process.
+  walks and the running one. A task cancelled since its last refusal or skip still counts until step 4 drops it.
+  The start of each walk visits the whole set. All three items end with the process.
 
-## Rule CL-16 of #209, amended by name and provisionally
+## Rule CL-16 of #209, amended by name
 
 The rule as the entry `337-the-sentences-that-a-stand-ending-by-time-ends-or-narrows.md` amended it, from its line 46:
 "Amended: a seeking pass whose full page drew `RestartBound` from every claim reads the next page in the same pass, up
@@ -174,8 +238,7 @@ on behind in the same call, up to four pages with a claim call and up to 64 with
 task behind k full pages of passed tasks is claimed with no idle pass where k is at most 63. A pass that reads mid-way is
 followed by the next with no idle wait on the service, behind at most 64 such passes in a row.
 
-This amendment is provisional. CL-16 keeps its landed wording until the decision panel has ruled on the pull request as
-built.
+The decision panel ruled on 22 December 2026 and passed the form as built, so CL-16 holds as this section amends it.
 
 ## The landed sentences this entry narrows
 
@@ -319,8 +382,26 @@ visible in the crate, since the claim walk calls it.
   for each at every rest, now runs once a round." Now the two row reads are made for each such event whose task the set
   does not hold. An event that the scan passes costs its place on its page, which reads and decodes its whole record.
 
-**Of `461-a-later-round-of-a-seeking-pass-runs-only-what-it-has-to-act.md`.** Where this entry says "each source's
-pending page" of a round (lines 7, 16, 28, 116, 173, 174 and 180), it now reads as up to 64 pages a source, by step 5.
+**Of `461-a-later-round-of-a-seeking-pass-runs-only-what-it-has-to-act.md`.**
+
+- Line 6: "Its first round stays as entry 418 states it: one chunk of each open source, the rest of the take-in (each
+  source's pending page, the due page and the walk of open calls), and the claim under the pass's reading." The first
+  round reads up to 64 pending pages per source before the due page, by step 5.
+- Line 16: "*The pages*, each source's pending page and then the due page, where the round has one of two grounds."
+  Either ground starts a scan of up to 64 pending pages per source, followed by the due page.
+- Line 27: "No field of the worker says which round runs: the argument of `take`, `Ahead`, gains the variant
+  `LaterChunks`, under which `take` runs each source's pending page and the due page and no walk." `LaterChunks`
+  allows the same read-on as the first round and still omits the walk of open calls.
+- Line 115: "A later round in which a chunk consumed a delivery runs each source's pending page and the due page only
+  where a chunk of the round stored an event or the pass's lost list holds an event's key, and it runs no walk of open
+  calls." The two grounds still apply; either allows up to 64 pending pages per source.
+- Line 173: "Now a round takes one chunk of each open source; the first round then runs each source's pending page,
+  the due page and the walk, and a later round runs each source's pending page and the due page on the grounds of step
+  3 and no walk." Both rounds finish one source's pending scan before starting the next source's scan, with a separate
+  limit of 64 pages for each.
+- Line 179: "Now both still run through `take`, and its argument `Ahead` also says whether the walk runs:
+  `Ahead::Intake` and `Ahead::Chunks` run it, and `Ahead::LaterChunks` runs each source's pending page and the due page
+  alone." In all three modes the pending scan can read on; the mode still determines whether the walk runs.
 
 - Line 69: "The first round of the next seeking pass reads one pending page per source and one due page." Now it reads
   up to 64 pending pages a source, reading on behind pages of passed events alone, and one due page.
@@ -507,7 +588,10 @@ The cases named N stand in the same module, as does P1, which the probe added; S
   `SEEK_BOUND_MS` ends behind its first chunk, with the scan between two pages, reads true. With two sources, a
   take-in whose read fails behind a passed page of the first source still runs the second source's intake, and the
   next take-in reads the failed page again. A third take-in, whose scan of the first source ends at a taken page, runs
-  the second source's intake as well.
+  the second source's intake as well. Over 67 half leases at a page of one, behind one pass that reads mid-way, a pass
+  whose pending page read fails, a pass whose claimable page read fails and a quiet pass each read false, and behind
+  each of the three `midway` reads true for 64 passes and false behind the 65th: a pass that reads false for one of
+  these causes starts the count again.
 - P1, `a_rest_that_ends_between_two_rounds_is_judged_by_the_reading_of_the_round_that_claims`: a known task rests
   through the reading that a pass starts with, and the store's clock moves one millisecond past the rest behind that
   reading. The first round passes the task. The second round, whose chunk stored a late arrival, makes the task's claim
