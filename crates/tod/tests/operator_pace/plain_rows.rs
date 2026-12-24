@@ -916,7 +916,13 @@ fn bare_fed(label: &str, kept: Option<&Path>) {
     let side = Side::new(held.root(), root);
     let (process, came) = service(root, &side, None, &[]);
     let (shown, main) = (data(root), data(root).join("records/store.db"));
-    let say = "'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;'";
+    let chosen = std::env::var("TOD_PLAIN_SAY").unwrap_or_default();
+    let say = match chosen.as_str() {
+        "checkpoint" => "'PRAGMA wal_checkpoint(TRUNCATE);'",
+        "check" => "'PRAGMA integrity_check;'",
+        "quick" => "'PRAGMA quick_check;'",
+        _ => "'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;'",
+    };
     let halt = AtomicBool::new(false);
     let (said, slowest, log, (taken, other)) = std::thread::scope(|scope| {
         let feeder = scope.spawn(|| feed(&side, "plain-bare-f", gap, &halt));
@@ -927,9 +933,10 @@ fn bare_fed(label: &str, kept: Option<&Path>) {
             let ahead = std::fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
             let from = Instant::now();
             let out = output_of(&format!("sqlite3 {} {say}; echo exit=$?", main.display()));
-            slowest = slowest.max(from.elapsed().as_millis());
+            let took = from.elapsed().as_millis();
+            slowest = slowest.max(took);
             let behind = std::fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
-            log.push((ahead.unwrap_or(0), behind.unwrap_or(0)));
+            log.push((ahead.unwrap_or(0), behind.unwrap_or(0), took));
             *said.entry(out.replace('\n', " ")).or_default() += 1;
         }
         halt.store(true, Ordering::SeqCst);
@@ -949,8 +956,9 @@ fn bare_fed(label: &str, kept: Option<&Path>) {
     println!(
         "{label}: bare-fed: a service that runs, healthy {came} ms behind the start; a post each {gap} \
          ms (202, other) ({count}, {other}); beside it {times} statements by the host's sqlite3 with \
-         no lease taken, one each {every} ms, what each said and how often: {said:?}; the slowest \
-         took {slowest} ms; the log's bytes (ahead, behind) of each: {log:?}; at rest {rest:?}; the \
+         no lease taken ({say}), one each {every} ms, what each said and how often: {said:?}; the \
+         slowest took {slowest} ms; the log's bytes and the statement's time (ahead, behind, ms) of \
+         each: {log:?}; at rest {rest:?}; the \
          document: {line}; {ended_by}; the status word on the stopped root: {:?}",
         word.replace(&shown.display().to_string(), "<data>")
     );
