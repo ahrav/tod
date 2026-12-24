@@ -15703,15 +15703,40 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                             let real = File::options().write(true).open(&main);
                             let wrote =
                                 real.is_ok_and(|real| real.write_all_at(&made, place).is_ok());
+                            let read = built_read(&main);
+                            let word = if std::env::var_os("TOD_TELL_WAY_ON_STATUS").is_some() {
+                                binary(root, &["status"])
+                            } else {
+                                "not said".to_owned()
+                            };
                             cut = format!(
                                 "a told cut written into the root ({wrote}): {line}; the built read of the \
-                                 root then: {:?}",
-                                built_read(&main)
+                                 root then: {read:?}; the binary's status on the root then: {word}"
                             );
                         }
                     }
                     let told_ahead = cut.contains("Some(Some");
-                    let mended = cut_rows::child(&main);
+                    let by_host = std::env::var_os("TOD_TELL_WAY_ON_HOST").is_some();
+                    let mended = if by_host {
+                        let mut engine = Command::new("sqlite3");
+                        engine
+                            .arg(&main)
+                            .arg("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;");
+                        engine.stdin(Stdio::null()).output().map_or_else(
+                            |error| format!("the host's sqlite3 did not run: {error}"),
+                            |out| {
+                                let said = [out.stdout, out.stderr].concat();
+                                let said = String::from_utf8_lossy(&said).replace('\n', " ");
+                                format!(
+                                    "the host's sqlite3: status={:?} {}",
+                                    out.status.code(),
+                                    said.trim()
+                                )
+                            },
+                        )
+                    } else {
+                        cut_rows::child(&main)
+                    };
                     let behind = built_read(&main);
                     let log = fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
                     println!(
@@ -15720,7 +15745,11 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                          built read behind it: {behind:?}",
                         pair.frames, pair.commits
                     );
-                    let sound = mended.contains("integrity_check=ok") && mended.contains("busy=0");
+                    let sound = if by_host {
+                        mended.contains("status=Some(0) 0|") && mended.ends_with("ok")
+                    } else {
+                        mended.contains("integrity_check=ok") && mended.contains("busy=0")
+                    };
                     *way_on_tally
                         .entry(format!(
                             "a told cut ahead={told_ahead}; the checkpoint ran and the engine's check \
