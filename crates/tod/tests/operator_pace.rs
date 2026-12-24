@@ -1897,6 +1897,31 @@ fn host_checkpoint(main: &Path) -> String {
     )
 }
 
+fn host_checks(main: &Path) -> String {
+    let said = |pragma: &str| {
+        let from = Instant::now();
+        let mut engine = Command::new("sqlite3");
+        engine.arg(main).arg(format!("PRAGMA {pragma};"));
+        let out = engine.stdin(Stdio::null()).output();
+        let took = from.elapsed().as_millis();
+        out.map_or_else(
+            |error| format!("{pragma} did not run: {error}"),
+            |out| {
+                let said = [out.stdout, out.stderr].concat();
+                let said = String::from_utf8_lossy(&said).replace('\n', " ");
+                format!(
+                    "{pragma} status={:?} in {took} ms said {:?}",
+                    out.status.code(),
+                    said.trim()
+                )
+            },
+        )
+    };
+    ["quick_check", "integrity_check", "quick_check"]
+        .map(said)
+        .join("; ")
+}
+
 fn aside_and_back(root: &Path, scratch: &Path, tag: &str) -> String {
     let main = data(root).join("records/store.db");
     let all = std::env::var_os("TOD_ASIDE_WHOLE").is_some();
@@ -16513,9 +16538,13 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             .map(|_| {
                 let told = aside_and_back(root, held.root(), &nth.to_string());
                 let again = host_checkpoint(&data(root).join("records/store.db"));
+                let checks = host_checks(&data(root).join("records/store.db"));
+                let bundled = checked(&data(root).join("records/store.db"));
                 let status = binary(root, &["status"]);
                 format!(
-                    "{told}; the checkpoint said again: {again}; the status word then: {status}"
+                    "{told}; the checkpoint said again: {again}; the host's checks behind it, each a \
+                     call of its own: {checks}; quick_check(1) by the adapter's engine behind them: \
+                     {bundled:?}; the status word then: {status}"
                 )
             });
         if let Some(aside) = &aside {

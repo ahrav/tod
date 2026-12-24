@@ -739,10 +739,28 @@ fn managed(label: &str, kept: Option<&Path>) {
     let side = Side::new(held.root(), root);
     let ends = held.root().join("ends");
     let settings = unit_settings(&ends, each);
-    println!("{label}: managed: the unit's settings: {settings:?}");
+    let on_disk = std::env::var_os("TOD_PLAIN_UNIT_FILE")
+        .map(|_| std::env::current_exe().expect("the test binary's path"));
+    let looks_at = std::env::var("TOD_PLAIN_LOOKS").unwrap_or_default();
+    let looks_at: Vec<u64> = looks_at
+        .split(',')
+        .filter_map(|at| at.parse().ok())
+        .collect();
+    let mut linked = None;
+    println!(
+        "{label}: managed: the unit's settings: {settings:?}; a unit file on disk, linked into the \
+         user's manager: {}",
+        on_disk.is_some()
+    );
     for time in 0..times {
         let (lines, from) = (side.lines(), Instant::now());
-        let unit = Unit::service("plain", &settings, root, &side);
+        let unit = on_disk.as_ref().map_or_else(
+            || Unit::service("plain", &settings, root, &side),
+            |exe| Unit::file_of(exe, &settings, root, &side),
+        );
+        if on_disk.is_some() {
+            linked = Some(unit.name.clone());
+        }
         let came = comes_inside(Duration::from_secs(120), || {
             side.lines() > lines && health_through(&side).is_ok()
         });
@@ -752,7 +770,7 @@ fn managed(label: &str, kept: Option<&Path>) {
         let ahead = posts(&side, &format!("plain-unit-{time}-a"), 4, &mut fed);
         let halt = AtomicBool::new(false);
         let prefix = format!("plain-unit-{time}-f");
-        let (line, at, took, said, during, state, back, (taken, other)) =
+        let (line, at, took, said, during, state, back, later, (taken, other)) =
             std::thread::scope(|scope| {
                 let feeder = scope.spawn(|| feed(&side, &prefix, gap, &halt));
                 std::thread::sleep(Duration::from_millis(into));
@@ -773,10 +791,17 @@ fn managed(label: &str, kept: Option<&Path>) {
                     std::thread::sleep(Duration::from_millis(1_000));
                     (came, on, shown_line(&unit))
                 });
+                let behind = Instant::now();
+                let mut later = Vec::new();
+                for at in &looks_at {
+                    let until = Duration::from_secs(*at);
+                    std::thread::sleep(until.saturating_sub(behind.elapsed()));
+                    later.push((*at, shown_line(&unit), health_of(root)));
+                }
                 halt.store(true, Ordering::SeqCst);
                 let fed = feeder.join().expect("the feeder ends");
                 let during = during.join().expect("the look ends");
-                (line, at, took, said, during, state, back, fed)
+                (line, at, took, said, during, state, back, later, fed)
             });
         let count = taken.len();
         fed.extend(taken);
@@ -792,10 +817,18 @@ fn managed(label: &str, kept: Option<&Path>) {
              the document: {line}; systemctl {act} said {said:?} and took {took} ms; one second \
              into it (the unit, the health file, the document): {during:?}; the unit behind it: \
              {state}; for a restart (healthy, ms from the word, the unit one second on): {back:?}, \
-             and the stop behind it took {last:?} ms; what the manager gave its stop hook, one \
+             and the stop behind it took {last:?} ms; seconds behind the word's return (s, the \
+             unit, the health file): {later:?}; what the manager gave its stop hook, one \
              line an end: {}; the manager's lines from the word on (ms, line): {journal:?}; notes \
              behind the word (ms on, note): {notes:?}",
             ends_read(&ends)
+        );
+    }
+    if let Some(name) = linked {
+        let unlinked = ctl(&["disable", "--runtime", &name]);
+        println!(
+            "{label}: managed: the unit file's link taken out of the manager: {}",
+            unlinked.0
         );
     }
     let (process, came) = service(root, &side, None, &[]);
@@ -1078,6 +1111,227 @@ fn aside_leased(label: &str, kept: Option<&Path>) {
     held.finish();
 }
 
+fn step_unit(label: &str, kept: Option<&Path>) {
+    if !manager() {
+        return;
+    }
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let store = data(root).join("records/store.db");
+    let layout = || output_of(&format!("od -An -tu1 -j60 -N4 {}", store.display()));
+    let cached = || output_of(&format!("fincore --noheadings -o RES {}", store.display()));
+    let size = std::fs::metadata(&store).map_or(0, |held| held.len());
+    out_of_cache(&[&data(root)]);
+    let before = (layout(), cached());
+    let side = Side::new(held.root(), root);
+    let ends = held.root().join("ends");
+    let settings = unit_settings(&ends, 0);
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let (lines, at, from) = (side.lines(), now_ms(), Instant::now());
+    let unit = Unit::file_of(&exe, &settings, root, &side);
+    let asked = from.elapsed().as_millis();
+    let (mut active, mut healthy, mut looks, mut next) = (None, None, Vec::new(), 0);
+    while healthy.is_none() && from.elapsed() < Duration::from_secs(900) {
+        let shown = shown_line(&unit);
+        let on = from.elapsed();
+        if active.is_none() && shown.contains("ActiveState=active") {
+            active = Some(on.as_millis());
+        }
+        if side.lines() > lines && health_through(&side).is_ok() {
+            healthy = Some(on.as_millis());
+        }
+        if on.as_secs() >= next || healthy.is_some() {
+            next = on.as_secs() + 10;
+            looks.push(format!(
+                "{} s: {shown}; the health file {}; start lines {}; cached {}",
+                on.as_secs(),
+                health_of(root),
+                side.lines() - lines,
+                cached()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let raised = layout();
+    let two = posts(&side, "plain-step-unit", 2, &mut fed);
+    let rest = rested(&side, Duration::from_secs(120));
+    let line = document_line(&side);
+    let took = unit.stop();
+    std::thread::sleep(Duration::from_millis(300));
+    let (state, journal, name) = (
+        shown_line(&unit),
+        manager_said(&unit, at),
+        unit.name.clone(),
+    );
+    drop(unit);
+    let unlinked = ctl(&["disable", "--runtime", &name]);
+    println!(
+        "{label}: step-unit: a copy by reference of the kept root, its record store {size} bytes; the \
+         unit's settings {settings:?}, a unit file on disk linked into the user's manager; ahead of \
+         the start (the layout bytes, cached) {before:?}; systemctl start with no block returned \
+         {asked} ms on; the manager first read the unit active {active:?} ms behind the start; the \
+         service answered its health {healthy:?} ms behind the start; the layout bytes then \
+         {raised}; looks: {looks:?}; two keys {two:?}; at rest {rest:?}; the document: {line}; \
+         systemctl stop took {took} ms, the unit then: {state}; what the manager gave its stop \
+         hook: {}; the manager's lines (ms from the start, line): {journal:?}; the link taken \
+         out: {}; rows of {} keys: {}",
+        ends_read(&ends),
+        unlinked.0,
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn tried(root: &Path, side: &Side, limit: Duration) -> (Option<Child>, String) {
+    let (lines, seen, from) = (side.lines(), side.text("err").len(), Instant::now());
+    let mut process = spawned(root, side, None, &[]);
+    let mut left = None;
+    while left.is_none() && from.elapsed() < limit {
+        left = process.try_wait().expect("the child's status reads");
+        if left.is_none() && side.lines() > lines && health_through(side).is_ok() {
+            let took = from.elapsed().as_millis();
+            return (Some(process), format!("healthy {took} ms on"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = from.elapsed().as_millis();
+    let err = side.text("err");
+    let err = err.get(seen..).unwrap_or("").trim().to_owned();
+    let shown = data(root).display().to_string();
+    let said = match left {
+        Some(status) => format!("the start left by itself {took} ms on, {}", told(status)),
+        None => format!("no health inside {limit:?}; {}", ended(process, KILL)),
+    };
+    let said = format!(
+        "{said}; standard error {:?}; the health file {}",
+        err.replace(&shown, "<data>"),
+        health_of(root)
+    );
+    (None, said)
+}
+
+fn aside_bare(label: &str, kept: Option<&Path>) {
+    let times = knob("TOD_PLAIN_TIMES", 6);
+    let gap = knob("TOD_PLAIN_GAP_MS", 10);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let root = case.root();
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let mut ahead = Vec::new();
+    let first = posts(&side, "plain-bare-aside-a", 20, &mut ahead);
+    let rest = rested(&side, Duration::from_secs(60));
+    let shown = data(root);
+    let halt = AtomicBool::new(false);
+    let stamped = || {
+        let mut taken = Vec::new();
+        for nth in 0_u64.. {
+            if halt.load(Ordering::SeqCst) {
+                break;
+            }
+            let id = format!("plain-bare-aside-f-{nth}");
+            if matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _))) {
+                taken.push((id, now_ms()));
+            }
+            std::thread::sleep(Duration::from_millis(gap));
+        }
+        taken
+    };
+    let (copies, taken) = std::thread::scope(|scope| {
+        let feeder = scope.spawn(stamped);
+        let mut copies = Vec::new();
+        for nth in 0..times {
+            std::thread::sleep(Duration::from_millis(300));
+            let (to, from) = (held.root().join(format!("bare-{nth}")), Instant::now());
+            let began = now_ms();
+            let line = format!(
+                "cp -a --reflink=auto {} {}; echo exit=$?",
+                shown.display(),
+                to.display()
+            );
+            let said = output_of(&line).replace('\n', " ");
+            copies.push((said, from.elapsed().as_micros(), began));
+        }
+        halt.store(true, Ordering::SeqCst);
+        (copies, feeder.join().expect("the feeder ends"))
+    });
+    let again = rested(&side, Duration::from_secs(120));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: aside-bare: a service that runs, healthy {came} ms behind the start; 20 keys \
+         {first:?}; at rest {rest:?}; then a post each {gap} ms, {} answered 202, and \
+         beside it {times} copies of the whole data directory by reference with no lease taken \
+         (said, us, began at ms): {copies:?}; at rest {again:?}; {said}",
+        taken.len()
+    );
+    let live = held.root().join("live-root-moved-away");
+    std::fs::rename(&shown, &live).expect("the stopped root is moved away");
+    let binary = env!("CARGO_BIN_EXE_tod");
+    for nth in 0..times {
+        let copy = held.root().join(format!("bare-{nth}"));
+        let names = output_of(&format!(
+            "cd {} && find . -type f -printf '%p=%s '",
+            copy.display()
+        ));
+        let lay = format!(
+            "cp -a --reflink=auto {} {}; echo exit=$?",
+            copy.display(),
+            shown.display()
+        );
+        let laid = output_of(&lay);
+        let (process, start) = tried(root, &side, Duration::from_secs(120));
+        let up = process.is_some();
+        let life = process.map(|process| {
+            let mut new = Vec::new();
+            let two = posts(&side, &format!("plain-bare-aside-n{nth}"), 2, &mut new);
+            let rest = rested(&side, Duration::from_secs(120));
+            let line = document_line(&side);
+            (two, rest, line, ended(process, support::SIGTERM))
+        });
+        let began = copies[usize::try_from(nth).unwrap_or(0)].2;
+        let answered_ahead: Vec<String> = taken
+            .iter()
+            .filter(|(_, at)| *at < began)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let all: Vec<String> = taken.iter().map(|(id, _)| id.clone()).collect();
+        let held_rows = up.then(|| {
+            (
+                rows(root, &ahead).line(),
+                answered_ahead.len(),
+                rows(root, &answered_ahead).line(),
+                all.len(),
+                rows(root, &all).line(),
+            )
+        });
+        let check = output_of(&format!(
+            "sqlite3 {}/records/store.db 'PRAGMA quick_check;'; echo exit=$?",
+            shown.display()
+        ));
+        let word = output_of(&format!(
+            "{binary} status {}; echo exit=$?",
+            shown.display()
+        ));
+        println!(
+            "{label}: aside-bare: copy {nth}: laid in the root's place: {laid:?}; a \
+             start over it: {start}; two new keys, at rest, the document, the end: {life:?}; the \
+             20 keys answered at rest ahead of every copy (rows); the keys of the feed answered \
+             ahead of this copy's start (count, rows); every key of the feed (count, rows): \
+             {held_rows:?}; the host's quick check of the record \
+             store then: {:?}; the status word then: {:?}; the copy's files {names}",
+            check.replace('\n', " "),
+            word.replace(&shown.display().to_string(), "<data>")
+        );
+        std::fs::remove_dir_all(&shown).expect("the laid copy is removed");
+    }
+    std::fs::rename(&live, &shown).expect("the stopped root is laid back");
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test() {
     let label = "plain";
@@ -1107,6 +1361,8 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "bare-fed" => bare_fed(label, kept),
             "held-ahead" => held_ahead(label, kept),
             "aside-leased" => aside_leased(label, kept),
+            "aside-bare" => aside_bare(label, kept),
+            "step-unit" => step_unit(label, kept),
             other => panic!("no such row: {other}"),
         }
     }

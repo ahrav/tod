@@ -100,6 +100,11 @@ fn held(kept: &Path, late: bool) {
          {rested}; its stop {took} ms; under data: {:?}",
         names_under(&d)
     );
+    let third = word_said(&d, None);
+    at.told(
+        &format!("{label}: the word behind that start and its stop"),
+        &third,
+    );
     at.finish();
 }
 
@@ -353,6 +358,20 @@ fn spelled(kept: &Path, row: &str) {
          {rested}; its stop {took} ms; under data: {:?}",
         names_under(&d)
     );
+    let third = word_said(&d, None);
+    at.told(
+        &format!("{label}: the word behind that start and its stop"),
+        &third,
+    );
+    for name in names_under(&d) {
+        if name.starts_with("spool") {
+            println!(
+                "{label}: behind the third word {name} holds {:?} and reads {}",
+                sized(&d.join(&name)),
+                spool_reads(&d.join(&name)).0
+            );
+        }
+    }
     at.finish();
 }
 
