@@ -1340,6 +1340,83 @@ fn aside_bare(label: &str, kept: Option<&Path>) {
     held.finish();
 }
 
+fn status_twice(label: &str, kept: Option<&Path>) {
+    let wait = knob("TOD_PLAIN_WAIT_S", 65);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let first = posts(&side, "plain-status-a", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    let shown = data(root);
+    let sums = || {
+        output_of(&format!(
+            "cd {} && find . -type f | sort | while read f; do echo \"$f $(stat -c %s \"$f\") \
+             $(sha256sum \"$f\" | cut -c1-16)\"; done",
+            shown.display()
+        ))
+    };
+    let word = || {
+        let line = format!(
+            "{} status {}; echo exit=$?",
+            env!("CARGO_BIN_EXE_tod"),
+            shown.display()
+        );
+        let said = output_of(&line).replace(&shown.display().to_string(), "<data>");
+        said.replace('\n', " | ")
+    };
+    let moved = |ahead: &str, behind: &str| -> Vec<String> {
+        let name = |line: &str| line.split(' ').next().unwrap_or("").to_owned();
+        let other = behind
+            .lines()
+            .filter(|line| !ahead.lines().any(|held| held == *line));
+        let gone = ahead
+            .lines()
+            .filter(|line| !behind.lines().any(|held| name(held) == name(line)));
+        other
+            .map(str::to_owned)
+            .chain(gone.map(|line| format!("gone: {line}")))
+            .collect()
+    };
+    let mut listed = vec![sums()];
+    let mut words = Vec::new();
+    for nth in 0..4 {
+        if nth == 2 {
+            std::thread::sleep(Duration::from_secs(wait));
+        }
+        words.push(word());
+        listed.push(sums());
+    }
+    println!(
+        "{label}: status-twice: a service healthy {came} ms behind the start; five keys {first:?}; at rest \
+         {rest:?}; {said}; the files under data ahead of the first word: {:?}",
+        listed[0].replace('\n', " | ")
+    );
+    for (nth, said) in words.iter().enumerate() {
+        println!(
+            "{label}: status-twice: word {} ({} s of wait ahead of word 3): {said}; files that read \
+             otherwise behind it: {:?}",
+            nth + 1,
+            wait,
+            moved(&listed[nth], &listed[nth + 1])
+        );
+    }
+    let (process, came) = service(root, &side, None, &[]);
+    let two = posts(&side, "plain-status-b", 2, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: status-twice: the start behind the words healthy {came} ms on; two keys {two:?}; at \
+         rest {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test() {
     let label = "plain";
@@ -1371,6 +1448,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "aside-leased" => aside_leased(label, kept),
             "aside-bare" => aside_bare(label, kept),
             "step-unit" => step_unit(label, kept),
+            "status-twice" => status_twice(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
