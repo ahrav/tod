@@ -38,6 +38,7 @@ mod nested;
 
 mod defining_commit;
 mod idle_marks;
+mod passes;
 mod witness_table;
 
 type Stepped = Result<Did, crate::report::Failure>;
@@ -1505,6 +1506,116 @@ fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
         refused: false,
     });
     assert_eq!(*hold(&seen, "the windows"), [window, window], "{text}");
+}
+
+fn windows_behind_a_park(reads: usize) -> (Vec<[Option<crate::ports::Window>; 2]>, String) {
+    use tod_core::records::Key;
+    use tod_core::verbs::Step;
+
+    use crate::plan_tasks::BULK;
+    use crate::ports::Stage;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        calls += 1;
+        if calls == 1 {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(asked.map(|_| ())));
+        }
+        if calls == 3 {
+            let request = wait_request(ctx);
+            let verb = Verb::RegisterWait(request.correlation_id);
+            let stored = ctx.call(verb, Some(&lease), |kernel| {
+                kernel.register_wait(&lease, request)
+            });
+            return Some(taken(stored.map(|_| ())));
+        }
+        if calls > 4 {
+            return None;
+        }
+        let verb = Verb::CommitStep {
+            then: StepEnd::Park,
+            handled: Vec::new(),
+            waits: Vec::new(),
+            destinations: vec![to(0); BULK],
+        };
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(verb, Some(&lease), |kernel| {
+            if calls == 4 {
+                let park = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Park);
+                kernel.commit_step(&lease, park).expect("the park");
+                for _ in 0..reads {
+                    store.get(&Key::Task(lease.task)).expect("a read");
+                }
+            }
+            Ok(())
+        });
+        let windows = [Stage::Cut, Stage::Size].map(|stage| ctx.window(stage));
+        hold(&sink, "the windows").push(windows);
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    let report = run(scenario, CASE, 0, Oracle::On);
+    let windows = hold(&seen, "the windows").clone();
+    (windows, report.failure_text().unwrap_or_default())
+}
+
+#[test]
+fn a_step_over_the_bound_opens_the_cut_of_its_ground() {
+    use crate::ports::Window;
+    let window = |passed, refused| Some(Window { passed, refused });
+    let unwitnessed = [window(true, false); 2];
+    for (reads, cut) in [(1, window(false, true)), (2, window(true, false))] {
+        let (windows, text) = windows_behind_a_park(reads);
+        let expected = [unwitnessed, [cut, window(true, true)]];
+        assert_eq!(windows, expected, "{reads} reads: {text}");
+    }
+}
+
+#[test]
+fn a_held_ground_keeps_its_answer_at_the_last_new_read_and_ahead_of_the_last_read() {
+    use tod_core::ports::record_store::{Record, Versioned};
+    use tod_core::predicates::Snapshot;
+    use tod_core::records::{CompartmentId, Key, ScopeId, Serves, Task, TaskId};
+
+    use crate::ports::{Asked, Reading, Window};
+    use crate::slot::Ground;
+    let at = super::STORE_START;
+    let id = TaskId::mint(at, 1).expect("a valid time");
+    let scope = ScopeId::mint(at, 2).expect("a valid time");
+    let row = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+    let state = |rows: Vec<Record>| {
+        let rows = rows.into_iter().map(|row| Versioned::new(row, 1));
+        Snapshot::new(at, rows, Vec::new(), Vec::new())
+    };
+    let (holding, failing) = (state(Vec::new()), state(vec![Record::Task(row)]));
+    let reading = |version| Reading {
+        asked: Asked::Row,
+        rows: vec![(Key::Task(id), Some(version))],
+    };
+    let mut held = super::Held::open(Ground::Unproven(id), &holding);
+    assert_eq!(held.at, [true, true, true]);
+    held.take(&failing);
+    assert_eq!(held.at, [false, true, true], "a judged state");
+    held.read(&reading(1));
+    assert_eq!(held.at, [false, false, true], "a new reading");
+    held.read(&reading(1));
+    assert_eq!(held.at, [false, false, false], "a repeated reading");
+    held.take(&holding);
+    assert_eq!(held.at, [true, false, false], "the ground holds again");
+    held.read(&reading(1));
+    assert_eq!(held.at, [true, false, false], "a repeated reading");
+    held.read(&reading(2));
+    assert_eq!(held.at, [true, true, false], "the key at a new version");
+    let both = Window {
+        passed: true,
+        refused: true,
+    };
+    assert_eq!(held.window, both);
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

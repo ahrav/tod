@@ -12,9 +12,9 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, Origin, Position,
-    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, Timestamp, WorkerId,
+    DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
+    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -53,8 +53,7 @@ pub struct Judged {
 
 pub struct Filled {
     pub kernel: Kernel,
-    /// The slot's wrapped record store, the one its kernel commits through, for a host's own commit.
-    pub store: Arc<dyn RecordStore>,
+    pub ports: Ports,
     pub gate: Arc<Gate>,
     pub worker: WorkerId,
 }
@@ -417,6 +416,35 @@ impl World {
         pushed > position.get() || self.host.intake().acked(source) < position
     }
 
+    pub(crate) fn pending_events(&self, source: &SourceId) -> Vec<Event> {
+        let rows = stored(self.host.record_store().scan(RecordKind::Event)).into_iter();
+        let events = rows.filter_map(|row| match row.into_record() {
+            Record::Event(event) => Some(event),
+            _ => None,
+        });
+        let listed = |event: &Event| {
+            event.status == EventStatus::Pending && event.delivery_id.source() == source
+        };
+        events.filter(listed).collect()
+    }
+
+    /// `sweeps` returns a positive budget when `needs_pump(source)` is true, an `Open` wait is due, or a pending
+    /// event names an `Open` wait or has neither a task nor a correlation id. Otherwise it returns 0.
+    /// The budget counts slack passes.
+    pub(crate) fn sweeps(&self, source: &SourceId, page: PageLimit) -> usize {
+        let now = self.store_time();
+        let open = |id| matches!(self.read(&Key::Wait(id)), Some(Record::Wait(wait)) if wait.state == WaitState::Open);
+        let waits = stored(self.host.record_store().scan(RecordKind::Wait));
+        let due = |row: &&Versioned| matches!(row.record(), Record::Wait(wait) if wait.state == WaitState::Open && wait.deadline <= now);
+        let due = waits.iter().filter(due).count();
+        let pending = self.pending_events(source);
+        let listed = |event: &Event| event.correlation_id.map_or(event.task.is_none(), open);
+        if due == 0 && !pending.iter().any(listed) && !self.needs_pump(source) {
+            return 0;
+        }
+        2 * (pending.len().div_ceil(page.get()) + due / page.get() + 1)
+    }
+
     /// Reports repeats within the slice and against its prefix only when every delivery in the slice has a stored event.
     pub(crate) fn repeats(&self, source: &SourceId, from: u64, to: u64) -> (bool, bool) {
         let pushes = hold(&self.pushes, "the world's pushes");
@@ -453,11 +481,10 @@ impl World {
     /// overflows or underflows, and at the reserved slot number `Decision::NO_SLOT`.
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let (ports, gate, worker) = self.wire(slot, offset, engine);
-        let store = Arc::clone(&ports.record_store);
-        let kernel = Kernel::new(ports, worker);
+        let kernel = Kernel::new(ports.clone(), worker);
         Filled {
             kernel,
-            store,
+            ports,
             gate,
             worker,
         }
@@ -1590,5 +1617,119 @@ mod tests {
             marks,
             "the whole sequence, lease and probe included"
         );
+    }
+
+    #[test]
+    fn sweeps_count_two_sweeps_of_the_pages_that_hold_a_seeking_pass_s_work() {
+        use super::PageLimit;
+        use tod_core::records::{EventStatus, WaitState};
+
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let home = CompartmentId::of(scope);
+        let task = TaskId::mint(START, 2).expect("a time inside the id range");
+        let id = |n| CorrelationId::mint(START, n).expect("a time inside the id range");
+        let wait = |n, state, deadline| {
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let mut wait = Wait::new(id(n), task, trigger, deadline, rule, scope, home, START);
+            wait.state = state;
+            Record::Wait(wait)
+        };
+        let event_of = |from, n: u128, bound: bool, names: Option<u128>, status| {
+            let arrival = arrival(&format!("k{n}"));
+            let delivery = DeliveryId::new(source(from), arrival.key().clone());
+            let (kind, hash) = (arrival.kind().clone(), ContentHash::of(b"payload"));
+            let event = EventId::mint(START, n).expect("a time inside the id range");
+            let mut event = Event::new(event, delivery, kind, hash, scope, home, START);
+            event.task = bound.then_some(task);
+            event.correlation_id = names.map(id);
+            event.status = status;
+            Record::Event(event)
+        };
+        let event = |n, bound, names, status| event_of(0, n, bound, names, status);
+        let unbound = |n| event(n, false, None, EventStatus::Pending);
+        let later = Timestamp::from_millis(START.as_millis() + 1);
+        let open = |n, deadline| wait(n, WaitState::Open, deadline);
+        let settled = |n| wait(n, WaitState::Completed, START);
+        let names = |n, wait| event(n, true, Some(wait), EventStatus::Pending);
+        let rows: [(&str, Vec<Record>, usize, usize); 13] = [
+            ("nothing stored", vec![], 0, 2),
+            (
+                "an open wait ahead of its deadline",
+                vec![open(20, later)],
+                0,
+                2,
+            ),
+            ("one unbound event", vec![unbound(10)], 4, 4),
+            ("five unbound events", (10..15).map(unbound).collect(), 6, 6),
+            (
+                "an unbound event of another source",
+                vec![event_of(1, 10, false, None, EventStatus::Pending)],
+                0,
+                2,
+            ),
+            (
+                "a handled event",
+                vec![event(10, false, None, EventStatus::Handled)],
+                0,
+                2,
+            ),
+            (
+                "an event bound to a task",
+                vec![event(10, true, None, EventStatus::Pending)],
+                0,
+                4,
+            ),
+            (
+                "an event that names an open wait",
+                vec![names(10, 20), open(20, later)],
+                4,
+                4,
+            ),
+            (
+                "an event that names a settled wait",
+                vec![names(10, 20), settled(20)],
+                0,
+                4,
+            ),
+            (
+                "an unbound event that names a settled wait",
+                vec![
+                    event(10, false, Some(20), EventStatus::Pending),
+                    settled(20),
+                ],
+                0,
+                4,
+            ),
+            (
+                "an event that names a wait with no stored row",
+                vec![names(10, 20)],
+                0,
+                4,
+            ),
+            (
+                "three due waits",
+                (20..23).map(|n| open(n, START)).collect(),
+                2,
+                2,
+            ),
+            (
+                "four due waits",
+                (20..24).map(|n| open(n, START)).collect(),
+                4,
+                4,
+            ),
+        ];
+        let page = PageLimit::new(4).expect("a page of four rows");
+        for (what, records, sweeps, untaken) in rows {
+            let world = World::new(5, START, fixture());
+            let puts = records.into_iter();
+            let puts = puts.fold(Transaction::new(), |t, row| t.put(row, Expect::Absent));
+            world.host().record_store().commit(puts).expect("the rows");
+            assert_eq!(world.sweeps(&source(0), page), sweeps, "{what}");
+            world.push(1, arrival("b1"));
+            assert_eq!(world.sweeps(&source(0), page), sweeps, "{what}, beta");
+            world.push(0, arrival("a1"));
+            assert_eq!(world.sweeps(&source(0), page), untaken, "{what}, untaken");
+        }
     }
 }

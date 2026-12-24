@@ -1,12 +1,11 @@
 //! Tod's deterministic simulation rig. Each simulated worker, a slot, runs the kernel's verbs over its own
-//! `Ports` value. For each fallible port call of a live slot, the wrappers take a grant from one engine.
+//! `Ports` value. For each call of a live slot that reaches `Gate::admit`, the wrappers take a grant from one engine.
 //!
 //! - `ports`: the wrappers, the engine trait and the lock helper `hold`.
 //! - `report`: the trace of a run's decisions, its digest, the report line, the failure text, the case type,
 //!   `run_case` and `sweep`.
 //! - `seed`: the expansion of one case name and one seed into named streams, and `below`, a draw below a bound.
-//! - `faults`: the fault plan of a run, a pure value that answers at each port call, between steps and at each
-//!   fill.
+//! - `faults`: gate admission, between-step checks and slot fills consult the run's pure fault plan.
 //! - `world`: the fixture, the observer's reads, the snapshot builder and the slot fill.
 //! - `slot`: the slot context, the marks around each verb and the three call rules.
 //! - `facts`: `fact_paths` derives receipt and error facts from snapshot operations.

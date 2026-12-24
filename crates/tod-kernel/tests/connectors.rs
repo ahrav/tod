@@ -970,11 +970,11 @@ fn unavailable(writes: Writes, row: &str) {
 struct Stating(Option<&'static str>);
 
 impl Connector for Stating {
-    fn read(&self, _: &Read) -> Answer {
+    fn read(&self, read: &Read) -> Answer {
         let reference = Locator::new("runbooks/stated").unwrap();
         let revision = self.0.map(|text| Revision::new(text).unwrap());
         let (window, content) = (
-            Window::new(at(FROM), at(TO)),
+            read.window.or(Window::new(at(FROM), at(TO))),
             Content::new(CONTENT.to_vec()),
         );
         let fresh = Freshness::Unstated;
@@ -1881,6 +1881,186 @@ fn a_kept_answer_of_another_reference_is_not_reused() {
         reused.readings
     );
     assert_eq!(conforming.reads().len(), calls, "the reuse makes no call");
+}
+
+struct WholeStating(Freshness, Option<Window>);
+
+impl Connector for WholeStating {
+    fn read(&self, read: &Read) -> Answer {
+        let (reference, content) = (read.resource.clone(), Content::new(CONTENT.to_vec()));
+        Answer::whole(reference, at(OBSERVED), self.0, self.1, None, content)
+    }
+}
+
+#[test]
+fn a_whole_answer_is_kept_under_a_window_inside_the_one_asked_or_not_at_all() {
+    use Retention::{Durable, ReferenceOnly, Transient};
+    let (complete, lagging) = (Freshness::Unstated, Freshness::Behind);
+    let span = |from, to| Window::new(at(from), at(to));
+    let (inside, moved) = (span(FROM + 100, TO - 100), span(FROM + 100, TO + 100));
+    let wide = span(FROM - 100, TO);
+    let (as_asked, as_stated) = (Some("2000000 2000600"), Some("2000100 2000500"));
+    let full = &windowed(RESOURCE);
+    let open = &Read {
+        window: None,
+        ..full.clone()
+    };
+    let rows = [
+        (Durable, complete, full, None, as_asked, ""),
+        (Durable, complete, full, inside, as_stated, ""),
+        (Durable, complete, full, wide, None, "window"),
+        (Durable, complete, full, moved, None, "window"),
+        (ReferenceOnly, complete, full, wide, None, "withheld window"),
+        (Transient, complete, full, wide, None, "withheld window"),
+        (Durable, lagging, full, wide, None, "stale window"),
+        (ReferenceOnly, complete, full, None, as_asked, "withheld"),
+        (ReferenceOnly, complete, full, inside, as_stated, "withheld"),
+        (Durable, complete, open, wide, Some("1999900 2000600"), ""),
+        (Durable, complete, full, span(FROM - 1, TO), None, "window"),
+        (Durable, complete, full, span(FROM, TO + 1), None, "window"),
+    ];
+    let world = World::new();
+    let (task, _) = world.rig.task(world.lease.task);
+    for (row, (declared, freshness, read, stated, kept, words)) in (1..).zip(rows) {
+        let c = connection_at(&world.rig, world.apart, ConnectionState::Admitted);
+        let mut connectors = Connectors::default();
+        let registered = Registered::new(Arc::new(WholeStating(freshness, stated)), declared);
+        assert!(connectors.register(c.clone(), registered));
+        let before = world.rig.blobs.stored().len();
+        let consulted = ask(&world, &connectors, &need(&c, read), Reuse::Fresh);
+        let name = c.as_str();
+        let first = position_id(world.lease.task, &c, RESOURCE, 0).to_string();
+        let note = kept.map_or("-", |_| &first);
+        let asked = read.window.map_or("- -", |_| "2000000 2000600");
+        let mut statement = format!("tod reuse v1\nread {name} {note} {asked}\n");
+        for word in words.split_whitespace() {
+            statement += &format!("unchecked {name} {word}\n");
+        }
+        let (form, body) = match declared {
+            ReferenceOnly => ("notice", ""),
+            Durable | Transient => ("answer", "api 503 since deploy d41 tok-5e1f"),
+        };
+        let stored = kept.map(|window| {
+            format!(
+                "tod kept read v1\n{form}\nobserved 2000500\nfreshness unstated\nwindow {window}\n\
+                 reference 12 runbooks/api\nrevision none\n{body}"
+            )
+        });
+        let want = stored.into_iter().chain([statement]);
+        let want: Vec<_> = want.map(|text| (task.compartment, text)).collect();
+        let puts = world.rig.blobs.stored().split_off(before).into_iter();
+        let puts = puts.map(|(place, blob)| (place, String::from_utf8(blob).unwrap()));
+        assert_eq!(
+            puts.collect::<Vec<_>>(),
+            want,
+            "row {row}: the blobs that the question put"
+        );
+        let [Reading::Answered { held, withheld, .. }] = &consulted.readings[..] else {
+            panic!("row {row}: one answered reading: {:?}", consulted.readings);
+        };
+        let restricted = (declared != Durable).then_some(Withheld {
+            declaration: declared,
+            asked: Use::Keep,
+        });
+        assert_eq!(
+            (held.length(), *withheld),
+            (Some(CONTENT.len()), restricted),
+            "row {row}: the answer is returned, with the Withheld that the keep met"
+        );
+    }
+}
+
+struct During<F, C>(F, C);
+
+impl<F: Fn() + Send + Sync, C: Connector> Connector for During<F, C> {
+    fn read(&self, read: &Read) -> Answer {
+        (self.0)();
+        self.1.read(read)
+    }
+}
+
+#[test]
+fn a_claim_inside_the_call_ends_the_read_with_nothing_put() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let (held, peer) = (world.lease.clone(), world.rig.other_worker());
+    let clock = world.rig.worker_store();
+    let claim = move || {
+        clock.set(at(held.expires_at.as_millis() + 1));
+        let claimed = peer.claim(held.task);
+        claimed.expect("a second worker's claim behind the expiry");
+    };
+    let during = During(claim, WholeStating(Freshness::Unstated, read.window));
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(during), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let owed = world.owed();
+    let writes = world.read(&connectors, &world.connection, &read);
+    let ended = (writes.reading.err(), writes.puts.len(), writes.applied);
+    assert_eq!(
+        ended,
+        (Some(KernelError::LeaseLost), 0, owed),
+        "the read ends with no blob put and no commit behind the gate's fact"
+    );
+}
+
+#[test]
+fn a_cancel_inside_the_call_ends_the_question_with_no_statement() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let (task, peer) = (world.lease.task, world.rig.other_worker());
+    let cancel = move || peer.cancel_task(task).expect("the task is cancelled");
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(During(cancel, PartBehind)), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let (owed, asked) = (world.owed(), need(&world.connection, &read));
+    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let (puts, applied) = (world.rig.blobs.stored().len(), world.commits().len());
+    let kernel = &world.rig.kernel;
+    let consulted = kernel.consult_connector(&connectors, &world.lease, run, &asked, Reuse::Fresh);
+    let ended = (
+        consulted.err(),
+        world.rig.blobs.stored().len() - puts,
+        world.commits().split_off(applied),
+    );
+    assert_eq!(
+        ended,
+        (Some(KernelError::TaskCancelled), 0, owed),
+        "the question ends with no blob put, no statement and no commit behind the gate's fact"
+    );
+}
+
+#[test]
+fn a_park_inside_the_call_ends_the_question_with_nothing_kept_and_no_statement() {
+    let world = World::new();
+    let read = windowed(RESOURCE);
+    let (held, peer) = (world.lease.clone(), world.rig.other_worker());
+    let wait = wait_on(world.rig.correlation(), START + 3_600_000);
+    let step = Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+    let park = move || {
+        let parked = peer.commit_step(&held, step.clone());
+        parked.expect("the holder's step parks the task");
+    };
+    let during = During(park, WholeStating(Freshness::Unstated, read.window));
+    let mut connectors = Connectors::default();
+    let registered = Registered::new(Arc::new(during), Retention::Durable);
+    assert!(connectors.register(world.connection.clone(), registered));
+    let (owed, asked) = (world.owed(), need(&world.connection, &read));
+    let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+    let (puts, applied) = (world.rig.blobs.stored().len(), world.commits().len());
+    let kernel = &world.rig.kernel;
+    let consulted = kernel.consult_connector(&connectors, &world.lease, run, &asked, Reuse::Fresh);
+    let ended = (
+        consulted.err(),
+        world.rig.blobs.stored().len() - puts,
+        world.commits().split_off(applied),
+        world.citing(),
+    );
+    assert_eq!(
+        ended,
+        (Some(KernelError::IllegalTransition), 0, owed, vec![]),
+        "the question ends with no blob put, no note, no statement and no commit behind the gate's fact"
+    );
 }
 
 #[test]

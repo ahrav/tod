@@ -17,6 +17,7 @@ use crate::report::{Failure, FailureId, Word};
 use crate::roles::tasks::{Held, Host, class_after, event_at, not_running, step_form};
 use crate::roles::{Class as Answer, Did, attempt, classify, fenced, found, step_verb};
 use crate::slot::{Attempt, Phase, SlotContext};
+use crate::world::World;
 
 /// Settle form 0 offers the row's completion, 1 a due timeout, 2 a timeout one millisecond before the
 /// deadline, and 3 a due timeout to a completed wait.
@@ -98,7 +99,7 @@ fn has_waits(host: &Host) -> bool {
 }
 
 pub(crate) fn settle(host: &mut Host, ctx: &mut SlotContext) -> Result<Did, Failure> {
-    if !has_waits(host) {
+    if host.plan.worker || !has_waits(host) {
         return Ok(Did::Idle);
     }
     let snapshot = ctx.world().snapshot();
@@ -170,8 +171,12 @@ fn answered(
     classify(&error, false).map(Some)
 }
 
-fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
-    let now = ctx.world().store_time().as_millis();
+pub(crate) fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
+    request_in(ctx.world(), wait, again)
+}
+
+pub(crate) fn request_in(world: &World, wait: &WaitRow, again: bool) -> WaitRequest {
+    let now = world.store_time().as_millis();
     let at = now
         .saturating_add(wait.deadline_ms)
         .saturating_add(u64::from(again));
@@ -374,6 +379,8 @@ mod tests {
             findings: 0,
             expected: ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]),
             ahead: false,
+            bulk: false,
+            worker: false,
         });
         (rig, slot, plan, task)
     }

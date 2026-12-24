@@ -311,6 +311,10 @@ impl Intake for Counted<InMemoryIntake> {
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         self.count().ack(source, through)
     }
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.inner.last(source)
+    }
 }
 
 impl Destination for Counted<InMemoryDestination> {

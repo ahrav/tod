@@ -5,6 +5,7 @@ pub mod health;
 pub mod host;
 pub mod layout;
 pub mod peer;
+pub mod replace;
 pub mod run;
 pub mod setup;
 pub mod status;

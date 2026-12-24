@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::record_store::{PageLimit, Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::runner::InMemoryRunner;
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, DestinationId, EventId, EventStatus, EvidenceRef,
@@ -13,9 +15,9 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, Worker, WorkerPass};
 
-use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, Leased, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -74,6 +76,15 @@ pub struct SlotContext {
     /// Per attempt, the stamp it is held on and whether its last answer was `Contended`.
     memory: BTreeMap<Attempt, (Stamp, bool)>,
     lease: Option<Lease>,
+    /// `refill` drops `hired`.
+    hired: Option<Worker>,
+}
+
+pub(crate) const fn is_slack(did: &PassKind) -> bool {
+    match did {
+        PassKind::Idle | PassKind::Quiet => true,
+        PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) | PassKind::Ended(_) => false,
+    }
 }
 
 impl SlotContext {
@@ -93,6 +104,7 @@ impl SlotContext {
             pending_words: false,
             memory: BTreeMap::new(),
             lease: None,
+            hired: None,
         }
     }
 
@@ -107,6 +119,7 @@ impl SlotContext {
         self.filled = self.shared.world.fill(self.slot, offset, engine);
         self.memory.clear();
         self.lease = None;
+        self.hired = None;
     }
 
     pub const fn worker(&self) -> WorkerId {
@@ -121,6 +134,14 @@ impl SlotContext {
         &self.shared.world
     }
 
+    pub(crate) fn shared_world(&self) -> Arc<World> {
+        Arc::clone(&self.shared.world)
+    }
+
+    pub(crate) fn ports(&self) -> Ports {
+        self.filled.ports.clone()
+    }
+
     pub fn clock(&self) -> Timestamp {
         self.shared.world.slot_time(self.slot)
     }
@@ -129,7 +150,7 @@ impl SlotContext {
     /// itself, with a commit that is no kernel verb, calls it; each call takes its grant from the engine as a
     /// verb's does, outside every verb mark.
     pub fn store(&self) -> &Arc<dyn RecordStore> {
-        &self.filled.store
+        &self.filled.ports.record_store
     }
 
     /// Marks the start of `verb` with `lease`, hands the kernel to `run` and marks the verb's end. The engine
@@ -183,6 +204,47 @@ impl SlotContext {
         let probe = result.map(|answer| Probe { answer, judged });
         engine.end(self.slot, &verb, probe.as_ref().ok());
         probe.map(|probe| (probe.answer, probe.judged))
+    }
+
+    pub(crate) const fn is_hired(&self) -> bool {
+        self.hired.is_some()
+    }
+
+    pub(crate) fn hire(&mut self, runner: InMemoryRunner, source: SourceId, limits: RunLimits) {
+        self.scans(&source, limits.page);
+        self.hired = Worker::new(self.ports(), Arc::new(runner), vec![source], limits).ok();
+    }
+
+    pub(crate) fn pass(&mut self, lease: Option<Leased>, kept: &[Leased]) -> Option<WorkerPass> {
+        let mut worker = self.hired.take()?;
+        let pass = self.marked(lease, kept, || worker.pass());
+        self.hired = Some(worker);
+        Some(pass)
+    }
+
+    pub(crate) fn marked(
+        &self,
+        lease: Option<Leased>,
+        kept: &[Leased],
+        run: impl FnOnce() -> WorkerPass,
+    ) -> WorkerPass {
+        let engine = &self.shared.engine;
+        engine.pass(self.slot, PassMark::Start { lease, kept });
+        let pass = run();
+        let started = pass.did == PassKind::Started;
+        let slack = is_slack(&pass.did);
+        let mark = PassMark::End {
+            started,
+            slack,
+            renewed: pass.renewed,
+            ended: matches!(pass.did, PassKind::Ended(_)),
+        };
+        engine.pass(self.slot, mark);
+        pass
+    }
+
+    pub(crate) fn scans(&self, source: &SourceId, page: PageLimit) {
+        self.shared.engine.scans(self.slot, source, page);
     }
 
     /// Takes one of `candidates`, each with its plan ordinal, by a draw from the slot's stream, and records the
@@ -530,6 +592,11 @@ pub enum Ground {
         scope: ScopeId,
         least: usize,
     },
+    Step {
+        task: TaskId,
+        park: bool,
+        wait: Option<CorrelationId>,
+    },
 }
 
 impl Ground {
@@ -537,7 +604,10 @@ impl Ground {
     pub const fn stage(&self) -> Stage {
         match self {
             Self::Unproven(_) => Stage::Protected,
-            Self::TooLarge { .. } | Self::FinishWithWaits { .. } | Self::Walk { .. } => Stage::Size,
+            Self::TooLarge { .. }
+            | Self::FinishWithWaits { .. }
+            | Self::Walk { .. }
+            | Self::Step { .. } => Stage::Size,
         }
     }
 
@@ -554,6 +624,7 @@ impl Ground {
                 ref handled,
             } => oversized_finish(snapshot, task, waits, handled),
             Self::Walk { scope, least } => walked(snapshot, scope) >= least,
+            Self::Step { task, park, wait } => oversized_step(snapshot, task, park, wait),
         }
     }
 }
@@ -614,18 +685,50 @@ fn walked(snapshot: &Snapshot, scope: ScopeId) -> usize {
     seen.len()
 }
 
+pub(crate) fn open_wait(snapshot: &Snapshot, task: TaskId, id: Option<CorrelationId>) -> bool {
+    let mut open = snapshot
+        .waits()
+        .filter(|wait| wait.task == task && wait.state == WaitState::Open);
+    open.any(|wait| id.is_none_or(|id| wait.correlation_id == id))
+}
+
+fn oversized_step(
+    snapshot: &Snapshot,
+    task: TaskId,
+    park: bool,
+    wait: Option<CorrelationId>,
+) -> bool {
+    let task = snapshot.task(task);
+    let Some(task) = task.filter(|task| task.state == TaskState::Running) else {
+        return false;
+    };
+    if !park {
+        return true;
+    }
+    if let Some(new) = wait.filter(|&id| snapshot.wait(id).is_none()) {
+        return !snapshot.events().any(|event| {
+            event.correlation_id == Some(new)
+                && event.status == EventStatus::Pending
+                && event.compartment == task.compartment
+                && event.task.is_none_or(|bound| bound == task.id)
+        });
+    }
+    open_wait(snapshot, task.id, None)
+}
+
 /// `grounds` can produce grounds only when `opens(verb)` returns `true`.
 #[must_use]
 pub const fn opens(verb: &Verb) -> bool {
-    matches!(
-        verb,
+    match verb {
         Verb::Bind(_)
-            | Verb::Dispatch(_)
-            | Verb::CommitStep {
-                then: StepEnd::Finish,
-                ..
-            }
-    )
+        | Verb::Dispatch(_)
+        | Verb::CommitStep {
+            then: StepEnd::Finish,
+            ..
+        } => true,
+        Verb::CommitStep { destinations, .. } => destinations.len() + 2 > TRANSACTION_BOUND,
+        _ => false,
+    }
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
@@ -693,6 +796,11 @@ pub fn grounds(
                 grounds.push(ground);
             }
         }
+        (Verb::CommitStep { then, waits, .. }, Some(lease)) => grounds.push(Ground::Step {
+            task: lease.task,
+            park: *then == StepEnd::Park,
+            wait: waits.first().copied(),
+        }),
         _ => {}
     }
     grounds
@@ -797,6 +905,51 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
         fail(&mut tally, NAME, "woke.put", Key::Task(id));
     }
     tally
+}
+
+pub fn pass_fence(
+    held: Option<Leased>,
+    guards: &[Leased],
+    before: &Snapshot,
+    after: &Snapshot,
+) -> Tally {
+    const NAME: &str = "pass_fence";
+    let stands = |held: &Leased| before.task(held.0).map(|row| row.fencing_token) == Some(held.1);
+    let Some(lease) = held.filter(stands) else {
+        return rule(NAME, false);
+    };
+    let mut tally = rule(NAME, true);
+    for (task, _) in guards.iter().filter(|guard| **guard != lease) {
+        fail(&mut tally, NAME, "fence.other", Key::Task(*task));
+    }
+    if guards.is_empty() && owes_guard(lease.0, before, after) {
+        fail(&mut tally, NAME, "fence.owed", Key::Task(lease.0));
+    }
+    tally
+}
+
+fn owes_guard(task: TaskId, before: &Snapshot, after: &Snapshot) -> bool {
+    let rows = before.task(task).zip(after.task(task));
+    let row_owes = rows.is_some_and(|(held, later)| {
+        let mut read = held.clone();
+        read.exposed |= later.exposed;
+        read.read_private |= later.read_private;
+        let same_or_excused = *later == read || *later == wakes(held);
+        held.state == TaskState::Running
+            && later.fencing_token == held.fencing_token
+            && !same_or_excused
+    });
+    let mut waits = after.waits().filter(|wait| wait.task == task);
+    let mut sends = after
+        .operations()
+        .filter(|sent| sent.task == task && sent.state == OperationState::Dispatched);
+    let intended = |id| {
+        let row = before.operation(id);
+        row.is_some_and(|row| row.state == OperationState::Intended)
+    };
+    row_owes
+        || waits.any(|wait| before.wait(wait.correlation_id).is_none())
+        || sends.any(|sent| intended(sent.id))
 }
 
 pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
@@ -2123,6 +2276,98 @@ mod tests {
         }
 
         #[test]
+        fn a_step_over_the_bound_opens_a_ground_that_holds_beside_a_running_task_and_a_park_s_witness()
+         {
+            use super::StepEnd::{Continue, Park};
+            use tod_core::records::TaskState::{Cancelled, Pending, Running};
+            let lease = step_mark(&[]).lease;
+            let ground = |then, waits: Vec<CorrelationId>| {
+                let verb = |count| Verb::CommitStep {
+                    then,
+                    handled: Vec::new(),
+                    waits: waits.clone(),
+                    destinations: vec![to(0); count],
+                };
+                assert!(!opens(&verb(62)));
+                assert!(opens(&verb(63)));
+                assert!(opens(&verb(crate::plan_tasks::BULK)));
+                let absent = snapshot(Vec::new());
+                let found = grounds(&verb(63), lease.as_ref(), &absent, true);
+                let [step] = <[Ground; 1]>::try_from(found).expect("one ground of the step");
+                assert_eq!(step.stage(), crate::ports::Stage::Size);
+                step
+            };
+            let continuing = &ground(Continue, Vec::new());
+            let park = &ground(Park, Vec::new());
+            let naming = &ground(Park, vec![correlation()]);
+            let later = CorrelationId::mint(START, 27).expect("a time inside the id range");
+            let two = ground(Park, vec![correlation(), later]);
+            assert_eq!(two, *naming, "the first wait that the step names");
+            let beside = |state, extra: Vec<Record>| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = state;
+                snapshot([Record::Task(held)].into_iter().chain(extra).collect())
+            };
+            let running = |extra| beside(Running, extra);
+            let stored = |state| vec![Record::Wait(wait(state))];
+            let completion = |edit: fn(&mut Event)| {
+                let mut event = event(100, "completion");
+                event.correlation_id = Some(correlation());
+                edit(&mut event);
+                vec![Record::Event(event)]
+            };
+            let handled = completion(|event| event.status = EventStatus::Handled);
+            let apart = completion(|event| event.compartment = CompartmentId::of(root()));
+            let open = || stored(WaitState::Open);
+            let table = [
+                (continuing, running(Vec::new()), true),
+                (continuing, beside(Pending, Vec::new()), false),
+                (continuing, snapshot(Vec::new()), false),
+                (park, running(open()), true),
+                (park, running(Vec::new()), false),
+                (park, running(stored(WaitState::Completed)), false),
+                (park, beside(Cancelled, open()), false),
+                (naming, running(Vec::new()), true),
+                (naming, running(handled), true),
+                (naming, running(apart), true),
+                (naming, running(completion(|_| ())), false),
+                (naming, running(stored(WaitState::TimedOut)), false),
+            ];
+            for (row, (ground, state, holds)) in table.iter().enumerate() {
+                assert_eq!(ground.holds(state), *holds, "row {row}: {ground:?}");
+            }
+            assert!(naming.holds(&running(open())), "the named wait is open");
+            let other = || TaskId::mint(START, 26).expect("a time inside the id range");
+            let mut foreign = wait(WaitState::Open);
+            foreign.task = other();
+            let foreign = running(vec![Record::Wait(foreign)]);
+            assert!(!park.holds(&foreign), "an open wait of another task");
+            let unbound = running(completion(|event| event.task = None));
+            assert!(!naming.holds(&unbound), "an unbound completion");
+            let mut bound = event(100, "completion");
+            bound.correlation_id = Some(correlation());
+            bound.task = Some(other());
+            let bound = running(vec![Record::Event(bound)]);
+            assert!(naming.holds(&bound), "a completion bound to another task");
+            let plain = running(completion(|event| event.correlation_id = None));
+            assert!(
+                naming.holds(&plain),
+                "a pending event with no correlation id"
+            );
+            let mut second = wait(WaitState::Open);
+            second.correlation_id =
+                CorrelationId::mint(START, 27).expect("a time inside the id range");
+            let mut beside_it = completion(|_| ());
+            beside_it.push(Record::Wait(second));
+            let beside_it = running(beside_it);
+            assert!(park.holds(&beside_it), "the task's other open wait");
+            assert!(
+                !naming.holds(&beside_it),
+                "a completion beside another open wait"
+            );
+        }
+
+        #[test]
         fn the_protected_check_fails_by_a_disputed_result_of_a_link_that_the_chain_reads() {
             let passing: [Judged; 3] = [
                 Box::new(|_, _| ()),
@@ -2702,6 +2947,116 @@ mod tests {
                 (vec![], 0),
                 "a change that stores a wait already settled"
             );
+        }
+
+        #[test]
+        fn pass_fence_excuses_two_facts_and_judges_the_held_task_alone() {
+            use tod_core::records::OperationState::Dispatched;
+            use tod_core::records::TaskState::{Running, Waiting};
+
+            use super::super::pass_fence;
+            let other = TaskId::mint(START, 30).expect("a time inside the id range");
+            let [lease, theirs] = [task(), other].map(|id| (id, FencingToken::INITIAL));
+            let row = |state, exposed, read_private| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                (held.state, held.exposed, held.read_private) = (state, exposed, read_private);
+                held
+            };
+            let moved = |held: &Task| {
+                let mut later = held.clone();
+                later.lease_expires_at = Some(START);
+                later
+            };
+            let at = |held: &Task| vec![Record::Task(held.clone())];
+            let judge = |guards: &[(TaskId, FencingToken)], from, to| {
+                let tally = pass_fence(Some(lease), guards, &snapshot(from), &snapshot(to));
+                (concerns(&tally), tally.premise_count("pass_fence"))
+            };
+            let fails = |clause, id| (vec![(clause, Concern::Key(Key::Task(id)))], 1);
+            let (passes, owed) = ((vec![], 1), fails("fence.owed", task()));
+
+            let plain = row(Running, false, false);
+            for (exposed, read_private) in [(true, false), (false, true), (true, true)] {
+                let read = row(Running, exposed, read_private);
+                assert_eq!(judge(&[], at(&plain), at(&read)), passes, "{read:?}");
+                assert_eq!(judge(&[], at(&read), at(&plain)), owed, "{read:?} cleared");
+                let wide = judge(&[], at(&plain), at(&moved(&read)));
+                assert_eq!(wide, owed, "{read:?} and an expiry");
+            }
+            let asleep = row(Waiting, false, false);
+            assert_eq!(judge(&[], at(&asleep), at(&moved(&asleep))), passes);
+            let mut raised = plain.clone();
+            raised.fencing_token = lease.1.successor().expect("a next token");
+            assert_eq!(judge(&[], at(&plain), at(&raised)), passes);
+            let next = [(task(), raised.fencing_token)];
+            assert_eq!(judge(&next, at(&raised), at(&raised)), (vec![], 0));
+            assert_eq!(
+                judge(&next, at(&plain), at(&plain)),
+                fails("fence.other", task())
+            );
+            let second = judge(&[lease, theirs], at(&plain), at(&plain));
+            assert_eq!(second, fails("fence.other", other));
+
+            for (id, end) in [(task(), &owed), (other, &passes)] {
+                let (mut wait, mut sent) = (wait(WaitState::Open), operation());
+                (wait.task, sent.task) = (id, id);
+                let with = |record| vec![Record::Task(plain.clone()), record];
+                let put = judge(&[], at(&plain), with(Record::Wait(wait)));
+                assert_eq!(&put, end, "a new wait of {id:?}");
+                let intended = with(Record::Operation(sent.clone()));
+                sent.state = Dispatched;
+                let dispatched = with(Record::Operation(sent));
+                assert_eq!(
+                    judge(&[], at(&plain), dispatched.clone()),
+                    passes,
+                    "insert {id:?}"
+                );
+                let mark = judge(&[], intended, dispatched);
+                assert_eq!(&mark, end, "a mark of {id:?}");
+            }
+        }
+
+        #[test]
+        fn pass_fence_judges_the_held_row_s_whole_change_from_its_earlier_state() {
+            use tod_core::records::TaskState::{Running, Waiting};
+
+            use super::super::pass_fence;
+            let lease = (task(), FencingToken::INITIAL);
+            let mut plain = Task::new(task(), Serves::Goal, scope(), home(), START);
+            plain.state = Running;
+            let later = |edit: fn(&mut Task)| {
+                let mut row = plain.clone();
+                edit(&mut row);
+                row
+            };
+            let theirs = |edit: fn(&mut Task)| {
+                let mut row = later(edit);
+                row.id = TaskId::mint(START, 30).expect("a time inside the id range");
+                vec![Record::Task(plain.clone()), Record::Task(row)]
+            };
+            let at = |held: &Task| vec![Record::Task(held.clone())];
+            let open = |held: &Task| [at(held), vec![Record::Wait(wait(WaitState::Open))]].concat();
+            let judge = |from: Vec<Record>, to: Vec<Record>| {
+                let tally = pass_fence(Some(lease), &[], &snapshot(from), &snapshot(to));
+                (concerns(&tally), tally.premise_count("pass_fence"))
+            };
+            let owed = (vec![("fence.owed", Concern::Key(Key::Task(task())))], 1);
+            let passes = (vec![], 1);
+
+            let woken = later(|row| row.woken = true);
+            assert_eq!(judge(at(&plain), at(&woken)), passes, "a wake");
+            assert_eq!(judge(at(&woken), at(&plain)), owed, "a wake cleared");
+            let wide = later(|row| (row.woken, row.lease_expires_at) = (true, Some(START)));
+            assert_eq!(judge(at(&plain), at(&wide)), owed, "a wake and an expiry");
+            let both = later(|row| (row.woken, row.read_private) = (true, true));
+            assert_eq!(judge(at(&plain), at(&both)), owed, "a wake and a fact");
+            let parked = later(|row| row.state = Waiting);
+            assert_eq!(judge(at(&plain), at(&parked)), owed, "a park");
+            let expiry: fn(&mut Task) = |row| row.lease_expires_at = Some(START);
+            let beside = judge(open(&plain), open(&later(expiry)));
+            assert_eq!(beside, owed, "an expiry beside an open wait");
+            let elsewhere = judge(theirs(|_| ()), theirs(expiry));
+            assert_eq!(elsewhere, passes, "another task's row");
         }
 
         #[test]

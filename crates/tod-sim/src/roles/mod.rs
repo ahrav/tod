@@ -5,8 +5,9 @@ pub mod operator;
 pub mod reviewer;
 pub mod tasks;
 pub mod waits;
+pub mod worker;
 
-use tod_core::message::is_owner_bound;
+use tod_core::message::{self, is_owner_bound};
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot};
 use tod_core::records::{
@@ -399,9 +400,7 @@ pub fn found(ctx: &SlotContext, answer: Found) -> Result<(), Failure> {
     }
 }
 
-/// `settled` checks a dispatch's answer against the slot's watch. `Ok(state)` goes to `found` with
-/// `Found::Settled(state)` and `OutcomeUnknown` with `Found::Settled(Unknown)`. A `Denied(Publish)` of an
-/// owner-bound operation passes the watch check.
+/// `settled` checks a dispatch's answer against the slot's watch.
 ///
 /// # Errors
 ///
@@ -420,14 +419,25 @@ pub fn settled(
         Err(error @ KernelError::Denied(DenialKind::Publish)) => error,
         Err(_) => return Ok(()),
     };
-    let owner = matches!(ctx.world().read(&Key::Operation(operation)),
-        Some(Record::Operation(held)) if is_owner_bound(&held.destination));
-    if owner {
+    if misaddressed(ctx, operation) {
         return Ok(());
     }
     found(ctx, Found::Denied).map_err(|_| Failure {
         id: FailureId::UnclassifiedError,
         detail: format!("{error:?}"),
+    })
+}
+
+/// `Kernel::mark` denies an owner-bound send whose payload header differs from the task's id and scope.
+fn misaddressed(ctx: &SlotContext, operation: OperationId) -> bool {
+    let held = match ctx.world().read(&Key::Operation(operation)) {
+        Some(Record::Operation(held)) if is_owner_bound(&held.destination) => held,
+        _ => return false,
+    };
+    let stored = tasks::payload(ctx, &held).zip(ctx.world().task(held.task));
+    stored.is_some_and(|(payload, task)| {
+        let header = message::read(&payload).map(|header| (header.task, header.scope));
+        header != Some((task.id, task.scope))
     })
 }
 

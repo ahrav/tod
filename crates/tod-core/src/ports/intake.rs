@@ -24,6 +24,8 @@ pub trait Intake: Send + Sync {
     /// `ack` advances the acknowledged position of `source` to `through` when `through` exceeds it. Later reads
     /// of `source` return only deliveries beyond its acknowledged position.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError>;
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError>;
 }
 
 /// `Arrival` represents the event data supplied by the source.
@@ -247,21 +249,33 @@ impl Intake for InMemoryIntake {
         log.acked = log.acked.max(through);
         Ok(())
     }
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        let sources = self.lock();
+        let log = sources.get(source).filter(|log| !log.arrivals.is_empty());
+        Ok(log.map_or(Position::START, |log| position_of(log.arrivals.len())))
+    }
 }
 
 /// `conformance` pushes arrivals through `push` into two sources it names from `run`, so a caller over a shared
-/// adapter passes a fresh `run` for each call. It panics at the first read or acknowledgement that departs from
-/// the rules of [`Intake`].
+/// adapter passes a fresh `run` for each call. `conformance` panics on the first failed assertion about `read`, `ack` or
+/// `last`. [`Intake`] states the rules of `read` and `ack`;
+/// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` states those of `last`.
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
     let name = |suffix: &str| {
         SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")
     };
     let (source, peer) = (name(""), name("-peer"));
+    let newest = |source: &SourceId| intake.last(source).expect("last answers");
     let read = |source: &SourceId, after: Position, max: usize| {
         let batch = intake.read(source, after, max).expect("read answers");
         assert!(
             batch.arrivals().len() <= max,
             "a read returns at most max deliveries"
+        );
+        assert!(
+            batch.position() <= newest(source),
+            "no read returns a position above the source's last"
         );
         batch
     };
@@ -280,9 +294,19 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
     let arrivals = [a1, a2, a3, a4, a5];
     let n = arrivals.len();
+    let empty = |source: &SourceId| {
+        assert_eq!(
+            newest(source),
+            read(source, Position::START, 1).position(),
+            "the last of a source with no delivery is where a read from the start stands"
+        );
+    };
+    empty(&source);
+    empty(&peer);
     for arrival in &arrivals {
         push(&source, arrival.clone());
     }
+    empty(&peer);
     let lone = Arrival::new(
         arrivals[0].key().clone(),
         arrivals[0].kind().clone(),
@@ -290,6 +314,7 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         format!("conformance peer payload {run:x}").into_bytes(),
     );
     push(&peer, lone.clone());
+    let pushed = [newest(&source), newest(&peer)];
 
     let mut at = Position::START;
     let positions: [Position; 5] = std::array::from_fn(|nth| {
@@ -352,8 +377,18 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         std::slice::from_ref(&lone),
         "each source holds its own deliveries"
     );
+    assert_eq!(
+        [pushed, [newest(&source), newest(&peer)]],
+        [[last, peer_batch.position()]; 2],
+        "the last of a source is its newest delivery's position"
+    );
 
     intake.ack(&source, p3).expect("ack answers");
+    assert_eq!(
+        newest(&source),
+        last,
+        "an acknowledgement leaves the source's last"
+    );
     assert_eq!(
         drain(Position::START, n),
         (arrivals[3..].to_vec(), last),
@@ -392,6 +427,7 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     );
 
     push(&source, sixth.clone());
+    let risen = newest(&source);
     let later = read(&source, last, n);
     assert_eq!(
         later.arrivals(),
@@ -403,6 +439,16 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         "a later push takes a later position"
     );
     intake.ack(&source, later.position()).expect("ack answers");
+    assert_eq!(
+        [risen, newest(&source)],
+        [later.position(); 2],
+        "the last of a source is a later push's position, acknowledged or not"
+    );
+    assert_eq!(
+        newest(&peer),
+        peer_batch.position(),
+        "a push or an acknowledgement at one source leaves another's last"
+    );
     let drained = read(&source, Position::START, n);
     assert!(
         drained.arrivals().is_empty(),

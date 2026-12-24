@@ -159,6 +159,36 @@ fn adopt_sets_the_synchronous_level_of_the_marker() {
 }
 
 #[test]
+fn each_compartments_log_has_no_size_limit_as_the_tail_read_of_a_start_takes_it() {
+    let dir = fresh("each_compartments_log_has_no_size_limit");
+    let root = dir.join("root");
+    let (made, adopted) = (compartment(1), compartment(2));
+    made_store(&dir, &root, &[made, adopted]);
+    let unlimited = |store: &FsBlobStore, at, by: &str| {
+        assert_eq!(
+            pragma(store, at, "journal_size_limit"),
+            -1,
+            "{by}: under a limit the `tail` read of `tod_store_sqlite::read_pair` can refuse a sound store"
+        );
+    };
+    let store = created(&dir, &root, Durability::Full);
+    for at in [made, adopted] {
+        assert_eq!(store.put(at, b"x"), Ok(ContentHash::of(b"x")));
+        unlimited(&store, at, "create");
+    }
+    drop(store);
+    let store = FsBlobStore::open(&root).expect("open the store");
+    let found = store.get(made, &ContentHash::of(b"x"));
+    assert_eq!(found, Ok(Some(b"x".to_vec())));
+    unlimited(&store, made, "open");
+    let connection = open_file(&store.path(adopted)).expect("open the file");
+    store.adopt(adopted, connection).expect("adopt");
+    unlimited(&store, adopted, "adopt");
+    drop(store);
+    dir.finish();
+}
+
+#[test]
 fn adopt_refuses_a_compartment_the_handle_holds_open() {
     let dir = fresh("adopt_refuses_a_compartment_the_handle_holds_open");
     let root = dir.join("root");
