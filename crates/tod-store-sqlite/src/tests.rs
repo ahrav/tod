@@ -13212,6 +13212,149 @@ mod directory_sync {
             }
 
             #[test]
+            fn r6_a_row_is_read_by_its_leafs_type_its_sign_and_the_values_inside_the_page() {
+                let dir = closed_store("rows-format");
+                raise(held(&dir));
+                let older = Files::of(&dir);
+                raise(connect(&dir));
+                let newer = main_of(&dir);
+                remove(&dir);
+                assert_eq!(unindexed(&newer, &older.log), ROWS, "a row ahead");
+                let leaf = start_of(page_of(&older, 0));
+                let cell = usize::from(u16::from_be_bytes([newer[leaf + 8], newer[leaf + 9]]));
+                let row = payload_of(&newer[leaf..], 0);
+                let size = usize::from(newer[leaf + cell]);
+                assert!(size < 127 && row + size == PAGE, "the cell ends its page");
+                let shared = older.log[frame(0) + 24 + cell] == newer[leaf + cell];
+                let one = shared && frames(&older) == 1;
+                assert!(one, "the cell in the log's one image");
+                let relaid = |at: usize, byte: u8| {
+                    let mut laid = older.clone();
+                    laid.log.extend_from_within(frame(0)..frame(1));
+                    laid.log[frame(1) + 24 + at] = byte;
+                    laid.seal(1, 0);
+                    unindexed(&newer, &laid.log)
+                };
+                let mut long = newer.clone();
+                long[leaf + cell] = 127;
+                let place = "a payload length past the page, the row's values inside it";
+                assert_eq!(unindexed(&long, &older.log), ROWS, "{place}: the main file");
+                assert_eq!(relaid(cell, 127), ROWS, "{place}: the log");
+                for kind in [2, 5, 10] {
+                    let place = "a page's last image that is no table leaf";
+                    assert_eq!(relaid(0, kind), None, "{place}: type {kind}");
+                }
+                let key = subject(1).key().to_bytes().len();
+                let version = leaf + row + usize::from(newer[leaf + row]) + 1 + key;
+                assert_eq!(newer[version], 3, "the version of one byte");
+                let mut below = newer.clone();
+                below[version] = 0xff;
+                let read = counts(&below, &older.log);
+                assert_eq!((read.found, read.ahead), (1, 0), "version -1: {read:?}");
+                assert_eq!(unindexed(&below, &older.log), None, "version -1");
+            }
+
+            #[test]
+            fn r6_a_version_that_the_payloads_end_cuts_is_not_read() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-cut-version", &clock);
+                let (page, leaf) = &tree.leaves[1];
+                let wide = connect(&dir).execute("UPDATE record SET version = 255", []);
+                assert_eq!(wide, Ok(tree.leaves.iter().map(|leaf| leaf.1.len()).sum()));
+                let later = life(&dir, &clock, |store| commit(store, [same(leaf[0])]));
+                remove(&dir);
+                let ended = frames(&later) == 2 && page_of(&later, 1) == *page;
+                assert!(ended, "the leaf's image ends the log");
+                assert_eq!(unindexed(&later.main, &later.log), None, "at rest");
+                let cut = |bytes: &mut [u8], high: u8| {
+                    let row = payload_of(bytes, 0);
+                    let types = "a rowid, a header's length and the types of kind, key and version";
+                    assert_eq!(i64::from(bytes[row - 1]), leaf[0], "{types}");
+                    assert_eq!(bytes[row + 1..row + 4], [1, 44, 2], "{types}");
+                    let version = row + usize::from(bytes[row]) + 1 + 16;
+                    assert_eq!(bytes[version], high, "the version's first byte");
+                    let wide = bytes[row - 3] > 0x7f && bytes[row - 2] < 0x80;
+                    assert!(wide, "a size of two bytes");
+                    let front = u8::try_from(version + 1 - row).expect("a size of one byte");
+                    bytes[row - 3..row - 1].copy_from_slice(&[0x80, front]);
+                };
+                let mut main = later.main.clone();
+                cut(&mut main[start_of(*page)..], 0);
+                let read = counts(&main, &later.log);
+                let found = (read.ahead, read.odd, read.unread);
+                assert_eq!(found, (0, 0, 1), "the main file's row, 255 cut: {read:?}");
+                assert_eq!(unindexed(&main, &later.log), None, "the main file's row");
+                let mut laid = later.clone();
+                cut(&mut laid.log[frame(1) + 24..], 1);
+                laid.seal(1, 0);
+                let read = counts(&later.main, &laid.log);
+                let found = (read.found + 1, read.ahead, read.unread);
+                assert_eq!(found, (leaf.len(), 0, 0), "the log's row: {read:?}");
+                assert_eq!(unindexed(&later.main, &laid.log), None, "the log's row");
+            }
+
+            fn two_above(name: &str) -> (Vec<u8>, Files, Tree) {
+                let clock = rising();
+                let (dir, main, tree) = seed(name, &clock);
+                let small = same(tree.leaves[1].1[0]);
+                life(&dir, &clock, |store| commit(store, [small]));
+                fold(&dir, &clock);
+                let later = life(&dir, &clock, |store| commit(store, [small]));
+                remove(&dir);
+                assert_eq!(unindexed(&main, &later.log), ROWS, "a judged row");
+                (main, later, tree)
+            }
+
+            #[test]
+            fn r6_a_count_of_cells_past_the_pointers_and_two_equal_separators_are_silence() {
+                let (main, later, tree) = two_above("rows-count");
+                let (leaf, fits) = (start_of(tree.leaves[1].0), (PAGE - 8) / 2);
+                for (count, told) in [(fits, ROWS), (fits + 1, None)] {
+                    let mut full = main.clone();
+                    let cells = u16::try_from(count).expect("a count of cells");
+                    full[leaf + 3..leaf + 5].copy_from_slice(&cells.to_be_bytes());
+                    full[leaf + 8..leaf + PAGE].copy_from_slice(&[0x0f, 0].repeat(fits));
+                    let place = "cells of the rowid 0 that each read and are no row";
+                    assert_eq!(unindexed(&full, &later.log), told, "{count} {place}");
+                }
+                let root = start_of(tree.interior[0]);
+                let key = |n: usize| {
+                    let cell = [main[root + 12 + 2 * n], main[root + 13 + 2 * n]];
+                    root + usize::from(u16::from_be_bytes(cell)) + 4
+                };
+                let ordered = main[key(0)] < main[key(1)] && main[key(1)] < 0x80;
+                assert!(ordered, "two separators of one byte");
+                let mut equal = main.clone();
+                equal[key(1)] = main[key(0)];
+                assert_eq!(unindexed(&equal, &later.log), None, "two equal separators");
+            }
+
+            #[test]
+            fn r5_page_2_can_be_the_edge() {
+                let (mut main, later, tree) = two_above("rows-second-page");
+                let (low, leaf) = (page_of(&later, 0), tree.leaves[1].0);
+                let named = frames(&later) == 2 && page_of(&later, 1) == leaf;
+                let above = named && 2 < low && low < leaf;
+                assert!(above, "a page above page 2, then the row's leaf");
+                write_page(&mut main, &later, 0);
+                let found = |log: &[u8]| {
+                    let read = counts(&main, log);
+                    let found = (read.ahead, read.odd, read.unjudged, read.unread);
+                    (found, unindexed(&main, log))
+                };
+                let place = "the lower page holds its image, and the row's leaf is the edge";
+                assert_eq!(found(&later.log), ((0, 1, 1, 0), None), "{place}");
+                let mut laid = later.clone();
+                laid.log.extend_from_within(frame(1)..frame(2));
+                laid.log[frame(2)..frame(2) + 4].copy_from_slice(&2_u32.to_be_bytes());
+                laid.seal(2, 1);
+                let other = main[start_of(2)..start_of(3)] != laid.log[frame(2) + 24..];
+                assert!(other, "page 2 holds no image of its own");
+                let place = "laid by hand: a frame that names page 2, which is the edge";
+                assert_eq!(found(&laid.log), ((0, 1, 0, 0), ROWS), "{place}");
+            }
+
+            #[test]
             fn the_answer_of_tail_stands_ahead_of_rows() {
                 let dir = closed_store("rows-tail");
                 let (_, mut files) =
