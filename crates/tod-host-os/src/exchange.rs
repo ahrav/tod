@@ -1,0 +1,74 @@
+use std::io;
+use std::path::Path;
+
+/// On Linux, `names` atomically exchanges the directory entries at `first` and `second`.
+///
+/// # Errors
+///
+/// `names` returns `InvalidInput` for a path that holds a NUL byte, the OS error of a failed `renameat2`, and
+/// `Unsupported` on every target other than Linux.
+#[cfg(target_os = "linux")]
+pub fn names(first: &Path, second: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let first = CString::new(first.as_os_str().as_bytes())?;
+    let second = CString::new(second.as_os_str().as_bytes())?;
+    // SAFETY: `first` and `second` own NUL-terminated strings that stay valid for reading throughout
+    // `libc::renameat2`, which treats both path pointers as read-only inputs.
+    let answer = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            first.as_ptr(),
+            libc::AT_FDCWD,
+            second.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    match answer {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn names(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    fn read(dir: &Path) -> (u64, Vec<String>) {
+        let inode = fs::symlink_metadata(dir).expect("the name reads").ino();
+        let entries = fs::read_dir(dir).expect("a listing");
+        let name = |entry: std::io::Result<fs::DirEntry>| entry.expect("an entry").file_name();
+        let names = entries.map(|entry| name(entry).into_string().expect("a UTF-8 name"));
+        (inode, names.collect())
+    }
+
+    #[test]
+    fn an_exchange_gives_each_name_the_others_directory_and_a_missing_name_changes_neither() {
+        let root = std::env::temp_dir().join(format!("tod-exchange-{}", std::process::id()));
+        fs::create_dir(&root).expect("a new scratch directory");
+        let [first, second, missing] = ["first", "second", "missing"].map(|name| root.join(name));
+        for (dir, file) in [(&first, "a"), (&second, "b")] {
+            fs::create_dir(dir).expect("a directory");
+            fs::write(dir.join(file), file).expect("a file");
+        }
+        let (a, b) = (read(&first), read(&second));
+        assert_ne!(a.0, b.0, "two directories");
+        super::names(&first, &second).expect("the exchange");
+        assert_eq!((read(&first), read(&second)), (b.clone(), a.clone()));
+        let refused = super::names(&first, &missing).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::NotFound));
+        let mut left = read(&root).1;
+        left.sort();
+        assert_eq!(left, ["first", "second"], "the names behind the refusal");
+        assert_eq!((read(&first), read(&second)), (b, a));
+        fs::remove_dir_all(&root).expect("the scratch directory is removed");
+    }
+}
