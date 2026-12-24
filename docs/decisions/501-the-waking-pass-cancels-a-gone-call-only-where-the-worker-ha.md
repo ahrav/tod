@@ -217,6 +217,11 @@ repeat is a delivery of a handled key.
   `reached` is empty and the claim stands behind no chunk. The wake reads `Started` and the wait `Open`, with no call of `last`.
 - W4, `a_stored_completion_ends_the_wake_s_judgment_with_no_call_of_last`: the fixture's own kernel takes the result in behind the
   claim. The wake makes no call of `last`, and the wait reads `Open`.
+- W5, `a_held_call_leaves_the_second_gone_call_to_its_repeat`: the task also makes a second call, on an instance of its own that
+  stands. The sandbox accepts nothing of that submit, so both jobs read `Gone` at the wake. The wake holds the first call's
+  cancel with one call of `last` and submits the second call again. The run begins with the first job `Gone` and the second
+  `Live`. A `serve_gone` that answers `false` behind a held cancel is an equal build only in a wake that serves no other gone
+  call. In this wake that build begins the run with both jobs `Gone`.
 
 No landed case changes. `stored_call_with_no_live_instance_of_its_limit_is_cancelled` of
 `crates/tod-kernel/tests/acceptance_p5_takeover.rs` holds the cancel of a clear worker's wake. No case pins how many asks a wake

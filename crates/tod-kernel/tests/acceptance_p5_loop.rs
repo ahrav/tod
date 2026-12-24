@@ -9869,6 +9869,42 @@ mod acceptance {
             }
 
             #[test]
+            fn a_held_call_leaves_the_second_gone_call_to_its_repeat() {
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("call");
+                let request = |byte| ToolRequest::new(vec![COMMAND_V1, byte]);
+                let held = fx.rig.kernel.run_tool(&lease, request(7)).unwrap();
+                fx.rig.ports.compute().reap(fx.rig.wait(held).deadline);
+                fx.at(1);
+                fx.rig.ports.clock().set(Timestamp::from_millis(START + 1));
+                let sandbox = fx.rig.ports.sandbox();
+                sandbox.fail_next_submit(PortErrorKind::OutcomeUnknown);
+                let repeated = fx.rig.kernel.run_tool(&lease, request(8)).unwrap();
+                assert!(held < repeated);
+                fx.at(lease.expires_at.as_millis() + 1 - START);
+                push(&fx, "seen", 30);
+                super::arrive(&fx, "answer", held);
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let read = waking_pass(&mut fx, &intake, held);
+                let submits = fx.rig.ports.sandbox().submitted();
+                let submits = submits.iter().filter(|s| s.correlation == repeated).count();
+                let puts = locked(&fx.blobs.puts).clone();
+                let text = puts.iter().rev().find_map(|put| {
+                    let text = String::from_utf8(put.clone()).ok()?;
+                    text.contains("\njob ").then_some(text)
+                });
+                let text = text.expect("a checkpoint");
+                let jobs: Vec<_> = text.lines().filter(|l| l.starts_with("job ")).collect();
+                let expected = [format!("job {held} Gone"), format!("job {repeated} Live")];
+                assert_eq!(
+                    (read, submits),
+                    ((PassKind::Started, WaitState::Open, 1), 2)
+                );
+                assert_eq!(jobs, expected);
+            }
+
+            #[test]
             fn a_wait_first_due_beside_its_unread_source_is_held_once_that_source_reads() {
                 let (mut fx, _) = counted();
                 handled(&mut fx, "seen");
