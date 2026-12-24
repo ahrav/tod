@@ -10846,6 +10846,27 @@ mod the_word_replace_spool_on_a_stopped_root {
     }
 
     #[test]
+    fn a_root_spelled_through_the_old_spool_finishes_the_retiring_rename() {
+        let case = Case::new("replace-through-old-spool");
+        drained(&case);
+        let data = data(&case);
+        let spool = data.join("spool");
+        let old = support::inode(&spool);
+        let extra = spool.join("extra");
+        fs::create_dir(&extra).expect("a directory in the old spool");
+        let (status, out, err) = said(&extra.join("../.."));
+        assert_eq!(status, Some(0), "{err}");
+        assert!(err.is_empty(), "{err}");
+        let ms = retired_at(&out);
+        let retired = data.join(format!("spool-retired-{ms}"));
+        assert_eq!(support::inode(&retired), old);
+        assert!(retired.join("extra").is_dir());
+        assert_ne!(support::inode(&spool), old);
+        assert!(!data.join(format!("spool-next-{ms}")).exists());
+        case.finish();
+    }
+
+    #[test]
     fn a_drained_spool_is_replaced_and_kept_and_the_next_start_serves_the_new_one() {
         let case = Case::new("replace-drained");
         drained(&case);
@@ -10898,15 +10919,6 @@ mod the_word_replace_spool_on_a_stopped_root {
         for name in ["spool-next-1", "spool-a b"] {
             fs::create_dir(data(&case).join(name)).expect("a left-over");
         }
-        let entries = fs::read_dir(data(&case)).expect("a listing");
-        let entries = entries.map(|entry| entry.expect("an entry").file_name());
-        let order: Vec<_> = entries
-            .filter(|name| name.to_string_lossy().starts_with("spool-"))
-            .collect();
-        assert!(
-            !order.is_sorted(),
-            "a directory order that the sort changes"
-        );
         let before = ahead(&case);
         let found = r"spool-a\x20b,spool-next-1";
         assert_eq!(said(&data(&case)), unread(3, BASE, found));
@@ -11142,6 +11154,29 @@ mod the_word_replace_spool_on_a_stopped_root {
         case.finish();
     }
 
+    fn deny_root_reads(root: &Path) -> std::io::Result<()> {
+        fs::set_permissions(root, Permissions::from_mode(0o300))?;
+        if fs::File::open(root).is_ok() {
+            // Linux capability ABI v3 uses a [version, tid] header and two [effective, permitted, inheritable]
+            // records, one per 32-bit half of each capability mask.
+            unsafe extern "C" {
+                safe fn capget(header: &mut [u32; 2], data: &mut [[u32; 3]; 2]) -> i32;
+                safe fn capset(header: &[u32; 2], data: &[[u32; 3]; 2]) -> i32;
+            }
+            let mut header = [0x2008_0522, 0];
+            let mut data = [[0; 3]; 2];
+            if capget(&mut header, &mut data) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Tid zero selects this test thread. Clear CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH.
+            data[0][0] &= !((1 << 1) | (1 << 2));
+            if capset(&header, &data) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_root_that_does_not_open_behind_the_retiring_is_named_and_a_start_serves_the_new_spool() {
         let case = Case::new("replace-no-sync");
@@ -11155,12 +11190,13 @@ mod the_word_replace_spool_on_a_stopped_root {
         let mut error = None;
         let answer = replace(&data, opened, now, |first, second| {
             tod_host_os::exchange::names(first, second)?;
-            fs::set_permissions(&data, Permissions::from_mode(0o300))?;
+            deny_root_reads(&data)?;
             error = fs::File::open(&data).err();
             Ok(())
         });
         fs::set_permissions(&data, mode).expect("the root's mode again");
         let error = error.expect("a user that the mode binds");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         let text = "the new spool stands under its name, and the old one's retiring to";
         let text = format!("{text} {retired} did not end: {error} found=-");
         assert_eq!(answer, Err(text));
@@ -11178,13 +11214,14 @@ mod the_word_replace_spool_on_a_stopped_root {
         let before = support::listing(&data);
         let opened = support::service_root(&case, &StoreClock::at(START));
         let mode = fs::metadata(&data).expect("the root").permissions();
-        fs::set_permissions(&data, Permissions::from_mode(0o300)).expect("a mode");
+        deny_root_reads(&data).expect("the root's mode binds the test thread");
         let error = fs::read_dir(&data).err();
-        let answer = error.is_some().then(|| unexchanged(&data, opened));
+        let answer = unexchanged(&data, opened);
         fs::set_permissions(&data, mode).expect("the root's mode again");
         let error = error.expect("a user that the mode binds");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         let text = format!("the root did not list: {error}");
-        assert_eq!(answer, Some(Err(text)));
+        assert_eq!(answer, Err(text));
         assert_eq!(support::listing(&data), before);
         case.finish();
     }

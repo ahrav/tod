@@ -36,8 +36,9 @@ two paths. `serve` builds without the host adapter, so the file names nothing of
 adapter's function in. `<ms>` is the time in milliseconds. Ahead of step 1 it compares the root with the directory
 that the lease holds, and refuses where they differ or the root does not read.
 
-1. It lists the left-overs, the names under the root that open with `spool-`, each through `render::escape`,
-   sorted and joined by commas, or `-`. A retired spool is one of them. These names stand under the data directory.
+1. It lists the left-overs, the names under the root that open with `spool-`, sorted by their escaped spelling and
+   joined by commas, or `-`. It renders UTF-8 text with `render::escape` and each invalid byte as `\xhh` using
+   lowercase hex digits. A retired spool is one of the left-overs. These names stand under the data directory.
    The leftovers that `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` bounds at eight are
    entries of `var/tod`. Each text of steps 2 to 8 and the success line of step 9 end with ` found=<list>`.
 2. It takes the four handles out of their shared pointers and refuses where another owner shares one, since a
@@ -56,8 +57,9 @@ that the lease holds, and refuses where they differ or the root does not read.
    spool's last, and keeps the lease. A handle names its files by the path of its open, so every handle on the
    root's spool has to be closed at the exchange. The word closes its five, and the operator keeps each other
    program that opens the spool stopped. A new spool whose positions do not read is not put into service.
-7. It lists the new spool's directory, takes the lock of the directory `spool` and releases it, and compares the root
-   with the lease once more, as its last look at the file system ahead of the exchange. Then it judges the three. It
+7. It lists the new spool's directory, takes the lock of the directory `spool` and releases it, and compares the
+   canonical root path with the lease once more. The exchange, retiring rename and sync use that canonical path so
+   the exchange cannot invalidate a root argument that passes through the old spool. Then it judges the three. It
    refuses a root that is not the leased directory. It refuses unless the new spool's directory holds the main file
    and the lock file and nothing else, so it refuses an extra entry, as behind a close that left the engine's log,
    and a missing one. This check reads names alone. It refuses where the lock of `spool` was held, since that lock
@@ -99,11 +101,12 @@ or `-`.
 ## The exchange
 
 `tod_host_os::exchange` is a new module of the host adapter under its own `#[allow(unsafe_code)]`, as `cache` and
-`nowait` stand. Its one public function is `names`. On Linux it calls `libc::renameat2` with
-`libc::RENAME_EXCHANGE` in one `unsafe` block, and elsewhere it answers `Unsupported`. `libc` is the adapter's
-direct dependency already, and its version in `Cargo.lock` declares both items, so no dependency enters and no
-manifest changes. The C library must export `renameat2` for the binary to link: glibc does from 2.28 and musl from
-1.2.6. The checks of this change link glibc alone. The adapter's role, which
+`nowait` stand. Its one public function is `names`. On Linux it makes one `renameat2` call with
+`libc::RENAME_EXCHANGE`; on other operating systems it answers `Unsupported`. GNU and musl targets use
+`libc::renameat2` and require the C library to export that symbol: glibc does from 2.28 and musl from 1.2.6.
+On Rust's built-in Linux uClibc targets the `libc` crate exposes the syscall number but no wrapper, so the adapter
+calls `libc::syscall` with `libc::SYS_renameat2`. The exchange tests ran on glibc. The adapter passed a compile
+check on ARMv7 uClibc; neither uClibc nor musl was linked or run. The adapter's role, which
 `427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md` gives as its manifest's description, gains
 the exchange of two names. The one call is the reason for the module: two plain renames
 leave an instant with no entry `spool`, and a kill there leaves a root that no start opens. With the exchange a

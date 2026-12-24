@@ -1,5 +1,7 @@
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,7 +25,7 @@ const MOVED: &str = "the root does not read as the directory under the lease";
 /// After `replace` closes its own handles, it tries to lock `<root>/spool`. It immediately releases the lock on success
 /// and refuses the exchange if another open handle holds that lock.
 ///
-/// `replace` calls `exchange` at most once, on `<root>/spool` and `<root>/spool-next-<ms>`, where
+/// `replace` calls `exchange` at most once, on `spool` and `spool-next-<ms>` under the canonical path to `root`.
 /// `<ms>` is `now` in milliseconds. `exchange` must swap the two names, or return an error with both names unchanged.
 /// `replace` holds `opened.lease` until the retiring rename and the root's sync end.
 ///
@@ -118,16 +120,16 @@ fn exchanged(
     [next, retired]: [&str; 2],
     exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    let (spool, beside) = (root.join(SPOOL), root.join(next));
-    let files = names(&beside, "");
+    let files = names(&root.join(next), "");
     // If a writer bypasses `lease` and appends a delivery to `spool` between the spool lock's release and a
     // successful exchange, `replace` retires that delivery unread.
-    let free = lock(&spool).map(drop);
-    if !lease.stands(root) {
+    let free = lock(&root.join(SPOOL)).map(drop);
+    // Resolve `root` before the exchange because its path may traverse the spool being renamed.
+    let Some(root) = fs::canonicalize(root).ok().filter(|dir| lease.stands(dir)) else {
         return Err(format!(
             "no exchange; {MOVED}, and the replacement was made as {next}"
         ));
-    }
+    };
     let files = files
         .map_err(|error| format!("no exchange; the entries of {next} did not list: {error}"))?;
     let mut whole = [FILE_NAME, LOCK_FILE];
@@ -140,7 +142,8 @@ fn exchanged(
         Unlocked::Held => format!("{unused}: another open handle holds the spool"),
         Unlocked::Failed(kind) => format!("{unused}: the spool did not lock: {kind}"),
     })?;
-    exchange(&spool, &beside).map_err(|error| format!("{unused}: {error}"))?;
+    let beside = root.join(next);
+    exchange(&root.join(SPOOL), &beside).map_err(|error| format!("{unused}: {error}"))?;
     fs::rename(&beside, root.join(retired))
         .and_then(|()| File::open(root)?.sync_all())
         .map_err(|error| {
@@ -159,15 +162,36 @@ fn joined(names: &[String]) -> String {
 }
 
 fn names(dir: &Path, opening: &str) -> io::Result<Vec<String>> {
+    let entries = fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name()));
+    sorted_names(entries, opening)
+}
+
+fn sorted_names(
+    entries: impl Iterator<Item = io::Result<std::ffi::OsString>>,
+    opening: &str,
+) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(opening) {
-            names.push(escape(&name));
+    for entry in entries {
+        let name = entry?;
+        let bytes = name.as_bytes();
+        if bytes.starts_with(opening.as_bytes()) {
+            let escaped = match name.to_str() {
+                Some(text) => escape(text),
+                None => {
+                    let mut text = String::with_capacity(bytes.len());
+                    for chunk in bytes.utf8_chunks() {
+                        text.push_str(&escape(chunk.valid()));
+                        for byte in chunk.invalid() {
+                            let _ = write!(text, "\\x{byte:02x}");
+                        }
+                    }
+                    text
+                }
+            };
+            names.push(escaped);
         }
     }
-    names.sort();
+    names.sort_unstable();
     Ok(names)
 }
 
@@ -179,6 +203,23 @@ mod tests {
 
     use super::{FILE_NAME, LOCK_FILE, exchanged};
     use crate::stores::{Scratch, lock};
+
+    #[test]
+    fn leftover_names_sort_by_escaped_bytes_in_either_listing_order() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut entries: [&[u8]; 4] = [b"spool-\xff", b"spool-a", b"spool-\xfe", b"records"];
+        let expected = [r"spool-\xfe", r"spool-\xff", "spool-a"];
+        for _ in 0..2 {
+            let names = entries.map(|name| Ok(OsString::from_vec(name.to_vec())));
+            assert_eq!(
+                super::sorted_names(names.into_iter(), "spool-").unwrap(),
+                expected
+            );
+            entries.reverse();
+        }
+    }
 
     fn refused(root: &Path, leased: &Path) -> String {
         let lease = lock(leased).expect("the lease");
