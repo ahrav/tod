@@ -1,0 +1,185 @@
+# A pass's commit is judged against the lease that its slot's last grant minted
+Area: Simulation rig
+
+`473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md` gives `i6_c`, between a slot's pass marks, the
+commit's own first fence guard. The store has compared that guard with the stored token before the commit applied, and
+`i6_c` is not run on a commit with no guard. So a kernel whose worker dropped a guard, or fenced under another task's
+lease, failed no line of a listed case. This entry adds one rule, `pass_fence`, which judges the guards of a pass's
+commit against the lease that the pass runs under. No line of the kernel, the core or a store changes, and the entry
+adds no record to the catalog of issue 17.
+
+**The held lease.** The engine keeps one lease for a slot's worker, a task and a token, in `WorkerHistory.held`: none
+at first, and none again behind a hire. A grant is an applied commit of the slot between its pass marks after which a
+task stands `Running` with a lease holder under a token that the snapshot ahead of the commit does not store for that
+task. `engine::minted` reads it from the two snapshots around the commit, and its task and token take the place of the
+lease held before. It reads neither a worker's id nor the answer of the call, so a claim that applied and answered
+`Unavailable` is a grant. A pass is so judged against the lease it started under or against one that it minted.
+
+**The rule.** A task's row stands under a token where its `fencing_token` is that token. For each applied commit of a
+slot between its pass marks, the hook `after` hands `Run::judge` the slot and the commit's fence guards, `Call.fences`,
+in the field `Rules.pass`. Where an earlier snapshot stands and the oracle is on, `Run::judge` joins
+`slot::pass_fence`, a function of the held lease, the guards and the two snapshots. The commit is judged against the
+lease held ahead of it, and its own grant is taken behind the judgment. The held lease stands where the earlier
+snapshot stores its task under its token. Beside such a lease the rule counts one premise under `pass_fence` and judges
+two clauses. Beside none it judges nothing and counts nothing.
+
+- `fence.other`: every guard of the commit is the held lease, task and token. A failure stands at the key of the
+  guard's task.
+- `fence.owed`, at the key of the held task: a commit with no guard fails where one of three changes stands between the
+  snapshots. The earlier one stores the held task `Running` and the later one stores a different row of it under the
+  same token. The later one holds a wait of the held task under a correlation id that the earlier one lacks. Or the
+  later one stores `Dispatched` an operation of the held task that the earlier one stores `Intended`.
+
+The first change has two exceptions, since the kernel commits each with no guard by design. One is a settlement's
+wake, where the later row equals `slot::wakes` of the earlier one. The other is a read's fact, where the later row
+equals the earlier one but for `exposed`, `read_private` or both newly set, as `Kernel::read` puts it.
+
+**What was weighed.** A rule against the lease that the start mark names, `CurrentPass.lease`, was weighed; the grant's
+reading stays, because it does not rest on the role's own bookkeeping. The control refused a first form of the rule. It
+read a grant only where the task's holder was the slot's worker id, and it judged `fence.other` beside no held lease.
+It failed every line of the unchanged kernel, since a hired worker's kernel carries an id of its own.
+
+**The control.** The unchanged kernel is the control, and a rule that fails one line of it is a wrong rule. On the code
+of this change, with the oracle on, each of the two worker cases, `scenarios::waits::I6_WORKER` and `I6_PAGED`, passes
+at each of the seeds 0 to 65,535 at its own page. The first passes at each of the seeds 0 to 9,215 at pages of 1, 2 and
+8 too, each in a scratch copy whose one changed line is `PAGE`. That is 158,720 lines of 158,720, and each counts a
+premise of `pass_fence`, 6 at the least. Each of the 14 listed cases at each of the seeds 0 to 1,023, 14,336 lines,
+gives the line of the binary built at the base in every field but `premises=`.
+
+**The rows.** Each kernel was planted alone in a scratch copy of the tree of this change and entered no commit. The
+counts are failing lines of the seeds 0 to 1,023, and each failing line fails by the clause named.
+
+| Row | The planted kernel | Clause | `I6_WORKER` | `I6_PAGED` |
+|---|---|---|---|---|
+| n1 | a step that commits with no fence guard, in `plan_leased` | `fence.owed` | 1,024 | 1,024 |
+| n2 | a renewal with no fence guard, in `renew` | `fence.owed` | 334 | 334 |
+| n3 | a dispatch's mark with no fence guard, in `guarded`, whose version check stays | `fence.owed` | 1,024 | 1,024 |
+| n4 | a step under the fence of another task that the worker ran | `fence.other` | 741 | 753 |
+
+**The premise.** The rule does not run with the oracle off, and a witness counts with the oracle on and off alike, so
+`WITNESSES` gains no entry. The table `JUDGED` of `tests/tasks.rs` gains one tuple for each worker case. Each asks
+`pass_fence`, `i6_c` and `end_work` at every seed of 0 to 63, and its second list is empty. `commit_step` stands in
+neither list: it counts under a `CommitStep` mark alone, and a pass sends no verb's mark. A build that reads a grant by
+the worker's id holds no lease, so no line of a worker case fails under it and that table's test does.
+
+**The unit test.** `a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under` stands in
+`engine/tests/passes.rs`. In each of its seven rows a kernel of the test claims a task inside a marked pass, and the
+row's commit follows inside another. A bare commit goes through the slot's store with no guard. Each of the three rows
+that end in no failure also counts one premise.
+
+| The row's commit | It ends in | It is red |
+|---|---|---|
+| a renewal under that lease, 1 ms later | no failure | where a grant is read by the worker's id |
+| behind the claim of a second task, a renewal under the first lease | `fence.other` | without that clause, and where a later grant leaves the held lease |
+| bare, the held task's row with a later expiry | `fence.owed` | without the arm on the held row |
+| bare, a new wait of the held task | `fence.owed` | without the arm on a new wait |
+| bare, an `Intended` operation of the held task put `Dispatched` | `fence.owed` | without the arm on a dispatch's mark |
+| bare, the held task's row with `read_private` newly set | no failure | without the exception for a read's fact |
+| the settlement by timeout of an `Open` wait of the held task | no failure | without the exception for a wake |
+
+**The sentences this entry changes.** Each file named here keeps its bytes. In
+`473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`, under "The mark":
+
+> Between its marks the engine grants or faults each port call by the fault plan and judges each applied commit by the
+> state clauses, the step clauses and `woke`, under no verb's call rule, as it does for any slot with no verb in
+> flight. Two things are new for such a commit. The fence: it is judged with the task and the token of its own first
+> fence guard, `Call.fences`, so `i6_c` counts a premise.
+
+`i6_c` still reads the first guard. `pass_fence` now judges such a commit as well, over each of its guards and also where
+it has none. It is a rule of the pass marks and of no verb's mark, so it is a third thing that is new for such a commit.
+Under "Limits":
+
+> The case's premise of `i6_c` shows that a fenced commit applied, and no more. The store applies a guard only where its
+> token is the stored one, so the token comparison repeats a check that passed, and the plan cancels no task, which the
+> other arm needs. A pass's commit that carries no fence guard is not given to `i6_c`, so `i6_c` judges no commit whose
+> guard a worker dropped. The landed cases judge a verb's commit by the caller's own lease.
+
+Each sentence holds for `i6_c` still. The premise of `pass_fence` shows more: a commit applied beside a held lease that
+stands, and its guards were compared with that lease. A dropped guard fails by `fence.owed` within the limits below.
+Under "Limits" too:
+
+> The case judges the stored state at each change and the end conditions, and no count of passes or port calls for a
+> row.
+
+The two worker cases now also judge the guards of a pass's commit beside a held lease that stands. No rule counts
+the passes or the port calls of a planned row. Under "The rule on predicates" and under "Doc comments the comment check refused":
+
+> A predicate that `Run::judge` runs in the scope that stores the snapshot stands under the engine's core lock and reads
+> the snapshot alone; one that calls a method of the engine that takes the lock fails at its first run.
+
+> The doc of `Run::judge` keeps its base wording: `Run::judge` holds the engine's lock while each `Held` and each
+> `Sought` takes the new snapshot, and a predicate called there reads the snapshot alone.
+
+`465-a-settlement-wakes-its-wait-s-task-a-finish-stands-on-a-stat.md` states the same rule, under "The windows judged
+under the lock":
+
+> From here on a predicate that `Run::judge` runs reads the snapshot alone and calls no method of the engine.
+
+`Run::judge` takes the core lock once more for a commit of a pass, behind the scope that stores the snapshot, and
+`pass_fence` and `minted` run under it. `minted` reads the two snapshots alone, and `pass_fence` reads them with the
+held lease and the guards. Neither calls a method of the engine. `28-the-oracle-after-each-change.md` says of the lock
+and of the entry `evaluate`:
+
+> The engine evaluates into a scratch report outside its lock and merges it under the lock, so no predicate runs under
+> the lock.
+
+> All judging goes through one public entry, `engine::evaluate(report, ordinal, point)`, which the loop calls after
+> a change and at a judged probe, the verdict calls at the end, and which a case of the edited values calls with
+> values of its own.
+
+`pass_fence` runs under the lock, as the grounds of the open windows do since the entry of issue 465. `Run::judge` joins
+it to the tally of the change beside `woke`. A `Point` carries no held lease, so the case of the edited values judges no
+`pass_fence`.
+
+In `481-what-a-worker-owes-between-the-two-marks-of-a-pass-is-judged.md`, under "How a rule is judged", under
+"`take_in.late`" and under "Doc comments the comment check refused":
+
+> The engine reads the world at both marks with its lock released, and no predicate joins `Run::judge`.
+
+> A call of `Engine::scans` is the sign of a new worker, and the engine then drops its counts of unbound events.
+
+> The engine keeps for a slot whether its worker holds a run, which an end mark with `started` sets and any other with
+> `ended` clears, and a reference time, none at first. A call of `Engine::scans` drops both.
+
+> `Engine::scans`: `SlotContext::hire` calls it ahead of `Worker::new`, and the call drops the counts of unbound events,
+> the held run and the reference; the slot's slack and its unsure lease stay.
+
+The first still holds for the five rules of that entry; the rule of this one joins `Run::judge` at a pass's commit. The
+engine now keeps the held lease too, and a call of `Engine::scans` drops it with the other three. In
+`164-the-probe-s-checks-of-the-wait-cases-and-the-limits-of-their.md`:
+
+> At every seed `sim::i3::` counts a premise of `i3_c`, `end_waits`, the `commit_step` rule and `end_work`, and each
+> `sim::i6::` case counts one of `i6_c`, the `commit_step` rule and `end_work`.
+
+The two worker cases stand under `sim::i6::` and count one of `pass_fence`, `i6_c` and `end_work` at every seed of 0 to
+63, and none of the `commit_step` rule.
+
+**Limits.**
+
+- Nothing is judged beside no held lease: a pass ahead of the slot's first grant, and a pass whose held lease no longer
+  stands since a cancel, or a grant outside the slot's passes, raised the task's token.
+- The engine keeps one held lease for a slot, since the kernel's worker runs under one lease at a time. A worker that
+  claims a second task while its first run is live would fail `fence.other` at the first run's commits.
+- The rule runs with the oracle on alone.
+- A guard dropped beside a put that equals the stored row is unjudged. So a request with no guard passes: a kernel whose
+  `request_effect` commits without its fence line puts rows equal to the ones that its step stored. A commit with no
+  guard that puts an operation that no step stored is not judged by that put. A guard dropped from a commit whose one
+  change of the held row is a read's fact is judged by the arms on a new wait and on a dispatch's mark alone. A guard
+  dropped from a commit that only settles or cancels a stored wait of the held task is unjudged.
+- Trace entries, spend rows and notes stand outside `fence.owed`, and a start of a run with no guard is unjudged.
+- The rule reads the engine's last judged snapshot, which equals the store ahead of the commit only where every store
+  change went through a slot's wrapped port.
+- One claimant steps in the listed cases, so a pass under a lease that another worker took is not exercised.
+- The role's peer asks no read, so the unit test alone holds the exception for a read's fact. An outside measurement of
+  23 December 2026 on a scratch form of the rule, whose peer reads the scope row above its task, failed lines of the
+  first case without the exception and none with it.
+- That no correct kernel fails the rule is a reading and the control above.
+
+**What waits.** No rule of the landed rig changes, and the terms and the ceiling of the pass credit stay. The other rows
+of the rig's round have no line here and no ticket.
+
+**Doc comments.** The comment check refused three wordings of each of two, so each is left out. `slot::pass_fence` would
+have named its premise and its two clauses, and `slot::owes_guard` its three arms and its two exceptions; the paragraph
+"The rule" states both. The doc of `Rules` names the rule. The comment of `report::Oracle` keeps its text, and the
+sentence that it would have gained stands here: `pass_fence` is one of the call rules that the switch turns off. The
+crate doc in `lib.rs` counts three call rules in `slot` and keeps its text, since `lib.rs` is no file of this change.

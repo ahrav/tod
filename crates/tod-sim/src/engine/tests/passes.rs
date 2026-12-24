@@ -1194,3 +1194,115 @@ fn take_in_at_the_last_timestamp_requires_a_full_second_to_have_elapsed() {
         ends(&report, &elapsed, rule, &[(witness::TAKE_IN_OWED, owed)]);
     }
 }
+
+#[test]
+fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{OperationState, Wait};
+
+    use crate::roles::fixture::send_request;
+    use Act::{BehindAClaim, Expiry, NewWait, PrivateRead, Renew, Sent, Settle};
+    #[derive(Debug, Clone, Copy)]
+    enum Act {
+        Renew,
+        BehindAClaim,
+        Expiry,
+        NewWait,
+        Sent,
+        PrivateRead,
+        Settle,
+    }
+    const OWED: Option<&str> = Some("fence.owed");
+    let rows = [
+        (Renew, None, "red where a grant is read by the worker's id"),
+        (
+            BehindAClaim,
+            Some("fence.other"),
+            "red without `fence.other`, and where a later grant leaves the held lease",
+        ),
+        (Expiry, OWED, "red without the arm on the held row"),
+        (NewWait, OWED, "red without the arm on a new wait"),
+        (Sent, OWED, "red without the arm on a dispatch's mark"),
+        (
+            PrivateRead,
+            None,
+            "red without the exception for a read's fact",
+        ),
+        (Settle, None, "red without the exception for a wake"),
+    ];
+    for row @ (act, rule, _) in rows {
+        let report = judged(move |stage| {
+            let claimed = || {
+                let mut lease = None;
+                stage.pass(None, &[], |_| lease = Some(stage.claim().1));
+                lease.expect("a lease")
+            };
+            let bare = |record: Record| {
+                let held = stage.ctx.world().stored(&record.key());
+                let expect = held.map_or(Expect::Absent, |held| Expect::Version(held.version()));
+                let put = Transaction::new().put(record, expect);
+                stage.pass(None, &[], |_| {
+                    stage.ctx.store().commit(put).expect("the commit applies");
+                });
+            };
+            let lease = claimed();
+            let renew = || {
+                stage.tick(1);
+                stage.pass(None, &[], |kernel| {
+                    kernel.renew(&lease).expect("a renewal");
+                });
+            };
+            let mut task = stage.run.world.task(lease.task).expect("the held task");
+            let mut request = wait_request(stage.ctx);
+            match act {
+                Renew => renew(),
+                BehindAClaim => {
+                    stage.ctx.world().push(0, arrival("k1"));
+                    assert_ne!(claimed().task, lease.task);
+                    renew();
+                }
+                Expiry => {
+                    task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
+                    bare(Record::Task(task));
+                }
+                NewWait => {
+                    let wait = Wait::new(
+                        request.correlation_id,
+                        task.id,
+                        request.trigger,
+                        request.deadline,
+                        request.cancel_rule,
+                        task.scope,
+                        task.compartment,
+                        stage.run.world.store_time(),
+                    );
+                    bare(Record::Wait(wait));
+                }
+                Sent => {
+                    let intent = stage.kernel.request_effect(&lease, send_request());
+                    intent.expect("an intent");
+                    let mut held = stage.run.world.task_operations(lease.task);
+                    let mut sent = held.pop().expect("the stored intent");
+                    sent.state = OperationState::Dispatched;
+                    bare(Record::Operation(sent));
+                }
+                PrivateRead => {
+                    task.read_private = true;
+                    bare(Record::Task(task));
+                }
+                Settle => {
+                    request.correlation_id = plan_waits::correlation(0, 0);
+                    request.deadline = after(stage.run.world.store_time(), 1);
+                    let wait = stage.kernel.register_wait(&lease, request);
+                    wait.expect("an open wait");
+                    stage.tick(1);
+                    stage.pass(None, &[], |_| stage.wake(0));
+                }
+            }
+        });
+        ends(&report, &row, rule, &[]);
+        if rule.is_none() {
+            assert_eq!(report.premises.get("pass_fence"), Some(&1), "{row:?}");
+        }
+    }
+}

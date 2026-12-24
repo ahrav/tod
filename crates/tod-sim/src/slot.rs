@@ -907,6 +907,51 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
     tally
 }
 
+pub fn pass_fence(
+    held: Option<Leased>,
+    guards: &[Leased],
+    before: &Snapshot,
+    after: &Snapshot,
+) -> Tally {
+    const NAME: &str = "pass_fence";
+    let stands = |held: &Leased| before.task(held.0).map(|row| row.fencing_token) == Some(held.1);
+    let Some(lease) = held.filter(stands) else {
+        return rule(NAME, false);
+    };
+    let mut tally = rule(NAME, true);
+    for (task, _) in guards.iter().filter(|guard| **guard != lease) {
+        fail(&mut tally, NAME, "fence.other", Key::Task(*task));
+    }
+    if guards.is_empty() && owes_guard(lease.0, before, after) {
+        fail(&mut tally, NAME, "fence.owed", Key::Task(lease.0));
+    }
+    tally
+}
+
+fn owes_guard(task: TaskId, before: &Snapshot, after: &Snapshot) -> bool {
+    let rows = before.task(task).zip(after.task(task));
+    let row_owes = rows.is_some_and(|(held, later)| {
+        let mut read = held.clone();
+        read.exposed |= later.exposed;
+        read.read_private |= later.read_private;
+        let same_or_excused = *later == read || *later == wakes(held);
+        held.state == TaskState::Running
+            && later.fencing_token == held.fencing_token
+            && !same_or_excused
+    });
+    let mut waits = after.waits().filter(|wait| wait.task == task);
+    let mut sends = after
+        .operations()
+        .filter(|sent| sent.task == task && sent.state == OperationState::Dispatched);
+    let intended = |id| {
+        let row = before.operation(id);
+        row.is_some_and(|row| row.state == OperationState::Intended)
+    };
+    row_owes
+        || waits.any(|wait| before.wait(wait.correlation_id).is_none())
+        || sends.any(|sent| intended(sent.id))
+}
+
 pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
     const NAME: &str = "finished";
     let mut tally = rule(NAME, true);
