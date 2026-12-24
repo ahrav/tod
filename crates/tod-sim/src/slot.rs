@@ -17,7 +17,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, Worker, WorkerPass};
 
-use crate::ports::{Engine, Found, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, Leased, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -215,20 +215,31 @@ impl SlotContext {
         self.hired = Worker::new(self.ports(), Arc::new(runner), vec![source], limits).ok();
     }
 
-    pub(crate) fn pass(&mut self) -> Option<WorkerPass> {
+    pub(crate) fn pass(&mut self, lease: Option<Leased>, kept: &[Leased]) -> Option<WorkerPass> {
         let mut worker = self.hired.take()?;
-        let pass = self.marked(|| worker.pass());
+        let pass = self.marked(lease, kept, || worker.pass());
         self.hired = Some(worker);
         Some(pass)
     }
 
-    pub(crate) fn marked(&self, run: impl FnOnce() -> WorkerPass) -> WorkerPass {
+    pub(crate) fn marked(
+        &self,
+        lease: Option<Leased>,
+        kept: &[Leased],
+        run: impl FnOnce() -> WorkerPass,
+    ) -> WorkerPass {
         let engine = &self.shared.engine;
-        engine.pass(self.slot, PassMark::Start);
+        engine.pass(self.slot, PassMark::Start { lease, kept });
         let pass = run();
         let started = pass.did == PassKind::Started;
         let slack = is_slack(&pass.did);
-        engine.pass(self.slot, PassMark::End { started, slack });
+        let mark = PassMark::End {
+            started,
+            slack,
+            renewed: pass.renewed,
+            ended: matches!(pass.did, PassKind::Ended(_)),
+        };
+        engine.pass(self.slot, mark);
         pass
     }
 

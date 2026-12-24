@@ -307,9 +307,22 @@ impl Kernel {
         Ok(same.map(Arrival::payload))
     }
 
+    /// On an `intake.last` error, `last_position` timestamps the failure and fetches the source cursor version for
+    /// `store_failure`. Once `store_failure` succeeds, `last_position` returns `SourceUnreadable`.
+    pub(crate) fn last_position(&self, source: &SourceId) -> Result<Position, KernelError> {
+        self.ports.intake.last(source).or_else(|reason| {
+            let failure = IntakeFailure::new(self.now()?, reason);
+            let key = Key::SourceCursor(source.clone());
+            let (_, seen) = self.fetch::<SourceCursor>(key)?;
+            self.attempt(|| self.store_failure(source, &failure, seen))?;
+            Err(KernelError::SourceUnreadable)
+        })
+    }
+
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
     /// no second time. A cursor keeps its evidence when its good check or stored failure is newer than
-    /// `failure`, or as old while the cursor's version has moved past `seen`, the version read after the read.
+    /// `failure`, or has the same timestamp and the cursor version differs from `seen`, the version fetched after `read`
+    /// or `last` failed.
     fn store_failure(
         &self,
         source: &SourceId,
@@ -338,7 +351,7 @@ impl Kernel {
     /// Judged inside the call from the stored cursor, the source's pending events and the store's clock, with
     /// no commit, so every kernel handle reads one answer. The clock is read before and after the source's
     /// pending summary, and the cursor again after both; a changed staleness verdict or cursor version starts
-    /// the reads over, and after `ATTEMPTS` such starts the call returns `Contended`. A failed read counts as a
+    /// the reads over, and after `ATTEMPTS` such starts the call returns `Contended`. A failed `read` or `last` counts as a
     /// sign of life beside a good check: an outage reads `Unreadable` while failed reads keep arriving within
     /// `stale_after_ms` of each other, and `Stale` once the newest attempt is older.
     pub fn intake_health(&self, source: &SourceId) -> Result<IntakeHealth, KernelError> {

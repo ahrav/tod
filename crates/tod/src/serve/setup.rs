@@ -396,6 +396,27 @@ fn open(
     judge(layout.data(), layout.user(), store_clock, lease, fns)
 }
 
+/// `every_main_file` includes the spool's main file when its directory exists, after the compartment and record files.
+pub fn every_main_file(data: &Path) -> io::Result<Vec<PathBuf>> {
+    let data = stores::resolve(data)?;
+    let mut mains = stores::main_files(&data)?;
+    let spool = data.join(SPOOL);
+    match fs::symlink_metadata(&spool) {
+        Ok(found) if found.is_dir() => mains.push(spool.join(tod_intake_spool::FILE_NAME)),
+        Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(mains)
+}
+
+pub fn reason(main: &Path) -> Reason {
+    match main.ends_with(tod_intake_spool::FILE_NAME) {
+        true => Reason::Spool,
+        false => Reason::Stores,
+    }
+}
+
 pub fn judge(
     data: &Path,
     uid: u32,
@@ -412,7 +433,7 @@ pub fn judge(
         (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
-        (spool_main.clone(), false, Reason::Spool),
+        (spool_main, false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
@@ -438,19 +459,16 @@ pub fn judge(
         return Err(Refusal::new(Reason::Spool, index.display(), stated(found)));
     }
     listed(&data.join(BLOBS), uid)?;
-    let mut mains = stores::main_files(data).map_err(refused(Reason::Stores, data.display()))?;
-    mains.push(spool_main.clone());
+    let mains = every_main_file(data).map_err(refused(Reason::Stores, data.display()))?;
     fns.drop_logs(&mains).map_err(|error| match &error {
         stores::Error::Held(main) | stores::Error::Log(main, _) => {
-            let reason = if *main == spool_main {
-                Reason::Spool
-            } else {
-                Reason::Stores
-            };
-            Refusal::new(reason, main.display(), &error)
+            Refusal::new(reason(main), main.display(), &error)
         }
         _ => Refusal::new(Reason::Stores, data.display(), &error),
     })?;
+    if let Some((main, found)) = fns.read_pairs(&mains) {
+        return Err(Refusal::new(reason(main), main.display(), found));
+    }
     let opened = stores::open_on(data, store_clock.clone())
         .map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {

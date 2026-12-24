@@ -1,16 +1,22 @@
+use std::collections::BTreeMap;
+
 use tod_core::ports::record_store::{
     DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, Task, TaskState, Timestamp, Wait,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskState,
+    Timestamp, Wait,
 };
 use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
-use super::{READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
+use super::{NOTED_WAITS, READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
 use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
-use KernelError::{Contended, NotCorrelated, NotFound, PayloadMissing, Unavailable, WrongTask};
+use KernelError::{
+    Contended, NotCorrelated, NotFound, PayloadMissing, SourceUnreadable, TooLarge, Unavailable,
+    WrongTask,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ahead {
@@ -32,12 +38,14 @@ impl Worker {
     /// `take_chunks` attempts one chunk per source paired with a `Some` slot. `Ok(true)` keeps the slot open for
     /// another chunk; every other result clears it. `take_chunks` adds each chunk's stored event count to
     /// `done.stored` and returns the total count of stored events and duplicates across attempted chunks.
-    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
+    pub(super) fn take_chunks(&mut self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
         let mut consumed = 0;
         for ((source, _), slot) in self.sources.iter().zip(open) {
             let Some(taking) = slot else { continue };
             let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
-            if taking.take(&self.kernel, source, &mut intake) != Ok(true) {
+            let taken = taking.take(&self.kernel, source, &mut intake);
+            keep_reached(&mut self.reached, source, &taken, &intake);
+            if taken != Ok(true) {
                 *slot = None;
             }
             done.stored += intake.stored.len();
@@ -60,7 +68,8 @@ impl Worker {
         while let Some((source, scan)) = self.sources.get_mut(at) {
             if ahead == Ahead::Intake && pages == 0 {
                 let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
-                let _ = self.kernel.intake_into(source, page.get(), &mut intake);
+                let taken = self.kernel.intake_into(source, page.get(), &mut intake);
+                keep_reached(&mut self.reached, source, &taken, &intake);
                 done.stored += intake.stored.len();
             }
             let store = &self.kernel.ports.record_store;
@@ -117,6 +126,8 @@ impl Worker {
         std::mem::take(&mut self.lost)
     }
 
+    /// `walk_open_calls` cancels a gone call's wait through `cancel_parked`, which leaves the wait `Open` when its store
+    /// clock reading is at or past the wait's deadline.
     fn walk_open_calls(
         &mut self,
         deferred: &[Event],
@@ -156,6 +167,10 @@ impl Worker {
         Ok(())
     }
 
+    /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
+    /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
+    /// `Err`, `settle_due_page` skips timeout settlement for that call. See
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`.
     fn settle_due_page(
         &mut self,
         deferred: &[Event],
@@ -166,6 +181,7 @@ impl Worker {
         let index = DueIndex::OpenWaitDeadline;
         let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
+        let mut asked = None;
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
@@ -189,8 +205,12 @@ impl Worker {
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
                         );
-                        if unmatched && !skip {
-                            let _ = settle(&self.kernel, id, Settlement::Timeout, done);
+                        if unmatched
+                            && !skip
+                            && self.reached_note(id, &mut asked)
+                            && settle(&self.kernel, id, Settlement::Timeout, done).is_ok()
+                        {
+                            self.noted.remove(&id);
                         }
                     }
                     _ => {}
@@ -203,6 +223,60 @@ impl Worker {
             self.completion_after = None;
         }
         Ok(())
+    }
+
+    /// The first `reached_note` call with `None` in `asked` fills `asked` from `last_positions`. With `Err` in `asked`,
+    /// `reached_note` returns `false` and leaves `noted` unchanged. Given `Ok` in `asked`, `reached_note` returns `true`
+    /// exactly when `reached[source] >= note[source]` for every source in both maps. Before comparing positions,
+    /// `reached_note` adds to the note of `id` each source of `lasts` that the note lacks.
+    fn reached_note(&mut self, id: CorrelationId, asked: &mut Option<Lasts>) -> bool {
+        let Ok(lasts) = asked.get_or_insert_with(|| self.last_positions()) else {
+            return false;
+        };
+        if self.noted.len() == NOTED_WAITS && !self.noted.contains_key(&id) {
+            self.noted.clear();
+        }
+        let note = self.noted.entry(id).or_default();
+        if note.len() < self.sources.len() {
+            for (source, last) in lasts {
+                if !note.contains_key(source) {
+                    note.insert(source.clone(), *last);
+                }
+            }
+        }
+        note.iter()
+            .all(|(source, last)| self.reached.get(source).is_none_or(|at| at >= last))
+    }
+
+    /// `last_positions` queries every key in `reached` even if a query fails. It returns the first error in `SourceId`
+    /// order.
+    fn last_positions(&self) -> Lasts {
+        let mut lasts = Ok(BTreeMap::new());
+        for source in self.reached.keys() {
+            let answer = self.kernel.last_position(source);
+            lasts = lasts.and_then(|mut lasts: BTreeMap<_, _>| {
+                lasts.insert(source.clone(), answer?);
+                Ok(lasts)
+            });
+        }
+        lasts
+    }
+}
+
+type Lasts = Result<BTreeMap<SourceId, Position>, KernelError>;
+
+fn keep_reached<T>(
+    reached: &mut BTreeMap<SourceId, Position>,
+    source: &SourceId,
+    taken: &Result<T, KernelError>,
+    intake: &IntakeOutcome,
+) {
+    if matches!(taken, Err(SourceUnreadable | TooLarge)) {
+        reached.remove(source);
+    } else if let Some(position) = reached.get_mut(source) {
+        *position = intake.position;
+    } else {
+        reached.insert(source.clone(), intake.position);
     }
 }
 
@@ -331,4 +405,48 @@ fn retire(kernel: &Kernel, event: EventId) -> Result<bool, KernelError> {
             .check(key, Expect::Version(task_version));
         Ok(Plan::Commit(commit, true))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tod_core::ports::record_store::PageLimit;
+    use tod_core::ports::runner::InMemoryRunner;
+    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::records::{CorrelationId, Position, SourceId, Timestamp};
+
+    use crate::worker::{RunLimits, Worker};
+
+    #[test]
+    fn a_new_wait_at_4_096_notes_drops_every_note() {
+        let source = SourceId::new("noted").expect("a valid source");
+        let ports = InMemoryPorts::new(0).ports();
+        let runner = Arc::new(InMemoryRunner::default());
+        let limits = RunLimits::new(1, 1, PageLimit::MAX);
+        let sources = vec![source.clone()];
+        let mut worker = Worker::new(ports, runner, sources, limits).expect("a worker");
+        worker.reached.insert(source.clone(), Position::START);
+        let last = Position::new(1).expect("a position");
+        let mut asked = Some(Ok(BTreeMap::from([(source, last)])));
+        let id = |nth: usize| {
+            CorrelationId::mint(Timestamp::from_millis(1), nth as u128).expect("an id")
+        };
+        let mut held = |nth: usize| {
+            let reached = worker.reached_note(id(nth), &mut asked);
+            assert!(!reached, "wait {nth} is held");
+            worker.noted.len()
+        };
+        for nth in 0..4_096 {
+            assert_eq!(
+                held(nth),
+                nth + 1,
+                "each new wait below the bound adds a note"
+            );
+        }
+        assert_eq!(held(0), 4_096, "a noted wait at the bound keeps every note");
+        assert_eq!(held(4_096), 1, "a new wait at the bound drops every note");
+        assert!(worker.noted.contains_key(&id(4_096)), "and is noted alone");
+    }
 }

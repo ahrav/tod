@@ -219,10 +219,14 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
             .map_err(Unopened::Refused);
     }
     let fns = HostFns::system();
-    let mains = stores::main_files(root)
+    let mains = tod::serve::setup::every_main_file(root)
         .map_err(|error| Unopened::Failed(Some(stores::Error::Root(error.kind()))))?;
     fns.drop_logs(&mains)
         .map_err(|error| Unopened::Failed(Some(error)))?;
+    if let Some((main, found)) = fns.read_pairs(&mains) {
+        let refusal = Refusal::new(tod::serve::setup::reason(main), main.display(), found);
+        return Err(Unopened::Refused(refusal));
+    }
     let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
     Ok(Leased::Stores(Box::new(stores), lease))
 }
