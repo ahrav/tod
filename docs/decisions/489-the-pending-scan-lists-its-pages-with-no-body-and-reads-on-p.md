@@ -76,7 +76,11 @@ worker's live lease.
      with a runner that refuses every submit beside 4,000 goals, a claiming pass made 4,079 calls where the base makes 143,
      and no task came to stand at the restart bound inside 323 s where the base brings all 4,000 there in 247 s. The loop took
      one idle wait and then none for 293 s, so a stop that it reads at an idle wait did not return inside 15 s, where the base
-     returns in 124 ms. "The limits" hold the rule's own price.
+     returns in 124 ms. An outside measurement of 24 December read the code that holds the rule. The rule brings every refused
+     task to the restart bound in the base's time, and a claiming pass beside run-out leases back to the base's cost. It does
+     not bring back the loop's idle waits in that state: beside 4,000 refused tasks the loop takes 0 to 2 idle passes in each
+     30 s and beside 6,000 none for 240 s, so a stop laid there is still read late. "The limits" hold the rows, the rule's
+     own price and that stop.
    - *What reads on as before*: a task whose lease still runs at the pass's reading, one whose lease stands exactly at its
      expiry, one that rests at the bound, a `Waiting` one, and one with half a lease, which `claim` refuses. A later round's
      take judges by the same reading as the first, so a lease that runs out inside a pass ends a read-on from the next pass
@@ -158,10 +162,57 @@ times that were read of all three. `take_in` reads on past such pages, as item 4
 
 **Tasks whose leases still run do not end the read-on.** Behind a runner that refuses every submit each wake leaves its task
 under this worker's lease for one term, and a claiming pass reads the rows of those tasks up to the first page with a task
-to claim. An outside measurement of 23 December read this price of the rule of item 4 on a scratch form of it over this
-draft's production code: beside 4,000 such tasks a claiming pass made 842 to 897 record store calls in the mean, where this
-ticket's base makes 143. All 4,000 came to the bound as on the base, with the last claim at 245 s, and the stop returned in
-145 ms. The rows on the code that holds the rule are owed by the outside seat.
+to claim. An outside measurement of 24 December read this price of the rule of item 4 on this head's production code over
+the default branch, through the service's entry: plain children, a release build, the store on a local volume, one run a row
+unless the row says more. *Head* is that code, and *base* is the default branch. The *phase* is the time in which the loop
+still claims refused tasks, up to the last claim. In each run every task came to stand at the restart bound.
+
+| Refused goals | What was read | Head | Base |
+|---|---|---|---|
+| 4,000, two runs | the last claim | 250 and 244 s | 245 and 246 s |
+| the same | record store calls of a claiming pass, in the mean | 552 to 615, and 904 to 922 | 143 |
+| the same | record store calls of the logged steps | 18.5 and 27.4 million | 4.67 and 4.68 million |
+| the same | idle passes in each 30 s of the phase | 0 to 2 | 88 to 95, once 32 and once 69 |
+| the same | seconds with no step in each 30 s of the phase | 6 to 9, and 3 to 4 | 10 to 12 |
+| the same | a new goal's first grant | 1,856 ms | 1,845 ms |
+| 6,000, four services side by side on the volume | the last claim | 265 s | 271 s |
+| the same | record store calls of the logged steps | 27.2 million | 7.1 million |
+| the same | idle passes | none for 240 s | 43 to 110 in each 30 s behind the first |
+| 8,000, six services side by side on the volume | the last claim | 398 s | 384 s |
+| the same | record store calls of the logged steps | 14.9 million | 10.3 million |
+| the same | idle passes inside the phase | none | none |
+
+The loop's pace sets which state holds: a lap of N such tasks needs 2N steps in 30 s. At 482 steps a second the base holds
+that up to about 7,200 tasks, and the head at 361 to 381 up to about 5,400 to 5,700. Between the two the base idles and the
+head does not, and past them neither does. With six services on the volume both fall to about 310 steps a second, and
+neither idles at 6,000. Where the head runs behind the leases its claiming pass is cheaper, 136 to 324 calls, since the
+first rows it meets have run out. A cold reading of a new goal's first grant beside 6,000 and 8,000 is an estimate and no
+row: about 9 s on the head and 11 s on the base beside 6,000, and 13 s on both beside 8,000.
+
+On a scratch form of the rule, read on 23 December beside 4,000 such tasks, the stop returned in 145 ms. That stop was
+laid behind the phase. The next paragraph holds the stops laid inside it.
+
+**A stop is not read while the loop claims with no idle step.** Read from the code: `run` of `crates/tod/src/serve/run.rs`
+returns for a stop only where its wait answers one, and it waits only behind an idle step that is not mid-way. On the
+default branch and on this head no host under `crates/tod/src` answers a stop from that wait. The binary holds no word for
+the service yet, by `216-the-service-s-entry-is-library-code-of-the-package-tod.md`, and it ends by its process's death. So
+no landed stop is delayed.
+
+The outside measurement of 24 December laid the measuring harness's own stop through the service's entry, on the head and
+the base of the rows above:
+
+| Refused goals | Where the stop was laid | Head: it returned in | Base: it returned in |
+|---|---|---|---|
+| 4,000 | 106 s into the phase | 13,590 ms | 561 ms |
+| 4,000 | at 221 s, near the phase's end | 851 ms | 224 ms |
+| 4,000 | behind the phase | 102 to 134 ms | 102 to 145 ms |
+| 6,000 | 106 s into the phase | not inside 90 s | 8,840 ms |
+| 6,000 | behind the phase | 102 ms | 840 ms |
+| 8,000 | 106 s into the phase | not inside 90 s | not inside 90 s |
+| 8,000 | behind the phase | 687 ms | 1,007 ms |
+
+Owed, with the lead as holder: the loop reads a stop at a step. It comes with the first ticket that gives the binary a stop
+which the loop reads. This ticket changes no line of the service.
 
 **Other starts end their two walks apart.** Under answer (c) of entry 472 the claim walk and the scan can end their laps in
 different passes, and the loop then steps 65 passes in a row with no wait. Which counts of standing tasks stand in that
@@ -545,5 +596,6 @@ The pull request's description holds the runs and the plants on that rule.
 Each of these is outside this entry: the count of 64 mid-way passes raised or dropped; a scan that passes an event of a
 held task with no read of its task; the host verb
 `pending_events` over `pending_of`; a doc comment on `pending_of` in the port; a case that reads the bytes of a worker's pass
-over the SQLite store; and a forwarding body of `pending_of` in the rig's wrapper of the record store. The bench measures
+over the SQLite store; and a forwarding body of `pending_of` in the rig's wrapper of the record store. So is a service loop
+that reads a stop at a step, which the lead holds: "The limits" state what a stop meets until then. The bench measures
 build no worker, so none of them reads a line of this form.
