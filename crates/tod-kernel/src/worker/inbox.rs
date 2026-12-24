@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use tod_core::ports::record_store::{
@@ -155,9 +155,9 @@ impl Worker {
             return Ok(());
         }
         let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
-        let mut asked = RefCell::new(None);
+        let mut asked = None;
         for id in kept_waits {
-            let reached = self.reached_note(id, asked.get_mut());
+            let reached = self.reached_note(id, &mut asked);
             if reached
                 && self.every_source_read()
                 && let Ok(row) = self.kernel.load::<Wait>(&Key::Wait(id))
@@ -183,17 +183,27 @@ impl Worker {
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
-            let keeps = Cell::new(false);
+            let is_kept = self.noted.get(&id).is_some_and(|note| note.by_walk);
+            let unread = Cell::new(None);
             let holds = |judged: &Wait| {
                 if seen(judged) {
                     return true;
                 }
-                keeps.set(judged.deadline > now && !self.is_clear(&mut asked.borrow_mut()));
-                keeps.get()
+                if judged.deadline <= now {
+                    return false;
+                }
+                if is_kept {
+                    return true;
+                }
+                let lasts = self.last_positions();
+                let clear = self.is_clear(&lasts);
+                unread.set((!clear).then_some(lasts));
+                !clear
             };
             serve(&self.kernel, &wait, holds, done);
-            if keeps.get() {
-                self.reached_note(id, asked.get_mut());
+            let mut asked = unread.take();
+            if asked.is_some() {
+                self.reached_note(id, &mut asked);
                 if let Some(note) = self.noted.get_mut(&id) {
                     note.by_walk = true;
                 }
@@ -293,8 +303,7 @@ impl Worker {
 
     /// `is_clear` returns `true` only when `reached` holds every source of the worker, each at or past the position that
     /// `last_positions` returned for it. An `Err` from `last_positions` makes `is_clear` return `false`.
-    fn is_clear(&self, asked: &mut Option<Lasts>) -> bool {
-        let lasts = asked.get_or_insert_with(|| self.last_positions());
+    fn is_clear(&self, lasts: &Lasts) -> bool {
         let reached = |lasts| has_reached(&self.reached, lasts);
         self.every_source_read() && lasts.as_ref().is_ok_and(reached)
     }

@@ -7505,15 +7505,17 @@ mod acceptance {
                 fn last(&self, source: &SourceId) -> Result<Position, PortError> {
                     self.lasts.fetch_add(1, Ordering::SeqCst);
                     let left = self.fail_lasts.load(Ordering::SeqCst);
-                    if left > 0 {
+                    let read = if left > 0 {
                         self.fail_lasts.store(left - 1, Ordering::SeqCst);
-                        if let Some(hook) = locked(&self.at_last).take() {
-                            hook();
-                        }
                         let kind = PortErrorKind::Unavailable;
-                        return Err(PortError::new(kind, "an armed last failure"));
+                        Err(PortError::new(kind, "an armed last failure"))
+                    } else {
+                        self.inner.last(source)
+                    };
+                    if let Some(hook) = locked(&self.at_last).take() {
+                        hook();
                     }
-                    self.inner.last(source)
+                    read
                 }
             }
 
@@ -8447,19 +8449,41 @@ mod acceptance {
                     let ended = [first, second].map(|job| fx.rig.wait(job).state);
                     read.push((ended, intake.lasts.load(Ordering::SeqCst)));
                 }
-                let open = ([WaitState::Open; 2], 1);
-                assert_eq!(read, [open, ([WaitState::Cancelled; 2], 2)], "two calls");
+                let open = ([WaitState::Open; 2], 2);
+                assert_eq!(read, [open, ([WaitState::Cancelled; 2], 3)], "two calls");
+            }
+
+            #[test]
+            fn an_answer_appended_behind_the_ask_for_another_row_is_waited_for() {
+                let (mut fx, intake, _, first) = lost_call(&[], 1);
+                let (_, second) = parked_call(&fx, "second");
+                fx.rig.ports.compute().reap(fx.rig.wait(second).deadline);
+                let (peer, source) = (fx.rig.ports.worker(), fx.rig.source.clone());
+                let done = arrival("answer").with_correlation_id(second);
+                let append = move || {
+                    peer.intake().push(&source, done);
+                };
+                *locked(&intake.at_last) = Some(Box::new(append));
+                let mut read = Vec::new();
+                for _ in 0..2 {
+                    fx.worker.take_in();
+                    read.push([first, second].map(|job| fx.rig.wait(job).state));
+                }
+                use WaitState::{Cancelled, Completed, Open};
+                assert_eq!(read, [[Cancelled, Open], [Cancelled, Completed]]);
             }
 
             #[test]
             fn a_kept_wait_keeps_the_positions_of_its_first_sight_across_a_period_of_the_walk() {
-                let (mut fx, _, _, job) = lost_call(&[], 40_000);
+                let (mut fx, intake, _, job) = lost_call(&[], 40_000);
                 push(&fx, "seen", 100);
                 assert_eq!(states(&mut fx, job, 1), [WaitState::Open]);
                 fx.at(fx.now() - START + 30_000);
                 push(&fx, "seen", 64);
                 let (state, [_, walks, ..]) = walking_pass(&mut fx, job);
-                assert_eq!((state, walks), (WaitState::Open, 2), "a second walk");
+                let read = (state, walks, intake.lasts.load(Ordering::SeqCst));
+                let what = "a second walk, whose row of the kept wait asks no `last`";
+                assert_eq!(read, (WaitState::Open, 2, 2), "{what}");
                 assert_eq!(states(&mut fx, job, 1), [WaitState::Cancelled]);
 
                 let (mut fx, intake, _, job) = lost_call(&[], 40_000);
