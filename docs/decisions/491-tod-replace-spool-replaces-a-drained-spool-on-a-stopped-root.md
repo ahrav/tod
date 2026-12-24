@@ -16,8 +16,9 @@ do not know the word, so the operator's endpoint refuses it.
 
 The word takes its lease and its judgment from `leased` in `crates/tod/src/main.rs`, which `main` calls with
 `Command::Status` over the word's root. So the word judges a service's data directory as `tod status` and a start
-do, and a root that the status refuses is refused here with the same text. Each refusal is one line on standard
-error behind `tod replace-spool: `, with `\r` and `\n` escaped, and standard output stays empty:
+do, and a root that the judgment refuses is refused here with the same text. A failure prints the cause that `leased`
+gives and no other clause of the status's arm. Each refusal is one line on standard error behind
+`tod replace-spool: `, with `\r` and `\n` escaped, and standard output stays empty:
 
 | State | Status | Line |
 |---|---|---|
@@ -57,10 +58,11 @@ adapter's function in. `<ms>` is the time in milliseconds.
 
 `tod_host_os::exchange::names` is a new module of the host adapter under its own `#[allow(unsafe_code)]`, as
 `cache` and `nowait` stand. On Linux it calls `libc::renameat2` with `libc::RENAME_EXCHANGE` in one `unsafe` block,
-and elsewhere it answers `Unsupported`. `libc` is the adapter's direct dependency already, so no dependency enters
-and no manifest changes. The one call is the reason for the module: two plain renames leave an instant with no
-entry `spool`, and a kill there leaves a root that no start opens. With the exchange a whole spool stands under the
-name at every instant, the old one or the new one.
+and elsewhere it answers `Unsupported`. `libc` is the adapter's direct dependency already, and its version in
+`Cargo.lock` declares both items for Linux with glibc and with musl, so no dependency enters and no manifest
+changes. The checks of this change link glibc alone. The one call is the reason for the module: two plain renames
+leave an instant with no entry `spool`, and a kill there leaves a root that no start opens. With the exchange a
+whole spool stands under the name at every instant, the old one or the new one.
 
 ## What stands under the root
 
@@ -95,10 +97,11 @@ takes a delivery in; the start's comparison admits it, since the new spool has a
   acknowledgement `acked` differs from `last` while the cursor stands at `last`
   (`417-the-health-document-counts-the-spool-s-unread-deliveries.md`, lines 90 to 92). The word refuses there until
   a start has made its first take-in, which acknowledges through the cursor; the line of step 3 names that take-in.
-- No case of the repository observes the root's sync, the hand-over of the adapter's function in `main`, a failed
-  listing, positions that do not read, a failure of step 8, a failed write of standard output, a refusal of the
-  library other than the one for its time, a file system that refuses the exchange, the answer off Linux, or a made
-  name at `spool-retired-<ms>` or with a comma. A power cut lies outside the specification's claims.
+- No case of the repository observes the root's sync, the hand-over of the adapter's function and of the time in
+  `main`, a failed listing, positions that do not read, a failure of step 8, a failed write of standard output, a
+  refusal of the library other than the one for its time, a file system that refuses the exchange, the answer off
+  Linux, a word on a range that reads `low` or `ended`, an escaped name or line end, or a made name at
+  `spool-retired-<ms>` or with a comma. A power cut lies outside the specification's claims.
 - These wait, each for a ticket or a round of its own: the replacement inside a running service; an alert of the
   status and a word of the health document at the range's end; a word or a rule that removes a retired spool or an
   unused replacement; the runbook's lines.

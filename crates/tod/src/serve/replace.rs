@@ -37,8 +37,8 @@ pub fn replace(
     }
     let ms = now.as_millis();
     let (next, retired) = (format!("spool-next-{ms}"), format!("spool-retired-{ms}"));
-    let (live, unused) = (root.join(SPOOL), root.join(&next));
-    let made = opened.spool.replacement(&unused, now).map_err(|error| {
+    let (spool, beside) = (root.join(SPOOL), root.join(&next));
+    let made = opened.spool.replacement(&beside, now).map_err(|error| {
         refused(format!(
             "the library made no replacement at {next}: {error}"
         ))
@@ -49,21 +49,15 @@ pub fn replace(
             "the replacement stands unused at {next}: its positions did not read"
         )));
     };
-    let Opened {
-        records,
-        blobs,
-        spool,
-        sink,
-        lease: _lease,
-        ..
-    } = opened;
-    drop((made, records, blobs, spool, sink));
-    exchange(&live, &unused).map_err(|error| {
+    // The exchange moves the paths these handles opened, so each handle closes first; `opened.lease` stays held.
+    drop((made, opened.records, opened.blobs));
+    drop((opened.spool, opened.sink));
+    exchange(&spool, &beside).map_err(|error| {
         refused(format!(
             "no exchange; the replacement stands unused at {next}: {error}"
         ))
     })?;
-    fs::rename(&unused, root.join(&retired))
+    fs::rename(&beside, root.join(&retired))
         .and_then(|()| File::open(root)?.sync_all())
         .map_err(|error| {
             refused(format!(

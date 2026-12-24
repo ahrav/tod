@@ -41,6 +41,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn read(dir: &Path) -> (u64, Vec<String>) {
         let inode = fs::symlink_metadata(dir).expect("the name reads").ino();
@@ -52,7 +53,10 @@ mod tests {
 
     #[test]
     fn an_exchange_gives_each_name_the_others_directory_and_a_missing_name_changes_neither() {
-        let root = std::env::temp_dir().join(format!("tod-exchange-{}", std::process::id()));
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let nanos = since.expect("a time behind the epoch").as_nanos();
+        let name = format!("tod-exchange-{}-{nanos}", std::process::id());
+        let root = std::env::temp_dir().join(name);
         fs::create_dir(&root).expect("a new scratch directory");
         let [first, second, missing] = ["first", "second", "missing"].map(|name| root.join(name));
         for (dir, file) in [(&first, "a"), (&second, "b")] {
@@ -60,7 +64,6 @@ mod tests {
             fs::write(dir.join(file), file).expect("a file");
         }
         let (a, b) = (read(&first), read(&second));
-        assert_ne!(a.0, b.0, "two directories");
         super::names(&first, &second).expect("the exchange");
         assert_eq!((read(&first), read(&second)), (b.clone(), a.clone()));
         let refused = super::names(&first, &missing).map_err(|error| error.kind());

@@ -10790,14 +10790,10 @@ mod the_word_replace_spool_on_a_stopped_root {
         (listed, positions(&data(case).join("spool")))
     }
 
-    fn said_on(root: &Path) -> Said {
+    fn said(root: &Path) -> Said {
         let ran = word("replace-spool", root, None);
         let out = String::from_utf8_lossy(&ran.stdout).into_owned();
         (ran.status.code(), out, stderr(&ran))
-    }
-
-    fn said(case: &Case) -> Said {
-        said_on(&data(case))
     }
 
     fn refusal(text: &str) -> Said {
@@ -10806,7 +10802,7 @@ mod the_word_replace_spool_on_a_stopped_root {
     }
 
     fn replaced(case: &Case, found: &str) -> u64 {
-        let (status, out, err) = said(case);
+        let (status, out, err) = said(&data(case));
         assert_eq!((status, err.as_str()), (Some(0), ""), "{out}");
         let ms = out.split_once(" retired=spool-retired-");
         let ms = ms.and_then(|(_, rest)| rest.split(' ').next()?.parse().ok());
@@ -10847,7 +10843,7 @@ mod the_word_replace_spool_on_a_stopped_root {
         assert_eq!((status.status.code(), lines), (Some(0), vec![line]));
         let before = ahead(&case);
         let text = "the spool's whole range is left (left=1048576); nothing is to replace";
-        assert_eq!(said(&case), refusal(&format!("{text} found={retired}")));
+        assert_eq!(said(&data), refusal(&format!("{text} found={retired}")));
         assert_eq!(behind(&case), before, "the root behind the second word");
         support::append(&layout, &["a", "d"]);
         let (clock, log) = (StoreClock::at(START), Log::default());
@@ -10874,10 +10870,13 @@ mod the_word_replace_spool_on_a_stopped_root {
              found=spool-next-1",
             BASE + 3
         );
-        assert_eq!(said(&case), refusal(&text));
+        assert_eq!(said(&data(&case)), refusal(&text));
         assert_eq!(behind(&case), before, "the root behind the refusal");
         assert_eq!(start(&case), 0);
-        replaced(&case, "spool-next-1");
+        let ms = replaced(&case, "spool-next-1");
+        let text = "the spool's whole range is left (left=1048576); nothing is to replace";
+        let text = format!("{text} found=spool-next-1,spool-retired-{ms}");
+        assert_eq!(said(&data(&case)), refusal(&text), "both names stand");
         case.finish();
     }
 
@@ -10927,7 +10926,7 @@ mod the_word_replace_spool_on_a_stopped_root {
         let mut holder = holder(&case, "hold");
         holder.line(OUT, "@waiting");
         let mut queue = queue(&case, &[]);
-        let said = said(&case);
+        let said = said(&data(&case));
         let events = queue.drain();
         let text = "the root is not stopped: another process holds its lease";
         let line = format!("tod replace-spool: {text}\n");
@@ -10943,7 +10942,7 @@ mod the_word_replace_spool_on_a_stopped_root {
         assert_eq!(start(&case), 0);
         let mark = case.layout().tod().join("restoring");
         fs::write(&mark, "").expect("the mark");
-        assert_eq!(said(&case), refusal("the stores did not open"));
+        assert_eq!(said(&data(&case)), refusal("the stores did not open"));
         fs::remove_file(&mark).expect("the mark is removed");
         let main = data(&case).join("spool").join(FILE_NAME);
         fs::set_permissions(&main, Permissions::from_mode(0o400)).expect("a mode");
@@ -10953,11 +10952,14 @@ mod the_word_replace_spool_on_a_stopped_root {
         let text = text.unwrap_or_else(|| panic!("the status's line: {status:?}"));
         let named = format!("the stores did not open: spool: {}: ", main.display());
         assert!(text.starts_with(&named), "{text}");
-        assert_eq!(said(&case), refusal(text));
+        assert_eq!(said(&data(&case)), refusal(text));
         let bare = case.root().join("bare");
         drop(stores::create(&bare).expect("two stores alone"));
         let text = "the root is no data directory of a service";
-        assert_eq!(said_on(&bare), refusal(text));
+        assert_eq!(said(&bare), refusal(text));
+        let absent = said(&case.root().join("absent"));
+        let text = "the stores did not open: the root: entity not found";
+        assert_eq!(absent, refusal(text));
         case.finish();
     }
 
@@ -10973,12 +10975,16 @@ mod the_word_replace_spool_on_a_stopped_root {
         let mut calls = Vec::new();
         let now = Timestamp::from_millis(START + 2);
         let answer = replace(&data, opened, now, |first, second| {
-            let held = [first, second].map(watch::descriptors_under);
+            let held = watch::descriptors_under(&data);
             calls.push((first.to_path_buf(), second.to_path_buf(), held));
             Err(std::io::Error::other("a planted refusal"))
         });
-        let call = (spool.clone(), unused, [Vec::new(), Vec::new()]);
-        assert_eq!(calls, [call], "one call, with no descriptor under a name");
+        let call = (spool.clone(), unused, vec![data.clone()]);
+        assert_eq!(
+            calls,
+            [call],
+            "one call, beside the lease's descriptor alone"
+        );
         let text = "no exchange; the replacement stands unused at";
         let text = format!("{text} {next}: a planted refusal found=-");
         assert_eq!(answer, Err(text));
