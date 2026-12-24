@@ -168,10 +168,21 @@ Each is silence, and the store's own open judges the pair as before.
   - a start that dies for memory is a refusal of a sound root with no word, and it costs more than the miss of a rare
     laying.
 
-  Derived from the measured ratio and not measured: at the edge of 16 MiB the read holds about 32 to 40 MB and a start about
-  50 MB. By a straight line from the ten stops beside a held reader, and no measurement, the read falls silent on a record
-  log above about 310,000 frames. The row at the new edge is owed by the outside seat, and above about 64 MB of a start's
-  memory there the figure moves again. "What the read holds and costs" under "Limits" sets the count against the memory.
+  A second outside run of 24 December took the same code with the budget at 16 MiB, in a release build, one run a row. That
+  code lacks the check that an interior page's separator keys increase, which this change holds as well:
+  - **Just under the budget,** on a made log of 315,000 new rows with keys of 3 bytes (5,975 frames), the read counted
+    16,752,458 bytes and took 91.1 to 93.0 ms. The reading process's most resident memory stood at 43,272 to 43,328 kB,
+    where it stood at 3.5 to 3.6 MB ahead of the read. A start over that pair peaked at 43,820 kB. With keys of 16 bytes
+    (250,000 rows, 6,606 frames) the read counted 16,570,458 bytes, at 35,332 kB, and the start peaked at 39,872 kB.
+  - **Just past it,** at 316,000 rows with keys of 3 bytes, the read was silent. The start peaked at 48,036 kB and came up.
+  - **Under a feed** with a reader that held the record log open for up to 20 s, over ten stops with logs of 4,259 to 37,612
+    frames, the read counted 91,982 to 2,050,546 bytes, about 12 percent of the budget at most, and took 0.4 to 5.5 ms.
+    The starts peaked at 11,420 to 15,404 kB.
+
+  So at its edge the read holds 2.4 times what it counts on keys of 3 bytes, as at 64 MiB, and a start stays under 50 MB.
+  By the lead's ruling the figure moves again where a start's memory there reads above about 64 MB. By a straight line from
+  ten stops beside a held reader, and no measurement, the read falls silent on a record log above about 310,000 frames.
+  "What the read holds and costs" under "Limits" sets the count against the memory.
 - **A log with no valid commit frame** holds no row for either arm. No plant can turn a row of it, so it has no case.
 
 A child pointer to a page past the main file's end leaves the row unread. In a laying with one row ahead that has no case:
@@ -307,6 +318,21 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
   later ruling of that day the arm stays: a page that is part one image and part another cannot be told by its bytes from a
   later whole page where the mix reads as a row above the log's, so the arm either tells a newer main file beside an older
   log or is silent on both.
+- **An operator's way on behind a refusal of a cut page,** by an outside measurement of 24 December on this change's
+  production code, in a release build, one run a row. It took 103 made cut-page states that the read tells and laid each in
+  a root. Each start ended with the refusal. With the service stopped, a plain process opened the record store with the
+  adapter's own engine and ran the engine's truncating checkpoint. The process ended with the engine's integrity check
+  passing and left no log. The next start served, and the row read at the version that the update wrote, in 103 of 103.
+  The engine of another build in that process's place is not measured.
+
+  It is a way on for a root where no file was laid by hand. On a pair that is of two lives the same checkpoint writes the
+  older log over the newer main file. The binary holds no word for it. Such a word is a row of the service's list, holder
+  the lead.
+- **A cut leaf below an interior page,** by the same outside measurement. With the table's root an interior page and the row
+  in its second leaf, the cut states stand as under a leaf root: 110 of 128 states hold a cut that the read tells. Some of
+  those cuts are of a page that no pass leaves so. Each told pair starts behind the engine's checkpoint as above. A made
+  interior page whose first two separator keys fall, beside a sound log, is silent in 128 of 128 on this change's code as it
+  stands, where the code of the second review round told it in 4 of 4.
 - **The second arm** passes a laying whose first commit holds no odd row. It also passes one where each odd row is read
   through a page of the main file that holds an image of the log, by a pass of its own life or by equal bytes, or through
   the edge. So it passes a log that names no page below the odd row's own leaf.
@@ -341,8 +367,6 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
   another application id, also where the log's first page holds the store's own id. A newer main file beside an older log
   is then silent, as on the default branch without this change. The state is made by hand. The silence keeps a first use
   that was killed ahead of its first checkpoint, whose header holds no id beside such a log, from a refusal.
-- **Owed by the outside seat.** The row on what an operator does behind a refusal of a cut page on a root where no file was
-  laid is owed. The row on a cut leaf below an interior page is owed. The row at the budget's edge of 16 MiB is owed.
 - **The ground of both arms** holds while a store has one writing connection and a root one owning process, which the first
   deployment's conditions state.
 - **What the read holds and costs.** Read from the code: at one time the read holds the rows of one arm with their keys,
