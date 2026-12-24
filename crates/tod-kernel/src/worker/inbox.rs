@@ -190,6 +190,7 @@ impl Worker {
             };
             serve(&self.kernel, &wait, holds, done);
             if let Some(lasts) = unread.take() {
+                self.noted.remove(&id);
                 self.reached_note(id, &mut Some(Ok(lasts)));
                 if let Some(note) = self.noted.get_mut(&id) {
                     note.by_walk = true;

@@ -28,8 +28,8 @@ reads has taken in each delivery that stood in it at the walk's first gone sight
    the row's own turn, behind the probe and the search for a completion. This holds for a row whose wait's deadline is later
    than the walk's own reading of the clock and whose completion the take did not defer. A row whose wait is kept already
    asks nothing and stays `Open`. Where the pass is clear, the cancel goes on in that pass, with the record store calls of
-   entry 480's form. Else the wait stays `Open` with no attempt of the cancel, and the worker takes the wait's note from
-   those answers by `reached_note` and marks it as the walk's: the wait is kept.
+   entry 480's form. Else the wait stays `Open` with no attempt of the cancel. The worker drops whatever note stands for the
+   wait, takes a new one from those answers by `reached_note` and marks it as the walk's: the wait is kept.
 2. *A failed call of `last`* takes no note. The wait stays `Open`, a later walk meets it as at a first sight, and the
    failure is told on the source's cursor, as entry 480 states.
 3. *A row at or past its deadline*, by the walk's reading, and a row whose completion the take deferred go on as before.
@@ -70,18 +70,20 @@ of the deadline. With the walk's note in the place of the hold's, the first pass
 stores the timeout with the answer unread. An outside measurement of 23 December read the same on a scratch form with one
 map and no drop: the wait was timed out in the first pass past the deadline, with its answer unread behind 30 or 40 repeats.
 
-The walk meets no note of the hold ahead of a deadline. The hold notes a wait at or past its deadline, and the record store
-port (`crates/tod-core/src/ports/record_store.rs`) holds the store's clock from going back: "Readings of `now` on one
-handle form a nondecreasing sequence."
+The hold notes a wait at or past its deadline, so the walk could meet such a note ahead of a deadline by two roads.
+
+- *The store's clock goes back.* The contract of the record store port, `crates/tod-core/src/ports/record_store.rs`, closes
+  this road: "Readings of `now` on one handle form a nondecreasing sequence." No cure and no case is built for it.
+- *A write moves the wait's stored deadline to a later time.* No verb of the kernel makes that write today. The walk closes
+  this road itself: at the first gone sight it drops the hold's note and notes the wait anew, so the positions of an older due
+  sight are never the positions of a walk's note. With the older note marked in its place, the cancel comes once the take is at
+  the older positions, with an answer above them unread.
+
+A failed call of `last` at a first gone sight changes no note, so a note of the hold stays there unmarked.
 
 Where the bound's clear drops the note of a kept wait, the next page of the walk that lists the wait meets the call as at a
 first sight. That is a page of the walk under way where the wait stands ahead of the walk's cursor, and else a page of the
 next period. A worker built anew holds no note.
-
-A failed call of `last` at a first gone sight leaves the notes as they stand, also a note that the hold took for the same
-wait. Such a note stands ahead of a deadline only where a peer's write moved the wait's stored deadline, which no code of the
-kernel does. Where `last` answers in that state, the walk marks the hold's note and its older positions, and the cancel can
-come with an answer unread. This entry leaves that state as it is.
 
 ## The store's pause
 
@@ -263,7 +265,8 @@ payload is lost at each of them, and `lose` keeps its key once." Now one take-in
   open calls takes positions as well, at its first gone sight ahead of the deadline and at each later service of the kept
   wait.
 - "Each position is taken once: later appends and later answers do not move it." Now that holds within one note. The hold's
-  first due sight drops the walk's note and takes the positions anew.
+  first due sight drops the walk's note and takes the positions anew, and the walk's first gone sight does the same with a
+  note of the hold.
 - "The note leaves when the wait's timeout is stored, and where the settlement answers that the wait is settled already." Now
   the walk's note also leaves at the wait's first due row and at the service of the kept wait.
 - "A pass with no due sight makes the port calls it made before, in their order, with one exception: a walk that reaches the
@@ -356,7 +359,7 @@ handled key.
   is held with its note, and behind the source's read to that position it is `TimedOut` with its note gone and the note
   of another wait in place.
 
-Ten cases beside them hold parts of the rule that G1 to G7 leave open.
+Eleven cases beside them hold parts of the rule that G1 to G7 leave open.
 
 - `an_answer_appended_behind_the_ask_for_another_row_is_waited_for`: two gone calls on one page, and the second call's answer
   appended right behind the first row's ask. The second wait reads `Open` and then `Completed`. With one ask a call of the walk
@@ -374,6 +377,9 @@ Ten cases beside them hold parts of the rule that G1 to G7 leave open.
   60,000 ms on, and the walk's one call of `last` fails. The wait stays `Open` with its answer unread and ends `Completed`.
   Under a form that hands the failed answer on to the note and the flag, the hold's note is marked as the walk's and the wait
   reads `Cancelled`.
+- `the_walk_notes_anew_a_wait_that_the_hold_has_noted`: the same state, laid by a write that no verb of the kernel makes today,
+  with `last` answering. The wait reads `Open`, `Open` and `Completed`. With the hold's note left in place it reads `Cancelled`
+  in the second take-in, with its answer unread.
 - `each_kept_wait_is_served_by_its_own_note`: two gone calls whose notes stand 64 deliveries apart, in both orders of their
   ids. The take between the two notes cancels the first alone, and the second ends `Completed`. Two further legs: the first
   wait falls due while the second is kept, and the load of the first fails while the second is served.

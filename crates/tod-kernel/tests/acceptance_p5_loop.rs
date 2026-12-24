@@ -8642,9 +8642,10 @@ mod acceptance {
                 assert_eq!(fx.rig.event(event).task, Some(other), "{what}");
             }
 
-            #[test]
-            fn a_failed_last_at_the_first_sight_flags_no_note_of_the_hold() {
-                use WaitState::{Completed, Open};
+            /// The fixture uses `fx.rig.put` to simulate a peer changing a wait's `deadline` after `settle_due_page` notes the
+            /// wait. The kernel's own verbs leave the `deadline` of a stored wait unchanged.
+            fn moved_past_its_due_note() -> (Fixture, Arc<CountedReads>, CorrelationId) {
+                use WaitState::Open;
                 let (mut fx, intake, _, job) = lost_call(&[], 1);
                 push(&fx, "seen", 100);
                 fx.at(fx.now() - START + 1);
@@ -8655,9 +8656,25 @@ mod acceptance {
                 push(&fx, "seen", 128);
                 super::arrive(&fx, "answer", job);
                 fx.at(fx.now() - START + 30_000);
+                (fx, intake, job)
+            }
+
+            #[test]
+            fn a_failed_last_at_the_first_sight_flags_no_note_of_the_hold() {
+                use WaitState::{Completed, Open};
+                let (mut fx, intake, job) = moved_past_its_due_note();
                 intake.fail_lasts.store(1, Ordering::SeqCst);
                 let read = taken(&mut fx, [job], 3);
                 let what = "a peer moves the deadline and the walk's one call of `last` fails";
+                assert_eq!(read, [[Open], [Open], [Completed]], "{what}");
+            }
+
+            #[test]
+            fn the_walk_notes_anew_a_wait_that_the_hold_has_noted() {
+                use WaitState::{Completed, Open};
+                let (mut fx, _, job) = moved_past_its_due_note();
+                let read = taken(&mut fx, [job], 3);
+                let what = "a peer moves the deadline and the walk's call of `last` answers";
                 assert_eq!(read, [[Open], [Open], [Completed]], "{what}");
             }
 
