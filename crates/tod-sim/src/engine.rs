@@ -44,7 +44,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, pass_fence, registration, watched, woke,
+    found, grounds, opens, pass_fence, registration, rests, watched, woke,
 };
 use crate::world::World;
 
@@ -1365,6 +1365,7 @@ impl Run {
         }
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
+            tally = tally.join(rests(before, &after));
             if let Some((slot, guards)) = &rules.pass {
                 let mut core = self.core();
                 if let Some(passes) = core.passes.get_mut(slot) {

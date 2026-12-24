@@ -907,6 +907,40 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
     tally
 }
 
+/// `rests` checks the rig's 300,000 ms rest requirement for grants where `grants_since_step` was already at least
+/// `REST_BOUND`.
+pub(crate) const REST_BOUND: u32 = 8;
+const REST_LEASE_MS: u64 = 30_000;
+const REST_LEASES: u64 = 10;
+
+/// Each task whose `grants_since_step` in `before` is at least `REST_BOUND` counts one `rests` premise when both
+/// `grants_since_step` and `fencing_token` are higher in `after`. Clause `rest.early` fails at that task when its
+/// row in `before` has no `lease_expires_at`, or when
+/// `after.at().as_millis() <= lease_expires_at.as_millis().saturating_add(300_000)`.
+pub fn rests(before: &Snapshot, after: &Snapshot) -> Tally {
+    const NAME: &str = "rests";
+    let mut tally = rule(NAME, false);
+    let granted = |row: &&Task| {
+        after.task(row.id).is_some_and(|later| {
+            later.grants_since_step > row.grants_since_step
+                && later.fencing_token > row.fencing_token
+        })
+    };
+    let bound = |row: &&Task| row.grants_since_step >= REST_BOUND;
+    for row in before.tasks().filter(bound).filter(granted) {
+        tally = tally.join(rule(NAME, true));
+        let rest = REST_LEASES * REST_LEASE_MS;
+        let rests = |expiry: Timestamp| {
+            let end = expiry.as_millis().saturating_add(rest);
+            after.at().as_millis() <= end
+        };
+        if row.lease_expires_at.is_none_or(rests) {
+            fail(&mut tally, NAME, "rest.early", Key::Task(row.id));
+        }
+    }
+    tally
+}
+
 pub fn pass_fence(
     held: Option<Leased>,
     guards: &[Leased],
@@ -3014,6 +3048,46 @@ mod tests {
                 let mark = judge(&[], intended, dispatched);
                 assert_eq!(&mark, end, "a mark of {id:?}");
             }
+        }
+
+        #[test]
+        fn rests_fails_a_grant_at_the_bound_up_to_ten_lease_terms_past_the_earlier_expiry() {
+            use tod_core::records::Timestamp;
+
+            use super::super::rests;
+            let time = |ms| Timestamp::from_millis(START.as_millis() + ms);
+            let row = |(count, token), expiry| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                (held.grants_since_step, held.lease_expires_at) = (count, expiry);
+                held.fencing_token = FencingToken::new(token).expect("a token");
+                Versioned::new(Record::Task(held), token)
+            };
+            let expiry = 30_000;
+            let judge = |held: Option<u64>, from, to, late: u64| {
+                let from = [row(from, held.map(time))];
+                let to = [row(to, Some(time(late + 30_000)))];
+                let before = Snapshot::new(START, from, Vec::new(), Vec::new());
+                let after = Snapshot::new(time(late), to, Vec::new(), Vec::new());
+                let tally = rests(&before, &after);
+                (concerns(&tally), tally.premises["rests"])
+            };
+            let early = (vec![("rest.early", Concern::Key(Key::Task(task())))], 1);
+            let (passes, unjudged) = ((vec![], 1), (vec![], 0));
+            let table = [
+                ("at the rest's end", 8, (9, 5), 300_000, &early),
+                ("behind the rest", 8, (9, 5), 300_001, &passes),
+                ("a second rest's end", 9, (10, 5), 300_000, &early),
+                ("behind a second rest", 9, (10, 5), 300_001, &passes),
+                ("below the bound", 7, (8, 5), 1, &unjudged),
+                ("the token alone rose", 8, (8, 5), 1, &unjudged),
+                ("the count alone rose", 8, (9, 4), 1, &unjudged),
+            ];
+            for (leg, count, to, past, end) in table {
+                let found = judge(Some(expiry), (count, 4), to, expiry + past);
+                assert_eq!(found, *end, "{leg}");
+            }
+            let none = judge(None, (8, 4), (9, 5), 600_000);
+            assert_eq!(none, early, "no earlier expiry, at a time past 300,000 ms");
         }
 
         #[test]
