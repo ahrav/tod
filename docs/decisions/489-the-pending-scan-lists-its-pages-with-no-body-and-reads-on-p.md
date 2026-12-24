@@ -122,7 +122,9 @@ that figure.
 Entry 472 states the slow point of a lap and large event bodies under "Three limits by outside measurement". Each row
 below is an outside measurement of 22 December through the service's entry. The first column of figures stands in entry
 472. The second was read on a scratch build of this form over the draft of ticket 472, with no line of entry 480 beneath
-it and with no end of kind (c) or (g). No case of this entry holds a row, and none was read on this change's own code.
+it and with no end of kind (c) or (g). No case of this entry holds a row. An outside measurement of 24 December read rows
+of this table again on this head's production code; the pull request's description holds its figures with the setting of
+each.
 
 | Setting | Entry 472 | The scratch build of this form |
 |---|---|---|
