@@ -2,7 +2,7 @@
 //! the oracle after each change and the fault phase.
 //!
 //! One thread runs a run. The engine holds its lock for one decision or one record, and releases it before a
-//! role step, an adapter call, a snapshot or a predicate. A slot on the stack stands outside the slot table, and
+//! role step, an adapter call or `World::snapshot`. A slot on the stack stands outside the slot table, and
 //! only table entries take a step or a refill. The engine reads a stacked slot's verb and lease from its own
 //! state, recorded at the verb's start mark and cleared at its end mark.
 
@@ -17,24 +17,25 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{
-    CommitError, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Versioned,
+    CommitError, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Versioned,
 };
 use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
-    TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
+    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_core::verbs::{IntakeHealth, LEASE_TERM_MS, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
+use crate::liveness::{PASS_CREDIT, PER_SEEK, PER_WAKE};
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
-    Reading, SlotId, Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Leased, Method, OperationPut, Outcome,
+    PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -53,6 +54,14 @@ pub const KIND_LIVENESS_CLOCK: u16 = 0x0302;
 
 pub const FAULT_BOUND: u32 = 600;
 pub const STORE_START: Timestamp = Timestamp::from_millis(MAX_CLOCK_OFFSET_MS + 1);
+/// `renewal.late` judges a pass whose lease has at most `RENEW_BY_MS` milliseconds left at the start mark.
+/// The kernel's renewal threshold satisfies `RENEW_BY_MS < RENEW_AHEAD_MS < RENEW_FROM_MS`.
+pub const RENEW_BY_MS: u64 = LEASE_TERM_MS / 2;
+pub const RENEW_FROM_MS: u64 = LEASE_TERM_MS / 4 * 3;
+/// `take_in.late` requires `current.read_intake` when `current.reading` is at least `TAKE_IN_BY_MS` milliseconds
+/// after `worker.reference`, `worker.holds_run` is true, and both `faulted` and `take_in_exempt` are false.
+/// `TAKE_IN_BY_MS` equals the kernel's `TAKE_IN_MS`.
+pub const TAKE_IN_BY_MS: u64 = 1_000;
 
 pub mod witness;
 
@@ -163,6 +172,63 @@ struct StaleWatch {
 
 type Roles = Vec<ManuallyDrop<Box<dyn Role>>>;
 
+/// The count of changes outside the slot, `Core.changes` less `Passes.own`, and the phase at a pass mark.
+type Pair = (u64, Phase);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Passing {
+    #[default]
+    Outside,
+    Due,
+    Spent,
+}
+
+#[derive(Debug, Default)]
+struct Passes {
+    passing: Passing,
+    /// Subtracting `own` from `core.changes` keeps the change component of `at` stable when both counters advance
+    /// together.
+    own: u64,
+    slack: Option<(Pair, Slack)>,
+    scans: Option<(SourceId, PageLimit)>,
+    unsure: Option<Leased>,
+    current: CurrentPass,
+    worker: WorkerHistory,
+}
+
+#[derive(Debug, Default)]
+struct WorkerHistory {
+    unbound: BTreeMap<EventId, Sweep>,
+    holds_run: bool,
+    reference: Option<Timestamp>,
+}
+
+#[derive(Debug, Default)]
+struct CurrentPass {
+    faulted: bool,
+    read_intake: bool,
+    reading: Option<Timestamp>,
+    lease: Option<Leased>,
+    /// At the start mark, `least` records `after(at, LEASE_TERM_MS)` when `due` is true.
+    least: Option<Timestamp>,
+    spared: Option<Timestamp>,
+    kept: Vec<Leased>,
+    woken: Vec<(Leased, Timestamp)>,
+    unbound: Vec<EventId>,
+    sweep: Sweep,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Sweep {
+    passes: usize,
+    pending: usize,
+    position: u64,
+}
+
+const fn after(at: Timestamp, ms: u64) -> Timestamp {
+    Timestamp::from_millis(at.as_millis().saturating_add(ms))
+}
+
 struct Seat {
     ctx: SlotContext,
     roles: Roles,
@@ -176,6 +242,11 @@ struct Core {
     evidence: Vec<Arc<Mutex<Evidence>>>,
     phase: Phase,
     intake_cost: crate::liveness::IntakeCost,
+    passes: BTreeMap<SlotId, Passes>,
+    /// Port calls per phase that `Run::fail_at_bound` adds to `RUN_BOUND`.
+    credit: [u32; 2],
+    /// `clipped[phase]` stays true once `credited` computes a sum above `PASS_CREDIT` for that phase.
+    clipped: [bool; 2],
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
     /// Per phase, the port calls, and the role steps that acted with no port call.
@@ -264,6 +335,13 @@ impl Core {
 
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
+    }
+
+    fn credited(&mut self, calls: u32) {
+        let phase = self.phase_index();
+        let credit = self.credit[phase].saturating_add(calls);
+        self.credit[phase] = credit.min(PASS_CREDIT);
+        self.clipped[phase] |= credit > PASS_CREDIT;
     }
 
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
@@ -484,6 +562,9 @@ fn launch(
         evidence: Vec::with_capacity(n),
         phase: Phase::Fault,
         intake_cost: crate::liveness::IntakeCost::default(),
+        passes: BTreeMap::new(),
+        credit: [0; 2],
+        clipped: [false; 2],
         calls: vec![0; n],
         spent: [0; 2],
         silent: [0; 2],
@@ -587,7 +668,8 @@ impl Run {
 
     fn phase_bound(&self, core: &Core) -> u32 {
         let tasked = !self.expected.tasks.is_empty();
-        core.intake_cost.bound(self.planned_bound, tasked)
+        let bound = core.intake_cost.bound(self.planned_bound, tasked);
+        bound.saturating_add(core.credit[1])
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -623,17 +705,35 @@ impl Run {
         if core.report.failure.is_some() {
             return true;
         }
-        let detail = if core.spent[0].saturating_add(core.spent[1]) >= RUN_BOUND {
-            format!("the run reached its cap of {RUN_BOUND} port calls across both phases")
+        let [fault, liveness] = core.credit;
+        let cap = RUN_BOUND.saturating_add(fault).saturating_add(liveness);
+        let mut clipped = core.clipped;
+        let mut detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
+            format!("the run reached its cap of {cap} port calls across both phases")
         } else if core.phase == Phase::Liveness
             && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
-            let terms = if self.expected.tasks.is_empty() || intake == 0 {
-                String::new()
-            } else {
-                let planned = self.planned_bound;
-                format!(" {planned} planned and {intake} for the intake of its arrivals,")
+            let planned = self.planned_bound;
+            let adds_intake = !self.expected.tasks.is_empty() && intake > 0;
+            clipped[0] = false;
+            let terms = match (adds_intake, liveness) {
+                (false, 0) => String::new(),
+                (true, 0) => {
+                    format!(" {planned} planned and {intake} for the intake of its arrivals,")
+                }
+                (true, _) => format!(
+                    " {planned} planned, {intake} for the intake of its arrivals and {liveness} for the passes of its workers,"
+                ),
+                (false, _) => {
+                    let rest = bound.saturating_sub(liveness);
+                    let term = if rest == planned {
+                        "planned"
+                    } else {
+                        "for the intake of its arrivals with one call of headroom"
+                    };
+                    format!(" {rest} {term} and {liveness} for the passes of its workers,")
+                }
             };
             format!(
                 "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one"
@@ -642,6 +742,13 @@ impl Run {
             return false;
         };
         drop(core);
+        for (phase, clipped) in ["fault", "liveness"].into_iter().zip(clipped) {
+            if clipped {
+                detail += &format!(
+                    "; the pass credit of the {phase} phase stopped at its ceiling of {PASS_CREDIT} port calls"
+                );
+            }
+        }
         crate::liveness::conclude_bound(self, detail);
         true
     }
@@ -783,6 +890,9 @@ impl Run {
         }
         if did == Did::Acted {
             core.changed();
+            if let Some(passes) = core.passes.get_mut(&slot) {
+                passes.own = passes.own.wrapping_add(1);
+            }
             if core.calls[at] == calls {
                 let phase = core.phase_index();
                 core.silent[phase] = core.silent[phase].saturating_add(1);
@@ -1169,6 +1279,13 @@ impl Run {
             flight.commit_attempts = flight.commit_attempts.saturating_add(1);
         }
         let acked = positions.first().map_or(0, |(_, acked)| *acked);
+        if call.method == Method::Read
+            && let Some(passes) = core.passes.get_mut(&slot)
+            && passes.passing == Passing::Due
+        {
+            passes.passing = Passing::Spent;
+            core.credited(PER_SEEK);
+        }
         match (grant, call.method) {
             (Grant::Crash, method) => {
                 core.crashed.extend(core.workers[at]);
@@ -1199,7 +1316,7 @@ impl Run {
     }
 
     /// Builds the snapshot of a change, takes it as the run's last, and judges it through `evaluate`.
-    fn judge(&self, fence: Option<Lease>, rules: Rules) {
+    fn judge(&self, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         #[cfg(test)]
         if let Some(judged) = &self.hooks.judged {
             judged.fetch_add(1, Ordering::Relaxed);
@@ -1231,7 +1348,6 @@ impl Run {
                     .any(|&id| absent(id) && after.wait(id).is_some()),
                 _ => false,
             });
-        let fence = fence.map(|lease| (lease.task, lease.token));
         let point = Point::Change {
             before: before.as_deref(),
             after: &after,
@@ -1517,6 +1633,49 @@ impl Engine for Run {
         self.core().sought.get(&slot).map(|sought| sought.fresh)
     }
 
+    fn scans(&self, slot: SlotId, source: &SourceId, page: PageLimit) {
+        let mut core = self.core();
+        let passes = core.passes.entry(slot).or_default();
+        passes.scans = Some((source.clone(), page));
+        passes.worker = WorkerHistory::default();
+    }
+
+    fn pass(&self, slot: SlotId, mark: PassMark<'_>) {
+        let mut core = self.core();
+        let mut passes = core.passes.remove(&slot).unwrap_or_default();
+        let at = (core.changes.wrapping_sub(passes.own), core.phase);
+        drop(core);
+        let earlier = passes.slack.filter(|(pair, _)| *pair == at);
+        let earlier = earlier.map(|(_, slack)| slack);
+        match mark {
+            PassMark::Start { lease, kept } => {
+                passes.current = self.at_start(&passes, lease, kept);
+                passes.passing = if earlier == Some(Slack::Rested) {
+                    Passing::Spent
+                } else {
+                    Passing::Due
+                };
+            }
+            PassMark::End {
+                started,
+                slack,
+                renewed,
+                ended,
+            } => {
+                self.discharge(slot, &mut passes, renewed || ended);
+                passes.worker.holds_run = started || passes.worker.holds_run && !ended;
+                let scans = passes.scans.as_ref().filter(|_| slack);
+                let sweeps = scans.map_or(0, |(source, page)| self.world.sweeps(source, *page));
+                passes.passing = Passing::Outside;
+                passes.slack = slack.then(|| (at, Slack::then(earlier, sweeps)));
+                if started {
+                    self.core().credited(PER_WAKE);
+                }
+            }
+        }
+        self.core().passes.insert(slot, passes);
+    }
+
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
         if matches!(call.method, Method::Deliver | Method::Lookup) {
             self.core().sought.remove(&slot);
@@ -1661,6 +1820,7 @@ impl Engine for Run {
         if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
+        let reading = (call.method == Method::Now).then(|| self.world.store_time());
         let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         let backlog = match (verb, &call.keys) {
             (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
@@ -1676,6 +1836,11 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        if let Some(Passes { current, .. }) = core.passes.get_mut(&slot) {
+            current.faulted |= answer.grant != Grant::Proceed;
+            current.read_intake |= call.method == Method::Read;
+            current.reading = current.reading.or(reading);
+        }
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
         }
@@ -1720,7 +1885,7 @@ impl Engine for Run {
                 core.count(witness::EPISODE_4);
             }
         }
-        let (mark, first, ahead, worker) = {
+        let (mark, first, ahead, worker, passing) = {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             (
@@ -1728,7 +1893,13 @@ impl Engine for Run {
                 applied && flight.is_some_and(|f| !f.has_applied),
                 std::mem::take(&mut core.ahead[at]),
                 core.workers[at],
+                (core.passes.get(&slot)).is_some_and(|p| p.passing != Passing::Outside),
             )
+        };
+        let starts = if passing && applied {
+            self.starts(puts)
+        } else {
+            Vec::new()
         };
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
@@ -1777,6 +1948,9 @@ impl Engine for Run {
             if changed {
                 core.effects = core.effects.wrapping_add(1);
                 core.changed();
+                if let Some(passes) = core.passes.get_mut(&slot).filter(|_| passing) {
+                    passes.own = passes.own.wrapping_add(1);
+                }
                 if core.stack.len() > 1 {
                     core.plan.land(Word::Reorder);
                 }
@@ -1861,8 +2035,12 @@ impl Engine for Run {
             }
             Self::watch_stale(&mut core, slot, call, outcome);
             let Some(flight) = core.flights.get_mut(&slot) else {
+                for (task, event) in starts {
+                    core.paths.starts.entry(task).or_insert(event);
+                }
                 drop(core);
-                self.judged(changed, None, Rules::default());
+                let fence = call.fences.first().copied().filter(|_| passing);
+                self.judged(changed, fence, Rules::default());
                 return;
             };
             flight.has_applied |= applied;
@@ -1966,7 +2144,7 @@ impl Engine for Run {
                 }
                 _ => {}
             }
-            (mark.lease, rules)
+            (mark.lease.map(|lease| (lease.task, lease.token)), rules)
         };
         self.judged(changed, fence, rules);
     }
@@ -2102,10 +2280,155 @@ impl Engine for Run {
 }
 
 impl Run {
-    fn judged(&self, changed: bool, fence: Option<Lease>, rules: Rules) {
+    fn stands(&self, (task, token): Leased, state: TaskState) -> Option<Timestamp> {
+        let held = self.world.task(task)?;
+        let stands = held.state == state && held.fencing_token == token;
+        held.lease_expires_at.filter(|_| stands)
+    }
+
+    fn at_start(&self, passes: &Passes, lease: Option<Leased>, kept: &[Leased]) -> CurrentPass {
+        let at = self.world.store_time();
+        let page = passes.scans.as_ref().map_or(kept.len(), |(_, p)| p.get());
+        let last = kept.iter().rev().take(page);
+        let woken =
+            last.filter_map(|&entry| Some((entry, self.stands(entry, TaskState::Pending)?)));
+        let mut start = CurrentPass {
+            lease,
+            kept: kept.to_vec(),
+            woken: woken.collect(),
+            ..CurrentPass::default()
+        };
+        if let Some(expiry) = lease.and_then(|lease| self.stands(lease, TaskState::Running)) {
+            let due = after(at, RENEW_BY_MS) >= expiry;
+            let early = after(at, RENEW_FROM_MS) < expiry && lease != passes.unsure;
+            start.least = due.then(|| after(at, LEASE_TERM_MS));
+            start.spared = early.then_some(expiry);
+        }
+        if let Some((source, _)) = &passes.scans {
+            let pending = self.world.pending_events(source);
+            start.sweep.pending = pending.len();
+            start.sweep.position = self.stored_position(source);
+            let unbound = pending.into_iter();
+            let unbound = unbound.filter(|e| e.task.is_none() && e.correlation_id.is_none());
+            start.unbound = unbound.map(|event| event.id).collect();
+        }
+        start
+    }
+
+    /// `discharge` keeps the first violated rule in `rules` order.
+    fn discharge(&self, slot: SlotId, passes: &mut Passes, take_in_exempt: bool) {
+        let at = self.world.store_time();
+        let bind_met = self.count_sweeps(passes);
+        let resume_met = self.resumed(passes, at);
+        let (current, worker) = (&passes.current, &passes.worker);
+        let (lease, faulted) = (current.lease, current.faulted);
+        let expiry = lease.and_then(|lease| self.stands(lease, TaskState::Running));
+        let least = current.least.filter(|_| !faulted).zip(expiry);
+        let renewal_met = least.map(|(least, expiry)| expiry >= least);
+        let spared = current
+            .spared
+            .filter(|read| after(at, RENEW_FROM_MS) < *read);
+        let spared_met = spared.zip(expiry).map(|(read, expiry)| expiry == read);
+        let times = current.reading.zip(worker.reference);
+        let due = times.is_some_and(|(reading, last)| {
+            reading.as_millis().saturating_sub(last.as_millis()) >= TAKE_IN_BY_MS
+        });
+        let owed = due && worker.holds_run && !faulted && !take_in_exempt;
+        let take_in_met = owed.then_some(current.read_intake);
+        let rules = [
+            (witness::BIND_OWED, "bind.late", bind_met),
+            (witness::RESUME_OWED, "resume.late", resume_met),
+            (witness::RENEWAL_OWED, "renewal.late", renewal_met),
+            (witness::RENEWAL_SPARED, "renewal.early", spared_met),
+            (witness::TAKE_IN_OWED, "take_in.late", take_in_met),
+        ];
+        for (premise, rule, met) in rules {
+            let Some(met) = met else { continue };
+            self.core().count(premise);
+            if !met && self.oracle == Oracle::On {
+                let (slot, ms) = (slot.0, at.as_millis());
+                self.fail(Failure {
+                    id: FailureId::Clause(rule.to_owned()),
+                    detail: format!("a pass of slot {slot} ended at {ms} ms with {passes:?}"),
+                });
+            }
+        }
+        passes.unsure = lease.filter(|_| faulted);
+        if faulted {
+            passes.worker.reference = Some(at);
+        } else if passes.current.read_intake {
+            passes.worker.reference = passes.current.reading;
+        }
+    }
+
+    fn resumed(&self, passes: &Passes, at: Timestamp) -> Option<bool> {
+        let again = passes.current.kept.iter().any(|&(task, token)| {
+            let held = self.world.task(task);
+            held.is_some_and(|held| held.state == TaskState::Running && held.fencing_token != token)
+        });
+        let waits = |entry| self.stands(entry, TaskState::Pending).is_some();
+        let mut woken = passes.current.woken.iter();
+        let owed = woken.any(|&(entry, expiry)| expiry >= at && (again || waits(entry)));
+        (owed && !passes.current.faulted).then_some(again)
+    }
+
+    fn count_sweeps(&self, passes: &mut Passes) -> Option<bool> {
+        let (source, page) = passes.scans.as_ref()?;
+        let (current, counts) = (&passes.current, &mut passes.worker.unbound);
+        let pending = self.world.pending_events(source);
+        let stands = |id: &EventId| pending.iter().any(|e| e.id == *id && e.task.is_none());
+        counts.retain(|id, _| stands(id));
+        if current.faulted {
+            counts.values_mut().for_each(|s| s.passes = 0);
+        }
+        if current.faulted || !current.read_intake {
+            return None;
+        }
+        for id in current.unbound.iter().filter(|id| stands(id)) {
+            counts.entry(*id).or_insert(current.sweep);
+        }
+        let end = Sweep {
+            passes: 0,
+            pending: pending.len(),
+            position: self.stored_position(source),
+        };
+        let mut met = true;
+        for sweep in counts.values_mut() {
+            if sweep.position == end.position {
+                sweep.passes += 1;
+                met &= sweep.passes < 2 * sweep.pending.div_ceil(page.get());
+            } else {
+                *sweep = end;
+            }
+        }
+        (end.position == current.sweep.position && !current.unbound.is_empty()).then_some(met)
+    }
+
+    fn judged(&self, changed: bool, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         if changed && self.oracle == Oracle::On {
             self.judge(fence, rules);
         }
+    }
+
+    fn starts(&self, puts: &[Key]) -> Vec<(TaskId, EventId)> {
+        if !puts.iter().any(|key| matches!(key, Key::Task(_))) {
+            return Vec::new();
+        }
+        let bound = |key: &Key| {
+            let Key::Event(id) = key else { return None };
+            match self.world.read(key)? {
+                Record::Event(event) => Some((event.task?, *id)),
+                _ => None,
+            }
+        };
+        let bound: Vec<_> = puts.iter().filter_map(bound).collect();
+        let start = |key: &Key| {
+            let Key::Task(task) = key else { return None };
+            let mut events = bound.iter().filter(|(of, _)| of == task);
+            let start = *events.next()?;
+            events.next().is_none().then_some(start)
+        };
+        puts.iter().filter_map(start).collect()
     }
 
     /// Episode 2's witness of row 13: after the other slot's grant, the holder's verb meets a commit that
@@ -2137,6 +2460,7 @@ pub enum Point<'a> {
         before: Option<&'a Snapshot>,
         after: &'a Snapshot,
         /// The task and token of the lease of the calling slot's fenced verb in flight.
+        /// Between a slot's pass marks, `fence` is the first entry of the commit's `Call.fences`.
         fence: Option<(TaskId, FencingToken)>,
         /// The `commit_step` mark whose first applied commit made the change.
         step: Option<&'a Mark>,
@@ -2158,7 +2482,7 @@ pub enum Point<'a> {
 }
 
 /// The oracle's one evaluation entry. A change runs the four state functions on `after`; where a stored record
-/// or its version differs from `before`, the four step functions and, under a fenced verb, `i6_c`; then the
+/// or its version differs from `before`, the four step functions and, where `fence` is `Some`, `i6_c`; then the
 /// call rules it carries and, with its `paths`, `fact_paths`. A probe runs `i5_e`, and the end the four end
 /// conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
 /// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
