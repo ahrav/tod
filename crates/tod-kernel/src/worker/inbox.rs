@@ -132,9 +132,7 @@ impl Worker {
     /// clock reading is at or past the wait's deadline.
     ///
     /// On its page, `walk_open_calls` leaves a gone call's wait `Open` if the wait's deadline is after `now` and `is_clear`
-    /// returns `false`. It then calls `reached_note` for the wait and sets `by_walk` if `noted` then contains the wait's
-    /// ID. Before reading the page, `walk_open_calls` removes a `by_walk` note when `reached_note` and `every_source_read`
-    /// return `true` and the wait lookup succeeds, and calls `serve` if the lookup returned a row. See
+    /// returns `false`. See
     /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn walk_open_calls(
         &mut self,
@@ -155,19 +153,7 @@ impl Worker {
             return Ok(());
         }
         let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
-        let mut asked = None;
-        for id in kept_waits {
-            let reached = self.reached_note(id, &mut asked);
-            if reached
-                && self.every_source_read()
-                && let Ok(row) = self.kernel.load::<Wait>(&Key::Wait(id))
-            {
-                self.noted.remove(&id);
-                if let Some((wait, _)) = row {
-                    serve(&self.kernel, &wait, seen, done);
-                }
-            }
-        }
+        self.serve_kept_waits(kept_waits, seen, done);
         if at_rest {
             return Ok(());
         }
@@ -197,13 +183,14 @@ impl Worker {
                 }
                 let lasts = self.last_positions();
                 let clear = self.is_clear(&lasts);
-                unread.set((!clear).then_some(lasts));
+                if !clear {
+                    unread.set(lasts.ok());
+                }
                 !clear
             };
             serve(&self.kernel, &wait, holds, done);
-            let mut asked = unread.take();
-            if asked.is_some() {
-                self.reached_note(id, &mut asked);
+            if let Some(lasts) = unread.take() {
+                self.reached_note(id, &mut Some(Ok(lasts)));
                 if let Some(note) = self.noted.get_mut(&id) {
                     note.by_walk = true;
                 }
@@ -217,11 +204,35 @@ impl Worker {
         Ok(())
     }
 
+    /// `serve_kept_waits` removes a wait's note before it calls `serve`. An `Err` from the wait lookup leaves the note in
+    /// `noted`.
+    fn serve_kept_waits(
+        &mut self,
+        kept_waits: Vec<CorrelationId>,
+        seen: impl Fn(&Wait) -> bool,
+        done: &mut TakeIn,
+    ) {
+        let mut asked = None;
+        for id in kept_waits {
+            let reached = self.reached_note(id, &mut asked);
+            if reached
+                && self.every_source_read()
+                && let Ok(row) = self.kernel.load::<Wait>(&Key::Wait(id))
+            {
+                self.noted.remove(&id);
+                if let Some((wait, _)) = row {
+                    serve(&self.kernel, &wait, &seen, done);
+                }
+            }
+        }
+    }
+
     /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
     /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
     /// `Err`, `settle_due_page` skips timeout settlement for that call. At each due row, `settle_due_page` first removes a
     /// note with `by_walk` set, so `reached_note` notes the wait's sources anew. See
-    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`.
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` and
+    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn settle_due_page(
         &mut self,
         deferred: &[Event],
@@ -309,7 +320,8 @@ impl Worker {
     }
 
     fn every_source_read(&self) -> bool {
-        self.reached.len() == self.sources.len()
+        let mut sources = self.sources.iter();
+        sources.all(|(source, _)| self.reached.contains_key(source))
     }
 
     /// `last_positions` queries every key in `reached` even if a query fails. It returns the first error in `SourceId`
@@ -335,6 +347,8 @@ pub(super) struct WaitNote {
     lasts: BTreeMap<SourceId, Position>,
 }
 
+/// `has_reached` returns `true` when `reached[source] >= lasts[source]` for every source in both maps. A source of `lasts`
+/// with no entry in `reached` passes, so `serve_kept_waits` also requires `every_source_read()`.
 fn has_reached(
     reached: &BTreeMap<SourceId, Position>,
     lasts: &BTreeMap<SourceId, Position>,
@@ -561,14 +575,16 @@ mod tests {
             .put(Record::Wait(wait), Expect::Absent);
         assert_eq!(wired.record_store().commit(rows), Ok(()));
         wired.record_store().set(due);
+        let other = CorrelationId::mint(at, 2).expect("an id");
+        assert!(worker.reached_note(other, &mut Some(Ok(BTreeMap::new()))));
         let key = DeliveryKey::new("unread").expect("a valid key");
         let kind = EventKind::new("build").expect("a valid kind");
         let last = wired
             .intake()
             .push(&source, Arrival::new(key, kind, vec![], vec![]));
         for (reached, expected) in [
-            (Position::START, (WaitState::Open, 1)),
-            (last, (WaitState::TimedOut, 0)),
+            (Position::START, (WaitState::Open, 2)),
+            (last, (WaitState::TimedOut, 1)),
         ] {
             worker.reached.insert(source.clone(), reached);
             let walked = worker.settle_due_page(&[], None, &mut TakeIn::default());
@@ -576,6 +592,7 @@ mod tests {
             let row = worker.kernel.load::<Wait>(&Key::Wait(id));
             let (wait, _) = row.expect("a read").expect("the wait's row");
             assert_eq!((wait.state, worker.noted.len()), expected);
+            assert!(worker.noted.contains_key(&other), "the other wait's note");
         }
     }
 }
