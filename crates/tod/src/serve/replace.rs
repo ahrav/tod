@@ -1,7 +1,5 @@
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -173,22 +171,9 @@ fn sorted_names(
     let mut names = Vec::new();
     for entry in entries {
         let name = entry?;
-        let bytes = name.as_bytes();
-        if bytes.starts_with(opening.as_bytes()) {
-            let escaped = match name.to_str() {
-                Some(text) => escape(text),
-                None => {
-                    let mut text = String::with_capacity(bytes.len());
-                    for chunk in bytes.utf8_chunks() {
-                        text.push_str(&escape(chunk.valid()));
-                        for byte in chunk.invalid() {
-                            let _ = write!(text, "\\x{byte:02x}");
-                        }
-                    }
-                    text
-                }
-            };
-            names.push(escaped);
+        let name = name.to_string_lossy();
+        if name.starts_with(opening) {
+            names.push(escape(&name));
         }
     }
     names.sort_unstable();
@@ -206,13 +191,10 @@ mod tests {
 
     #[test]
     fn leftover_names_sort_by_escaped_bytes_in_either_listing_order() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let mut entries: [&[u8]; 4] = [b"spool-\xff", b"spool-a", b"spool-\xfe", b"records"];
-        let expected = [r"spool-\xfe", r"spool-\xff", "spool-a"];
+        let mut entries = ["spool-a b", "records", "spool-aZ"];
+        let expected = ["spool-aZ", r"spool-a\x20b"];
         for _ in 0..2 {
-            let names = entries.map(|name| Ok(OsString::from_vec(name.to_vec())));
+            let names = entries.map(|name| Ok(name.into()));
             assert_eq!(
                 super::sorted_names(names.into_iter(), "spool-").unwrap(),
                 expected

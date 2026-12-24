@@ -13,18 +13,16 @@ pub fn names(first: &Path, second: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let first = CString::new(first.as_os_str().as_bytes())?;
     let second = CString::new(second.as_os_str().as_bytes())?;
-    let (from, to) = (first.as_ptr(), second.as_ptr());
-    let (cwd, flags) = (libc::AT_FDCWD, libc::RENAME_EXCHANGE);
-    // SAFETY: Both C strings remain valid for the kernel's read-only path accesses.
+    // SAFETY: `first` and `second` own NUL-terminated strings that stay valid for reading throughout
+    // `libc::renameat2`, which treats both path pointers as read-only inputs.
     let answer = unsafe {
-        #[cfg(target_env = "uclibc")]
-        {
-            libc::syscall(libc::SYS_renameat2, cwd, from, cwd, to, flags)
-        }
-        #[cfg(not(target_env = "uclibc"))]
-        {
-            libc::renameat2(cwd, from, cwd, to, flags)
-        }
+        libc::renameat2(
+            libc::AT_FDCWD,
+            first.as_ptr(),
+            libc::AT_FDCWD,
+            second.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
     };
     match answer {
         0 => Ok(()),

@@ -11154,29 +11154,6 @@ mod the_word_replace_spool_on_a_stopped_root {
         case.finish();
     }
 
-    fn deny_root_reads(root: &Path) -> std::io::Result<()> {
-        fs::set_permissions(root, Permissions::from_mode(0o300))?;
-        if fs::File::open(root).is_ok() {
-            // Linux capability ABI v3 uses a [version, tid] header and two [effective, permitted, inheritable]
-            // records, one per 32-bit half of each capability mask.
-            unsafe extern "C" {
-                safe fn capget(header: &mut [u32; 2], data: &mut [[u32; 3]; 2]) -> i32;
-                safe fn capset(header: &[u32; 2], data: &[[u32; 3]; 2]) -> i32;
-            }
-            let mut header = [0x2008_0522, 0];
-            let mut data = [[0; 3]; 2];
-            if capget(&mut header, &mut data) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Tid zero selects this test thread. Clear CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH.
-            data[0][0] &= !((1 << 1) | (1 << 2));
-            if capset(&header, &data) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     fn a_root_that_does_not_open_behind_the_retiring_is_named_and_a_start_serves_the_new_spool() {
         let case = Case::new("replace-no-sync");
@@ -11190,7 +11167,7 @@ mod the_word_replace_spool_on_a_stopped_root {
         let mut error = None;
         let answer = replace(&data, opened, now, |first, second| {
             tod_host_os::exchange::names(first, second)?;
-            deny_root_reads(&data)?;
+            fs::set_permissions(&data, Permissions::from_mode(0o300))?;
             error = fs::File::open(&data).err();
             Ok(())
         });
@@ -11214,14 +11191,14 @@ mod the_word_replace_spool_on_a_stopped_root {
         let before = support::listing(&data);
         let opened = support::service_root(&case, &StoreClock::at(START));
         let mode = fs::metadata(&data).expect("the root").permissions();
-        deny_root_reads(&data).expect("the root's mode binds the test thread");
+        fs::set_permissions(&data, Permissions::from_mode(0o300)).expect("a mode");
         let error = fs::read_dir(&data).err();
-        let answer = unexchanged(&data, opened);
+        let answer = error.is_some().then(|| unexchanged(&data, opened));
         fs::set_permissions(&data, mode).expect("the root's mode again");
         let error = error.expect("a user that the mode binds");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         let text = format!("the root did not list: {error}");
-        assert_eq!(answer, Err(text));
+        assert_eq!(answer, Some(Err(text)));
         assert_eq!(support::listing(&data), before);
         case.finish();
     }
