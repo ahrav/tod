@@ -6193,8 +6193,8 @@ fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page(
                 );
                 let read = usize::try_from(gets).expect("a count of reads");
                 assert!(
-                    read >= 2 * page,
-                    "{label}: two reads for each bound event: {read}"
+                    read >= page && (page == 0 || read < 2 * page),
+                    "{label}: at least one read and fewer than two for each bound event: {read}"
                 );
             }
             if depth == 0 {
