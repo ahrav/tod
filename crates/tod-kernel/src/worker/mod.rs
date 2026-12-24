@@ -179,9 +179,8 @@ pub struct Worker {
     /// `commit_error` maps `CommitError::Invalid` to `TooLarge`, so `keep_reached` also removes a source whose chunk
     /// commit or `store_failure` commit returned `CommitError::Invalid`.
     reached: BTreeMap<SourceId, Position>,
-    /// `settle_due_page` removes a wait's entry when its timeout settlement returns `Ok`. A wait
-    /// settled by completion retains its entry until `reached_note` clears `noted`.
-    noted: BTreeMap<CorrelationId, BTreeMap<SourceId, Position>>,
+    noted: BTreeMap<CorrelationId, inbox::WaitNote>,
+    may_have_walk_notes: bool,
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
@@ -245,6 +244,7 @@ impl Worker {
             sources: sources.map(|source| (source, None)).collect(),
             reached: BTreeMap::new(),
             noted: BTreeMap::new(),
+            may_have_walk_notes: false,
             due_after: None,
             completion_after: None,
             claim_after: None,
