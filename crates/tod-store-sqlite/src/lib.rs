@@ -27,6 +27,7 @@
 
 mod error;
 mod layout;
+mod rows;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -1419,8 +1420,12 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     // `strays` takes the page images of the last transaction in `older` as later images. Only pages named before that
     // transaction can trigger `"tail"`.
     let (left, last) = older.frames.split_at(older.before);
-    let stray = pair.strays(left, &[last, &valid.frames].concat()).ok()?;
-    stray.then_some("tail")
+    if pair.strays(left, &[last, &valid.frames].concat()).ok()? {
+        return Some("tail");
+    }
+    rows::read(&header, &pair, &valid, rows::BUDGET)?
+        .tell()
+        .then_some("rows")
 }
 
 /// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
@@ -1511,6 +1516,7 @@ impl Pair {
 #[derive(Default)]
 struct Run {
     frames: Vec<(u32, u64)>,
+    first: usize,
     before: usize,
     committed: usize,
     last: u32,
@@ -1520,6 +1526,9 @@ impl Run {
     fn push(&mut self, page: u32, last: u32, at: u64) {
         self.frames.push((page, at));
         if last > 0 {
+            if self.committed == 0 {
+                self.first = self.frames.len();
+            }
             (self.before, self.committed) = (self.committed, self.frames.len());
             self.last = last;
         }

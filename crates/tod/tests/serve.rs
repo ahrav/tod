@@ -9937,7 +9937,7 @@ mod the_status_judges_a_root_as_a_start_does {
     use std::process::{Command, Stdio};
     use support::Ran;
     use tod::serve::health::{Reason, Refusal};
-    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
     use tod_core::records::{CompartmentId, Key, Position, SourceCursor, SourceId};
 
     const FAILED: &str = "tod status: the stores did not open: ";
@@ -10659,6 +10659,54 @@ mod the_status_judges_a_root_as_a_start_does {
         let lease = tod::stores::lock(&data).expect("the root's lease");
         let judged = tod::serve::wire::judged(&data, lease).map(drop);
         assert_eq!(judged, Ok(()), "a start takes the root");
+        case.finish();
+    }
+
+    #[test]
+    fn s9_a_start_and_two_words_refuse_a_newer_record_store_file_beside_an_older_log() {
+        let case = Case::new("status-judged-lives-rows");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let version = || {
+            let records = support::open_records(&case.layout(), &StoreClock::at(START));
+            let row = records.get(&Key::SourceCursor(support::source()));
+            row.expect("a read").expect("the source's row").version()
+        };
+        let (before, log) = (version(), log_of(&main));
+        let kind = RecordKind::SourceCursor.code();
+        let again = format!("UPDATE record SET version = version + 1 WHERE kind = {kind}");
+        write_and_keep_the_log(&main, &again);
+        let older = fs::read(&log).expect("the older log");
+        assert_eq!(start(&case), 0);
+        assert_eq!(version(), before + 2, "the later start wrote the row again");
+        assert_eq!(
+            fs::read_dir(data.join("records"))
+                .expect("the store")
+                .count(),
+            1
+        );
+        fs::write(&log, older).expect("the older log is laid");
+        mode(&log, 0o600);
+        let laid = bytes_under(&data);
+        let clock = StoreClock::at(START);
+        let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+        host.fns.read_pair = tod_store_sqlite::read_pair;
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        assert!(bytes_under(&data) == laid, "the start changed a file");
+        let unhealthy = support::unhealthy(Reason::Stores.word());
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        for name in ["status", "pause"] {
+            let ran = word(name, &data, None);
+            let line = format!(
+                "tod {name}: the stores did not open: stores: {}: the main file and its log \
+                 are not of one life (rows); lay the whole directory of one copy\n",
+                main.display()
+            );
+            assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line), "{name}");
+            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+            assert!(bytes_under(&data) == laid, "{name} changed a file");
+        }
         case.finish();
     }
 }
