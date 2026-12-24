@@ -1366,16 +1366,12 @@ mod tests {
                 correlation
             };
             let mut seen = self.seen.lock().unwrap();
-            let ids = &mut seen.0;
-            let spent = if self.flaw == Flaw::ForgetsAfterInvalid {
-                ids.remove(&id)
-            } else {
-                ids.contains(&id)
-            };
-            if spent {
+            if !seen.0.insert(id) {
+                if self.flaw == Flaw::ForgetsAfterInvalid {
+                    seen.0.remove(&id);
+                }
                 return Err(ModelError::new(ModelFault::Invalid, "spent"));
             }
-            ids.insert(id);
             let mut answer = InMemoryModelAccess::default().forward(correlation, request)?;
             if self.flaw == Flaw::FirstCostAboveQuote {
                 answer.cost = Cost::from_billionths(answer.cost.billionths() + 1);

@@ -22,11 +22,9 @@ impl Kernel {
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let (task, mut admission) = self.turn_admission(lease, self.running(lease)?)?;
-        let checkpoint = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        let begun = self.run_entry(checkpoint, &task, run, TraceLabel::Checkpoint)?;
-        if begun.is_none() {
-            return Err(KernelError::NotFound(Key::TraceEntry(checkpoint)));
-        }
+        let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
+        let begun = self.run_entry(id, &task, run, TraceLabel::Checkpoint)?;
+        begun.ok_or(KernelError::NotFound(Key::TraceEntry(id)))?;
         let position = self.request_position(&task, run)?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
@@ -68,8 +66,8 @@ impl Kernel {
 
     fn request_position(&self, task: &Task, run: RunId) -> Result<u64, KernelError> {
         let stands = |label, position| {
-            let entry = self.run_entry(run_entry_id(run, label, position), task, run, label)?;
-            Ok::<bool, KernelError>(entry.is_some())
+            self.run_entry(run_entry_id(run, label, position), task, run, label)
+                .map(|entry| entry.is_some())
         };
         let mut position = 0;
         while stands(TraceLabel::Request, position)? {
@@ -95,14 +93,14 @@ impl Turn<'_> {
         let manifest = Manifest::new(parts, Vec::new(), body.len() as u64, hash)
             .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
         let context = self.context(NOTHING);
-        let (stored, payload) = kernel
+        let (stored, expected) = kernel
             .request_blob(&context, &manifest)
             .map_err(kind_only)?;
-        if stored != payload {
+        if stored != expected {
             return Err(KernelError::Contended);
         }
         let absent = [TraceLabel::Output, TraceLabel::Fault].map(|label| self.id(label));
-        self.admit(admission, TraceLabel::Request, &context, payload, &absent)
+        self.admit(admission, TraceLabel::Request, &context, expected, &absent)
     }
 }
 

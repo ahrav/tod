@@ -3417,8 +3417,9 @@ mod acceptance {
 
         #[test]
         fn a_funded_model_turn_puts_no_scope() {
+            let mut draws = Stream::new(tod_seed(), "the provider body of a funded turn");
+            let body: Vec<u8> = (0..100).map(|_| draws.draw() as u8).collect();
             let world = World::funded("a_funded_model_turn_puts_no_scope");
-            let body: Vec<u8> = (0..100).map(|_| world.draw() as u8).collect();
             let (rig, kernel) = (&world.rig, world.kernel());
             let puts = Arc::new(Mutex::new(Vec::new()));
             let (kept, read) = (puts.clone(), world.commit_reader());

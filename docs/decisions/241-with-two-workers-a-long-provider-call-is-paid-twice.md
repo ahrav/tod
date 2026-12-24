@@ -5,10 +5,11 @@ Decision D8 of the specification in issue 239. No line of `Kernel::provider_call
 send. The condition is one worker a store. Under it a call that outlasts the lease's term of 30,000 ms loses nothing: a
 renewal judges the token and the task's state and no expiry, so the one holder renews its own expired lease.
 
-**The limit.** With two workers on one store, a call longer than the term lets the second worker claim the task inside
-the call. The first call's output and charge are stored once, the release guard answers `LeaseLost`, and the first run
-reads no byte of the answer. The second worker's session runs from the record and asks again. So the provider request is
-sent twice and paid twice.
+**The limit.** With two workers on one store, a call still in flight past the lease's expiry lets the second worker claim
+the task inside the call. The worker renews once 20,000 ms or less of the term remain, so a call of about 20 s can
+already reach that point. The first call's output and charge are stored once, the release guard answers `LeaseLost`, and
+the first run reads no byte of the answer. The second worker's session runs from the record and asks again. So the
+provider request is sent twice and paid twice.
 
 No ledger operation is dispatched twice: a fenced commit of the run that lost its lease applies nowhere. The
 specification of the runner's host side (issue 72) has a takeover's successor finish from the record alone, and that

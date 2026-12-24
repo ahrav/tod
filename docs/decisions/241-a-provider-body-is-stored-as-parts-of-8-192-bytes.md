@@ -15,8 +15,8 @@ changes.
   reading in which those reads show.
 - **What the form keeps of the plan, and what it leaves.** The project's plan records a model request as a list of event
   references and cache breakpoints, never as a copy of the prompt. A wrapped program hands over one whole body, and the
-  kernel reads no byte of it, so it cannot name events inside it. The form holds a shared leading part once, since the
-  blob store keeps equal blobs once in a compartment. It holds no reference to an event.
+  kernel reads no byte of it for its meaning, so it cannot name events inside it. The form holds a shared leading part
+  once, since the blob store keeps equal blobs once in a compartment. It holds no reference to an event.
 - **The arithmetic.** Take a session of 200 turns of about 4,000 bytes a turn in which each body begins with the one
   before. Stored bytes by form: 80.4 MB by whole copies, 1.90 MB by parts of 4,096 bytes, 1.98 MB by parts of 8,192,
   2.63 MB at 16,384, 7.32 MB at 65,536, and 0.8 MB by references to events. 8,192 stands within a twentieth of the least

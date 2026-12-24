@@ -596,7 +596,7 @@ fn put_history(case: &Case, task: TaskId, open: [u64; 2], answered: u64, bytes: 
     }
 }
 
-fn provider_policy(draws: &mut Stream) -> ModelPolicy {
+fn policy_at_64(draws: &mut Stream) -> ModelPolicy {
     let model = ModelVersion::new(&format!("model-{}", draws.between(1, 9))).unwrap();
     let rules = InstructionVersion::new(&format!("rules-{}", draws.between(1, 9))).unwrap();
     ModelPolicy::new(model, rules, vec![], 64)
@@ -631,13 +631,8 @@ impl Handle {
 
 impl Case {
     fn provider(&self) -> ProviderPolicy {
-        let ModelPolicy {
-            model,
-            instructions,
-            max_output,
-            ..
-        } = self.policy.clone();
-        ProviderPolicy::new(model, instructions, max_output)
+        let policy = self.policy.clone();
+        ProviderPolicy::new(policy.model, policy.instructions, policy.max_output)
     }
 
     fn inside_the_send(&self, hook: impl FnOnce() + Send + 'static) -> Arc<AtomicUsize> {
@@ -691,30 +686,29 @@ impl Case {
 
     #[track_caller]
     fn spent(&self, holds: &[u64], settled: u64) {
-        let row = spend_of(&self.rig, self.scope).map(|(row, _)| row);
-        let held = row.iter().flat_map(|row| &row.holds);
+        let row = spend_of(&self.rig, self.scope);
+        let held = row.iter().flat_map(|(row, _)| &row.holds);
         let held: Vec<u64> = held.map(|hold| hold.amount.billionths()).collect();
-        let stood = row.as_ref().map_or(0, |row| row.settled.billionths());
+        let stood = row.as_ref().map_or(0, |(row, _)| row.settled.billionths());
         let rule = "the scope's holds and its settled spend";
         assert_eq!((&held[..], stood), (holds, settled), "{rule}");
+        let version = row.map_or(0, |(_, version)| version);
+        assert_eq!(
+            self.observer.runs() as u64,
+            version,
+            "the observer judged each put of the spend row"
+        );
     }
 
     #[track_caller]
     fn forwarded_alone(&self, sent: usize) {
-        let logs = (
-            self.stand_in().forwards().len(),
-            self.stand_in().calls().len(),
-        );
+        let stand_in = self.stand_in();
+        let logs = (stand_in.forwards().len(), stand_in.calls().len());
         assert_eq!(logs, (sent, 0), "the stand-in's forwards and calls");
-        for entry in self.rig.trace_entries() {
-            assert!(
-                ![TraceLabel::Input, TraceLabel::LateOutput]
-                    .iter()
-                    .any(|label| label.as_str() == entry.kind.as_str()),
-                "a provider call writes no {}",
-                entry.kind.as_str()
-            );
-        }
+        let barred = [TraceLabel::Input, TraceLabel::LateOutput].map(TraceLabel::kind);
+        let entries = self.rig.trace_entries();
+        let stray = entries.iter().find(|entry| barred.contains(&entry.kind));
+        assert_eq!(stray, None, "no input and no late output stands");
     }
 }
 
@@ -4690,7 +4684,7 @@ mod acceptance {
         #[test]
         fn provider_call_is_reserved_before_it_is_sent_and_settled_after() {
             let mut draws = stream("provider_call_is_reserved_before_it_is_sent_and_settled_after");
-            let policy = provider_policy(&mut draws);
+            let policy = policy_at_64(&mut draws);
             let served = ModelVersion::new(&format!("served-{}", draws.between(1, 9))).unwrap();
             let [body, faulted] = [0, 1].map(|_| no_text(&mut draws, 100));
 
@@ -4775,6 +4769,7 @@ mod acceptance {
                 }],
                 "one forward under the hold's id: the body, the policy's model and limit"
             );
+            assert_eq!(handle.quotes.invoked(), 1, "the verb asks the port once");
             let request = case.entry(TraceLabel::Request, 0);
             assert!(request.is_some());
             assert_eq!(
@@ -4823,7 +4818,7 @@ mod acceptance {
         #[test]
         fn overlapping_provider_calls_at_the_cap_admit_one() {
             let mut draws = stream("overlapping_provider_calls_at_the_cap_admit_one");
-            let policy = provider_policy(&mut draws);
+            let policy = policy_at_64(&mut draws);
             let [body, refused] = [0, 1].map(|_| no_text(&mut draws, 100));
 
             let case = Case::new(policy, 400_000);
@@ -4879,7 +4874,7 @@ mod acceptance {
         #[test]
         fn a_provider_body_is_stored_by_parts_that_later_bodies_share() {
             let mut draws = stream("a_provider_body_is_stored_by_parts_that_later_bodies_share");
-            let policy = provider_policy(&mut draws);
+            let policy = policy_at_64(&mut draws);
             let first = no_text(&mut draws, 20_000);
             let second = [&first[..16_384], &no_text(&mut draws, 3_616)].concat();
             assert_ne!(first[16_384..], second[16_384..]);
@@ -4889,7 +4884,7 @@ mod acceptance {
             let lease = handle.worker.lease(&case.rig, case.scope);
             handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
             let mut put = Vec::new();
-            for (position, body) in [(0, &first), (1, &second)] {
+            for (position, body) in [(0, &first), (1, &second), (2, &first)] {
                 let before = handle.blobs.puts();
                 let outcome = handle.provide(&case, &lease, case.run, body);
                 assert!(
@@ -4899,6 +4894,8 @@ mod acceptance {
                 assert!(case.entry(TraceLabel::Output, position).is_some());
                 let parts = [&body[..8_192], &body[8_192..16_384], &body[16_384..]];
                 case.stores_body(position, &parts, body);
+                let sent = case.stand_in().forwards().pop().unwrap();
+                assert!(sent.body == *body, "call {position} sends the whole body");
                 let puts = handle.blobs.puts()[before.len()..].to_vec();
                 assert_eq!(puts[..3], parts, "the parts are put in order");
                 let fresh = puts.iter().filter(|bytes| !before.contains(bytes));
@@ -4906,19 +4903,19 @@ mod acceptance {
             }
             assert_eq!(
                 put,
-                [(5, 5), (5, 3)],
-                "each call puts three parts, the manifest and the answer, and the second shares two parts"
+                [(5, 5), (5, 3), (5, 0)],
+                "each call puts three parts, the manifest and the answer; the second shares two parts, the third all"
             );
             let [one, two] = [0, 1].map(|position| case.manifest(position));
             assert_eq!(one.parts()[..2], two.parts()[..2]);
             assert_ne!(one.parts()[2], two.parts()[2]);
-            case.forwarded_alone(2);
+            case.forwarded_alone(3);
         }
 
         #[test]
         fn a_provider_answer_over_its_bound_is_an_unknown_fault() {
             let mut draws = stream("a_provider_answer_over_its_bound_is_an_unknown_fault");
-            let policy = provider_policy(&mut draws);
+            let policy = policy_at_64(&mut draws);
             let [over, at] = [0, 1].map(|_| no_text(&mut draws, 100));
 
             let case = Case::new(policy, ROOMY);
@@ -4959,14 +4956,14 @@ mod acceptance {
             assert_eq!(output.len(), 1_048_577);
             let stored = case.entry(TraceLabel::Output, 1).unwrap();
             assert!(case.payload(&stored) == output, "the answer is stored");
-            case.spent(&[], 356_000 + 228_000);
+            case.spent(&[], 584_000);
             case.forwarded_alone(2);
         }
 
         #[test]
         fn a_provider_answer_is_withheld_where_its_authority_ended() {
             let mut draws = stream("a_provider_answer_is_withheld_where_its_authority_ended");
-            let policy = provider_policy(&mut draws);
+            let policy = policy_at_64(&mut draws);
             let [body, next] = [0, 1].map(|_| no_text(&mut draws, 100));
 
             for inside in [true, false] {
@@ -4985,7 +4982,7 @@ mod acceptance {
                 let taker = peer.worker.kernel.clone();
                 let claim = move || {
                     clock.advance(31_000);
-                    let taken = taker.claim(task).map(|taken| taken.token);
+                    let taken = taker.claim(task).map(|taken| taken.token.get());
                     *kept.lock().unwrap() = Some(taken);
                 };
                 if inside {
@@ -4996,12 +4993,7 @@ mod acceptance {
                 let tried = handle.worker.hooked().commit_attempts().len();
                 let answer = handle.provide(&case, &lease, case.run, &body);
                 assert_eq!(answer, Err(KernelError::LeaseLost), "{place}");
-                let token = lease.token.successor().unwrap();
-                assert_eq!(
-                    *taken.lock().unwrap(),
-                    Some(Ok(token)),
-                    "{place} is granted"
-                );
+                assert_eq!(*taken.lock().unwrap(), Some(Ok(2)), "{place} is granted");
                 let attempts = handle.worker.hooked().commit_attempts()[tried..].to_vec();
                 let fenced = Err(CommitError::Fenced(task));
                 let (want, sent, settled, cost) = if inside {
@@ -5055,7 +5047,7 @@ mod acceptance {
         #[test]
         fn provider_call_survives_a_kill_ahead_of_each_commit() {
             let mut draws = stream("provider_call_survives_a_kill_ahead_of_each_commit");
-            let policy = provider_policy(&mut draws);
+            let policy = policy_at_64(&mut draws);
             let plans: Vec<[Vec<u8>; 2]> = (1..=5)
                 .map(|_| [0, 1].map(|_| no_text(&mut draws, 100)))
                 .collect();
@@ -5071,9 +5063,15 @@ mod acceptance {
                     .kill_after(first.records().commits() + kill - 1);
                 let answer = first.provide(&case, &lease, case.run, &killed);
                 assert!(first.records().killed(), "kill {kill} refused a commit");
-                let refusal = match kill {
-                    2 | 3 => kind_alone(PortErrorKind::OutcomeUnknown),
-                    _ => KernelError::Unavailable,
+                let unknown = kind_alone(PortErrorKind::OutcomeUnknown);
+                let unavailable = KernelError::Unavailable;
+                let (none, hold): (&[u64], &[u64]) = (&[], &[356_000]);
+                let (refusal, entries, sent, holds, settled, after) = match kill {
+                    1 => (unavailable, [false; 3], 0, none, 0, 228_000),
+                    2 => (unknown, [false; 3], 0, hold, 0, 228_000),
+                    3 => (unknown, [true, false, false], 1, hold, 0, 228_000),
+                    4 => (unavailable, [true, true, false], 1, hold, 0, 228_000),
+                    _ => (unavailable, [true, true, false], 1, none, 228_000, 456_000),
                 };
                 assert_eq!(answer, Err(refusal), "kill {kill} returns no answer");
                 if kill == 1 {
@@ -5081,22 +5079,17 @@ mod acceptance {
                     assert_eq!(after, before, "a refused hold leaves no row and no blob");
                 }
                 let dead_rows = || {
-                    [TraceLabel::Request, TraceLabel::Output, TraceLabel::Fault].map(|label| {
-                        let key = Key::TraceEntry(run_entry_id(case.run, label, 0));
-                        rig.observer().get(&key).unwrap()
-                    })
+                    let mut rows = snapshot(rig.observer());
+                    rows.retain(|row| {
+                        matches!(row.record(), Record::TraceEntry(entry) if entry.run == case.run)
+                    });
+                    rows
                 };
-                let dead = dead_rows();
-                let hold: &[u64] = &[356_000];
-                let (entries, sent, holds, settled) = match kill {
-                    1 => ([false; 3], 0, &[][..], 0),
-                    2 => ([false; 3], 0, hold, 0),
-                    3 => ([true, false, false], 1, hold, 0),
-                    4 => ([true, true, false], 1, hold, 0),
-                    _ => ([true, true, false], 1, &[][..], 228_000),
-                };
+                let held = || spend_of(rig, case.scope).map_or(vec![], |(row, _)| row.holds);
+                let dead = (dead_rows(), held());
                 assert_eq!(
-                    dead.each_ref().map(Option::is_some),
+                    [TraceLabel::Request, TraceLabel::Output, TraceLabel::Fault]
+                        .map(|label| case.entry(label, 0).is_some()),
                     entries,
                     "kill {kill}: the request, output and fault entries that stand"
                 );
@@ -5118,11 +5111,11 @@ mod acceptance {
                     assert!(own.is_some(), "kill {kill}: the successor's {label:?}");
                 }
                 assert_eq!(
-                    dead_rows(),
+                    (dead_rows(), held()),
                     dead,
-                    "kill {kill}: the dead run's rows keep their store versions"
+                    "kill {kill}: the dead run's rows keep their store versions, and its hold stands"
                 );
-                case.spent(holds, settled + 228_000);
+                case.spent(holds, after);
                 case.forwarded_alone(sent + 1);
             }
         }

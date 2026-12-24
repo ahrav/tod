@@ -2,10 +2,11 @@
 Area: Kernel verbs
 
 Decision D11 of the specification in issue 239. This adds to
-`79-reserve-spend-and-settle-spend-hold-a-request-s-spend-and-se.md`. A kill between the hold and the settle of a
-`Kernel::provider_call`, or a store failure at the hold's commit or at a settle, leaves the hold on the scope's row. The
-hold counts against the cap, so the scope can spend less than its cap and never more. A successor asks again under a new
-run id and a new reservation, and is answered where the cap holds the dead hold and the new quote.
+`79-reserve-spend-and-settle-spend-hold-a-request-s-spend-and-se.md`. Three things leave the hold of a
+`Kernel::provider_call` on the scope's row: a kill between the hold and the settle, a commit of the hold that applied
+and whose reply was lost, and a settle that did not apply, through a store failure or eight version conflicts. The hold
+counts against the cap, so the scope can spend less than its cap and never more. A successor asks again under a new run
+id and a new reservation, and is answered where the cap holds the dead hold and the new quote.
 
 What a kill ahead of each commit of an answered call leaves:
 
