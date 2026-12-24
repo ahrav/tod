@@ -435,7 +435,7 @@ fn falling(dir: &Path, table: usize) -> String {
     format!("the table's root, page {table}, an interior page: {answers:?}")
 }
 
-fn child(main: &Path) -> String {
+pub(super) fn child(main: &Path) -> String {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut command = Command::new(exe);
     command.args(["--exact", NAME, "--nocapture", "--test-threads=1"]);

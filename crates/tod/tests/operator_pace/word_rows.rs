@@ -99,6 +99,7 @@ fn window(kept: &Path) {
     let (source, dir) = (support::source(), d.join("spool"));
     let tries = knob("TOD_WORDROWS_TRIES", 100);
     let wait = Duration::from_micros(knob("TOD_WORDROWS_WAIT_US", 0));
+    let delay = knob("TOD_WORDROWS_DELAY_US", 0);
     let mut tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut shown = 0;
     for nth in 0..tries {
@@ -131,7 +132,11 @@ fn window(kept: &Path) {
                 let put = spool.append(&source, &support::arrival(&id)).ok()?;
                 Some((put.get(), from.elapsed().as_micros()))
             });
-            let said = word_said(&d, None);
+            let said = if delay > 0 {
+                traced_word(&d, &at.side.dir.join("word.trace"), label, delay)
+            } else {
+                word_said(&d, None)
+            };
             halt.store(true, Ordering::SeqCst);
             (said, writer.join().expect("the writer ends"))
         });
@@ -183,30 +188,105 @@ fn window(kept: &Path) {
     at.finish();
 }
 
+fn traced_word(
+    named: &Path,
+    trace: &Path,
+    label: &str,
+    delay_us: u64,
+) -> (Option<i32>, Vec<String>, Vec<String>, u128) {
+    let mut command = std::process::Command::new("strace");
+    let calls = "trace=flock,renameat2,renameat,rename,fsync,readlink";
+    if std::env::var("TOD_WORDROWS_TRACE").is_ok_and(|kind| kind == "bpf") {
+        command.arg("--seccomp-bpf");
+    }
+    command.args(["-f", "-ttt", "-T", "-e", calls]);
+    if delay_us > 0 {
+        command.args(["-e", &format!("inject=renameat2:delay_enter={delay_us}")]);
+    }
+    command.arg("-o");
+    command.arg(trace).arg(env!("CARGO_BIN_EXE_tod"));
+    command.arg("replace-spool").arg(named);
+    let from = Instant::now();
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the tracer runs");
+    let took = from.elapsed().as_millis();
+    let lines = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let traced = std::fs::read_to_string(trace).unwrap_or_default();
+    let traced: Vec<&str> = traced.lines().collect();
+    let exchange = traced
+        .iter()
+        .position(|line| line.contains("RENAME_EXCHANGE"));
+    let from_line = exchange.map_or(traced.len().saturating_sub(12), |at| at.saturating_sub(6));
+    for line in &traced[from_line..] {
+        println!("{label}: traced: {line}");
+    }
+    (
+        output.status.code(),
+        lines(&output.stdout),
+        lines(&output.stderr),
+        took,
+    )
+}
+
 fn spelled(kept: &Path, row: &str) {
     let label = format!("word-{row}");
     let at = WordRoot::copied(&label, kept);
     let d = data(at.root());
     at.to_its_end(&label);
-    let named = if row == "link" {
-        let link = at.side.dir.join("link-to-data");
-        std::os::unix::fs::symlink(&d, &link).expect("the link is made");
-        link
-    } else {
-        d.join("spool").join("..")
-    };
-    let spelling = if row == "link" {
-        "a link to the root"
-    } else {
-        "<root>/spool/.."
+    let inside = d.join("spool").join("inside");
+    let (named, spelling) = match row {
+        "link" => {
+            let link = at.side.dir.join("link-to-data");
+            std::os::unix::fs::symlink(&d, &link).expect("the link is made");
+            (link, "a link to the root")
+        }
+        "mid-link" => {
+            let link = at.side.dir.join("link-to-above");
+            let above = d.parent().expect("a directory above data");
+            std::os::unix::fs::symlink(above, &link).expect("the link is made");
+            let last = d.file_name().expect("the name of data");
+            (
+                link.join(last),
+                "a link to the directory above the root, then the root's name",
+            )
+        }
+        "inside" => {
+            std::fs::create_dir(&inside).expect("a directory inside the spool");
+            (inside.join("..").join(".."), "<root>/spool/inside/../..")
+        }
+        "inside-link" => {
+            let up = d.join("spool").join("up");
+            std::os::unix::fs::symlink("..", &up).expect("a link inside the spool");
+            (up.join("."), "<root>/spool/up/. where up is a link to ..")
+        }
+        "dot" => (d.join("."), "<root>/."),
+        "plain" => (d.clone(), "<root>"),
+        _ => (d.join("spool").join(".."), "<root>/spool/.."),
     };
     let ahead = names_under(&d);
-    let said = word_said(&named, None);
+    let said = if std::env::var_os("TOD_WORDROWS_TRACE").is_some() {
+        traced_word(&named, &at.side.dir.join("word.trace"), &label, 0)
+    } else {
+        word_said(&named, None)
+    };
     at.told(&format!("{label}: the root named as {spelling}"), &said);
     println!(
         "{label}: names ahead of the word {ahead:?}; the spool behind it: {}",
         spool_reads(&d.join("spool")).0
     );
+    for name in names_under(&d) {
+        if name.starts_with("spool-") {
+            println!(
+                "{label}: behind the word {name} holds {:?}",
+                names_under(&d.join(&name))
+            );
+        }
+    }
     let again = word_said(&named, None);
     at.told(&format!("{label}: a second word by the same name"), &again);
     let (unit, came) = at.up(&label, "word-spelled");
@@ -235,7 +315,9 @@ fn the_word_is_said_beside_a_holder_of_the_spool_and_beside_a_late_writer() {
         match row {
             "held" => held(&kept, false),
             "late-holder" => held(&kept, true),
-            "link" | "through-spool" => spelled(&kept, row),
+            "link" | "through-spool" | "mid-link" | "inside" | "inside-link" | "dot" | "plain" => {
+                spelled(&kept, row);
+            }
             "window" => window(&kept),
             other => panic!("no such row: {other}"),
         }

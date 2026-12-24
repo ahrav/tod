@@ -27,6 +27,12 @@ mod fourth_read;
 #[path = "operator_pace/word_rows.rs"]
 mod word_rows;
 
+#[path = "operator_pace/page_cuts.rs"]
+mod page_cuts;
+
+#[path = "operator_pace/plain_rows.rs"]
+mod plain_rows;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15179,6 +15185,12 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let cut_in_place = std::env::var_os("TOD_TELL_CUT_IN_PLACE").is_some();
     let mut cut_tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut cut_spoke: Vec<String> = Vec::new();
+    let page_cut_ms = knob("TOD_TELL_PAGE_CUT_MS", 0);
+    let page_cut_bounds = knob("TOD_TELL_PAGE_CUT_BOUNDS", 0);
+    let (mut page_cuts, mut page_cut_logs) = (page_cuts::PageCuts::default(), 0_u64);
+    let mut page_cuts_below = page_cuts::PageCuts::default();
+    let way_on = std::env::var("TOD_TELL_WAY_ON").unwrap_or_default();
+    let mut way_on_tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut count_strays = |place: &str, pair: &Pair| {
         let [size, _, counter, ..] = pair.verdicts();
         *strays
@@ -15614,6 +15626,89 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     }
                     prefix_odd_logs += u64::from(any_odd);
                 }
+                if page_cut_ms > 0 && store == "records" && pair.commits > 0 {
+                    let beside = data(root).ancestors().nth(4).unwrap_or(root).to_path_buf();
+                    let scratch = beside.join(format!("page-cuts-{}", std::process::id()));
+                    let main = data(root).join(&pair.name);
+                    let (copied, limit) =
+                        (pair.copied.unwrap_or(0), Duration::from_millis(page_cut_ms));
+                    let stop = format!("stop {nth} {kind}, {} frames of the index copied", copied);
+                    let began = Instant::now();
+                    let got =
+                        page_cuts::page_cuts_of(&main, &scratch, copied, None, limit, &stop, false);
+                    println!(
+                        "{label}: page cuts: {stop}: pages a pass would write {}, pages the main file held \
+                         {}, pages left unread at the time bound {}, distinct cut pages read {}, pages \
+                         with a cut that the read tells {}, in {} ms",
+                        got.written,
+                        got.laid,
+                        got.unread,
+                        got.states,
+                        got.told_pages,
+                        began.elapsed().as_millis()
+                    );
+                    page_cut_logs += 1;
+                    page_cuts.add(got);
+                    let frames = pair.frames;
+                    for _ in 0..page_cut_bounds {
+                        if frames <= copied + 1 {
+                            break;
+                        }
+                        let span = (frames - copied - 1) as u64;
+                        let bound = copied + 1 + usize::try_from(draw(span)).unwrap_or(0);
+                        let stop = format!("{stop}, a pass bounded at frame {bound} of {frames}");
+                        let got = page_cuts::page_cuts_of(
+                            &main,
+                            &scratch,
+                            copied,
+                            Some(bound),
+                            limit,
+                            &stop,
+                            false,
+                        );
+                        page_cuts_below.add(got);
+                    }
+                }
+                if !way_on.is_empty() && store == "records" {
+                    use std::os::unix::fs::FileExt;
+
+                    let beside = data(root).ancestors().nth(4).unwrap_or(root).to_path_buf();
+                    let scratch = beside.join(format!("way-on-{}", std::process::id()));
+                    let main = data(root).join(&pair.name);
+                    let (copied, limit) = (pair.copied.unwrap_or(0), Duration::from_secs(300));
+                    let mut cut = "no cut written".to_owned();
+                    if way_on == "cut" && pair.commits > 0 {
+                        let found =
+                            page_cuts::page_cuts_of(&main, &scratch, copied, None, limit, "", true);
+                        if let Some((place, made, line)) = found.first_told {
+                            let real = File::options().write(true).open(&main);
+                            let wrote =
+                                real.is_ok_and(|real| real.write_all_at(&made, place).is_ok());
+                            cut = format!(
+                                "a told cut written into the root ({wrote}): {line}; the built read of the \
+                                 root then: {:?}",
+                                built_read(&main)
+                            );
+                        }
+                    }
+                    let told_ahead = cut.contains("Some(Some");
+                    let mended = cut_rows::child(&main);
+                    let behind = built_read(&main);
+                    let log = fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
+                    println!(
+                        "{label}: way on: stop {nth} {kind}: frames {} commits {}: {cut}; the engine's \
+                         checkpoint by a child of the test: {mended}; the log then holds {log:?} bytes; the \
+                         built read behind it: {behind:?}",
+                        pair.frames, pair.commits
+                    );
+                    let sound = mended.contains("integrity_check=ok") && mended.contains("busy=0");
+                    *way_on_tally
+                        .entry(format!(
+                            "a told cut ahead={told_ahead}; the checkpoint ran and the engine's check \
+                             reads ok={sound}; the built read behind it: {behind:?}"
+                        ))
+                        .or_default() += 1;
+                }
                 if cuts > 0 && pair.commits > 0 {
                     let beside = data(root).ancestors().nth(4).unwrap_or(root).to_path_buf();
                     let scratch = beside.join(format!("cuts-{}", std::process::id()));
@@ -15764,6 +15859,26 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
          read's answer: {cut_tally:#?}; cut pages that it spoke of: {} {cut_spoke:#?}",
         cut_spoke.len()
     );
+    for (name, cuts) in [("whole", &page_cuts), ("bounded", &page_cuts_below)] {
+        println!(
+            "{label}: page cuts ({name} log): logs {page_cut_logs}; pages a pass would write {}; pages the \
+             main file held {}; pages left unread at the time bound {}; cut places {}; distinct cut pages \
+             read {}; pages with a cut that the read tells {}; answers at whole prefixes {:#?}; answers at \
+             cut pages (distinct pages, cut places) \
+             {:#?}; cut pages that the read spoke of: {} {:#?}",
+            cuts.written,
+            cuts.laid,
+            cuts.unread,
+            cuts.places,
+            cuts.states,
+            cuts.told_pages,
+            cuts.whole,
+            cuts.mixed,
+            cuts.lines.len(),
+            cuts.lines
+        );
+    }
+    println!("{label}: way on ({way_on:?}): by stop: {way_on_tally:#?}");
     let said_by_starts = fs::read_to_string(side.dir.join("err")).unwrap_or_default();
     for line in said_by_starts
         .lines()
