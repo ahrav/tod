@@ -31,7 +31,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -111,6 +111,40 @@ const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
+const PAIR_FRAMES: u64 = 1 << 20;
+const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+    0
+} else if cfg!(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "m68k",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)) {
+    0o4000 | 0o100_000
+} else if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6"
+)) {
+    0o200 | 0o400_000
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    0o40_000 | 0o400_000
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    target_arch = "loongarch64",
+    target_arch = "csky",
+    target_arch = "hexagon"
+)) {
+    0o4000 | 0o400_000
+} else {
+    0
+};
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
@@ -1321,6 +1355,230 @@ fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
         sum[1] = sum[1].wrapping_add(two).wrapping_add(sum[0]);
     }
     sum
+}
+
+#[must_use]
+pub fn read_pair(main: &Path) -> Option<&'static str> {
+    let (log, index) = (sidecar(main, "-wal"), sidecar(main, "-shm"));
+    let (named, logged) = (regular(main).ok()??, regular(&log).ok()??);
+    if logged.len() <= LOG_HEADER {
+        return None;
+    }
+    let indexed = regular(&index).ok()?;
+    let (main, log) = (same_file(main, &named)?, same_file(&log, &logged)?);
+    let held = main.metadata().ok()?.len();
+    let mut header = [0; 100];
+    main.read_exact_at(&mut header, 0).ok()?;
+    let size = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536,
+        size => u64::from(size),
+    };
+    if !size.is_power_of_two() || size < 512 {
+        return None;
+    }
+    let Walked {
+        salts,
+        valid,
+        older,
+    } = walk(&log, size, PAIR_FRAMES)?;
+    let pages = held / size;
+    let named = valid.frames.iter().map(|one| u64::from(one.0)).collect();
+    if uncovered(size, pages, valid.last, &named) {
+        return Some("cover");
+    }
+    let count = copied(&index, indexed.as_ref(), salts)?;
+    let (first, later) = valid.frames.split_at(count.min(valid.frames.len()));
+    let pair = Pair {
+        main,
+        log,
+        size,
+        pages,
+    };
+    let past = |one: &(u32, u64)| u64::from(one.0) > pages;
+    if pair.strays(first, later).ok()? || first.iter().any(past) {
+        return Some("index");
+    }
+    // `strays` takes the page images of the last transaction in `older` as later images. Only pages named before that
+    // transaction can trigger `"tail"`.
+    let (left, last) = older.frames.split_at(older.before);
+    let stray = pair.strays(left, &[last, &valid.frames].concat()).ok()?;
+    stray.then_some("tail")
+}
+
+/// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
+/// `path` changes.
+fn same_file(path: &Path, named: &fs::Metadata) -> Option<File> {
+    let mut options = OpenOptions::new();
+    let file = options
+        .read(true)
+        .custom_flags(READ_FLAGS)
+        .open(path)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    ((found.dev(), found.ino()) == (named.dev(), named.ino())).then_some(file)
+}
+
+fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
+    // SQLite reserves the page that contains byte offset 2^30 for locking.
+    let lock = (1 << 30) / size + 1;
+    (pages + 1..=u64::from(last)).any(|page| page != lock && !named.contains(&page))
+}
+
+/// `copied` returns the word at byte 96 of the index, the count of frames that a checkpoint copied. It returns 0
+/// where `named` is `None` or its length is below 136, where the header's two copies differ, or where bytes 32 to 39
+/// differ from `salts`. It returns `None` where the open or the read fails.
+fn copied(index: &Path, named: Option<&fs::Metadata>, salts: [u8; 8]) -> Option<usize> {
+    let mut header = [0; 136];
+    let Some(named) = named.filter(|named| named.len() >= 136) else {
+        return Some(0);
+    };
+    same_file(index, named)?
+        .read_exact_at(&mut header, 0)
+        .ok()?;
+    if header[..48] != header[48..96] || header[32..40] != salts {
+        return Some(0);
+    }
+    let count = u32::from_ne_bytes(header.as_chunks::<4>().0[24]);
+    Some(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+struct Pair {
+    main: File,
+    log: File,
+    size: u64,
+    pages: u64,
+}
+
+impl Pair {
+    /// `strays` compares each page that `first` names and the main file holds with that page's last image in `first`
+    /// and then with its images in `later`. It visits `later` in order. Each image extends the matched suffix by the
+    /// number of consecutive matching bytes immediately before it, which can be zero. `strays` returns `Ok(false)`
+    /// where the matched suffix of each such page is the whole page.
+    fn strays(&self, first: &[(u32, u64)], later: &[(u32, u64)]) -> std::io::Result<bool> {
+        let mut offsets = BTreeMap::new();
+        for &(page, at) in first {
+            offsets.insert(page, vec![at]);
+        }
+        for (page, at) in later {
+            if let Some(named) = offsets.get_mut(page) {
+                named.push(*at);
+            }
+        }
+        let size = usize::try_from(self.size).unwrap_or(PIECE);
+        let (mut stands, mut image) = (vec![0; size], vec![0; size]);
+        'pages: for (page, named) in offsets {
+            let before = u64::from(page).checked_sub(1);
+            let Some(before) = before.filter(|before| *before < self.pages) else {
+                continue;
+            };
+            self.main.read_exact_at(&mut stands, before * self.size)?;
+            let mut open = size;
+            for at in named {
+                self.log.read_exact_at(&mut image, at)?;
+                if image[..open] == stands[..open] {
+                    continue 'pages;
+                }
+                let ends = image[..open].iter().rev().zip(stands[..open].iter().rev());
+                open -= ends.take_while(|(one, other)| one == other).count();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// `frames` stores `(page number, page-image offset in the log)` pairs. `before` counts frames through the penultimate
+/// commit frame, and `committed` counts frames through the last one. `last` is the last commit frame's size field, the
+/// database's size in pages.
+#[derive(Default)]
+struct Run {
+    frames: Vec<(u32, u64)>,
+    before: usize,
+    committed: usize,
+    last: u32,
+}
+
+impl Run {
+    fn push(&mut self, page: u32, last: u32, at: u64) {
+        self.frames.push((page, at));
+        if last > 0 {
+            (self.before, self.committed) = (self.committed, self.frames.len());
+            self.last = last;
+        }
+    }
+}
+
+struct Walked {
+    salts: [u8; 8],
+    valid: Run,
+    older: Run,
+}
+
+/// `walk` returns `None` for a log shorter than its 32-byte header, for a header whose magic or page size is
+/// unknown, for more than `bound` whole frames by the log's length, and for a failed read. `valid` holds the leading
+/// frames that carry the header's salts, a page number above 0 and the running checksum; it is empty under a header
+/// that fails its own checksum. `older` holds the later frames whose first salt is the header's less one (wrapping)
+/// and whose salts and checksum continue those of the preceding frame. `older` starts with the second frame of such a
+/// run. A later frame with the header's first salt empties `older`, and the walk goes on. A frame with other salts
+/// ends the walk. A checksum that breaks the run empties `older` and ends the walk. Both runs end at their last commit
+/// frame.
+fn walk(log: &File, size: u64, bound: u64) -> Option<Walked> {
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let behind = log.metadata().ok()?.len().checked_sub(LOG_HEADER)?;
+    let mut header = [0; 32];
+    log.read_exact_at(&mut header, 0).ok()?;
+    let count = behind / (size + 24);
+    let known = word(&header, 0) & !1 == 0x377f_0682 && u64::from(word(&header, 8)) == size;
+    if !known || count > bound {
+        return None;
+    }
+    let (salts, first) = (header.as_chunks::<8>().0[2], word(&header, 16));
+    let end = LOG_HEADER + count * (size + 24);
+    let frame = usize::try_from(size + 24).unwrap_or(PIECE);
+    let span = (PIECE / frame).max(1) * frame;
+    let mut piece = vec![0; span];
+    let big = header[3] & 1 == 1;
+    let mut sum = checksum([0, 0], &header[..24], big);
+    let mut chained = whole_header(&header);
+    let (mut valid, mut older) = (Run::default(), Run::default());
+    let mut ahead: Option<([u8; 8], [u32; 2])> = None;
+    'log: for at in (LOG_HEADER..end).step_by(span) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(span));
+        log.read_exact_at(&mut piece, at).ok()?;
+        for (each, offset) in piece.chunks_exact(frame).zip((at + 24..).step_by(frame)) {
+            let (page, last, held) = (word(each, 0), word(each, 4), each.as_chunks::<8>().0[1]);
+            let (salt, stored) = (word(each, 8), [word(each, 16), word(each, 20)]);
+            let chain = |sum| checksum(checksum(sum, &each[..8], big), &each[24..], big);
+            if chained {
+                sum = chain(sum);
+                chained = page > 0 && held == salts && sum == stored;
+            }
+            if chained {
+                valid.push(page, last, offset);
+            } else if salt == first {
+                (ahead, older) = (None, Run::default());
+            } else if salt != first.wrapping_sub(1) || ahead.is_some_and(|one| one.0 != held) {
+                break 'log;
+            } else if ahead.is_some_and(|one| chain(one.1) != stored) {
+                older = Run::default();
+                break 'log;
+            } else {
+                // An interrupted header write can leave the first frame of a run with a new page number but its old
+                // salts and page image.
+                if ahead.is_some() {
+                    older.push(page, last, offset);
+                }
+                ahead = Some((held, stored));
+            }
+        }
+    }
+    valid.frames.truncate(valid.committed);
+    older.frames.truncate(older.committed);
+    Some(Walked {
+        salts,
+        valid,
+        older,
+    })
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
