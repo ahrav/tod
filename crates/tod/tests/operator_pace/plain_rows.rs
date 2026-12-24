@@ -552,6 +552,12 @@ fn step(label: &str, row: &str, kept: Option<&Path>) {
     laid(root, kept);
     let store = data(root).join("records/store.db");
     let layout = || output_of(&format!("od -An -tu1 -j60 -N4 {}", store.display()));
+    let by_engine = || {
+        output_of(&format!(
+            "sqlite3 -readonly {} 'PRAGMA user_version;'",
+            store.display()
+        ))
+    };
     let cached = || output_of(&format!("fincore --noheadings -o RES {}", store.display()));
     let size = std::fs::metadata(&store).map_or(0, |held| held.len());
     out_of_cache(&[&data(root)]);
@@ -617,7 +623,60 @@ fn step(label: &str, row: &str, kept: Option<&Path>) {
     let said = ended(process, support::SIGTERM);
     println!(
         "{label}: {row}: the start 3 s behind it healthy {came} ms on; the layout bytes {raised}; two \
-         keys {two:?}; at rest {rest:?}; {said}"
+         keys {two:?}; at rest {rest:?}; {said}; behind that stop the layout bytes {}, and the layout \
+         by the host's sqlite3 opened read-only: {}",
+        layout(),
+        by_engine()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn lease(label: &str) {
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let first = posts(&side, "plain-lease-a", 20, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let (shown, main) = (data(root), data(root).join("records/store.db"));
+    let say = "'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;'";
+    let under = output_of(&format!(
+        "flock -n {} sqlite3 {} {say}; echo exit=$?",
+        shown.display(),
+        main.display()
+    ));
+    let word = output_of(&format!(
+        "{} status {}; echo exit=$?",
+        env!("CARGO_BIN_EXE_tod"),
+        shown.display()
+    ));
+    let bare = output_of(&format!("sqlite3 {} {say}; echo exit=$?", main.display()));
+    let second = posts(&side, "plain-lease-b", 20, &mut fed);
+    let again = rested(&side, Duration::from_secs(60));
+    let line = document_line(&side);
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: lease: a service that runs, healthy {came} ms behind the start; 20 keys {first:?}; at \
+         rest {rest:?}; the way on under flock on the data directory: {under:?}; the status word beside \
+         the service: {:?}; the way on with no lease taken: {bare:?}; 20 keys behind it {second:?}; at \
+         rest {again:?}; the document: {line}; {said}",
+        word.replace(&shown.display().to_string(), "<data>")
+    );
+    let stopped = output_of(&format!(
+        "flock -n {} sqlite3 {} {say}; echo exit=$?",
+        shown.display(),
+        main.display()
+    ));
+    let (process, came) = service(root, &side, None, &[]);
+    let third = posts(&side, "plain-lease-c", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: lease: on the stopped root the way on under flock: {stopped:?}; the start behind it \
+         healthy {came} ms on; five keys {third:?}; at rest {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
     );
     case.finish();
     held.finish();
@@ -646,6 +705,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "waits" => waits(label, kept),
             "works" => works(label, kept),
             "step-term" | "step-int" => step(label, row, kept),
+            "lease" => lease(label),
             other => panic!("no such row: {other}"),
         }
     }

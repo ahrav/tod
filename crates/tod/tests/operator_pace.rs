@@ -1869,6 +1869,111 @@ fn binary(root: &Path, words: &[&str]) -> String {
     )
 }
 
+fn sums_under(dir: &Path) -> Vec<String> {
+    let line = format!(
+        "cd {} && find . -type f | sort | while read -r f; do printf '%s %s %s\\n' \"$f\" \
+         \"$(stat -c %s \"$f\")\" \"$(sha256sum < \"$f\" | cut -c1-16)\"; done",
+        dir.display()
+    );
+    said_by(&line).lines().map(str::to_owned).collect()
+}
+
+fn host_checkpoint(main: &Path) -> String {
+    let mut engine = Command::new("sqlite3");
+    engine
+        .arg(main)
+        .arg("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;");
+    engine.stdin(Stdio::null()).output().map_or_else(
+        |error| format!("the host's sqlite3 did not run: {error}"),
+        |out| {
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said).replace('\n', " ");
+            format!(
+                "the host's sqlite3: status={:?} {}",
+                out.status.code(),
+                said.trim()
+            )
+        },
+    )
+}
+
+fn aside_and_back(root: &Path, scratch: &Path, tag: &str) -> String {
+    let main = data(root).join("records/store.db");
+    let all = std::env::var_os("TOD_ASIDE_WHOLE").is_some();
+    let records = if all {
+        data(root)
+    } else {
+        data(root).join("records")
+    };
+    let sums_of = |dir: &Path| sums_under(dir).join(";");
+    let (kept, failed) = (
+        scratch.join(format!("aside-{tag}")),
+        scratch.join(format!("failed-{tag}")),
+    );
+    let log = || fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
+    let whole = sums_under(&data(root));
+    let before = sums_of(&records);
+    let ahead = (built_read(&main), binary(root, &["status"]));
+    let copy = format!(
+        "cp -a --reflink=always {} {}",
+        records.display(),
+        kept.display()
+    );
+    let copied = timed_line(&copy);
+    let untouched = sums_of(&records) == before;
+    let mended = host_checkpoint(&main);
+    let checks = (log().ok(), built_read(&main), binary(root, &["status"]));
+    let changed = sums_of(&records) != before;
+    let moved = fs::rename(&records, &failed).is_ok();
+    let lay = format!(
+        "cp -a --reflink=always {} {}",
+        kept.display(),
+        records.display()
+    );
+    let laid = timed_line(&lay);
+    let same = sums_of(&records) == before;
+    let behind = (built_read(&main), binary(root, &["status"]));
+    let now = sums_under(&data(root));
+    let other: Vec<&String> = now.iter().filter(|line| !whole.contains(line)).collect();
+    let gone: Vec<&String> = whole.iter().filter(|line| !now.contains(line)).collect();
+    format!(
+        "the whole data directory aside={all}; ahead of the copy (the built read, the status word): \
+         {ahead:?}; the record store's directory \
+         copied aside by reference: {copied:?}; the root's directory as it stood behind the copy: \
+         {untouched}; {mended}; behind it (the log's bytes, the built read, the status word): \
+         {checks:?}; the directory changed by the checkpoint: {changed}; the directory moved away: \
+         {moved}; the copy laid back by reference: {laid:?}; names, sizes and sums equal those ahead \
+         of the copy: {same}; then (the built read, the status word): {behind:?}; files of the whole \
+         data directory that read otherwise than ahead of the copy: {other:?}, in the place of \
+         {gone:?}; the record store's files ahead: {before}"
+    )
+}
+
+fn start_read(root: &Path, side: &Side) -> String {
+    let (seen, lines) = (side.text("err").len(), side.lines());
+    let from = Instant::now();
+    let mut process = plain(root, side);
+    let left = comes_inside(Duration::from_secs(60), || {
+        matches!(process.try_wait(), Ok(Some(_)))
+    });
+    let took = from.elapsed().as_millis();
+    if !left {
+        let _ = support::signal(process.id(), 9);
+    }
+    let status = process.wait().expect("the start is reaped");
+    let shown = data(root).display().to_string();
+    let err = side.text("err");
+    let err = err.get(seen..).unwrap_or("").replace(&shown, "<data>");
+    format!(
+        "a start on the root then: left by itself={left} {took} ms on, code={:?} signal={:?}; start \
+         lines {}; standard error: {err:?}; the health file {}",
+        status.code(),
+        status.signal(),
+        side.lines() - lines,
+        health_of(root)
+    )
+}
+
 fn stamped_under(dir: &Path) -> Vec<String> {
     use std::hash::Hasher;
 
@@ -15709,35 +15814,65 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                                 real.is_ok_and(|real| real.write_all_at(&made, place).is_ok());
                             let read = built_read(&main);
                             let word = if std::env::var_os("TOD_TELL_WAY_ON_STATUS").is_some() {
-                                binary(root, &["status"])
+                                let mut said = binary(root, &["status"]);
+                                let more =
+                                    std::env::var("TOD_TELL_WAY_ON_WORDS").unwrap_or_default();
+                                for word in more.split(',').filter(|word| !word.is_empty()) {
+                                    said.push_str(&format!(
+                                        "; `{word}`: {}",
+                                        binary(root, &[word])
+                                    ));
+                                }
+                                said
                             } else {
                                 "not said".to_owned()
                             };
+                            let started = if std::env::var_os("TOD_TELL_WAY_ON_START").is_some() {
+                                start_read(root, &side)
+                            } else {
+                                "no start tried".to_owned()
+                            };
                             cut = format!(
                                 "a told cut written into the root ({wrote}): {line}; the built read of the \
-                                 root then: {read:?}; the binary's status on the root then: {word}"
+                                 root then: {read:?}; the binary's status on the root then: {word}; \
+                                 {started}"
                             );
                         }
                     }
                     let told_ahead = cut.contains("Some(Some");
+                    if told_ahead && std::env::var_os("TOD_TELL_WAY_ON_ASIDE").is_some() {
+                        println!(
+                            "{label}: way on: stop {nth} {kind}: a copy aside, the way on and the copy \
+                             back: {}",
+                            aside_and_back(root, held.root(), &nth.to_string())
+                        );
+                    }
                     let by_host = std::env::var_os("TOD_TELL_WAY_ON_HOST").is_some();
-                    let mended = if by_host {
-                        let mut engine = Command::new("sqlite3");
-                        engine
-                            .arg(&main)
-                            .arg("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;");
-                        engine.stdin(Stdio::null()).output().map_or_else(
-                            |error| format!("the host's sqlite3 did not run: {error}"),
-                            |out| {
-                                let said = [out.stdout, out.stderr].concat();
-                                let said = String::from_utf8_lossy(&said).replace('\n', " ");
-                                format!(
-                                    "the host's sqlite3: status={:?} {}",
-                                    out.status.code(),
-                                    said.trim()
-                                )
-                            },
+                    let leased = std::env::var_os("TOD_TELL_WAY_ON_LEASE").is_some();
+                    let mended = if leased {
+                        let line = format!(
+                            "flock -n {} sh -c 'sqlite3 {} \"PRAGMA wal_checkpoint(TRUNCATE); PRAGMA \
+                             integrity_check;\"; echo exit=$?; sleep 2'; echo flock=$?",
+                            data(root).display(),
+                            main.display()
+                        );
+                        let mut holder = Command::new("/bin/sh");
+                        holder.arg("-c").arg(&line).stdin(Stdio::null());
+                        holder.stdout(Stdio::piped()).stderr(Stdio::piped());
+                        let holder = holder.spawn().expect("the holder runs");
+                        std::thread::sleep(Duration::from_millis(600));
+                        let word = binary(root, &["status"]);
+                        let start = start_read(root, &side);
+                        let out = holder.wait_with_output().expect("the holder ends");
+                        let said = [out.stdout, out.stderr].concat();
+                        let said = String::from_utf8_lossy(&said).replace('\n', " ");
+                        format!(
+                            "while flock held the root's lease: the status word: {word}; {start}; the \
+                             host's sqlite3 under flock: {}",
+                            said.trim()
                         )
+                    } else if by_host {
+                        host_checkpoint(&main)
                     } else {
                         cut_rows::child(&main)
                     };
@@ -15749,7 +15884,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                          built read behind it: {behind:?}",
                         pair.frames, pair.commits
                     );
-                    let sound = if by_host {
+                    let sound = if leased {
+                        mended.contains("0|0|0 ok exit=0 flock=0")
+                    } else if by_host {
                         mended.contains("status=Some(0) 0|") && mended.ends_with("ok")
                     } else {
                         mended.contains("integrity_check=ok") && mended.contains("busy=0")
@@ -16355,6 +16492,17 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
                 "{label}: row {nth}: the words pause, resume and cancel on the laid root: {said:?}; \
                  files under data: {}; those whose length, time or log bytes moved: {moved:?}",
                 after.len()
+            );
+        }
+        let aside = std::env::var_os("TOD_LIVES_WAY_ON").map(|_| {
+            let told = aside_and_back(root, held.root(), &nth.to_string());
+            let again = host_checkpoint(&data(root).join("records/store.db"));
+            let status = binary(root, &["status"]);
+            format!("{told}; the checkpoint said again: {again}; the status word then: {status}")
+        });
+        if let Some(aside) = &aside {
+            println!(
+                "{label}: row {nth}: {what}: a copy aside, the way on and the copy back: {aside}"
             );
         }
         let Up {
