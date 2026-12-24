@@ -13,6 +13,7 @@ pub enum Line {
     Drill(Drill),
     Hold(Hold),
     Version,
+    ReplaceSpool(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +70,8 @@ pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery -
 
 pub const VERSION_USAGE: &str = "usage: tod version";
 
+pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
+
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
 
@@ -108,6 +111,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             .is_empty()
             .then_some(Line::Version)
             .ok_or(VERSION_USAGE);
+    }
+    if args.first().is_some_and(|word| word == "replace-spool") {
+        return match &args[1..] {
+            [root] => Ok(Line::ReplaceSpool(root.into())),
+            _ => Err(REPLACE_SPOOL_USAGE),
+        };
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -219,6 +228,21 @@ mod tests {
         }
         assert_eq!(VERSION_USAGE, "usage: tod version");
         assert_eq!(line(args(&["Version"])), Err(USAGE));
+    }
+
+    #[test]
+    fn the_word_replace_spool_takes_one_root() {
+        use super::{Line, REPLACE_SPOOL_USAGE, line};
+
+        let root = PathBuf::from("r");
+        assert_eq!(
+            line(args(&["replace-spool", "r"])),
+            Ok(Line::ReplaceSpool(root))
+        );
+        for words in [args(&["replace-spool"]), args(&["replace-spool", "r", "x"])] {
+            assert_eq!(line(words.clone()), Err(REPLACE_SPOOL_USAGE), "{words:?}");
+        }
+        assert_eq!(REPLACE_SPOOL_USAGE, "usage: tod replace-spool <root>");
     }
 
     #[test]

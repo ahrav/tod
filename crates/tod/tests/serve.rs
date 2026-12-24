@@ -8712,7 +8712,7 @@ mod cq_17_a_root_has_one_owning_process {
     const ALONE: &str = "TOD_SERVE_CQ17_ALONE";
     const ENTERED: &str = "@cq17 alone";
 
-    fn holder(case: &Case, role: &str) -> Child {
+    pub(super) fn holder(case: &Case, role: &str) -> Child {
         let mut command = support::rerun("child", role, case.root(), &LINE);
         command
             .stdin(Stdio::piped())
@@ -8723,7 +8723,7 @@ mod cq_17_a_root_has_one_owning_process {
         Child::start(command, role).keeping(stand_in)
     }
 
-    fn released(mut holder: Child) {
+    pub(super) fn released(mut holder: Child) {
         holder.close_input();
         let ran = holder.ended();
         assert_eq!(ran.status.code(), Some(0), "the released holder: {ran:?}");
@@ -8752,7 +8752,7 @@ mod cq_17_a_root_has_one_owning_process {
         assert_eq!(ran.status.code(), Some(0), "{what}: {ran:?}");
     }
 
-    fn queue(case: &Case, beside: &[&Path]) -> watch::Queue {
+    pub(super) fn queue(case: &Case, beside: &[&Path]) -> watch::Queue {
         let data = case.layout().data().to_path_buf();
         let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
         let mut dirs: Vec<PathBuf> = beside.iter().map(|dir| dir.to_path_buf()).collect();
@@ -9934,7 +9934,7 @@ mod the_status_judges_a_root_as_a_start_does {
 
     const FAILED: &str = "tod status: the stores did not open: ";
 
-    fn word(word: &str, root: &Path, task: Option<&str>) -> Ran {
+    pub(super) fn word(word: &str, root: &Path, task: Option<&str>) -> Ran {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
         command.arg(word).arg(root).args(task).stdin(Stdio::null());
         support::ran(command, word)
@@ -10723,6 +10723,286 @@ mod the_set_ups_syncs_at_the_entry {
         );
         assert_eq!(start(&case), 0, "the next start on the standing root");
         assert_eq!(support::status(&layout), support::healthy());
+        case.finish();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod the_word_replace_spool_on_a_stopped_root {
+    use super::cq_17_a_root_has_one_owning_process::{holder, queue, released};
+    use super::sv_05_setup_acts_by_what_it_finds::names;
+    use super::the_status_judges_a_root_as_a_start_does::word;
+    use super::*;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use support::{OUT, watch};
+    use tod::serve::replace::replace;
+    use tod::stores;
+    use tod_core::records::Timestamp;
+    use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
+
+    const BASE: u64 = START << 20;
+    const ALONE: &str = "TOD_SERVE_REPLACE_ALONE";
+    const ENTERED: &str = "@replace alone";
+
+    type Said = (Option<i32>, String, String);
+    type Listed = Vec<(String, u64)>;
+    type Reading = ((Listed, Listed), (u64, u64, u64));
+
+    fn data(case: &Case) -> PathBuf {
+        case.layout().data().to_path_buf()
+    }
+
+    fn drained(case: &Case) {
+        assert_eq!(start(case), 0);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        assert_eq!(start(case), 0);
+    }
+
+    fn positions(spool: &Path) -> (u64, u64, u64) {
+        let spool = IntakeSpool::open(spool).expect("the case's spool handle");
+        let source = support::source();
+        let left = spool.left(&source).expect("what is left");
+        let last = spool.last(&source).expect("the last position");
+        let acked = spool.acked(&source).expect("the acknowledged position");
+        (left, last.get(), acked.get())
+    }
+
+    fn listed(case: &Case) -> (Listed, Listed) {
+        let data = data(case);
+        (
+            support::listing(&data),
+            support::listing(&data.join("spool")),
+        )
+    }
+
+    fn ahead(case: &Case) -> Reading {
+        let positions = positions(&data(case).join("spool"));
+        let status = word("status", &data(case), None);
+        assert_eq!(status.status.code(), Some(0), "{status:?}");
+        (listed(case), positions)
+    }
+
+    fn behind(case: &Case) -> Reading {
+        let listed = listed(case);
+        (listed, positions(&data(case).join("spool")))
+    }
+
+    fn said_on(root: &Path) -> Said {
+        let ran = word("replace-spool", root, None);
+        let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+        (ran.status.code(), out, stderr(&ran))
+    }
+
+    fn said(case: &Case) -> Said {
+        said_on(&data(case))
+    }
+
+    fn refusal(text: &str) -> Said {
+        let line = format!("tod replace-spool: {text}\n");
+        (Some(1), String::new(), line)
+    }
+
+    fn replaced(case: &Case, found: &str) -> u64 {
+        let (status, out, err) = said(case);
+        assert_eq!((status, err.as_str()), (Some(0), ""), "{out}");
+        let ms = out.split_once(" retired=spool-retired-");
+        let ms = ms.and_then(|(_, rest)| rest.split(' ').next()?.parse().ok());
+        let ms: u64 = ms.unwrap_or_else(|| panic!("a retired name: {out}"));
+        let line = format!(
+            "spool source=intake left_ahead=1048573 left_behind=1048576 range_ahead=open range_behind=open \
+             last_ahead={} last_behind={} retired=spool-retired-{ms} found={found}\n",
+            BASE + 3,
+            ms << 20
+        );
+        assert_eq!(out, line);
+        ms
+    }
+
+    #[test]
+    fn a_drained_spool_is_replaced_and_kept_and_the_next_start_serves_the_new_one() {
+        let case = Case::new("replace-drained");
+        drained(&case);
+        let (data, layout) = (data(&case), case.layout());
+        let old = support::inode(&data.join("spool"));
+        let ms = replaced(&case, "-");
+        let retired = format!("spool-retired-{ms}");
+        let (root, spool) = listed(&case);
+        let parts = ["blobs", "records", "sink.jsonl", "spool", &retired];
+        assert_eq!(names(&root), parts);
+        assert_eq!(names(&spool), [FILE_NAME, LOCK_FILE]);
+        assert_eq!(support::inode(&data.join(&retired)), old);
+        let kept = positions(&data.join(&retired));
+        assert_eq!(kept, (1_048_573, BASE + 3, BASE + 3), "the retired spool");
+        let status = word("status", &data, None);
+        let out = String::from_utf8_lossy(&status.stdout);
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("spool "))
+            .collect();
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!((status.status.code(), lines), (Some(0), vec![line]));
+        let before = ahead(&case);
+        let text = "the spool's whole range is left (left=1048576); nothing is to replace";
+        assert_eq!(said(&case), refusal(&format!("{text} found={retired}")));
+        assert_eq!(behind(&case), before, "the root behind the second word");
+        support::append(&layout, &["a", "d"]);
+        let (clock, log) = (StoreClock::at(START), Log::default());
+        let host = support::host(&clock, support::done_at_first_wait(), log.stops());
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        let runs = log.steps().iter().filter(|step| finished(step)).count();
+        assert_eq!(runs, 1, "one finished run");
+        support::delivered(&layout, &clock, &["a", "b", "c", "d"]);
+        let end = (ms << 20) + 2;
+        assert_eq!(positions(&data.join("spool")), (1_048_574, end, end));
+        case.finish();
+    }
+
+    #[test]
+    fn a_spool_with_unread_deliveries_is_refused_until_a_start_has_taken_them_in() {
+        let case = Case::new("replace-unread");
+        assert_eq!(start(&case), 0);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        fs::create_dir(data(&case).join("spool-next-1")).expect("a left-over");
+        let before = ahead(&case);
+        let text = format!(
+            "3 deliveries of the spool are not acknowledged (acknowledged={BASE} last={}); start the service, \
+             stop it once it has taken the spool in and tod status reads unread=0, and say the word again \
+             found=spool-next-1",
+            BASE + 3
+        );
+        assert_eq!(said(&case), refusal(&text));
+        assert_eq!(behind(&case), before, "the root behind the refusal");
+        assert_eq!(start(&case), 0);
+        replaced(&case, "spool-next-1");
+        case.finish();
+    }
+
+    fn reran_alone(name: &str) -> bool {
+        let (_, module) = module_path!().split_once("::").expect("the case's module");
+        let name = format!("{module}::{name}");
+        let thread = std::thread::current();
+        let caller = thread.name().expect("the test case's name");
+        let flags = ["--include-ignored", "--nocapture", "--test-threads=1"];
+        let exact = ["--exact", caller].into_iter().chain(flags);
+        if let Ok(parent) = std::env::var(ALONE)
+            && std::env::args_os().skip(1).eq(exact)
+        {
+            assert_eq!(parent, caller, "the guard names its own case");
+            assert_eq!(name, caller, "the guard names its own case");
+            println!("\n{ENTERED}");
+            return false;
+        }
+        let ran = Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", &name])
+            .args(flags)
+            .env(ALONE, caller)
+            .output()
+            .expect("the isolated case runs");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        let entered = out.lines().filter(|line| *line == ENTERED).count();
+        assert_eq!(
+            (ran.status.code(), entered),
+            (Some(0), 1),
+            "{name}: {}\n{out}\n{err}",
+            ran.status
+        );
+        eprint!("{err}");
+        true
+    }
+
+    #[test]
+    fn the_word_beside_a_live_holder_ends_at_status_3_behind_the_lease_s_look_alone() {
+        if reran_alone(
+            "the_word_beside_a_live_holder_ends_at_status_3_behind_the_lease_s_look_alone",
+        ) {
+            return;
+        }
+
+        let case = Case::new("replace-held");
+        let mut holder = holder(&case, "hold");
+        holder.line(OUT, "@waiting");
+        let mut queue = queue(&case, &[]);
+        let said = said(&case);
+        let events = queue.drain();
+        let text = "the root is not stopped: another process holds its lease";
+        let line = format!("tod replace-spool: {text}\n");
+        assert_eq!(said, (Some(3), String::new(), line));
+        assert_eq!(events, watch::looked(&data(&case)));
+        released(holder);
+        case.finish();
+    }
+
+    #[test]
+    fn a_root_that_the_status_does_not_open_or_that_holds_two_stores_alone_is_refused() {
+        let case = Case::new("replace-refused");
+        assert_eq!(start(&case), 0);
+        let mark = case.layout().tod().join("restoring");
+        fs::write(&mark, "").expect("the mark");
+        assert_eq!(said(&case), refusal("the stores did not open"));
+        fs::remove_file(&mark).expect("the mark is removed");
+        let main = data(&case).join("spool").join(FILE_NAME);
+        fs::set_permissions(&main, Permissions::from_mode(0o400)).expect("a mode");
+        let status = stderr(&word("status", &data(&case), None));
+        let text = status.strip_prefix("tod status: ");
+        let text = text.and_then(|text| text.strip_suffix('\n'));
+        let text = text.unwrap_or_else(|| panic!("the status's line: {status:?}"));
+        let named = format!("the stores did not open: spool: {}: ", main.display());
+        assert!(text.starts_with(&named), "{text}");
+        assert_eq!(said(&case), refusal(text));
+        let bare = case.root().join("bare");
+        drop(stores::create(&bare).expect("two stores alone"));
+        let text = "the root is no data directory of a service";
+        assert_eq!(said_on(&bare), refusal(text));
+        case.finish();
+    }
+
+    #[test]
+    fn a_refused_exchange_leaves_the_replacement_unused_and_the_spool_under_its_name() {
+        let case = Case::new("replace-no-exchange");
+        drained(&case);
+        let data = data(&case);
+        let next = "spool-next-1750000000002";
+        let (spool, unused) = (data.join("spool"), data.join(next));
+        let old = support::inode(&spool);
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let mut calls = Vec::new();
+        let now = Timestamp::from_millis(START + 2);
+        let answer = replace(&data, opened, now, |first, second| {
+            let held = [first, second].map(watch::descriptors_under);
+            calls.push((first.to_path_buf(), second.to_path_buf(), held));
+            Err(std::io::Error::other("a planted refusal"))
+        });
+        let call = (spool.clone(), unused, [Vec::new(), Vec::new()]);
+        assert_eq!(calls, [call], "one call, with no descriptor under a name");
+        let text = "no exchange; the replacement stands unused at";
+        let text = format!("{text} {next}: a planted refusal found=-");
+        assert_eq!(answer, Err(text));
+        assert_eq!(support::inode(&spool), old);
+        let parts = ["blobs", "records", "sink.jsonl", "spool", next];
+        assert_eq!(names(&listed(&case).0), parts);
+        case.finish();
+    }
+
+    #[test]
+    fn a_time_that_the_library_refuses_makes_no_replacement() {
+        let case = Case::new("replace-library");
+        drained(&case);
+        let data = data(&case);
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let before = support::listing(&data);
+        let answer = replace(&data, opened, Timestamp::from_millis(START), |_, _| {
+            panic!("an exchange behind the library's refusal")
+        });
+        let text = "the library made no replacement at spool-next-1750000000000: the creation time is less \
+                    than 2 milliseconds after the earlier spool's creation time of 1750000000000 \
+                    milliseconds found=-";
+        assert_eq!(answer, Err(text.to_owned()));
+        assert_eq!(support::listing(&data), before);
         case.finish();
     }
 }
