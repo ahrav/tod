@@ -229,10 +229,13 @@ of it, and its damage shows at the first read of its record. An arrival with a d
 read quarantines the handle as the page's read did. An arrival whose body stands above this binary's form level fails at
 its own bind alone, where the page's read failed with its whole page.
 
-**Measured with that scratch build and pending on a base that holds entry 480.** The sweeps of one worker under seeded
-faults, and those with a second worker on the store, read the judged figures of the draft of ticket 472. A mixed page has
-each event to take handled, none later than on that draft. A cold cache, with 1,023 tasks and 1,017 MB, costs about 0.2 s
-at the first pass.
+**Three readings were measured with that scratch build, and two of them were read again on this head.** The sweeps of
+one worker under seeded faults, and those with a second worker on the store, read the judged figures of the draft of
+ticket 472 on the scratch build. An outside measurement of 24 December on this head's production code over the default
+branch, which holds entry 480, read them again: no wait lost of 109,357, no failing seed, and each row equal to the
+base's. A mixed page has each event to take handled, none later than on that draft, and the same measurement read the
+same lines on this head. A cold cache, with 1,023 tasks and 1,017 MB, costs about 0.2 s at the first pass on the scratch
+build. It was not read again on this head.
 
 ## The landed sentences this entry makes false or narrows
 
