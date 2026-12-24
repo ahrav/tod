@@ -118,6 +118,7 @@ pub fn fns() -> HostFns {
         sole: |_| Ok(None),
         advise: |_| Ok(false),
         leased: |_| Ok(false),
+        read_pair: |_| None,
     }
 }
 

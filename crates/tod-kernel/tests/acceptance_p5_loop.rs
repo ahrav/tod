@@ -7,7 +7,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
+    CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit, PendingEvent,
     PendingSummary, Put, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
     Versioned,
 };
@@ -93,6 +93,9 @@ impl Fixture {
             clock_down: AtomicBool::new(false),
             refuse_commit: AtomicBool::new(false),
             gets: AtomicUsize::new(0),
+            pending_of_calls: AtomicUsize::new(0),
+            pending_record_reads: AtomicUsize::new(0),
+            wait_index_reads: AtomicUsize::new(0),
         });
         let own = rig.ports.worker();
         let at = START.checked_add_signed(skew).unwrap();
@@ -411,6 +414,9 @@ struct Clocked {
     refuse_commit: AtomicBool,
     /// The count of `get` calls since the last `now` call.
     gets: AtomicUsize,
+    pending_of_calls: AtomicUsize,
+    pending_record_reads: AtomicUsize,
+    wait_index_reads: AtomicUsize,
 }
 
 impl RecordStore for Clocked {
@@ -486,6 +492,7 @@ impl RecordStore for Clocked {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        self.wait_index_reads.fetch_add(1, Ordering::Relaxed);
         self.inner
             .pending_events_by_correlation(correlation, after, limit)
     }
@@ -496,6 +503,7 @@ impl RecordStore for Clocked {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        self.wait_index_reads.fetch_add(1, Ordering::Relaxed);
         self.inner.open_waits_of_task(task, after, limit)
     }
 
@@ -505,7 +513,20 @@ impl RecordStore for Clocked {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        if matches!(entry, IndexEntry::PendingSource(_)) {
+            self.pending_record_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.records_with(entry, after, limit)
+    }
+
+    fn pending_of(
+        &self,
+        source: &SourceId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<PendingEvent>, PortError> {
+        self.pending_of_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.pending_of(source, after, limit)
     }
 
     fn records_due(
@@ -1921,7 +1942,12 @@ mod acceptance {
             let page = stream.between(4, 16);
             let pending_after = stream.between(1, 1_000);
             let moved = pending_after + stream.between(1, 1_000);
-            for (hooked, raced) in [(false, false), (true, false), (false, true)] {
+            for (hooked, raced, behind_event) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, true, true),
+            ] {
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &["ci-2", "ci-3"]);
                 let first = fx.rig.source.clone();
                 let cursor_key = Key::SourceCursor(first.clone());
@@ -2018,7 +2044,12 @@ mod acceptance {
                     let mut handled = fx.rig.event(trigger);
                     handled.status = EventStatus::Handled;
                     let put = peer_put(&fx.rig, Record::Event(handled));
-                    fx.store.after_get(Key::Task(doomed), put);
+                    let read = if behind_event {
+                        Key::Event(trigger)
+                    } else {
+                        Key::Task(doomed)
+                    };
+                    fx.store.after_get(read, put);
                 }
                 let shapes = Arc::new(Mutex::new(Vec::new()));
                 if !raced {
@@ -2093,7 +2124,8 @@ mod acceptance {
                         version + 1,
                         "the peer's put alone moves the event"
                     );
-                    assert_eq!(conflicts, [Key::Event(trigger)], "{tried:?}");
+                    let refused = vec![Key::Event(trigger); usize::from(behind_event)];
+                    assert_eq!(conflicts, refused, "{tried:?}");
                 }
                 if hooked {
                     assert_eq!(fx.store.ran().after_get, 1, "the hook fired");
@@ -6934,20 +6966,24 @@ mod acceptance {
             for &(task, _) in &goals {
                 stand(&fx, task, RESTART_BOUND);
             }
+
+            assert_eq!(fx.did(), PassKind::Idle);
+            assert_eq!(
+                pending_pages(&fx),
+                3,
+                "three pages, each of a goal event the take leaves as it is"
+            );
+            assert_eq!(notes(&fx), 3, "each task is refused at the bound");
+            assert_eq!(fx.rig.wait(wait).state, WaitState::Open);
             fx.rig.ports.clock().set(Timestamp::from_millis(START + 3));
             let done = fx.rig.take_in(arrival("done").with_correlation_id(wait));
             assert_eq!(fx.rig.kernel.bind(done), Ok(Some(first)));
-
-            assert_eq!(fx.did(), PassKind::Idle);
-            assert_eq!(pending_pages(&fx), 1, "a page of an event the scan takes");
-            assert_eq!(notes(&fx), 3, "each task is refused at the bound");
-            assert_eq!(fx.rig.wait(wait).state, WaitState::Open);
             let pages = pending_pages(&fx);
             assert_eq!(fx.did(), PassKind::Idle);
             assert_eq!(
                 pending_pages(&fx) - pages,
-                3,
-                "two goal events passed, then the completion taken"
+                4,
+                "three goal events passed, then the completion taken"
             );
             assert_eq!(fx.rig.wait(wait).state, WaitState::Completed);
             assert_eq!(fx.rig.event_status(done), EventStatus::Handled);
@@ -6974,8 +7010,9 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
             standing(&fx, 0);
-            let live = goal(&fx, 1).0;
-            fx.rig.other_worker().claim(live).unwrap();
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 1));
+            fx.rig
+                .take_in(arrival("unmatched").with_correlation_id(fx.rig.correlation()));
             standing(&fx, 2);
             standing(&fx, 3);
             let read: Vec<usize> = (0..3)
@@ -7038,21 +7075,21 @@ mod acceptance {
             assert_eq!(fx.did(), PassKind::Idle);
             assert_eq!(notes(&fx), 2, "both are refused at the bound");
             assert!(
-                fx.worker.midway(),
-                "the second source's scan alone stands between two pages"
+                !fx.worker.midway(),
+                "the second source's scan ends at its last counted page"
             );
             fx.own.clock().set(Timestamp::from_millis(START + 1));
             fx.rig.ports.intake().push(&second, arrival("second-2"));
             let took = fx.worker.take_in();
             assert_eq!(
                 (took.stored, took.bound),
-                (1, 0),
-                "the scan ends at its last counted page"
+                (1, 1),
+                "the second source's scan reads on past its two passed pages"
             );
             assert_eq!(
                 fx.worker.take_in().bound,
-                1,
-                "the second source's scan reads on past its two passed pages"
+                0,
+                "and the next take-in finds the arrival bound"
             );
         }
 
@@ -7065,8 +7102,9 @@ mod acceptance {
             for n in 1..=17 {
                 assert_eq!(fx.did(), PassKind::Idle, "pass {n}");
                 assert_eq!(notes(&fx), 65.min(4 * n), "pass {n}: four claims a pass");
-                assert_eq!(fx.worker.midway(), n < 17, "pass {n}");
+                assert!(fx.worker.midway(), "pass {n}");
             }
+            fx.worker.take_in();
             let pass = |fx: &mut Fixture| {
                 let pending = pending_pages(fx);
                 let seen = pass_seen(fx, &Mutex::default());
@@ -7119,14 +7157,14 @@ mod acceptance {
             fx.own.clock().set(Timestamp::from_millis(START + 67));
             set_store_pause(&fx, true);
             let scope = Key::Scope(ScopeId::STORE);
-            for (claimable, claims, reads, midway) in [(64, 0, 0, true), (2, 1, 1, false)] {
+            for (claimable, claims, reads, midway) in [(64, 0, 0, true), (2, 1, 0, false)] {
                 let read = fx.store.reads(&scope);
                 let (pages, _, tasks, between) = pass(&mut fx);
                 let claimed = fx.store.reads(&scope) - read;
                 assert_eq!(
                     (pages, claimed, tasks, between),
                     (claimable, claims, reads, midway),
-                    "a paused pass keeps its cursor behind 64 passed pages, then ends at its first claim; the scan alone reads that task"
+                    "a paused pass keeps its cursor behind 64 passed pages, then ends at its first claim; the scan's 64 pages end ahead of that task's event"
                 );
             }
             for task in eligible {
@@ -7198,10 +7236,11 @@ mod acceptance {
         #[test]
         fn midway_reads_false_behind_a_failed_page_read_and_behind_a_quiet_pass() {
             let mut fx = Fixture::new(limits(200, LONG, 1), 0, &["ci-2"]);
-            let other = fx.rig.other_worker();
             for n in 0..6 {
-                other.claim(goal(&fx, n).0).unwrap();
+                push_unmatched(&fx, n);
             }
+            let stored = fx.rig.kernel.intake(&fx.rig.source, 8).unwrap().stored;
+            assert_eq!(stored.len(), 6);
             let entry = IndexEntry::PendingSource(fx.rig.source.clone());
             let expected = [true, false, true, false, true, false, true];
             for (n, midway) in (1..).zip(expected) {
@@ -7263,21 +7302,24 @@ mod acceptance {
             let second = SourceId::new("ci-2").unwrap();
             standing(&fx, 0);
             standing(&fx, 1);
-            fx.rig.ports.clock().set(Timestamp::from_millis(START + 2));
-            let tail = fx.rig.take_in(arrival("tail"));
             assert_eq!(fx.did(), PassKind::Idle);
             assert_eq!(notes(&fx), 2, "both tasks are refused at the bound");
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 2));
+            let tail = fx.rig.take_in(arrival("tail"));
             fx.rig.ports.intake().push(&second, arrival("second"));
             let entry = IndexEntry::PendingSource(fx.rig.source.clone());
             let (store, fault) = (fx.store.clone(), entry.clone());
             fx.store
                 .after_read(move || store.fail_read_of(fault, PortErrorKind::Unavailable));
+            for _ in 0..2 {
+                fx.store.after_read(|| {});
+            }
             let pages = pending_pages(&fx);
             let took = fx.worker.take_in();
             assert_eq!(
                 pending_pages(&fx) - pages,
-                2,
-                "a page passed, then the page whose read fails"
+                3,
+                "two pages passed, then the page whose read fails"
             );
             let failed = [(entry, PortErrorKind::Unavailable)];
             assert_eq!(fx.store.faults_at(), failed, "behind the passed page");
@@ -7427,6 +7469,679 @@ mod acceptance {
                         "{name}, pass {n} behind it: the pass that read false started the count again"
                     );
                 }
+            }
+        }
+
+        fn held(fx: &Fixture, source: &SourceId, n: u64) -> (TaskId, EventId) {
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + n));
+            let key = format!("held-{n}");
+            fx.rig.ports.intake().push(source, arrival(&key));
+            let stored = fx.rig.kernel.intake(source, 8).unwrap().stored;
+            let task = fx.rig.kernel.bind(stored[0]).unwrap().expect("a new task");
+            fx.rig.other_worker().claim(task).unwrap();
+            (task, stored[0])
+        }
+
+        fn event_reads(fx: &Fixture) -> usize {
+            let gets = fx.store.gets();
+            gets.iter()
+                .filter(|key| matches!(key, Key::Event(_)))
+                .count()
+        }
+
+        fn scan_pass<const N: usize>(
+            fx: &mut Fixture,
+            sources: [&SourceId; N],
+        ) -> (PassKind, [usize; N], bool) {
+            let entries = sources.map(|source| IndexEntry::PendingSource(source.clone()));
+            let before = fx.store.page_reads().len();
+            let did = fx.did();
+            let reads = fx.store.page_reads().split_off(before);
+            let pages = |entry| reads.iter().filter(|(read, _)| *read == entry).count();
+            (did, entries.map(pages), fx.worker.midway())
+        }
+
+        #[test]
+        fn a_pass_lists_64_pages_of_held_goal_events_and_the_next_claims_the_arrival_behind_them() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..65 {
+                held(&fx, &source, n);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 65));
+            let lone = fx.rig.take_in(arrival("lone"));
+            let pass = |fx: &mut Fixture| {
+                let read = event_reads(fx);
+                let (did, [pages], midway) = scan_pass(fx, [&source]);
+                (did, (pages, event_reads(fx) - read), midway)
+            };
+            assert_eq!(
+                pass(&mut fx),
+                (PassKind::Idle, (64, 0), true),
+                "64 listings, no read of an event, and the scan between two pages"
+            );
+            assert_eq!(fx.rig.event(lone).task, None);
+            assert_eq!(
+                pass(&mut fx),
+                (PassKind::Claimed, (2, 1), false),
+                "the last held event's page, then the arrival's, whose event the bind reads"
+            );
+            let task = fx.rig.event(lone).task.expect("a bound arrival");
+            assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
+        }
+
+        #[test]
+        fn a_scan_past_goal_events_lists_its_pages_and_reads_no_event_s_record() {
+            for resting in [3, 1] {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+                let source = fx.rig.source.clone();
+                for n in 0..3 {
+                    if n < resting {
+                        standing(&fx, n);
+                    } else {
+                        held(&fx, &source, n);
+                    }
+                }
+                let counts = |fx: &Fixture| {
+                    [
+                        fx.clocked.pending_of_calls.load(Ordering::SeqCst),
+                        fx.clocked.pending_record_reads.load(Ordering::SeqCst),
+                        pending_pages(fx),
+                        event_reads(fx),
+                    ]
+                };
+                assert_eq!(fx.did(), PassKind::Idle);
+                assert_eq!(notes(&fx) as u64, resting, "refused at the bound");
+                let before = counts(&fx);
+                assert_eq!(fx.did(), PassKind::Idle);
+                let after = counts(&fx);
+                let read: [usize; 4] = std::array::from_fn(|at| after[at] - before[at]);
+                assert_eq!(
+                    read,
+                    [2, 0, 2, 0],
+                    "{resting} of 3 passed by: the worker's listings, its record pages, the pages of the store beneath and the reads of an event"
+                );
+            }
+        }
+
+        #[test]
+        fn a_page_with_an_arrival_ends_the_read_on_of_its_source_alone() {
+            for (ahead, paused, expected) in [
+                (3, false, (PassKind::Claimed, [2, 2], true)),
+                (3, true, (PassKind::Idle, [2, 2], false)),
+                (2, false, (PassKind::Claimed, [2, 2], true)),
+                (2, true, (PassKind::Idle, [2, 2], false)),
+            ] {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &["ci-2"]);
+                let (first, second) = (fx.rig.source.clone(), SourceId::new("ci-2").unwrap());
+                for n in 0..3 {
+                    held(&fx, &second, n);
+                }
+                for n in 0..ahead {
+                    held(&fx, &first, n);
+                }
+                fx.rig.ports.clock().set(Timestamp::from_millis(START + 3));
+                let lone = fx.rig.take_in(arrival("lone"));
+                for n in 4..7 {
+                    held(&fx, &first, n);
+                }
+                set_store_pause(&fx, paused);
+                let (did, pages, _) = scan_pass(&mut fx, [&first, &second]);
+                let bound = fx.rig.event(lone).task.is_some();
+                assert_eq!(
+                    (did, pages, bound),
+                    expected,
+                    "{ahead} held events ahead, paused {paused}: the first source ends at the arrival's page, the second at its last"
+                );
+            }
+        }
+
+        #[test]
+        fn a_pass_reads_mid_way_by_the_scan_of_its_second_source_alone() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &["ci-2"]);
+            let (first, second) = (fx.rig.source.clone(), SourceId::new("ci-2").unwrap());
+            for n in 0..65 {
+                held(&fx, &second, n);
+            }
+            for n in 0..2 {
+                held(&fx, &first, n);
+            }
+            let read = [(); 3].map(|()| {
+                let (did, pages, midway) = scan_pass(&mut fx, [&first, &second]);
+                assert_eq!(did, PassKind::Idle);
+                (pages, midway)
+            });
+            assert_eq!(
+                read,
+                [([2, 64], true), ([2, 1], false), ([2, 64], true)],
+                "the first source's scan ends each pass at its last counted page, the second's at its 64th and then at its last"
+            );
+        }
+
+        #[test]
+        fn a_page_that_retires_an_event_ends_the_read_on() {
+            let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            let source = fx.rig.source.clone();
+            let rows: Vec<(TaskId, EventId)> = (0..7).map(|n| held(&fx, &source, n)).collect();
+            let (task, event) = rows[2];
+            fx.rig.other_worker().cancel_task(task).unwrap();
+            let read = [(); 2].map(|()| {
+                let (did, [pages], midway) = scan_pass(&mut fx, [&source]);
+                assert_eq!(did, PassKind::Idle);
+                (pages, fx.rig.event_status(event), midway)
+            });
+            assert_eq!(
+                read,
+                [
+                    (2, EventStatus::Handled, true),
+                    (2, EventStatus::Handled, false)
+                ],
+                "the first pass ends at the retired event's page and the second reads the two behind it"
+            );
+        }
+
+        #[test]
+        fn a_retire_leaves_an_event_whose_task_or_correlation_id_a_peer_changed() {
+            for correlated in [false, true] {
+                let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
+                let (task, event) = goal(&fx, 0);
+                fx.rig.kernel.cancel_task(task).unwrap();
+                let mut moved = fx.rig.event(event);
+                if correlated {
+                    moved.correlation_id = Some(fx.rig.correlation());
+                } else {
+                    moved.task = Some(goal(&fx, 1).0);
+                }
+                let put = peer_put(&fx.rig, Record::Event(moved.clone()));
+                fx.store.after_get(Key::Task(task), put);
+                assert_eq!(fx.worker.take_in().retired, 0, "correlated {correlated}");
+                assert_eq!(
+                    [Key::Task(task), Key::Event(event)].map(|key| fx.store.reads(&key)),
+                    [1, 1],
+                    "one read of the task, then one of the event behind the peer's put"
+                );
+                assert_eq!(fx.rig.event(event), moved);
+            }
+        }
+
+        #[test]
+        fn a_retire_that_answers_an_error_ends_the_read_on_at_its_page() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let source = fx.rig.source.clone();
+            let tasks = [0, 1, 2].map(|n| held(&fx, &source, n).0);
+            fx.store
+                .fail_get_of(Key::Task(tasks[0]), PortErrorKind::Unavailable);
+            assert_eq!(
+                [(); 2].map(|()| scan_pass(&mut fx, [&source])),
+                [(PassKind::Idle, [1], true), (PassKind::Idle, [2], false)],
+                "the first pass ends at the page of the failed task read and keeps its cursor behind it"
+            );
+            assert_eq!(fx.store.ran().read_faults, 1, "the read failed");
+            fx.store
+                .fail_get_of(Key::Task(tasks[0]), PortErrorKind::Unavailable);
+            let pages = pending_pages(&fx);
+            fx.worker.take_in();
+            assert_eq!(pending_pages(&fx) - pages, 1, "a take-in ends there too");
+            assert_eq!(fx.store.ran().read_faults, 2, "the read failed again");
+
+            for contended in [false, true] {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+                let rows = [0, 1, 2, 3, 4].map(|n| held(&fx, &source, n));
+                let (task, event) = rows[0];
+                fx.rig.other_worker().cancel_task(task).unwrap();
+                if contended {
+                    contend(&fx, task);
+                } else {
+                    fx.store
+                        .fail_get_of(Key::Event(event), PortErrorKind::Unavailable);
+                }
+                let attempts = fx.store.commit_attempts().len();
+                let first = scan_pass(&mut fx, [&source]);
+                let ran = fx.store.ran();
+                if contended {
+                    assert_eq!((ran.before_get, ran.before_commit), (1, 8), "each hook ran");
+                    let conflict = Err(CommitError::Conflict(Key::Task(task)));
+                    let tried = &fx.store.commit_attempts()[attempts..];
+                    let conflicts = tried.iter().filter(|tried| **tried == conflict).count();
+                    assert_eq!(conflicts, 8, "a Contended retire: {tried:?}");
+                } else {
+                    assert_eq!(ran.read_faults, 1, "the event's read failed");
+                }
+                assert_eq!(
+                    (first, fx.store.reads(&Key::Task(rows[1].0))),
+                    ((PassKind::Idle, [1], true), 1),
+                    "contended {contended}: the pass ends at the failed retire's page and takes that page's other row"
+                );
+                assert_eq!(fx.rig.event_status(event), EventStatus::Pending);
+                assert_eq!(
+                    scan_pass(&mut fx, [&source]),
+                    (PassKind::Idle, [2], false),
+                    "contended {contended}: the next pass lists the two pages behind it"
+                );
+            }
+        }
+
+        #[test]
+        fn a_page_with_a_claimable_task_s_goal_event_ends_the_read_on_and_the_pass_claims() {
+            use PassKind::{Claimed, Idle};
+            let none: &[u64] = &[];
+            for (standing, paused, expected) in [
+                (none, false, [(Claimed, [1], false), (Claimed, [1], false)]),
+                (
+                    &[0, 1, 3],
+                    false,
+                    [(Claimed, [2], false), (Claimed, [1], false)],
+                ),
+                (none, true, [(Idle, [1], false), (Idle, [1], false)]),
+            ] {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+                let source = fx.rig.source.clone();
+                for n in 0..5 {
+                    if standing.contains(&n) {
+                        held(&fx, &source, n);
+                    } else {
+                        goal(&fx, n);
+                    }
+                }
+                fx.play(tod_seed(), |_| finisher());
+                set_store_pause(&fx, paused);
+                for pass in expected {
+                    let claims = pass.0 == Claimed;
+                    assert_eq!(
+                        scan_pass(&mut fx, [&source]),
+                        pass,
+                        "{standing:?} of 5 held, paused {paused}: the pass ends at the page of the first pending task it reads"
+                    );
+                    if claims {
+                        let [.., last] = [(); 3].map(|()| fx.did());
+                        assert_eq!(last, PassKind::Ended(EndCause::Finished));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_pending_task_under_a_live_lease_ends_the_read_on_and_the_pass_reads_mid_way() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let source = fx.rig.source.clone();
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            settle(&fx, "done", awaited);
+            for n in 1..3 {
+                held(&fx, &source, n);
+            }
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            assert!(!fx.listed(lease.task), "its last holder's lease still runs");
+            assert_eq!(
+                [(); 2].map(|()| scan_pass(&mut fx, [&source])),
+                [(PassKind::Idle, [1], true), (PassKind::Idle, [2], false)],
+                "a pass with no claim ends at the pending task's page, and the next reads the two behind it"
+            );
+        }
+
+        #[test]
+        fn a_take_in_beside_a_held_run_reads_on_past_pending_tasks_goal_events_to_the_completion() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            fx.task("run");
+            fx.play(tod_seed(), |_| Role::once(vec![Step::Hang]));
+            fx.start();
+            for n in 1..=65 {
+                goal(&fx, n);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 66));
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 67));
+            fx.rig.take_in(arrival("done").with_correlation_id(awaited));
+            let read = [1_000, 2_000].map(|at| {
+                fx.at(at);
+                let pages = pending_pages(&fx);
+                assert_eq!(fx.did(), PassKind::Quiet, "the run is held at {at}");
+                (pending_pages(&fx) - pages, fx.rig.wait(awaited).state)
+            });
+            assert_eq!(
+                read,
+                [(64, WaitState::Open), (4, WaitState::Completed)],
+                "the run's own event and 63 pending tasks' ones, then two more, the waiting task's and the completion"
+            );
+        }
+
+        #[test]
+        fn a_later_round_s_take_ends_its_read_on_at_a_pending_task_s_goal_event() {
+            let mut fx = Fixture::new(limits(200, LONG, 31), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..62 {
+                if n % 31 > 0 {
+                    held(&fx, &source, n);
+                    continue;
+                }
+                fx.rig.ports.clock().set(Timestamp::from_millis(START + n));
+                let lease = fx.rig.leased_task(&format!("parked-{n}"));
+                let awaited = fx.rig.correlation();
+                let wait = wait_on(awaited, START + 10 * LONG);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                settle(&fx, &format!("done-{n}"), awaited);
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 62));
+            for n in 0..31 {
+                push_unmatched(&fx, n);
+            }
+            let stored = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Event).unwrap().len();
+            let events = stored(&fx);
+            let first = scan_pass(&mut fx, [&source]);
+            assert_eq!(
+                (first, stored(&fx) - events),
+                ((PassKind::Idle, [2], true), 31),
+                "two rounds store 30 arrivals and one, and each round's take ends at its page of a pending task's goal event and 30 held ones"
+            );
+            assert_eq!(
+                scan_pass(&mut fx, [&source]),
+                (PassKind::Idle, [1], false),
+                "the next pass lists the page of the 31 arrivals"
+            );
+        }
+
+        fn store_calls(fx: &Fixture) -> [usize; 2] {
+            let store = &fx.store;
+            let rows = store.gets().len() + store.lookups().len() + store.commit_attempts().len();
+            let pages = store.page_reads().len() + store.due_read_indexes().len();
+            let summaries = fx.clocked.summary_reads.load(Ordering::Relaxed);
+            let clock = store.clock_reads();
+            let waits = fx.clocked.wait_index_reads.load(Ordering::Relaxed);
+            [clock, clock + rows + pages + summaries + waits]
+        }
+
+        #[test]
+        fn store_calls_counts_completion_and_open_wait_listings() {
+            let fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            let (task, _) = goal(&fx, 0);
+            let id = fx.rig.correlation();
+            let before = store_calls(&fx)[1];
+            fx.clocked
+                .pending_events_by_correlation(id, None, PageLimit::MAX)
+                .unwrap();
+            let after = store_calls(&fx)[1];
+            fx.clocked
+                .open_waits_of_task(task, None, PageLimit::MAX)
+                .unwrap();
+            assert_eq!((after - before, store_calls(&fx)[1] - after), (1, 1));
+        }
+
+        fn leased_goal(fx: &Fixture, n: u64, lease: impl Fn(&mut Task)) -> TaskId {
+            let (task, _) = standing(fx, n);
+            let (mut row, _) = fx.rig.task(task);
+            row.grants_since_step = RESTART_BOUND - 1;
+            lease(&mut row);
+            fx.rig.put(Record::Task(row));
+            task
+        }
+
+        #[test]
+        fn a_page_with_a_run_out_task_s_goal_event_ends_the_read_on_and_the_pass_claims() {
+            use PassKind::{Claimed, Idle};
+            type Lease<'a> = &'a dyn Fn(&mut Task);
+            type Read = ((PassKind, [usize; 1], bool), [usize; 2]);
+            const ENDS: Read = ((Claimed, [1], false), [7, 20]);
+            const PAUSED: Read = ((Idle, [1], false), [6, 16]);
+            const READS_ON: Read = ((Claimed, [3], false), [7, 25]);
+            let rest = tod_core::verbs::rest_ms(RESTART_BOUND);
+            let now = START + rest + LEASE_TERM_MS;
+            let until = |at: u64| Some(Timestamp::from_millis(at));
+            let at_the_bound = |row: &mut Task, expiry: u64| {
+                row.grants_since_step = RESTART_BOUND;
+                row.lease_expires_at = until(expiry);
+            };
+            let legs: [(&str, Lease<'_>, Read); 8] = [
+                ("ran out", &|_| {}, ENDS),
+                ("ran out, the store paused", &|_| {}, PAUSED),
+                ("rested", &|row| at_the_bound(row, now - rest - 1), ENDS),
+                ("rests", &|row| at_the_bound(row, now - rest), READS_ON),
+                (
+                    "at its expiry",
+                    &|row| row.lease_expires_at = until(now),
+                    READS_ON,
+                ),
+                (
+                    "runs",
+                    &|row| row.lease_expires_at = until(now + 1),
+                    READS_ON,
+                ),
+                ("no holder", &|row| row.lease_holder = None, READS_ON),
+                ("waits", &|row| row.state = TaskState::Waiting, READS_ON),
+            ];
+            for (what, lease, expected) in legs {
+                let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+                let source = fx.rig.source.clone();
+                for n in 0..4 {
+                    leased_goal(&fx, n, |row| {
+                        row.lease_expires_at = until(now - 1);
+                        lease(row);
+                    });
+                }
+                let (behind, _) = goal(&fx, 4);
+                fx.at(now - START);
+                let claims = expected.0.0 == Claimed;
+                set_store_pause(&fx, !claims);
+                let before = store_calls(&fx);
+                let pass = scan_pass(&mut fx, [&source]);
+                let after = store_calls(&fx);
+                let made: [usize; 2] = std::array::from_fn(|at| after[at] - before[at]);
+                assert_eq!(
+                    (pass, made),
+                    expected,
+                    "{what}: a pass beside two pages of such tasks and a claimable one behind them, its clock readings and its record store calls"
+                );
+                let claimed = fx.rig.task(behind).0.state == TaskState::Running;
+                assert_eq!(claimed, claims, "{what}: the claim takes the task behind");
+            }
+        }
+
+        #[test]
+        fn a_later_round_s_take_ends_its_read_on_at_a_run_out_task_s_goal_event() {
+            let mut fx = Fixture::new(limits(200, LONG, 31), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..62 {
+                if n % 31 > 0 {
+                    held(&fx, &source, n);
+                } else {
+                    let task = leased_goal(&fx, n, |_| {});
+                    contend(&fx, task);
+                }
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 62));
+            for n in 0..31 {
+                push_unmatched(&fx, n);
+            }
+            let stored = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Event).unwrap().len();
+            let events = stored(&fx);
+            let first = scan_pass(&mut fx, [&source]);
+            assert_eq!(
+                fx.store.ran().before_commit,
+                16,
+                "both claims are contended"
+            );
+            assert_eq!(
+                (first, stored(&fx) - events),
+                ((PassKind::Idle, [2], true), 31),
+                "two rounds store 30 arrivals and one, and each round's take ends at its page of a run-out task's goal event and 30 held ones"
+            );
+            assert_eq!(
+                scan_pass(&mut fx, [&source]),
+                (PassKind::Claimed, [1], false),
+                "the next pass lists the page of the 31 arrivals and claims a run-out task"
+            );
+        }
+
+        #[test]
+        fn a_take_in_beside_a_held_run_reads_on_past_run_out_tasks_goal_events() {
+            let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            fx.task("run");
+            fx.play(tod_seed(), |_| Role::once(vec![Step::Hang]));
+            fx.start();
+            for n in 1..5 {
+                leased_goal(&fx, n, |_| {});
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 5));
+            let lone = fx.rig.take_in(arrival("lone"));
+            fx.at(1_000);
+            let pages = pending_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Quiet, "the run is held");
+            assert_eq!(
+                (
+                    pending_pages(&fx) - pages,
+                    fx.rig.event(lone).task.is_some()
+                ),
+                (3, true),
+                "the run's own event and four run-out tasks' ones, then the arrival, which the take-in binds"
+            );
+        }
+
+        #[test]
+        fn a_worker_whose_submits_are_refused_claims_each_run_out_task_once_and_then_waits() {
+            let mut fx = Fixture::new(limits(200, LONG, 2), 0, &[]);
+            let source = fx.rig.source.clone();
+            for n in 0..4 {
+                leased_goal(&fx, n, |row| row.grants_since_step = 1);
+            }
+            let claiming = [(); 4].map(|()| {
+                let (did, [pages], _) = scan_pass(&mut fx, [&source]);
+                assert_eq!(did, PassKind::Claimed);
+                fx.runner
+                    .fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
+                assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted));
+                pages
+            });
+            assert_eq!(
+                (claiming, scan_pass(&mut fx, [&source])),
+                ([1, 1, 2, 2], (PassKind::Idle, [2], false)),
+                "each claim's take ends at the first page of a task still to claim, and behind the fourth the pass ends idle and not mid-way, where the service takes an idle wait"
+            );
+        }
+
+        #[test]
+        fn a_pass_reads_on_past_goal_events_of_tasks_gone_finished_or_cancelled_at_half_a_lease() {
+            for what in ["no row", "finished", "cancelled with half a lease"] {
+                let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+                let source = fx.rig.source.clone();
+                let (task, event) = goal(&fx, 0);
+                let (mut row, _) = fx.rig.task(task);
+                match what {
+                    "no row" => {
+                        let mut orphan = fx.rig.event(event);
+                        orphan.task = Some(TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
+                        fx.rig.put(Record::Event(orphan));
+                        row.state = TaskState::Done;
+                    }
+                    "finished" => row.state = TaskState::Done,
+                    _ => {
+                        row.state = TaskState::Cancelled;
+                        row.lease_expires_at = Some(Timestamp::from_millis(START - 2));
+                    }
+                }
+                fx.rig.put(Record::Task(row));
+                for n in 1..3 {
+                    held(&fx, &source, n);
+                }
+                assert_eq!(
+                    [(); 2].map(|()| scan_pass(&mut fx, [&source])),
+                    [(PassKind::Idle, [3], false), (PassKind::Idle, [3], false)],
+                    "{what}: the retire leaves the event, and each pass lists the two pages behind it"
+                );
+                assert_eq!(fx.rig.event_status(event), EventStatus::Pending, "{what}");
+            }
+        }
+
+        #[test]
+        fn a_later_round_s_take_reads_on_past_held_tasks_goal_events_to_the_arrivals_behind_them() {
+            let mut fx = Fixture::new(limits(200, LONG, 31), 0, &[]);
+            let source = fx.rig.source.clone();
+            fx.rig.ports.clock().set(Timestamp::from_millis(START));
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            settle(&fx, "done", awaited);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            for n in 1..62 {
+                held(&fx, &source, n);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 62));
+            for n in 0..31 {
+                push_unmatched(&fx, n);
+            }
+            let stored = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Event).unwrap().len();
+            let events = stored(&fx);
+            let first = scan_pass(&mut fx, [&source]);
+            assert_eq!(
+                (first, stored(&fx) - events),
+                ((PassKind::Idle, [3], false), 31),
+                "the first round's take ends at the pending task's page, and the second round's lists the page of 31 held events and the page of the 31 arrivals behind it"
+            );
+        }
+
+        #[test]
+        fn a_seeking_pass_reads_on_past_a_cancelled_task_s_event_that_a_peer_handled() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let source = fx.rig.source.clone();
+            let (task, event) = goal(&fx, 0);
+            fx.rig.kernel.cancel_task(task).unwrap();
+            for n in 1..3 {
+                held(&fx, &source, n);
+            }
+            let mut handled = fx.rig.event(event);
+            handled.status = EventStatus::Handled;
+            let put = peer_put(&fx.rig, Record::Event(handled.clone()));
+            fx.store.after_get(Key::Task(task), put);
+            assert_eq!(
+                scan_pass(&mut fx, [&source]),
+                (PassKind::Idle, [3], false),
+                "the retire leaves the event as the peer put it, and the pass lists the two pages behind it"
+            );
+            assert_eq!(fx.rig.event(event), handled);
+        }
+
+        #[test]
+        fn an_end_of_one_source_s_read_on_leaves_the_next_source_its_listings() {
+            use PassKind::{Claimed, Idle};
+            for (end, expected) in [
+                ("a pending task", (Claimed, [1, 2], false)),
+                ("a failed retire", (Idle, [1, 2], false)),
+                ("the 64th page", (Idle, [64, 2], true)),
+            ] {
+                let mut fx = Fixture::new(limits(200, LONG, 1), 0, &["ci-2"]);
+                let (first, second) = (fx.rig.source.clone(), SourceId::new("ci-2").unwrap());
+                for n in 0..2 {
+                    held(&fx, &second, n);
+                }
+                match end {
+                    "a pending task" => {
+                        goal(&fx, 2);
+                    }
+                    "a failed retire" => {
+                        let (task, _) = held(&fx, &first, 2);
+                        fx.store
+                            .fail_get_of(Key::Task(task), PortErrorKind::Unavailable);
+                    }
+                    _ => {
+                        for n in 2..67 {
+                            held(&fx, &first, n);
+                        }
+                    }
+                }
+                assert_eq!(
+                    scan_pass(&mut fx, [&first, &second]),
+                    expected,
+                    "{end} ends the first source's read-on, and the pass lists the second source's two pages"
+                );
             }
         }
 
@@ -9896,10 +10611,12 @@ mod acceptance {
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
                 let held = fx.rig.leased_task("held").task;
-                for n in 0..63 {
+                for n in 0..62 {
                     fx.rig
                         .take_in(arrival(&format!("note-{n}")).with_task(held));
                 }
+                fx.rig
+                    .take_in(arrival("unmatched").with_correlation_id(fx.rig.correlation()));
                 fx.rig.ports.clock().set(Timestamp::from_millis(START + 1));
                 let lease = fx.rig.leased_task("parked");
                 let awaited = fx.rig.correlation();
@@ -9987,11 +10704,11 @@ mod acceptance {
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "a gone call's wait behind a full page of open waits, the walk's period over and the clock moved by the bound at the first read";
                 let state = fx.rig.wait(job).state;
-                let expected = ((1, 1, PassKind::Idle, 1, 1), Open);
+                let expected = ((1, 1, PassKind::Idle, 2, 1), Open);
                 assert_eq!((read, state), expected, "{what}");
                 let read = seeking_pass(&mut fx, &intake);
                 let state = fx.rig.wait(job).state;
-                let next = ((1, 1, PassKind::Claimed, 1, 1), Cancelled);
+                let next = ((1, 1, PassKind::Claimed, 2, 1), Cancelled);
                 assert_eq!((read, state), next, "{what}: the next pass's walk");
             }
 

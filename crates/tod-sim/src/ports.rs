@@ -364,6 +364,45 @@ pub trait Engine: Send + Sync {
     fn found(&self, _slot: SlotId) -> Option<Option<Found>> {
         None
     }
+
+    /// `marked` sends `PassMark::Start` before `run` and `PassMark::End` after `run` returns.
+    fn pass(&self, _slot: SlotId, _mark: PassMark<'_>) {}
+
+    /// Call `scans` once per new worker. A second call resets the live worker's `WorkerHistory`.
+    fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
+}
+
+pub type Leased = (TaskId, FencingToken);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassMark<'a> {
+    Start {
+        /// Both renewal rules require `lease` to identify a `Running` task at pass start.
+        lease: Option<Leased>,
+        kept: &'a [Leased],
+    },
+    End {
+        started: bool,
+        slack: bool,
+        renewed: bool,
+        ended: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slack {
+    Swept(usize),
+    Rested,
+}
+
+impl Slack {
+    pub(crate) const fn then(earlier: Option<Self>, sweeps: usize) -> Self {
+        match earlier {
+            Some(Self::Swept(nth)) if nth < sweeps => Self::Swept(nth + 1),
+            None if sweeps > 0 => Self::Swept(1),
+            _ => Self::Rested,
+        }
+    }
 }
 
 /// The ground whose window `Engine::window` answers: `Protected` for the protected check of a finish, `Size`
@@ -785,7 +824,7 @@ pub(crate) mod scripted {
 
     use tod_core::verbs::Lease;
 
-    use super::{Call, Engine, Grant, Outcome, Probe, SlotId, Verb, hold};
+    use super::{Call, Engine, Grant, Leased, Outcome, PassMark, Probe, SlotId, Verb, hold};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Seen {
@@ -810,6 +849,7 @@ pub(crate) mod scripted {
         steps: Mutex<BTreeMap<(SlotId, u32), Step>>,
         calls: Mutex<BTreeMap<SlotId, u32>>,
         seen: Mutex<Vec<Seen>>,
+        starts: Mutex<Vec<(Option<Leased>, Vec<Leased>)>>,
         watch: Mutex<Option<Watch>>,
         /// `after` holds this lock while a watcher runs and while it drops its handle of the watcher, and `before`
         /// takes it first, so a wrapper call that reaches `before` from a watcher, or from the `Drop` of what a
@@ -899,6 +939,10 @@ pub(crate) mod scripted {
             hold(&self.seen, "seen").clone()
         }
 
+        pub(crate) fn take_starts(&self) -> Vec<(Option<Leased>, Vec<Leased>)> {
+            std::mem::take(&mut *hold(&self.starts, "starts"))
+        }
+
         pub(crate) fn unused(&self) -> Vec<(SlotId, u32)> {
             let grants = hold(&self.grants, "grants")
                 .keys()
@@ -984,6 +1028,12 @@ pub(crate) mod scripted {
 
         fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
             self.record(Seen::End(slot, verb.clone(), probe.cloned()));
+        }
+
+        fn pass(&self, _: SlotId, mark: PassMark<'_>) {
+            if let PassMark::Start { lease, kept } = mark {
+                hold(&self.starts, "starts").push((lease, kept.to_vec()));
+            }
         }
 
         fn local(&self, _: SlotId) -> bool {

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::record_store::{PageLimit, Record, RecordStore, TRANSACTION_BOUND, Versioned};
+use tod_core::ports::runner::InMemoryRunner;
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, DestinationId, EventId, EventStatus, EvidenceRef,
@@ -13,9 +15,9 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, Worker, WorkerPass};
 
-use crate::ports::{Engine, Found, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Found, Leased, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -74,6 +76,15 @@ pub struct SlotContext {
     /// Per attempt, the stamp it is held on and whether its last answer was `Contended`.
     memory: BTreeMap<Attempt, (Stamp, bool)>,
     lease: Option<Lease>,
+    /// `refill` drops `hired`.
+    hired: Option<Worker>,
+}
+
+pub(crate) const fn is_slack(did: &PassKind) -> bool {
+    match did {
+        PassKind::Idle | PassKind::Quiet => true,
+        PassKind::Claimed | PassKind::Started | PassKind::Relayed(_) | PassKind::Ended(_) => false,
+    }
 }
 
 impl SlotContext {
@@ -93,6 +104,7 @@ impl SlotContext {
             pending_words: false,
             memory: BTreeMap::new(),
             lease: None,
+            hired: None,
         }
     }
 
@@ -107,6 +119,7 @@ impl SlotContext {
         self.filled = self.shared.world.fill(self.slot, offset, engine);
         self.memory.clear();
         self.lease = None;
+        self.hired = None;
     }
 
     pub const fn worker(&self) -> WorkerId {
@@ -121,6 +134,14 @@ impl SlotContext {
         &self.shared.world
     }
 
+    pub(crate) fn shared_world(&self) -> Arc<World> {
+        Arc::clone(&self.shared.world)
+    }
+
+    pub(crate) fn ports(&self) -> Ports {
+        self.filled.ports.clone()
+    }
+
     pub fn clock(&self) -> Timestamp {
         self.shared.world.slot_time(self.slot)
     }
@@ -129,7 +150,7 @@ impl SlotContext {
     /// itself, with a commit that is no kernel verb, calls it; each call takes its grant from the engine as a
     /// verb's does, outside every verb mark.
     pub fn store(&self) -> &Arc<dyn RecordStore> {
-        &self.filled.store
+        &self.filled.ports.record_store
     }
 
     /// Marks the start of `verb` with `lease`, hands the kernel to `run` and marks the verb's end. The engine
@@ -183,6 +204,47 @@ impl SlotContext {
         let probe = result.map(|answer| Probe { answer, judged });
         engine.end(self.slot, &verb, probe.as_ref().ok());
         probe.map(|probe| (probe.answer, probe.judged))
+    }
+
+    pub(crate) const fn is_hired(&self) -> bool {
+        self.hired.is_some()
+    }
+
+    pub(crate) fn hire(&mut self, runner: InMemoryRunner, source: SourceId, limits: RunLimits) {
+        self.scans(&source, limits.page);
+        self.hired = Worker::new(self.ports(), Arc::new(runner), vec![source], limits).ok();
+    }
+
+    pub(crate) fn pass(&mut self, lease: Option<Leased>, kept: &[Leased]) -> Option<WorkerPass> {
+        let mut worker = self.hired.take()?;
+        let pass = self.marked(lease, kept, || worker.pass());
+        self.hired = Some(worker);
+        Some(pass)
+    }
+
+    pub(crate) fn marked(
+        &self,
+        lease: Option<Leased>,
+        kept: &[Leased],
+        run: impl FnOnce() -> WorkerPass,
+    ) -> WorkerPass {
+        let engine = &self.shared.engine;
+        engine.pass(self.slot, PassMark::Start { lease, kept });
+        let pass = run();
+        let started = pass.did == PassKind::Started;
+        let slack = is_slack(&pass.did);
+        let mark = PassMark::End {
+            started,
+            slack,
+            renewed: pass.renewed,
+            ended: matches!(pass.did, PassKind::Ended(_)),
+        };
+        engine.pass(self.slot, mark);
+        pass
+    }
+
+    pub(crate) fn scans(&self, source: &SourceId, page: PageLimit) {
+        self.shared.engine.scans(self.slot, source, page);
     }
 
     /// Takes one of `candidates`, each with its plan ordinal, by a draw from the slot's stream, and records the

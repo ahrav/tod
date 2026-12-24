@@ -2,17 +2,18 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use tod_core::ports::record_store::{
-    DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned, index_entries,
+    DueIndex, Expect, PageLimit, PendingEvent, Record, Transaction, Versioned,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskState,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskId, TaskState,
     Timestamp, Wait,
 };
 use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
 use super::{NOTED_WAITS, READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
-use crate::tasks::{Reach, completes};
+use crate::leases::resting;
+use crate::tasks::Reach;
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{
     Contended, NotCorrelated, NotFound, PayloadMissing, SourceUnreadable, TooLarge, Unavailable,
@@ -62,9 +63,8 @@ impl Worker {
     pub(super) fn take(&mut self, ahead: Ahead, done: &mut TakeIn) -> bool {
         let page = self.limits.page;
         let mut deferred = Vec::new();
-        let known = |row: &Versioned| {
-            matches!(row.record(), Record::Event(event) if event.correlation_id.is_none()
-                && event.task.is_some_and(|task| self.resting_set.contains_key(&task)))
+        let known = |row: &PendingEvent| {
+            goal_event_task(row).is_some_and(|task| self.resting_set.contains_key(&task))
         };
         let (mut at, mut pages, mut all_read) = (0, 0, true);
         while let Some((source, scan)) = self.sources.get_mut(at) {
@@ -75,7 +75,10 @@ impl Worker {
                 done.stored += intake.stored.len();
             }
             let store = &self.kernel.ports.record_store;
-            let after = scan.as_ref().map(|(key, _)| key);
+            let after = match scan {
+                Some((Key::Event(id), _)) => Some(*id),
+                _ => None,
+            };
             let left = match scan.as_ref() {
                 Some((_, left)) if *left > 0 => Some(*left),
                 _ => store
@@ -83,10 +86,8 @@ impl Worker {
                     .ok()
                     .map(|s| s.count().div_ceil(page.get())),
             };
-            let entry = IndexEntry::PendingSource(source.clone());
-            let listed = |row: &Record| index_entries(row).contains(&entry).then(|| row.key());
-            let rows = match store.records_with(&entry, after, page) {
-                Ok(rows) if in_contract(&rows, after, page, listed) => rows,
+            let rows = match store.pending_of(source, after, page) {
+                Ok(rows) if in_contract(&rows, after.as_ref(), page, |row| Some(row.id)) => rows,
                 _ => {
                     (at, pages, all_read) = (at + 1, 0, false);
                     continue;
@@ -94,21 +95,30 @@ impl Worker {
             };
             *scan = match rows.last() {
                 Some(last) if rows.len() == page.get() && left.is_none_or(|left| left > 1) => {
-                    Some((last.record().key(), left.map_or(0, |left| left - 1)))
+                    Some((Key::Event(last.id), left.map_or(0, |left| left - 1)))
                 }
                 _ => None,
             };
             pages += 1;
-            if scan.is_some() && pages < READ_ON_PAGES && rows.iter().all(known) {
-                continue;
-            }
-            (at, pages) = (at + 1, 0);
+            let mut read_on = scan.is_some() && pages < READ_ON_PAGES;
+            let before = counts(done);
             for row in rows.into_iter().filter(|row| !known(row)) {
-                if let Record::Event(event) = row.into_record()
-                    && take_event(&self.kernel, &event, done).is_some()
-                {
-                    deferred.push(event);
+                if let Some(task) = goal_event_task(&row) {
+                    match retire(&self.kernel, row.id, task, self.taken_at) {
+                        Ok(Retire::Retired) => done.retired += 1,
+                        Ok(Retire::Left) => {}
+                        Ok(Retire::Unclaimed) => read_on &= ahead == Ahead::Intake,
+                        Err(_) => read_on = false,
+                    }
+                } else {
+                    read_on = false;
+                    if take_event(&self.kernel, &row, done).is_some() {
+                        deferred.push(row);
+                    }
                 }
+            }
+            if !read_on || counts(done) != before {
+                (at, pages) = (at + 1, 0);
             }
         }
         let stale = self.completion_after.take_if(|(wait, searched)| {
@@ -136,7 +146,7 @@ impl Worker {
     /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn walk_open_calls(
         &mut self,
-        deferred: &[Event],
+        deferred: &[PendingEvent],
         done: &mut TakeIn,
     ) -> Result<(), KernelError> {
         let now = self.kernel.now()?;
@@ -239,7 +249,7 @@ impl Worker {
     /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn settle_due_page(
         &mut self,
-        deferred: &[Event],
+        deferred: &[PendingEvent],
         stale: Option<CorrelationId>,
         done: &mut TakeIn,
     ) -> Result<(), KernelError> {
@@ -384,16 +394,16 @@ fn keep_reached<T>(
 
 /// Take-in treats a page as a failed read unless it contains at most `page` rows and `place` yields strictly
 /// increasing positions beyond `after` (when set).
-fn in_contract<T: Ord>(
-    rows: &[Versioned],
+fn in_contract<R, T: Ord>(
+    rows: &[R],
     after: Option<&T>,
     page: PageLimit,
-    place: impl Fn(&Record) -> Option<T>,
+    place: impl Fn(&R) -> Option<T>,
 ) -> bool {
     let mut last = None;
     rows.len() <= page.get()
         && rows.iter().all(|row| {
-            let next = place(row.record());
+            let next = place(row);
             let rises = next
                 .as_ref()
                 .is_some_and(|next| crate::advances(last.as_ref().or(after), next).is_ok());
@@ -423,9 +433,9 @@ fn rows_due(
     let rows = store
         .records_due(index, through, after, page)
         .map_err(crate::unavailable)?;
-    let due = |row: &Record| {
-        let at = index.time_of(row).filter(|at| *at <= through)?;
-        Some((at, row.key()))
+    let due = |row: &Versioned| {
+        let at = index.time_of(row.record()).filter(|at| *at <= through)?;
+        Some((at, row.record().key()))
     };
     if in_contract(&rows, after, page, due) {
         Ok(rows)
@@ -434,18 +444,38 @@ fn rows_due(
     }
 }
 
-fn deferrals_for<'a>(deferred: &'a [Event], wait: &'a Wait) -> impl Iterator<Item = &'a Event> {
-    let id = Some(wait.correlation_id);
-    let eligible =
-        move |event: &&Event| event.correlation_id == id && completes(event, wait).is_ok();
-    deferred.iter().filter(eligible)
+/// For a row that carries the wait's `correlation_id`, `deferrals_for` yields the row exactly when `completes` returns
+/// `Ok` for an event with the row's `compartment` and `task`.
+fn deferrals_for<'a>(
+    deferred: &'a [PendingEvent],
+    wait: &'a Wait,
+) -> impl Iterator<Item = &'a PendingEvent> {
+    deferred.iter().filter(move |row| {
+        row.correlation_id == Some(wait.correlation_id)
+            && row.compartment == wait.compartment
+            && row.task.is_none_or(|task| task == wait.task)
+    })
 }
 
-fn take_event(kernel: &Kernel, event: &Event, done: &mut TakeIn) -> Option<CorrelationId> {
-    if event.correlation_id.is_none() && event.task.is_some() {
-        done.retired += usize::from(retire(kernel, event.id) == Ok(true));
-        return None;
-    }
+fn goal_event_task(row: &PendingEvent) -> Option<TaskId> {
+    row.task.filter(|_| row.correlation_id.is_none())
+}
+
+enum Retire {
+    Retired,
+    /// `retire` returns `Unclaimed` for a `Pending` task, and for a well-formed `Running` task whose
+    /// `lease_expires_at` is below `now` and for which `resting` returns `false`.
+    Unclaimed,
+    /// `retire` returns `Left` for a `Running` task whose `lease_expires_at` is at or past `now`.
+    Left,
+}
+
+fn counts(done: &TakeIn) -> [usize; 5] {
+    let lost = done.lost.len();
+    [done.bound, done.offered, done.retired, done.settled, lost]
+}
+
+fn take_event(kernel: &Kernel, event: &PendingEvent, done: &mut TakeIn) -> Option<CorrelationId> {
     match kernel.bind_event(event.id) {
         Ok((_, bound)) => done.bound += usize::from(bound),
         Err(Contended | Unavailable) => return event.correlation_id,
@@ -487,31 +517,43 @@ fn settle(
     Ok(answer)
 }
 
-/// `retire` marks a `Pending` bound event `Handled` only when `correlation_id` is `None` and the bound task is
-/// `Cancelled`. Each attempt rereads both rows. The unfenced commit conditions the event update on both
-/// versions.
-fn retire(kernel: &Kernel, event: EventId) -> Result<bool, KernelError> {
+/// `retire` marks a `Pending` event `Handled` only when its `correlation_id` is `None`, its `task` equals `Some(task)`,
+/// and that task is `Cancelled` and well formed. Each attempt loads the task first and loads the event only after the
+/// task passes both checks. The commit updates the event only if the event and task versions still match the versions
+/// read by the attempt.
+fn retire(
+    kernel: &Kernel,
+    event: EventId,
+    task: TaskId,
+    now: Timestamp,
+) -> Result<Retire, KernelError> {
     kernel.attempt(|| {
-        let Some((mut held, version)) = kernel.load::<Event>(&Key::Event(event))? else {
-            return Ok(Plan::Done(false));
-        };
-        let (EventStatus::Pending, Some(task), None) =
-            (held.status, held.task, held.correlation_id)
-        else {
-            return Ok(Plan::Done(false));
-        };
         let key = Key::Task(task);
         let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
-            return Ok(Plan::Done(false));
+            return Ok(Plan::Done(Retire::Left));
         };
+        let ran_out = owner.state == TaskState::Running
+            && owner.is_well_formed()
+            && owner.lease_expires_at.is_some_and(|expiry| expiry < now)
+            && !resting(&owner, now);
+        if ran_out || owner.state == TaskState::Pending {
+            return Ok(Plan::Done(Retire::Unclaimed));
+        }
         if owner.state != TaskState::Cancelled || !owner.is_well_formed() {
-            return Ok(Plan::Done(false));
+            return Ok(Plan::Done(Retire::Left));
+        }
+        let Some((mut held, version)) = kernel.load::<Event>(&Key::Event(event))? else {
+            return Ok(Plan::Done(Retire::Left));
+        };
+        let read = (held.status, held.task, held.correlation_id);
+        if read != (EventStatus::Pending, Some(task), None) {
+            return Ok(Plan::Done(Retire::Left));
         }
         held.status = EventStatus::Handled;
         let commit = Transaction::new()
             .put(Record::Event(held), Expect::Version(version))
             .check(key, Expect::Version(task_version));
-        Ok(Plan::Commit(commit, true))
+        Ok(Plan::Commit(commit, Retire::Retired))
     })
 }
 
@@ -521,18 +563,64 @@ mod tests {
     use std::sync::Arc;
 
     use tod_core::ports::intake::Arrival;
-    use tod_core::ports::record_store::{Expect, PageLimit, Record, RecordStore, Transaction};
+    use tod_core::ports::record_store::{
+        Expect, PageLimit, PendingEvent, Record, RecordStore, Transaction,
+    };
     use tod_core::ports::runner::InMemoryRunner;
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
-        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryKey, EventKind, Key, Note,
-        Position, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
-        WaitState,
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
+        EventId, EventKind, Key, Note, Position, ScopeId, Serves, SourceId, Task, TaskId,
+        TaskState, Timestamp, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{CallKind, call_note_id};
 
     use super::WaitNote;
+    use crate::tasks::completes;
     use crate::worker::{RunLimits, TakeIn, Worker};
+
+    #[test]
+    fn a_deferred_row_counts_for_a_wait_exactly_where_completes_accepts_its_event() {
+        let at = Timestamp::from_millis(1);
+        let scopes = [1, 2].map(|draw| ScopeId::mint(at, draw).expect("a scope id"));
+        let [own, other] = scopes.map(CompartmentId::of);
+        let [waiting, stranger] = [3, 4].map(|draw| TaskId::mint(at, draw).expect("a task id"));
+        let correlation = CorrelationId::mint(at, 5).expect("a correlation id");
+        let deadline = Timestamp::from_millis(100);
+        let wait = Wait::new(
+            correlation,
+            waiting,
+            Trigger::CompletionEvent,
+            deadline,
+            CancelRule::WithTask,
+            scopes[0],
+            own,
+            at,
+        );
+        let source = SourceId::new("ci").expect("a source id");
+        let key = DeliveryKey::new("done").expect("a delivery key");
+        let id = EventId::mint(at, 6).expect("an event id");
+        let kind = EventKind::new("build").expect("an event kind");
+        let hash = ContentHash::of(b"payload");
+        let delivery = DeliveryId::new(source, key);
+        let mut event = Event::new(id, delivery, kind, hash, scopes[0], own, at);
+        event.correlation_id = Some(correlation);
+        let mut accepted = 0;
+        for compartment in [own, other] {
+            for task in [None, Some(waiting), Some(stranger)] {
+                (event.compartment, event.task) = (compartment, task);
+                let rows = [PendingEvent::of(&event)];
+                let counts = super::deferrals_for(&rows, &wait).count();
+                let completes = usize::from(completes(&event, &wait).is_ok());
+                assert_eq!(counts, completes, "{compartment:?} {task:?}");
+                accepted += completes;
+            }
+        }
+        assert_eq!(
+            accepted, 2,
+            "the wait's compartment, unbound or bound to its task"
+        );
+    }
 
     #[test]
     fn a_new_wait_at_4_096_notes_drops_every_note() {

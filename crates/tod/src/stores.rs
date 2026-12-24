@@ -7,6 +7,8 @@
 //! leave every lock to their caller.
 //!
 //! The caller holds the root's lock while it runs `drop_logs` before `open` or `open_on`.
+//!
+//! Callers run `HostFns::read_pairs` before `open` or `open_on`.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};

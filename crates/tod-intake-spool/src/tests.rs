@@ -160,6 +160,31 @@ fn a_crate_connection_reads_back_full_and_a_five_second_timeout() {
 }
 
 #[test]
+fn each_handles_log_has_no_size_limit_as_the_tail_read_of_a_start_takes_it() {
+    let mut case = case("log-size-limit");
+    let unlimited = |handle: &IntakeSpool, made: &str| {
+        let slot = handle.lock();
+        let connection = slot.as_ref().expect("a live connection");
+        let limit: i64 = connection
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .expect("read the limit");
+        assert_eq!(
+            limit, -1,
+            "{made}: under a limit the `tail` read of `tod_store_sqlite::read_pair` can refuse a sound spool"
+        );
+    };
+    let (dir, created) = spool(&mut case);
+    unlimited(&created, "create");
+    let opened = IntakeSpool::open(&dir).expect("open");
+    unlimited(&opened, "open");
+    drop((created, opened));
+    let sole = IntakeSpool::open_sole(&dir).expect("open_sole");
+    unlimited(&sole, "open_sole");
+    drop(sole);
+    case.remove();
+}
+
+#[test]
 fn the_schema_rows_and_the_base_row_are_pinned() {
     let mut case = case("schema");
     let (dir, created) = spool(&mut case);
