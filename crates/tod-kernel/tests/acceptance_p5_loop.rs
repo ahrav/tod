@@ -8027,6 +8027,125 @@ mod acceptance {
         }
 
         #[test]
+        fn a_pass_reads_on_past_goal_events_of_tasks_gone_finished_or_cancelled_at_half_a_lease() {
+            for what in ["no row", "finished", "cancelled with half a lease"] {
+                let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+                let source = fx.rig.source.clone();
+                let (task, event) = goal(&fx, 0);
+                let (mut row, _) = fx.rig.task(task);
+                match what {
+                    "no row" => {
+                        let mut orphan = fx.rig.event(event);
+                        orphan.task = Some(TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
+                        fx.rig.put(Record::Event(orphan));
+                        row.state = TaskState::Done;
+                    }
+                    "finished" => row.state = TaskState::Done,
+                    _ => {
+                        row.state = TaskState::Cancelled;
+                        row.lease_expires_at = Some(Timestamp::from_millis(START - 2));
+                    }
+                }
+                fx.rig.put(Record::Task(row));
+                for n in 1..3 {
+                    held(&fx, &source, n);
+                }
+                assert_eq!(
+                    [(); 2].map(|()| scan_pass(&mut fx, [&source])),
+                    [(PassKind::Idle, [3], false), (PassKind::Idle, [3], false)],
+                    "{what}: the retire leaves the event, and each pass lists the two pages behind it"
+                );
+                assert_eq!(fx.rig.event_status(event), EventStatus::Pending, "{what}");
+            }
+        }
+
+        #[test]
+        fn a_later_round_s_take_reads_on_past_held_tasks_goal_events_to_the_arrivals_behind_them() {
+            let mut fx = Fixture::new(limits(200, LONG, 31), 0, &[]);
+            let source = fx.rig.source.clone();
+            fx.rig.ports.clock().set(Timestamp::from_millis(START));
+            let lease = fx.rig.leased_task("parked");
+            let awaited = fx.rig.correlation();
+            let wait = wait_on(awaited, START + 10 * LONG);
+            let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            fx.rig.kernel.commit_step(&lease, park).unwrap();
+            settle(&fx, "done", awaited);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
+            for n in 1..62 {
+                held(&fx, &source, n);
+            }
+            fx.rig.ports.clock().set(Timestamp::from_millis(START + 62));
+            for n in 0..31 {
+                push_unmatched(&fx, n);
+            }
+            let stored = |fx: &Fixture| fx.rig.observer().scan(RecordKind::Event).unwrap().len();
+            let events = stored(&fx);
+            let first = scan_pass(&mut fx, [&source]);
+            assert_eq!(
+                (first, stored(&fx) - events),
+                ((PassKind::Idle, [3], false), 31),
+                "the first round's take ends at the pending task's page, and the second round's lists the page of 31 held events and the page of the 31 arrivals behind it"
+            );
+        }
+
+        #[test]
+        fn a_seeking_pass_reads_on_past_a_cancelled_task_s_event_that_a_peer_handled() {
+            let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
+            let source = fx.rig.source.clone();
+            let (task, event) = goal(&fx, 0);
+            fx.rig.kernel.cancel_task(task).unwrap();
+            for n in 1..3 {
+                held(&fx, &source, n);
+            }
+            let mut handled = fx.rig.event(event);
+            handled.status = EventStatus::Handled;
+            let put = peer_put(&fx.rig, Record::Event(handled.clone()));
+            fx.store.after_get(Key::Task(task), put);
+            assert_eq!(
+                scan_pass(&mut fx, [&source]),
+                (PassKind::Idle, [3], false),
+                "the retire leaves the event as the peer put it, and the pass lists the two pages behind it"
+            );
+            assert_eq!(fx.rig.event(event), handled);
+        }
+
+        #[test]
+        fn an_end_of_one_source_s_read_on_leaves_the_next_source_its_listings() {
+            use PassKind::{Claimed, Idle};
+            for (end, expected) in [
+                ("a pending task", (Claimed, [1, 2], false)),
+                ("a failed retire", (Idle, [1, 2], false)),
+                ("the 64th page", (Idle, [64, 2], true)),
+            ] {
+                let mut fx = Fixture::new(limits(200, LONG, 1), 0, &["ci-2"]);
+                let (first, second) = (fx.rig.source.clone(), SourceId::new("ci-2").unwrap());
+                for n in 0..2 {
+                    held(&fx, &second, n);
+                }
+                match end {
+                    "a pending task" => {
+                        goal(&fx, 2);
+                    }
+                    "a failed retire" => {
+                        let (task, _) = held(&fx, &first, 2);
+                        fx.store
+                            .fail_get_of(Key::Task(task), PortErrorKind::Unavailable);
+                    }
+                    _ => {
+                        for n in 2..67 {
+                            held(&fx, &first, n);
+                        }
+                    }
+                }
+                assert_eq!(
+                    scan_pass(&mut fx, [&first, &second]),
+                    expected,
+                    "{end} ends the first source's read-on, and the pass lists the second source's two pages"
+                );
+            }
+        }
+
+        #[test]
         fn a_rest_that_ends_between_two_rounds_is_judged_by_the_reading_of_the_round_that_claims() {
             let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
             let (task, _) = standing(&fx, 0);
