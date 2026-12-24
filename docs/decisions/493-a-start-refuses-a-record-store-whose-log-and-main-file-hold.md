@@ -79,7 +79,7 @@ Its ground: the store deletes no row and names no rowid, and a commit raises a r
 `UPDATE_KEPT` of `crates/tod-store-sqlite/src/store.rs`; the port admits one put of a key in a transaction). So a row of the
 first commit stands at most one version above the state ahead of the log, or is new at version 1.
 
-The edge binds the second arm alone. The first arm reads a row through whatever page stands ("Limits" names the one state
+The edge binds the second arm alone. The first arm reads a row through whatever page stands ("Limits" names the states
 in which that can speak on a sound root).
 
 `rows::read` answers five counts, taken over every row, and `read_pair` makes the word from them: the rows found by the
@@ -95,8 +95,8 @@ Each ground below is worded as read or as seen on another engine, and none was r
 - **The order of a pass.** Read in the checkpoint loop of the bundled engine, SQLite 3.54.1: a pass copies each page's last
   image in rising page number, with one write a page.
 - **Every pass is whole.** Read in `291-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`: every pass of a
-  handle copies every frame or none. So the pages that a pass reached hold an image, up to the one that its kill may have
-  cut. Where that one lies above page 1 it is the edge.
+  handle copies every frame or none. So the pages that a pass reached hold an image, up to the one that its kill may
+  have cut. Where that one lies above page 1 it is the edge, but on the roads of "A second cut page" under "Limits".
 - **Every image counts.** Read in `validate` of the adapter: a raise of the form level commits ahead of the pass over the
   log that the open found, and so does a pending layout step of a store below layout 2. A page that an earlier pass copied
   can then stand under a later image, so the bound counts every image of a page and not its last one alone. Issue 493 says
@@ -139,9 +139,8 @@ same. Beside a second row ahead the two builds differ, and R6 holds that.
   run, a laying whose pages fit each other can pass such a check with rows gone, and the open would run over the files
   that the refusal must leave as they are.
 
-The measurement's rows for both forms were not at hand when this file was written. The lead of the work brings them, and
-the description of the pull request holds them. The case J1 uses the engine as the judge of the read's counts, over
-scratch copies and in test code alone.
+The measurement's rows for both forms stand in the description of the pull request. The case J1 uses the engine as the
+judge of the read's counts, over scratch copies and in test code alone.
 
 ## The sentences of issue 482's entry
 
@@ -151,7 +150,8 @@ with what holds now.
 - Under "What the function reads": "`tod_store_sqlite::read_pair` takes the path of a main file and answers the word of the
   first read that speaks, in the order `cover`, `index`, `tail`, or nothing." The order now ends with `rows`.
 - Under "The three reads": "Every other state answers nothing, and the store's own open judges it as before:". For the
-  record store `rows` stands between: a state on which the three reads are silent answers nothing where `rows` is silent too.
+  record store `rows` stands between: a state on which the three reads are silent answers nothing where `rows` is silent
+  too.
 - Under "Limits": "Two measured kinds of laying pass the three reads. The last copy's record store file beside the log of a
   life killed between a pass and its next commit, with no left-over frame and the index file gone: the start comes up
   `healthy` with that life's event gone (2 layings of 2). A newer main file at a kept size beside a log with no left-over
@@ -179,16 +179,16 @@ with what holds now.
 
 ## The cases
 
-R1 to R8, J1 and one case of the order stand in `crates/tod-store-sqlite/src/tests.rs`, in the module `the_rows_of_the_table` inside
-`a_pair_of_two_lives`. S9 stands in `crates/tod/tests/serve.rs`.
+R1 to R8, J1 and one case of the order stand in `crates/tod-store-sqlite/src/tests.rs`, in the module
+`the_rows_of_the_table` inside `a_pair_of_two_lives`. S9 stands in `crates/tod/tests/serve.rs`.
 
 | Case | What it holds |
 |---|---|
 | R1 | the first arm refuses a newer main file beside each of three older logs, by a row in its leaf, by a row that overflows and by a row with a key of 256 bytes, at versions of two bytes; each older pair answers nothing at rest and behind a whole pass |
 | R2 | the second arm refuses by one judged row: two versions above the main file's, absent from the main file at version 2, or under another key or another kind at the rowid; a new row at version 1 answers nothing |
-| R3 | no state of a pass is refused, over a log whose later commit spreads a leaf's rows over its siblings; in one state at least a row reads odd with no verdict |
+| R3 | no state of a pass is refused, over a log whose later commit spreads a leaf's rows over its siblings, also where page 1 keeps its old image; in one state at least a row reads odd with no verdict |
 | R4 | a row read through an earlier image of its leaf has no verdict, and the arm still refuses by a judged row beside it; behind an image of page 1 no row has a verdict |
-| R5 | a leaf that a kill cut behind its cell pointers is the edge, and the row that reads absent through it has no verdict |
+| R5 | a leaf that a kill cut behind its cell pointers, in a pass over two commits, is the edge, and the row that reads absent through it has no verdict |
 | R6 | each state that the read does not know is silence, one edit a state, and so is a tree of 17 pages from the root to the leaf where one of 16 is read; an unread row leaves the first arm to another row and silences the second arm, also where its leaf is the edge |
 | R7 | a store of 8,192-byte pages is passed |
 | R8 | a rowid in two leaf images of a log is taken once, at its higher version, on whichever page that stands |
@@ -198,11 +198,15 @@ R1 to R8, J1 and one case of the order stand in `crates/tod-store-sqlite/src/tes
 
 ## Limits
 
-- **The first arm** tells a laying only where some row of the log's leaf images was written again behind the copy. It reads
-  through the edge, so through a page that a kill cut it can speak on a sound root. Two such states are read and not made,
-  each at one byte position of a row: the cut falls inside the row's version at a carry, with the cell in place; or it falls
-  where the version of a cell that moved inside its leaf begins, and the old byte there reads as a higher number. Issue 493
-  names the first alone.
+- **The first arm** tells a laying only where some row of the log's leaf images was written again behind the copy. It
+  reads through the edge, so through a page that a kill cut it can speak on a sound root, as read in the engine's source
+  and run by nobody. The cut falls at or inside the bytes of one row's version, and the old bytes there make a higher
+  number. Two such states: a cut at one byte position at a version's carry, with the cell in place; and a cut at the
+  first byte of the version of a cell that an update moved back inside its old slot, where the old byte is another
+  column's. A cell that a balance brought into the leaf has the second state as well. An operator meets the refusal at
+  each start, and it changes no file of the root. The edge does not bind this arm, by a ruling of the lead of 24
+  December: it would give up every laying whose log names no page below the row's own leaf. The outside rows on the
+  change's head are the measure of these states.
 - **The second arm** passes a laying whose first commit holds no odd row. It also passes one where each odd row is read
   through a page of the main file that holds an image of the log, by a pass of its own life or by equal bytes, or through
   the edge. So it passes a log that names no page below the odd row's own leaf.

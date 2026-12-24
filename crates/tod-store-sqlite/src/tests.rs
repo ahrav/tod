@@ -12647,16 +12647,21 @@ mod directory_sync {
                 let leaf = &tree.leaves[2].1;
                 let files = life(&dir, &clock, |store| spread(store, leaf, None));
                 assert_spread(&files, &tree);
-                let (mut main, mut odd) = (files.main.clone(), 0);
                 let all = 0..frames(&files);
-                for page in named(&files, all.clone()) {
-                    write_page(&mut main, &files, last_of(&files, page, all.clone()));
-                    assert_eq!(unindexed(&main, &files.log), None, "behind page {page}");
-                    let read = counts(&main, &files.log);
-                    assert_eq!(read.odd, read.unjudged, "behind page {page}: {read:?}");
-                    odd += usize::from(read.odd > 0 && read.unread == 0);
+                for first in [1, 2] {
+                    let (mut main, mut odd) = (files.main.clone(), 0);
+                    for page in named(&files, all.clone()).range(first..) {
+                        write_page(&mut main, &files, last_of(&files, *page, all.clone()));
+                        assert_eq!(unindexed(&main, &files.log), None, "behind page {page}");
+                        let read = counts(&main, &files.log);
+                        assert_eq!(read.odd, read.unjudged, "behind page {page}: {read:?}");
+                        odd += usize::from(read.odd > 0 && read.unread == 0);
+                    }
+                    assert!(
+                        odd > 0,
+                        "from page {first}: a state in which a row reads odd"
+                    );
                 }
-                assert!(odd > 0, "a state in which a row reads odd");
                 remove(&dir);
             }
 
@@ -12702,11 +12707,14 @@ mod directory_sync {
                 let (dir, _, tree) = seed("rows-edge", &clock);
                 let (page, leaf) = tree.leaves.last().expect("the last leaf");
                 let (row, length) = same(SEEDED);
-                let mut files = life(&dir, &clock, |store| commit(store, [(row, length + 1)]));
-                let stays = frames(&files) == 2 && page_of(&files, 1) == *page;
+                let mut files = life(&dir, &clock, |store| {
+                    commit(store, [(row, length + 1)]);
+                    commit(store, [(row, length + 1)]);
+                });
+                let stays = frames(&files) == 4 && page_of(&files, 3) == *page;
                 assert!(stays, "the row stays in its leaf");
-                files.pass(0);
-                files.pass_front(1, 8 + 2 * leaf.len());
+                files.pass(2);
+                files.pass_front(3, 8 + 2 * leaf.len());
                 let read = counts(&files.main, &files.log);
                 let found = (read.odd, read.unjudged, read.unread);
                 assert_eq!(found, (1, 1, 0), "{read:?}");
