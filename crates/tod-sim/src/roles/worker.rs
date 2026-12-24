@@ -97,7 +97,7 @@ pub struct Stepper {
     kept: Option<Vec<Leased>>,
 }
 
-fn first_task(planned: &PlannedTask, world: &World) -> Option<(Event, Task)> {
+pub(super) fn first_task(planned: &PlannedTask, world: &World) -> Option<(Event, Task)> {
     let first = world.unique_event(&planned.rows.first()?.delivery)?;
     let task = world.task(first.task?)?;
     Some((first, task))

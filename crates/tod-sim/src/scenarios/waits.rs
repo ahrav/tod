@@ -9,6 +9,7 @@ use crate::faults::Profile;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::plan_waits::{Rows, Waits};
 use crate::report::{Case, Oracle, Report};
+use crate::roles::restarts::Restarts;
 use crate::roles::worker::Stepper;
 use crate::scenarios::tasks::{captured, run_shape, scenario};
 
@@ -18,6 +19,7 @@ pub const I6_STALE: &str = "sim::i6::stale_holder_is_fenced_inside_a_verb";
 pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_lease";
 pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
 pub const I6_PAGED: &str = "sim::i6::a_worker_runs_the_plan_s_rows_by_pages_of_two";
+pub const I6_RESTED: &str = "sim::i6::a_worker_runs_a_task_at_the_restart_bound_behind_its_rest";
 pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
@@ -99,6 +101,18 @@ fn worked(
     })
 }
 
+fn rested(seed: u64, oracle: Oracle) -> Report {
+    captured(I6_RESTED, seed, || {
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_RESTED, seed);
+        plan.worker = true;
+        let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+        let plan = Arc::new(plan);
+        scenario.slots[0].push(Box::new(Restarts::new(Arc::clone(&plan))));
+        scenario.slots.push(vec![Box::new(Stepper::new(plan))]);
+        run(scenario, I6_RESTED, seed, oracle)
+    })
+}
+
 pub const I11_SHAPE: Shape = Shape {
     tasks: (2, 4),
     ..I6_CRASH_SHAPE
@@ -136,6 +150,11 @@ pub fn cases() -> Vec<Case> {
             name: I6_PAGED,
             invariant: 6,
             run: |seed, oracle| worked(I6_PAGED, seed, oracle, |plan| Stepper::paged(plan, TWO)),
+        },
+        Case {
+            name: I6_RESTED,
+            invariant: 6,
+            run: rested,
         },
         Case {
             name: I11,
