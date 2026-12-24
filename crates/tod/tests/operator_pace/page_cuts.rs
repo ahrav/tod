@@ -6,6 +6,13 @@ use std::time::{Duration, Instant};
 
 use super::{built_read, committed, shell};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Bytes,
+    Edges,
+    First,
+}
+
 #[derive(Default)]
 pub(super) struct PageCuts {
     pub(super) written: u64,
@@ -53,7 +60,7 @@ pub(super) fn page_cuts_of(
     bound: Option<usize>,
     limit: Duration,
     label: &str,
-    first_only: bool,
+    mode: Mode,
 ) -> PageCuts {
     let mut cuts = PageCuts::default();
     let _ = fs::remove_dir_all(scratch);
@@ -104,14 +111,27 @@ pub(super) fn page_cuts_of(
             continue;
         }
         cuts.written += 1;
-        cuts.places += size as u64 - 1;
         let differ: Vec<usize> = (0..size).filter(|at| new[*at] != old[*at]).collect();
         let kind = |page: &[u8]| page[if *number == 1 { 100 } else { 0 }];
         let (first, end) = (differ[0], differ[differ.len() - 1]);
-        let same_as_whole = (first + size - 1 - end) as u64;
+        let chosen: Vec<(usize, u64)> = if mode == Mode::Edges {
+            let edges = (1..size / 512).map(|nth| nth * 512);
+            let mixed = edges.filter(|cut| first < *cut && *cut <= end);
+            mixed.map(|cut| (cut, 1)).collect()
+        } else {
+            let pairs = differ.windows(2);
+            pairs
+                .map(|pair| (pair[0] + 1, (pair[1] - pair[0]) as u64))
+                .collect()
+        };
+        let all_places = if mode == Mode::Edges {
+            size as u64 / 512 - 1
+        } else {
+            size as u64 - 1
+        };
+        cuts.places += all_places;
         let (mut mixed_places, mut told_here) = (0_u64, false);
-        for pair in differ.windows(2) {
-            let (cut, run) = (pair[0] + 1, (pair[1] - pair[0]) as u64);
+        for (cut, run) in chosen {
             let made = [&new[..cut], &old[cut..]].concat();
             if file.write_all_at(&made, place).is_err() {
                 continue;
@@ -131,7 +151,7 @@ pub(super) fn page_cuts_of(
                     last.len()
                 );
                 cuts.first_told = Some((place, made.clone(), line));
-                if first_only {
+                if mode == Mode::First {
                     let _ = fs::remove_dir_all(scratch);
                     return cuts;
                 }
@@ -156,10 +176,9 @@ pub(super) fn page_cuts_of(
             total.0 += 1;
             total.1 += run;
         }
-        debug_assert_eq!(mixed_places + same_as_whole, size as u64 - 1);
         cuts.told_pages += u64::from(told_here);
         let whole = cuts.mixed.entry("a whole image".to_owned()).or_default();
-        whole.1 += same_as_whole;
+        whole.1 += all_places - mixed_places;
         if file.write_all_at(new, place).is_err() {
             break;
         }

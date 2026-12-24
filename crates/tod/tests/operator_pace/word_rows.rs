@@ -200,6 +200,9 @@ fn traced_word(
         command.arg("--seccomp-bpf");
     }
     command.args(["-f", "-ttt", "-T", "-e", calls]);
+    if let Ok(inject) = std::env::var("TOD_WORDROWS_INJECT") {
+        command.args(["-e", &format!("inject={inject}")]);
+    }
     if delay_us > 0 {
         command.args(["-e", &format!("inject=renameat2:delay_enter={delay_us}")]);
     }

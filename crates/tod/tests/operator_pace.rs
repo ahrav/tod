@@ -15187,6 +15187,11 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
     let mut cut_spoke: Vec<String> = Vec::new();
     let page_cut_ms = knob("TOD_TELL_PAGE_CUT_MS", 0);
     let page_cut_bounds = knob("TOD_TELL_PAGE_CUT_BOUNDS", 0);
+    let page_cut_mode = if std::env::var_os("TOD_TELL_PAGE_CUT_EDGES").is_some() {
+        page_cuts::Mode::Edges
+    } else {
+        page_cuts::Mode::Bytes
+    };
     let (mut page_cuts, mut page_cut_logs) = (page_cuts::PageCuts::default(), 0_u64);
     let mut page_cuts_below = page_cuts::PageCuts::default();
     let way_on = std::env::var("TOD_TELL_WAY_ON").unwrap_or_default();
@@ -15634,8 +15639,15 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                         (pair.copied.unwrap_or(0), Duration::from_millis(page_cut_ms));
                     let stop = format!("stop {nth} {kind}, {} frames of the index copied", copied);
                     let began = Instant::now();
-                    let got =
-                        page_cuts::page_cuts_of(&main, &scratch, copied, None, limit, &stop, false);
+                    let got = page_cuts::page_cuts_of(
+                        &main,
+                        &scratch,
+                        copied,
+                        None,
+                        limit,
+                        &stop,
+                        page_cut_mode,
+                    );
                     println!(
                         "{label}: page cuts: {stop}: pages a pass would write {}, pages the main file held \
                          {}, pages left unread at the time bound {}, distinct cut pages read {}, pages \
@@ -15664,7 +15676,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                             Some(bound),
                             limit,
                             &stop,
-                            false,
+                            page_cut_mode,
                         );
                         page_cuts_below.add(got);
                     }
@@ -15678,8 +15690,15 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     let (copied, limit) = (pair.copied.unwrap_or(0), Duration::from_secs(300));
                     let mut cut = "no cut written".to_owned();
                     if way_on == "cut" && pair.commits > 0 {
-                        let found =
-                            page_cuts::page_cuts_of(&main, &scratch, copied, None, limit, "", true);
+                        let found = page_cuts::page_cuts_of(
+                            &main,
+                            &scratch,
+                            copied,
+                            None,
+                            limit,
+                            "",
+                            page_cuts::Mode::First,
+                        );
                         if let Some((place, made, line)) = found.first_told {
                             let real = File::options().write(true).open(&main);
                             let wrote =
