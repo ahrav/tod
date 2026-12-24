@@ -2,7 +2,8 @@ use std::fmt::Debug;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use tod_core::ports::record_store::{Expect, PageLimit, Record, Transaction};
+use tod_core::ports::record_store::PageLimit;
+use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, WorkerId};

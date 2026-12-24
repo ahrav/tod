@@ -2990,6 +2990,10 @@ mod tests {
             assert_eq!(judge(&[], at(&plain), at(&raised)), passes);
             let next = [(task(), raised.fencing_token)];
             assert_eq!(judge(&next, at(&raised), at(&raised)), (vec![], 0));
+            assert_eq!(
+                judge(&next, at(&plain), at(&plain)),
+                fails("fence.other", task())
+            );
             let second = judge(&[lease, theirs], at(&plain), at(&plain));
             assert_eq!(second, fails("fence.other", other));
 
@@ -3001,7 +3005,13 @@ mod tests {
                 assert_eq!(&put, end, "a new wait of {id:?}");
                 let intended = with(Record::Operation(sent.clone()));
                 sent.state = Dispatched;
-                let mark = judge(&[], intended, with(Record::Operation(sent)));
+                let dispatched = with(Record::Operation(sent));
+                assert_eq!(
+                    judge(&[], at(&plain), dispatched.clone()),
+                    passes,
+                    "insert {id:?}"
+                );
+                let mark = judge(&[], intended, dispatched);
                 assert_eq!(&mark, end, "a mark of {id:?}");
             }
         }

@@ -129,6 +129,13 @@ the passes or the port calls of a planned row. Under "The rule on predicates" an
 > A predicate that `Run::judge` runs in the scope that stores the snapshot stands under the engine's core lock and reads
 > the snapshot alone; one that calls a method of the engine that takes the lock fails at its first run.
 
+> The fence comes from the commit's own call, the start reads the world's
+> stored rows ahead of the lock, the end mark reads the world with the lock released, and `settled` reads the store and
+> the blob in the role.
+
+`i6_c` still takes its fence from the call. `pass_fence` takes the expected task and token from the slot's last grant,
+so it can judge a commit even when the call supplies no guard. The start, end mark and `settled` keep their stated reads.
+
 > The doc of `Run::judge` keeps its base wording: `Run::judge` holds the engine's lock while each `Held` and each
 > `Sought` takes the new snapshot, and a predicate called there reads the snapshot alone.
 
