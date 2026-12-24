@@ -1002,6 +1002,82 @@ fn held_ahead(label: &str, kept: Option<&Path>) {
     held.finish();
 }
 
+fn aside_leased(label: &str, kept: Option<&Path>) {
+    let times = knob("TOD_PLAIN_TIMES", 10);
+    let gap = knob("TOD_PLAIN_GAP_MS", 10);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let first = posts(&side, "plain-aside-a", 20, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let shown = data(root);
+    let copy = |name: &str| {
+        let (to, from) = (held.root().join(name), Instant::now());
+        let line = format!(
+            "flock -n {d} cp -a --reflink=auto {d} {}; echo exit=$?",
+            to.display(),
+            d = shown.display()
+        );
+        let said = output_of(&line).replace('\n', " ");
+        (said, from.elapsed().as_micros(), to.exists())
+    };
+    let against = |name: &str| {
+        let line = format!(
+            "diff -rq {} {} > /dev/null 2>&1 && echo same || echo differs",
+            held.root().join(name).display(),
+            shown.display()
+        );
+        output_of(&line)
+    };
+    let quiet = copy("aside-live-rest");
+    let halt = AtomicBool::new(false);
+    let (live, (taken, other)) = std::thread::scope(|scope| {
+        let feeder = scope.spawn(|| feed(&side, "plain-aside-f", gap, &halt));
+        let mut live = Vec::new();
+        for nth in 0..times {
+            std::thread::sleep(Duration::from_millis(200));
+            live.push(copy(&format!("aside-live-{nth}")));
+        }
+        halt.store(true, Ordering::SeqCst);
+        (live, feeder.join().expect("the feeder ends"))
+    });
+    let count = taken.len();
+    fed.extend(taken);
+    let again = rested(&side, Duration::from_secs(120));
+    let said = ended(process, support::SIGTERM);
+    let stopped = copy("aside-stopped");
+    let ahead = against("aside-stopped");
+    let word = output_of(&format!(
+        "{} status {}; echo exit=$?",
+        env!("CARGO_BIN_EXE_tod"),
+        shown.display()
+    ));
+    let behind = against("aside-stopped");
+    println!(
+        "{label}: aside-leased: a service that runs, healthy {came} ms behind the start; 20 keys \
+         {first:?}; at rest {rest:?}; the whole data directory copied by reference under flock with \
+         no wait, beside the service at rest (said, us, a copy stands): {quiet:?}; beside the \
+         service under a post each {gap} ms (202, other) ({count}, {other}): {live:?}; at rest \
+         {again:?}; {said}; on the stopped root: {stopped:?}; the root against the copy: {ahead}; \
+         the first status word behind it: {:?}; the root against the copy then: {behind}",
+        word.replace(&shown.display().to_string(), "<data>")
+    );
+    let (process, came) = service(root, &side, None, &[]);
+    let third = posts(&side, "plain-aside-c", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: aside-leased: the start behind it healthy {came} ms on; five keys {third:?}; at rest \
+         {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test() {
     let label = "plain";
@@ -1030,6 +1106,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "managed-core" => managed_core(label),
             "bare-fed" => bare_fed(label, kept),
             "held-ahead" => held_ahead(label, kept),
+            "aside-leased" => aside_leased(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
