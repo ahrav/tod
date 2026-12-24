@@ -11,14 +11,19 @@ use super::run::POSITIONS;
 use super::setup::{Opened, SOURCE};
 use super::status::{range, read};
 use crate::render::escape;
-use crate::stores::{Lock, stands};
+use crate::stores::{Lock, Unlocked, lock, stands};
 
 const MOVED: &str = "the root does not read as the directory under the lease";
 
 /// `replace` puts a new spool in place of the drained, partly used one under `root` and returns the report line.
 ///
-/// `root` must remain the directory that `opened` was opened on and `opened.lease` locks. `opened` must own all four
-/// handles exclusively. `replace` calls `exchange` at most once, on `<root>/spool` and `<root>/spool-next-<ms>`, where
+/// `root` must remain the directory that `opened` was opened on and `opened.lease` locks. `opened` must exclusively own
+/// all four handles. Close every other handle on `<root>/spool` in every process before calling `replace` and keep
+/// those handles closed until `replace` returns. `opened.lease` binds the programs that take it.
+/// After `replace` closes its own handles, it tries to lock `<root>/spool`. It immediately releases the lock on success
+/// and refuses the exchange if another open handle holds that lock.
+///
+/// `replace` calls `exchange` at most once, on `<root>/spool` and `<root>/spool-next-<ms>`, where
 /// `<ms>` is `now` in milliseconds. `exchange` must swap the two names, or return an error with both names unchanged.
 /// `replace` holds `opened.lease` until the retiring rename and the root's sync end.
 ///
@@ -38,11 +43,7 @@ pub fn replace(
     }
     let found = names(root, &format!("{SPOOL}-"))
         .map_err(|error| format!("the root did not list: {error}"))?;
-    let found = if found.is_empty() {
-        "-".to_owned()
-    } else {
-        found.join(",")
-    };
+    let found = joined(&found);
     let ended = |text: String| format!("{text} found={found}");
     replaced(root, opened, now, exchange)
         .map(ended)
@@ -55,7 +56,8 @@ fn replaced(
     now: Timestamp,
     exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<String, String> {
-    // Locals drop in reverse order of declaration, so `lease` outlives the four handles on every return.
+    // Locals drop in reverse order of declaration, so `lease` outlives each handle that `Arc::into_inner` returns.
+    // If `Arc::into_inner` returns `None`, the remaining owners control the handle's lifetime.
     let lease = opened.lease;
     let (Some(records), Some(blobs), Some(spool), Some(sink)) = (
         Arc::into_inner(opened.records),
@@ -98,8 +100,9 @@ fn replaced(
             "the replacement stands unused at {next}: its positions did not read"
         ));
     };
-    // `exchanged` moves the paths of `spool` and `made`, so all five handles drop first; `lease` stays held.
-    drop((made, spool, records, blobs, sink));
+    // `exchanged` moves the paths of `spool` and `made`, so the five handles that `replaced` owns drop first, and
+    // `spool` drops last of them; `lease` stays held.
+    drop((made, records, blobs, sink, spool));
     exchanged(root, &lease, [&next, &retired], exchange)?;
     Ok(format!(
         "spool source={SOURCE} left_ahead={left} left_behind={left_behind} range_ahead={} range_behind={} \
@@ -115,23 +118,29 @@ fn exchanged(
     [next, retired]: [&str; 2],
     exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    let beside = root.join(next);
-    let files = names(&beside, "")
-        .map_err(|error| format!("no exchange; the entries of {next} did not list: {error}"))?;
-    if files != [FILE_NAME, LOCK_FILE] {
-        let files = files.join(",");
-        return Err(format!(
-            "no exchange; the replacement stands unused at {next} with the entries {files}"
-        ));
-    }
+    let (spool, beside) = (root.join(SPOOL), root.join(next));
+    let files = names(&beside, "");
+    // If a writer bypasses `lease` and appends a delivery to `spool` between the spool lock's release and a
+    // successful exchange, `replace` retires that delivery unread.
+    let free = lock(&spool).map(drop);
     if !lease.stands(root) {
         return Err(format!(
             "no exchange; {MOVED}, and the replacement was made as {next}"
         ));
     }
-    exchange(&root.join(SPOOL), &beside).map_err(|error| {
-        format!("no exchange; the replacement stands unused at {next}: {error}")
+    let files = files
+        .map_err(|error| format!("no exchange; the entries of {next} did not list: {error}"))?;
+    let mut whole = [FILE_NAME, LOCK_FILE];
+    whole.sort_unstable();
+    let unused = format!("no exchange; the replacement stands unused at {next}");
+    if files != whole {
+        return Err(format!("{unused} with the entries {}", joined(&files)));
+    }
+    free.map_err(|unlocked| match unlocked {
+        Unlocked::Held => format!("{unused}: another open handle holds the spool"),
+        Unlocked::Failed(kind) => format!("{unused}: the spool did not lock: {kind}"),
     })?;
+    exchange(&spool, &beside).map_err(|error| format!("{unused}: {error}"))?;
     fs::rename(&beside, root.join(retired))
         .and_then(|()| File::open(root)?.sync_all())
         .map_err(|error| {
@@ -140,6 +149,13 @@ fn exchanged(
                  {error}"
             )
         })
+}
+
+fn joined(names: &[String]) -> String {
+    if names.is_empty() {
+        return "-".to_owned();
+    }
+    names.join(",")
 }
 
 fn names(dir: &Path, opening: &str) -> io::Result<Vec<String>> {
@@ -196,12 +212,30 @@ mod tests {
         let text = "no exchange; the root does not read as the directory under the lease, and the replacement \
                     was made as spool-next-1";
         assert_eq!(refused(&root, &other), text, "a lease of another directory");
-        fs::remove_file(&files[1]).expect("the lock file is removed");
+        let held = lock(&root.join("spool")).expect("another open of the spool");
+        let text = "no exchange; the replacement stands unused at spool-next-1: another open handle holds \
+                    the spool";
+        assert_eq!(refused(&root, &root), text, "a spool that another holds");
+        drop(held);
+        fs::rename(&files[1], &files[2]).expect("a log in the lock file's place");
+        let text = "no exchange; the replacement stands unused at spool-next-1 with the entries \
+                    spool.db,spool.db-wal";
+        assert_eq!(refused(&root, &root), text, "two entries, one a log");
+        fs::remove_file(&files[2]).expect("the log is removed");
         let text =
             "no exchange; the replacement stands unused at spool-next-1 with the entries spool.db";
         assert_eq!(refused(&root, &root), text, "a spool with no lock file");
         fs::remove_file(&files[0]).expect("the main file is removed");
+        let text = "no exchange; the replacement stands unused at spool-next-1 with the entries -";
+        assert_eq!(refused(&root, &root), text, "a directory with no entry");
         fs::remove_dir(&next).expect("the replacement is removed");
+        let text = "no exchange; the root does not read as the directory under the lease, and the replacement \
+                    was made as spool-next-1";
+        assert_eq!(
+            refused(&root, &other),
+            text,
+            "no replacement at a moved root"
+        );
         let text = "no exchange; the entries of spool-next-1 did not list: ";
         let answer = refused(&root, &root);
         assert!(answer.starts_with(text), "{answer}");

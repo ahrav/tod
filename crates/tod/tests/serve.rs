@@ -10810,12 +10810,12 @@ mod the_word_replace_spool_on_a_stopped_root {
         (Some(1), String::new(), line)
     }
 
-    fn unread(count: u64, found: &str) -> Said {
+    fn unread(count: u64, acked: u64, found: &str) -> Said {
         refusal(&format!(
-            "{count} deliveries of the spool are not acknowledged (acknowledged={BASE} last={}); start the \
+            "{count} deliveries of the spool are not acknowledged (acknowledged={acked} last={}); start the \
              service, stop it once it has taken the spool in and tod status reads unread=0, and say the word \
              again found={found}",
-            BASE + count
+            acked + count
         ))
     }
 
@@ -10909,7 +10909,7 @@ mod the_word_replace_spool_on_a_stopped_root {
         );
         let before = ahead(&case);
         let found = r"spool-a\x20b,spool-next-1";
-        assert_eq!(said(&data(&case)), unread(3, found));
+        assert_eq!(said(&data(&case)), unread(3, BASE, found));
         assert_eq!(behind(&case), before, "the root behind the refusal");
         assert_eq!(start(&case), 0);
         let ms = replaced(&case, DRAINED, found);
@@ -10926,9 +10926,20 @@ mod the_word_replace_spool_on_a_stopped_root {
         let status = word("status", &data(&case), None);
         let out = String::from_utf8_lossy(&status.stdout);
         assert!(out.contains(" left=1048573 unread=0 range=open "), "{out}");
-        assert_eq!(said(&data(&case)), unread(3, "-"));
+        assert_eq!(said(&data(&case)), unread(3, BASE, "-"));
         assert_eq!(start(&case), 0);
         replaced(&case, DRAINED, "-");
+        case.finish();
+    }
+
+    #[test]
+    fn one_delivery_behind_three_acknowledged_ones_is_refused_and_counted_alone() {
+        let case = Case::new("replace-one-unread");
+        drained(&case);
+        support::append(&case.layout(), &["d"]);
+        let before = ahead(&case);
+        assert_eq!(said(&data(&case)), unread(1, BASE + 3, "-"));
+        assert_eq!(behind(&case), before, "the root behind the refusal");
         case.finish();
     }
 
@@ -11132,6 +11143,97 @@ mod the_word_replace_spool_on_a_stopped_root {
     }
 
     #[test]
+    fn a_root_that_does_not_open_behind_the_retiring_is_named_and_a_start_serves_the_new_spool() {
+        let case = Case::new("replace-no-sync");
+        drained(&case);
+        let data = data(&case);
+        let retired = "spool-retired-1750000000002";
+        let old = support::inode(&data.join("spool"));
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let now = Timestamp::from_millis(START + 2);
+        let mode = fs::metadata(&data).expect("the root").permissions();
+        let mut error = None;
+        let answer = replace(&data, opened, now, |first, second| {
+            tod_host_os::exchange::names(first, second)?;
+            fs::set_permissions(&data, Permissions::from_mode(0o300))?;
+            error = fs::File::open(&data).err();
+            Ok(())
+        });
+        fs::set_permissions(&data, mode).expect("the root's mode again");
+        let error = error.expect("a user that the mode binds");
+        let text = "the new spool stands under its name, and the old one's retiring to";
+        let text = format!("{text} {retired} did not end: {error} found=-");
+        assert_eq!(answer, Err(text));
+        assert_eq!(support::inode(&data.join(retired)), old, "the old spool");
+        assert_eq!(start(&case), 0, "a start over the new spool");
+        assert_eq!(said(&data), refusal(&format!("{WHOLE} found={retired}")));
+        case.finish();
+    }
+
+    #[test]
+    fn a_root_that_does_not_list_is_refused_with_no_list_and_nothing_is_made() {
+        let case = Case::new("replace-unlisted");
+        drained(&case);
+        let data = data(&case);
+        let before = support::listing(&data);
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let mode = fs::metadata(&data).expect("the root").permissions();
+        fs::set_permissions(&data, Permissions::from_mode(0o300)).expect("a mode");
+        let error = fs::read_dir(&data).err();
+        let answer = error.is_some().then(|| unexchanged(&data, opened));
+        fs::set_permissions(&data, mode).expect("the root's mode again");
+        let error = error.expect("a user that the mode binds");
+        let text = format!("the root did not list: {error}");
+        assert_eq!(answer, Some(Err(text)));
+        assert_eq!(support::listing(&data), before);
+        case.finish();
+    }
+
+    #[test]
+    fn positions_that_do_not_read_are_refused_and_nothing_is_made() {
+        let case = Case::new("replace-unreadable");
+        drained(&case);
+        let data = data(&case);
+        let before = support::listing(&data);
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let damage = support::orphan(&case.layout());
+        let text = "the source's positions did not read found=-";
+        assert_eq!(unexchanged(&data, opened), Err(text.to_owned()));
+        assert_eq!(support::listing(&data), before);
+        drop(damage);
+        support::repaired(&case.layout());
+        case.finish();
+    }
+
+    #[test]
+    fn a_spool_handle_of_its_own_stops_the_exchange_and_its_delivery_is_served() {
+        let case = Case::new("replace-second-handle");
+        drained(&case);
+        let data = data(&case);
+        let (spool, next) = (data.join("spool"), "spool-next-1750000000002");
+        let old = support::inode(&spool);
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let producer = IntakeSpool::open(&spool).expect("a second handle");
+        let text = "no exchange; the replacement stands unused at";
+        let text = format!("{text} {next}: another open handle holds the spool found=-");
+        assert_eq!(unexchanged(&data, opened), Err(text));
+        assert_eq!(support::inode(&spool), old);
+        let parts = ["blobs", "records", "sink.jsonl", "spool", next];
+        assert_eq!(names(&listed(&case).0), parts);
+        let accepted = producer.append(&support::source(), &support::arrival("d"));
+        accepted.expect("an append through the second handle");
+        drop(producer);
+        assert_eq!(start(&case), 0);
+        support::delivered(
+            &case.layout(),
+            &StoreClock::at(START),
+            &["a", "b", "c", "d"],
+        );
+        replaced(&case, (1_048_572, "open", BASE + 4), next);
+        case.finish();
+    }
+
+    #[test]
     fn a_handle_that_another_owner_shares_is_refused_and_nothing_is_made() {
         let case = Case::new("replace-shared");
         drained(&case);
@@ -11149,6 +11251,8 @@ mod the_word_replace_spool_on_a_stopped_root {
             let text = "another owner shares a handle of the root; nothing was made found=-";
             assert_eq!(unexchanged(&data, opened), Err(text.to_owned()), "{at}");
             assert_eq!(support::listing(&data), before, "{at}");
+            let lease = stores::lock(&data);
+            drop(lease.expect("the refusal ends the lease beside the shared handle"));
             drop(shared);
         }
         case.finish();

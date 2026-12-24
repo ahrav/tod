@@ -72,6 +72,7 @@ mod tests {
         assert_eq!((read(&first), read(&second)), (b.clone(), a.clone()));
         let refused = super::names(&first, &missing).map_err(|error| error.kind());
         assert_eq!(refused, Err(ErrorKind::NotFound));
+        assert_eq!((read(&first), read(&second)), (b.clone(), a.clone()));
         let cut = |path: &Path| PathBuf::from(format!("{}\0x", path.display()));
         for (from, to) in [(cut(&first), second.clone()), (first.clone(), cut(&second))] {
             let refused = super::names(&from, &to);
@@ -86,7 +87,6 @@ mod tests {
         let mut left = read(&root).1;
         left.sort();
         assert_eq!(left, ["first", "second"], "the names behind the refusal");
-        assert_eq!((read(&first), read(&second)), (b, a));
         fs::remove_dir_all(&root).expect("the scratch directory is removed");
     }
 }
