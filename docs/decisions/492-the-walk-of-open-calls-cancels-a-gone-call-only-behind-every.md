@@ -66,7 +66,9 @@ walk, which drops the note as well. Both stand under "The notes".
 The notes are entry 480's: one map, `noted`, and one bound, `NOTED_WAITS`. Each note carries a flag that the walk sets, and
 the walk serves flagged notes alone. The walk adds two comparisons. The clear pass compares the answers of `last` with
 `reached` and needs no note. The test that every source has an entry in `reached` stands in the clear pass and in the
-service of a kept wait.
+service of a kept wait. Marking a note tells the worker that the map may hold kept waits. Without that indication the walk
+skips the scan. A resting walk that scans and finds no marked entries clears the indication, so removing the last marked
+entry costs at most one empty scan during the rest period.
 
 *At a due row the due walk drops a flagged note first*, ahead of the roads of a stale row and of a deferred completion. The
 hold then takes its own note at that due sight, so entry 480's rule holds for a kept wait as for any other. The second leg

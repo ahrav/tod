@@ -143,9 +143,11 @@ impl Worker {
         let rest =
             |end: Timestamp| now.as_millis().saturating_sub(end.as_millis()) < WALK_PERIOD_MS;
         let at_rest = self.walk_after.is_none() && self.walk_ended.is_some_and(rest);
-        let kept_waits = self.noted.iter().filter(|(_, note)| note.by_walk);
+        let notes = self.may_have_walk_notes.then(|| self.noted.iter());
+        let kept_waits = notes.into_iter().flatten().filter(|(_, note)| note.by_walk);
         let kept_waits: Vec<_> = kept_waits.map(|(id, _)| *id).collect();
         if at_rest && kept_waits.is_empty() {
+            self.may_have_walk_notes = false;
             return Ok(());
         }
         let store = self.kernel.load_store_scope()?;
@@ -194,6 +196,7 @@ impl Worker {
                 self.reached_note(id, &mut Some(Ok(lasts)));
                 if let Some(note) = self.noted.get_mut(&id) {
                     note.by_walk = true;
+                    self.may_have_walk_notes = true;
                 }
             }
             self.walk_after = Some((wait.deadline, Key::Wait(id)));
@@ -664,6 +667,7 @@ mod tests {
 
         worker.reached.insert(source.clone(), Position::START);
         worker.noted = full(2);
+        worker.may_have_walk_notes = true;
         assert_eq!(worker.walk_open_calls(&[], done), Ok(()));
         let expected = (vec![(id(1), true, first)], [Open, Open]);
         assert_eq!(read(&worker), expected, "the walk's first page");
@@ -676,6 +680,7 @@ mod tests {
         assert_eq!(read(&worker), expected, "{what}");
 
         worker.noted = full(3);
+        worker.may_have_walk_notes = true;
         wired.record_store().set(due(2));
         assert_eq!(worker.settle_due_page(&[], None, done), Ok(()));
         let expected = (vec![(id(2), false, newer)], [Cancelled, Open]);
