@@ -822,7 +822,10 @@ fn managed_core(label: &str) {
         let side = Side::new(held.root(), root);
         let ends = held.root().join("ends");
         let mut settings = unit_settings(&ends, 0);
-        settings.extend(["Restart=on-failure".to_owned(), "RestartSec=200ms".to_owned()]);
+        settings.extend([
+            "Restart=on-failure".to_owned(),
+            "RestartSec=200ms".to_owned(),
+        ]);
         if form != "unset" {
             settings.push(format!("LimitCORE={form}"));
         }
@@ -973,7 +976,9 @@ fn held_ahead(label: &str, kept: Option<&Path>) {
     let names = output_of(&format!("ls {}", shown.display())).replace('\n', " ");
     let out = holder.wait_with_output().expect("the holder ends");
     let held_for = from.elapsed().as_millis();
-    let out = String::from_utf8_lossy(&out.stdout).trim().replace('\n', " ");
+    let out = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .replace('\n', " ");
     let (later, then) = (by_word("replace-spool"), by_word("status"));
     println!(
         "{label}: held-ahead: a service that runs, healthy {came} ms behind the start; 20 keys {first:?}; \

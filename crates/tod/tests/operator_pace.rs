@@ -15852,7 +15852,8 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     let script = std::env::var("TOD_TELL_WAY_ON_SCRIPT").ok();
                     let mended = if let Some(script) = &script {
                         let shown = data(root).display().to_string();
-                        let line = format!("sh {script} walk-no {shown} {}", env!("CARGO_BIN_EXE_tod"));
+                        let line =
+                            format!("sh {script} walk-no {shown} {}", env!("CARGO_BIN_EXE_tod"));
                         let said = said_by(&line).replace(&shown, "<data>");
                         format!("the operator's script: {}", said.trim().replace('\n', "; "))
                     } else if leased {
@@ -16507,12 +16508,16 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             .filter(|rows| rows != "1")
             .map(|rows| rows.split(',').filter_map(|row| row.parse().ok()).collect());
         let on_this_row = way_rows.as_ref().is_none_or(|rows| rows.contains(&nth));
-        let aside = std::env::var_os("TOD_LIVES_WAY_ON").filter(|_| on_this_row).map(|_| {
-            let told = aside_and_back(root, held.root(), &nth.to_string());
-            let again = host_checkpoint(&data(root).join("records/store.db"));
-            let status = binary(root, &["status"]);
-            format!("{told}; the checkpoint said again: {again}; the status word then: {status}")
-        });
+        let aside = std::env::var_os("TOD_LIVES_WAY_ON")
+            .filter(|_| on_this_row)
+            .map(|_| {
+                let told = aside_and_back(root, held.root(), &nth.to_string());
+                let again = host_checkpoint(&data(root).join("records/store.db"));
+                let status = binary(root, &["status"]);
+                format!(
+                    "{told}; the checkpoint said again: {again}; the status word then: {status}"
+                )
+            });
         if let Some(aside) = &aside {
             println!(
                 "{label}: row {nth}: {what}: a copy aside, the way on and the copy back: {aside}"
@@ -16522,14 +16527,18 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             let bin = env!("CARGO_BIN_EXE_tod");
             let ahead = sums_under(&data(root));
             let walk = said_by(&format!("sh {script} walk-no {d} {bin}"));
-            let copy = walk.lines().rev().find_map(|line| line.split_once("aside="));
+            let copy = walk
+                .lines()
+                .rev()
+                .find_map(|line| line.split_once("aside="));
             let copy = copy.map_or("", |(_, path)| path.trim()).to_owned();
             let behind = sums_under(&data(root));
             let moved: Vec<&String> = behind.iter().filter(|line| !ahead.contains(line)).collect();
             let back = said_by(&format!("sh {script} back {d} {bin} {copy}"));
             let stands = sums_under(&data(root));
             let other: Vec<&String> = stands.iter().filter(|line| !ahead.contains(line)).collect();
-            let one = std::env::var("TOD_LIVES_SCRIPT_COPY").unwrap_or_else(|_| "copy-2".to_owned());
+            let one =
+                std::env::var("TOD_LIVES_SCRIPT_COPY").unwrap_or_else(|_| "copy-2".to_owned());
             let lay = said_by(&format!("sh {script} lay {d} {bin} {h}/{one}"));
             let said = |text: &str| text.trim().replace(&d, "<data>").replace('\n', "; ");
             println!(
