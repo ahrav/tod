@@ -198,6 +198,7 @@ fn child() {
     let dies = side.join(DIES);
     let (limit, limited) = (side.join(FILE_LIMIT), open());
     let limited = Mutex::new(limited);
+    let every = std::env::var_os("TOD_CLOCK_PASSES").is_some();
     let stops = support::stops(move |stop| {
         if let Stop::Written(status) = stop {
             let mut notes = limited.lock().expect("the notes of the file limit");
@@ -212,6 +213,9 @@ fn child() {
         let turn = turn.saturating_sub(slept.swap(0, Ordering::SeqCst));
         *last = Instant::now();
         micros[kind_of(stepped)] += turn;
+        if every {
+            note(notes, &format!("pass {}", kind_of(stepped)));
+        }
         let Stepped::Passed(pass) = stepped else {
             kinds[6] += 1;
             return;

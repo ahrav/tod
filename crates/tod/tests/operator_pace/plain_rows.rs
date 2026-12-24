@@ -1,14 +1,17 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    Case, KEY, Side, at_rest, comes_inside, document_line, event, file, given, health_through,
-    post, rows, shell, support, words,
+    Case, KEY, Side, at_rest, comes_inside, data, document_line, event, file, given, health_of,
+    health_through, knob, now_ms, out_of_cache, post, rows, shell, support, words,
 };
 
+const INT: i32 = 2;
 const ABRT: i32 = 6;
+const KILL: i32 = 9;
 const CONT: i32 = 18;
 const STOP: i32 = 19;
 
@@ -58,7 +61,7 @@ fn ended(mut process: Child, signal: i32) -> String {
     )
 }
 
-fn service(root: &Path, side: &Side, core: Option<&str>, env: &[(&str, String)]) -> (Child, u128) {
+fn spawned(root: &Path, side: &Side, core: Option<&str>, env: &[(&str, String)]) -> Child {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut command = match core {
         Some(limit) => {
@@ -76,13 +79,27 @@ fn service(root: &Path, side: &Side, core: Option<&str>, env: &[(&str, String)])
         .stdin(Stdio::null())
         .stdout(file(side, "out"))
         .stderr(file(side, "err"));
+    command.spawn().expect("the child runs")
+}
+
+fn service_within(
+    root: &Path,
+    side: &Side,
+    core: Option<&str>,
+    env: &[(&str, String)],
+    limit: Duration,
+) -> (Child, u128) {
     let (lines, from) = (side.lines(), Instant::now());
-    let process = command.spawn().expect("the child runs");
-    let came = comes_inside(Duration::from_secs(120), || {
+    let process = spawned(root, side, core, env);
+    let came = comes_inside(limit, || {
         side.lines() > lines && health_through(side).is_ok()
     });
-    assert!(came, "the service answers its health inside 120 s");
+    assert!(came, "the service answers its health inside {limit:?}");
     (process, from.elapsed().as_millis())
+}
+
+fn service(root: &Path, side: &Side, core: Option<&str>, env: &[(&str, String)]) -> (Child, u128) {
+    service_within(root, side, core, env, Duration::from_secs(120))
 }
 
 fn posts(side: &Side, prefix: &str, count: u64, fed: &mut Vec<String>) -> (u64, u64) {
@@ -265,6 +282,99 @@ fn stands(label: &str, row: &str, kept: Option<&Path>) {
     held.finish();
 }
 
+fn told(status: std::process::ExitStatus) -> String {
+    format!(
+        "code={:?} signal={:?} core bit={}",
+        status.code(),
+        status.signal(),
+        status.core_dumped()
+    )
+}
+
+fn waits(label: &str, kept: Option<&Path>) {
+    let release = std::env::var("TOD_PLAIN_RELEASE_S").ok();
+    let release: Option<u64> = release.and_then(|at| at.parse().ok());
+    let kill = knob("TOD_PLAIN_KILL_S", 60);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let mark = held.root().join("mark");
+    let env = [("TOD_SCRATCH_STAND", mark.display().to_string())];
+    let (mut process, came) = service(root, &side, None, &env);
+    let ahead = posts(&side, "plain-waits-ahead", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    std::fs::write(&mark, "").expect("the mark is laid");
+    let one = posts(&side, "plain-waits-one", 1, &mut fed);
+    std::thread::sleep(Duration::from_millis(1_500));
+    let inside = document_line(&side);
+    let pid = process.id();
+    let from = Instant::now();
+    let sent = support::signal(pid, support::SIGTERM);
+    let (mut answered, mut other, mut next) = (0, 0, 0);
+    let (mut released, mut killed, mut looks) = (None, None, Vec::new());
+    let status = loop {
+        if let Some(status) = process.try_wait().expect("the child's status reads") {
+            break status;
+        }
+        let on = from.elapsed();
+        if release.is_some_and(|at| on.as_secs() >= at) && released.is_none() {
+            let _ = std::fs::remove_file(&mark);
+            released = Some(on.as_millis());
+        }
+        if on.as_secs() >= kill && killed.is_none() {
+            killed = Some((on.as_millis(), support::signal(pid, KILL)));
+        }
+        if on.as_secs() >= next && released.is_none() && killed.is_none() {
+            next = on.as_secs() + 1;
+            let id = format!("plain-waits-in-{next}");
+            let (taken, refused) = posts(&side, &id, 1, &mut fed);
+            answered += taken;
+            other += refused;
+            if next % 10 == 1 {
+                looks.push(format!(
+                    "{} ms on: state {}, the health file {}, the document: {}",
+                    from.elapsed().as_millis(),
+                    support::process_state(pid),
+                    health_of(root),
+                    document_line(&side)
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let gone = from.elapsed().as_millis();
+    let stopped = Instant::now();
+    let behind = posts(&side, "plain-waits-behind", 3, &mut fed);
+    println!(
+        "{label}: waits: healthy {came} ms behind the start; five keys {ahead:?}; at rest {rest:?}; the \
+         mark laid and one arrival {one:?}; 1.5 s on the document: {inside}; SIGTERM sent={sent}; one \
+         post a second while the process stood (202, other) ({answered}, {other}); the mark taken \
+         away at {released:?} ms; SIGKILL by the test at (ms, sent) {killed:?}; gone {gone} ms behind \
+         SIGTERM; {}; the health file then {}; three posts behind the end {behind:?}; looks: {looks:?}",
+        told(status),
+        health_of(root)
+    );
+    let _ = std::fs::remove_file(&mark);
+    std::thread::sleep(Duration::from_millis(3_000));
+    let (process, came) = service(root, &side, None, &env);
+    let first = document_line(&side);
+    let rest = rested(&side, Duration::from_secs(120));
+    let settled = stopped.elapsed().as_millis();
+    let later = posts(&side, "plain-waits-later", 3, &mut fed);
+    let again = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: waits: the start 3 s behind it healthy {came} ms on; the document: {first}; at rest \
+         {rest:?}, {settled} ms behind the end; three keys {later:?}; at rest {again:?}; {said}; rows \
+         of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
 fn decoded(text: &str) -> Vec<u8> {
     let (mut out, mut held, mut bits) = (Vec::new(), 0_u32, 0_u32);
     for byte in text.bytes() {
@@ -334,6 +444,185 @@ fn core_key(label: &str) {
     held.finish();
 }
 
+fn feed(side: &Side, prefix: &str, gap: u64, halt: &AtomicBool) -> (Vec<String>, u64) {
+    let (mut taken, mut other) = (Vec::new(), 0);
+    for nth in 0_u64.. {
+        if halt.load(Ordering::SeqCst) {
+            break;
+        }
+        let id = format!("{prefix}-{nth}");
+        if matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _))) {
+            taken.push(id);
+        } else {
+            other += 1;
+        }
+        std::thread::sleep(Duration::from_millis(gap));
+    }
+    (taken, other)
+}
+
+fn passes_behind(side: &Side, at: u64) -> Vec<(u64, String)> {
+    let notes = side.text("notes");
+    let passed = |line: &str| {
+        let mut fields = line.splitn(3, ' ');
+        let noted = fields.next()?.parse::<u64>().ok()?;
+        let word = fields.next()?;
+        let rest = fields.next().unwrap_or("").to_owned();
+        (noted >= at && (word == "pass" || word == "left"))
+            .then(|| (noted - at, format!("{word} {rest}")))
+    };
+    notes.lines().filter_map(passed).collect()
+}
+
+fn works(label: &str, kept: Option<&Path>) {
+    let each = knob("TOD_PLAIN_EACH_MS", 500);
+    let times = knob("TOD_PLAIN_TIMES", 10);
+    let gap = knob("TOD_PLAIN_GAP_MS", 100);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let env = [
+        ("TOD_SCRATCH_EACH_MS", each.to_string()),
+        ("TOD_CLOCK_PASSES", "1".to_owned()),
+    ];
+    let mut ends = Vec::new();
+    for time in 0..times {
+        let (mut process, came) = service(root, &side, None, &env);
+        let ahead = posts(&side, &format!("plain-works-{time}-a"), 4, &mut fed);
+        let (halt, pid) = (AtomicBool::new(false), process.id());
+        let span = 700 + (time * 617) % (2 * each.max(250) + 1);
+        let prefix = format!("plain-works-{time}-f");
+        let (line, at, sent, gone, status, (taken, other)) = std::thread::scope(|scope| {
+            let feeder = scope.spawn(|| feed(&side, &prefix, gap, &halt));
+            std::thread::sleep(Duration::from_millis(span));
+            let line = document_line(&side);
+            let at = now_ms();
+            let from = Instant::now();
+            let sent = support::signal(pid, support::SIGTERM);
+            let status = loop {
+                if let Some(status) = process.try_wait().expect("the child's status reads") {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            };
+            let gone = from.elapsed().as_micros();
+            halt.store(true, Ordering::SeqCst);
+            let fed = feeder.join().expect("the feeder ends");
+            (line, at, sent, gone, status, fed)
+        });
+        let count = taken.len();
+        fed.extend(taken);
+        let behind = passes_behind(&side, at);
+        let passed = behind.iter().filter(|(_, word)| word.starts_with("pass"));
+        ends.push((gone, passed.count()));
+        println!(
+            "{label}: works: stop {time}: each run's first call lasts {each} ms; healthy {came} ms behind \
+             the start; four keys {ahead:?}; a post each {gap} ms beside it (202, other) ({count}, \
+             {other}); {span} ms on the document: {line}; SIGTERM sent={sent}; gone {gone} us on; {}; \
+             notes behind the signal (ms on, note): {behind:?}",
+            told(status)
+        );
+    }
+    let (process, came) = service(root, &side, None, &[]);
+    let rest = rested(&side, Duration::from_secs(600));
+    let said = ended(process, support::SIGTERM);
+    ends.sort_unstable();
+    println!(
+        "{label}: works: {times} stops, each run's first call {each} ms: (us from the signal to the \
+         end, passes noted behind the signal) in order: {ends:?}; the last start, its calls not \
+         slowed, healthy {came} ms on; at rest {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn step(label: &str, row: &str, kept: Option<&Path>) {
+    let signal = if row == "step-int" {
+        INT
+    } else {
+        support::SIGTERM
+    };
+    let at = knob("TOD_PLAIN_STEP_AT_MS", 2_000);
+    let kill = knob("TOD_PLAIN_KILL_S", 60);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let store = data(root).join("records/store.db");
+    let layout = || output_of(&format!("od -An -tu1 -j60 -N4 {}", store.display()));
+    let cached = || output_of(&format!("fincore --noheadings -o RES {}", store.display()));
+    let size = std::fs::metadata(&store).map_or(0, |held| held.len());
+    out_of_cache(&[&data(root)]);
+    let before = (layout(), cached());
+    let side = Side::new(held.root(), root);
+    let lines = side.lines();
+    let mut process = spawned(root, &side, None, &[]);
+    let pid = process.id();
+    std::thread::sleep(Duration::from_millis(at));
+    let ahead = format!(
+        "state {}, the health file {}, start lines {}",
+        support::process_state(pid),
+        health_of(root),
+        side.lines() - lines
+    );
+    let from = Instant::now();
+    let sent = support::signal(pid, signal);
+    let (mut killed, mut looks, mut next) = (None, Vec::new(), 0);
+    let status = loop {
+        if let Some(status) = process.try_wait().expect("the child's status reads") {
+            break status;
+        }
+        let on = from.elapsed();
+        if signal != INT && on.as_secs() >= kill && killed.is_none() {
+            killed = Some((on.as_millis(), support::signal(pid, KILL)));
+        }
+        if on.as_secs() >= next {
+            next = on.as_secs() + 10;
+            looks.push(format!(
+                "{} s on: state {}, the health file {}, start lines {}, cached {}",
+                on.as_secs(),
+                support::process_state(pid),
+                health_of(root),
+                side.lines() - lines,
+                cached()
+            ));
+        }
+        assert!(
+            on < Duration::from_secs(1_500),
+            "the open ends inside 1,500 s"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let gone = from.elapsed().as_millis();
+    println!(
+        "{label}: {row}: a copy by reference of the kept root, its record store {size} bytes; ahead of \
+         the start (the layout bytes, cached) {before:?}; {at} ms behind the start: {ahead}; signal \
+         {signal} sent={sent}; SIGKILL by the test at (ms, sent) {killed:?}; gone {gone} ms behind the \
+         signal; {}; start lines {}; standard error: {:?}; the layout bytes {}; cached {}; the health \
+         file {}; looks: {looks:?}",
+        told(status),
+        side.lines() - lines,
+        side.text("err"),
+        layout(),
+        cached(),
+        health_of(root)
+    );
+    std::thread::sleep(Duration::from_millis(3_000));
+    let (process, came) = service_within(root, &side, None, &[], Duration::from_secs(900));
+    let raised = layout();
+    let two = posts(&side, &format!("plain-{row}"), 2, &mut fed);
+    let rest = rested(&side, Duration::from_secs(120));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: {row}: the start 3 s behind it healthy {came} ms on; the layout bytes {raised}; two \
+         keys {two:?}; at rest {rest:?}; {said}"
+    );
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test() {
     let label = "plain";
@@ -354,6 +643,9 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "suspended" => suspended(label),
             "core-key" => core_key(label),
             "stand" | "held" => stands(label, row, kept),
+            "waits" => waits(label, kept),
+            "works" => works(label, kept),
+            "step-term" | "step-int" => step(label, row, kept),
             other => panic!("no such row: {other}"),
         }
     }
