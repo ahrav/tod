@@ -303,9 +303,14 @@ fn leaf(page: &[u8], at: usize) -> Option<Vec<(i64, usize, u64)>> {
 }
 
 fn interior(page: &[u8]) -> Option<Page> {
+    let mut previous = None;
     let cells = pointers(page, 0, INTERIOR, 12)?.into_iter().map(|cell| {
         let (key, _) = varint(page, cell + 4)?;
-        Some((key.cast_signed(), four(page, cell)?))
+        let key = key.cast_signed();
+        if previous.replace(key).is_some_and(|last| last >= key) {
+            return None;
+        }
+        Some((key, four(page, cell)?))
     });
     let cells = cells.collect::<Option<_>>()?;
     Some(Page::Interior(cells, four(page, 8)?))

@@ -51,8 +51,9 @@ The forms are those of the engine's document, https://www.sqlite.org/fileformat2
   The longest key is a source's name of at most 256 bytes. The adapter's rows hold at most 64 bytes more ahead of the end
   of the version (`BESIDE_KEY`, an upper bound): the record's header, with its own length and one serial type for each of
   the 19 columns, the kind and the version. So the read follows no overflow chain. A constant assertion holds the longest
-  key of each record kind with these 64 bytes inside the 489, so a new kind or a longer key does not compile until this
-  read is looked at. The rows of the schema table and of `meta` open otherwise and are passed by.
+  key of each record kind with these 64 bytes inside the 489. The check uses the source and connection name limits
+  directly. For fixed-width keys it uses 16 or 32 bytes; a change to their encoding requires updating those widths.
+  The rows of the schema table and of `meta` open otherwise and are passed by.
 - **The log's rows** over some frames are the rows of the last image of each page that is a table leaf. Where two such
   images hold one rowid, the row is taken once, at its higher version: a balance can move a row to another page and leave
   the page that it left standing in the log.
@@ -62,8 +63,8 @@ The forms are those of the engine's document, https://www.sqlite.org/fileformat2
   the left child of the first cell whose key is not below the rowid, else into the right-most child; on a leaf to the
   cell of that rowid. The row is *found* where the leaf reads and that cell is a row of the table. It is *absent* where the
   leaf reads and no cell holds the rowid. It is *unread* in every other case: a page that the file does not hold whole, a
-  page that is no table page, an interior page with a cell outside the page, more pages than the bound, a leaf that does
-  not read, a cell at the rowid that is no row of the table.
+  page that is no table page, an interior page with a cell outside the page or with separator keys that do not strictly
+  increase, more pages than the bound, a leaf that does not read, a cell at the rowid that is no row of the table.
 - **The pages read for a row** are page 1 and the pages from the root to the leaf.
 
 ## The two arms
@@ -271,7 +272,8 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
     move.
 
   But for R1's bytes, nobody has laid these. The sweeps of R1, R3 and J1 cut each named page above page 1 at four fixed
-  places, and none of those cuts is such a state. An operator meets the refusal at each start, and it changes no file of the
+  places and cut interior pages at byte 4,085 as well. At that byte R3 retains ordered separators and the edge alone
+  suppresses an odd row. None of those cuts produces a first-arm refusal. An operator meets the refusal at each start, and it changes no file of the
   root. The edge does not bind this arm, by a ruling of the lead of 24 December: it would give up every laying whose log
   names no page below the row's own leaf. The outside rows on the change's head are to measure these states, and the
   pull request's description says whether they are at hand.

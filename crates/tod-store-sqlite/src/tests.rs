@@ -12553,7 +12553,9 @@ mod directory_sync {
                     let n = last_of(files, *page, all.clone());
                     let own = start_of(*page)..start_of(page + 1);
                     // Byte 12 ends an interior page's header and a leaf's second cell pointer.
-                    for front in [12, 100, 1_000, 3_000].into_iter().filter(|_| *page > 1) {
+                    let ordered_cut = (files.log[frame(n) + 24] == 5).then_some(4_085);
+                    let fronts = [12, 100, 1_000, 3_000].into_iter().chain(ordered_cut);
+                    for front in fronts.filter(|_| *page > 1) {
                         let mut cut = main.clone();
                         write_front(&mut cut, files, n, front);
                         let read = counts(&cut, &files.log);
@@ -13095,6 +13097,17 @@ mod directory_sync {
                 let child =
                     root + usize::from(u16::from_be_bytes([newer[root + 12], newer[root + 13]]));
                 assert_eq!(word(&newer, child), *left, "the root's left-most child");
+                let second =
+                    root + usize::from(u16::from_be_bytes([older[root + 14], older[root + 15]]));
+                let mut unordered = older.clone();
+                unordered[second + 4] = 0;
+                assert_eq!(
+                    unindexed(&unordered, &alone.log),
+                    None,
+                    "unordered separators"
+                );
+                let read = counts(&unordered, &alone.log);
+                assert!(read.unread > 0 && read.odd == 0, "{read:?}");
                 let schema = newer[..PAGE]
                     .windows(17)
                     .position(|at| at == b"tablerecordrecord");
