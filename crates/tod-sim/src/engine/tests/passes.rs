@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use tod_core::ports::record_store::PageLimit;
+use tod_core::ports::record_store::{Expect, PageLimit, Record, Transaction};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, WorkerId};
@@ -598,6 +598,28 @@ impl Stage<'_> {
         let task = self.kernel.bind(event).expect("a bind");
         let lease = self.kernel.claim(task.expect("a new task"));
         (event, lease.expect("a claim"))
+    }
+
+    fn claimed(&self) -> Lease {
+        let mut lease = None;
+        self.pass(None, &[], |_| lease = Some(self.claim().1));
+        lease.expect("a lease")
+    }
+
+    fn bare(&self, record: Record) {
+        let held = self.ctx.world().stored(&record.key());
+        let expect = held.map_or(Expect::Absent, |held| Expect::Version(held.version()));
+        let put = Transaction::new().put(record, expect);
+        self.pass(None, &[], |_| {
+            self.ctx.store().commit(put).expect("the commit applies");
+        });
+    }
+
+    fn renew(&self, lease: &Lease) {
+        self.tick(1);
+        self.pass(None, &[], |kernel| {
+            kernel.renew(lease).expect("a renewal");
+        });
     }
 
     fn arrive(&self, key: &str) {
@@ -1197,7 +1219,6 @@ fn take_in_at_the_last_timestamp_requires_a_full_second_to_have_elapsed() {
 
 #[test]
 fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
-    use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{OperationState, Wait};
 
     use crate::roles::fixture::send_request;
@@ -1221,7 +1242,11 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
             "red without `fence.other`, and where a later grant leaves the held lease",
         ),
         (Expiry, OWED, "red without the arm on the held row"),
-        (NewWait, OWED, "red without the arm on a new wait"),
+        (
+            NewWait,
+            OWED,
+            "red without the arm on a new wait, and where one commit ends the held lease",
+        ),
         (Sent, OWED, "red without the arm on a dispatch's mark"),
         (
             PrivateRead,
@@ -1232,40 +1257,22 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
     ];
     for row @ (act, rule, _) in rows {
         let report = judged(move |stage| {
-            let claimed = || {
-                let mut lease = None;
-                stage.pass(None, &[], |_| lease = Some(stage.claim().1));
-                lease.expect("a lease")
-            };
-            let bare = |record: Record| {
-                let held = stage.ctx.world().stored(&record.key());
-                let expect = held.map_or(Expect::Absent, |held| Expect::Version(held.version()));
-                let put = Transaction::new().put(record, expect);
-                stage.pass(None, &[], |_| {
-                    stage.ctx.store().commit(put).expect("the commit applies");
-                });
-            };
-            let lease = claimed();
-            let renew = || {
-                stage.tick(1);
-                stage.pass(None, &[], |kernel| {
-                    kernel.renew(&lease).expect("a renewal");
-                });
-            };
+            let lease = stage.claimed();
             let mut task = stage.run.world.task(lease.task).expect("the held task");
             let mut request = wait_request(stage.ctx);
             match act {
-                Renew => renew(),
+                Renew => stage.renew(&lease),
                 BehindAClaim => {
                     stage.ctx.world().push(0, arrival("k1"));
-                    assert_ne!(claimed().task, lease.task);
-                    renew();
+                    assert_ne!(stage.claimed().task, lease.task);
+                    stage.renew(&lease);
                 }
                 Expiry => {
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
-                    bare(Record::Task(task));
+                    stage.bare(Record::Task(task));
                 }
                 NewWait => {
+                    stage.renew(&lease);
                     let wait = Wait::new(
                         request.correlation_id,
                         task.id,
@@ -1276,7 +1283,7 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
                         task.compartment,
                         stage.run.world.store_time(),
                     );
-                    bare(Record::Wait(wait));
+                    stage.bare(Record::Wait(wait));
                 }
                 Sent => {
                     let intent = stage.kernel.request_effect(&lease, send_request());
@@ -1284,11 +1291,11 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
                     let mut held = stage.run.world.task_operations(lease.task);
                     let mut sent = held.pop().expect("the stored intent");
                     sent.state = OperationState::Dispatched;
-                    bare(Record::Operation(sent));
+                    stage.bare(Record::Operation(sent));
                 }
                 PrivateRead => {
                     task.read_private = true;
-                    bare(Record::Task(task));
+                    stage.bare(Record::Task(task));
                 }
                 Settle => {
                     request.correlation_id = plan_waits::correlation(0, 0);
@@ -1304,5 +1311,72 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
         if rule.is_none() {
             assert_eq!(report.premises.get("pass_fence"), Some(&1), "{row:?}");
         }
+    }
+}
+
+#[test]
+fn a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_place() {
+    use Act::{Cancel, ClaimOutside, Hire, LostClaim};
+    #[derive(Debug, Clone, Copy)]
+    enum Act {
+        ClaimOutside,
+        Hire,
+        LostClaim,
+        Cancel,
+    }
+    const OTHER: Option<&str> = Some("fence.other");
+    let rows = [
+        (
+            ClaimOutside,
+            None,
+            0,
+            "red where a lease that stands no longer is judged",
+        ),
+        (Hire, None, 0, "red where a hire keeps the held lease"),
+        (
+            LostClaim,
+            OTHER,
+            2,
+            "red where a claim that lost its answer is no grant",
+        ),
+        (Cancel, None, 1, "red where a cancel is read as a grant"),
+    ];
+    for row @ (act, rule, premises, _) in rows {
+        let report = judged(move |stage| {
+            let lease = stage.claimed();
+            match act {
+                ClaimOutside => {
+                    let next = stage.kernel.claim(lease.task).expect("a second claim");
+                    assert_ne!(next.token, lease.token);
+                    stage.renew(&next);
+                }
+                Hire => {
+                    stage.scans(1);
+                    let mut task = stage.run.world.task(lease.task).expect("the held task");
+                    task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
+                    stage.bare(Record::Task(task));
+                }
+                LostClaim => {
+                    stage.ctx.world().push(0, arrival("k1"));
+                    let bound = stage.kernel.bind(stage.take_in()).expect("a bind");
+                    let other = bound.expect("a new task");
+                    stage.fault_once(Method::Commit, Grant::ApplyAndFail);
+                    stage.pass(None, &[], |kernel| {
+                        assert_eq!(kernel.claim(other), Err(KernelError::Unavailable));
+                    });
+                    stage.renew(&lease);
+                }
+                Cancel => {
+                    stage.pass(None, &[], |kernel| {
+                        assert_eq!(kernel.cancel_task(lease.task), Ok(()));
+                    });
+                    stage.pass(None, &[], |_| stage.arrive("k1"));
+                }
+            }
+        });
+        let lost = u64::from(rule.is_some());
+        ends(&report, &row, rule, &[(witness::APPLIED_UNAVAILABLE, lost)]);
+        let judged = report.premises.get("pass_fence").copied().unwrap_or(0);
+        assert_eq!(judged, premises, "{row:?}");
     }
 }

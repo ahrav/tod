@@ -1365,12 +1365,13 @@ impl Run {
         }
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
-            if let Some((slot, guards)) = &rules.pass
-                && let Some(passes) = self.core().passes.get_mut(slot)
-            {
-                let held = &mut passes.worker.held;
-                tally = tally.join(pass_fence(*held, guards, before, &after));
-                *held = minted(before, &after).or(*held);
+            if let Some((slot, guards)) = &rules.pass {
+                let mut core = self.core();
+                if let Some(passes) = core.passes.get_mut(slot) {
+                    let held = &mut passes.worker.held;
+                    tally = tally.join(pass_fence(*held, guards, before, &after));
+                    *held = minted(before, &after).or(*held);
+                }
             }
         }
         if let Some(mark) = &rules.finished {
@@ -1527,8 +1528,8 @@ impl Run {
 /// `admitted` holds a `Dispatch(id)` mark whose applied call puts operation `id` with state `Dispatched`, or a
 /// `Bind` mark whose applied call puts a task.
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
-/// `pass` records the slot and fence guards for an applied commit between the slot's pass marks. `pass_fence` checks
-/// those guards against the slot's held lease.
+/// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
+/// `Flight`. `pass_fence` checks those guards against the slot's held lease.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
