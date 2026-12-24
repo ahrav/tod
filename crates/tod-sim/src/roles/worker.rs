@@ -216,7 +216,8 @@ impl Role for Stepper {
         if ctx.is_dead() {
             return Ok(Did::Idle);
         }
-        if !is_slack(&pass.did) && after != before {
+        let lost = pass.did == PassKind::Ended(EndCause::LeaseLost);
+        if lost || !is_slack(&pass.did) && after != before {
             return Ok(Did::Acted);
         }
         let sweeps = if seeks {
@@ -249,7 +250,7 @@ mod tests {
     use crate::world::testing::{A, Rig, START, arrival, rig};
     use tod_core::predicates::PlannedTask;
     use tod_core::records::{Timestamp, WorkerId};
-    use tod_core::verbs::{SettleOutcome, Settlement};
+    use tod_core::verbs::{LEASE_TERM_MS, SettleOutcome, Settlement};
     use tod_kernel::Kernel;
 
     struct Stage {
@@ -731,6 +732,27 @@ mod tests {
         assert!(world.needs_pump(&source()), "the arrival stands untaken");
         assert_eq!(stage.step().0, Did::Acted);
         assert!(!world.needs_pump(&source()), "the arrival is taken in");
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_pass_that_ends_by_a_lost_lease_is_followed_by_the_next_pass_on_an_unmoved_stamp() {
+        let mut stage = Stage::new();
+        stage.arrive(0);
+        stage.step_until(witness::CLAIMED, 1);
+        let (task, first) = stage.stored();
+        stage.wait(LEASE_TERM_MS + 1);
+        let taken = stage.host().claim(task).expect("another worker's claim");
+        stage.wait(LEASE_TERM_MS + 1);
+        let before = stage.slot.stamp();
+        assert_eq!(stage.step().0, Did::Acted, "the lost lease");
+        assert_eq!(stage.count(witness::ENDED), 1);
+        assert_eq!(stage.slot.stamp(), before);
+        assert_eq!(stage.count(witness::SWEPT), 0);
+        assert_eq!(stage.stored(), (task, taken.token));
+        assert_eq!(stage.step().0, Did::Acted, "the next pass");
+        assert_eq!(stage.count(witness::CLAIMED), 2);
+        assert!(first < taken.token && taken.token < stage.stored().1);
         stage.rig.engine.release();
     }
 
