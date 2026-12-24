@@ -150,11 +150,12 @@ new spool has acknowledged nothing (`covered` in `crates/tod/src/serve/wire.rs`)
   (`417-the-health-document-counts-the-spool-s-unread-deliveries.md`, lines 90 to 92). The word refuses there until
   a start has made its first take-in, which acknowledges through the cursor; the line of step 3 names that take-in.
 - No case of the repository observes the root's sync, the hand-over of the time in `main`, a new spool whose
-  positions do not read, a retired name that does not read, a spool whose lock call fails with an error, a refusal of
-  the library other than the one for its time, a file system that refuses the exchange, the answer off Linux, a word
-  on a range that reads `low`, or a name with a comma, which prints as two. A unit case alone observes two checks of
-  step 7, the one on the new spool's entries and the one on the lease. The cases show the names that moved and their
-  order, and no case shows that the exchange is atomic. A power cut lies outside the specification's claims.
+  positions do not read, a retired name that does not read, a refusal of the library other than the one for its
+  time, a file system that refuses the exchange, the answer off Linux, a word on a range that reads `low`, or a name
+  with a comma, which prints as two. No case observes a release of the lease's lock behind the exchange while its
+  descriptor stays open. A unit case alone observes three checks of step 7: the one on the new spool's entries, the
+  one on the lease and the one on a failed lock call. The cases show the names that moved and their order, and no
+  case shows that the exchange is atomic. A power cut lies outside the specification's claims.
 - The steps act by the root's path. The two comparisons with the lease refuse a root that names another directory at
   the start of the steps or directly ahead of the exchange. They do not pin the path: a directory that takes the
   root's name between a comparison and a later step is acted on unjudged. The operator keeps the data directory in
