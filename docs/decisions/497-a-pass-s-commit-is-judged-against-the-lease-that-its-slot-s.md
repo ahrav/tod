@@ -88,11 +88,31 @@ begins with the same marked claim, and each asserts the count of premises too.
 | a marked claim of a second task that applies and answers `Unavailable`, then a marked renewal under the first lease | `fence.other` | 2 | where a claim that lost its answer is no grant |
 | a marked cancel of the task, then a marked intake | no failure | 1 | where a cancel is read as a grant |
 
+`the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_guard` stands there too. Each of its three
+rows begins with the same marked claim and asserts the count of premises.
+
+| Behind the claim | It ends in | Premises | It is red |
+|---|---|---|---|
+| the kernel's own read of the scope above the task's, inside a marked pass | no failure | 1 | where that read puts more than the fact it owes |
+| a second claim of the task outside the marks, then two marked renewals under the new token | no failure | 0 | where a renewal is read as a grant |
+| a marked commit with the held lease's guard and a second guard under another task | `fence.other` | 1 | where the engine hands the rule the first guard alone |
+
 `pass_fence_excuses_two_facts_and_judges_the_held_task_alone` stands in `slot::tests::rules` and calls the function over
 snapshots written by hand. `exposed`, `read_private` or both newly set pass; each cleared again fails, and so does each
 set beside a later expiry. A changed row of a `Waiting` held task passes, and so does a row whose token rose. A second
 guard under another task fails `fence.other`. A new wait and a dispatch's mark fail at the held task and pass at
-another. It holds the function alone: that `Kernel::read` commits these two facts and no more is a reading of the kernel.
+another. It calls the function alone. The kernel's own read runs in the first row of the table above: beside a held
+lease it commits `read_private` with no guard, and the rule fails nothing and counts one premise. Three planted reads are
+red in that row by `fence.owed`: the fact's put also moves the lease's expiry, it also sets `woken`, or it clears
+`exposed`. The read of that row sets `read_private` alone. That a read which sets `exposed` puts no more is a reading of
+the kernel. No listed case calls `Kernel::read`, so no line of the seed run observes the exception.
+
+`pass_fence_judges_the_held_row_s_whole_change_from_its_earlier_state` stands beside it and calls the function over a
+held task that is `Running` in the earlier snapshot. A wake passes. A wake cleared, a wake beside a later expiry, a wake
+beside `read_private`, a park, and a later expiry beside an open wait each fail `fence.owed`. A later expiry of another
+task's row passes. It is red where the arm on the held row reads the later row's state or judges every task, where a
+newly set `woken` or an open wait excuses any change, and where a cleared `woken`, or a `woken` beside a read's fact, is
+excused.
 
 **The sentences this entry changes.** Each file named here keeps its bytes. In
 `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`, under "The mark":
@@ -215,9 +235,14 @@ The two worker cases stand under `sim::i6::` and count one of `pass_fence`, `i6_
 - The rule reads the engine's last judged snapshot, which equals the store ahead of the commit only where every store
   change went through a slot's wrapped port.
 - One claimant steps in the listed cases, so a pass under a lease that another worker took is not exercised.
-- The role's peer asks no read, so the unit tests alone hold the exception for a read's fact. An outside measurement of
-  23 December 2026 on a scratch form of the rule, whose peer reads the scope row above its task, failed lines of the
-  first case without the exception and none with it.
+- The exception for a settlement's wake is judged by the row's form alone: the later row equals the earlier one with
+  `woken` set. The rule does not test that a wait settled in that commit. So a guard dropped from a commit whose one
+  change of the held running row is a newly set `woken` is not judged by the arm on the held row; the arms on a new wait
+  and on a dispatch's mark still judge it. Tying the exception to a settled wait is a row of the rig's follow-up list.
+- The role's peer asks no read, so no line of the seed run observes the exception for a read's fact. The unit tests hold
+  it by rows written by hand, and a test of the engine holds it for the kernel's own read of the scope above the task's,
+  inside a marked pass beside a held lease. An outside measurement of 23 December 2026 on a scratch form of the rule,
+  whose peer reads the scope row above its task, failed lines of the first case without the exception and none with it.
 - That no correct kernel fails the rule is a reading and the control above.
 - Two of these limits were read from the code and not measured: that the engine keeps one held lease for a slot, and that
   a guard dropped from a commit that only settles or cancels a wait is unjudged.
