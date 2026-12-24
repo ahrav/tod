@@ -23,7 +23,7 @@ const LEAF: u8 = 13;
 const INTERIOR: u8 = 5;
 /// Each decoded leaf cell costs `CELL`, plus `row.name.1.len()` when the cell contains a row. In `stands`, each
 /// main-file page load costs the page size, and each leaf search costs the leaf's cell count.
-pub(crate) const BUDGET: usize = 64 << 20;
+pub(crate) const BUDGET: usize = 16 << 20;
 pub(crate) const CELL: usize = size_of::<(i64, Option<Row>)>();
 
 const _: () = assert!(

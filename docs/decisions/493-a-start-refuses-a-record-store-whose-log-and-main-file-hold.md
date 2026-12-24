@@ -139,25 +139,39 @@ Each is silence, and the store's own open judges the pair as before.
 - **A read error** ends the read. A case of this form cannot lay one.
 - **A pair past the read's budget.** The read counts bytes as it goes: a fixed size and the key for each cell of a leaf that
   it decodes, a page for each main-file page that a row's lookup loads, and one for each cell of a leaf that a lookup
-  searches. Past 64 MiB of them (`BUDGET`) the whole read is silent, and no count taken so far makes a word. A laying whose
+  searches. Past 16 MiB of them (`BUDGET`) the whole read is silent, and no count taken so far makes a word. A laying whose
   pair takes more passes this read. The budget is there for a log or a main file that no store wrote: the cells of a built
   page can share their bytes, and the frames' checksum has no key. It bounds these three things and not all work of the
   read. The load of a log image, the decode of a log's page that turns out not to read, and the compare of an image with
   the main file's page count for nothing. Each arm loads and decodes at most one image of a page, and the odd rows together
   make at most one compare for each frame, so the walk's bound on the log's frames bounds them.
 
-  The figure is an estimate and no row, by a ruling of the lead of 24 December, and it moves on an outside row alone. Its
-  grounds:
+  The figure is 16 MiB, by a ruling of the lead of 24 December on an outside measurement of that day. That run took
+  this change's production code at the head of its second review round, with a budget of 64 MiB, one run a row:
+  - **At the edge of 64 MiB,** on a made log of 1,250,000 new rows with keys of 3 bytes (23,981 frames), the read counted
+    66,307,458 bytes. The reading process's most resident memory stood at 160,396 kB, where it stood at 3.5 to 3.8 MB ahead
+    of the read. A start over that pair peaked at 160,648 kB, where the default branch without this change peaks at
+    10,524 kB. With keys of 16 bytes (1,000,000 rows) the read counted 66,070,458 bytes, at 129,540 kB. A row counts 53
+    bytes with a key of 3 bytes and 66 with a key of 16, and holds about 128 bytes of resident memory in both. So the read
+    holds 1.9 to 2.4 times what it counts on a log of new rows.
+  - **Under a feed,** over 45 stops by a signal or a kill, the record log held 23 to 1,008 frames and the read counted
+    34,610 to 175,305 bytes. Over 10 stops beside a reader that held a read transaction for up to 20 s the log grew to
+    3,824 to 37,335 frames and the read counted 89,849 to 2,003,702 bytes. The start's most resident memory stayed under
+    15.5 MB.
+  - **The time.** On the made log at the edge of 64 MiB the fourth read took 380 ms, where the three plain reads took 294 ms
+    cold. Under the feed it took 86 to 330 microseconds against 7.8 to 28.2 ms of the three plain reads, at most 3.1
+    percent.
+
+  The figure is eight times the largest count measured under a feed. Its other grounds:
   - the read runs at every start, ahead of the first open of the store;
   - the landed start peaks at 10 to 16 MB, by an outside measurement;
   - a start that dies for memory is a refusal of a sound root with no word, and it costs more than the miss of a rare
-    laying;
-  - by estimate and not measured, each leaf page of a store's own log counts for 16 to 32 KiB where the lookups of its rows
-    load main-file leaves, and the log's other pages count for nothing. So a log of one pass, 1,000 frames, counts for 16
-    to 32 MiB, and the budget holds 2,000 to 4,000 such leaf pages. A leaf page of rows that are new to the main file
-    counts for less, since their lookups stay on one main-file leaf.
+    laying.
 
-  "What the read holds and costs" under "Limits" sets the count against the memory.
+  Derived from the measured ratio and not measured: at the edge of 16 MiB the read holds about 32 to 40 MB and a start about
+  50 MB. By a straight line from the ten stops beside a held reader, and no measurement, the read falls silent on a record
+  log above about 310,000 frames. The row at the new edge is owed by the outside seat, and above about 64 MB of a start's
+  memory there the figure moves again. "What the read holds and costs" under "Limits" sets the count against the memory.
 - **A log with no valid commit frame** holds no row for either arm. No plant can turn a row of it, so it has no case.
 
 A child pointer to a page past the main file's end leaves the row unread. In a laying with one row ahead that has no case:
@@ -271,12 +285,28 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
   - a cut inside the end of the key of a cell that moved back, where the key's last bytes repeat at the distance of the
     move.
 
-  But for R1's bytes, nobody has laid these. The sweeps of R1, R3 and J1 cut each named page above page 1 at four fixed
-  places and cut interior pages at byte 4,085 as well. At that byte R3 retains ordered separators and the edge alone
-  suppresses an odd row. None of those cuts produces a first-arm refusal. An operator meets the refusal at each start, and it changes no file of the
-  root. The edge does not bind this arm, by a ruling of the lead of 24 December: it would give up every laying whose log
-  names no page below the row's own leaf. The outside rows on the change's head are to measure these states, and the
-  pull request's description says whether they are at hand.
+  The sweeps of R1, R3 and J1 cut each named page above page 1 at four fixed places and cut interior pages at byte 4,085
+  as well. At that byte R3 retains ordered separators and the edge alone suppresses an odd row. None of those cuts
+  produces a first-arm refusal.
+
+  An outside measurement of 24 December, on this change's production code at the head of its second review round, laid
+  these states. Of 124 made states of one updated row, 99 hold a cut of the leaf (the new image up to a byte, the old image
+  from it) that the read tells. Of 507,780 such cut pages, 408 are told:
+  - a carry in place at 1 or 2 cut places;
+  - a shrink further back in the old slot at 1 to 3;
+  - a key whose end repeats at up to 5;
+  - the cell written again at its old start with a version one byte longer at 25 or 26 neighboring places.
+
+  A cut at a multiple of 512 bytes reaches a state only where the cell lies over that edge. The engine opens each told pair
+  as sound at the new version. On pages of fed pairs, which hold many rows, a page cut by hand at a byte off a page
+  boundary is told in 4 of 94. Behind 640 stops by a kill aimed at a write of a pass no stop held a cut leaf and the read
+  was silent at each, and at 165 further stops as well.
+
+  An operator meets the refusal at each start, and it changes no file of the root. The edge does not bind this arm, by a
+  ruling of the lead of 24 December: it would give up every laying whose log names no page below the row's own leaf. By a
+  later ruling of that day the arm stays: a page that is part one image and part another cannot be told by its bytes from a
+  later whole page where the mix reads as a row above the log's, so the arm either tells a newer main file beside an older
+  log or is silent on both.
 - **The second arm** passes a laying whose first commit holds no odd row. It also passes one where each odd row is read
   through a page of the main file that holds an image of the log, by a pass of its own life or by equal bytes, or through
   the edge. So it passes a log that names no page below the odd row's own leaf.
@@ -307,6 +337,12 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
   killed behind the commit of a layout step and ahead of its pass leaves the number 4 in the main file and a later one in
   the log. Where that step gives the rows new rowids, this read can refuse the root. The open of this binary refuses it as
   well, for its newer layout, so the operator reads another line and not another end.
+- **Another application id,** by the outside measurement of 24 December. The read passes by a main file whose header holds
+  another application id, also where the log's first page holds the store's own id. A newer main file beside an older log
+  is then silent, as on the default branch without this change. The state is made by hand. The silence keeps a first use
+  that was killed ahead of its first checkpoint, whose header holds no id beside such a log, from a refusal.
+- **Owed by the outside seat.** The row on what an operator does behind a refusal of a cut page on a root where no file was
+  laid is owed. The row on a cut leaf below an interior page is owed. The row at the budget's edge of 16 MiB is owed.
 - **The ground of both arms** holds while a store has one writing connection and a root one owning process, which the first
   deployment's conditions state.
 - **What the read holds and costs.** Read from the code: at one time the read holds the rows of one arm with their keys,
@@ -314,20 +350,20 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
   log's frames and of page numbers. The rows of the first arm are dropped ahead of the second. The budget ("States the read
   does not know") adds both arms together, and it keeps each page load and each search, which hold nothing once the walk
   goes on. But an arm holds all of its rows ahead of its first lookup, and a row counts at its own size and its key's, while
-  its place in the map and its key's own allocation take more: by estimate and not measured, two to three times as much
-  where the key is short. So the read holds less than it counts only where the lookups load main-file leaves for the logged
-  rows. A log of mostly new rows, or one whose rows alone come near the budget, is held at more than its count, a store's
-  own log as well as a built one. The budget is no bound on the memory of the process. The lists count for nothing. They
-  grow with the log's frames, whose bound is that of the walk, and with the main-file pages that the lookups load.
+  its place in the map and its key's own allocation take more: by the outside measurement of 24 December, 1.9 to 2.4 times
+  as much on a log of new rows with keys of 16 and of 3 bytes. So the read holds less than it counts only where the lookups
+  load main-file leaves for the logged rows. A log of mostly new rows, or one whose rows alone come near the budget, is held
+  at more than its count, a store's own log as well as a built one. The budget is no bound on the memory of the process. The
+  lists count for nothing. They grow with the log's frames, whose bound is that of the walk, and with the main-file pages
+  that the lookups load.
 
   For its rows it reads at most two images of each named page, one for each arm. It also reads page 1 of the main file
   and, one page at a time, each page from the table's root to the leaves of those rows: once for each arm on a tree whose
   keys rise, and a damaged tree can load a page again. The rows are looked up in rising rowid order, so neighbors
   share the pages of one path. Where a row is odd it also compares images with the main file's pages, one read of the
   main page and one of the image for each. A main-file page that is out of the system's cache is a read from the
-  device, so the time grows with the logged rows' leaves in the main file as well as with the log. This file states no
-  time: the pull request's description reports the read beside the three plain reads of the same start once that row is
-  at hand.
+  device, so the time grows with the logged rows' leaves in the main file as well as with the log. "A pair past the
+  read's budget" gives the measured time beside the three plain reads.
 
 ## What waits
 
