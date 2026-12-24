@@ -12,7 +12,9 @@ replacement inside a running service stays out.
 
 `cli::line` answers the first word `replace-spool` itself, as it answers `version`: one argument behind it is the
 root, and any other count prints `usage: tod replace-spool <root>` at status 2. `cli::Command` and `cli::parse`
-do not know the word, so the operator's endpoint refuses it.
+do not know the word, so the operator's endpoint refuses it. The doc comment of `cli::line` keeps its landed lines,
+and its sentence on the word stands here: `line` returns `REPLACE_SPOOL_USAGE` for malformed `replace-spool`
+commands.
 
 The word takes its lease and its judgment from `leased` in `crates/tod/src/main.rs`, which `main` calls with
 `Command::Status` over the word's root. So the word judges a service's data directory as `tod status` and a start
@@ -100,8 +102,8 @@ takes a delivery in; the start's comparison admits it, since the new spool has a
 - No case of the repository observes the root's sync, the hand-over of the adapter's function and of the time in
   `main`, a failed listing, positions that do not read, a failure of step 8, a failed write of standard output, a
   refusal of the library other than the one for its time, a file system that refuses the exchange, the answer off
-  Linux, a word on a range that reads `low` or `ended`, an escaped name or line end, or a made name at
-  `spool-retired-<ms>` or with a comma. A power cut lies outside the specification's claims.
+  Linux, a word on a range that reads `low` or `ended`, the sort of the left-overs, an escaped name or line end, or a
+  made name at `spool-retired-<ms>` or with a comma. A power cut lies outside the specification's claims.
 - These wait, each for a ticket or a round of its own: the replacement inside a running service; an alert of the
   status and a word of the health document at the range's end; a word or a rule that removes a retired spool or an
   unused replacement; the runbook's lines.

@@ -49,7 +49,7 @@ pub fn replace(
             "the replacement stands unused at {next}: its positions did not read"
         )));
     };
-    // The exchange moves the paths these handles opened, so each handle closes first; `opened.lease` stays held.
+    // The exchange moves the paths of both spool handles, so every handle closes first; `opened.lease` stays held.
     drop((made, opened.records, opened.blobs));
     drop((opened.spool, opened.sink));
     exchange(&spool, &beside).map_err(|error| {
