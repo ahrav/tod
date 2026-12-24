@@ -22,6 +22,7 @@ pub struct HostFns {
     pub sole: fn(&Path) -> io::Result<Option<File>>,
     pub advise: fn(&File) -> io::Result<bool>,
     pub leased: fn(&File) -> io::Result<bool>,
+    pub read_pair: fn(&Path) -> Option<&'static str>,
 }
 
 impl HostFns {
@@ -47,11 +48,30 @@ impl HostFns {
             advise: |_| Ok(false),
             #[cfg(not(feature = "host-os"))]
             leased: |_| Ok(false),
+            read_pair: tod_store_sqlite::read_pair,
         }
     }
 
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
         stores::drop_logs(mains, self.sole, self.advise, self.leased)
+    }
+
+    /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns
+    /// that path and a refusal's text that names `read`.
+    ///
+    /// The caller must close all connections to files in `mains` across all threads in its process before calling
+    /// `read_pairs`: `tod_store_sqlite::read_pair` opens and closes these files, and closing a descriptor drops the
+    /// process's record locks on that file.
+    #[must_use]
+    pub fn read_pairs<'a>(&self, mains: &'a [PathBuf]) -> Option<(&'a PathBuf, String)> {
+        mains.iter().find_map(|main| {
+            let read = (self.read_pair)(main)?;
+            let found = format!(
+                "the main file and its log are not of one life ({read}); \
+                 lay the whole directory of one copy"
+            );
+            Some((main, found))
+        })
     }
 }
 

@@ -9936,6 +9936,7 @@ mod the_status_judges_a_root_as_a_start_does {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::{Command, Stdio};
     use support::Ran;
+    use tod::serve::health::{Reason, Refusal};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::records::{CompartmentId, Key, Position, SourceCursor, SourceId};
 
@@ -10298,6 +10299,367 @@ mod the_status_judges_a_root_as_a_start_does {
             mode(&main, 0o600);
             case.finish();
         }
+    }
+
+    fn bytes_under(data: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        support::files_under(data, &mut files);
+        files.sort();
+        let read = |at: std::path::PathBuf| {
+            let bytes = fs::read(&at).expect("a file of the data directory");
+            (at, bytes)
+        };
+        files.into_iter().map(read).collect()
+    }
+
+    fn log_of(main: &Path) -> std::path::PathBuf {
+        let mut log = main.as_os_str().to_owned();
+        log.push("-wal");
+        log.into()
+    }
+
+    fn write_and_keep_the_log(main: &Path, sql: &str) {
+        let writer = rusqlite::Connection::open(main).expect("a connection of the case");
+        let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        writer.set_db_config(held, true).expect("a held close");
+        writer.execute(sql, []).expect("a written row");
+        writer.close().expect("the held close");
+    }
+
+    fn lay_an_older_main_file_beside_the_log_of_a_later_life(main: &Path) {
+        let older = fs::read(main).expect("the older main file");
+        let grown = rusqlite::Connection::open(main).expect("a connection of the case");
+        let page: u32 = grown
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("the page size");
+        grown
+            .execute_batch(
+                "CREATE TABLE filler (id INTEGER PRIMARY KEY, body BLOB NOT NULL);
+                 WITH RECURSIVE n (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 10)
+                 INSERT INTO filler SELECT id, zeroblob((SELECT page_size FROM pragma_page_size())) FROM n;",
+            )
+            .expect("a table of the case");
+        grown.close().expect("a clean close");
+        let length = fs::metadata(main).expect("the grown main file").len();
+        let kept = u64::try_from(older.len()).expect("a length");
+        assert!(length >= kept + 8 * u64::from(page), "{length} bytes");
+        write_and_keep_the_log(
+            main,
+            "UPDATE filler SET body = randomblob(length(body)) WHERE id = 1",
+        );
+        fs::write(main, older).expect("the older main file is laid");
+    }
+
+    #[test]
+    fn s1_a_start_and_the_status_refuse_each_store_s_older_main_file_beside_a_later_log() {
+        for (part, reason) in [
+            ("records", Reason::Stores),
+            ("blobs", Reason::Stores),
+            ("spool", Reason::Spool),
+        ] {
+            let case = Case::new(&format!("status-judged-lives-{part}"));
+            assert_eq!(start(&case), 0, "{part}");
+            let data = case.layout().data().to_path_buf();
+            let main = match part {
+                "records" => data.join(part).join(tod_store_sqlite::FILE_NAME),
+                "blobs" => compartment(&case),
+                _ => data.join(part).join(tod_intake_spool::FILE_NAME),
+            };
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+            let laid = bytes_under(&data);
+            let clock = StoreClock::at(START);
+            let mut host =
+                support::host(&clock, support::done_at_first_wait(), support::no_stops());
+            host.fns.read_pair = tod_store_sqlite::read_pair;
+            assert_eq!(
+                support::entry(support::line(), case.root(), host),
+                1,
+                "{part}"
+            );
+            assert!(
+                bytes_under(&data) == laid,
+                "{part}: the start changed a file"
+            );
+            let unhealthy = support::unhealthy(reason.word());
+            assert_eq!(support::status(&case.layout()), unhealthy, "{part}");
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let judged = tod::serve::wire::judged(&data, lease).map(drop);
+            let found = "the main file and its log are not of one life (cover); \
+                         lay the whole directory of one copy";
+            let refusal = Refusal::new(reason, main.display(), found);
+            assert_eq!(judged, Err(refusal), "{part}");
+            assert!(
+                bytes_under(&data) == laid,
+                "{part}: the judgment changed a file"
+            );
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn s2_the_refusal_names_the_first_store_whose_read_speaks() {
+        let case = Case::new("status-judged-lives-order");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        let mains = [compartment(&case), records, spool];
+        for main in &mains {
+            lay_an_older_main_file_beside_the_log_of_a_later_life(main);
+        }
+        for (main, reason) in mains
+            .iter()
+            .zip([Reason::Stores, Reason::Stores, Reason::Spool])
+        {
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let judged = tod::serve::wire::judged(&data, lease).map(drop);
+            let refused = judged.expect_err("a refusal").to_string();
+            let named = format!("{}: {}: the main file", reason.word(), main.display());
+            assert!(refused.starts_with(&named), "{refused}");
+            fs::remove_file(log_of(main)).expect("take the log away");
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn s3_pause_resume_and_cancel_refuse_each_store_s_older_main_file_as_the_status_word_does() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let absent = format!("tod cancel: {task}: no task stands at the id\n");
+        let words = [
+            ("status", None, 0, ""),
+            ("pause", None, 0, ""),
+            ("resume", None, 0, ""),
+            ("cancel", Some(task), 1, absent.as_str()),
+        ];
+        for part in ["records", "blobs"] {
+            let case = Case::new(&format!("status-judged-lives-words-{part}"));
+            assert_eq!(start(&case), 0, "{part}");
+            let data = case.layout().data().to_path_buf();
+            let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+            let main = match part {
+                "records" => records.clone(),
+                _ => compartment(&case),
+            };
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+            let laid = bytes_under(&data);
+            for (name, id, ..) in words {
+                let ran = word(name, &data, id);
+                let line = format!(
+                    "tod {name}: the stores did not open: stores: {}: the main file and its log \
+                     are not of one life (cover); lay the whole directory of one copy\n",
+                    main.display()
+                );
+                let found = (ran.status.code(), stderr(&ran));
+                assert_eq!(found, (Some(1), line), "{part}: {name}");
+                assert!(ran.stdout.is_empty(), "{part}: {name}: {ran:?}");
+                assert!(bytes_under(&data) == laid, "{part}: {name} changed a file");
+            }
+            fs::remove_file(log_of(&main)).expect("take the later log away");
+            for (name, id, code, err) in words {
+                write_and_keep_the_log(&records, "UPDATE meta SET clock_mark = clock_mark + 1");
+                let length = fs::metadata(log_of(&records)).expect("the log").len();
+                assert!(length > 32, "{part}: {name}: a log of {length} bytes");
+                let ran = word(name, &data, id);
+                let found = (ran.status.code(), stderr(&ran));
+                assert_eq!(found, (Some(code), err.to_owned()), "{part}: {name}: sound");
+                let printed = ran.stdout.starts_with(b"status at_ms=");
+                assert_eq!(printed, code == 0, "{part}: {name}: {ran:?}");
+            }
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn s4_the_drill_s_holder_opens_no_store_beside_an_older_main_file() {
+        let case = Case::new("status-judged-lives-holder");
+        assert_eq!(start(&case), 0);
+        let marker = case.root().join(tod::drill::kill::MARKER);
+        fs::write(&marker, "").expect("the drill's marker");
+        mode(&marker, 0o600);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+        let laid = bytes_under(&data);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command
+            .arg(tod::cli::HOLDER)
+            .arg(case.root())
+            .args([START.to_string().as_str(), "0"]);
+        let ran = support::ran(command, "holder");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty() && ran.stderr.is_empty(), "{ran:?}");
+        assert!(bytes_under(&data) == laid, "the holder changed a file");
+        fs::remove_file(&marker).expect("the marker goes");
+        case.finish();
+    }
+
+    #[test]
+    fn s5_status_and_pause_judge_the_release_of_the_logs_ahead_of_the_reads() {
+        let case = Case::new("status-judged-lives-release");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+        let laid = bytes_under(&data);
+        let log = fs::File::open(log_of(&main)).expect("the later log");
+        let held = format!("no sole lease stood on {} or its log", main.display());
+        let pair = format!(
+            "stores: {}: the main file and its log are not of one life (cover); \
+             lay the whole directory of one copy",
+            main.display()
+        );
+        let rows = [
+            ("status", format!("stores: {}: {held}", main.display())),
+            ("pause", held),
+        ];
+        for (name, cause) in &rows {
+            let ran = word(name, &data, None);
+            let line = format!("tod {name}: the stores did not open: {cause}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}: beside an open log");
+            assert!(bytes_under(&data) == laid, "{name} changed a file");
+        }
+        drop(log);
+        for (name, _) in &rows {
+            let ran = word(name, &data, None);
+            let line = format!("tod {name}: the stores did not open: {pair}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}: behind the log's close");
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn s6_a_refusal_holds_the_word_of_its_read_and_the_reason_of_its_store() {
+        type Read = fn(&Path) -> Option<&'static str>;
+        let case = Case::new("status-judged-lives-word");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        let of_records: Read = |main| {
+            main.ends_with(tod_store_sqlite::FILE_NAME)
+                .then_some("index")
+        };
+        let of_spool: Read = |main| {
+            main.ends_with(tod_intake_spool::FILE_NAME)
+                .then_some("tail")
+        };
+        let rows = [
+            (of_records, "index", Reason::Stores, &records),
+            (of_spool, "tail", Reason::Spool, &spool),
+        ];
+        let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+        for (read_pair, read, reason, main) in rows {
+            let fns = tod::serve::host::HostFns {
+                read_pair,
+                ..tod::serve::host::HostFns::system()
+            };
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let judged = tod::serve::setup::judge(&data, user(&case), &clock, lease, fns);
+            let found = format!(
+                "the main file and its log are not of one life ({read}); \
+                 lay the whole directory of one copy"
+            );
+            let refusal = Refusal::new(reason, main.display(), found);
+            assert_eq!(judged.map(drop), Err(refusal), "{read}");
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn s7_pause_resume_and_cancel_refuse_the_spool_s_older_main_file_with_the_start_s_refusal() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let case = Case::new("status-judged-lives-words-spool");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        lay_an_older_main_file_beside_the_log_of_a_later_life(&spool);
+        write_and_keep_the_log(&records, "UPDATE meta SET clock_mark = clock_mark + 1");
+        let laid = bytes_under(&data);
+        let lease = tod::stores::lock(&data).expect("the root's lease");
+        let judged = tod::serve::wire::judged(&data, lease).map(drop);
+        let refusal = judged.expect_err("the start's refusal").to_string();
+        let named = format!("spool: {}: the main file and its log", spool.display());
+        assert!(refusal.starts_with(&named), "{refusal}");
+        let (above, relative) = (data.parent().expect("a parent"), Path::new("data"));
+        for (name, root, id) in [
+            ("pause", data.as_path(), None),
+            ("resume", &data, None),
+            ("cancel", &data, Some(task)),
+            ("pause", relative, None),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg(name).arg(root).args(id).current_dir(above);
+            let ran = support::ran(command, name);
+            let line = format!("tod {name}: the stores did not open: {refusal}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name} {}", root.display());
+            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+            assert!(bytes_under(&data) == laid, "{name} changed a file");
+        }
+        let log = fs::File::open(log_of(&spool)).expect("the later log");
+        let ran = word("pause", &data, None);
+        let line = format!(
+            "tod pause: the stores did not open: no sole lease stood on {} or its log\n",
+            spool.display()
+        );
+        let found = (ran.status.code(), stderr(&ran));
+        assert_eq!(found, (Some(1), line), "beside an open log of the spool");
+        assert!(bytes_under(&data) == laid, "pause changed a file");
+        drop(log);
+        case.finish();
+    }
+
+    #[test]
+    fn the_pair_list_requires_a_directory_at_the_spools_name_when_present() {
+        let case = Case::new("pair-list-spool-directory");
+        let data = case.root();
+        let spool = data.join("spool");
+        let listed = || tod::serve::setup::every_main_file(data);
+        let bare = listed().expect("a bare store root");
+        assert!(!bare.contains(&spool.join(tod_intake_spool::FILE_NAME)));
+        std::os::unix::fs::symlink("absent", &spool).expect("a link at the spool's name");
+        assert_eq!(
+            listed().unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn s8_pause_resume_and_cancel_answer_and_keep_a_sound_spool_whose_log_holds_frames() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let absent = format!("tod cancel: {task}: no task stands at the id\n");
+        let case = Case::new("status-judged-lives-words-sound");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        write_and_keep_the_log(&spool, "UPDATE base SET position = position + 1");
+        write_and_keep_the_log(&spool, "UPDATE base SET position = position - 1");
+        let length = fs::metadata(log_of(&spool)).expect("the log").len();
+        assert!(length > 32, "a log of {length} bytes");
+        let kept = bytes_under(&data.join("spool"));
+        for (name, id, code, err) in [
+            ("pause", None, 0, ""),
+            ("resume", None, 0, ""),
+            ("cancel", Some(task), 1, absent.as_str()),
+        ] {
+            let ran = word(name, &data, id);
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(code), err.to_owned()), "{name}");
+            let printed = ran.stdout.starts_with(b"status at_ms=");
+            assert_eq!(printed, code == 0, "{name}: {ran:?}");
+            assert!(
+                bytes_under(&data.join("spool")) == kept,
+                "{name} changed the spool"
+            );
+        }
+        let lease = tod::stores::lock(&data).expect("the root's lease");
+        let judged = tod::serve::wire::judged(&data, lease).map(drop);
+        assert_eq!(judged, Ok(()), "a start takes the root");
+        case.finish();
     }
 }
 
