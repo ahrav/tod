@@ -9004,6 +9004,83 @@ mod acceptance {
             }
 
             #[test]
+            fn a_kept_wait_that_falls_due_behind_its_note_is_held_from_its_due_sight() {
+                use WaitState::{Completed, Open, TimedOut};
+                let asks = ["no ask", "the walk's ask", "the due walk's ask"];
+                let legs = asks.into_iter().flat_map(|ask| [(ask, true), (ask, false)]);
+                for (failing, is_answered) in legs {
+                    let ended = if is_answered { Completed } else { TimedOut };
+                    let fail = |intake: &CountedReads, ask: &str| {
+                        let failures = usize::from(failing == ask);
+                        intake.fail_lasts.store(failures, Ordering::SeqCst);
+                    };
+                    let falls_due = |fx: &mut Fixture, intake: &CountedReads, job| {
+                        fail(intake, "the walk's ask");
+                        assert_eq!(taken(fx, [job], 1), [[Open]], "{failing}");
+                        push(fx, "seen", 70);
+                        if is_answered {
+                            super::arrive(fx, "answer", job);
+                        }
+                        fx.at(fx.now() - START + 1);
+                        fail(intake, "the due walk's ask");
+                    };
+
+                    let (mut fx, intake, _, job) = lost_call(&[], 1);
+                    push(&fx, "seen", 200);
+                    falls_due(&mut fx, &intake, job);
+                    let read = taken(&mut fx, [job], 4);
+                    let what = "the take reaches the walk's note one take-in ahead of the end";
+                    let expected = [[Open], [Open], [Open], [ended]];
+                    assert_eq!(read, expected, "{what}: {failing}, {is_answered}");
+
+                    let (mut fx, intake, _, job) = lost_call(&["side"], 1);
+                    let side = SourceId::new("side").unwrap();
+                    push(&fx, "seen", 40);
+                    fx.rig.ports.intake().fail_next_reads(&side, 1);
+                    falls_due(&mut fx, &intake, job);
+                    let read = taken(&mut fx, [job], 2);
+                    let what = "the walk's note lacks the source that was unread at its sight";
+                    assert_eq!(read, [[Open], [ended]], "{what}: {failing}, {is_answered}");
+                }
+            }
+
+            #[test]
+            fn a_note_of_the_hold_that_the_take_has_not_reached_leaves_where_the_deadline_moved() {
+                use WaitState::{Cancelled, Completed, Open, TimedOut};
+                let roads = [
+                    ("the walk", 30_000, [Cancelled, Open]),
+                    ("the due walk", 60_000, [TimedOut, TimedOut]),
+                ];
+                let legs = roads.into_iter().flat_map(|road| [(road, 0), (road, 1)]);
+                for ((road, later, unanswered), failures) in legs {
+                    for is_answered in [true, false] {
+                        let (mut fx, intake, _, job) = lost_call(&[], 1);
+                        push(&fx, "seen", 300);
+                        fx.at(fx.now() - START + 1);
+                        assert_eq!(taken(&mut fx, [job], 1), [[Open]], "due and held");
+                        let mut moved = fx.rig.wait(job);
+                        moved.deadline = Timestamp::from_millis(fx.now() + 60_000);
+                        fx.rig.put(Record::Wait(moved));
+                        push(&fx, "seen", 70);
+                        if is_answered {
+                            super::arrive(&fx, "answer", job);
+                        }
+                        fx.at(fx.now() - START + later);
+                        intake.fail_lasts.store(failures, Ordering::SeqCst);
+                        let read = taken(&mut fx, [job], 5);
+                        let unanswered = unanswered[failures];
+                        let ended = if is_answered { Completed } else { unanswered };
+                        let what =
+                            "a peer's write moves the deadline, as no verb of the kernel does";
+                        let expected = [[Open], [Open], [Open], [Open], [ended]];
+                        let leg =
+                            format!("{road}, {failures} failed calls of `last`, {is_answered}");
+                        assert_eq!(read, expected, "{what}: {leg}");
+                    }
+                }
+            }
+
+            #[test]
             fn a_wait_first_due_beside_its_unread_source_is_held_once_that_source_reads() {
                 let (mut fx, _) = counted();
                 handled(&mut fx, "seen");
