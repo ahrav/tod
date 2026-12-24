@@ -33,34 +33,64 @@ A held root goes through no front: the word acts on a stopped root alone.
 
 `serve::replace::replace` takes the root, the judgment's opened value, the time and the exchange as a function of
 two paths. `serve` builds without the host adapter, so the file names nothing of it, and `main` hands the
-adapter's function in. `<ms>` is the time in milliseconds.
+adapter's function in. `<ms>` is the time in milliseconds. Ahead of step 1 it compares the root with the directory
+that the lease holds, and refuses where they differ or the root does not read.
 
 1. It lists the left-overs, the names under the root that open with `spool-`, each through `render::escape`,
-   sorted and joined by commas, or `-`. Each later text ends with ` found=<list>`.
-2. It reads the source's `left`, `last` and `acked`, and refuses where one does not read.
+   sorted and joined by commas, or `-`. A retired spool is one of them. Each later text ends with ` found=<list>`.
+2. It takes the four handles out of their shared pointers and refuses where another owner shares one, since a
+   handle that lives on could append to the retired spool. Then it reads the source's `left`, `last` and `acked`,
+   and refuses where one does not read.
 3. It refuses where `acked` differs from `last`: a delivery in the old spool that no start took in would stay
    there unread. The line gives the count, the two positions and the cure, a start that takes the spool in.
-4. It refuses where the whole range is left, so a second word directly behind a first changes nothing.
-5. It calls `IntakeSpool::replacement` on the judgment's handle with `<root>/spool-next-<ms>`, so the library
-   holds the floor between the two ranges. The library's refusal is printed with its own text.
+4. It refuses where the whole range is left, so a second word directly behind a first replaces nothing. Its
+   judgment still leaves what "What stands under the root" gives for a refusal.
+5. It refuses where an entry stands at `spool-retired-<ms>`, a link to nothing among them, or where that name does
+   not read. Then it calls `IntakeSpool::replacement` on the judgment's handle with `<root>/spool-next-<ms>`, so
+   the library holds the floor between the two ranges.
 6. It reads the new spool's `left` and `last`, then drops the new handle and the four opened handles and keeps the
-   lease. A handle names its files by the path of its open, so none may live across the exchange. Where the new
-   spool's positions do not read, it refuses with `the replacement stands unused at spool-next-<ms>: its positions
-   did not read`: a spool that does not read is not put into service.
-7. It exchanges `spool` and `spool-next-<ms>` in one call. A refused exchange leaves the replacement unused under
-   its name, and the line names it.
+   lease. A handle names its files by the path of its open, so none of the five may live across the exchange. A new
+   spool whose positions do not read is not put into service.
+7. It lists the new spool's directory and refuses where it holds other entries than the main file and the lock file,
+   as behind a close that left the engine's log. It compares the root with the lease once more. Then it exchanges
+   `spool` and `spool-next-<ms>` in one call.
 8. It renames `spool-next-<ms>`, which now holds the old spool, to `spool-retired-<ms>` and syncs the root.
 9. It prints `spool source=intake left_ahead=.. left_behind=.. range_ahead=.. range_behind=.. last_ahead=..
-   last_behind=.. retired=spool-retired-<ms> found=<list>` at status 0. No text of these steps prints the root's
-   path. A failed write of that line prints `tod replace-spool: standard output failed` at status 1.
+   last_behind=.. retired=spool-retired-<ms> found=<list>` at status 0. A failed write of that line prints
+   `tod replace-spool: standard output failed` at status 1, behind a complete replacement.
+
+A refusal of these steps ends at status 1 with standard output empty and one line on standard error behind
+`tod replace-spool: `, with `\r` and `\n` escaped. The texts of steps 2 to 8 end with ` found=<list>`, the list of
+step 1. The two texts ahead of that list end without it. No text prints the root's path.
+
+| Step | Text |
+|---|---|
+| ahead of 1 | `the root does not read as the directory under the lease; nothing was made` |
+| 1 | `the root did not list: <error>` |
+| 2 | `another owner shares a handle of the root; nothing was made` |
+| 2 | `the source's positions did not read` |
+| 3 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` |
+| 4 | `the spool's whole range is left (left=<left>); nothing is to replace` |
+| 5 | `the name spool-retired-<ms> did not read: <error>; nothing was made` |
+| 5 | `an entry stands at spool-retired-<ms>; nothing was made` |
+| 5 | `the library made no replacement at spool-next-<ms>: <the library's text>` |
+| 6 | `the replacement stands unused at spool-next-<ms>: its positions did not read` |
+| 7 | `no exchange; the entries of spool-next-<ms> did not list: <error>` |
+| 7 | `no exchange; the replacement stands unused at spool-next-<ms> with the entries <list>` |
+| 7 | `no exchange; the root does not read as the directory under the lease, and the replacement was made as spool-next-<ms>` |
+| 7 | `no exchange; the replacement stands unused at spool-next-<ms>: <error>` |
+| 8 | `the new spool stands under its name, and the old one's retiring to spool-retired-<ms> did not end: <error>` |
 
 ## The exchange
 
-`tod_host_os::exchange::names` is a new module of the host adapter under its own `#[allow(unsafe_code)]`, as
-`cache` and `nowait` stand. On Linux it calls `libc::renameat2` with `libc::RENAME_EXCHANGE` in one `unsafe` block,
-and elsewhere it answers `Unsupported`. `libc` is the adapter's direct dependency already, and its version in
-`Cargo.lock` declares both items for Linux with glibc and with musl, so no dependency enters and no manifest
-changes. The checks of this change link glibc alone. The one call is the reason for the module: two plain renames
+`tod_host_os::exchange` is a new module of the host adapter under its own `#[allow(unsafe_code)]`, as `cache` and
+`nowait` stand. Its one public function is `names`. On Linux it calls `libc::renameat2` with
+`libc::RENAME_EXCHANGE` in one `unsafe` block, and elsewhere it answers `Unsupported`. `libc` is the adapter's
+direct dependency already, and its version in `Cargo.lock` declares both items, so no dependency enters and no
+manifest changes. The C library must export `renameat2` for the binary to link: glibc does from 2.28 and musl from
+1.2.6. The checks of this change link glibc alone. The adapter's role, which
+`427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md` gives as its manifest's description, gains
+the exchange of two names. The one call is the reason for the module: two plain renames
 leave an instant with no entry `spool`, and a kill there leaves a root that no start opens. With the exchange a
 whole spool stands under the name at every instant, the old one or the new one.
 
@@ -70,10 +100,13 @@ whole spool stands under the name at every instant, the old one or the new one.
   `spool-retired-<ms>`. A start reads the root's parts by their names, so a retired directory and a left-over do
   not stop it.
 - Behind a refusal ahead of the judgment, a held root or the entry `restoring`: every name and byte as it was.
-- Behind every other refusal: what `tod status` on that root leaves, whose open makes the engine's log and index
-  beside the spool's main file where the judgment reaches the spool. The word's own steps ahead of the exchange
-  make, rename and remove no entry, but for the `spool-next-<ms>` that a refused exchange, positions that do not
-  read or a failed call of the library can leave.
+- Behind every other refusal ahead of a completed exchange: what `tod status` on that root leaves, whose open makes
+  the engine's log and index beside the spool's main file where the judgment reaches the spool. The word's own steps
+  ahead of the exchange make, rename and remove no entry, but for the `spool-next-<ms>` that a refusal of step 6 or 7
+  or a failed call of the library can leave.
+- Behind the refusal of step 8 and behind a failed write of the line of step 9, both at status 1: the new spool under
+  `spool`. The old spool stands as `spool-next-<ms>` where the rename failed, and as `spool-retired-<ms>` where the
+  root's sync or the write failed. So status 1 alone does not say that nothing was replaced.
 
 ## The host's order on a stopped root
 
@@ -83,9 +116,10 @@ and no kernel runs while the word holds the lease. The word calls `replacement` 
 the spool's name, and the next start opens its producer and its kernel over that name.
 
 The word leaves two readings as they are. The health document's `accepted` reads the spool in place, so it starts
-again at 0. The stored cursor stays at the old range's last position, below the new range, until the next start
-takes a delivery in; the start's comparison admits it, since the new spool has acknowledged nothing (`covered` in
-`crates/tod/src/serve/wire.rs`). `tod status` ahead of the word and behind it is the proof of a replacement.
+again at 0. The stored cursor stays at the old range's last position, below the new range, until a start commits its
+first take-in, which moves the cursor to the new spool's base where the spool holds no delivery and to the last
+position it took otherwise. The start's comparison runs ahead of that take-in and admits the old cursor, since the
+new spool has acknowledged nothing (`covered` in `crates/tod/src/serve/wire.rs`). `tod status` ahead of the word and behind it is the proof of a replacement.
 
 ## The limits
 
@@ -97,11 +131,22 @@ takes a delivery in; the start's comparison admits it, since the new spool has a
   acknowledgement `acked` differs from `last` while the cursor stands at `last`
   (`417-the-health-document-counts-the-spool-s-unread-deliveries.md`, lines 90 to 92). The word refuses there until
   a start has made its first take-in, which acknowledges through the cursor; the line of step 3 names that take-in.
-- No case of the repository observes the root's sync, the hand-over of the adapter's function and of the time in
-  `main`, a failed listing, positions that do not read, a failure of step 8, a failed write of standard output, a
-  refusal of the library other than the one for its time, a file system that refuses the exchange, the answer off
-  Linux, a word on a range that reads `low` or `ended`, the sort of the left-overs, an escaped name or line end, or a
-  made name at `spool-retired-<ms>` or with a comma. A power cut lies outside the specification's claims.
+- No case of the repository observes the root's sync, the hand-over of the time in `main`, a failed listing of the
+  root, positions that do not read, a retired name that does not read, a refusal of the library other than the one
+  for its time, a file system that refuses the exchange, the answer off Linux, a word on a range that reads `low`,
+  or a name with a comma, which prints as two. A unit case alone observes the two comparisons of step 7. The cases
+  show the names that moved and their order, and no case shows that the exchange is atomic. A power cut lies outside
+  the specification's claims.
+- The steps act by the root's path. The two comparisons with the lease refuse a root that names another directory at
+  the start of the word or directly ahead of the exchange. They do not pin the path: a directory that takes the
+  root's name between a comparison and a later step is acted on unjudged. The operator keeps the data directory in
+  place while the word runs, as `305-a-root-has-one-owning-process.md` asks for each process that holds a root. The
+  check of `spool-retired-<ms>` has the same bound: it holds against a program that takes the lease.
+- From the word until the new spool acknowledges a delivery above its base, `covered` admits every stored cursor at
+  or below that base. So the cursor's check passes a record store put back alone from a copy whose cursor stands
+  below the retired spool's acknowledged position, which it refused while the old spool stood. The other checks of a
+  start still apply. A later acknowledgement neither finds nor repairs a store put back in that time. The rule of
+  `67-one-host-one-user-the-three-stores-restore-as-one-unit.md` stands: the three stores restore as one unit.
 - These wait, each for a ticket or a round of its own: the replacement inside a running service; an alert of the
   status and a word of the health document at the range's end; a word or a rule that removes a retired spool or an
   unused replacement; the runbook's lines.
@@ -110,7 +155,8 @@ takes a delivery in; the start's comparison admits it, since the new spool has a
 
 Each is quoted word for word with its lines at commit `4d528f4c`, and with how it stands now for a root that the
 word replaces. The landed entries keep their bytes, and the host's order of issue 162 stands as written for a host
-that replaces a spool while it runs.
+that replaces a spool while it runs. The rustdoc of `IntakeSpool::replacement` states the same order and rules, and
+the narrowings of the entry of issue 162 hold for its sentences too.
 
 `162-replace-a-spool-through-one-checked-call-on-its-handle.md`:
 
@@ -165,9 +211,49 @@ that replaces a spool while it runs.
   judgment opens it first, and that open copies a log that holds bytes into the main file by a truncating checkpoint
   ahead of the word's reading. The clause on the active spool stands.
 
-The entries of issues 71, 305, 369, 370, 427 and 429, the entry of issue 216 on the layout under the data directory
-(`216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`) and the two entries of issue 219 on the four
-endpoints and on the health document count the binary's words, the root's entries or the adapter's modules: the four
-words on a stopped root are five, a root can hold retired spools and left-overs beside its four parts, the adapter
-has three modules that allow `unsafe`, and each rule that an entry gives `leased` for the four words holds for the
-fifth.
+`369-a-start-compares-the-stored-cursor-with-the-spool-whole-and.md`:
+
+- Lines 79 to 80: "Three restores pass the check". Narrowed: on a root that the word replaced, a fourth passes until
+  the new spool acknowledges a delivery above its base, the record store that "The limits" names.
+
+`370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`:
+
+- Line 195: "`cli::line` answers the first word `version` itself and routes a line to one of five arms." Narrowed:
+  `cli::line` answers `version` and `replace-spool` itself and routes a line to one of six arms.
+
+`381-a-command-on-a-held-root-goes-through-the-named-front.md`:
+
+- Line 171: "the lines of status 3 are this entry's two lines of no front named and of nothing sent." Narrowed: they
+  are the lines of the four operator words. `replace-spool` calls no front and prints a third line at status 3, `the
+  root is not stopped: another process holds its lease`.
+
+`429-a-word-finds-its-service-by-its-resolved-root-and-prints-the.md`:
+
+- Lines 168 to 170: "a script tries a command again at status 3 only on a root whose service is stopped, since beside
+  a running service status 3 is a fault of the host or of the three names." Narrowed: this holds for the four
+  operator words. For `replace-spool` status 3 is the regular answer beside a running service.
+
+`427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`:
+
+- Lines 231 to 232: "`crates/tod-host-os/src/nowait.rs` holds `unsafe` too, one block, the third library file of the
+  workspace that does." Narrowed: `crates/tod-host-os/src/exchange.rs` holds one block too, so four library files of
+  the workspace hold `unsafe`, three of them modules of the host adapter.
+
+`219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`:
+
+- Lines 35 to 37: "`accepted`, the appends that the spool took for the source, repeats included, read as the source's
+  last position less the spool's base on the loop's handle, which holds across a kill of the process and a start on
+  the same root". Narrowed: it holds while the root keeps its spool. A new spool counts from 0 as it accepts
+  deliveries.
+
+These entries count the binary's words, the root's entries or the adapter's modules:
+`71-the-command-line-its-exit-statuses-and-its-lines.md`, `305-a-root-has-one-owning-process.md`,
+`216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`, and the entries of issues 369, 370, 427 and
+429 above. The four words on a stopped root are five, a root can hold retired spools and other left-overs beside its
+four parts, the adapter has three modules that allow `unsafe`, and each rule that an entry gives `leased` for the
+four words holds for the fifth. That last clause also covers the sentences on the four words, their lease and their
+road to the judgment in `382-a-start-waits-for-the-lease-of-its-data-directory.md`,
+`386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`,
+`392-a-start-and-each-operator-word-refuse-a-root-under-restore-a.md` and
+`428-a-start-whose-check-walks-its-range-says-so-in-the-health-fi.md`. The count of four commands in
+`219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` stands, since no endpoint takes the fifth word.

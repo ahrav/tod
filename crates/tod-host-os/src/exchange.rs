@@ -40,7 +40,7 @@ mod tests {
     use std::fs;
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn read(dir: &Path) -> (u64, Vec<String>) {
@@ -56,7 +56,11 @@ mod tests {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let nanos = since.expect("a time behind the epoch").as_nanos();
         let name = format!("tod-exchange-{}-{nanos}", std::process::id());
-        let root = std::env::temp_dir().join(name);
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary
+            .parent()
+            .expect("the test binary's directory")
+            .join(name);
         fs::create_dir(&root).expect("a new scratch directory");
         let [first, second, missing] = ["first", "second", "missing"].map(|name| root.join(name));
         for (dir, file) in [(&first, "a"), (&second, "b")] {
@@ -68,6 +72,17 @@ mod tests {
         assert_eq!((read(&first), read(&second)), (b.clone(), a.clone()));
         let refused = super::names(&first, &missing).map_err(|error| error.kind());
         assert_eq!(refused, Err(ErrorKind::NotFound));
+        let cut = |path: &Path| PathBuf::from(format!("{}\0x", path.display()));
+        for (from, to) in [(cut(&first), second.clone()), (first.clone(), cut(&second))] {
+            let refused = super::names(&from, &to);
+            let refused = refused.map_err(|error| (error.kind(), error.raw_os_error()));
+            assert_eq!(
+                refused,
+                Err((ErrorKind::InvalidInput, None)),
+                "{from:?} {to:?}"
+            );
+            assert_eq!((read(&first), read(&second)), (b.clone(), a.clone()));
+        }
         let mut left = read(&root).1;
         left.sort();
         assert_eq!(left, ["first", "second"], "the names behind the refusal");

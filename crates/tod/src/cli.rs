@@ -244,6 +244,7 @@ mod tests {
             assert_eq!(line(words.clone()), Err(REPLACE_SPOOL_USAGE), "{words:?}");
         }
         assert_eq!(REPLACE_SPOOL_USAGE, "usage: tod replace-spool <root>");
+        assert_eq!(parse(args(&["replace-spool", "r"])), Err(Usage));
     }
 
     #[test]
