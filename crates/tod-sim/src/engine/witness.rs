@@ -64,6 +64,11 @@ pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
 /// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
 /// commit.
 pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
+pub const RENEWAL_OWED: &str = "renewal.owed";
+pub const RENEWAL_SPARED: &str = "renewal.spared";
+pub const RESUME_OWED: &str = "resume.owed";
+pub const BIND_OWED: &str = "bind.owed";
+pub const TAKE_IN_OWED: &str = "take_in.owed";
 
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 

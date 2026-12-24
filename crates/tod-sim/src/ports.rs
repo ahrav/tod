@@ -26,11 +26,13 @@ use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
 use crate::report::Decision;
 
-/// After a crash, the slot's next `DEAD_SLOT_BOUND` fallible calls return the port's unavailable error, and the
-/// call after them panics with `DEAD_SLOT_PANIC`. `Clock::now` and `Entropy::next_u128` stand outside the count.
+/// After a slot crashes, its first `DEAD_SLOT_BOUND` port calls that reach `Gate::admit` return the port's
+/// unavailable error. The next such call panics with `DEAD_SLOT_PANIC`. `Clock::now` and `Entropy::next_u128` call
+/// `Gate::local`.
 pub const DEAD_SLOT_BOUND: u64 = 64;
 
-/// The first fallible call past `DEAD_SLOT_BOUND` panics with this `&'static str` payload.
+/// After a slot crashes, `Gate::admit` panics with this `&'static str` payload on each call after the first
+/// `DEAD_SLOT_BOUND` calls.
 pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound of 64";
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
@@ -304,8 +306,8 @@ pub enum Grant {
     /// An applied commit returns `Unavailable`, and a refused commit its own error; for `deliver`, the
     /// destination loses the response.
     ApplyAndFail,
-    /// The slot dies: this call returns the port's unavailable error, and the slot's later fallible calls are
-    /// dead calls.
+    /// The slot dies: this call returns the port's unavailable error, and `Gate::admit` counts each later call that
+    /// reaches it in `dead_calls`.
     Crash,
 }
 
@@ -334,8 +336,9 @@ pub struct Probe {
 /// Every `Engine` method runs on the rig's single thread. Among these methods, only `before` may run a role step
 /// or call a wrapper. Each slot keeps its live occupant while any of its frames remain on the stack.
 pub trait Engine: Send + Sync {
-    /// For each fallible port call on a live slot, the wrapper calls `before` once, outside its locks and before
-    /// the adapter. A nested role step inside `before` uses a slot outside the active call stack.
+    /// `Gate::admit` calls `before` once per live-slot admission, outside the wrapper's locks. `Gate::pass` passes the
+    /// grant to `run` only if `Gate::admit` returns `Some(grant)`. A nested role step inside `before` uses a slot
+    /// outside the active call stack.
     fn before(&self, slot: SlotId, call: &Call) -> Grant;
 
     /// `outcome` is the status of the adapter's own result: `Done` for a commit that applied under `ApplyAndFail`.
@@ -363,15 +366,27 @@ pub trait Engine: Send + Sync {
     }
 
     /// `marked` sends `PassMark::Start` before `run` and `PassMark::End` after `run` returns.
-    fn pass(&self, _slot: SlotId, _mark: PassMark) {}
+    fn pass(&self, _slot: SlotId, _mark: PassMark<'_>) {}
 
+    /// Call `scans` once per new worker. A second call resets the live worker's `WorkerHistory`.
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
 }
 
+pub type Leased = (TaskId, FencingToken);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassMark {
-    Start,
-    End { started: bool, slack: bool },
+pub enum PassMark<'a> {
+    Start {
+        /// Both renewal rules require `lease` to identify a `Running` task at pass start.
+        lease: Option<Leased>,
+        kept: &'a [Leased],
+    },
+    End {
+        started: bool,
+        slack: bool,
+        renewed: bool,
+        ended: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,6 +746,10 @@ impl Intake for Wrapper<dyn Intake> {
         let call = Call::source(Method::Ack, source);
         self.gate.pass(&call, |_| self.inner.ack(source, through))
     }
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.inner.last(source)
+    }
 }
 
 impl Destination for Wrapper<InMemoryPorts> {
@@ -805,7 +824,7 @@ pub(crate) mod scripted {
 
     use tod_core::verbs::Lease;
 
-    use super::{Call, Engine, Grant, Outcome, Probe, SlotId, Verb, hold};
+    use super::{Call, Engine, Grant, Leased, Outcome, PassMark, Probe, SlotId, Verb, hold};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Seen {
@@ -830,11 +849,13 @@ pub(crate) mod scripted {
         steps: Mutex<BTreeMap<(SlotId, u32), Step>>,
         calls: Mutex<BTreeMap<SlotId, u32>>,
         seen: Mutex<Vec<Seen>>,
+        starts: Mutex<Vec<(Option<Leased>, Vec<Leased>)>>,
         watch: Mutex<Option<Watch>>,
         /// `after` holds this lock while a watcher runs and while it drops its handle of the watcher, and `before`
         /// takes it first, so a wrapper call that reaches `before` from a watcher, or from the `Drop` of what a
         /// released watcher or a step it released captured, panics before it takes an ordinal, a step or a
-        /// grant. A dead slot's fallible calls end in its gate, and each `Clock::now` or `Entropy::next_u128`
+        /// grant. On a dead slot, `Gate::admit` returns `None` for the first `DEAD_SLOT_BOUND` calls and panics with
+        /// `DEAD_SLOT_PANIC` on subsequent calls. Each `Clock::now` or `Entropy::next_u128`
         /// call reaches `local`, which answers `true`.
         active: Mutex<()>,
     }
@@ -916,6 +937,10 @@ pub(crate) mod scripted {
 
         pub(crate) fn seen(&self) -> Vec<Seen> {
             hold(&self.seen, "seen").clone()
+        }
+
+        pub(crate) fn take_starts(&self) -> Vec<(Option<Leased>, Vec<Leased>)> {
+            std::mem::take(&mut *hold(&self.starts, "starts"))
         }
 
         pub(crate) fn unused(&self) -> Vec<(SlotId, u32)> {
@@ -1003,6 +1028,12 @@ pub(crate) mod scripted {
 
         fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
             self.record(Seen::End(slot, verb.clone(), probe.cloned()));
+        }
+
+        fn pass(&self, _: SlotId, mark: PassMark<'_>) {
+            if let PassMark::Start { lease, kept } = mark {
+                hold(&self.starts, "starts").push((lease, kept.to_vec()));
+            }
         }
 
         fn local(&self, _: SlotId) -> bool {
@@ -1404,6 +1435,18 @@ mod tests {
             rig.engine.seen(),
             expected,
             "entropy draws reach no engine call"
+        );
+    }
+
+    #[test]
+    fn last_answers_as_the_adapter_and_reaches_no_engine_call() {
+        let rig = rig();
+        rig.adapters.intake().push(&source(), arrival());
+        assert_eq!(rig.a.intake.last(&source()), Ok(one()));
+        assert_eq!(
+            rig.engine.seen(),
+            Vec::<Seen>::new(),
+            "`last` reaches no engine call"
         );
     }
 

@@ -1850,6 +1850,10 @@ mod tests {
         fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
             self.0.ack(source, through)
         }
+
+        fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+            self.0.last(source)
+        }
     }
 
     fn unreadable(case: &Scratch, seed: u64) -> World {

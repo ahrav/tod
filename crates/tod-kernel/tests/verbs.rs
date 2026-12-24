@@ -2118,6 +2118,10 @@ impl Intake for Paged {
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         self.inner.ack(source, through)
     }
+
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.inner.last(source)
+    }
 }
 
 fn paged(rig: &Rig, page: usize, skew: u64) -> (Arc<Paged>, Kernel) {

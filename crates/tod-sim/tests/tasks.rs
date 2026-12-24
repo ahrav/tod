@@ -119,6 +119,7 @@ mod sim {
         graded!(stale_holder_is_fenced_inside_a_verb);
         graded!(a_step_over_the_bound_is_refused_under_its_lease);
         graded!(a_worker_runs_the_plan_s_rows);
+        graded!(a_worker_runs_the_plan_s_rows_by_pages_of_two);
     }
     mod i11 {
         graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
@@ -845,7 +846,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 49] = [
+    const WITNESSES: [(&str, Option<&str>); 54] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -895,6 +896,11 @@ mod witness {
         (worker::RELAYED, Some(wait_cases::I6_WORKER)),
         (worker::ENDED, Some(wait_cases::I6_WORKER)),
         (worker::SWEPT, Some(wait_cases::I6_WORKER)),
+        (engine::RENEWAL_OWED, Some(wait_cases::I6_WORKER)),
+        (engine::RENEWAL_SPARED, Some(wait_cases::I6_WORKER)),
+        (engine::RESUME_OWED, Some(wait_cases::I6_WORKER)),
+        (engine::BIND_OWED, Some(wait_cases::I6_WORKER)),
+        (engine::TAKE_IN_OWED, Some(wait_cases::I6_WORKER)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
@@ -911,6 +917,47 @@ mod witness {
             !(off.premises.is_empty() && off.accepted.is_empty())
         };
         cases.iter().filter(judged).map(|case| case.name).collect()
+    }
+
+    fn swept_alone(cases: &[Case]) -> Vec<String> {
+        let begins_another = |case: &&Case| {
+            let mut others = cases.iter().filter(|other| other.name != case.name);
+            others.any(|other| other.name.starts_with(case.name))
+        };
+        let swept = cases.iter().filter(begins_another).flat_map(|case| {
+            let rows = WITNESSES.iter().filter(|row| row.1 == Some(case.name));
+            let rows: Vec<_> = rows.copied().collect();
+            sweep(&[*case], ORACLE_SEED, &rows, &[])
+        });
+        swept.collect()
+    }
+
+    #[test]
+    fn a_case_whose_name_begins_another_s_meets_its_witness_rows_itself() {
+        use tod_sim::report::Report;
+        let silent = Case {
+            name: wait_cases::I6_WORKER,
+            invariant: 6,
+            run: |seed, _| Report::new(wait_cases::I6_WORKER, seed),
+        };
+        let mut cases = wait_cases::cases().into_iter();
+        let paged = cases.find(|case| case.name == wait_cases::I6_PAGED);
+        let missed = swept_alone(&[silent, paged.expect("a listed case")]);
+        let rows = WITNESSES.iter();
+        let asked: Vec<_> = rows
+            .filter(|row| row.1 == Some(wait_cases::I6_WORKER))
+            .map(|(witness, _)| format!("the witness {witness} never occurred in"))
+            .collect();
+        assert_eq!(missed.len(), asked.len(), "{missed:?}");
+        for (missed, asked) in missed.iter().zip(&asked) {
+            assert!(missed.starts_with(asked), "{missed}");
+        }
+    }
+
+    #[test]
+    fn each_case_whose_name_begins_another_s_reaches_its_own_witnesses() {
+        let found = swept_alone(&crate::cases());
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     #[test]
