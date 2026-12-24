@@ -5066,7 +5066,7 @@ mod acceptance {
                 let unknown = kind_alone(PortErrorKind::OutcomeUnknown);
                 let unavailable = KernelError::Unavailable;
                 let (none, hold): (&[u64], &[u64]) = (&[], &[356_000]);
-                let (refusal, entries, sent, holds, settled, after) = match kill {
+                let (refusal, entries, sent, holds, settled, total) = match kill {
                     1 => (unavailable, [false; 3], 0, none, 0, 228_000),
                     2 => (unknown, [false; 3], 0, hold, 0, 228_000),
                     3 => (unknown, [true, false, false], 1, hold, 0, 228_000),
@@ -5115,7 +5115,7 @@ mod acceptance {
                     dead,
                     "kill {kill}: the dead run's rows keep their store versions, and its hold stands"
                 );
-                case.spent(holds, after);
+                case.spent(holds, total);
                 case.forwarded_alone(sent + 1);
             }
         }

@@ -25,11 +25,11 @@ no byte of an answer. Where the guard fails, the caller reads the refusal, and t
 - **The landed code it reuses.** `turn_admission`, `run_entry`, `reserve_placed`, `request_blob`, `Turn::admit` and
   `Turn::settle` serve both verbs. The branch of `Turn::settle` for a late output needs a later `input` entry, and a run
   of provider calls has none. The verb writes no `input` entry, since the body is the whole request.
-- **One settle on every return behind the hold.** Ahead of the send the hold settles at nothing: behind a failed put of
-  a part or of the manifest, another hash than the kernel's own for the manifest, and a request commit that was refused
-  or whose outcome is unknown. In the last case the `request` entry can stand with nothing sent. Behind the send it
-  settles by the outcome's charge, which is 0 for five of the seven fault classes, and no path there answers
-  `Contended`.
+- **One settle on every return behind the hold.** Ahead of the send every return settles the hold at nothing: a failed
+  put or read-back of a part, a manifest over its own bound or whose put failed, another hash than the kernel's own for
+  the manifest, and a request commit that was refused or whose outcome is unknown. In the last case the `request` entry
+  can stand with nothing sent. Behind the send every return settles by the outcome's charge, which is 0 for five of the
+  seven fault classes, and none answers `Contended`.
 - **The position is the call's identity in its run.** It is the first position with no `request` entry. An `output` or a
   `fault` that stands there with no request is `Contended`, ahead of the quote. The request commit checks both absent
   again, so a position holds one terminal entry at most. A position whose request has no terminal entry is passed over
@@ -43,7 +43,7 @@ no byte of an answer. Where the guard fails, the caller reads the refusal, and t
 |---|---|
 | the model and the output limit | the host's policy |
 | the body's bytes | the run |
-| the body's form | each real adapter, by the second sentence of `forward` |
+| the body's form | each real adapter, by sentence 2 of the file on `forward` |
 | the cost | the adapter's answer, as it reports it |
 | the hold, the settle, the entries and the release | the kernel |
 

@@ -17,7 +17,7 @@ a flat prompt that the host builds. `forward` carries that request. Its contract
    ids of its own.
 4. The outcome is the return value, and the answer's output is the provider's answer body as received.
 
-This file holds the sentences whole. The method's rustdoc names this file and holds sentences 1 and 3 in shorter
+This file holds the sentences whole. The method's rustdoc holds sentences 1 and 3 in shorter
 words and the second half of sentence 4.
 
 - **No default body.** A default body lets an adapter that forgot the method pass the build. With none, the build names

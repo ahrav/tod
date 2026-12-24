@@ -1,6 +1,5 @@
 //! `model_call` is the kernel's one caller of `ModelAccess::call`. It reserves the quoted cost before it sends,
 //! sends the bytes the trace rebuilds from the run's stored entries, and settles the hold after the send.
-//! `provider::provider_call` sends the request body through `ModelAccess::forward`.
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
