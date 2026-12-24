@@ -9,8 +9,8 @@ use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, FencingToken, Key, RunId, SourceId, Task, TaskId, TaskState, Timestamp,
-    Wait, WorkerId,
+    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
+    Timestamp, Wait, WorkerId,
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
@@ -43,6 +43,9 @@ const SEEK_BOUND_MS: u64 = LEASE_TERM_MS / 6;
 const UNKNOWN_SUBMITS: u8 = 3;
 
 const WALK_PERIOD_MS: u64 = LEASE_TERM_MS;
+
+/// When `noted` holds `NOTED_WAITS` entries, `reached_note` clears it before inserting a new `id`.
+const NOTED_WAITS: usize = 4_096;
 
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
 /// the run. `page` sets the row limit of each source's pending page, the `max` of `intake_into`, and the `max` of
@@ -171,6 +174,14 @@ pub struct Worker {
     kernel: Kernel,
     runner: Arc<dyn Runner>,
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
+    /// Maps each source to the position its last take reached. `keep_reached` removes a source whose take returned
+    /// `SourceUnreadable` or `TooLarge`, and stores `Position::START` for any other take that committed no chunk.
+    /// `commit_error` maps `CommitError::Invalid` to `TooLarge`, so `keep_reached` also removes a source whose chunk
+    /// commit or `store_failure` commit returned `CommitError::Invalid`.
+    reached: BTreeMap<SourceId, Position>,
+    /// `settle_due_page` removes a wait's entry when its timeout settlement returns `Ok`. A wait
+    /// settled by completion retains its entry until `reached_note` clears `noted`.
+    noted: BTreeMap<CorrelationId, BTreeMap<SourceId, Position>>,
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
@@ -232,6 +243,8 @@ impl Worker {
             kernel: Kernel::new(ports, worker),
             runner,
             sources: sources.map(|source| (source, None)).collect(),
+            reached: BTreeMap::new(),
+            noted: BTreeMap::new(),
             due_after: None,
             completion_after: None,
             claim_after: None,

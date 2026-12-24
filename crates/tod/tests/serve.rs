@@ -2769,6 +2769,13 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
                 "the planted intake is down",
             ))
         }
+
+        fn last(&self, _: &SourceId) -> Result<Position, PortError> {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "the planted intake is down",
+            ))
+        }
     }
 
     fn refusing(path: &Path) -> (Connection, Arc<AtomicBool>) {

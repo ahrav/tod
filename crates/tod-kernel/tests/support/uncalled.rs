@@ -91,6 +91,7 @@ fail_on_use!(Uncalled, Entropy {} fn next_u128() -> u128;);
 fail_on_use!(Uncalled, Intake {}
     fn read(&SourceId, Position, usize) -> Result<Batch, PortError>;
     fn ack(&SourceId, Position) -> Result<(), PortError>;
+    fn last(&SourceId) -> Result<Position, PortError>;
 );
 fail_on_use!(Uncalled, Destination {}
     fn deliver(&Operation, &[u8]) -> Result<Receipt, PortError>;

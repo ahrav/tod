@@ -1430,6 +1430,10 @@ mod ld_5_concurrent_ends_300_runs {
                 "the planted acknowledgement failed",
             ))
         }
+
+        fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+            self.spool.last(source)
+        }
     }
 
     /// Runs `load::drive` over the service's ports of `opened` with `Closing` as the intake. Answers the

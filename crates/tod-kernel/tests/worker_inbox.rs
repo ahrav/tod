@@ -126,6 +126,9 @@ impl Intake for FailedAck {
         locked(&self.acks).push((source.clone(), through));
         Err(PortError::new(PortErrorKind::Unavailable, "ack failed"))
     }
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.inner.last(source)
+    }
 }
 
 /// `BentPages` applies `Bent` to a single page: the next `PendingSource` read.

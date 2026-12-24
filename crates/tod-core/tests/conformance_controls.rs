@@ -502,6 +502,8 @@ mod conformance {
 
     mod intake {
         use super::refuses;
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
         use tod_core::port_error::PortError;
         use tod_core::ports::intake::{Arrival, Batch, InMemoryIntake, Intake, conformance};
         use tod_core::records::{Position, SourceId};
@@ -521,6 +523,10 @@ mod conformance {
             fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
                 Ok(())
             }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                self.0.last(source)
+            }
         }
 
         #[test]
@@ -530,6 +536,128 @@ mod conformance {
                 intake.0.push(source, arrival);
             };
             let rule = "an acknowledged delivery is not returned again";
+            refuses(rule, || conformance(&intake, &push, 1));
+        }
+
+        type Answer = fn(&InMemoryIntake, &SourceId, Position) -> Position;
+
+        struct WrongLast(InMemoryIntake, Answer);
+
+        impl Intake for WrongLast {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                self.0.read(source, after, max)
+            }
+
+            fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                self.0.ack(source, through)
+            }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                Ok((self.1)(&self.0, source, self.0.last(source)?))
+            }
+        }
+
+        struct AnswersWhatWasRead(InMemoryIntake, Mutex<BTreeMap<SourceId, Position>>);
+
+        impl Intake for AnswersWhatWasRead {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                let batch = self.0.read(source, after, max)?;
+                let mut read = self.1.lock().expect("a lock");
+                let at = read.entry(source.clone()).or_insert(Position::START);
+                *at = batch.position().max(*at);
+                Ok(batch)
+            }
+
+            fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                self.0.ack(source, through)
+            }
+
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                let read = self.1.lock().expect("a lock");
+                Ok(read.get(source).copied().unwrap_or(Position::START))
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_last_that_departs_from_one_clause() {
+            const FIFTH: Position = Position::new(5).expect("a valid position");
+            fn above(at: Position) -> Position {
+                Position::new(at.get() + 1).expect("a valid position")
+            }
+            fn main_source() -> SourceId {
+                SourceId::new("conformance-1").expect("a valid source")
+            }
+            let wrong: [(&str, Answer); 8] = [
+                (
+                    "the last of a source with no delivery is where a read from the start stands",
+                    |_, _, last| if last == Position::START { FIFTH } else { last },
+                ),
+                (
+                    "the last of a source with no delivery is where a read from the start stands",
+                    |inner, _, last| match last {
+                        Position::START => inner.last(&main_source()).expect("last answers"),
+                        nth => nth,
+                    },
+                ),
+                (
+                    "no read returns a position above the source's last",
+                    |_, _, last| last.min(FIFTH),
+                ),
+                (
+                    "the last of a source is its newest delivery's position",
+                    |_, _, last| match last {
+                        Position::START => last,
+                        nth => above(nth),
+                    },
+                ),
+                (
+                    "an acknowledgement leaves the source's last",
+                    |inner, source, last| match inner.acked(source) {
+                        Position::START => last,
+                        acked => acked,
+                    },
+                ),
+                (
+                    "the last of a source is a later push's position, acknowledged or not",
+                    |inner, source, last| {
+                        let unread = last > FIFTH && inner.acked(source) < last;
+                        if unread { above(last) } else { last }
+                    },
+                ),
+                (
+                    "the last of a source is a later push's position, acknowledged or not",
+                    |inner, source, last| match inner.acked(source) {
+                        Position::START => last,
+                        acked => last.max(above(acked)),
+                    },
+                ),
+                (
+                    "a push or an acknowledgement at one source leaves another's last",
+                    |inner, _, last| last.max(inner.acked(&main_source())),
+                ),
+            ];
+            for (rule, answer) in wrong {
+                let intake = WrongLast(InMemoryIntake::new(), answer);
+                let push = |source: &SourceId, arrival: Arrival| {
+                    intake.0.push(source, arrival);
+                };
+                refuses(rule, || conformance(&intake, &push, 1));
+            }
+            let intake = AnswersWhatWasRead(InMemoryIntake::new(), Mutex::default());
+            let push = |source: &SourceId, arrival: Arrival| {
+                intake.0.push(source, arrival);
+            };
+            let rule = "the last of a source is its newest delivery's position";
             refuses(rule, || conformance(&intake, &push, 1));
         }
     }
