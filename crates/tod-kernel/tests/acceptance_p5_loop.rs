@@ -9795,6 +9795,79 @@ mod acceptance {
                 }
             }
 
+            fn abandoned_call() -> (Fixture, Arc<CountedReads>, CorrelationId) {
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("call");
+                let request = ToolRequest::new(vec![COMMAND_V1, 7]);
+                let job = fx.rig.kernel.run_tool(&lease, request).unwrap();
+                let compute = fx.rig.ports.compute();
+                compute.reap(fx.rig.wait(job).deadline);
+                assert_eq!(compute.live(), [], "the call's instance ended");
+                fx.at(lease.expires_at.as_millis() + 1 - START);
+                push(&fx, "seen", tod_core::ports::intake::COMMIT_BOUND);
+                (fx, intake, job)
+            }
+
+            fn waking_pass(
+                fx: &mut Fixture,
+                intake: &CountedReads,
+                job: CorrelationId,
+            ) -> (PassKind, WaitState, usize) {
+                let asked = intake.lasts.load(Ordering::SeqCst);
+                let did = fx.did();
+                let asked = intake.lasts.load(Ordering::SeqCst) - asked;
+                (did, fx.rig.wait(job).state, asked)
+            }
+
+            #[test]
+            fn a_waking_pass_leaves_a_gone_call_s_wait_open_for_its_answer_behind_one_chunk() {
+                use WaitState::{Completed, Open};
+                for is_due in [false, true] {
+                    let (mut fx, intake, job) = abandoned_call();
+                    super::arrive(&fx, "answer", job);
+                    if is_due {
+                        fx.at(fx.rig.wait(job).deadline.as_millis() - START);
+                    }
+                    assert_eq!(fx.did(), PassKind::Claimed);
+                    let read = waking_pass(&mut fx, &intake, job);
+                    let what = "at the wait's deadline";
+                    assert_eq!(read, (PassKind::Started, Open, 1), "{what}: {is_due}");
+                    assert_eq!(answer(&fx), None, "the wake leaves the answer unread");
+                    assert_eq!(taken(&mut fx, [job], 1), [[Completed]], "{what}: {is_due}");
+                }
+            }
+
+            #[test]
+            fn a_failed_last_at_the_wake_holds_the_cancel_and_is_told_by_the_source_s_health() {
+                let (mut fx, intake, job) = abandoned_call();
+                assert_eq!(fx.did(), PassKind::Claimed);
+                intake.fail_lasts.store(1, Ordering::SeqCst);
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Open, 1));
+                let left = intake.fail_lasts.load(Ordering::SeqCst);
+                let health = fx.rig.kernel.intake_health(&fx.rig.source).unwrap();
+                assert_eq!((left, health.state), (0, HealthState::Unreadable));
+            }
+
+            #[test]
+            fn a_waking_pass_whose_one_source_is_not_yet_read_holds_the_cancel() {
+                let (mut fx, intake, job) = abandoned_call();
+                fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Open, 0));
+            }
+
+            #[test]
+            fn a_stored_completion_ends_the_wake_s_judgment_with_no_call_of_last() {
+                let (mut fx, intake, job) = abandoned_call();
+                assert_eq!(fx.did(), PassKind::Claimed);
+                fx.rig.take_in(arrival("answer").with_correlation_id(job));
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Open, 0));
+            }
+
             #[test]
             fn a_wait_first_due_beside_its_unread_source_is_held_once_that_source_reads() {
                 let (mut fx, _) = counted();
