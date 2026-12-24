@@ -8,12 +8,13 @@ use std::fs::File;
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::FileExt;
 
-use tod_core::records::SourceId;
+use tod_core::ports::record_store::RecordKind;
+use tod_core::records::{ConnectionId, SourceId};
 
 use crate::layout::APPLICATION_ID;
-use crate::{LAYOUT, PIECE, Pair, Run};
+use crate::{LAYOUT, Pair, Run};
 
-const PAGE: u64 = 4_096;
+const PAGE: usize = 4_096;
 /// On a table leaf with 4096 usable bytes, SQLite keeps at least `LOCAL` payload bytes in each overflowing cell.
 const LOCAL: usize = 489;
 /// `stands` reads at most `LEVELS` pages per rowid, so a loop of child pointers ends as `Unread`.
@@ -29,10 +30,36 @@ const _: () = assert!(
     LAYOUT == 4,
     "`rows` reads the table `record` as layout 4 forms it: a new layout step needs a look at this read"
 );
-const _: () = assert!(
-    SourceId::MAX_LEN + 64 <= LOCAL,
-    "`rows` reads a row's kind, key and version in a cell's first `LOCAL` bytes: a longer key needs a look at this read"
-);
+/// At layout 4, `BESIDE_KEY` is at least the length of a row's record header plus 8 bytes each for its kind and version.
+const BESIDE_KEY: usize = 64;
+const _: () = {
+    let mut at = 0;
+    while at < RecordKind::ALL.len() {
+        assert!(
+            longest_key(RecordKind::ALL[at]) + BESIDE_KEY <= LOCAL,
+            "`rows` reads a row's kind, key and version in a cell's first `LOCAL` bytes: a longer key needs a look at this read"
+        );
+        at += 1;
+    }
+};
+
+const fn longest_key(kind: RecordKind) -> usize {
+    match kind {
+        RecordKind::SourceCursor => SourceId::MAX_LEN,
+        RecordKind::Connection => ConnectionId::MAX_LEN,
+        RecordKind::Operation => 32,
+        RecordKind::Scope
+        | RecordKind::Event
+        | RecordKind::Task
+        | RecordKind::Wait
+        | RecordKind::TraceEntry
+        | RecordKind::Subject
+        | RecordKind::Link
+        | RecordKind::Claim
+        | RecordKind::Note
+        | RecordKind::Spend => 16,
+    }
+}
 
 struct Row {
     name: (i64, Vec<u8>),
@@ -70,14 +97,14 @@ impl Counts {
 /// `read` returns `None` if a file read fails, `root` returns `None`, or the page size, text encoding or layout
 /// number differs from `PAGE`, 1 (UTF-8) or `LAYOUT`.
 pub(crate) fn read(header: &[u8; 100], pair: &Pair, valid: &Run, budget: usize) -> Option<Counts> {
-    let known = pair.size == PAGE
+    let known = usize::try_from(pair.size) == Ok(PAGE)
         && four(header, 56) == Some(1)
         && four(header, 60).map(i64::from) == Some(LAYOUT)
         && four(header, 68).map(i64::from) == Some(APPLICATION_ID);
     if !known {
         return None;
     }
-    let page = page_at(pair, &pair.main, 0).ok()?;
+    let page = page_at(&pair.main, 0).ok()?;
     let mut table = Table {
         pair,
         root: root(&page)?,
@@ -159,7 +186,11 @@ fn logged(pair: &Pair, frames: &[(u32, u64)], budget: &Budget) -> Result<BTreeMa
     }
     let mut rows = BTreeMap::<i64, Row>::new();
     for at in last.into_values() {
-        let Page::Leaf(cells) = parsed(&page_at(pair, &pair.log, at)?, budget)? else {
+        let image = page_at(&pair.log, at)?;
+        if image[0] != LEAF {
+            continue;
+        }
+        let Page::Leaf(cells) = parsed(&image, budget)? else {
             continue;
         };
         for (rowid, row) in cells {
@@ -226,10 +257,9 @@ impl Table<'_> {
         let Some(before) = before.filter(|before| *before < self.pair.pages) else {
             return Ok(Page::Unread);
         };
-        self.budget
-            .spend(self.pair.size.try_into().unwrap_or(PIECE))?;
+        self.budget.spend(PAGE)?;
         let at = before * self.pair.size;
-        parsed(&page_at(self.pair, &self.pair.main, at)?, &self.budget)
+        parsed(&page_at(&self.pair.main, at)?, &self.budget)
     }
 
     fn pages_read(&self) -> BTreeSet<u32> {
@@ -237,8 +267,8 @@ impl Table<'_> {
     }
 }
 
-fn page_at(pair: &Pair, file: &File, at: u64) -> Result<Vec<u8>> {
-    let mut page = vec![0; usize::try_from(pair.size).unwrap_or(PIECE)];
+fn page_at(file: &File, at: u64) -> Result<[u8; PAGE]> {
+    let mut page = [0; PAGE];
     file.read_exact_at(&mut page, at)?;
     Ok(page)
 }
