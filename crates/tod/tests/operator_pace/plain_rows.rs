@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    Case, KEY, Side, at_rest, comes_inside, data, document_line, event, file, given, health_of,
-    health_through, knob, now_ms, out_of_cache, post, rows, shell, support, words,
+    Case, KEY, Side, Unit, at_rest, comes_inside, ctl, data, document_line, event, file, given,
+    health_of, health_through, knob, manager, now_ms, out_of_cache, post, rows, shell, support,
+    words,
 };
 
 const INT: i32 = 2;
@@ -682,6 +683,320 @@ fn lease(label: &str) {
     held.finish();
 }
 
+fn shown_line(unit: &Unit) -> String {
+    let names = "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts,MainPID";
+    let (_, text) = ctl(&["show", &unit.name, "-p", names]);
+    text.trim().replace('\n', " ")
+}
+
+fn main_pid(unit: &Unit) -> u32 {
+    let shown = unit.show();
+    let pid = shown.get("MainPID").and_then(|pid| pid.parse().ok());
+    pid.unwrap_or(0)
+}
+
+fn manager_said(unit: &Unit, at: u64) -> Vec<(u64, String)> {
+    let lines = unit.journal().into_iter();
+    let behind = lines.filter(|(noted, _)| *noted + 5 >= at);
+    behind
+        .map(|(noted, said)| (noted.saturating_sub(at), said))
+        .collect()
+}
+
+fn unit_settings(ends: &Path, each: u64) -> Vec<String> {
+    let mut settings = vec![
+        format!("TimeoutStopSec={}", knob("TOD_PLAIN_STOP_S", 30)),
+        format!("Environment=TOD_SCRATCH_EACH_MS={each}"),
+        "Environment=TOD_CLOCK_PASSES=1".to_owned(),
+        format!(
+            "ExecStopPost=/bin/sh -c 'echo \"${{SERVICE_RESULT}} ${{EXIT_CODE}} ${{EXIT_STATUS}}\" >> {}'",
+            ends.display()
+        ),
+    ];
+    if let Ok(more) = std::env::var("TOD_PLAIN_SETTINGS") {
+        settings.extend(more.split(';').map(str::to_owned));
+    }
+    settings
+}
+
+fn ends_read(ends: &Path) -> String {
+    let text = std::fs::read_to_string(ends).unwrap_or_default();
+    text.trim().replace('\n', " | ")
+}
+
+fn managed(label: &str, kept: Option<&Path>) {
+    if !manager() {
+        return;
+    }
+    let each = knob("TOD_PLAIN_EACH_MS", 0);
+    let gap = knob("TOD_PLAIN_GAP_MS", 400);
+    let times = knob("TOD_PLAIN_TIMES", 2);
+    let into = knob("TOD_PLAIN_INTO_MS", 1_500);
+    let act = std::env::var("TOD_PLAIN_ACT").unwrap_or_else(|_| "stop".to_owned());
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let ends = held.root().join("ends");
+    let settings = unit_settings(&ends, each);
+    println!("{label}: managed: the unit's settings: {settings:?}");
+    for time in 0..times {
+        let (lines, from) = (side.lines(), Instant::now());
+        let unit = Unit::service("plain", &settings, root, &side);
+        let came = comes_inside(Duration::from_secs(120), || {
+            side.lines() > lines && health_through(&side).is_ok()
+        });
+        let came_ms = from.elapsed().as_millis();
+        let pid = main_pid(&unit);
+        let core = core_line(pid);
+        let ahead = posts(&side, &format!("plain-unit-{time}-a"), 4, &mut fed);
+        let halt = AtomicBool::new(false);
+        let prefix = format!("plain-unit-{time}-f");
+        let (line, at, took, said, during, state, back, (taken, other)) =
+            std::thread::scope(|scope| {
+                let feeder = scope.spawn(|| feed(&side, &prefix, gap, &halt));
+                std::thread::sleep(Duration::from_millis(into));
+                let line = document_line(&side);
+                let (lines, at, from) = (side.lines(), now_ms(), Instant::now());
+                let during = scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1_000));
+                    (shown_line(&unit), health_of(root), document_line(&side))
+                });
+                let said = ctl(&[act.as_str(), &unit.name]);
+                let took = from.elapsed().as_millis();
+                let state = shown_line(&unit);
+                let back = (act == "restart").then(|| {
+                    let came = comes_inside(Duration::from_secs(120), || {
+                        side.lines() > lines && health_through(&side).is_ok()
+                    });
+                    let on = from.elapsed().as_millis();
+                    std::thread::sleep(Duration::from_millis(1_000));
+                    (came, on, shown_line(&unit))
+                });
+                halt.store(true, Ordering::SeqCst);
+                let fed = feeder.join().expect("the feeder ends");
+                let during = during.join().expect("the look ends");
+                (line, at, took, said, during, state, back, fed)
+            });
+        let count = taken.len();
+        fed.extend(taken);
+        std::thread::sleep(Duration::from_millis(500));
+        let last = (act == "restart").then(|| unit.stop());
+        std::thread::sleep(Duration::from_millis(300));
+        let (journal, notes) = (manager_said(&unit, at), passes_behind(&side, at));
+        drop(unit);
+        println!(
+            "{label}: managed: {act} {time}: each run's first call lasts {each} ms; healthy={came} \
+             {came_ms} ms behind the unit's start; pid {pid}, the limits file: {core}; four keys \
+             {ahead:?}; a post each {gap} ms beside it (202, other) ({count}, {other}); {into} ms on \
+             the document: {line}; systemctl {act} said {said:?} and took {took} ms; one second \
+             into it (the unit, the health file, the document): {during:?}; the unit behind it: \
+             {state}; for a restart (healthy, ms from the word, the unit one second on): {back:?}, \
+             and the stop behind it took {last:?} ms; what the manager gave its stop hook, one \
+             line an end: {}; the manager's lines from the word on (ms, line): {journal:?}; notes \
+             behind the word (ms on, note): {notes:?}",
+            ends_read(&ends)
+        );
+    }
+    let (process, came) = service(root, &side, None, &[]);
+    let rest = rested(&side, Duration::from_secs(600));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: managed: the last start, a child of the test with its calls not slowed, healthy \
+         {came} ms on; at rest {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn managed_core(label: &str) {
+    if !manager() {
+        return;
+    }
+    let forms = std::env::var("TOD_PLAIN_CORES").unwrap_or_else(|_| "0,infinity,unset".to_owned());
+    for form in forms.split(',') {
+        let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+        let (root, mut fed) = (case.root(), Vec::new());
+        let side = Side::new(held.root(), root);
+        let ends = held.root().join("ends");
+        let mut settings = unit_settings(&ends, 0);
+        settings.extend(["Restart=on-failure".to_owned(), "RestartSec=200ms".to_owned()]);
+        if form != "unset" {
+            settings.push(format!("LimitCORE={form}"));
+        }
+        let (lines, from) = (side.lines(), Instant::now());
+        let unit = Unit::service("core", &settings, root, &side);
+        let came = comes_inside(Duration::from_secs(120), || {
+            side.lines() > lines && health_through(&side).is_ok()
+        });
+        let came_ms = from.elapsed().as_millis();
+        let pid = main_pid(&unit);
+        let core = core_line(pid);
+        let first = posts(&side, &format!("plain-core-{form}-a"), 3, &mut fed);
+        let rest = rested(&side, Duration::from_secs(60));
+        let (lines, at, from) = (side.lines(), now_ms(), Instant::now());
+        let sent = support::signal(pid, ABRT);
+        let back = comes_inside(Duration::from_secs(60), || {
+            let now = main_pid(&unit);
+            now != 0 && now != pid && side.lines() > lines && health_through(&side).is_ok()
+        });
+        let on = from.elapsed().as_millis();
+        let (state, next) = (shown_line(&unit), main_pid(&unit));
+        std::thread::sleep(Duration::from_millis(2_000));
+        let list = format!("coredumpctl list {pid} --no-pager --no-legend 2>&1 | tail -1");
+        let stored = output_of(&list);
+        let second = posts(&side, &format!("plain-core-{form}-b"), 3, &mut fed);
+        let again = rested(&side, Duration::from_secs(60));
+        let took = unit.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        let journal = manager_said(&unit, at);
+        drop(unit);
+        println!(
+            "{label}: managed-core: LimitCORE {form}: healthy={came} {came_ms} ms behind the unit's \
+             start; pid {pid}, the limits file: {core}; three keys {first:?}; at rest {rest:?}; \
+             SIGABRT sent={sent}; the manager's restart healthy={back} {on} ms on, the unit then: \
+             {state}, pid {next}; coredumpctl for the first process: {stored:?}; three keys behind \
+             it {second:?}; at rest {again:?}; systemctl stop took {took} ms; what the manager \
+             gave its stop hook, one line an end: {}; the manager's lines from the signal on (ms, \
+             line): {journal:?}; rows of {} keys: {}",
+            ends_read(&ends),
+            fed.len(),
+            rows(root, &fed).line()
+        );
+        case.finish();
+        held.finish();
+    }
+}
+
+fn bare_fed(label: &str, kept: Option<&Path>) {
+    let times = knob("TOD_PLAIN_TIMES", 20);
+    let gap = knob("TOD_PLAIN_GAP_MS", 20);
+    let every = knob("TOD_PLAIN_EVERY_MS", 500);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let (shown, main) = (data(root), data(root).join("records/store.db"));
+    let say = "'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;'";
+    let halt = AtomicBool::new(false);
+    let (said, slowest, log, (taken, other)) = std::thread::scope(|scope| {
+        let feeder = scope.spawn(|| feed(&side, "plain-bare-f", gap, &halt));
+        let mut said = std::collections::BTreeMap::<String, u64>::new();
+        let (mut slowest, mut log) = (0, Vec::new());
+        for _ in 0..times {
+            std::thread::sleep(Duration::from_millis(every));
+            let ahead = std::fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
+            let from = Instant::now();
+            let out = output_of(&format!("sqlite3 {} {say}; echo exit=$?", main.display()));
+            slowest = slowest.max(from.elapsed().as_millis());
+            let behind = std::fs::metadata(format!("{}-wal", main.display())).map(|log| log.len());
+            log.push((ahead.unwrap_or(0), behind.unwrap_or(0)));
+            *said.entry(out.replace('\n', " ")).or_default() += 1;
+        }
+        halt.store(true, Ordering::SeqCst);
+        let fed = feeder.join().expect("the feeder ends");
+        (said, slowest, log, fed)
+    });
+    let count = taken.len();
+    fed.extend(taken);
+    let rest = rested(&side, Duration::from_secs(120));
+    let line = document_line(&side);
+    let ended_by = ended(process, support::SIGTERM);
+    let word = output_of(&format!(
+        "{} status {}; echo exit=$?",
+        env!("CARGO_BIN_EXE_tod"),
+        shown.display()
+    ));
+    println!(
+        "{label}: bare-fed: a service that runs, healthy {came} ms behind the start; a post each {gap} \
+         ms (202, other) ({count}, {other}); beside it {times} statements by the host's sqlite3 with \
+         no lease taken, one each {every} ms, what each said and how often: {said:?}; the slowest \
+         took {slowest} ms; the log's bytes (ahead, behind) of each: {log:?}; at rest {rest:?}; the \
+         document: {line}; {ended_by}; the status word on the stopped root: {:?}",
+        word.replace(&shown.display().to_string(), "<data>")
+    );
+    let (process, came) = service(root, &side, None, &[]);
+    let third = posts(&side, "plain-bare-c", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(120));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: bare-fed: the start behind it healthy {came} ms on; five keys {third:?}; at rest \
+         {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn held_ahead(label: &str, kept: Option<&Path>) {
+    let hold = knob("TOD_PLAIN_HOLD_S", 12);
+    let kind = std::env::var("TOD_PLAIN_HOLDER").unwrap_or_else(|_| "read".to_owned());
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let first = posts(&side, "plain-held-a", 20, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let shown = data(root);
+    let statement = if kind == "read" {
+        "BEGIN; SELECT count(*) FROM sqlite_master;"
+    } else {
+        "SELECT 1;"
+    };
+    let line = format!(
+        "(echo '{statement}'; sleep {hold}) | sqlite3 {}/spool/spool.db 2>&1",
+        shown.display()
+    );
+    let mut holder = Command::new("/bin/sh");
+    holder.arg("-c").arg(&line).stdin(Stdio::null());
+    holder.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (holder, from) = (holder.spawn().expect("the holder runs"), Instant::now());
+    std::thread::sleep(Duration::from_millis(700));
+    let second = posts(&side, "plain-held-b", 5, &mut fed);
+    let again = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    let binary = env!("CARGO_BIN_EXE_tod");
+    let by_word = |word: &str| {
+        let line = format!("{binary} {word} {}; echo exit=$?", shown.display());
+        output_of(&line).replace(&shown.display().to_string(), "<data>")
+    };
+    let (at, word, status) = (
+        from.elapsed().as_millis(),
+        by_word("replace-spool"),
+        by_word("status"),
+    );
+    let names = output_of(&format!("ls {}", shown.display())).replace('\n', " ");
+    let out = holder.wait_with_output().expect("the holder ends");
+    let held_for = from.elapsed().as_millis();
+    let out = String::from_utf8_lossy(&out.stdout).trim().replace('\n', " ");
+    let (later, then) = (by_word("replace-spool"), by_word("status"));
+    println!(
+        "{label}: held-ahead: a service that runs, healthy {came} ms behind the start; 20 keys {first:?}; \
+         at rest {rest:?}; the host's sqlite3 opens the spool's main file beside the service and \
+         holds it ({kind}: {statement}) for {hold} s; five keys beside the holder {second:?}; at \
+         rest {again:?}; {said}; {at} ms behind the holder's start the word: {word:?}; the status \
+         word: {status:?}; under data: {names}; the holder ended {held_for} ms behind its start \
+         and said {out:?}; the word then: {later:?}; the status word then: {then:?}"
+    );
+    let (process, came) = service(root, &side, None, &[]);
+    let third = posts(&side, "plain-held-c", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(60));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: held-ahead: the start behind it healthy {came} ms on; five keys {third:?}; at rest \
+         {rest:?}; {said}; rows of {} keys: {}",
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test() {
     let label = "plain";
@@ -706,6 +1021,10 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "works" => works(label, kept),
             "step-term" | "step-int" => step(label, row, kept),
             "lease" => lease(label),
+            "managed" => managed(label, kept),
+            "managed-core" => managed_core(label),
+            "bare-fed" => bare_fed(label, kept),
+            "held-ahead" => held_ahead(label, kept),
             other => panic!("no such row: {other}"),
         }
     }

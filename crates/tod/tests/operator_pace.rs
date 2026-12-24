@@ -15849,7 +15849,13 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     }
                     let by_host = std::env::var_os("TOD_TELL_WAY_ON_HOST").is_some();
                     let leased = std::env::var_os("TOD_TELL_WAY_ON_LEASE").is_some();
-                    let mended = if leased {
+                    let script = std::env::var("TOD_TELL_WAY_ON_SCRIPT").ok();
+                    let mended = if let Some(script) = &script {
+                        let shown = data(root).display().to_string();
+                        let line = format!("sh {script} walk-no {shown} {}", env!("CARGO_BIN_EXE_tod"));
+                        let said = said_by(&line).replace(&shown, "<data>");
+                        format!("the operator's script: {}", said.trim().replace('\n', "; "))
+                    } else if leased {
                         let line = format!(
                             "flock -n {} sh -c 'sqlite3 {} \"PRAGMA wal_checkpoint(TRUNCATE); PRAGMA \
                              integrity_check;\"; echo exit=$?; sleep 2'; echo flock=$?",
@@ -15884,7 +15890,9 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                          built read behind it: {behind:?}",
                         pair.frames, pair.commits
                     );
-                    let sound = if leased {
+                    let sound = if script.is_some() {
+                        mended.contains("walk=done")
+                    } else if leased {
                         mended.contains("0|0|0 ok exit=0 flock=0")
                     } else if by_host {
                         mended.contains("status=Some(0) 0|") && mended.ends_with("ok")
@@ -16494,7 +16502,12 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
                 after.len()
             );
         }
-        let aside = std::env::var_os("TOD_LIVES_WAY_ON").map(|_| {
+        let way_rows: Option<Vec<usize>> = std::env::var("TOD_LIVES_WAY_ON")
+            .ok()
+            .filter(|rows| rows != "1")
+            .map(|rows| rows.split(',').filter_map(|row| row.parse().ok()).collect());
+        let on_this_row = way_rows.as_ref().is_none_or(|rows| rows.contains(&nth));
+        let aside = std::env::var_os("TOD_LIVES_WAY_ON").filter(|_| on_this_row).map(|_| {
             let told = aside_and_back(root, held.root(), &nth.to_string());
             let again = host_checkpoint(&data(root).join("records/store.db"));
             let status = binary(root, &["status"]);
@@ -16503,6 +16516,34 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
         if let Some(aside) = &aside {
             println!(
                 "{label}: row {nth}: {what}: a copy aside, the way on and the copy back: {aside}"
+            );
+        }
+        if let Ok(script) = std::env::var("TOD_LIVES_SCRIPT") {
+            let bin = env!("CARGO_BIN_EXE_tod");
+            let ahead = sums_under(&data(root));
+            let walk = said_by(&format!("sh {script} walk-no {d} {bin}"));
+            let copy = walk.lines().rev().find_map(|line| line.split_once("aside="));
+            let copy = copy.map_or("", |(_, path)| path.trim()).to_owned();
+            let behind = sums_under(&data(root));
+            let moved: Vec<&String> = behind.iter().filter(|line| !ahead.contains(line)).collect();
+            let back = said_by(&format!("sh {script} back {d} {bin} {copy}"));
+            let stands = sums_under(&data(root));
+            let other: Vec<&String> = stands.iter().filter(|line| !ahead.contains(line)).collect();
+            let one = std::env::var("TOD_LIVES_SCRIPT_COPY").unwrap_or_else(|_| "copy-2".to_owned());
+            let lay = said_by(&format!("sh {script} lay {d} {bin} {h}/{one}"));
+            let said = |text: &str| text.trim().replace(&d, "<data>").replace('\n', "; ");
+            println!(
+                "{label}: row {nth}: {what}: the operator's script with the question answered no: {}; \
+                 files of the data directory that read otherwise behind it than ahead of the copy: \
+                 {moved:?}; the copy put back: {}; the data directory holds {} files ahead and {} \
+                 behind the copy put back, equal by names, sizes and sums: {}; those that read \
+                 otherwise: {other:?}; the line's own act with {one}: {}",
+                said(&walk),
+                said(&back),
+                ahead.len(),
+                stands.len(),
+                stands == ahead,
+                said(&lay)
             );
         }
         let Up {
@@ -16547,6 +16588,14 @@ fn a_main_file_laid_beside_another_lifes_log_is_read_by_each_candidate_and_then_
             "by SIGTERM".to_owned()
         };
         let named = last_life(root, &ids);
+        let by_life = std::env::var_os("TOD_LIVES_BY_LIFE").map(|_| {
+            let first = usize::try_from(knob("TOD_LIVES_BEFORE", 300)).unwrap_or(0);
+            let new = usize::try_from(knob("TOD_LIVES_THIRD", 1)).unwrap_or(0);
+            let (one, rest) = ids.split_at(first.min(ids.len()));
+            let (two, three) = rest.split_at(rest.len().saturating_sub(new));
+            [one, two, three].map(|keys| last_life(root, keys))
+        });
+        println!("{label}: row {nth}: {what}: the keys of each life behind the stop: {by_life:?}");
         let new = last_life(root, &next);
         let mut found = Vec::new();
         support::files_under(&data(root), &mut found);
