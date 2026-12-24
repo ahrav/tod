@@ -11713,4 +11713,51 @@ mod the_word_replace_spool_on_a_stopped_root {
         assert_eq!(support::listing(&data), before);
         case.finish();
     }
+
+    #[test]
+    fn a_spool_with_one_acknowledged_delivery_is_replaced() {
+        let case = Case::new("replace-one-used");
+        assert_eq!(start(&case), 0);
+        support::append(&case.layout(), &["a"]);
+        assert_eq!(start(&case), 0);
+        replaced(&case, (1_048_575, "open", BASE + 1), "-");
+        case.finish();
+    }
+
+    #[test]
+    fn the_lease_is_locked_at_the_exchange_and_closes_behind_the_retiring_and_the_root_s_open() {
+        let case = Case::new("replace-lease");
+        drained(&case);
+        let data = data(&case);
+        let (next, retired) = ("spool-next-1750000000002", "spool-retired-1750000000002");
+        let opened = support::service_root(&case, &StoreClock::at(START));
+        let now = Timestamp::from_millis(START + 2);
+        let mut seen = None;
+        let answer = replace(&data, opened, now, |first, second| {
+            tod_host_os::exchange::names(first, second)?;
+            let lease = stores::lock(&data).map(drop);
+            let mask = watch::MOVED_FROM | watch::MOVED_TO | watch::OPEN | watch::CLOSE_NOWRITE;
+            seen = Some((lease, watch::Queue::new(vec![data.clone()], mask)));
+            Ok(())
+        });
+        let (lease, mut queue) = seen.expect("one exchange");
+        let events = queue.drain();
+        let line = answer.expect("a replacement");
+        let end = format!(" retired={retired} found=-");
+        assert!(line.ends_with(&end), "{line}");
+        let held = Err(stores::Unlocked::Held);
+        assert_eq!(lease, held, "the lease at the exchange");
+        let event = |mask, name: &str| (data.clone(), mask | watch::IS_DIR, name.to_owned());
+        let ordered = [
+            event(watch::MOVED_FROM, next),
+            event(watch::MOVED_TO, retired),
+            event(watch::OPEN, ""),
+            event(watch::CLOSE_NOWRITE, ""),
+        ];
+        let what =
+            "the retiring, the root's open, and its close with the lease's as one equal event";
+        assert_eq!(events, ordered, "{what}");
+        drop(stores::lock(&data).expect("the lease ended with the word"));
+        case.finish();
+    }
 }

@@ -240,6 +240,19 @@ mod tests {
                     the spool";
         assert_eq!(refused(&root, &root), text, "a spool that another holds");
         drop(held);
+        let (spool, kept) = (root.join("spool"), next.join("kept"));
+        fs::write(&kept, "x").expect("a file of another opening");
+        let text = "no exchange; the replacement stands unused at spool-next-1 with the entries \
+                    kept,spool.db,spool.lock";
+        assert_eq!(refused(&root, &root), text, "an entry of another opening");
+        fs::remove_file(&kept).expect("the file is removed");
+        fs::remove_dir(&spool).expect("the spool is removed");
+        fs::write(&spool, "x").expect("a file under the spool's name");
+        let text = "no exchange; the replacement stands unused at spool-next-1: the spool did not lock: not a \
+                    directory";
+        assert_eq!(refused(&root, &root), text, "a spool that does not lock");
+        fs::remove_file(&spool).expect("the file is removed");
+        fs::create_dir(&spool).expect("the spool's directory again");
         fs::rename(&files[1], &files[2]).expect("a log in the lock file's place");
         let text = "no exchange; the replacement stands unused at spool-next-1 with the entries \
                     spool.db,spool.db-wal";
