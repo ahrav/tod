@@ -12,7 +12,7 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{status, wire};
+use tod::serve::{replace, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
@@ -79,6 +79,45 @@ fn main() -> ExitCode {
                 Err(_) => {
                     let _ = writeln!(err, "tod version: standard output failed");
                     Exit::Failed
+                }
+            }
+        }
+        Ok(Line::ReplaceSpool(root)) => {
+            let command = Command::Status { root };
+            let failed = |text: String| (Exit::Failed, text);
+            let answer = match leased(&command) {
+                Ok(Leased::Served(opened)) => {
+                    let now = tod_store_sqlite::system_clock();
+                    let exchange = tod_host_os::exchange::names;
+                    replace::replace(command.root(), opened, now, exchange).map_err(failed)
+                }
+                Ok(Leased::Stores(..)) => {
+                    let text = "the root is no data directory of a service";
+                    Err(failed(text.to_owned()))
+                }
+                Err(Unopened::Held) => {
+                    let text = "the root is not stopped: another process holds its lease";
+                    Err((Exit::Held, text.to_owned()))
+                }
+                Err(Unopened::Refused(refusal)) => {
+                    Err(failed(format!("the stores did not open: {refusal}")))
+                }
+                Err(Unopened::Failed(error)) => {
+                    let clause = error.map(|error| format!(": {}", cause(&error)));
+                    let clause = clause.unwrap_or_default();
+                    Err(failed(format!("the stores did not open{clause}")))
+                }
+            };
+            let written = answer.and_then(|line| {
+                let put = writeln!(out, "{line}").and_then(|()| out.flush());
+                put.map_err(|_| failed("standard output failed".to_owned()))
+            });
+            match written {
+                Ok(()) => Exit::Ran,
+                Err((exit, text)) => {
+                    let text = text.replace('\r', "\\r").replace('\n', "\\n");
+                    let _ = err.write_all(format!("tod replace-spool: {text}\n").as_bytes());
+                    exit
                 }
             }
         }
