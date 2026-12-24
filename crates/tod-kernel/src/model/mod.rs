@@ -8,6 +8,7 @@ use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
     Task, TaskState, TraceEntry, TraceId,
 };
+use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel, run_entry_id,
 };
@@ -17,7 +18,13 @@ use crate::gate::chain_reads;
 use crate::trace::{Written, kind_only, stored_hash};
 use crate::{ATTEMPTS, DenialKind, Kernel, KernelError, commit_error};
 
+mod provider;
+
 const NOTHING: Cost = Cost::from_billionths(0);
+
+/// `provider_call` checks `answer.output` against `MAX_ANSWER_LEN` before settlement.
+/// At the frame limit, postcard uses one tag byte and a three-byte length for `RunReply::Model`.
+pub(crate) const MAX_ANSWER_LEN: usize = MAX_FRAME_BODY_LEN - 4;
 
 /// An input commit adds at most six entries (`INPUT_ROOM`) to its admission: five absence checks and one put.
 const INPUT_ROOM: usize = 6;

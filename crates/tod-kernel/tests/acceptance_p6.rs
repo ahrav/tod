@@ -22,6 +22,8 @@ use tod_core::records::{
     SourceCursor, SourceId, Spend, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
     TaskState, Timestamp, TraceId, WaitState, WorkerId,
 };
+use tod_core::trace::TraceLabel;
+use tod_core::verbs::ProviderPolicy;
 use tod_core::verbs::{
     ChangeRequest, DueWait, EffectRequest, HealthState, IntakeHealth, IntakeOutcome, JobOutput,
     JobReport, LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy, Question, SettleOutcome,
@@ -496,7 +498,8 @@ const READ_ONLY: [&str; 6] = [
     "jobs",
     "job_log",
 ];
-const REFUSING: [(&str, KernelError); 1] = [("propose_change", OVERSIGHT)];
+const REFUSING: [(&str, KernelError); 2] =
+    [("propose_change", OVERSIGHT), ("provider_call", BUDGET)];
 
 struct Sweep<'w> {
     world: &'w World,
@@ -592,6 +595,29 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         rig.blobs.stored()[blobs..],
         [(world.home(), b"tod alert v1: budget".to_vec())],
         "a turn refused at the cap puts its alert's text and no other blob"
+    );
+    let provider = ProviderPolicy::new(policy.model.clone(), policy.instructions.clone(), 64);
+    let (stored, forwards) = (rig.blobs.stored(), rig.ports.model_access().forwards());
+    let outcome = sweep.run("provider_call", || {
+        kernel.provider_call(&lease, run, &provider, &[0xff; 100], no_limit)
+    });
+    assert_eq!(
+        outcome,
+        Err(BUDGET),
+        "the cap of one billionth has no room for the call's hold"
+    );
+    assert_eq!(
+        (
+            rig.ports.model_access().calls().len(),
+            rig.ports.model_access().forwards()
+        ),
+        (sends, forwards),
+        "a provider call refused at the cap sends nothing"
+    );
+    assert_eq!(
+        rig.blobs.stored(),
+        stored,
+        "the second denial of one scope version puts no blob"
     );
     let correlation = rig.correlation();
     let wait = wait_on(correlation, rig.at().as_millis() + 50_000);
@@ -867,13 +893,16 @@ const PUT_KINDS: [RecordKind; 5] = [
 /// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit, except the `TraceEntry` rows of `bind`
 /// and of `OUTCOME_VERBS`: a commit of `bind` holds exactly one `TraceEntry` where it puts a `Task` and none where
 /// it puts none, and a commit of an outcome verb holds at most two, and an `Operation` where it holds any.
-const VERB_PUTS: [(&str, RecordKind); 13] = [
+const VERB_PUTS: [(&str, RecordKind); 16] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
     ("model_call", RecordKind::Spend),
     ("model_call", RecordKind::TraceEntry),
     ("model_call", RecordKind::Note),
+    ("provider_call", RecordKind::Spend),
+    ("provider_call", RecordKind::TraceEntry),
+    ("provider_call", RecordKind::Note),
     ("run_tool", RecordKind::Note),
     ("ask_person", RecordKind::Note),
     ("bind", RecordKind::TraceEntry),
@@ -949,6 +978,7 @@ fn run_puts(verb: &str, kind: RecordKind) -> usize {
         ("model_call", RecordKind::Spend) => 2,
         ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
         ("model_call", RecordKind::TraceEntry) => 3,
+        ("provider_call", RecordKind::Spend | RecordKind::TraceEntry) => 2,
         _ => 0,
     }
 }
@@ -3280,6 +3310,7 @@ mod acceptance {
                 "settle_spend",
                 "begin_run",
                 "model_call",
+                "provider_call",
             ];
             for answer in &answers {
                 assert!(verbs.contains(&answer.verb), "{} is listed", answer.verb);
@@ -3387,6 +3418,7 @@ mod acceptance {
         #[test]
         fn a_funded_model_turn_puts_no_scope() {
             let world = World::funded("a_funded_model_turn_puts_no_scope");
+            let body: Vec<u8> = (0..100).map(|_| world.draw() as u8).collect();
             let (rig, kernel) = (&world.rig, world.kernel());
             let puts = Arc::new(Mutex::new(Vec::new()));
             let (kept, read) = (puts.clone(), world.commit_reader());
@@ -3398,6 +3430,8 @@ mod acceptance {
             let rules = InstructionVersion::new("rules-1").unwrap();
             let policy = ModelPolicy::new(model, rules, b"the host's rules".to_vec(), 8);
             let no_limit = Cost::from_billionths(u64::MAX);
+            let provider =
+                ProviderPolicy::new(policy.model.clone(), policy.instructions.clone(), 64);
             let mut sweep = Sweep {
                 world: &world,
                 answers: Vec::new(),
@@ -3428,6 +3462,29 @@ mod acceptance {
                     "{outcome:?}"
                 );
                 assert_eq!(rig.ports.model_access().calls().len(), sends + 1);
+                let prompts = || {
+                    let kinds = [TraceLabel::Input, TraceLabel::LateOutput].map(TraceLabel::kind);
+                    let entries = rig.trace_entries().into_iter();
+                    entries.filter(|entry| kinds.contains(&entry.kind)).count()
+                };
+                let (inputs, forwards) = (prompts(), rig.ports.model_access().forwards().len());
+                let outcome = sweep.run("provider_call", || {
+                    kernel.provider_call(&lease, run, &provider, &body, no_limit)
+                });
+                assert!(
+                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                    "{outcome:?}"
+                );
+                let logs = (
+                    rig.ports.model_access().calls().len(),
+                    rig.ports.model_access().forwards().len(),
+                );
+                assert_eq!(logs, (sends + 1, forwards + 1), "one forward and no call");
+                assert_eq!(
+                    prompts(),
+                    inputs,
+                    "a provider call adds no input and no late output"
+                );
                 assert_eq!(
                     world.facts(task),
                     facts,
@@ -3458,6 +3515,7 @@ mod acceptance {
             for answer in &sweep.answers {
                 let commits = match answer.verb {
                     "model_call" => 6,
+                    "provider_call" => 5,
                     _ => 1,
                 };
                 assert_eq!(answer.commits, commits, "{} commits", answer.verb);
@@ -3474,6 +3532,12 @@ mod acceptance {
                 puts_of(&puts, "model_call"),
                 [turn.clone(), turn].concat(),
                 "each turn commits six times: a Spend, three times a TraceEntry, a Spend, the release guard"
+            );
+            let call = [&spend, &entry, &entry, &spend, &guard].map(Clone::clone);
+            assert_eq!(
+                puts_of(&puts, "provider_call"),
+                [call.clone(), call].concat(),
+                "each provider call commits five times: a Spend, two TraceEntry, a Spend, the release guard"
             );
         }
 

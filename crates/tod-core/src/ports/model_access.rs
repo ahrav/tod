@@ -1,9 +1,10 @@
 //! `ModelAccess::submit` sends a request to a model under the correlation id of the wait that its answer
 //! settles; `Submitted` states its repeat rule. `quote` prices a request from its sizes, and `call` makes one
 //! provider attempt and returns the answer or a fault of seven classes.
+//! `forward` makes one provider attempt with a request body.
 //!
-//! `Ports::model_access` holds it, and `Kernel::model_call` is the one caller of `quote` and `call`; `submit`
-//! has no caller.
+//! `Ports::model_access` holds the `ModelAccess` adapter. `Kernel::model_call` uses `quote` and `call`;
+//! `Kernel::provider_call` uses `quote` and `forward`.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -25,6 +26,13 @@ pub struct ModelRequest<'a> {
     pub model: &'a ModelVersion,
     pub instructions: &'a InstructionVersion,
     /// Output limit in the adapter's unit.
+    pub max_output: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderRequest<'a> {
+    pub body: &'a [u8],
+    pub model: &'a ModelVersion,
     pub max_output: u32,
 }
 
@@ -72,13 +80,14 @@ pub enum ModelFault {
     /// The adapter lacks a valid answer, and the request may have reached the provider.
     Unknown,
     /// The provider or the adapter rejects the request permanently, a permanent local rejection among them. A
-    /// call under a spent correlation id also yields `Invalid`.
+    /// `call` or `forward` under a spent correlation id also yields `Invalid`.
     Invalid,
     /// Authentication, permission or billing refused the caller.
     Unauthorized,
 }
 
-/// `BackOff`, `Compact` and `Retry` permit a new `call` with a fresh correlation id and reservation.
+/// `BackOff`, `Compact` and `Retry` permit a new `call` or `forward` with a fresh correlation id and
+/// reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ModelRecovery {
     BackOff,
@@ -195,8 +204,8 @@ pub trait ModelAccess: Send + Sync {
     ///    treats every later byte as data. A breakpoint is an end offset: the prefix it ends is
     ///    `prompt[..offset]`. With no breakpoint, or with an offset below the one before it or past
     ///    `prompt.len()`, no byte has the instruction role, and the adapter serves the whole prompt as data.
-    /// 3. `correlation` pairs one reservation with one attempt. Its reach is one adapter value and `call`
-    ///    alone: `submit` keeps ids of its own, and another adapter value keeps another history. Every later
+    /// 3. `correlation` pairs one reservation with one attempt. Each adapter value tracks spent ids in one set
+    ///    that `call` and `forward` share, and `submit` tracks ids of its own. Every later
     ///    `call` under a spent id on that value, overlapping the first or after it, sends nothing and returns
     ///    `Invalid` at once, waiting for no other call.
     /// 4. `call` delivers the outcome through its return value alone. A fault's detail is for the adapter's
@@ -205,6 +214,19 @@ pub trait ModelAccess: Send + Sync {
         &self,
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError>;
+
+    /// 1. The first `forward` under a correlation id makes one synchronous attempt. It returns an answer or a
+    ///    fault in one of the seven `ModelFault` classes, under the classification and charging rules of `call`.
+    ///    An answer costs at most `quote(model, body.len(), max_output)`.
+    /// 3. `call` and `forward` spend correlation ids in one set, so one reservation pairs with one attempt of
+    ///    either. A `forward` or a `call` under a spent id, overlapping the first or after it, sends nothing
+    ///    and answers `Invalid` at once. `submit` keeps ids of its own.
+    /// 4. `ModelAnswer::output` contains the provider's answer body as the adapter received it.
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &ProviderRequest<'_>,
     ) -> Result<ModelAnswer, ModelError>;
 }
 
@@ -216,6 +238,15 @@ pub struct Sent {
     pub breakpoints: Vec<u64>,
     pub model: ModelVersion,
     pub instructions: InstructionVersion,
+    pub max_output: u32,
+}
+
+/// A `forward` that `InMemoryModelAccess` sent, with its request's fields at send time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forwarded {
+    pub correlation: CorrelationId,
+    pub body: Vec<u8>,
+    pub model: ModelVersion,
     pub max_output: u32,
 }
 
@@ -242,6 +273,11 @@ pub struct AnswerShape {
 /// `fail_next`, `shape_next` and `call`, and what the hook arms waits for the next sent call. A fresh `call`
 /// from inside the hook is sent as any other call is: it logs itself after the outer call and runs the hook
 /// again, so a hook that makes one ends its own nesting.
+///
+/// `forward` and `call` share a spent-id set and consume controls in the same order. `forwards` returns the
+/// log of sent forwards. `forward` uses `body` as the prompt.
+/// For each field a pending `AnswerShape` supplies, `stop` sets `answer.stop`, `served_by` sets `answer.model`,
+/// and `cached` sets `answer.usage.cached` to `min(cached, answer.usage.input)`.
 pub struct InMemoryModelAccess {
     seed: u64,
     state: Mutex<State>,
@@ -252,6 +288,7 @@ struct State {
     accepted: BTreeSet<CorrelationId>,
     spent: BTreeSet<CorrelationId>,
     calls: Vec<Sent>,
+    forwards: Vec<Forwarded>,
     scripted: Option<ModelError>,
     shape: Option<AnswerShape>,
     hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -295,7 +332,8 @@ impl InMemoryModelAccess {
         self.lock().scripted = Some(error);
     }
 
-    /// The next answer of a sent call takes `shape`; a second `shape_next` replaces the pending shape.
+    /// The next answer of a sent `call` or `forward` takes `shape`; a second `shape_next` replaces the pending
+    /// shape.
     pub fn shape_next(&self, shape: AnswerShape) {
         self.lock().shape = Some(shape);
     }
@@ -312,11 +350,17 @@ impl InMemoryModelAccess {
         self.lock().calls.clone()
     }
 
+    /// `forwards` returns an owned snapshot of the log of sent forwards.
+    #[must_use]
+    pub fn forwards(&self) -> Vec<Forwarded> {
+        self.lock().forwards.clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn answer(&self, request: &ModelRequest<'_>) -> ModelAnswer {
+    fn answer(&self, model: &ModelVersion, prompt: &[u8], max_output: u32) -> ModelAnswer {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[Self::ENCODING_VERSION]);
         let mut field = |bytes: &[u8]| {
@@ -324,27 +368,69 @@ impl InMemoryModelAccess {
             hasher.update(bytes);
         };
         field(&self.seed.to_le_bytes());
-        field(request.model.as_str().as_bytes());
-        field(request.prompt);
+        field(model.as_str().as_bytes());
+        field(prompt);
         let digest = hasher.finalize();
-        let output =
-            digest.as_bytes()[..request.max_output.min(Self::DIGEST_LEN) as usize].to_vec();
+        let output = digest.as_bytes()[..max_output.min(Self::DIGEST_LEN) as usize].to_vec();
         let usage = Usage {
-            input: request.prompt.len() as u64,
+            input: prompt.len() as u64,
             cached: 0,
             output: output.len() as u64,
         };
         ModelAnswer {
             output,
-            model: request.model.clone(),
+            model: model.clone(),
             usage,
             cost: Self::price(usage.input, usage.output),
-            stop: if request.max_output < Self::DIGEST_LEN {
+            stop: if max_output < Self::DIGEST_LEN {
                 StopReason::OutputLimit
             } else {
                 StopReason::End
             },
         }
+    }
+
+    /// `call` and `forward` send through `attempt`, so an id in `State::spent` is spent for both.
+    fn attempt(
+        &self,
+        correlation: CorrelationId,
+        model: &ModelVersion,
+        prompt: &[u8],
+        max_output: u32,
+        log: impl FnOnce(&mut State),
+    ) -> Result<ModelAnswer, ModelError> {
+        let (scripted, shape, hook) = {
+            let mut state = self.lock();
+            if !state.spent.insert(correlation) {
+                return Err(ModelError::new(
+                    ModelFault::Invalid,
+                    "the correlation id is spent",
+                ));
+            }
+            log(&mut state);
+            let scripted = state.scripted.take();
+            let shape = if scripted.is_none() {
+                state.shape.take()
+            } else {
+                None
+            };
+            (scripted, shape, state.hook.clone())
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(error) = scripted {
+            return Err(error);
+        }
+        let mut answer = self.answer(model, prompt, max_output);
+        if let Some(shape) = shape {
+            answer.stop = shape.stop.unwrap_or(answer.stop);
+            answer.model = shape.served_by.unwrap_or(answer.model);
+            if let Some(cached) = shape.cached {
+                answer.usage.cached = cached.min(answer.usage.input);
+            }
+        }
+        Ok(answer)
     }
 
     const fn price(input: u64, output: u64) -> Cost {
@@ -374,22 +460,15 @@ impl ModelAccess for InMemoryModelAccess {
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
-        let (scripted, shape, hook) = {
-            let mut state = self.lock();
-            if !state.spent.insert(correlation) {
-                return Err(ModelError::new(
-                    ModelFault::Invalid,
-                    "the correlation id is spent",
-                ));
-            }
-            // Each field is named, so a field added to `ModelRequest` fails the build here.
-            let ModelRequest {
-                prompt,
-                breakpoints,
-                model,
-                instructions,
-                max_output,
-            } = *request;
+        // Each field is named, so a field added to `ModelRequest` fails the build here.
+        let ModelRequest {
+            prompt,
+            breakpoints,
+            model,
+            instructions,
+            max_output,
+        } = *request;
+        self.attempt(correlation, model, prompt, max_output, |state| {
             state.calls.push(Sent {
                 correlation,
                 prompt: prompt.to_vec(),
@@ -398,29 +477,27 @@ impl ModelAccess for InMemoryModelAccess {
                 instructions: instructions.clone(),
                 max_output,
             });
-            let scripted = state.scripted.take();
-            let shape = if scripted.is_none() {
-                state.shape.take()
-            } else {
-                None
-            };
-            (scripted, shape, state.hook.clone())
-        };
-        if let Some(hook) = hook {
-            hook();
-        }
-        if let Some(error) = scripted {
-            return Err(error);
-        }
-        let mut answer = self.answer(request);
-        if let Some(shape) = shape {
-            answer.stop = shape.stop.unwrap_or(answer.stop);
-            answer.model = shape.served_by.unwrap_or(answer.model);
-            if let Some(cached) = shape.cached {
-                answer.usage.cached = cached.min(answer.usage.input);
-            }
-        }
-        Ok(answer)
+        })
+    }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let ProviderRequest {
+            body,
+            model,
+            max_output,
+        } = *request;
+        self.attempt(correlation, model, body, max_output, |state| {
+            state.forwards.push(Forwarded {
+                correlation,
+                body: body.to_vec(),
+                model: model.clone(),
+                max_output,
+            });
+        })
     }
 }
 
@@ -559,6 +636,71 @@ pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, 
     }
 }
 
+pub fn conformance_forward(
+    model: &dyn ModelAccess,
+    requests: [&ProviderRequest<'_>; 2],
+    call: &ModelRequest<'_>,
+    run: u64,
+) {
+    assert_ne!(
+        requests[0].body, requests[1].body,
+        "the caller passes two distinct bodies"
+    );
+    let [first, second, called, submitted] = [0x8200, 0x8201, 0x8202, 0x8203].map(|draw| {
+        CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
+            .expect("time 0 lies inside the id range")
+    });
+    let quote = |request: &ProviderRequest<'_>| {
+        model.quote(request.model, request.body.len() as u64, request.max_output)
+    };
+    let quotes = requests.map(quote);
+    let quotes_stand = || {
+        let rule = "rule 1: quotes of one model, body length and output limit are equal";
+        assert_eq!(requests.map(quote), quotes, "{rule}");
+    };
+    let fresh = |id, at: usize, rule: &str| {
+        let answer = model.forward(id, requests[at]).unwrap_or_else(|error| {
+            panic!("{rule}: a forward under a fresh correlation id answers: {error:?}")
+        });
+        assert!(
+            answer.cost <= quotes[at],
+            "rule 2: an answer costs at most its body's quote"
+        );
+    };
+    let invalid = |refused: Result<ModelAnswer, ModelError>, rule: &str| {
+        assert_eq!(
+            refused.err().map(|error| error.fault()),
+            Some(ModelFault::Invalid),
+            "{rule}: a spent correlation id answers Invalid"
+        );
+    };
+    quotes_stand();
+    fresh(second, 1, "rule 2");
+    fresh(first, 0, "rule 2");
+    for at in [0, 1] {
+        invalid(model.forward(first, requests[at]), "rule 3");
+        invalid(model.forward(second, requests[at]), "rule 3");
+    }
+    invalid(model.call(first, call), "rule 4, a call behind a forward");
+    assert!(
+        model.call(called, call).is_ok(),
+        "rule 4: a call under a fresh correlation id answers"
+    );
+    invalid(
+        model.forward(called, requests[0]),
+        "rule 4, a forward behind a call",
+    );
+    for id in [first, called, submitted] {
+        assert_eq!(
+            model.submit(id, requests[0].body),
+            Ok(Submitted::New),
+            "rule 5: submit keeps correlation ids of its own"
+        );
+    }
+    fresh(submitted, 0, "rule 5");
+    quotes_stand();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -566,6 +708,7 @@ mod tests {
         ModelRecovery, ModelRequest, Sent, StopReason, Submitted, Usage, conformance,
         conformance_calls, conformance_offsets,
     };
+    use super::{Forwarded, ProviderRequest, conformance_forward};
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{CorrelationId, Cost, InstructionVersion, ModelVersion, Timestamp};
     use std::collections::BTreeSet;
@@ -1100,6 +1243,7 @@ mod tests {
         RefusesPast,
         RefusesRepeated,
         RefusesEmptyPrefix,
+        ForwardApart,
     }
 
     struct Flawed {
@@ -1152,6 +1296,7 @@ mod tests {
                 | Flaw::RefusesFalling
                 | Flaw::RefusesPast
                 | Flaw::RefusesRepeated
+                | Flaw::ForwardApart
                 | Flaw::RefusesEmptyPrefix => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::LowestIdSpent => ids.first().is_some_and(|low| correlation >= *low),
@@ -1204,6 +1349,35 @@ mod tests {
                 _ => false,
             };
             if above {
+                answer.cost = Cost::from_billionths(answer.cost.billionths() + 1);
+            }
+            Ok(answer)
+        }
+
+        fn forward(
+            &self,
+            correlation: CorrelationId,
+            request: &ProviderRequest<'_>,
+        ) -> Result<ModelAnswer, ModelError> {
+            let id = if self.flaw == Flaw::ForwardApart {
+                let draw = u128::from_be_bytes(correlation.to_bytes());
+                CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
+            } else {
+                correlation
+            };
+            let mut seen = self.seen.lock().unwrap();
+            let ids = &mut seen.0;
+            let spent = if self.flaw == Flaw::ForgetsAfterInvalid {
+                ids.remove(&id)
+            } else {
+                ids.contains(&id)
+            };
+            if spent {
+                return Err(ModelError::new(ModelFault::Invalid, "spent"));
+            }
+            ids.insert(id);
+            let mut answer = InMemoryModelAccess::default().forward(correlation, request)?;
+            if self.flaw == Flaw::FirstCostAboveQuote {
                 answer.cost = Cost::from_billionths(answer.cost.billionths() + 1);
             }
             Ok(answer)
@@ -1411,5 +1585,155 @@ mod tests {
         .expect_err("the suite fails a repeat answered New");
         let message = failure.downcast_ref::<String>().unwrap();
         assert!(message.contains("Duplicate"), "{message}");
+    }
+
+    fn no_text() -> Vec<u8> {
+        // The leading `0xff` makes the byte sequence invalid UTF-8.
+        (0..100_u8).map(|at| 0xff - at).collect()
+    }
+
+    #[test]
+    fn a_forward_answers_within_its_quote_and_is_logged_as_handed() {
+        let (body, model) = (no_text(), ModelVersion::new("model-1").unwrap());
+        let [one, two, three] =
+            [1, 2, 3].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let request = ProviderRequest {
+            body: &body,
+            model: &model,
+            max_output: 64,
+        };
+        let short = ProviderRequest {
+            max_output: 8,
+            ..request
+        };
+        let stand_in = InMemoryModelAccess::new(0);
+        let quoted = [64, 8].map(|limit| stand_in.quote(&model, 100, limit).billionths());
+        assert_eq!(quoted, [356_000, 132_000]);
+        let answer = stand_in.forward(one, &request).unwrap();
+        assert_eq!(
+            (answer.output.len(), answer.stop, answer.cost.billionths()),
+            (32, StopReason::End, 228_000)
+        );
+        let cut = stand_in.forward(two, &short).unwrap();
+        assert_eq!(
+            (cut.output.len(), cut.stop, cut.cost.billionths()),
+            (8, StopReason::OutputLimit, 132_000),
+            "an answer cut at the output limit costs its quote"
+        );
+        let scripted = ModelError::new(ModelFault::Overloaded, "a placed fault");
+        stand_in.fail_next(scripted.clone());
+        assert_eq!(stand_in.forward(three, &request), Err(scripted));
+        let sent = |correlation, max_output| Forwarded {
+            correlation,
+            body: body.clone(),
+            model: model.clone(),
+            max_output,
+        };
+        assert_eq!(
+            stand_in.forwards(),
+            [sent(one, 64), sent(two, 8), sent(three, 64)],
+            "the log holds the body, the model and the limit of each sent forward"
+        );
+        assert!(stand_in.calls().is_empty(), "a forward is no call");
+    }
+
+    #[test]
+    fn call_and_forward_spend_ids_in_one_set_and_submit_in_another() {
+        let (body, model) = (no_text(), ModelVersion::new("model-1").unwrap());
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ProviderRequest {
+            body: &body,
+            model: &model,
+            max_output: 64,
+        };
+        let other = ProviderRequest {
+            body: &body[..99],
+            ..request
+        };
+        let call = ModelRequest {
+            prompt: b"request",
+            breakpoints: &[],
+            model: &model,
+            instructions: &instructions,
+            max_output: 64,
+        };
+        let [forwarded, called, submitted] =
+            [1, 2, 3].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let stand_in = InMemoryModelAccess::default();
+        let sent = || (stand_in.forwards().len(), stand_in.calls().len());
+        let class = |refused: Result<ModelAnswer, ModelError>| refused.unwrap_err().fault();
+        assert!(stand_in.forward(forwarded, &request).is_ok());
+        for repeat in [&request, &other] {
+            let refused = stand_in.forward(forwarded, repeat);
+            assert_eq!(class(refused), ModelFault::Invalid);
+            assert_eq!(sent(), (1, 0), "a repeated forward is not sent");
+        }
+        assert_eq!(class(stand_in.call(forwarded, &call)), ModelFault::Invalid);
+        assert_eq!(sent(), (1, 0), "a call behind a forward is not sent");
+        assert!(stand_in.call(called, &call).is_ok());
+        assert_eq!(
+            class(stand_in.forward(called, &request)),
+            ModelFault::Invalid
+        );
+        assert_eq!(sent(), (1, 1), "a forward behind a call is not sent");
+        for spent in [forwarded, called] {
+            assert_eq!(stand_in.submit(spent, &body), Ok(Submitted::New));
+        }
+        assert_eq!(
+            stand_in.submit(forwarded, &body),
+            Ok(Submitted::Duplicate),
+            "submit keeps a history of its own"
+        );
+        assert_eq!(stand_in.submit(submitted, &body), Ok(Submitted::New));
+        assert!(stand_in.forward(submitted, &request).is_ok());
+        assert_eq!(sent(), (2, 1), "a submitted id is fresh for a forward");
+    }
+
+    #[test]
+    fn the_forward_suite_fails_each_flawed_adapter() {
+        let (body, model) = (no_text(), ModelVersion::new("model-1").unwrap());
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let first = ProviderRequest {
+            body: &body,
+            model: &model,
+            max_output: 8,
+        };
+        let second = ProviderRequest {
+            body: &body[..99],
+            ..first
+        };
+        let call = ModelRequest {
+            prompt: b"request",
+            breakpoints: &[],
+            model: &model,
+            instructions: &instructions,
+            max_output: 8,
+        };
+        let suite = |flaw, requests| {
+            let adapter = Flawed {
+                flaw,
+                seen: Mutex::default(),
+                quotes: AtomicU64::new(0),
+            };
+            catch_unwind(AssertUnwindSafe(|| {
+                conformance_forward(&adapter, requests, &call, 1);
+            }))
+            .map_err(|payload| match payload.downcast::<String>() {
+                Ok(message) => *message,
+                Err(payload) => (*payload.downcast::<&str>().unwrap()).to_owned(),
+            })
+        };
+        assert_eq!(suite(Flaw::Sound, [&first, &second]), Ok(()));
+        for (flaw, rule) in [
+            (Flaw::FirstCostAboveQuote, "rule 2"),
+            (Flaw::ForgetsAfterInvalid, "rule 3"),
+            (Flaw::ForwardApart, "rule 4"),
+            (Flaw::SharedHistory, "rule 5"),
+        ] {
+            let message = suite(flaw, [&first, &second]).unwrap_err();
+            assert!(message.contains(rule), "{flaw:?}: {message}");
+        }
+        let message = suite(Flaw::Sound, [&first, &first]).unwrap_err();
+        assert!(message.contains("two distinct bodies"), "{message}");
     }
 }

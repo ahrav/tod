@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::entropy::Entropy;
+use tod_core::ports::model_access::ProviderRequest;
 use tod_core::ports::model_access::{
     ModelAccess, ModelAnswer, ModelError, ModelRequest, Submitted,
 };
@@ -120,6 +121,7 @@ pub struct Quotes {
     invoked: Mutex<usize>,
     answer: Mutex<Option<ModelAnswer>>,
     next_cost: Mutex<Option<Cost>>,
+    next_len: Mutex<Option<usize>>,
 }
 
 impl Quotes {
@@ -131,6 +133,7 @@ impl Quotes {
             invoked: Mutex::new(0),
             answer: Mutex::default(),
             next_cost: Mutex::default(),
+            next_len: Mutex::default(),
         })
     }
 
@@ -138,7 +141,7 @@ impl Quotes {
         locked(&self.seen).clone()
     }
 
-    /// The count of `call` invocations that reached this wrapper.
+    /// The count of `call` and `forward` invocations that reached this wrapper.
     pub fn invoked(&self) -> usize {
         *locked(&self.invoked)
     }
@@ -149,6 +152,10 @@ impl Quotes {
 
     pub fn price_next_answer(&self, cost: Cost) {
         *locked(&self.next_cost) = Some(cost);
+    }
+
+    pub fn pad_next_forward(&self, len: usize) {
+        *locked(&self.next_len) = Some(len);
     }
 }
 
@@ -176,6 +183,22 @@ impl ModelAccess for Quotes {
             }
             answer
         });
+        *locked(&self.answer) = result.as_ref().ok().cloned();
+        result
+    }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        *locked(&self.invoked) += 1;
+        let mut result = self.inner.forward(correlation, request);
+        if let Ok(answer) = &mut result
+            && let Some(len) = locked(&self.next_len).take()
+        {
+            answer.output.resize(len, 0x2a);
+        }
         *locked(&self.answer) = result.as_ref().ok().cloned();
         result
     }
