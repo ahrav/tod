@@ -3017,6 +3017,49 @@ mod tests {
         }
 
         #[test]
+        fn pass_fence_judges_the_held_row_s_whole_change_from_its_earlier_state() {
+            use tod_core::records::TaskState::{Running, Waiting};
+
+            use super::super::pass_fence;
+            let lease = (task(), FencingToken::INITIAL);
+            let mut plain = Task::new(task(), Serves::Goal, scope(), home(), START);
+            plain.state = Running;
+            let later = |edit: fn(&mut Task)| {
+                let mut row = plain.clone();
+                edit(&mut row);
+                row
+            };
+            let theirs = |edit: fn(&mut Task)| {
+                let mut row = later(edit);
+                row.id = TaskId::mint(START, 30).expect("a time inside the id range");
+                vec![Record::Task(plain.clone()), Record::Task(row)]
+            };
+            let at = |held: &Task| vec![Record::Task(held.clone())];
+            let open = |held: &Task| [at(held), vec![Record::Wait(wait(WaitState::Open))]].concat();
+            let judge = |from: Vec<Record>, to: Vec<Record>| {
+                let tally = pass_fence(Some(lease), &[], &snapshot(from), &snapshot(to));
+                (concerns(&tally), tally.premise_count("pass_fence"))
+            };
+            let owed = (vec![("fence.owed", Concern::Key(Key::Task(task())))], 1);
+            let passes = (vec![], 1);
+
+            let woken = later(|row| row.woken = true);
+            assert_eq!(judge(at(&plain), at(&woken)), passes, "a wake");
+            assert_eq!(judge(at(&woken), at(&plain)), owed, "a wake cleared");
+            let wide = later(|row| (row.woken, row.lease_expires_at) = (true, Some(START)));
+            assert_eq!(judge(at(&plain), at(&wide)), owed, "a wake and an expiry");
+            let both = later(|row| (row.woken, row.read_private) = (true, true));
+            assert_eq!(judge(at(&plain), at(&both)), owed, "a wake and a fact");
+            let parked = later(|row| row.state = Waiting);
+            assert_eq!(judge(at(&plain), at(&parked)), owed, "a park");
+            let expiry: fn(&mut Task) = |row| row.lease_expires_at = Some(START);
+            let beside = judge(open(&plain), open(&later(expiry)));
+            assert_eq!(beside, owed, "an expiry beside an open wait");
+            let elsewhere = judge(theirs(|_| ()), theirs(expiry));
+            assert_eq!(elsewhere, passes, "another task's row");
+        }
+
+        #[test]
         fn finished_fails_a_finishing_commit_whose_window_never_passed() {
             use super::super::finished;
             use crate::ports::Window;

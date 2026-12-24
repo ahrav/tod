@@ -1381,3 +1381,78 @@ fn a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_pla
         assert_eq!(judged, premises, "{row:?}");
     }
 }
+
+#[test]
+fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_guard() {
+    use Act::{Read, RenewedOutside, SecondGuard};
+    #[derive(Debug, Clone, Copy)]
+    enum Act {
+        Read,
+        RenewedOutside,
+        SecondGuard,
+    }
+    let rows = [
+        (
+            Read,
+            None,
+            1,
+            "red where the kernel's read puts more than the fact it owes",
+        ),
+        (
+            RenewedOutside,
+            None,
+            0,
+            "red where a renewal is read as a grant",
+        ),
+        (
+            SecondGuard,
+            Some("fence.other"),
+            1,
+            "red where the rule is handed the first guard alone",
+        ),
+    ];
+    for row @ (act, rule, premises, _) in rows {
+        let report = judged(move |stage| {
+            let lease = stage.claimed();
+            let mut task = stage.run.world.task(lease.task).expect("the held task");
+            match act {
+                Read => {
+                    let scope = stage.run.world.read(&Key::Scope(task.scope));
+                    let Some(Record::Scope(scope)) = scope else {
+                        panic!("the task's scope: {scope:?}");
+                    };
+                    let above = Key::Scope(scope.parent.expect("a scope above the task's"));
+                    stage.pass(None, &[], |kernel| {
+                        kernel.read(lease.task, &above).expect("a read");
+                    });
+                    let read = stage.run.world.task(lease.task).expect("the held task");
+                    assert!(read.read_private && !task.read_private, "{read:?}");
+                }
+                RenewedOutside => {
+                    let next = stage.kernel.claim(lease.task).expect("a second claim");
+                    stage.renew(&next);
+                    stage.renew(&next);
+                }
+                SecondGuard => {
+                    stage.ctx.world().push(0, arrival("k1"));
+                    let bound = stage.kernel.bind(stage.take_in()).expect("a bind");
+                    let other = bound.expect("a new task");
+                    let theirs = stage.run.world.task(other).expect("the second task");
+                    let held = stage.ctx.world().stored(&Key::Task(task.id));
+                    let version = held.expect("the held row").version();
+                    task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
+                    let put = Transaction::new()
+                        .fence(lease.task, lease.token)
+                        .fence(other, theirs.fencing_token)
+                        .put(Record::Task(task), Expect::Version(version));
+                    stage.pass(None, &[], |_| {
+                        stage.ctx.store().commit(put).expect("the commit applies");
+                    });
+                }
+            }
+        });
+        ends(&report, &row, rule, &[]);
+        let judged = report.premises.get("pass_fence").copied().unwrap_or(0);
+        assert_eq!(judged, premises, "{row:?}");
+    }
+}
