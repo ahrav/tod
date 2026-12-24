@@ -39,9 +39,10 @@ The forms are those of the engine's document, https://www.sqlite.org/fileformat2
 
 - **Ahead of any row** the main file's header holds a page size of 4,096 bytes, the text encoding 1 (UTF-8, bytes 56 to
   59), the layout number 4 (the user version, bytes 60 to 63), which is the adapter's `LAYOUT`, and the record store's
-  application id (bytes 68 to 71), which the store's own open compares as well. At that layout the table
-  is a rowid table whose rows open with `kind`, `key` and `version`. A constant assertion ties the read to the number 4, so
-  a later layout step does not compile until this read is looked at again.
+  application id (bytes 68 to 71), which the store's own open compares as well. Issue 493 lists the first three. By a ruling
+  of the lead of 24 December its list is read with the application id as a fourth value, which can add silence alone. At
+  that layout the table is a rowid table whose rows open with `kind`, `key` and `version`. A constant assertion ties the
+  read to the number 4, so a later layout step does not compile until this read is looked at again.
 - **A leaf reads** where it is a table leaf (type byte 13) and each cell's pointer and its two varints, the payload's size
   and the rowid, lie inside the page.
 - **A row of the table** is a cell of a leaf that reads whose record opens with an integer (serial types 1 to 6, 8 and 9),
@@ -124,21 +125,27 @@ log that names the row's leaf. The landed case `health_tells_a_checked_quiet_sou
 Each is silence, and the store's own open judges the pair as before.
 
 - **At the header:** another page size, another text encoding, another layout number, another application id. The layout
-  number is the main file's, so a
-  store that a pending layout step has yet to reach is passed. A compartment's file and the spool's hold the layout number
-  1 and no table `record`, so they stay under the three reads.
+  number is the main file's, so a store that a pending layout step has yet to reach is passed. A compartment's file and
+  the spool's hold the layout number 1 and no table `record`, so they stay under the three reads.
 - **No root:** page 1 is no table leaf, does not read, or holds no row of the table `record`.
 - **An unread row of the main file:** the first arm passes it by, and the second arm is silent.
 - **A leaf image of the log that does not read** holds no row.
 - **A read error** ends the read. A case of this form cannot lay one.
 - **A pair past the read's budget.** The read counts bytes as it goes: a fixed size and the key for each cell of a leaf that
   it decodes, a page for each main-file page that a row's lookup loads, and one for each cell of a leaf that a lookup
-  searches. Past 256 MiB of them (`BUDGET`) the whole read is silent, and no count taken so far makes a word. The budget
-  bounds the counted bytes of both arms together and not the memory of the process. It is there for a log or a main file
-  that no store wrote: the cells of a built page can share their bytes, and the frames' checksum has no key. By estimate
-  and not measured, each leaf page of a store's own log counts for 16 to 32 KiB, so the budget holds 8,000 to 16,000 of
-  them, where a pass runs at 1,000 frames. The log's other pages count for nothing. A laying whose log holds more than
-  the budget passes this read.
+  searches. Past 64 MiB of them (`BUDGET`) the whole read is silent, and no count taken so far makes a word. A laying whose
+  pair takes more passes this read. The budget is there for a log or a main file that no store wrote: the cells of a built
+  page can share their bytes, and the frames' checksum has no key. The figure is an estimate and no row, by a ruling of the
+  lead of 24 December, and it moves on an outside row alone. Its grounds:
+  - the read runs at every start, ahead of the first open of the store;
+  - the landed start peaks at 10 to 16 MB, by an outside measurement;
+  - a start that dies for memory is a refusal of a sound root with no word, and it costs more than the miss of a rare
+    laying;
+  - by estimate and not measured, each leaf page of a store's own log counts for 16 to 32 KiB, and the log's other pages
+    count for nothing. So a log of one pass, 1,000 frames, counts for 16 to 32 MiB, and the budget holds 2,000 to 4,000
+    leaf pages.
+
+  "What the read holds and costs" under "Limits" sets the count against the memory.
 - **A log with no valid commit frame** holds no row for either arm. No plant can turn a row of it, so it has no case.
 
 A child pointer to a page past the main file's end leaves the row unread. In a laying with one row ahead that has no case:
@@ -280,9 +287,16 @@ R1 to R8, J1 and the cases named below stand in `crates/tod-store-sqlite/src/tes
   well, for its newer layout, so the operator reads another line and not another end.
 - **The ground of both arms** holds while a store has one writing connection and a root one owning process, which the first
   deployment's conditions state.
-- **What the read holds and costs.** It holds the rows of the log's leaves in memory with their keys, and the pages
-  from the root to one leaf. By estimate and not measured, that is about the size of the log's own leaves or a few times it
-  where the bodies are short. The budget ("States the read does not know") ends the read past 256 MiB of counted bytes.
+- **What the read holds and costs.** Read from the code: at one time the read holds the rows of one arm with their keys,
+  the cells of the pages from the root to one leaf, the one page that it decodes with that page's cells, and lists of the
+  log's frames and of page numbers. The rows of the first arm are dropped ahead of the second. The budget ("States the read
+  does not know") counts more than that in one way and less in another. It adds both arms together, and it keeps each page
+  load and each search, which hold nothing once the walk goes on. By estimate and not measured, the read of a store's own
+  log therefore holds less than it counts. But a row counts at its own size and its key's, and its place in the map and its
+  key's own allocation take more: by estimate two to three times as much where the key is short. A built log can spend the
+  whole budget on such rows, so the budget is no bound on the memory of the process. The lists count for nothing. They
+  grow with the log's frames, whose bound is that of the walk, and with the main-file pages that the read loads.
+
   For its rows it reads at most two images of each named page, one for each arm. It also reads page 1 of the main file
   and, one page at a time, each page from the table's root to the leaves of those rows: once for each arm on a tree whose
   keys rise, and a damaged tree can load a page again. The rows are looked up in rising rowid order, so neighbors
