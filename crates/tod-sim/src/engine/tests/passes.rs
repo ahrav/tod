@@ -1055,7 +1055,7 @@ fn a_worker_whose_bind_fails_once_a_sweep_owes_no_bind() {
             assert_eq!(pass.did, PassKind::Idle, "pass {nth}");
         }
     });
-    ends(&report, &"nine passes", None, &[(witness::BIND_OWED, 6)]);
+    ends(&report, &"nine passes", None, &[(witness::BIND_OWED, 4)]);
 }
 
 #[test]
