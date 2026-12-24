@@ -131,6 +131,13 @@ and of the entry `evaluate`:
 it to the tally of the change beside `woke`. A `Point` carries no held lease, so the case of the edited values judges no
 `pass_fence`.
 
+In `424-an-operator-slot-moves-scope-rows-and-the-call-rule-admitted.md`, under "`admitted`, the third call rule":
+
+> A call of a slot with no verb mark, the operator's own commit among them, sets no rule.
+
+It holds for the operator's commit and for `admitted`; an applied commit between a slot's pass marks now sets one, in
+`Rules.pass`.
+
 In `481-what-a-worker-owes-between-the-two-marks-of-a-pass-is-judged.md`, under "How a rule is judged", under
 "`take_in.late`" and under "Doc comments the comment check refused":
 
@@ -174,6 +181,8 @@ The two worker cases stand under `sim::i6::` and count one of `pass_fence`, `i6_
   23 December 2026 on a scratch form of the rule, whose peer reads the scope row above its task, failed lines of the
   first case without the exception and none with it.
 - That no correct kernel fails the rule is a reading and the control above.
+- Three of these limits were read from the code and not measured: that a cancel ends a held lease, that the engine keeps
+  one held lease for a slot, and that a guard dropped from a commit that only settles or cancels a wait is unjudged.
 
 **What waits.** No rule of the landed rig changes, and the terms and the ceiling of the pass credit stay. The other rows
 of the rig's round have no line here and no ticket.
