@@ -4,8 +4,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{
-    Case, Side, at_rest, comes_inside, document_line, event, file, given, health_through, post,
-    rows, shell, support, words,
+    Case, KEY, Side, at_rest, comes_inside, document_line, event, file, given, health_through,
+    post, rows, shell, support, words,
 };
 
 const ABRT: i32 = 6;
@@ -265,6 +265,75 @@ fn stands(label: &str, row: &str, kept: Option<&Path>) {
     held.finish();
 }
 
+fn decoded(text: &str) -> Vec<u8> {
+    let (mut out, mut held, mut bits) = (Vec::new(), 0_u32, 0_u32);
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        held = (held << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from(held >> bits).unwrap_or(0));
+            held &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn core_key(label: &str) {
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    let side = Side::new(held.root(), root);
+    let answer =
+        std::fs::read_to_string(side.dir.join(format!("answer-{KEY}"))).unwrap_or_default();
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+    let pem = answer["Parameter"]["Value"].as_str().unwrap_or("");
+    let lines: Vec<&str> = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = decoded(&lines.concat());
+    for limit in ["unlimited", "0", "1"] {
+        let (process, came) = service(root, &side, Some(limit), &[]);
+        let first = posts(&side, &format!("plain-core-{limit}"), 3, &mut fed);
+        let rest = rested(&side, Duration::from_secs(60));
+        let pid = process.id();
+        let said = ended(process, ABRT);
+        let core = side.dir.join(format!("core-{pid}"));
+        let mut dump = Command::new("coredumpctl");
+        dump.args(["dump", &pid.to_string(), "-o"]).arg(&core);
+        let dumped = dump.stdin(Stdio::null()).output();
+        let dumped = dumped.map_or(None, |out| out.status.code());
+        let bytes = std::fs::read(&core).unwrap_or_default();
+        let _ = std::fs::remove_file(&core);
+        let holds = |needle: &[u8]| {
+            !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == needle)
+        };
+        let inner = der.get(36..60).unwrap_or(&[]);
+        let found = lines.iter().filter(|line| holds(line.as_bytes())).count();
+        println!(
+            "{label}: core-key: core limit {limit}: healthy {came} ms behind the start; three keys \
+             {first:?}; at rest {rest:?}; {said}; coredumpctl dump: status {dumped:?}, {} bytes read back; \
+             the listener's made key is {} bytes of DER; the core holds the whole DER={}, bytes 36 to 59 \
+             of it={}, {found} of the {} lines of its PEM",
+            bytes.len(),
+            der.len(),
+            holds(&der),
+            holds(inner),
+            lines.len()
+        );
+    }
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test() {
     let label = "plain";
@@ -283,6 +352,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "limit-alone" => limit_alone(label),
             "ends" => ends(label, kept),
             "suspended" => suspended(label),
+            "core-key" => core_key(label),
             "stand" | "held" => stands(label, row, kept),
             other => panic!("no such row: {other}"),
         }
