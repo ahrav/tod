@@ -1,10 +1,16 @@
 //! `read` compares `record` rows from valid log frames with main-file rows at the same rowids.
+//! `docs/decisions/493-a-start-refuses-a-record-store-whose-log-and-main-file-hold.md` specifies `first_arm`,
+//! `second_arm` and `silent_pages`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Result;
+use std::io::{ErrorKind, Result};
 use std::os::unix::fs::FileExt;
 
+use tod_core::records::SourceId;
+
+use crate::layout::APPLICATION_ID;
 use crate::{LAYOUT, PIECE, Pair, Run};
 
 const PAGE: u64 = 4_096;
@@ -14,10 +20,18 @@ const LOCAL: usize = 489;
 const LEVELS: usize = 16;
 const LEAF: u8 = 13;
 const INTERIOR: u8 = 5;
+/// Each decoded leaf cell costs `CELL`, plus `row.name.1.len()` when the cell contains a row. In `stands`, each
+/// main-file page load costs the page size, and each leaf search costs the leaf's cell count.
+pub(crate) const BUDGET: usize = 256 << 20;
+pub(crate) const CELL: usize = size_of::<(i64, Option<Row>)>();
 
 const _: () = assert!(
     LAYOUT == 4,
     "`rows` reads the table `record` as layout 4 forms it: a new layout step needs a look at this read"
+);
+const _: () = assert!(
+    SourceId::MAX_LEN + 64 <= LOCAL,
+    "`rows` reads a row's kind, key and version in a cell's first `LOCAL` bytes: a longer key needs a look at this read"
 );
 
 struct Row {
@@ -55,10 +69,11 @@ impl Counts {
 
 /// `read` returns `None` if a file read fails, `root` returns `None`, or the page size, text encoding or layout
 /// number differs from `PAGE`, 1 (UTF-8) or `LAYOUT`.
-pub(crate) fn read(header: &[u8; 100], pair: &Pair, valid: &Run) -> Option<Counts> {
+pub(crate) fn read(header: &[u8; 100], pair: &Pair, valid: &Run, budget: usize) -> Option<Counts> {
     let known = pair.size == PAGE
         && four(header, 56) == Some(1)
-        && four(header, 60).map(i64::from) == Some(LAYOUT);
+        && four(header, 60).map(i64::from) == Some(LAYOUT)
+        && four(header, 68).map(i64::from) == Some(APPLICATION_ID);
     if !known {
         return None;
     }
@@ -67,6 +82,7 @@ pub(crate) fn read(header: &[u8; 100], pair: &Pair, valid: &Run) -> Option<Count
         pair,
         root: root(&page)?,
         path: Vec::new(),
+        budget: Budget(Cell::new(budget)),
     };
     let mut counts = Counts::default();
     first_arm(&mut table, valid, &mut counts).ok()?;
@@ -75,7 +91,7 @@ pub(crate) fn read(header: &[u8; 100], pair: &Pair, valid: &Run) -> Option<Count
 }
 
 fn first_arm(table: &mut Table<'_>, valid: &Run, counts: &mut Counts) -> Result<()> {
-    for (rowid, row) in logged(table.pair, &valid.frames)? {
+    for (rowid, row) in logged(table.pair, &valid.frames, &table.budget)? {
         if let Stands::Same(held) = table.stands(rowid, &row)? {
             counts.found += 1;
             counts.ahead += usize::from(held > row.version);
@@ -85,8 +101,8 @@ fn first_arm(table: &mut Table<'_>, valid: &Run, counts: &mut Counts) -> Result<
 }
 
 fn second_arm(table: &mut Table<'_>, valid: &Run, counts: &mut Counts) -> Result<()> {
-    let mut odd = Vec::new();
-    for (rowid, row) in logged(table.pair, &valid.frames[..valid.first])? {
+    let mut odd = BTreeMap::<BTreeSet<u32>, usize>::new();
+    for (rowid, row) in logged(table.pair, &valid.frames[..valid.first], &table.budget)? {
         let is_odd = match table.stands(rowid, &row)? {
             Stands::Same(held) => row.version.saturating_sub(held) > 1,
             Stands::Other => true,
@@ -97,16 +113,15 @@ fn second_arm(table: &mut Table<'_>, valid: &Run, counts: &mut Counts) -> Result
             }
         };
         if is_odd {
-            let pages = table.path.iter().map(|one| one.0);
-            odd.push(pages.chain([1]).collect::<BTreeSet<_>>());
+            *odd.entry(table.pages_read()).or_default() += 1;
         }
     }
-    counts.odd = odd.len();
+    counts.odd = odd.values().sum();
     if !odd.is_empty() {
-        let read = odd.iter().flatten().copied().collect();
+        let read = odd.keys().flatten().copied().collect();
         let silent = silent_pages(table.pair, valid, &read)?;
-        let unjudged = odd.iter().filter(|pages| !silent.is_disjoint(pages));
-        counts.unjudged = unjudged.count();
+        let unjudged = odd.iter().filter(|(pages, _)| !silent.is_disjoint(pages));
+        counts.unjudged = unjudged.map(|(_, rows)| rows).sum();
     }
     Ok(())
 }
@@ -122,22 +137,29 @@ fn silent_pages(pair: &Pair, valid: &Run, read: &BTreeSet<u32>) -> Result<BTreeS
         }
         let mut holds = false;
         for image in images.iter().rev() {
-            holds = holds || !pair.strays(&[*image], &[])?;
+            if !pair.strays(&[*image], &[])? {
+                holds = true;
+                break;
+            }
         }
-        if holds || (page > 1 && !edge) {
+        let is_edge = !holds && !edge && page > 1;
+        if holds || is_edge {
             silent.insert(page);
         }
-        edge |= !holds && page > 1;
+        edge |= is_edge;
     }
     Ok(silent)
 }
 
 /// `logged` reads the last image of each page in `frames`. A rowid in two leaf images takes its higher version.
-fn logged(pair: &Pair, frames: &[(u32, u64)]) -> Result<BTreeMap<i64, Row>> {
-    let last: BTreeMap<u32, u64> = frames.iter().copied().collect();
+fn logged(pair: &Pair, frames: &[(u32, u64)], budget: &Budget) -> Result<BTreeMap<i64, Row>> {
+    let mut last = BTreeMap::new();
+    for &(page, at) in frames {
+        last.insert(page, at);
+    }
     let mut rows = BTreeMap::<i64, Row>::new();
     for at in last.into_values() {
-        let Page::Leaf(cells) = parsed(&page_at(pair, &pair.log, at)?) else {
+        let Page::Leaf(cells) = parsed(&page_at(pair, &pair.log, at)?, budget)? else {
             continue;
         };
         for (rowid, row) in cells {
@@ -151,10 +173,21 @@ fn logged(pair: &Pair, frames: &[(u32, u64)]) -> Result<BTreeMap<i64, Row>> {
     Ok(rows)
 }
 
+struct Budget(Cell<usize>);
+
+impl Budget {
+    fn spend(&self, bytes: usize) -> Result<()> {
+        let left = self.0.get().checked_sub(bytes);
+        self.0.set(left.ok_or(ErrorKind::QuotaExceeded)?);
+        Ok(())
+    }
+}
+
 struct Table<'a> {
     pair: &'a Pair,
     root: u32,
     path: Vec<(u32, Page)>,
+    budget: Budget,
 }
 
 impl Table<'_> {
@@ -171,6 +204,7 @@ impl Table<'_> {
                     page = cells.get(child).map_or(*right, |(_, child)| *child);
                 }
                 Page::Leaf(cells) => {
+                    self.budget.spend(cells.len())?;
                     let cell = cells.iter().find(|(held, _)| *held == rowid);
                     return Ok(match cell {
                         None => Stands::Absent,
@@ -192,8 +226,14 @@ impl Table<'_> {
         let Some(before) = before.filter(|before| *before < self.pair.pages) else {
             return Ok(Page::Unread);
         };
+        self.budget
+            .spend(self.pair.size.try_into().unwrap_or(PIECE))?;
         let at = before * self.pair.size;
-        Ok(parsed(&page_at(self.pair, &self.pair.main, at)?))
+        parsed(&page_at(self.pair, &self.pair.main, at)?, &self.budget)
+    }
+
+    fn pages_read(&self) -> BTreeSet<u32> {
+        self.path.iter().map(|one| one.0).chain([1]).collect()
     }
 }
 
@@ -203,14 +243,16 @@ fn page_at(pair: &Pair, file: &File, at: u64) -> Result<Vec<u8>> {
     Ok(page)
 }
 
-fn parsed(page: &[u8]) -> Page {
-    if let Some(cells) = leaf(page, 0) {
-        let rows = cells
-            .into_iter()
-            .map(|(rowid, at, size)| (rowid, row(page, at, size)));
-        return Page::Leaf(rows.collect());
-    }
-    interior(page).unwrap_or(Page::Unread)
+fn parsed(page: &[u8], budget: &Budget) -> Result<Page> {
+    let Some(cells) = leaf(page, 0) else {
+        return Ok(interior(page).unwrap_or(Page::Unread));
+    };
+    let rows = cells.into_iter().map(|(rowid, at, size)| {
+        let row = row(page, at, size);
+        budget.spend(CELL + row.as_ref().map_or(0, |row| row.name.1.len()))?;
+        Ok((rowid, row))
+    });
+    Ok(Page::Leaf(rows.collect::<Result<_>>()?))
 }
 
 fn root(page: &[u8]) -> Option<u32> {

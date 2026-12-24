@@ -12376,7 +12376,8 @@ mod directory_sync {
                 let at = Timestamp::from_millis(1_700_000_000_000);
                 let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
                 if draw == NAMED {
-                    let name = SourceId::new(&"s".repeat(256)).expect("the longest name");
+                    let name = SourceId::new(&"s".repeat(SourceId::MAX_LEN));
+                    let name = name.expect("the longest name");
                     let compartment = CompartmentId::of(scope);
                     let cursor = SourceCursor::new(name, 60_000, scope, compartment, at);
                     return Record::SourceCursor(cursor);
@@ -12525,9 +12526,35 @@ mod directory_sync {
             }
 
             fn write_page(main: &mut Vec<u8>, files: &Files, n: usize) {
+                write_front(main, files, n, PAGE);
+            }
+
+            fn write_front(main: &mut Vec<u8>, files: &Files, n: usize, length: usize) {
                 let at = start_of(page_of(files, n));
-                main.resize(main.len().max(at + PAGE), 0);
-                main[at..at + PAGE].copy_from_slice(&files.log[frame(n) + 24..][..PAGE]);
+                main.resize(main.len().max(at + length), 0);
+                main[at..at + length].copy_from_slice(&files.log[frame(n) + 24..][..length]);
+            }
+
+            fn swept(files: &Files, first: u32) -> [usize; 2] {
+                let all = 0..frames(files);
+                let (mut main, mut whole, mut interior) = (files.main.clone(), 0, 0);
+                for page in named(files, all.clone()).range(first..) {
+                    let n = last_of(files, *page, all.clone());
+                    for front in [12, 100, 1_000, 3_000].into_iter().filter(|_| *page > 1) {
+                        let mut cut = main.clone();
+                        write_front(&mut cut, files, n, front);
+                        let read = counts(&cut, &files.log);
+                        let silent = read.odd == read.unjudged || read.unread > 0;
+                        assert!(silent, "page {page} cut at {front}: {read:?}");
+                        interior += usize::from(files.log[frame(n) + 24] == 5);
+                    }
+                    write_page(&mut main, files, n);
+                    assert_eq!(unindexed(&main, &files.log), None, "behind page {page}");
+                    let read = counts(&main, &files.log);
+                    assert_eq!(read.odd, read.unjudged, "behind page {page}: {read:?}");
+                    whole += usize::from(read.odd > 0 && read.unread == 0);
+                }
+                [whole, interior]
             }
 
             fn passed(files: &Files) -> Vec<u8> {
@@ -12539,6 +12566,10 @@ mod directory_sync {
             }
 
             fn counts(main: &[u8], log: &[u8]) -> Counts {
+                within(main, log, rows::BUDGET).expect("a state that the read knows")
+            }
+
+            fn within(main: &[u8], log: &[u8], budget: usize) -> Option<Counts> {
                 let dir = image(main, log, &[]);
                 let open = |path| File::open(path).expect("a file of the pair");
                 let pair = Pair {
@@ -12549,9 +12580,9 @@ mod directory_sync {
                 };
                 let valid = walk(&pair.log, 4_096, 1 << 20).expect("a walk").valid;
                 let header = main.first_chunk().expect("the header");
-                let counts = rows::read(header, &pair, &valid);
+                let counts = rows::read(header, &pair, &valid, budget);
                 remove(&dir);
-                counts.expect("a state that the read knows")
+                counts
             }
 
             #[test]
@@ -12573,7 +12604,7 @@ mod directory_sync {
                 let places = [
                     "a row in its leaf",
                     "a row that overflows",
-                    "a key of 256 bytes",
+                    "the longest source name",
                 ];
                 for (older, place) in pairs.iter().zip(places) {
                     assert_eq!(unindexed(&older.main, &older.log), None, "{place}: at rest");
@@ -12581,6 +12612,47 @@ mod directory_sync {
                     assert_eq!(counts(&newer, &older.log).ahead, 1, "{place}");
                     let whole = passed(older);
                     assert_eq!(unindexed(&whole, &older.log), None, "{place}: a whole pass");
+                    swept(older, 2);
+                }
+                let (older, page) = (&pairs[0], tree.leaves[1].0);
+                let mut cut = older.main.clone();
+                for n in (0..frames(older)).filter(|n| page_of(older, *n) < page) {
+                    write_page(&mut cut, older, n);
+                }
+                let n = last_of(older, page, 0..frames(older));
+                let (leaf, image) = (start_of(page), &older.log[frame(n) + 24..frame(n + 1)]);
+                let high = (0..PAGE).find(|at| cut[leaf + at] != image[*at]);
+                let high = high.expect("the version's first byte");
+                assert_eq!(cut[leaf + high..][..2], [0, 255], "the version at rest");
+                assert_eq!(image[high..high + 2], [1, 0], "the version in the log");
+                write_front(&mut cut, older, n, high + 1);
+                let limit = "a stated limit on a sound root, and no wanted refusal: version 511";
+                assert_eq!(unindexed(&cut, &older.log), ROWS, "{limit}");
+                remove(&dir);
+            }
+
+            #[test]
+            fn r1_a_row_is_read_at_every_width_of_its_version_and_past_127_rows() {
+                let dir = closed_store("rows-widths");
+                let store = SqliteStore::open(&dir, clock()).expect("the store opens");
+                grow(&store);
+                drop(store);
+                let rows = 257;
+                let set = |connection: Connection, version: i64| {
+                    let set = connection.execute("UPDATE record SET version = ?1", [version]);
+                    assert_eq!(set, Ok(rows), "each row");
+                };
+                for bits in [7, 15, 23, 31, 47] {
+                    let version = 1_i64 << bits;
+                    set(connect(&dir), version - 1);
+                    set(held(&dir), version);
+                    let older = Files::of(&dir);
+                    let read = counts(&older.main, &older.log);
+                    let found = (read.found, read.ahead, read.odd, read.unread);
+                    assert_eq!(found, (rows, 0, 0, 0), "2^{bits} at rest");
+                    set(connect(&dir), version + 1);
+                    let read = counts(&main_of(&dir), &older.log);
+                    assert_eq!((read.found, read.ahead), (rows, rows), "2^{bits}");
                 }
                 remove(&dir);
             }
@@ -12647,19 +12719,11 @@ mod directory_sync {
                 let leaf = &tree.leaves[2].1;
                 let files = life(&dir, &clock, |store| spread(store, leaf, None));
                 assert_spread(&files, &tree);
-                let all = 0..frames(&files);
                 for first in [1, 2] {
-                    let (mut main, mut odd) = (files.main.clone(), 0);
-                    for page in named(&files, all.clone()).range(first..) {
-                        write_page(&mut main, &files, last_of(&files, *page, all.clone()));
-                        assert_eq!(unindexed(&main, &files.log), None, "behind page {page}");
-                        let read = counts(&main, &files.log);
-                        assert_eq!(read.odd, read.unjudged, "behind page {page}: {read:?}");
-                        odd += usize::from(read.odd > 0 && read.unread == 0);
-                    }
+                    let [odd, cut] = swept(&files, first);
                     assert!(
-                        odd > 0,
-                        "from page {first}: a state in which a row reads odd"
+                        odd > 0 && cut > 0,
+                        "from page {first}: {odd} states in which a row reads odd, {cut} cuts of an interior page"
                     );
                 }
                 remove(&dir);
@@ -12680,8 +12744,10 @@ mod directory_sync {
                 let [_, before, last] = &commits(&files)[..] else {
                     panic!("three commits")
                 };
-                last_of(&files, *page, last.clone());
                 let image = last_of(&files, *page, before.clone());
+                let behind = last_of(&files, *page, last.clone());
+                let bytes = |n: usize| &files.log[frame(n) + 24..frame(n + 1)];
+                assert!(bytes(image) != bytes(behind), "the last commit's own image");
                 let laid = |main: &[u8]| {
                     let mut main = main.to_vec();
                     write_page(&mut main, &files, image);
@@ -12720,6 +12786,131 @@ mod directory_sync {
                 assert_eq!(found, (1, 1, 0), "{read:?}");
                 assert_eq!(unindexed(&files.main, &files.log), None);
                 remove(&dir);
+            }
+
+            #[test]
+            fn r5_the_edge_is_the_lowest_page_above_page_1_that_holds_no_image() {
+                let clock = rising();
+                let (dir, older, tree) = seed("rows-lowest", &clock);
+                let [(left, first), _, (right, third), ..] = &tree.leaves[..] else {
+                    panic!("three leaves")
+                };
+                let rows = [first[0], third[0]].map(same);
+                let before = life(&dir, &clock, |store| commit(store, rows));
+                fold(&dir, &clock);
+                let mut later = life(&dir, &clock, |store| commit(store, rows));
+                remove(&dir);
+                let end = frames(&later);
+                let at = |files: &Files, page: u32| last_of(files, page, 0..end);
+                let (low, high) = (at(&later, *left), at(&later, *right));
+                assert!(left < right && low < high, "the frames in page order");
+                let silent = |main: &[u8], log: &[u8], odd: usize, place: &str| {
+                    let read = counts(main, log);
+                    let found = (read.ahead, read.odd, read.unjudged, read.unread);
+                    assert_eq!(found, (0, odd, odd, 0), "{place}: {read:?}");
+                    assert_eq!(unindexed(main, log), None, "{place}");
+                };
+                let mut edge = older.clone();
+                for n in 0..low {
+                    write_page(&mut edge, &later, n);
+                }
+                let mut above = edge.clone();
+                write_page(&mut above, &later, high);
+                silent(&above, &later.log, 1, "the page above holds its image");
+                write_page(&mut edge, &before, at(&before, *right));
+                silent(&edge, &later.log, 1, "the page above holds no image");
+
+                let mut three = older.clone();
+                let below = deepen(&mut three, tree.interior[0]);
+                let place = "judged rows below two interior pages";
+                assert_eq!(unindexed(&three, &later.log), ROWS, "{place}");
+                let mut copied = later.clone();
+                copied.log.extend_from_within(frame(end - 1)..frame(end));
+                let head = [below.to_be_bytes(); 2].concat();
+                copied.log[frame(end)..frame(end) + 8].copy_from_slice(&head);
+                copied.log[frame(end) + 24..].copy_from_slice(&three[start_of(below)..]);
+                copied.seal(end, end - 1);
+                let place = "the lower interior page holds its image";
+                silent(&three, &copied.log, 2, place);
+
+                let own = [low, high].map(|n| later.log[frame(n) + 24..frame(n + 1)].to_vec());
+                for (n, page, image) in [(low, right, &own[1]), (high, left, &own[0])] {
+                    later.log[frame(n)..frame(n) + 4].copy_from_slice(&page.to_be_bytes());
+                    later.log[frame(n) + 24..frame(n + 1)].copy_from_slice(image);
+                }
+                for n in low..end {
+                    later.seal(n, n - 1);
+                }
+                let place = "laid by hand: the higher page's frame ahead of the lower one's";
+                silent(&edge, &later.log, 1, place);
+            }
+
+            #[test]
+            fn r5_page_1_is_never_the_edge() {
+                let dir = closed_store("rows-first-page");
+                let older = main_of(&dir);
+                let raise = "UPDATE record SET version = version + 1;";
+                connect(&dir).execute_batch(raise).expect("a first raise");
+                assert!(!log(&dir).exists(), "a clean close removes the log");
+                let both = format!("BEGIN; CREATE TABLE more (one INTEGER); {raise} COMMIT;");
+                held(&dir).execute_batch(&both).expect("one commit");
+                let files = Files::of(&dir);
+                remove(&dir);
+                let leaf = engine(&older, &[], tree).leaves[0].0;
+                let pages: Vec<_> = (0..frames(&files)).map(|n| page_of(&files, n)).collect();
+                assert_eq!(
+                    pages[..2],
+                    [1, leaf],
+                    "page 1 and the row's leaf: {pages:?}"
+                );
+                assert!(pages[2..].iter().all(|page| *page > leaf), "{pages:?}");
+                assert!(files.log[frame(0) + 24..frame(1)] != older[..PAGE]);
+                let read = counts(&older, &files.log);
+                let found = (read.odd, read.unjudged, read.unread);
+                assert_eq!(found, (1, 1, 0), "{read:?}");
+                assert_eq!(unindexed(&older, &files.log), None);
+            }
+
+            #[test]
+            fn a_read_that_spends_its_budget_is_silence() {
+                let dir = closed_store("rows-budget");
+                let raise = |connection: Connection| {
+                    let raised = connection.execute("UPDATE record SET version = version + 1", []);
+                    assert_eq!(raised, Ok(1), "one row");
+                };
+                raise(held(&dir));
+                let older = Files::of(&dir);
+                raise(connect(&dir));
+                let newer = main_of(&dir);
+                remove(&dir);
+                assert_eq!(frames(&older), 1, "one leaf");
+                let cell = rows::CELL + subject(1).key().to_bytes().len();
+                let spent = PAGE + 3 * cell + 2;
+                let read = within(&newer, &older.log, spent).expect("the whole budget");
+                assert!(read.ahead == 1 && read.tell(), "a row ahead: {read:?}");
+                for less in [1, 2, cell + 2, 2 * cell + 2, spent] {
+                    let read = within(&newer, &older.log, spent - less);
+                    assert!(read.is_none(), "{less} bytes less: {read:?}");
+                }
+            }
+
+            #[test]
+            fn the_engine_is_the_one_whose_pass_was_read() {
+                assert_eq!(
+                    rusqlite::version_number(),
+                    3_054_001,
+                    "read the engine's checkpoint loop again: a pass writes each page's last image in rising page \
+                     number, with one write a page; then raise this number and decision 493's \"The order of a pass\""
+                );
+            }
+
+            fn deepen(main: &mut Vec<u8>, root: u32) -> u32 {
+                let (root, end) = (start_of(root), main.len());
+                let below = u32::try_from(end / PAGE).expect("a page's number") + 1;
+                main.extend_from_within(root..root + PAGE);
+                main[root + 3..root + 5].fill(0);
+                main[root + 8..root + 12].copy_from_slice(&below.to_be_bytes());
+                below
             }
 
             fn payload_of(page: &[u8], cell: usize) -> usize {
@@ -12762,13 +12953,21 @@ mod directory_sync {
                     .position(|at| at == b"tablerecordrecord");
                 let name = schema.expect("the table's row of the schema") + 5;
                 let row = leaf + payload_of(&newer[leaf..], 0);
+                assert_eq!(
+                    newer[row - 1..row + 4],
+                    [1, 21, 1, 44, 1],
+                    "a payload behind its rowid"
+                );
+                let count = usize::from(u16::from_be_bytes([newer[103], newer[104]]));
+                let schema_cell = 108 + 2 * (count - 1);
+                let cells = newer[108..108 + 2 * count].as_chunks::<2>().0;
+                let mut cells = cells.iter().map(|at| usize::from(u16::from_be_bytes(*at)));
+                let named = cells.clone().filter(|at| *at < name).max();
+                assert_ne!(named, cells.next_back(), "another row ends the schema");
                 let itself = tree.interior[0].to_be_bytes()[3];
                 let mut deep = newer.clone();
                 for more in 1..=15 {
-                    let below = u32::try_from(deep.len() / PAGE).expect("a page's number") + 1;
-                    deep.extend_from_within(root..root + PAGE);
-                    deep[root + 3..root + 5].fill(0);
-                    deep[root + 8..root + 12].copy_from_slice(&below.to_be_bytes());
+                    deepen(&mut deep, tree.interior[0]);
                     let told = unindexed(&deep, &alone.log);
                     assert_eq!(
                         told,
@@ -12782,12 +12981,29 @@ mod directory_sync {
                     ("the root below itself", (child + 3, itself)),
                     ("a record header past the page", (row, 255)),
                     ("no row of the table in the schema", (name, b'q')),
+                    ("no table of that name in the schema", (name - 5, b'q')),
+                    ("a cell past the page of the schema", (schema_cell, 255)),
+                    ("a cell past the page of the root", (root + 14, 255)),
+                    ("the root's child at page 0", (child + 3, 0)),
+                    ("a count of cells past the leaf", (leaf + 3, 255)),
+                    ("a record header that ends behind the kind", (row, 2)),
+                    ("a key that is a text", (row + 2, newer[row + 2] + 1)),
+                    (
+                        "a version past the payload's end",
+                        (row - 2, newer[row] + 17),
+                    ),
+                    ("another application id", (71, 0x49)),
                     ("an interior page of the schema", (100, 5)),
                     ("the layout number 3", (63, 3)),
                     ("the text encoding 2", (59, 2)),
                 ] {
                     assert_eq!(edited(&newer, edit, &alone.log), None, "{place}");
                 }
+                let mut short = newer.clone();
+                short[leaf + 10..leaf + 12].copy_from_slice(&4_094_u16.to_be_bytes());
+                short[leaf + PAGE - 2..leaf + PAGE].copy_from_slice(&[1, 0x81]);
+                let place = "a rowid that runs out at the page's end";
+                assert_eq!(unindexed(&short, &alone.log), None, "{place}");
                 let ended = frames(&alone) == 2 && page_of(&alone, 1) == *left;
                 assert!(ended, "the leaf's image ends the log");
                 alone.log[frame(1) + 24 + 10] = 255;
@@ -12812,6 +13028,7 @@ mod directory_sync {
                         ("an index page at a row's leaf", (leaf, 10)),
                         ("a cell past the page of a row's leaf", (leaf + 10, 255)),
                         ("no kind in a row", (row + 1, 0)),
+                        ("no version in a row", (row + 3, 0)),
                     ] {
                         assert_eq!(edited(main, edit, &later.log), None, "{of}: {place}");
                     }
@@ -12854,6 +13071,8 @@ mod directory_sync {
                 files.main[version] = 100;
                 assert_eq!(counts(&files.main, &files.log).ahead, 1);
                 assert_eq!(read(&files), Some("tail"));
+                let alone = unindexed(&files.main, &files.log[..frame(1)]);
+                assert_eq!(alone, ROWS, "a row ahead whose leaf is the edge");
             }
 
             #[test]
@@ -12921,6 +13140,7 @@ mod directory_sync {
             #[test]
             fn j1_the_read_and_the_engine_count_the_same_rows() {
                 let (mut ahead, mut odd, mut interior) = (0, 0, 0);
+                let mut within_a_pass = 0;
                 for seed in 1..=8_u64 {
                     let mut state = seed;
                     let mut random = |below: usize| {
@@ -12960,6 +13180,7 @@ mod directory_sync {
                             let told = (agreed(main, own, place).ahead, unindexed(main, &own.log));
                             assert_eq!(told, (0, None), "seed {seed}, {place}");
                         }
+                        within_a_pass += swept(own, 2)[0];
                     }
                     for (main, own, place) in [
                         (&third.main, first, "newer"),
@@ -12977,6 +13198,10 @@ mod directory_sync {
                 assert!(
                     ahead > 0 && odd > 0 && interior > 0,
                     "{ahead}, {odd}, {interior}"
+                );
+                assert!(
+                    within_a_pass > 0,
+                    "a state of a pass in which a row reads odd"
                 );
             }
         }

@@ -1405,7 +1405,9 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if pair.strays(left, &[last, &valid.frames].concat()).ok()? {
         return Some("tail");
     }
-    rows::read(&header, &pair, &valid)?.tell().then_some("rows")
+    rows::read(&header, &pair, &valid, rows::BUDGET)?
+        .tell()
+        .then_some("rows")
 }
 
 /// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
