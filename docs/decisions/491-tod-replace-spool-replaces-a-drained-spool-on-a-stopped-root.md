@@ -12,9 +12,7 @@ replacement inside a running service stays out.
 
 `cli::line` answers the first word `replace-spool` itself, as it answers `version`: one argument behind it is the
 root, and any other count prints `usage: tod replace-spool <root>` at status 2. `cli::Command` and `cli::parse`
-do not know the word, so the operator's endpoint refuses it. The doc comment of `cli::line` keeps its landed lines,
-and its sentence on the word stands here: `line` returns `REPLACE_SPOOL_USAGE` for malformed `replace-spool`
-commands.
+do not know the word, so the operator's endpoint refuses it.
 
 The word takes its lease and its judgment from `leased` in `crates/tod/src/main.rs`, which `main` calls with
 `Command::Status` over the word's root. So the word judges a service's data directory as `tod status` and a start

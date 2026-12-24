@@ -101,6 +101,7 @@ fn hold(words: &[OsString]) -> Option<Hold> {
 ///
 /// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
+/// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|word| word == HOLDER) {
