@@ -40,6 +40,10 @@ fn uncache(dir: &std::path::Path) {
 struct Unacked(Arc<IntakeSpool>);
 
 impl Intake for Unacked {
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.0.last(source)
+    }
+
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
         self.0.read(source, after, max)
     }

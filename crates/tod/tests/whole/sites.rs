@@ -370,6 +370,10 @@ impl BlobStore for Sited<dyn BlobStore> {
 }
 
 impl Intake for Sited<dyn Intake> {
+    fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+        self.inner.last(source)
+    }
+
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
         static WAIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let wait = WAIT.get_or_init(|| {
