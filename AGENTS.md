@@ -44,6 +44,10 @@ under `[package.metadata.cargo-machete] ignored` with a comment that names its u
 A change to a state machine, a port or an adapter runs the simulation over its seed set. A failing seed is a
 failing check, and the pull request names the seed so a reader can replay it.
 
+## Code review
+
+Read `REVIEW.md` before you review a change.
+
 ## Decisions
 
 Each design decision is one file under `docs/decisions/`, written with its reason in the commit that makes it.
