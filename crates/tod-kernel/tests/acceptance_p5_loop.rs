@@ -7805,7 +7805,8 @@ mod acceptance {
             }
 
             #[test]
-            fn a_due_wait_times_out_at_the_first_rest_ahead_of_its_completion_in_the_next_chunk() {
+            fn a_due_wait_is_held_at_the_first_rest_and_ends_completed_by_its_completion_in_the_next_chunk()
+             {
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
                 let lease = fx.rig.leased_task("parked");
