@@ -205,13 +205,26 @@ the base of the rows above:
 
 | Refused goals | Where the stop was laid | Head: it returned in | Base: it returned in |
 |---|---|---|---|
-| 4,000 | 106 s into the phase | 13,590 ms | 561 ms |
+| 4,000 | 106 s into the phase, first run, with four services side by side on the volume | 13,590 ms | 561 ms |
+| 4,000 | the same, second and third run, each with one pair of services alone on the volume | 13,570 and 13,456 ms | 11,275 and 11,009 ms |
 | 4,000 | at 221 s, near the phase's end | 851 ms | 224 ms |
 | 4,000 | behind the phase | 102 to 134 ms | 102 to 145 ms |
-| 6,000 | 106 s into the phase | not inside 90 s | 8,840 ms |
+| 6,000 | 106 s into the phase, first run, with four services side by side on the volume | not inside 90 s | 8,840 ms |
+| 6,000 | the same, second and third run, each with one pair of services alone on the volume | not inside 90 s in either | 24,740 and 136 ms |
 | 6,000 | behind the phase | 102 ms | 840 ms |
 | 8,000 | 106 s into the phase | not inside 90 s | not inside 90 s |
 | 8,000 | behind the phase | 687 ms | 1,007 ms |
+
+The outside measurement reads its rows so. The loop reads the harness's stop at the idle wait between two laps of its work,
+where a lap is the 2N steps of the pace above. A stop that falls into a lap's work waits for the lap's end, and one that
+falls into the rest returns at once. So the time read is the place of the stop in the lap. Beside 4,000 refused goals a lap
+is about 8,000 steps. The base makes them at 482 steps a second in about 17 s and rests for the remainder of the 30 s. The
+head makes them at about 380 a second in 21 to 24 s and rests 5 to 9 s. The base's three runs read 0.6, 11.3 and 11.0 s and
+the head's 13.6, 13.6 and 13.5 s: at the same place of a lap the head reads the stop 2 to 3 s later. Beside 6,000 the base's
+lap works about 25 s and rests about 5 s. The head's lap fills the 30 s and has no rest: none of its three runs returned
+inside 90 s, and it took no idle pass in 240 s. By this reading the head's rest ends at about 5,400 to 5,700 refused goals
+on that disk and the base's at about 7,200. Between the two the base has a rest in each lap and the head has none. Counts
+between 4,000 and 6,000 were not run.
 
 Owed, with the lead as holder: the loop reads a stop at a step. It comes with the first ticket that gives the binary a stop
 which the loop reads. This ticket changes no line of the service.
