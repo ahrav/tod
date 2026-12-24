@@ -106,9 +106,12 @@ production file.
 hands the worker that adapter with no wrapper. The in-memory adapter and the simulation rig's wrapper take the port's
 default body, which calls their own `records_with` and reads each whole record. So the listing reads no body over the SQLite
 store. The cases of this entry stand over the in-memory store, and they judge the calls and their order, not the bytes
-read. The rig steps no worker, so its wrapper gains no forwarding line and its seed set judges nothing of this form. An
-outside measurement of 22 December read 4.0 s a step over a wrapper of the record store that takes the default body; it
-states no setting for that figure.
+read. Two listed cases of the simulation rig step this worker, by
+`473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md` and
+`481-what-a-worker-owes-between-the-two-marks-of-a-pass-is-judged.md`. The rig's wrapper gains no forwarding line, so the
+seed set runs this form over whole records and says nothing on the bytes that a listing reads. An outside measurement of
+22 December read 4.0 s a step over a wrapper of the record store that takes the default body; it states no setting for
+that figure.
 
 ## The two limits of entry 472 that this entry closes
 
