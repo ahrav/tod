@@ -5,7 +5,19 @@ use std::time::{Duration, Instant};
 
 use tod_intake_spool::IntakeSpool;
 
-use super::{RANGE, WordRoot, data, knob, manager, names_under, support, word_said};
+use super::{RANGE, WordRoot, binary, data, knob, manager, names_under, support, word_said};
+
+fn sized(dir: &Path) -> Vec<(String, u64)> {
+    let size = |name: &String| std::fs::metadata(dir.join(name)).map_or(0, |held| held.len());
+    let names = names_under(dir);
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = size(&name);
+            (name, bytes)
+        })
+        .collect()
+}
 
 fn spool_reads(dir: &Path) -> (String, u64) {
     let source = support::source();
@@ -99,6 +111,7 @@ fn window(kept: &Path) {
     let (source, dir) = (support::source(), d.join("spool"));
     let tries = knob("TOD_WORDROWS_TRIES", 100);
     let wait = Duration::from_micros(knob("TOD_WORDROWS_WAIT_US", 0));
+    let hold = Duration::from_micros(knob("TOD_WORDROWS_HOLD_US", 0));
     let delay = knob("TOD_WORDROWS_DELAY_US", 0);
     let mut tally: BTreeMap<String, u64> = BTreeMap::new();
     let mut shown = 0;
@@ -129,7 +142,30 @@ fn window(kept: &Path) {
                 std::thread::sleep(wait);
                 let id = format!("{label}-late-{nth}");
                 let spool = IntakeSpool::open(&dir).ok()?;
-                let put = spool.append(&source, &support::arrival(&id)).ok()?;
+                let opened = from.elapsed().as_micros();
+                std::thread::sleep(hold);
+                let stood = names_under(&d);
+                let put = match spool.append(&source, &support::arrival(&id)) {
+                    Ok(put) => put,
+                    Err(error) => {
+                        println!(
+                            "{label}: try {nth}: the handle opened {opened} us behind the writer's start \
+                             and held {} us; under data at its append {stood:?}; the append answered \
+                             {error:?}",
+                            hold.as_micros()
+                        );
+                        return None;
+                    }
+                };
+                if !hold.is_zero() {
+                    println!(
+                        "{label}: try {nth}: the handle opened {opened} us behind the writer's start and \
+                         held {} us; under data at its append {stood:?}; the append answered position \
+                         {}",
+                        hold.as_micros(),
+                        put.get()
+                    );
+                }
                 Some((put.get(), from.elapsed().as_micros()))
             });
             let said = if delay > 0 {
@@ -172,10 +208,16 @@ fn window(kept: &Path) {
         *tally.entry(kind.to_owned()).or_default() += 1;
         if shown < 6 || kind.contains("retired") && shown < 16 || kind == "another answer" {
             shown += 1;
+            let held = retired.as_ref().map(|dir| names_under(dir));
             println!(
                 "{label}: try {nth}: ready={ready:?}; the writer (position, us behind its start): {wrote:?}; \
-                 the word: code={:?} out={:?} err={:?} in {} ms; the retired spool: {old:?}; the spool: {new:?}",
-                said.0, said.1, said.2, said.3
+                 the word: code={:?} out={:?} err={:?} in {} ms; the retired spool: {old:?}, its entries \
+                 {held:?}; the spool: {new:?}, its entries {:?}",
+                said.0,
+                said.1,
+                said.2,
+                said.3,
+                names_under(&dir)
             );
         }
     }
@@ -271,6 +313,15 @@ fn spelled(kept: &Path, row: &str) {
         "plain" => (d.clone(), "<root>"),
         _ => (d.join("spool").join(".."), "<root>/spool/.."),
     };
+    if std::env::var_os("TOD_WORDROWS_STATUS_FIRST").is_some() {
+        let before = sized(&d.join("spool"));
+        let said = binary(at.root(), &["status"]);
+        println!(
+            "{label}: ahead of the word the spool's files {before:?}; the status word: {said}; the \
+             spool's files behind it {:?}",
+            sized(&d.join("spool"))
+        );
+    }
     let ahead = names_under(&d);
     let said = if std::env::var_os("TOD_WORDROWS_TRACE").is_some() {
         traced_word(&named, &at.side.dir.join("word.trace"), &label, 0)
@@ -286,7 +337,7 @@ fn spelled(kept: &Path, row: &str) {
         if name.starts_with("spool-") {
             println!(
                 "{label}: behind the word {name} holds {:?}",
-                names_under(&d.join(&name))
+                sized(&d.join(&name))
             );
         }
     }
