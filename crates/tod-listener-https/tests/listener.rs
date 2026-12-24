@@ -204,6 +204,7 @@ struct Script {
     late_out: Vec<u8>,
     interrupted: Option<(bool, usize, Duration)>,
     interrupted_reads: Option<(bool, usize, Duration)>,
+    broken: Option<(bool, usize, Duration)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,6 +250,7 @@ impl Duplex {
             late_out: Vec::new(),
             interrupted: None,
             interrupted_reads: None,
+            broken: None,
         })))
     }
 
@@ -338,6 +340,13 @@ impl Duplex {
             script.interrupted = Some((answering, left - 1, takes));
             script.elapsed += takes;
             return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some((of_the_answer, left @ 1.., takes)) = script.broken
+            && of_the_answer == answering
+        {
+            script.broken = Some((answering, left - 1, takes));
+            script.elapsed += takes;
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
         if script.zero == Zero::Always || (script.zero == Zero::Answer && answering) {
             script.zeros += 1;
@@ -2433,6 +2442,33 @@ fn an_interrupted_write_goes_on_until_its_deadline() {
                     script.calls
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn a_broken_write_is_not_asked_again() {
+    let keys = keys();
+    let second = Duration::from_secs(1);
+    for version in VERSIONS {
+        for (answering, outcome) in [
+            (false, Outcome::Closed(Closed::Handshake)),
+            (true, Outcome::Closed(Closed::Stream)),
+        ] {
+            let row = format!("{version:?} {answering}");
+            let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+            let duplex = Duplex::new(&client(&keys, version), head, usize::MAX, Duration::ZERO);
+            duplex.script().broken = Some((answering, 3, second));
+            assert_eq!(duplex.served(&listener(&keys)), outcome, "{row}");
+            let script = duplex.script();
+            assert_eq!(
+                script.broken,
+                Some((answering, 2, second)),
+                "{row}: one write fails"
+            );
+            assert_eq!(script.received, b"", "{row}");
+            assert_eq!(script.elapsed, second, "{row}: the clock at the end");
+            assert!(!unframed(&script.wire), "{row}");
         }
     }
 }
