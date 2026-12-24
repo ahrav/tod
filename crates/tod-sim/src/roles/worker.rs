@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
-use tod_core::records::{OperationState, TaskId, TaskState};
+use tod_core::predicates::PlannedTask;
+use tod_core::records::{Event, OperationState, Task, TaskId, TaskState};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd};
-use tod_kernel::{PassKind, RunLimits};
+use tod_kernel::{EndCause, PassKind, RunLimits};
 
 use crate::plan_tasks::{RowPlan, TaskPlan, request, source};
-use crate::ports::Slack;
+use crate::ports::{Leased, Slack};
 use crate::report::Failure;
 use crate::roles::tasks::{NextRow, next_row, operation_at, ordinal};
 use crate::roles::waits::request_in;
@@ -87,8 +88,26 @@ impl ScriptedPeer for Peer {
 
 pub struct Stepper {
     plan: Arc<TaskPlan>,
+    page: PageLimit,
     seeks: bool,
     slack: Option<(Stamp, Slack)>,
+    lease: Option<Leased>,
+    /// `kept` stores the worker's parked leases, oldest first. `follow` sets `kept` to `None` when it finds zero or
+    /// multiple newly claimed tasks.
+    kept: Option<Vec<Leased>>,
+}
+
+fn first_task(planned: &PlannedTask, world: &World) -> Option<(Event, Task)> {
+    let first = world.unique_event(&planned.rows.first()?.delivery)?;
+    let task = world.task(first.task?)?;
+    Some((first, task))
+}
+
+fn leases(plan: &TaskPlan, world: &World) -> Vec<(TaskState, Leased)> {
+    let planned = plan.expected.tasks.iter();
+    let tasks = planned.filter_map(|planned| Some(first_task(planned, world)?.1));
+    let leases = tasks.map(|task| (task.state, (task.id, task.fencing_token)));
+    leases.collect()
 }
 
 fn runner_of(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> InMemoryRunner {
@@ -105,10 +124,7 @@ fn runner_of(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> InMemoryRunner {
 fn held_back(plan: &TaskPlan, world: &World) -> bool {
     let mut left = false;
     for planned in &plan.expected.tasks {
-        let first = planned.rows.first();
-        let first = first.and_then(|row| world.unique_event(&row.delivery));
-        let task = first.as_ref().and_then(|event| world.task(event.task?));
-        let (Some(first), Some(task)) = (first, task) else {
+        let Some((first, task)) = first_task(planned, world) else {
             return false;
         };
         if matches!(task.state, TaskState::Done | TaskState::Cancelled) {
@@ -125,10 +141,41 @@ fn held_back(plan: &TaskPlan, world: &World) -> bool {
 impl Stepper {
     #[must_use]
     pub(crate) const fn new(plan: Arc<TaskPlan>) -> Self {
+        Self::paged(plan, PAGE)
+    }
+
+    #[must_use]
+    pub(crate) const fn paged(plan: Arc<TaskPlan>, page: PageLimit) -> Self {
         Self {
             plan,
+            page,
             seeks: true,
             slack: None,
+            lease: None,
+            kept: Some(Vec::new()),
+        }
+    }
+
+    fn follow(&mut self, did: &PassKind, before: &[(TaskState, Leased)], world: &World) {
+        match did {
+            PassKind::Claimed if self.kept.is_some() => {
+                let mut claimed = leases(&self.plan, world);
+                claimed.retain(|(state, lease)| {
+                    *state == TaskState::Running && before.iter().all(|(_, stood)| stood != lease)
+                });
+                if let [(_, lease)] = claimed[..] {
+                    self.lease = Some(lease);
+                } else {
+                    (self.lease, self.kept) = (None, None);
+                }
+            }
+            PassKind::Idle | PassKind::Ended(_) => {
+                let ended = self.lease.take();
+                if let (PassKind::Ended(EndCause::Parked), Some(kept)) = (did, &mut self.kept) {
+                    kept.extend(ended);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -139,8 +186,8 @@ impl Role for Stepper {
             return Ok(Did::Idle);
         }
         if !ctx.is_hired() {
-            (self.seeks, self.slack) = (true, None);
-            let limits = RunLimits::new(u32::MAX, DEADLINE_MS, PAGE);
+            *self = Self::paged(Arc::clone(&self.plan), self.page);
+            let limits = RunLimits::new(u32::MAX, DEADLINE_MS, self.page);
             ctx.hire(runner_of(&self.plan, ctx), source(), limits);
         }
         let before = ctx.stamp();
@@ -149,9 +196,12 @@ impl Role for Stepper {
         if earlier == Some(Slack::Rested) || held_back(&self.plan, ctx.world()) {
             return Ok(Did::Idle);
         }
-        let Some(pass) = ctx.pass() else {
+        let kept = self.kept.as_deref().filter(|_| self.seeks);
+        let before_pass = leases(&self.plan, ctx.world());
+        let Some(pass) = ctx.pass(self.lease, kept.unwrap_or_default()) else {
             return Ok(Did::Idle);
         };
+        self.follow(&pass.did, &before_pass, ctx.world());
         let after = ctx.stamp();
         let (counter, seeks) = match pass.did {
             PassKind::Idle => (witness::IDLE, true),
@@ -170,7 +220,7 @@ impl Role for Stepper {
             return Ok(Did::Acted);
         }
         let sweeps = if seeks {
-            ctx.world().sweeps(&source(), PAGE)
+            ctx.world().sweeps(&source(), self.page)
         } else {
             0
         };
@@ -265,6 +315,126 @@ mod tests {
         }
     }
 
+    type Marked = (Option<Leased>, Vec<Leased>);
+
+    impl Stage {
+        fn mark_of(&mut self, kind: &str) -> Marked {
+            self.mark_in(kind, "")
+        }
+
+        fn mark_in(&mut self, kind: &str, leg: &str) -> Marked {
+            let before = self.count(kind);
+            self.rig.engine.take_starts();
+            self.role.step(&mut self.slot).expect("no failure");
+            assert_eq!(self.count(kind), before + 1, "a pass of kind {kind} {leg}");
+            let mut starts = self.rig.engine.take_starts();
+            assert_eq!(starts.len(), 1, "one start mark: {starts:?} {leg}");
+            starts.remove(0)
+        }
+
+        fn stored(&self) -> Leased {
+            let planned = &self.role.plan.expected.tasks[0];
+            let first = first_task(planned, &self.rig.shared.world);
+            let (_, task) = first.expect("the first task");
+            (task.id, task.fencing_token)
+        }
+
+        fn wait(&self, ms: u64) {
+            let world = &self.rig.shared.world;
+            world.move_store(Timestamp::from_millis(world.store_time().as_millis() + ms));
+        }
+    }
+
+    #[test]
+    fn a_stepper_hands_its_run_s_lease_and_the_leases_it_parked_to_the_start_marks() {
+        let mut stage = Stage::new();
+        stage.arrive(0);
+        assert_eq!(stage.mark_of(witness::CLAIMED), (None, vec![]));
+        let first = stage.stored();
+        assert_eq!(stage.mark_of(witness::STARTED), (Some(first), vec![]));
+        stage.grant_next(1, Grant::FailBefore);
+        assert_eq!(stage.mark_of(witness::QUIET), (Some(first), vec![]));
+        stage.wait(1);
+        assert_eq!(stage.mark_of(witness::RELAYED), (Some(first), vec![]));
+        assert_eq!(stage.mark_of(witness::ENDED), (Some(first), vec![]));
+        assert_eq!(stage.mark_of(witness::IDLE), (None, vec![first]));
+        stage.wait(50_000);
+        assert_eq!(stage.mark_of(witness::CLAIMED), (None, vec![first]));
+        let second = stage.stored();
+        assert_eq!(first.0, second.0);
+        assert_ne!(first.1, second.1, "the task's second run");
+        assert_eq!(stage.mark_of(witness::STARTED), (Some(second), vec![]));
+        assert_eq!(stage.mark_of(witness::ENDED), (Some(second), vec![]));
+        let task = stage.rig.shared.world.task(second.0).expect("the task");
+        assert_eq!(task.state, TaskState::Running, "an end without a park");
+        stage.wait(1);
+        assert_eq!(stage.mark_of(witness::IDLE), (None, vec![first]));
+        stage.slot.refill(0);
+        assert_eq!(stage.mark_of(witness::IDLE), (None, vec![]));
+        stage.wait(50_000);
+        assert_eq!(stage.mark_of(witness::CLAIMED), (None, vec![]));
+        let third = stage.stored();
+        assert_eq!(stage.mark_of(witness::STARTED), (Some(third), vec![]));
+        let world = Arc::clone(&stage.rig.shared.world);
+        stage.role.follow(&PassKind::Idle, &[], &world);
+        assert_eq!(stage.role.lease, None, "an idle pass");
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_claim_that_leaves_no_task_or_two_newly_claimed_stops_the_tracking_until_the_next_hire() {
+        use crate::plan_waits::completions;
+        for two in [false, true] {
+            let leg = &format!("two newly claimed: {two}");
+            let mut stage = Stage::new();
+            stage.arrive(0);
+            assert_eq!(
+                stage.mark_in(witness::CLAIMED, leg),
+                (None, vec![]),
+                "{leg}"
+            );
+            let first = stage.stored();
+            let world = Arc::clone(&stage.rig.shared.world);
+            let plan = Arc::clone(&stage.role.plan);
+            if two {
+                let rows = &plan.tasks[0].rows;
+                stage.arrive(rows.len() + completions(0, rows).len());
+                let host = stage.host();
+                let taken = host.intake(&source(), 1).expect("an intake");
+                let task = host.bind(taken.stored[0]).expect("a bind");
+                host.claim(task.expect("a new task")).expect("a claim");
+            }
+            let mut before = leases(&plan, &world);
+            assert_eq!(before.len(), 1 + usize::from(two), "{leg}");
+            before.retain(|_| !two);
+            stage.role.follow(&PassKind::Claimed, &before, &world);
+            assert_eq!((stage.role.lease, &stage.role.kept), (None, &None), "{leg}");
+            let mut before = leases(&plan, &world);
+            before.retain(|(_, lease)| *lease != first);
+            stage.role.follow(&PassKind::Claimed, &before, &world);
+            assert_eq!(
+                (stage.role.lease, &stage.role.kept),
+                (None, &None),
+                "a later claim of one task, {leg}"
+            );
+            assert_eq!(
+                stage.mark_in(witness::STARTED, leg),
+                (None, vec![]),
+                "{leg}"
+            );
+            stage.slot.refill(0);
+            stage.wait(50_000);
+            assert_eq!(
+                stage.mark_in(witness::CLAIMED, leg),
+                (None, vec![]),
+                "{leg}"
+            );
+            assert!(stage.role.lease.is_some(), "the next worker's claim, {leg}");
+            assert_eq!(stage.role.kept, Some(vec![]), "{leg}");
+            stage.rig.engine.release();
+        }
+    }
+
     #[test]
     fn a_seeking_round_and_a_run_s_start_make_the_port_calls_of_the_liveness_terms() {
         let mut stage = Stage::new();
@@ -281,6 +451,51 @@ mod tests {
         assert_eq!(stage.step(), (Did::Acted, PER_WAKE), "a run's start");
         assert_eq!(stage.count(witness::STARTED), 1);
         stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_stepper_s_page_bounds_the_chunk_that_its_worker_takes_in() {
+        for (page, stored) in [(1, 1), (2, 2), (4, 3)] {
+            let mut stage = Stage::new();
+            let page = PageLimit::new(page).expect("a page of rows");
+            stage.role = Stepper::paged(Arc::clone(&stage.role.plan), page);
+            let world = Arc::clone(&stage.rig.shared.world);
+            for key in ["k1", "k2", "k3"] {
+                world.push(0, arrival(key));
+            }
+            assert_eq!(stage.step().0, Did::Acted, "{page:?}");
+            let taken = world.pending_events(&source());
+            assert_eq!(taken.len(), stored, "{page:?}");
+            for key in ["k4", "k5", "k6"] {
+                world.push(0, arrival(key));
+            }
+            stage.slot.refill(0);
+            assert_eq!(stage.step().0, Did::Acted, "{page:?}, a second hire");
+            let taken = world.pending_events(&source());
+            assert_eq!(taken.len(), 2 * stored, "{page:?}, a second hire");
+            stage.rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_stepper_s_page_sets_the_count_of_its_slack_passes() {
+        for (page, swept) in [(1, 8), (2, 6), (4, 4)] {
+            let mut stage = Stage::new();
+            let page = PageLimit::new(page).expect("a page of rows");
+            stage.role = Stepper::paged(Arc::clone(&stage.role.plan), page);
+            for key in ["k1", "k2", "k3"] {
+                stage.rig.shared.world.push(0, arrival(key));
+            }
+            stage.host().intake(&source(), 3).expect("an intake");
+            for nth in 0..=swept {
+                stage.rig.engine.grant(A, nth, Grant::FailBefore);
+            }
+            for nth in 0..=swept {
+                let did = if nth < swept { Did::Acted } else { Did::Idle };
+                assert_eq!(stage.step(), (did, 1), "{page:?}, pass {nth}");
+            }
+            stage.rig.engine.release();
+        }
     }
 
     #[test]
