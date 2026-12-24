@@ -1,14 +1,25 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
-use super::{Case, Side, build, built_read, data, free_port, knob, up_over};
+use super::{Case, Side, build, built_read, data, event, free_port, knob, post, shell, up_over};
+
+const CHILD: &str = "TOD_CUTROWS_CHILD";
+const NAME: &str =
+    "cut_rows::the_built_read_is_tried_over_each_cut_of_a_leaf_between_two_images_of_a_made_row";
 
 const PAGE: usize = 4_096;
-const KIND: i64 = 10;
-const NAMES: [&str; 3] = ["store.db", "store.db-wal", "store.db-shm"];
+fn kind_of(made: &Made) -> i64 {
+    if made.own { 10 } else { kind() }
+}
+
+fn kind() -> i64 {
+    i64::try_from(knob("TOD_CUTROWS_KIND", 10)).unwrap_or(10)
+}
+pub(super) const NAMES: [&str; 3] = ["store.db", "store.db-wal", "store.db-shm"];
 const FILL: [u8; 20] = [
     0x88, 0x81, 0xA0, 0xA8, 0xF7, 0x85, 0xD2, 0x94, 0x1A, 0x01, 0xC2, 0xA4, 0x86, 0xAF, 0xA9, 0x34,
     0x00, 0xE0, 0xD4, 0x03,
@@ -21,6 +32,7 @@ struct Made {
     first: u8,
     old: (i64, usize),
     new: (i64, usize),
+    own: bool,
 }
 
 struct Cell {
@@ -50,6 +62,7 @@ fn states() -> Vec<Made> {
                     first,
                     old,
                     new,
+                    own: false,
                 });
             }
         }
@@ -87,10 +100,21 @@ fn states() -> Vec<Made> {
         (127, 71),
         (128, 71),
     );
+    for (old, new) in [(255, 256), (65_535, 65_536), (127, 128), (32_767, 32_768)] {
+        made.push(Made {
+            name: format!("the root's own source row, its version alone, {old} to {new}"),
+            key: b"intake".to_vec(),
+            behind: 0,
+            first: 0x01,
+            old: (old, 0),
+            new: (new, 0),
+            own: true,
+        });
+    }
     made
 }
 
-fn copied(from: &Path, to: &Path) -> bool {
+pub(super) fn copied(from: &Path, to: &Path) -> bool {
     let mut laid = fs::create_dir_all(to).is_ok();
     for name in NAMES {
         let _ = fs::remove_file(to.join(name));
@@ -174,7 +198,7 @@ fn frames(log: &[u8]) -> BTreeMap<u32, usize> {
 
 /// `laid` returns the main file as the checkpoint ahead of the update left it. `dir/cut` then holds that main file
 /// with the update in its log, and `dir/newer` holds a main file one update later with the log of `dir/cut`.
-fn laid(base: &Path, dir: &Path, made: &Made) -> rusqlite::Result<Vec<u8>> {
+fn laid(base: &Path, dir: &Path, made: &Made) -> rusqlite::Result<(Vec<u8>, usize)> {
     let (live, cut, newer) = (dir.join("live"), dir.join("cut"), dir.join("newer"));
     assert!(copied(base, &live), "the base store is copied");
     let engine = rusqlite::Connection::open(live.join(NAMES[0]))?;
@@ -186,41 +210,61 @@ fn laid(base: &Path, dir: &Path, made: &Made) -> rusqlite::Result<Vec<u8>> {
             row.get::<_, i64>(0)
         })
     };
+    let fill = knob("TOD_CUTROWS_FILL", 0);
+    let first = knob("TOD_CUTROWS_FILL_FIRST", fill).min(fill);
+    let filled = |from: u64, to: u64| -> rusqlite::Result<()> {
+        for nth in from..to {
+            let key = format!("fill-{nth:05}").into_bytes();
+            engine.execute(insert, (kind(), key, 3, body(0x01, 90)))?;
+        }
+        Ok(())
+    };
+    filled(0, first)?;
     let ahead = usize::try_from(knob("TOD_CUTROWS_AHEAD", 0)).unwrap_or(0);
     if ahead > 0 {
-        engine.execute(insert, (KIND, b"aa-ahead".to_vec(), 3, body(0x01, ahead)))?;
+        engine.execute(insert, (kind(), b"aa-ahead".to_vec(), 3, body(0x01, ahead)))?;
     }
-    engine.execute(
-        insert,
-        (KIND, &made.key, made.old.0, body(made.first, made.old.1)),
-    )?;
+    let own_put = "UPDATE record SET version = ?3 WHERE kind = ?1 AND key = ?2";
+    let put = |sql: &str, version: i64, length: usize| -> rusqlite::Result<usize> {
+        if made.own {
+            engine.execute(own_put, (10_i64, &made.key, version))
+        } else {
+            let row = (kind(), &made.key, version, body(made.first, length));
+            engine.execute(sql, row)
+        }
+    };
+    put(insert, made.old.0, made.old.1)?;
     for nth in 0..made.behind {
         let key = format!("zz-behind-{nth}").into_bytes();
-        engine.execute(insert, (KIND, key, 3, body(0x01, 60 + nth)))?;
+        engine.execute(insert, (kind(), key, 3, body(0x01, 60 + nth)))?;
     }
+    filled(first, fill)?;
     assert_eq!(pass()?, 0, "the checkpoint ahead of the update ran");
     let old = fs::read(live.join(NAMES[0])).expect("the main file ahead of the update");
-    let changed = engine.execute(
-        update,
-        (KIND, &made.key, made.new.0, body(made.first, made.new.1)),
-    )?;
+    let changed = put(update, made.new.0, made.new.1)?;
     assert_eq!(changed, 1, "the update changed the made row");
     assert!(
         copied(&live, &cut),
         "the pair with the update in its log is copied"
     );
     let later = made.new.0 + 1;
-    engine.execute(
-        update,
-        (KIND, &made.key, later, body(made.first, made.new.1)),
-    )?;
+    put(update, later, made.new.1)?;
     assert_eq!(pass()?, 0, "the checkpoint behind the second update ran");
     assert!(
         copied(&cut, &newer),
         "the log of the first update is copied"
     );
     fs::copy(live.join(NAMES[0]), newer.join(NAMES[0])).expect("the later main file is laid");
-    Ok(old)
+    put(update, later + 1, made.new.1)?;
+    let older = dir.join("older");
+    assert!(
+        copied(&live, &older),
+        "the pair of the third update is copied"
+    );
+    fs::write(older.join(NAMES[0]), &old).expect("the first main file is laid");
+    let select = "SELECT rootpage FROM sqlite_schema WHERE name = 'record'";
+    let root: i64 = engine.query_row(select, [], |row| row.get(0))?;
+    Ok((old, usize::try_from(root).unwrap_or(0)))
 }
 
 fn engine_reads(cut: &Path, to: &Path, made: &Made) -> String {
@@ -231,13 +275,14 @@ fn engine_reads(cut: &Path, to: &Path, made: &Made) -> String {
         let engine = rusqlite::Connection::open(to.join(NAMES[0]))?;
         let check: String = engine.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         let select = "SELECT version FROM record WHERE kind = ?1 AND key = ?2";
-        let version: i64 = engine.query_row(select, (KIND, &made.key), |row| row.get(0))?;
+        let version: i64 =
+            engine.query_row(select, (kind_of(made), &made.key), |row| row.get(0))?;
         Ok(format!("integrity_check={check} version={version}"))
     };
     read().unwrap_or_else(|error| format!("the engine's read ended: {error}"))
 }
 
-fn said(main: &Path) -> String {
+pub(super) fn said(main: &Path) -> String {
     match built_read(main) {
         None => "not read".to_owned(),
         Some(None) => "silent".to_owned(),
@@ -354,9 +399,80 @@ fn scan(dir: &Path, old_main: &[u8], made: &Made, tally: &mut BTreeMap<String, u
     scan
 }
 
+fn falling(dir: &Path, table: usize) -> String {
+    let place = (table.max(1) - 1) * PAGE;
+    let mut answers = Vec::new();
+    for name in ["cut", "newer"] {
+        let main = dir.join(name).join(NAMES[0]);
+        let Ok(file) = File::options().read(true).write(true).open(&main) else {
+            return "the main file did not open".to_owned();
+        };
+        let mut page = vec![0; PAGE];
+        if file.read_exact_at(&mut page, place as u64).is_err() {
+            return format!("page {table} lies beyond the main file");
+        }
+        if page[0] != 5 {
+            return format!("the table's root, page {table}, is a leaf");
+        }
+        let two = |at: usize| usize::from(u16::from_be_bytes([page[at], page[at + 1]]));
+        let (count, first, second) = (two(3), two(12) + 4, two(14) + 4);
+        let (one, other) = (page[first], page[second]);
+        if count < 2 || one >= 0x80 || other >= 0x80 {
+            return format!("page {table} holds no two keys of one byte");
+        }
+        let mut made = page.clone();
+        (made[first], made[second]) = (other, one);
+        file.write_all_at(&made, place as u64)
+            .expect("the made interior page is written");
+        answers.push(format!(
+            "{name}: keys {one} and {other} of {count} swapped: {}",
+            said(&main)
+        ));
+        file.write_all_at(&page, place as u64)
+            .expect("the interior page is written back");
+        answers.push(format!("{name}: written back: {}", said(&main)));
+    }
+    format!("the table's root, page {table}, an interior page: {answers:?}")
+}
+
+fn child(main: &Path) -> String {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut command = Command::new(exe);
+    command.args(["--exact", NAME, "--nocapture", "--test-threads=1"]);
+    let ran = command.env(CHILD, main).output().expect("the child runs");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("the child"))
+        .collect();
+    format!("status={:?} {lines:?}", ran.status.code())
+}
+
+fn checkpointed(main: &Path) -> rusqlite::Result<String> {
+    let engine = rusqlite::Connection::open(main)?;
+    let pass = "PRAGMA wal_checkpoint(TRUNCATE)";
+    let (busy, log, moved): (i64, i64, i64) =
+        engine.query_row(pass, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let check: String = engine.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    Ok(format!(
+        "busy={busy} log_frames={log} moved={moved} integrity_check={check}"
+    ))
+}
+
+fn version_of(main: &Path, made: &Made) -> rusqlite::Result<i64> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let engine = rusqlite::Connection::open_with_flags(main, flags)?;
+    let select = "SELECT version FROM record WHERE kind = ?1 AND key = ?2";
+    engine.query_row(select, (kind_of(made), &made.key), |row| row.get(0))
+}
+
 #[test]
 fn the_built_read_is_tried_over_each_cut_of_a_leaf_between_two_images_of_a_made_row() {
     let label = "cut-rows";
+    if let Some(main) = std::env::var_os(CHILD).map(PathBuf::from) {
+        println!("{label}: the child: {:?}", checkpointed(&main));
+        std::process::exit(0);
+    }
     if std::env::var_os("TOD_CUTROWS_WALK").is_none() {
         return;
     }
@@ -368,6 +484,10 @@ fn the_built_read_is_tried_over_each_cut_of_a_leaf_between_two_images_of_a_made_
     build(root, &side);
     let store = data(root).join("records");
     let base = held.root().join("cut-base");
+    let (spool, spool_base) = (data(root).join("spool"), held.root().join("spool-base"));
+    let kept = format!("cp -a {} {}", spool.display(), spool_base.display());
+    let back = format!("cp -a -T {} {}", spool_base.display(), spool.display());
+    assert!(shell(&kept), "{label}: the stopped root's spool is copied");
     assert!(
         copied(&store, &base),
         "{label}: the stopped root's record store is copied"
@@ -383,18 +503,23 @@ fn the_built_read_is_tried_over_each_cut_of_a_leaf_between_two_images_of_a_made_
         }
         all += 1;
         let dir = held.root().join(format!("made-{nth}"));
-        let old = match laid(&base, &dir, made) {
-            Ok(old) => old,
+        let (old, table) = match laid(&base, &dir, made) {
+            Ok(made) => made,
             Err(error) => {
                 println!("{label}: state {nth} ({}): not made: {error}", made.name);
                 continue;
             }
         };
         let newer = said(&dir.join("newer").join(NAMES[0]));
+        let older = said(&dir.join("older").join(NAMES[0]));
         let scan = scan(&dir, &old, made, &mut tally);
         reads += scan.reads;
+        if knob("TOD_CUTROWS_FILL", 0) > 0 {
+            println!("{label}: state {nth}: {}", falling(&dir, table));
+        }
         println!(
-            "{label}: state {nth}: {}: the main file one update later beside this log: {newer}",
+            "{label}: state {nth}: {}: the main file one update later beside this log: {newer}; the main \
+             file ahead of the update beside the log of the third update alone: {older}",
             made.name
         );
         for line in &scan.lines {
@@ -414,7 +539,46 @@ fn the_built_read_is_tried_over_each_cut_of_a_leaf_between_two_images_of_a_made_
                      started: came={} {}",
                     up.came, up.told
                 );
+                let refused = !up.came;
                 up.tried.stop();
+                if refused && std::env::var_os("TOD_CUTROWS_MEND").is_some() {
+                    let main = store.join(NAMES[0]);
+                    let mended = child(&main);
+                    let log = fs::metadata(store.join(NAMES[1])).map_or(0, |found| found.len());
+                    let behind = said(&main);
+                    let again = up_over(root, &side);
+                    let id = format!("cut-mend-{nth}");
+                    let posted = side.call(&post("/v1/intake", &event(&id)));
+                    let posted = posted.map(|(code, _)| code);
+                    let (came, up_ms) = (again.came, again.tried.up);
+                    let ended = again
+                        .tried
+                        .line()
+                        .replace(&root.display().to_string(), "<root>");
+                    let modes: Vec<String> = NAMES
+                        .iter()
+                        .map(|name| {
+                            let found = fs::metadata(store.join(name));
+                            found.map_or_else(
+                                |_| format!("{name}: none"),
+                                |found| {
+                                    format!("{name}: {:o}", found.permissions().mode() & 0o7777)
+                                },
+                            )
+                        })
+                        .collect();
+                    again.tried.stop();
+                    let _ = fs::remove_dir_all(&spool);
+                    assert!(shell(&back), "{label}: the spool is laid back");
+                    println!(
+                        "{label}: state {nth}: behind the refusal, the engine's checkpoint by a plain \
+                         child: {mended}; the log then holds {log} bytes; the built read: {behind}; a start: \
+                         came={came} up_ms={up_ms:?} ({ended}); the files' modes {modes:?}; a post answered \
+                         {posted:?}; behind its stop the row reads version {:?} (the update wrote {})",
+                        version_of(&main, made),
+                        made.new.0
+                    );
+                }
                 assert!(
                     copied(&base, &store),
                     "{label}: the root's own store is laid back"

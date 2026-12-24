@@ -21,6 +21,12 @@ mod first_use;
 #[path = "operator_pace/cut_rows.rs"]
 mod cut_rows;
 
+#[path = "operator_pace/fourth_read.rs"]
+mod fourth_read;
+
+#[path = "operator_pace/word_rows.rs"]
+mod word_rows;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -97,6 +103,16 @@ fn now_ms() -> u64 {
 
 fn built_read(main: &Path) -> Option<Option<&'static str>> {
     Some(tod_store_sqlite::read_pair(main))
+}
+
+fn memory_of(process: u32) -> String {
+    let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
+    let field = |name: &str| {
+        let line = status.lines().find(|line| line.starts_with(name));
+        line.map_or("-", |line| line[name.len()..].trim())
+            .to_owned()
+    };
+    format!("VmHWM={} VmRSS={}", field("VmHWM:"), field("VmRSS:"))
 }
 
 fn scratch_calls() -> Vec<u64> {
@@ -14835,11 +14851,28 @@ fn ended_by_kill(mut process: std::process::Child) {
 fn aimed(root: &Path, side: &Side, nth: u64) -> std::process::Child {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut command = Command::new("strace");
+    if std::env::var_os("TOD_TELL_FAIL_SYNC").is_some() {
+        command
+            .args([
+                "-f",
+                "-qq",
+                "-o",
+                "/dev/null",
+                "-e",
+                "trace=fsync,fdatasync",
+                "-P",
+            ])
+            .arg(data(root).join("records/store.db-wal"))
+            .arg("-e")
+            .arg(format!("inject=fsync,fdatasync:error=EIO:when={nth}"));
+    } else {
+        command
+            .args(["-f", "-qq", "-o", "/dev/null", "-e", "trace=pwrite64", "-P"])
+            .arg(data(root).join("records/store.db"))
+            .arg("-e")
+            .arg(format!("inject=pwrite64:signal=KILL:when={nth}"));
+    }
     command
-        .args(["-f", "-qq", "-o", "/dev/null", "-e", "trace=pwrite64", "-P"])
-        .arg(data(root).join("records/store.db"))
-        .arg("-e")
-        .arg(format!("inject=pwrite64:signal=KILL:when={nth}"))
         .arg(exe)
         .args(words())
         .envs(given(side))
@@ -15260,6 +15293,7 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             .collect();
         let behind_start = std::env::var_os("TOD_TELL_BEHIND_START").is_some();
         let mut at_stop: BTreeMap<String, (u64, usize, usize)> = BTreeMap::new();
+        let mut err_seen = 0_usize;
         for nth in 0..stops {
             let kind = if aim_writes > 0 {
                 "write"
@@ -15324,6 +15358,14 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
             }
             let mut process = process;
             let mut kind = kind;
+            if kind != "write" && std::env::var_os("TOD_TELL_HWM").is_some() {
+                println!(
+                    "{label}: memory: the start ahead of stop {nth} ({kind}): {}; the record log it started \
+                     over (log_bytes, frames, left_over_frames): {:?}",
+                    memory_of(process.id()),
+                    at_stop.get("records/store.db")
+                );
+            }
             if kind == "write" {
                 let gone =
                     |process: &mut std::process::Child| matches!(process.try_wait(), Ok(Some(_)));
@@ -15335,6 +15377,17 @@ fn each_read_of_a_main_file_against_its_log_is_tried_over_sound_stops_of_a_fed_s
                     let _ = support::signal(process.id(), support::SIGTERM);
                 }
                 let _ = process.wait();
+                if std::env::var_os("TOD_TELL_FAIL_SYNC").is_some() {
+                    let err = side.text("err");
+                    let new = err.get(err_seen..).unwrap_or("").lines();
+                    let new: Vec<&str> =
+                        new.filter(|line| !line.contains("scratch-time")).collect();
+                    println!(
+                        "{label}: stop {nth} {kind} aim={aim} at {} ms: the service said: {new:?}",
+                        from.elapsed().as_millis()
+                    );
+                    err_seen = err.len();
+                }
             }
             let ran = from.elapsed().as_millis();
             if kind == "term" {
