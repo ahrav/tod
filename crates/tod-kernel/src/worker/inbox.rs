@@ -231,7 +231,7 @@ impl Worker {
     /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
     /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
     /// `Err`, `settle_due_page` skips timeout settlement for that call. At each due row, `settle_due_page` first removes a
-    /// note with `by_walk` set, so `reached_note` notes the wait's sources anew. See
+    /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. See
     /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` and
     /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn settle_due_page(
@@ -248,7 +248,8 @@ impl Worker {
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
-            if self.noted.get(&id).is_some_and(|note| note.by_walk) {
+            let due = Some(wait.deadline);
+            if self.noted.get(&id).is_some_and(|note| note.due != due) {
                 self.noted.remove(&id);
             }
             let mut after = match self.completion_after.take() {
@@ -281,6 +282,9 @@ impl Worker {
                     }
                     _ => {}
                 }
+            }
+            if let Some(note) = self.noted.get_mut(&id) {
+                note.due = due;
             }
             self.due_after = Some((wait.deadline, Key::Wait(id)));
         }
@@ -345,6 +349,7 @@ type Lasts = Result<BTreeMap<SourceId, Position>, KernelError>;
 #[derive(Default)]
 pub(super) struct WaitNote {
     by_walk: bool,
+    due: Option<Timestamp>,
     lasts: BTreeMap<SourceId, Position>,
 }
 
@@ -517,10 +522,13 @@ mod tests {
     use tod_core::ports::runner::InMemoryRunner;
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
-        CancelRule, CompartmentId, CorrelationId, DeliveryKey, EventKind, Key, Position, ScopeId,
-        Serves, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryKey, EventKind, Key, Note,
+        Position, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
+        WaitState,
     };
+    use tod_core::verbs::{CallKind, call_note_id};
 
+    use super::WaitNote;
     use crate::worker::{RunLimits, TakeIn, Worker};
 
     #[test]
@@ -595,5 +603,82 @@ mod tests {
             assert_eq!((wait.state, worker.noted.len()), expected);
             assert!(worker.noted.contains_key(&other), "the other wait's note");
         }
+    }
+
+    #[test]
+    fn a_page_of_the_walk_and_a_due_page_at_4_096_notes_each_drop_every_note() {
+        let wired = InMemoryPorts::new(0);
+        let source = SourceId::new("noted").expect("a valid source");
+        let runner = Arc::new(InMemoryRunner::default());
+        let limits = RunLimits::new(1, 1, PageLimit::new(1).expect("a page of one row"));
+        let sources = vec![source.clone()];
+        let mut worker = Worker::new(wired.ports(), runner, sources, limits).expect("a worker");
+        let at = Timestamp::from_millis(1);
+        let id = |nth: u64| CorrelationId::mint(at, nth.into()).expect("an id");
+        let due = |nth: u64| Timestamp::from_millis(nth + 1);
+        let scope = ScopeId::mint(at, 1).expect("an id");
+        let home = CompartmentId::of(scope);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        for nth in [1, 2] {
+            let task = TaskId::mint(at, nth.into()).expect("an id");
+            let wait = Wait::new(id(nth), task, trigger, due(nth), rule, scope, home, at);
+            let mut parked = Task::new(task, Serves::Goal, scope, home, at);
+            parked.state = TaskState::Waiting;
+            let call = call_note_id(CallKind::Tool, id(nth), at).expect("an id");
+            let mut call = Note::new(call, ContentHash::of(b"command"), scope, home, at);
+            call.sources = vec![Key::Wait(id(nth))];
+            let rows = Transaction::new()
+                .put(Record::Task(parked), Expect::Absent)
+                .put(Record::Wait(wait), Expect::Absent)
+                .put(Record::Note(call), Expect::Absent);
+            assert_eq!(wired.record_store().commit(rows), Ok(()));
+        }
+        wired.record_store().set(at);
+        let push = |key: &str| {
+            let key = DeliveryKey::new(key).expect("a valid key");
+            let kind = EventKind::new("build").expect("a valid kind");
+            let arrival = Arrival::new(key, kind, vec![], vec![]);
+            wired.intake().push(&source, arrival)
+        };
+        let first = push("first");
+        let full = |from: u64| {
+            let note = |by_walk| WaitNote {
+                by_walk,
+                lasts: BTreeMap::from([(source.clone(), first)]),
+                ..WaitNote::default()
+            };
+            let notes = (from..from + 4_096).map(|nth| (id(nth), note(nth % 2 == 0)));
+            notes.collect::<BTreeMap<_, _>>()
+        };
+        let read = |worker: &Worker| {
+            let notes = worker.noted.iter();
+            let notes = notes.map(|(id, note)| (*id, note.by_walk, note.lasts[&source]));
+            let states = [1, 2].map(|nth| {
+                let row = worker.kernel.load::<Wait>(&Key::Wait(id(nth)));
+                row.expect("a read").expect("the wait's row").0.state
+            });
+            (notes.collect::<Vec<_>>(), states)
+        };
+        let done = &mut TakeIn::default();
+        use WaitState::{Cancelled, Open};
+
+        worker.reached.insert(source.clone(), Position::START);
+        worker.noted = full(2);
+        assert_eq!(worker.walk_open_calls(&[], done), Ok(()));
+        let expected = (vec![(id(1), true, first)], [Open, Open]);
+        assert_eq!(read(&worker), expected, "the walk's first page");
+
+        worker.reached.insert(source.clone(), first);
+        let newer = push("newer");
+        assert_eq!(worker.walk_open_calls(&[], done), Ok(()));
+        let expected = (vec![(id(2), true, newer)], [Cancelled, Open]);
+        let what = "the next page notes the second wait anew, whose dropped note is reached";
+        assert_eq!(read(&worker), expected, "{what}");
+
+        worker.noted = full(3);
+        wired.record_store().set(due(2));
+        assert_eq!(worker.settle_due_page(&[], None, done), Ok(()));
+        let expected = (vec![(id(2), false, newer)], [Cancelled, Open]);
+        assert_eq!(read(&worker), expected, "the due page");
     }
 }

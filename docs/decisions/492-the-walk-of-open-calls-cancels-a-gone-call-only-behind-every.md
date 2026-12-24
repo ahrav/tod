@@ -56,6 +56,11 @@ reads as once for each wait's first gone sight. The due walk of entry 480 keeps 
 There the wait's deadline has passed, so an answer that arrives behind the sample arrived behind the deadline. Here the wait
 stands ahead of its deadline, and a cancel with the answer unread is the loss that this entry removes.
 
+Its Scope item 8 orders the sentence that the walk meets no note of the hold ahead of a deadline, and its items 1.1 and 2 order
+no drop of such a note. A write that moves a wait's stored deadline makes that sentence false. The lead ruled on 24 December,
+behind review round 1, that the walk drops the note at its first gone sight. Review round 2 found the same state in the due
+walk, which drops the note as well. Both stand under "The notes".
+
 ## The notes
 
 The notes are entry 480's: one map, `noted`, and one bound, `NOTED_WAITS`. Each note carries a flag that the walk sets, and
@@ -70,16 +75,30 @@ of the deadline. With the walk's note in the place of the hold's, the first pass
 stores the timeout with the answer unread. An outside measurement of 23 December read the same on a scratch form with one
 map and no drop: the wait was timed out in the first pass past the deadline, with its answer unread behind 30 or 40 repeats.
 
-The hold notes a wait at or past its deadline, so the walk could meet such a note ahead of a deadline by two roads.
+The hold notes a wait at or past its deadline, so a note of the hold could stand ahead of a deadline by two roads.
 
 - *The store's clock goes back.* The contract of the record store port, `crates/tod-core/src/ports/record_store.rs`, closes
-  this road: "Readings of `now` on one handle form a nondecreasing sequence." No cure and no case is built for it.
-- *A write moves the wait's stored deadline to a later time.* No verb of the kernel makes that write today. The walk closes
-  this road itself: at the first gone sight it drops the hold's note and notes the wait anew, so the positions of an older due
-  sight are never the positions of a walk's note. With the older note marked in its place, the cancel comes once the take is at
-  the older positions, with an answer above them unread.
+  this road: "Readings of `now` on one handle form a nondecreasing sequence." No case is built for it. The walk's drop, below,
+  does not ask by which road a note came.
+- *A write moves the wait's stored deadline to a later time.* No verb of the kernel makes that write today. Each case of this
+  state lays it by a peer's write.
 
-A failed call of `last` at a first gone sight changes no note, so a note of the hold stays there unmarked.
+The worker drops the older note at two places, so its positions, of a due sight of the older deadline, decide neither the walk's
+cancel nor the timeout at the new deadline.
+
+- *The walk, at the first gone sight ahead of the deadline*, where the pass is not clear and `last` answers. It then notes the wait
+  anew. With the older note marked in its place, the cancel comes once the take is at the older positions, with an answer above
+  them unread. Where the call of `last` fails, or the pass is clear and its cancel does not commit, the hold's note stays,
+  unmarked.
+- *The due walk, at a due row.* A note of the hold keeps the deadline that the row held when the note was taken, in the field
+  `due`. The due walk drops a note whose deadline differs from the row's and notes the wait anew. This covers a clock that goes
+  straight to the new deadline, a call of `last` that failed in the walk, and a walk at rest. With the older note in place the
+  timeout is stored in the first take at the new deadline, with an answer that came ahead of it unread. A note of the walk holds
+  no deadline, so the one comparison drops it as well. A note taken for the deadline that stands keeps its positions, as entry
+  480 has it. The comparison reads the row of the due page. A write that moves the deadline later behind that read is met by the
+  settlement's own reading: it stores no timeout ahead of the deadline that it loads.
+
+A failed call of `last` at a due row takes no note, and that read of the due page stores no timeout.
 
 Where the bound's clear drops the note of a kept wait, the next page of the walk that lists the wait meets the call as at a
 first sight. That is a page of the walk under way where the wait stands ahead of the walk's cursor, and else a page of the
@@ -116,7 +135,8 @@ draft: the in-memory stores, one host, made cases of one run.
   earlier row, since the calls judge different waits and a later one can succeed. A page of 64 gone waits ahead of their
   deadlines can so make 64 failing calls for one source. Each can move that source's cursor by one, where no newer check or
   failure stands on it and the store takes the write. A failed call takes no note, so the next period repeats them.
-- *A failed serve.* The note leaves ahead of the serve, so a kept wait gets one serve, as a row of the page does. The note is
+- *A failed serve.* In the service of a kept wait the note leaves ahead of the serve, so the service gives each note one serve, as
+  a row of the page gets one. A kept wait that the page lists is served there with its note in place, and it stays kept. The note is
   no promise to try until a cancel commits: a serve can answer `Unavailable` for a cause that stays, such as a stored command
   whose bytes do not match their hash, and a kept note would repeat it in each pass. A failed load of the wait keeps the
   note, since no serve has begun. The note is gone as well behind a serve that ends with nothing done, as where the sandbox
@@ -144,7 +164,9 @@ draft: the in-memory stores, one host, made cases of one run.
   pause, asks `last` once a source that read, also between two walks.
 - *The work of one call.* One call serves every kept wait whose note is reached, and `NOTED_WAITS`, 4,096, is its one bound. A
   take-in beside a held run makes those serves ahead of the run's next renewal, where a walk's page before was at most
-  `RunLimits::page` rows. Each serve asks the sandbox once.
+  `RunLimits::page` rows. Each serve probes the sandbox at most once, and submits at most once: where the job is gone, an instance
+  of the wait's limit stands again, and the checks of the task, its scopes, the stored command and the clock pass. A serve whose
+  task is no longer parked does neither. The 4,096 counts kept waits, and no sandbox call and no time.
 - *A pause behind the read.* A pause that commits behind the call's read of the scope row stops neither the service of the
   kept waits, up to 4,096 of them, nor the walk's page behind it. Before, it was the page alone. This bounds waits, and no
   time.
@@ -183,6 +205,12 @@ first gone sight of the wait.
 - Line 184: "The read holds for a pause that stands when the walk reads the row: a pause that commits behind the read does not
   stop that take-in's page, at most one page of calls, and a submit that the sandbox took is not taken back." Now such a pause
   does not stop the service of the kept waits either, which stands ahead of the page and is bounded by `NOTED_WAITS`.
+- Line 189: "A call whose serve fails (a read of its rows, of the instances, of the task's chain, of the command, of the clock or
+  of the stored completions, the repeat's read denial, or the cancel's commit) is passed: the error is dropped, the cursor moves
+  behind its row, and the walk goes on, as the due walk goes on behind a failed settle." Now the service of a kept wait drops the
+  error as well, and there no cursor moves.
+- Line 192: "The next walk meets the call again." Now the page of the same call, or a later page of the walk under way, can meet
+  a kept wait whose serve failed.
 - Line 202: "On the other paths (a repeat, a walk of the parker itself, a cancel behind an expired kept lease) the period is
   the added delay itself." Now a cancel that waits comes one or more passes behind the walk that first sees the call.
 - Line 204: "A take-in in which no walk is due makes one read of the store's clock more than before and no other call." Now
@@ -196,9 +224,17 @@ first gone sight of the wait.
 - Line 211: "Walks start at least one period apart and read one page a take-in, so each worker probes each parked tool call
   once a walk, and the gap between two probes of one call is one period and the take-ins of the walk that reaches it; a
   repeat costs one submit." Now a kept wait's call is probed once more when its note is reached, between two walks or beside
-  one.
+  one, and submitted once more there where an instance of the wait's limit stands again and the checks pass.
+- Line 213: "A call that the sandbox does not take is submitted once a walk, by each worker, until its deadline." Now the service
+  of a kept wait can submit it once more for each note that is reached, on the same conditions, between two walks or in a take-in
+  whose page submits it again. Each such submit carries the same job id.
 - Line 241: "The kernel submits it again under its own id where its probe reads `Gone`, and cancels its wait where the task
   holds no instance of the wait's limit and the search finds no pending completion." Now the walk's cancel waits.
+- Line 285: "A call that the sandbox refuses every time, as one whose stored command it does not accept, is submitted once a walk by
+  each worker until its deadline." Now the service of a kept wait can submit it once more for each note that is reached, as at
+  line 213.
+- Line 290: "A call whose serve failed in a walk, and a call made behind a walk's first page on a new instance, wait for the next
+  walk as well." Now a kept wait whose serve failed in the service can be met by a page of the walk under way, as at line 192.
 - Line 299, its second sentence: "An instance that has ended at its limit and that `held` no longer lists is a lost instance
   to the rule: its call's wait is cancelled where a walk or a waking pass meets it ahead of the due walk's timeout, so a wait
   at or past its deadline ends `Cancelled` or `TimedOut` by which pass comes first." Now a walk that meets it ahead of the
@@ -238,18 +274,26 @@ first gone sight of the wait.
 
 **Of `276-a-held-run-s-pass-takes-in-at-a-bound-of-1-000-ms.md`.**
 
-- Line 208, its second sentence: "The take-in's own time lies between the pass's judgments and its relay, under the run's
+- Line 179: "The sentence that the worker "does one bounded piece of work in a pass" (#72's decision 4 and
+  `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`) stands: a pass at the bound makes one take-in of at most one
+  page a source and one relay, as a seeking pass makes its bounded rounds of intake and claims (#418)." Now the one take-in also
+  serves each kept wait of the worker whose note is reached, beside the walk's page and ahead of the relay. The work stays bounded:
+  `NOTED_WAITS`, 4,096, bounds the count of those waits. The arrivals that a take-in takes from a source do not change.
+- Line 208: "The take-in's own time lies between the pass's judgments and its relay, under the run's
   lease, where before this entry the worker held no run while it took in; one take-in is at most one page a source." Now that
   time holds the service of the kept waits as well, up to `NOTED_WAITS` of them.
 - Line 213: "The due waits and the walk of open calls drain at one page a take-in too, and a completion search that resumes
   leaves the rest of the due page to a later take-in." Now a take-in also serves every kept wait whose note is reached, beside
   the walk's page.
 
-**Of `384-what-the-mutation-runs-of-ticket-384-added.md`**, line 20, its second sentence: "This entry reads it as equivalent
-over the ports, with no case, since one take-in meets no key twice:". Now one take-in can meet the key of a kept wait twice.
-Where an instance of the wait's limit stands again and the stored command reads absent, the service of the kept wait puts the
-key on the lost list and drops the note, and the walk's page of the same call can serve the wait again. The test of `contains`
-in `lose` then keeps the key once, and a case holds it.
+**Of `384-what-the-mutation-runs-of-ticket-384-added.md`.**
+
+- Line 20: "This entry reads it as equivalent over the ports, with no case, since one take-in meets no key twice:". Now one take-in
+  can meet the key of a kept wait twice. Where an instance of the wait's limit stands again and the stored command reads absent,
+  the service of the kept wait puts the key on the lost list and drops the note, and the walk's page of the same call can serve the
+  wait again. The test of `contains` in `lose` then keeps the key once, and a case holds it.
+- Line 28, one of the grounds for it: "The walk reads one page in a take-in and names a wait by its own key." Now the walk also
+  serves the kept waits in a take-in, ahead of its page, and can name one wait in both.
 
 **Of `418-a-seeking-pass-claims-behind-each-chunk-of-its-take-in.md`**, line 109: "Of
 `384-what-the-mutation-runs-of-ticket-384-added.md`, which reads the test of `contains` in `lose` as equivalent "since one
@@ -258,17 +302,26 @@ payload is lost at each of them, and `lose` keeps its key once." Now one take-in
 
 **Of `480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`**, by the first words of each sentence.
 
+- "A due wait's timeout is stored once each source that is not unread has reached the position that `last` answered for it at
+  the wait's first due sight at which that source was not unread." Now the first due sight is that of the deadline which the row
+  holds: behind a write that moved the deadline, the due walk notes the wait anew.
 - "2. *The note.*": "In `noted`, in memory alone, the worker keeps for each wait a last position of each source." Now it
-  keeps a flag beside them, which says that the walk took the note.
+  keeps two fields beside them: a flag, which says that the walk took the note, and the deadline of the row for which the hold took
+  it.
 - "It takes a source's position at the first due sight of the wait at which that source is not unread, so a source that was
   unread at the wait's first due sight joins the note at the first due sight behind a take that reads it." Now the walk of
   open calls takes positions as well, at its first gone sight ahead of the deadline and at each later service of the kept
   wait.
 - "Each position is taken once: later appends and later answers do not move it." Now that holds within one note. The hold's
   first due sight drops the walk's note and takes the positions anew, and the walk's first gone sight does the same with a
-  note of the hold.
+  note of the hold. So does the due walk with a note that the hold took for another deadline.
 - "The note leaves when the wait's timeout is stored, and where the settlement answers that the wait is settled already." Now
-  the walk's note also leaves at the wait's first due row and at the service of the kept wait.
+  the walk's note also leaves at the wait's first due row and at the service of the kept wait. A note of the hold also leaves at
+  the walk's first gone sight ahead of a deadline, where the pass is not clear and `last` answers, and at a due row that holds
+  another deadline.
+- Line 121, in limit (c): "Each source joins once while the note stands: the clear of limit (e) and the new worker of limit (f) note
+  the wait again at later positions." Now the walk's first gone sight and a due row of a moved deadline note it again at later
+  positions as well.
 - "A pass with no due sight makes the port calls it made before, in their order, with one exception: a walk that reaches the
   cancel of a parked call reads the store's clock once more for each attempt of that cancel that reaches the deadline's
   check." Now a pass with a gone sight ahead of the deadline or with a kept wait makes the calls named under "What the rule
@@ -282,7 +335,8 @@ payload is lost at each of them, and `lose` keeps its key once." Now one take-in
   position, so a wait's timeout has no bound in that schedule." Now the walk's notes count toward the bound, and the cancel
   of a kept wait has no bound in that schedule either, ahead of its deadline.
 - "No case reads the bound through a pass, and none reads a note that stays behind a stored timeout." Now case G7 reads that
-  the stored timeout takes the note away. No case reads the bound through a pass.
+  the stored timeout takes the note away, and a unit case reads the bound through one call of the walk's page and one of the due
+  page. No case reads it through a whole pass.
 - "Where the backend's clock reads later, the instance ends while the store still reads ahead of the deadline, and a walk in
   that window cancels the wait with its answer unread, as `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md` has it
   for a lost instance." Now a walk in that window cancels the wait only behind the deliveries that stood unread.
@@ -357,9 +411,11 @@ handled key.
   `Cancelled`, with the answer unread.
 - G7, `a_stored_timeout_takes_the_note_of_its_wait_away`, in the test module of `crates/tod-kernel/src/worker/inbox.rs`: a due wait
   is held with its note, and behind the source's read to that position it is `TimedOut` with its note gone and the note
-  of another wait in place.
+  of another wait in place. Review round 1 added that second note to the case. Its counts of the notes read 2 while the wait is
+  held and 1 behind the timeout, where they read 1 and 0 before, and one more assertion finds the second note by its id. No
+  assertion left the case.
 
-Eleven cases beside them hold parts of the rule that G1 to G7 leave open.
+Sixteen cases beside them hold parts of the rule that G1 to G7 leave open.
 
 - `an_answer_appended_behind_the_ask_for_another_row_is_waited_for`: two gone calls on one page, and the second call's answer
   appended right behind the first row's ask. The second wait reads `Open` and then `Completed`. With one ask a call of the walk
@@ -372,14 +428,28 @@ Eleven cases beside them hold parts of the rule that G1 to G7 leave open.
   next pass cancels it by the first note. A wait whose first call of `last` failed is cancelled by the next period's walk.
 - `a_later_round_that_reaches_the_note_leaves_the_cancel_to_the_next_pass`: the pass's second round stores an event and reaches
   the note, the wait stays `Open`, and the next pass cancels it.
-
 - `a_failed_last_at_the_first_sight_flags_no_note_of_the_hold`: a due wait is held with its note, a peer moves its deadline
-  60,000 ms on, and the walk's one call of `last` fails. The wait stays `Open` with its answer unread and ends `Completed`.
-  Under a form that hands the failed answer on to the note and the flag, the hold's note is marked as the walk's and the wait
-  reads `Cancelled`.
+  60,000 ms on, and the walk's one call of `last` fails. The wait stays `Open` with its answer unread and ends `Completed`, and no
+  later take-in asks `last`, so no note is served. Under a form that hands the failed answer on to the note and the flag, the
+  hold's note is marked as the walk's and the wait reads `Cancelled`.
 - `the_walk_notes_anew_a_wait_that_the_hold_has_noted`: the same state, laid by a write that no verb of the kernel makes today,
-  with `last` answering. The wait reads `Open`, `Open` and `Completed`. With the hold's note left in place it reads `Cancelled`
-  in the second take-in, with its answer unread.
+  with `last` answering in the walk's one call. The wait reads `Open`, `Open` and `Completed`, and with no answer pushed `Open`,
+  `Open` and `Cancelled`, which only a new note of the walk can store there. With the hold's note marked in its place it reads
+  `Cancelled` in the second take-in, with its answer unread.
+- `a_wait_whose_deadline_moved_is_held_from_its_new_due_sight`: the same state with the clock at the new deadline, moved there
+  straight, or behind a take-in whose walk's one call of `last` failed. The wait reads `Open`, `Open` and `Completed`, and with no
+  answer `Open`, `Open` and `TimedOut`. With the older note in place it reads `TimedOut` in the first take-in at the new deadline,
+  with its answer unread.
+- `a_row_that_is_clear_deferred_or_due_leaves_no_note_of_the_walk`: four states in which the walk's page takes no note. Each is
+  read by its calls of `last` and by the next take-in, which reads the scope row 0 times: a clear pass that cancels, a clear pass
+  whose cancel fails, a row whose completion the take deferred, and a row at its deadline.
+- `a_note_taken_with_no_source_read_fills_once_the_source_reads`: the one source does not read at the first gone sight, so no
+  source is asked. The source joins the note in the next take-in, and the one behind it cancels the wait.
+- `a_failed_read_ahead_of_the_kept_waits_serves_none_and_keeps_each_note`: the take-in in which the walk's read of the scope row
+  or of the clock fails loads no kept wait, and the next one cancels it.
+- `a_page_of_the_walk_and_a_due_page_at_4_096_notes_each_drop_every_note`, beside G7: with 4,096 notes, half of them the walk's, the
+  walk's page notes a new wait alone, the next page notes a wait anew whose dropped note is reached, and at 4,096 notes again the
+  due page notes a wait alone.
 - `each_kept_wait_is_served_by_its_own_note`: two gone calls whose notes stand 64 deliveries apart, in both orders of their
   ids. The take between the two notes cancels the first alone, and the second ends `Completed`. Two further legs: the first
   wait falls due while the second is kept, and the load of the first fails while the second is served.
