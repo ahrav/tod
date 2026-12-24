@@ -417,7 +417,7 @@ handled key.
   held and 1 behind the timeout, where they read 1 and 0 before, and one more assertion finds the second note by its id. No
   assertion left the case.
 
-Sixteen cases beside them hold parts of the rule that G1 to G7 leave open.
+Eighteen cases beside them hold parts of the rule that G1 to G7 leave open.
 
 - `an_answer_appended_behind_the_ask_for_another_row_is_waited_for`: two gone calls on one page, and the second call's answer
   appended right behind the first row's ask. The second wait reads `Open` and then `Completed`. With one ask a call of the walk
@@ -442,6 +442,19 @@ Sixteen cases beside them hold parts of the rule that G1 to G7 leave open.
   straight, or behind a take-in whose walk's one call of `last` failed. The wait reads `Open`, `Open` and `Completed`, and with no
   answer `Open`, `Open` and `TimedOut`. With the older note in place it reads `TimedOut` in the first take-in at the new deadline,
   with its answer unread.
+- `a_kept_wait_that_falls_due_behind_its_note_is_held_from_its_due_sight`: the walk notes a wait behind 200 repeats, 70 more and
+  the answer arrive ahead of the deadline, and the wait falls due with the take short of the walk's note. From there it reads
+  `Open` in three take-ins and `Completed` in the fourth. With a second source that is unread at the walk's sight, so that the
+  note lacks it, and 40 repeats in the first, it reads `Open` and `Completed`. With no answer each ends `TimedOut` in the same
+  take-in. Each leg plays with no failed call of `last`, with one at the walk's sight and with one at the due sight. With the
+  walk's note kept at the due row while the take is short of it, or while it lacks a source, the wait reads `TimedOut` with its
+  answer unread.
+- `a_note_of_the_hold_that_the_take_has_not_reached_leaves_where_the_deadline_moved`: a due wait is held behind 300 repeats, and
+  with the take short of the hold's note a peer moves its deadline 60,000 ms on, a write that no verb of the kernel makes today.
+  70 repeats and the answer follow. The walk meets the wait ahead of the new deadline, or the clock goes straight to it, each with
+  no failed call of `last` and with one. The wait reads `Open` in four take-ins and `Completed` in the fifth. With no answer the
+  fifth reads `Cancelled` on the walk's road, `Open` there behind the failed call, and `TimedOut` on the due walk's. With the
+  hold's note kept while the take is short of it, the wait reads `Cancelled` or `TimedOut` in the fourth, with its answer unread.
 - `a_row_that_is_clear_deferred_or_due_leaves_no_note_of_the_walk`: four states in which the walk's page takes no note. Each is
   read by its calls of `last` and by the next take-in, which reads the scope row 0 times: a clear pass that cancels, a clear pass
   whose cancel fails, a row whose completion the take deferred, and a row at its deadline.
