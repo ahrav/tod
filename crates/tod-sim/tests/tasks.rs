@@ -1068,7 +1068,7 @@ mod witness {
 
     /// Each tuple names a wait case. The first list identifies oracle functions that must record a premise for
     /// every seed in `0..64`; the second list identifies those that must record one for one seed at least.
-    const JUDGED: [(&str, &[&str], &[&str]); 4] = [
+    const JUDGED: [(&str, &[&str], &[&str]); 6] = [
         (
             wait_cases::I3,
             &["i3_c", "end_waits", "commit_step", "end_work"],
@@ -1087,6 +1087,16 @@ mod witness {
         (
             wait_cases::I11,
             &["fact_paths", "i6_c", "commit_step", "end_work"],
+            &[],
+        ),
+        (
+            wait_cases::I6_WORKER,
+            &["pass_fence", "i6_c", "end_work"],
+            &[],
+        ),
+        (
+            wait_cases::I6_PAGED,
+            &["pass_fence", "i6_c", "end_work"],
             &[],
         ),
     ];

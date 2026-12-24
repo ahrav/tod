@@ -907,6 +907,51 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
     tally
 }
 
+pub fn pass_fence(
+    held: Option<Leased>,
+    guards: &[Leased],
+    before: &Snapshot,
+    after: &Snapshot,
+) -> Tally {
+    const NAME: &str = "pass_fence";
+    let stands = |held: &Leased| before.task(held.0).map(|row| row.fencing_token) == Some(held.1);
+    let Some(lease) = held.filter(stands) else {
+        return rule(NAME, false);
+    };
+    let mut tally = rule(NAME, true);
+    for (task, _) in guards.iter().filter(|guard| **guard != lease) {
+        fail(&mut tally, NAME, "fence.other", Key::Task(*task));
+    }
+    if guards.is_empty() && owes_guard(lease.0, before, after) {
+        fail(&mut tally, NAME, "fence.owed", Key::Task(lease.0));
+    }
+    tally
+}
+
+fn owes_guard(task: TaskId, before: &Snapshot, after: &Snapshot) -> bool {
+    let rows = before.task(task).zip(after.task(task));
+    let row_owes = rows.is_some_and(|(held, later)| {
+        let mut read = held.clone();
+        read.exposed |= later.exposed;
+        read.read_private |= later.read_private;
+        let same_or_excused = *later == read || *later == wakes(held);
+        held.state == TaskState::Running
+            && later.fencing_token == held.fencing_token
+            && !same_or_excused
+    });
+    let mut waits = after.waits().filter(|wait| wait.task == task);
+    let mut sends = after
+        .operations()
+        .filter(|sent| sent.task == task && sent.state == OperationState::Dispatched);
+    let intended = |id| {
+        let row = before.operation(id);
+        row.is_some_and(|row| row.state == OperationState::Intended)
+    };
+    row_owes
+        || waits.any(|wait| before.wait(wait.correlation_id).is_none())
+        || sends.any(|sent| intended(sent.id))
+}
+
 pub fn finished(mark: &Mark, window: Option<Window>) -> Tally {
     const NAME: &str = "finished";
     let mut tally = rule(NAME, true);
@@ -2902,6 +2947,116 @@ mod tests {
                 (vec![], 0),
                 "a change that stores a wait already settled"
             );
+        }
+
+        #[test]
+        fn pass_fence_excuses_two_facts_and_judges_the_held_task_alone() {
+            use tod_core::records::OperationState::Dispatched;
+            use tod_core::records::TaskState::{Running, Waiting};
+
+            use super::super::pass_fence;
+            let other = TaskId::mint(START, 30).expect("a time inside the id range");
+            let [lease, theirs] = [task(), other].map(|id| (id, FencingToken::INITIAL));
+            let row = |state, exposed, read_private| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                (held.state, held.exposed, held.read_private) = (state, exposed, read_private);
+                held
+            };
+            let moved = |held: &Task| {
+                let mut later = held.clone();
+                later.lease_expires_at = Some(START);
+                later
+            };
+            let at = |held: &Task| vec![Record::Task(held.clone())];
+            let judge = |guards: &[(TaskId, FencingToken)], from, to| {
+                let tally = pass_fence(Some(lease), guards, &snapshot(from), &snapshot(to));
+                (concerns(&tally), tally.premise_count("pass_fence"))
+            };
+            let fails = |clause, id| (vec![(clause, Concern::Key(Key::Task(id)))], 1);
+            let (passes, owed) = ((vec![], 1), fails("fence.owed", task()));
+
+            let plain = row(Running, false, false);
+            for (exposed, read_private) in [(true, false), (false, true), (true, true)] {
+                let read = row(Running, exposed, read_private);
+                assert_eq!(judge(&[], at(&plain), at(&read)), passes, "{read:?}");
+                assert_eq!(judge(&[], at(&read), at(&plain)), owed, "{read:?} cleared");
+                let wide = judge(&[], at(&plain), at(&moved(&read)));
+                assert_eq!(wide, owed, "{read:?} and an expiry");
+            }
+            let asleep = row(Waiting, false, false);
+            assert_eq!(judge(&[], at(&asleep), at(&moved(&asleep))), passes);
+            let mut raised = plain.clone();
+            raised.fencing_token = lease.1.successor().expect("a next token");
+            assert_eq!(judge(&[], at(&plain), at(&raised)), passes);
+            let next = [(task(), raised.fencing_token)];
+            assert_eq!(judge(&next, at(&raised), at(&raised)), (vec![], 0));
+            assert_eq!(
+                judge(&next, at(&plain), at(&plain)),
+                fails("fence.other", task())
+            );
+            let second = judge(&[lease, theirs], at(&plain), at(&plain));
+            assert_eq!(second, fails("fence.other", other));
+
+            for (id, end) in [(task(), &owed), (other, &passes)] {
+                let (mut wait, mut sent) = (wait(WaitState::Open), operation());
+                (wait.task, sent.task) = (id, id);
+                let with = |record| vec![Record::Task(plain.clone()), record];
+                let put = judge(&[], at(&plain), with(Record::Wait(wait)));
+                assert_eq!(&put, end, "a new wait of {id:?}");
+                let intended = with(Record::Operation(sent.clone()));
+                sent.state = Dispatched;
+                let dispatched = with(Record::Operation(sent));
+                assert_eq!(
+                    judge(&[], at(&plain), dispatched.clone()),
+                    passes,
+                    "insert {id:?}"
+                );
+                let mark = judge(&[], intended, dispatched);
+                assert_eq!(&mark, end, "a mark of {id:?}");
+            }
+        }
+
+        #[test]
+        fn pass_fence_judges_the_held_row_s_whole_change_from_its_earlier_state() {
+            use tod_core::records::TaskState::{Running, Waiting};
+
+            use super::super::pass_fence;
+            let lease = (task(), FencingToken::INITIAL);
+            let mut plain = Task::new(task(), Serves::Goal, scope(), home(), START);
+            plain.state = Running;
+            let later = |edit: fn(&mut Task)| {
+                let mut row = plain.clone();
+                edit(&mut row);
+                row
+            };
+            let theirs = |edit: fn(&mut Task)| {
+                let mut row = later(edit);
+                row.id = TaskId::mint(START, 30).expect("a time inside the id range");
+                vec![Record::Task(plain.clone()), Record::Task(row)]
+            };
+            let at = |held: &Task| vec![Record::Task(held.clone())];
+            let open = |held: &Task| [at(held), vec![Record::Wait(wait(WaitState::Open))]].concat();
+            let judge = |from: Vec<Record>, to: Vec<Record>| {
+                let tally = pass_fence(Some(lease), &[], &snapshot(from), &snapshot(to));
+                (concerns(&tally), tally.premise_count("pass_fence"))
+            };
+            let owed = (vec![("fence.owed", Concern::Key(Key::Task(task())))], 1);
+            let passes = (vec![], 1);
+
+            let woken = later(|row| row.woken = true);
+            assert_eq!(judge(at(&plain), at(&woken)), passes, "a wake");
+            assert_eq!(judge(at(&woken), at(&plain)), owed, "a wake cleared");
+            let wide = later(|row| (row.woken, row.lease_expires_at) = (true, Some(START)));
+            assert_eq!(judge(at(&plain), at(&wide)), owed, "a wake and an expiry");
+            let both = later(|row| (row.woken, row.read_private) = (true, true));
+            assert_eq!(judge(at(&plain), at(&both)), owed, "a wake and a fact");
+            let parked = later(|row| row.state = Waiting);
+            assert_eq!(judge(at(&plain), at(&parked)), owed, "a park");
+            let expiry: fn(&mut Task) = |row| row.lease_expires_at = Some(START);
+            let beside = judge(open(&plain), open(&later(expiry)));
+            assert_eq!(beside, owed, "an expiry beside an open wait");
+            let elsewhere = judge(theirs(|_| ()), theirs(expiry));
+            assert_eq!(elsewhere, passes, "another task's row");
         }
 
         #[test]
