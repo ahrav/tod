@@ -44,7 +44,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, registration, watched, woke,
+    found, grounds, opens, pass_fence, registration, watched, woke,
 };
 use crate::world::World;
 
@@ -201,6 +201,8 @@ struct WorkerHistory {
     unbound: BTreeMap<EventId, Sweep>,
     holds_run: bool,
     reference: Option<Timestamp>,
+    /// `held` retains the task ID and fencing token of the last lease `minted` detects between the slot's pass marks.
+    held: Option<Leased>,
 }
 
 #[derive(Debug, Default)]
@@ -1363,6 +1365,14 @@ impl Run {
         }
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
+            if let Some((slot, guards)) = &rules.pass {
+                let mut core = self.core();
+                if let Some(passes) = core.passes.get_mut(slot) {
+                    let held = &mut passes.worker.held;
+                    tally = tally.join(pass_fence(*held, guards, before, &after));
+                    *held = minted(before, &after).or(*held);
+                }
+            }
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
@@ -1518,12 +1528,23 @@ impl Run {
 /// `admitted` holds a `Dispatch(id)` mark whose applied call puts operation `id` with state `Dispatched`, or a
 /// `Bind` mark whose applied call puts a task.
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
+/// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
+/// `Flight`. `pass_fence` checks those guards against the slot's held lease.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
     finished: Option<Mark>,
+    pass: Option<(SlotId, Vec<Leased>)>,
+}
+
+fn minted(before: &Snapshot, after: &Snapshot) -> Option<Leased> {
+    let mut leased = after
+        .tasks()
+        .filter(|task| task.state == TaskState::Running && task.lease_holder.is_some())
+        .map(|task| (task.id, task.fencing_token));
+    leased.find(|&(id, token)| before.task(id).is_none_or(|row| row.fencing_token != token))
 }
 
 /// `at[0]` holds the latest `ground.holds` result from `take`. `at[1]` captures `at[0]` when `read` first sees a
@@ -2040,7 +2061,11 @@ impl Engine for Run {
                 }
                 drop(core);
                 let fence = call.fences.first().copied().filter(|_| passing);
-                self.judged(changed, fence, Rules::default());
+                let rules = Rules {
+                    pass: (passing && applied).then(|| (slot, call.fences.clone())),
+                    ..Rules::default()
+                };
+                self.judged(changed, fence, rules);
                 return;
             };
             flight.has_applied |= applied;
