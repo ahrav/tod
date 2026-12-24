@@ -18,6 +18,9 @@ mod failed_commit;
 #[path = "operator_pace/first_use.rs"]
 mod first_use;
 
+#[path = "operator_pace/cut_rows.rs"]
+mod cut_rows;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -92,8 +95,8 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).expect("a time in milliseconds")
 }
 
-fn built_read(_main: &Path) -> Option<Option<&'static str>> {
-    None
+fn built_read(main: &Path) -> Option<Option<&'static str>> {
+    Some(tod_store_sqlite::read_pair(main))
 }
 
 fn scratch_calls() -> Vec<u64> {
@@ -4276,6 +4279,13 @@ impl tod_core::ports::intake::Intake for TimedIntake {
         through: tod_core::records::Position,
     ) -> Result<(), tod_core::port_error::PortError> {
         self.timed(2, || self.inner.ack(source, through))
+    }
+
+    fn last(
+        &self,
+        source: &tod_core::records::SourceId,
+    ) -> Result<tod_core::records::Position, tod_core::port_error::PortError> {
+        self.inner.last(source)
     }
 }
 
