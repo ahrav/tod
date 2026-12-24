@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use tod_core::ports::record_store::{
@@ -29,7 +30,8 @@ pub(super) enum Ahead {
 impl Worker {
     /// If the due walk fails, `take_in` preserves the observed completion. After the due walk, `take_in` attempts to
     /// read one page of open tool calls for parked tasks during an active walk, and starts a walk once
-    /// `WALK_PERIOD_MS` of store time has passed since the short page that ended the last one.
+    /// `WALK_PERIOD_MS` of store time has passed since the short page that ended the last one. Between walks,
+    /// `walk_open_calls` handles each wait marked `by_walk` unless the store's scope is paused.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
         self.take(Ahead::Intake, &mut done);
@@ -138,6 +140,10 @@ impl Worker {
 
     /// `walk_open_calls` cancels a gone call's wait through `cancel_parked`, which leaves the wait `Open` when its store
     /// clock reading is at or past the wait's deadline.
+    ///
+    /// On its page, `walk_open_calls` leaves a gone call's wait `Open` if the wait's deadline is after `now` and `is_clear`
+    /// returns `false`. See
+    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn walk_open_calls(
         &mut self,
         deferred: &[PendingEvent],
@@ -146,11 +152,21 @@ impl Worker {
         let now = self.kernel.now()?;
         let rest =
             |end: Timestamp| now.as_millis().saturating_sub(end.as_millis()) < WALK_PERIOD_MS;
-        if self.walk_after.is_none() && self.walk_ended.is_some_and(rest) {
+        let at_rest = self.walk_after.is_none() && self.walk_ended.is_some_and(rest);
+        let notes = self.may_have_walk_notes.then(|| self.noted.iter());
+        let kept_waits = notes.into_iter().flatten().filter(|(_, note)| note.by_walk);
+        let kept_waits: Vec<_> = kept_waits.map(|(id, _)| *id).collect();
+        if at_rest && kept_waits.is_empty() {
+            self.may_have_walk_notes = false;
             return Ok(());
         }
         let store = self.kernel.load_store_scope()?;
         if store.is_some_and(|(scope, _)| scope.paused_at.is_some()) {
+            return Ok(());
+        }
+        let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
+        self.serve_kept_waits(kept_waits, seen, done);
+        if at_rest {
             return Ok(());
         }
         if self.walk_after.is_none() {
@@ -164,11 +180,36 @@ impl Worker {
         let last = rows.len() < page.get();
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
-            let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
-            if self.kernel.serve_parked(&wait, seen) == Err(PayloadMissing) {
-                lose(done, Key::Wait(wait.correlation_id));
+            let id = wait.correlation_id;
+            let is_kept = self.noted.get(&id).is_some_and(|note| note.by_walk);
+            let unread = Cell::new(None);
+            let holds = |judged: &Wait| {
+                if seen(judged) {
+                    return true;
+                }
+                if judged.deadline <= now {
+                    return false;
+                }
+                if is_kept {
+                    return true;
+                }
+                let lasts = self.last_positions();
+                let clear = self.is_clear(&lasts);
+                if !clear {
+                    unread.set(lasts.ok());
+                }
+                !clear
+            };
+            serve(&self.kernel, &wait, holds, done);
+            if let Some(lasts) = unread.take() {
+                self.noted.remove(&id);
+                self.reached_note(id, &mut Some(Ok(lasts)));
+                if let Some(note) = self.noted.get_mut(&id) {
+                    note.by_walk = true;
+                    self.may_have_walk_notes = true;
+                }
             }
-            self.walk_after = Some((wait.deadline, Key::Wait(wait.correlation_id)));
+            self.walk_after = Some((wait.deadline, Key::Wait(id)));
         }
         if last {
             self.walk_after = None;
@@ -177,10 +218,35 @@ impl Worker {
         Ok(())
     }
 
+    /// `serve_kept_waits` removes a wait's note before it calls `serve`. An `Err` from the wait lookup leaves the note in
+    /// `noted`.
+    fn serve_kept_waits(
+        &mut self,
+        kept_waits: Vec<CorrelationId>,
+        seen: impl Fn(&Wait) -> bool,
+        done: &mut TakeIn,
+    ) {
+        let mut asked = None;
+        for id in kept_waits {
+            let reached = self.reached_note(id, &mut asked);
+            if reached
+                && self.every_source_read()
+                && let Ok(row) = self.kernel.load::<Wait>(&Key::Wait(id))
+            {
+                self.noted.remove(&id);
+                if let Some((wait, _)) = row {
+                    serve(&self.kernel, &wait, &seen, done);
+                }
+            }
+        }
+    }
+
     /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
     /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
-    /// `Err`, `settle_due_page` skips timeout settlement for that call. See
-    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`.
+    /// `Err`, `settle_due_page` skips timeout settlement for that call. At each due row, `settle_due_page` first removes a
+    /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. See
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` and
+    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
     fn settle_due_page(
         &mut self,
         deferred: &[PendingEvent],
@@ -195,6 +261,10 @@ impl Worker {
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
             let id = wait.correlation_id;
+            let due = Some(wait.deadline);
+            if self.noted.get(&id).is_some_and(|note| note.due != due) {
+                self.noted.remove(&id);
+            }
             let mut after = match self.completion_after.take() {
                 Some((held, event)) if held.correlation_id == id => Some(event),
                 _ => None,
@@ -226,6 +296,9 @@ impl Worker {
                     _ => {}
                 }
             }
+            if let Some(note) = self.noted.get_mut(&id) {
+                note.due = due;
+            }
             self.due_after = Some((wait.deadline, Key::Wait(id)));
         }
         if last {
@@ -246,7 +319,7 @@ impl Worker {
         if self.noted.len() == NOTED_WAITS && !self.noted.contains_key(&id) {
             self.noted.clear();
         }
-        let note = self.noted.entry(id).or_default();
+        let note = &mut self.noted.entry(id).or_default().lasts;
         if note.len() < self.sources.len() {
             for (source, last) in lasts {
                 if !note.contains_key(source) {
@@ -254,8 +327,19 @@ impl Worker {
                 }
             }
         }
-        note.iter()
-            .all(|(source, last)| self.reached.get(source).is_none_or(|at| at >= last))
+        has_reached(&self.reached, note)
+    }
+
+    /// `is_clear` returns `true` only when `reached` holds every source of the worker, each at or past the position that
+    /// `last_positions` returned for it. An `Err` from `last_positions` makes `is_clear` return `false`.
+    fn is_clear(&self, lasts: &Lasts) -> bool {
+        let reached = |lasts| has_reached(&self.reached, lasts);
+        self.every_source_read() && lasts.as_ref().is_ok_and(reached)
+    }
+
+    fn every_source_read(&self) -> bool {
+        let mut sources = self.sources.iter();
+        sources.all(|(source, _)| self.reached.contains_key(source))
     }
 
     /// `last_positions` queries every key in `reached` even if a query fails. It returns the first error in `SourceId`
@@ -274,6 +358,24 @@ impl Worker {
 }
 
 type Lasts = Result<BTreeMap<SourceId, Position>, KernelError>;
+
+#[derive(Default)]
+pub(super) struct WaitNote {
+    by_walk: bool,
+    due: Option<Timestamp>,
+    lasts: BTreeMap<SourceId, Position>,
+}
+
+/// `has_reached` returns `true` when `reached[source] >= lasts[source]` for every source in both maps. A source of `lasts`
+/// with no entry in `reached` passes, so `serve_kept_waits` also requires `every_source_read()`.
+fn has_reached(
+    reached: &BTreeMap<SourceId, Position>,
+    lasts: &BTreeMap<SourceId, Position>,
+) -> bool {
+    lasts
+        .iter()
+        .all(|(source, last)| reached.get(source).is_none_or(|at| at >= last))
+}
 
 fn keep_reached<T>(
     reached: &mut BTreeMap<SourceId, Position>,
@@ -384,6 +486,12 @@ fn take_event(kernel: &Kernel, event: &PendingEvent, done: &mut TakeIn) -> Optio
     matches!(answer, Err(Contended | Unavailable | PayloadMissing)).then_some(id)
 }
 
+fn serve(kernel: &Kernel, wait: &Wait, holds: impl Fn(&Wait) -> bool, done: &mut TakeIn) {
+    if kernel.serve_parked(wait, holds) == Err(PayloadMissing) {
+        lose(done, Key::Wait(wait.correlation_id));
+    }
+}
+
 fn lose(done: &mut TakeIn, key: Key) {
     if !done.lost.contains(&key) {
         done.lost.push(key);
@@ -454,16 +562,22 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use tod_core::ports::record_store::{PageLimit, PendingEvent};
+    use tod_core::ports::intake::Arrival;
+    use tod_core::ports::record_store::{
+        Expect, PageLimit, PendingEvent, Record, RecordStore, Transaction,
+    };
     use tod_core::ports::runner::InMemoryRunner;
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
-        EventId, EventKind, Position, ScopeId, SourceId, TaskId, Timestamp, Trigger, Wait,
+        EventId, EventKind, Key, Note, Position, ScopeId, Serves, SourceId, Task, TaskId,
+        TaskState, Timestamp, Trigger, Wait, WaitState,
     };
+    use tod_core::verbs::{CallKind, call_note_id};
 
+    use super::WaitNote;
     use crate::tasks::completes;
-    use crate::worker::{RunLimits, Worker};
+    use crate::worker::{RunLimits, TakeIn, Worker};
 
     #[test]
     fn a_deferred_row_counts_for_a_wait_exactly_where_completes_accepts_its_event() {
@@ -537,5 +651,127 @@ mod tests {
         assert_eq!(held(0), 4_096, "a noted wait at the bound keeps every note");
         assert_eq!(held(4_096), 1, "a new wait at the bound drops every note");
         assert!(worker.noted.contains_key(&id(4_096)), "and is noted alone");
+    }
+
+    #[test]
+    fn a_stored_timeout_takes_the_note_of_its_wait_away() {
+        let wired = InMemoryPorts::new(0);
+        let source = SourceId::new("noted").expect("a valid source");
+        let runner = Arc::new(InMemoryRunner::default());
+        let limits = RunLimits::new(1, 1, PageLimit::MAX);
+        let sources = vec![source.clone()];
+        let mut worker = Worker::new(wired.ports(), runner, sources, limits).expect("a worker");
+        let (at, due) = (Timestamp::from_millis(1), Timestamp::from_millis(2));
+        let scope = ScopeId::mint(at, 1).expect("an id");
+        let home = CompartmentId::of(scope);
+        let id = CorrelationId::mint(at, 1).expect("an id");
+        let task = TaskId::mint(at, 1).expect("an id");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(id, task, trigger, due, rule, scope, home, at);
+        let mut task = Task::new(task, Serves::Goal, scope, home, at);
+        task.state = TaskState::Waiting;
+        let rows = Transaction::new()
+            .put(Record::Task(task), Expect::Absent)
+            .put(Record::Wait(wait), Expect::Absent);
+        assert_eq!(wired.record_store().commit(rows), Ok(()));
+        wired.record_store().set(due);
+        let other = CorrelationId::mint(at, 2).expect("an id");
+        assert!(worker.reached_note(other, &mut Some(Ok(BTreeMap::new()))));
+        let key = DeliveryKey::new("unread").expect("a valid key");
+        let kind = EventKind::new("build").expect("a valid kind");
+        let last = wired
+            .intake()
+            .push(&source, Arrival::new(key, kind, vec![], vec![]));
+        for (reached, expected) in [
+            (Position::START, (WaitState::Open, 2)),
+            (last, (WaitState::TimedOut, 1)),
+        ] {
+            worker.reached.insert(source.clone(), reached);
+            let walked = worker.settle_due_page(&[], None, &mut TakeIn::default());
+            assert_eq!(walked, Ok(()));
+            let row = worker.kernel.load::<Wait>(&Key::Wait(id));
+            let (wait, _) = row.expect("a read").expect("the wait's row");
+            assert_eq!((wait.state, worker.noted.len()), expected);
+            assert!(worker.noted.contains_key(&other), "the other wait's note");
+        }
+    }
+
+    #[test]
+    fn a_page_of_the_walk_and_a_due_page_at_4_096_notes_each_drop_every_note() {
+        let wired = InMemoryPorts::new(0);
+        let source = SourceId::new("noted").expect("a valid source");
+        let runner = Arc::new(InMemoryRunner::default());
+        let limits = RunLimits::new(1, 1, PageLimit::new(1).expect("a page of one row"));
+        let sources = vec![source.clone()];
+        let mut worker = Worker::new(wired.ports(), runner, sources, limits).expect("a worker");
+        let at = Timestamp::from_millis(1);
+        let id = |nth: u64| CorrelationId::mint(at, nth.into()).expect("an id");
+        let due = |nth: u64| Timestamp::from_millis(nth + 1);
+        let scope = ScopeId::mint(at, 1).expect("an id");
+        let home = CompartmentId::of(scope);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        for nth in [1, 2] {
+            let task = TaskId::mint(at, nth.into()).expect("an id");
+            let wait = Wait::new(id(nth), task, trigger, due(nth), rule, scope, home, at);
+            let mut parked = Task::new(task, Serves::Goal, scope, home, at);
+            parked.state = TaskState::Waiting;
+            let call = call_note_id(CallKind::Tool, id(nth), at).expect("an id");
+            let mut call = Note::new(call, ContentHash::of(b"command"), scope, home, at);
+            call.sources = vec![Key::Wait(id(nth))];
+            let rows = Transaction::new()
+                .put(Record::Task(parked), Expect::Absent)
+                .put(Record::Wait(wait), Expect::Absent)
+                .put(Record::Note(call), Expect::Absent);
+            assert_eq!(wired.record_store().commit(rows), Ok(()));
+        }
+        wired.record_store().set(at);
+        let push = |key: &str| {
+            let key = DeliveryKey::new(key).expect("a valid key");
+            let kind = EventKind::new("build").expect("a valid kind");
+            let arrival = Arrival::new(key, kind, vec![], vec![]);
+            wired.intake().push(&source, arrival)
+        };
+        let first = push("first");
+        let full = |from: u64| {
+            let note = |by_walk| WaitNote {
+                by_walk,
+                lasts: BTreeMap::from([(source.clone(), first)]),
+                ..WaitNote::default()
+            };
+            let notes = (from..from + 4_096).map(|nth| (id(nth), note(nth % 2 == 0)));
+            notes.collect::<BTreeMap<_, _>>()
+        };
+        let read = |worker: &Worker| {
+            let notes = worker.noted.iter();
+            let notes = notes.map(|(id, note)| (*id, note.by_walk, note.lasts[&source]));
+            let states = [1, 2].map(|nth| {
+                let row = worker.kernel.load::<Wait>(&Key::Wait(id(nth)));
+                row.expect("a read").expect("the wait's row").0.state
+            });
+            (notes.collect::<Vec<_>>(), states)
+        };
+        let done = &mut TakeIn::default();
+        use WaitState::{Cancelled, Open};
+
+        worker.reached.insert(source.clone(), Position::START);
+        worker.noted = full(2);
+        worker.may_have_walk_notes = true;
+        assert_eq!(worker.walk_open_calls(&[], done), Ok(()));
+        let expected = (vec![(id(1), true, first)], [Open, Open]);
+        assert_eq!(read(&worker), expected, "the walk's first page");
+
+        worker.reached.insert(source.clone(), first);
+        let newer = push("newer");
+        assert_eq!(worker.walk_open_calls(&[], done), Ok(()));
+        let expected = (vec![(id(2), true, newer)], [Cancelled, Open]);
+        let what = "the next page notes the second wait anew, whose dropped note is reached";
+        assert_eq!(read(&worker), expected, "{what}");
+
+        worker.noted = full(3);
+        worker.may_have_walk_notes = true;
+        wired.record_store().set(due(2));
+        assert_eq!(worker.settle_due_page(&[], None, done), Ok(()));
+        let expected = (vec![(id(2), false, newer)], [Cancelled, Open]);
+        assert_eq!(read(&worker), expected, "the due page");
     }
 }
