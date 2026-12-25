@@ -155,6 +155,13 @@ impl Rig {
         Record::Scope(store)
     }
 
+    pub fn bent_store_scope(&self, paused_at: Option<Timestamp>) -> Record {
+        let mut store = Scope::store(self.at());
+        store.authority = store.authority.with_publish(tracker());
+        store.paused_at = paused_at;
+        Record::Scope(store)
+    }
+
     pub fn pause(&self) {
         self.put(self.store_scope(Some(self.at())));
     }

@@ -23,24 +23,32 @@ minted. At the commit: nothing is sent or submitted, and no `request` entry and 
 the settle of its hold once, at nothing. `241-a-dead-run-s-hold-is-left-standing.md` says when that settle does not
 apply and the hold stays.
 
-- *The input of a model turn.* A pause can commit between a model turn's `input` commit and its `request` commit: nothing
-  is sent, the hold is settled at nothing and the `input` entry stands. The relay answers `Refused(Denied)`, as for a
-  pause at the first read. A run that asks again with the same bytes behind the resume takes the next position, holds
-  its bytes twice in the prompt and pays for both copies. `Denied(Read)` behind the input reads the same in landed code,
-  and `Contended` behind the input reads `OutcomeUnknown`.
-- *The body of a provider call.* A pause between its hold and its `request` entry answers `Paused`, which the relay's
-  `map` gives as `Denied`. No row of the call stands. The body's parts and the manifest stand as blobs that no row
-  names, and a call again with the same body takes the same position and stores them under the same hashes.
+- *The input of a model turn.* The hold's commit and the `input` commit check no row of the store. A pause that commits
+  behind a model turn's first read and ahead of its `request` commit lets both apply, and the `request` commit refuses:
+  nothing is sent, the settle is called at nothing and the `input` entry stands. Where the verb answers `Paused`, the
+  relay answers `Refused(Denied)`, as for a pause at the first read. Where `OverLimit`, `Denied(Budget)` or another
+  refusal answers ahead of the `input` commit, no `input` entry stands. Every later prompt of the run holds the standing
+  `input`. So a run that asks again with the same bytes behind the resume takes the next position, holds its bytes twice
+  in the prompt and pays for both copies. `Denied(Read)` behind the input reads the same in landed code, and `Contended`
+  behind the input reads `OutcomeUnknown`.
+- *The body of a provider call.* Where the verb answers `Paused` behind its first read and ahead of its `request` entry,
+  the relay's `map` gives `Denied`. No trace entry of the call stands, and the scope's spend row stands as the hold and
+  its settle wrote it. The body's parts and the manifest stand as blobs that no row names, and a call again with the
+  same body takes the same position and stores them under the same hashes.
 - *The instance of a tool call.* An instance that `run_tool` provisioned and the input's blob may stand. The task's next
   tool call uses the instance until its limit, since no kernel code releases one. Where the pause outlasts the limit,
   `run_tool` answers `Unavailable` for that task behind the resume while `Compute::held` lists the instance, as "A call
   at the limit" of `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md` says.
 
-**Behind a failed check.** A model verb reads the row again. It answers `Paused` where the row holds a time,
-`Unavailable` where the row cannot be read, and `Contended` where the row moved and holds no time. `run_tool` plans its
-commit again, as on every conflict: it answers `Paused` where the row holds a time, and otherwise commits at the row's
-new version and serves the call. A pause that conflicts the last of the kernel's attempts answers `Contended`, as in
-`claim`, with no wait stored and nothing submitted.
+**Behind a failed check.** A model verb reads the row again where its `request` commit reports a conflict on that row.
+It answers `Paused` where the row holds a time, `Unavailable` where the row cannot be read, and `Contended` where the
+row moved and holds no time. An earlier guard of that commit can fail together with a pause: a chain scope row that
+moved, an absence check, or the task's version at the last attempt. The verb then answers `Contended` with no read of
+the store's row, nothing is sent, and the next call reads the pause at its first read. `run_tool` plans its commit
+again, as on every conflict: it answers `Paused` where the row holds a time and `Unavailable` where the row cannot be
+read, and otherwise commits at the row's new version and serves the call. A plan that finds the task in another
+compartment reads no store row and is made again. A pause that conflicts the last of the kernel's attempts answers
+`Contended`, as in `claim`, with no wait stored and nothing submitted.
 
 **One answer differs through the relay.** The relay calls the charged twin of `model_call`, which answers
 `OutcomeUnknown` in place of `Contended` once the turn committed its `input` entry. So a `ModelCall` whose request
@@ -49,8 +57,13 @@ specification's record PS-7 says `Refused(Busy)`. This follows the landed twin a
 
 **The boundary is the checked commit.** A model call whose `request` entry committed before the pause is sent, stored,
 settled and released, and the settle and the release guard read no pause. A tool call whose wait committed before the
-pause is submitted. A waking pass that submits a stored call again also reads no pause, since the wait of that call
-committed earlier.
+pause is submitted.
+
+**The waking pass reads no pause.** A waking pass that submits a stored call again runs behind a granted claim alone,
+and the claim's commit checks the store's row. So each claim granted before the pause allows one waking pass, which can
+submit the stored calls of its one task again and cancel the wait of a lost call. The walk of parked calls has no claim
+behind it, so it reads the row ahead of its first call, as
+`288-a-stored-tool-call-whose-job-is-gone-is-served-again.md` says.
 
 **The check joins the request commit alone.** The admission is shared with the input commit and the release guard, so a
 check there would withhold a paid answer and lower the deepest chain. The deepest chain that takes a model turn or a
@@ -81,11 +94,12 @@ The landed files keep their bytes.
   waits, effect requests, receipts, `reconcile`, `cancel_task` and `read` run as before".
   `186-the-denial-read-names-a-pause.md` narrowed it for `publish_denial` and ticket 215 for `claim`. The three verbs
   read the store's pause too. The rest of the list stands.
-- `82-a-pause-stops-no-worker-in-this-increment.md`: "a run's model and tool calls go on under a pause". They are
-  refused.
+- `82-a-pause-stops-no-worker-in-this-increment.md`: "a run's model and tool calls go on under a pause". Under the
+  store's pause a call is refused ahead of its checked commit. A pause on a scope of the task's own chain refuses none.
 - `82-either-worker-entry-point-requires-pause-enforcement.md`: "Before either can land, a pause must stop worker claims
-  and the run's model and tool calls." Both halves are met. "claims and the worker's relay continue as in the original
-  decision" ended for claims with ticket 215, and ends here for the relay's model and tool calls.
+  and the run's model and tool calls." Both halves are met for the store's pause. "claims and the worker's relay
+  continue as in the original decision" ended for claims with ticket 215, and ends here for the relay's model and tool
+  calls under the store's pause.
 - `215-claim-refuses-under-the-store-s-pause.md`: `map` holds `Paused` "in the arm that answers `RunRefusal::Invalid`",
   and "that arm is unreachable today". `Paused` stands in the arm of `Denied`, and the relay reaches it. Both sentences
   stand for `RestartBound`. "that half returns with the first run that makes one", of a run's calls, is answered here.
@@ -97,13 +111,28 @@ The landed files keep their bytes.
 - `216-how-each-part-of-72-s-blocking-condition-is-met.md`: "the first peer that makes one returns to this question", of
   a model or tool call. The kernel now refuses such a call under the store's pause.
 - `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md`: the waking pass reads no pause "as `run_tool` reads
-  none under a held lease". `run_tool` reads one. The waking pass reads none.
+  none under a held lease". `run_tool` reads one. The waking pass reads none, and its claim's checked commit bounds it.
 - `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md`: `run_tool` makes "one commit whose one guard is
-  the fence". The commit also checks the store's row, and the pause read stands between `Refused` and the clock.
+  the fence". The commit also checks the store's row, and the pause read stands between `Refused` and the clock. "A
+  conflict plans the commit again from a fresh lease check": each new plan also reads the store's row, and that read can
+  answer `Paused` or `Unavailable`.
 - `80-the-request-commit-admits-the-model-send.md`: "The input and request commits each require the lease token and the
-  task and scope versions of the snapshot they rest on". The request commit also requires the store's row as read.
+  task and scope versions of the snapshot they rest on". The request commit also requires the store's row as read. "A
+  moved scope row is `Contended` with no further plan": for the store's row, "Behind a failed check" gives the answers.
+- `84-model-handoffs-check-the-task-and-scope-versions-together.md`: "the request entry's commit, made under the lease's
+  fence, the task's version and a version check for each scope row of the chain, admits one send". That commit also
+  checks the store's row, at the version or the absence of the first read. The `input` commit and the check ahead of the
+  answer's release hold no such check.
+- `84-a-zero-wait-budget-hands-the-kernel-no-limit-and-the-kernel.md`: "the lease and task-state check, the read grant
+  over the task's scope chain, the run's checkpoint and the read of the run's history come first". The pause read
+  stands between the read grant and the checkpoint. Under the store's pause such a call answers `Paused` ahead of any
+  quote, and with no pause it is quoted and answered quiet as before.
+- `242-provider-call-s-twin-returns-the-class-beside-the-outcome.md`: a limit of `None` refuses every quote as
+  `OverLimit` "behind the checks of the lease, the checkpoint and the position". The pause read joins those checks ahead
+  of the checkpoint, so under the store's pause such a call answers `Paused`.
 - `241-provider-call-is-a-second-caller-of-the-model-access-port.md`: "there the request commit holds 62 of the 64
   entries of a transaction". It holds 63. That file foresees the entry: "a later check of the store's row makes five".
-  "The verb reads the lease and takes the admission snapshot, requires the run's checkpoint": the pause read stands
-  between the two. "Its commit carries the fence, the admission's checks, and the absence of the position's `output`,
-  `fault` and `late-output` ids": it also checks the store's row.
+  "The verb reads the lease and takes the admission snapshot, requires the run's checkpoint", and "`begun` takes the
+  admission and reads the run's checkpoint": the pause read stands between the two. "Its commit carries the fence, the
+  admission's checks, and the absence of the position's `output`, `fault` and `late-output` ids": it also checks the
+  store's row.

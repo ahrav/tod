@@ -8632,5 +8632,39 @@ mod acceptance {
             one_entry(&world, task, TraceLabel::Request);
             settled(&world, 228_000);
         }
+
+        #[test]
+        fn a_tool_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let seed = tod_seed();
+            let name = "a_tool_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let world = World::new();
+            let task = world.task("paused");
+            let mut hand = world.plain(64);
+            hand.play(seed, move |_| {
+                Role::once(vec![Step::Ask(RunRequest::RunTool(input.clone())); 2])
+            });
+            hand.start();
+            world.rig.pause();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::RunTool).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            assert_eq!(snapshot(world.rig.observer()), before, "no wait is stored");
+            assert_eq!((world.live(), world.submitted()), (vec![], vec![]));
+            world.rig.resume();
+            let gets = hand.store.gets().len();
+            assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+            let gets = hand.store.gets().split_off(gets);
+            let waits = gets.iter().filter(|key| matches!(key, Key::Wait(_)));
+            assert_eq!(waits.count(), 0, "the relay reloads no wait: {gets:?}");
+            let waits = world.waits_of(task);
+            let [wait] = &waits[..] else {
+                panic!("one wait of the served call: {waits:?}");
+            };
+            assert_eq!(wait.state, WaitState::Open);
+            assert_eq!(hand.answered(2), RunReply::Correlation(wait.correlation_id));
+            assert_eq!(world.submitted().len(), 1, "the served call submits once");
+        }
     }
 }

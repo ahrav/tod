@@ -30,8 +30,8 @@ impl Kernel {
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
     ///
-    /// `model_call`, `provider_call`, and `run_tool` return `KernelError::Paused` when the store scope has `paused_at`
-    /// set: `docs/decisions/243-model-call-provider-call-and-run-tool-refuse-under-the-store.md`.
+    /// `model_call`, `provider_call`, and `run_tool` return `KernelError::Paused` when a read of the store scope finds
+    /// `paused_at` set: `docs/decisions/243-model-call-provider-call-and-run-tool-refuse-under-the-store.md`.
     pub fn provider_call(
         &self,
         lease: &Lease,

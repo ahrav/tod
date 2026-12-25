@@ -745,13 +745,21 @@ impl Verb {
 
     #[track_caller]
     fn served(self, handle: &Handle, case: &Case, lease: &Lease, bytes: &[u8]) {
+        let gets = store_gets(handle);
         let outcome = self.ask(handle, case, lease, bytes);
         assert!(
             matches!(&outcome, Ok(ModelOutcome::Answered { output, .. }) if output.len() == 32),
             "{self:?} is served: {outcome:?}"
         );
+        let rule = "one get of the store's row";
+        assert_eq!(store_gets(handle), gets + 1, "{self:?}: {rule}");
         self.sent_alone(case, 1);
     }
+}
+
+fn store_gets(handle: &Handle) -> usize {
+    let store = Key::Scope(ScopeId::STORE);
+    handle.worker.hooked().reads(&store)
 }
 
 mod acceptance {
@@ -5750,11 +5758,12 @@ mod acceptance {
                             handle.blobs.puts().len(),
                         )
                     };
-                    let before = seen();
+                    let (before, gets) = (seen(), store_gets(&handle));
                     let (caller, destination) = (handle.records(), &rig.destination);
                     assert_refused(rig.observer(), caller, destination, want, || {
                         verb.ask(&handle, &case, &lease, &body)
                     });
+                    assert_eq!(store_gets(&handle), gets + 1, "{verb:?}, {row}: one get");
                     let rule = "asks no quote, mints no id and puts no blob";
                     assert_eq!(seen(), before, "{verb:?}, {row}: the call {rule}");
                     verb.sent_alone(&case, 0);
@@ -5762,12 +5771,9 @@ mod acceptance {
                 };
                 rig.pause();
                 refused(KernelError::Paused, "the store's pause");
-                let (mut other, _) = p5::scope_of(rig, ScopeId::STORE);
-                other.authority = other.authority.with_publish(tracker());
-                rig.put(Record::Scope(other.clone()));
+                rig.put(rig.bent_store_scope(Some(rig.at())));
                 refused(KernelError::Unavailable, "another shape under a pause");
-                other.paused_at = None;
-                rig.put(Record::Scope(other));
+                rig.put(rig.bent_store_scope(None));
                 refused(KernelError::Unavailable, "another shape with no pause");
                 rig.resume();
                 let (resumed, _) = p5::scope_of(rig, ScopeId::STORE);
@@ -5804,13 +5810,17 @@ mod acceptance {
             let policy = policy_at_64(&mut draws);
             let body = no_text(&mut draws, 100);
             for (verb, request) in [(Verb::Model, REQUEST_COMMIT), (Verb::Provider, 2)] {
-                for (paused_before, lifted, want) in [
-                    (false, false, KernelError::Paused),
-                    (true, false, KernelError::Paused),
-                    (false, true, KernelError::Contended),
-                    (true, true, KernelError::Contended),
+                let lifted: Option<fn(&Rig) -> Record> = Some(|rig| rig.store_scope(None));
+                let bent: Option<fn(&Rig) -> Record> = Some(|rig| rig.bent_store_scope(None));
+                for (paused_before, at, then, want) in [
+                    (false, request, None, KernelError::Paused),
+                    (true, request, None, KernelError::Paused),
+                    (false, request, lifted, KernelError::Contended),
+                    (true, request, lifted, KernelError::Contended),
+                    (false, request, bent, KernelError::Unavailable),
+                    (false, 1, None, KernelError::Paused),
                 ] {
-                    let row = format!("{verb:?}, paused before {paused_before}, lifted {lifted}");
+                    let row = format!("{verb:?}, paused before {paused_before}, at {at}, {want:?}");
                     let case = Case::new(policy.clone(), ROOMY);
                     let rig = &case.rig;
                     let handle = case.handle();
@@ -5820,20 +5830,20 @@ mod acceptance {
                         rig.pause();
                         rig.resume();
                     }
-                    let (pause, resume) = (rig.pause_hook(), peer_put(rig, rig.store_scope(None)));
-                    before_commit(&handle.worker.store, request, move || {
+                    let (pause, then) = (rig.pause_hook(), then.map(|row| peer_put(rig, row(rig))));
+                    before_commit(&handle.worker.store, at, move || {
                         pause();
-                        if lifted {
-                            resume();
+                        if let Some(then) = then {
+                            then();
                         }
                     });
                     let tried = handle.worker.hooked().commit_attempts().len();
+                    let gets = store_gets(&handle);
                     assert_eq!(verb.ask(&handle, &case, &lease, &body), Err(want), "{row}");
+                    let rule = "the first read and one behind the failed check";
+                    assert_eq!(store_gets(&handle), gets + 2, "{row}: {rule}");
                     let ran = handle.worker.hooked().ran().before_commit;
-                    assert_eq!(
-                        ran, request,
-                        "{row}: one hook a commit, the pause at the last"
-                    );
+                    assert_eq!(ran, at, "{row}: one hook a commit, the pause at the last");
                     let mut attempts = vec![Ok(()); request - 1];
                     attempts.push(Err(CommitError::Conflict(Key::Scope(ScopeId::STORE))));
                     attempts.push(Ok(()));
@@ -5843,10 +5853,20 @@ mod acceptance {
                         "{row}: the request commit fails on the store's row and the hold is settled"
                     );
                     assert_eq!(case.entry(TraceLabel::Request, 0), None, "{row}");
+                    let input = case.entry(TraceLabel::Input, 0).is_some();
+                    assert_eq!(
+                        input,
+                        matches!(verb, Verb::Model),
+                        "{row}: the input stands"
+                    );
                     verb.sent_alone(&case, 0);
                     case.spent(&[], 0);
                     rig.resume();
                     verb.served(&handle, &case, &lease, &body);
+                    if matches!(verb, Verb::Provider) {
+                        case.stores_body(0, &[&body], &body);
+                        case.spent(&[], 228_000);
+                    }
                 }
             }
         }
@@ -5869,8 +5889,11 @@ mod acceptance {
                     pause();
                 });
                 let tried = handle.worker.hooked().commit_attempts().len();
+                let gets = store_gets(&handle);
                 let answer = verb.ask(&handle, &case, &lease, &body);
                 assert_eq!(answer, Err(KernelError::Paused), "{verb:?}");
+                let rule = "no get for the new plan";
+                assert_eq!(store_gets(&handle), gets + 2, "{verb:?}: {rule}");
                 assert_eq!(renewed.load(Ordering::SeqCst), 1, "{verb:?}");
                 let moved = [Key::Task(lease.task), Key::Scope(ScopeId::STORE)];
                 let mut attempts = vec![Ok(()); request - 1];
@@ -5896,7 +5919,10 @@ mod acceptance {
             let lease = handle.worker.lease(&case.rig, case.scope);
             handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
             let ran = case.inside_the_send(case.rig.pause_hook());
+            let gets = store_gets(&handle);
             let outcome = handle.provide(&case, &lease, case.run, &body);
+            let rule = "the settle and the release read no pause";
+            assert_eq!(store_gets(&handle), gets + 1, "{rule}");
             let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
                 panic!("a call sent before the pause is answered: {outcome:?}")
             };
