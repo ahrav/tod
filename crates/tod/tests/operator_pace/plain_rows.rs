@@ -2790,8 +2790,36 @@ fn bound_posts(label: &str, kept: Option<&Path>) {
         fed.len(),
         rows(root, &fed).line()
     );
+    for line in granted_again(root) {
+        println!("{label}: bound-posts: a record that names a task granted more than once: {line}");
+    }
     case.finish();
     held.finish();
+}
+
+/// `granted_again` returns each record of `root`, with its version, whose text names a task whose fencing token
+/// is above 1, cut to 1,500 characters.
+fn granted_again(root: &Path) -> Vec<String> {
+    let opened = tod::stores::open_on(&data(root), tod::load::host_clock());
+    let opened = opened.expect("the stores open");
+    let tasks = support::tasks(&opened.records);
+    let again = tasks.iter().filter(|task| task.fencing_token.get() > 1);
+    let again: Vec<(String, String)> = again
+        .map(|task| (task.id.to_string(), format!("{:?}", task.id)))
+        .collect();
+    let mut said = Vec::new();
+    for kind in support::versioned(&opened.records) {
+        for row in kind {
+            let text = format!("{row:?}");
+            let names = |(shown, debug): &(String, String)| {
+                text.contains(shown.as_str()) || text.contains(debug.as_str())
+            };
+            if again.iter().any(names) {
+                said.push(text.chars().take(1_500).collect());
+            }
+        }
+    }
+    said
 }
 
 /// `rows_or_refusal` reports a store-open failure for any panic that unwinds from `rows(root, fed).line()`.
