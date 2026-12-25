@@ -156,7 +156,8 @@ Only where the answer of step 2 is no. See first that the host's `sqlite3` reads
 Good end: status 0 with no line, which 3.37.0 and later give (https://www.sqlite.org/stricttables.html). It opens no file
 of the root, and `env` finds the program on the path as `flock` does, past an alias of your shell. At any other end, stop:
 an older `sqlite3` ends at an error on such a table (the same page), and its status then says nothing of the store's
-bytes. Run this command again in each new shell, ahead of the check of step 5 too. Not measured. Then the statement:
+bytes. Run this command again in each new shell, ahead of the check of step 5 too. Its good end is measured, and an older
+`sqlite3` is not. Then the statement:
 
     test -d "$data" && flock -n "$data" sqlite3 -init /dev/null -noheader -list -separator '|' "$data/records/store.db" "PRAGMA wal_checkpoint(TRUNCATE);" < /dev/null
 
@@ -337,8 +338,8 @@ the copy can hold the original arrival without its task. On restart `bind_event`
 Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
 At any other cancel error, lay the mark again and stop. A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
-could not tell, say so to whoever owns the deployment. The cancel that finds no task, with the pause and the mark behind
-it, ran in one play; the other reads and words of this passage are not measured behind a laying.
+could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of the word and of check 1, the
+pause, and the cancel that finds no task are measured; `tod resume` and a cancel that finds its task are not.
 
 ## 7. The start
 
@@ -402,14 +403,12 @@ laying the time of the laid copy, to whoever owns the deployment, and remove it 
 
 Remove one directory at a time, with the time in its name and its whole path as you recorded them:
 
-    old="${data:?}-aside-<the time in its name>" && test "$old" = "<recorded absolute path>" && test -d "$old" && flock -n "$old" rm -r -- "<recorded absolute path>"
+    old="${data:?}-aside-<the time in its name>" && test "$old" = "<recorded absolute path>" && test -d "$old" && flock -n "$old" rm -r -- "$old"
 
-For the moved directory, `-moved-` stands in the place of `-aside-`, in each path too. The command builds `old` from
-`data`, so a path behind `=` that is cut short to `<data>` ends at the first test and removes nothing (measured). The
-operand of `rm` is the recorded path typed out, so that the removal names what the record names, whatever a variable
-holds. No test reads that operand: ahead of the run, see that it is the same path as the one behind `=`, to its last
-digit. Good end: status 0 (measured, on a copy aside and on a moved directory). At any other end, and where this
-recovery's record does not name the path, keep the directory.
+For the moved directory, `-moved-` stands in the place of `-aside-`. The command builds the name itself, so a path cut
+short to `<data>` ends at the test and removes nothing. Good end: status 0. At any other end, and where this recovery's
+record does not name the path, keep the directory. The tests and both ends of the command are measured, and its operand
+as worded is not.
 
 ## What was measured
 
@@ -546,9 +545,10 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   Not played: a root refused by the word `rows` in fact, a start with no trust anchor, the bad ends of steps 4 and 5 but
   for those of the damaged record store above, the other rows of the word's table, and a left-over `spool-next-<ms>`.
 - **The lines played at the head.** The two lists above say what the two earlier plays left out. At `1c90686e` a session
-  that built none of these files played both procedures by scripts that hold each command as worded there, but for the
-  operand of `rm` in the removals, which stood typed out as these files word it now: 25 plays of 500 acts. 473 acts ended
-  at the stated good end, 24 at another end that the files name, and 3 at neither, each of the three a read of the
+  that built none of these files played both procedures by scripts that hold each command as worded there: 25 plays of
+  500 acts. In the removals alone the operand of `rm` was typed as the recorded absolute path, since a rule of that
+  session bars a variable there, so their tests and their ends are measured and their operand as worded is not. 473 acts
+  ended at the stated good end, 24 at another end that the files name, and 3 at neither, each of the three a read of the
   holders beside a running service without root's rights. One run a row:
 
   - A told cut, the main file one version of a row ahead of its log: five stops of a unit under a feed, and one of a unit
@@ -559,6 +559,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
     says. By "no" the statement ended at status 11, a start and `tod status` were refused under the mark, and the copy
     aside kept its bytes.
   - A cancel that found no task: status 1, then the pause at status 0 with `paused=yes`, the mark laid again, and the stop.
+  - The reads, each at its good end: the journal command of the state 10 times, the two of step 2 11 times each, the first
+    command of step 4 12 times, and `tod status` and check 1 on a laid root 3 times each.
   - The copy of step 3 beside a running service: status 1, no line, and nothing at the copy's name.
   - Check 2 of step 5: status 0 with the log absent and with an empty one, 1 at 4,152 bytes, 2 with a directory that did
     not list and with `data` empty.
@@ -575,7 +577,7 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   and `lslocks` of util-linux 2.37.4, `fuser` of PSmisc 23.4, systemd 252. The units' program, `tod status` and
   `tod replace-spool` were one release build of ticket 223's branch at `f187926a`, whose sha256 opens `3eefab77`. By that
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
-  descriptors of its process are root's to read.
+  descriptors of its process are root's to read. The default branch holds no such code yet.
 
 **Not measured:** any read of the holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
@@ -586,7 +588,7 @@ shares no blocks; a root larger than 2.1 GB laid by reference; a workload that c
 reference; a copy laid from another volume; the end `database is locked` of steps 4 and 5, which is read in SQLite's
 documents; the ends at which steps 4 and 5 stop, which are read from what each command needs, but for status 2 of check
 2; a line `-- Boot <id> --` in step 2, read in the output of systemd 252 on another unit; a host restart inside the
-procedure; the first command of step 4; the path `<root>/var/tod` in the `fuser` command of step 5, and a read of the
-holders on a root whose directory is a mount point; the room ahead of a copy; the second run of the five acts; the read of
-the laid root, with its resume and its cancels that find a task; a start that the manager denies at the unit's start
-limit; `<data>` taken from a line of the unit.
+procedure; an `sqlite3` older than 3.37.0 at the first command of step 4; the path `<root>/var/tod` in the `fuser` command
+of step 5, and a read of the holders on a root whose directory is a mount point; the room ahead of a copy; the second run
+of the five acts; `tod resume` on a laid root, and a cancel there that finds its task; the operand of the cleanup's
+removal as worded; a start that the manager denies at the unit's start limit; `<data>` taken from a line of the unit.

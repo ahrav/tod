@@ -94,13 +94,10 @@ further word tells the name. Take the first row that fits:
 | status 1, `the spool's whole range is left ...` | the old spool | Keep it, as a retired spool is kept. |
 | any other | not known | Keep it, as a retired spool is kept. |
 
-    ms="<the digits of the name>" && test -d "${data:?}/spool-next-${ms:?}" && rm -r -- "<recorded absolute path>"
+    ms="<the digits of the name>" && test -d "${data:?}/spool-next-${ms:?}" && rm -r -- "$data/spool-next-$ms"
 
-The recorded path is `<data>/spool-next-<ms>`, written down whole and typed out as the operand of `rm`, so that the
-removal names what the record names, whatever a variable holds. The test builds the name itself and does not read that
-operand, and the name cut short to `spool` is the live spool: ahead of the run, see that the operand ends in
-`/spool-next-` and the same digits. Good end: status 0. At any other end, keep the directory. The command ran in one play,
-and with no digits it ended at status 1 and removed nothing (measured).
+The command builds the name itself, since the name cut short to `spool` is the live spool. Good end: status 0. At any
+other end, keep the directory. The test and both ends of the command are measured, and its operand as worded is not.
 
 An unused replacement that is kept costs its few small files. An old spool that is removed with a delivery unread costs
 an answered arrival. Behind status 0, and behind the line on the whole range, start the unit as step 2 says; behind any
@@ -157,8 +154,10 @@ of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran 
   - The line on the sole lease: a shell of the host's `sqlite3` had left `store.db-wal` with 8,272 bytes and held both
     files open. With `store.db` held open by another program and no log beside it, the word ran to status 0 and replaced
     the spool. An empty log was not played.
-  - The exchange that a handle stopped: the word run again named the left-over in `found=`, and the removal of step 3
-    took it behind a healthy start.
+  - The exchange that a handle stopped: the word run again named the left-over in `found=`. Behind a healthy start the
+    command of step 3 ended at status 1 with no digits given and removed nothing, and with them it removed the left-over
+    at status 0. The operand of `rm` was typed there as the recorded absolute path, so the operand as worded is not
+    measured.
 
   No read of the holders ran with root's rights.
 - **The cost in space (step 1).** One row on `7ca134c7b9d6` unchanged, with the service as the measurement's own child and
