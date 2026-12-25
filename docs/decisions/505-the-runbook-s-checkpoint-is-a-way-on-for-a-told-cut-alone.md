@@ -12,11 +12,12 @@ things.
 - **The checkpoint is a way on for a told cut alone.** The procedure asks one question ahead of it: was any file of the
   record store's directory laid, copied or restored by hand since the service last ran? A refused start is no run. The
   answer no takes the checkpoint and then the checks, the engine's integrity check first. The answer yes lays the whole
-  directory of one copy, and so does a failed check: an end of the engine other than its good end, or a refusal of a store
-  that is not of one life. An end that comes from a program that holds a file is no failed check. In outside runs of 24
-  December 2026 on the default branch at `7ca134c7b9d6`, the checkpoint on a told cut lost no answered arrival at 8 stops
-  of 8, and on a newer main file laid beside an older log it passed every check in 7 of 18 layings, over a root of two
-  lives. So no read behind the checkpoint can stand in the question's place.
+  directory of one copy, and so does a failed check: status 11 of the engine, an integrity check that does not answer
+  `ok`, a log that still holds bytes, or a refusal of a store that is not of one life. At any other end the operator ends
+  the program that holds a file, or stops. In outside runs of 24 December 2026 on the default branch at `7ca134c7b9d6`,
+  the checkpoint on a told cut lost no answered arrival at 8 stops of 8, and on a newer main file laid beside an older
+  log it passed every check in 7 of 18 layings, over a root of two lives. So no read behind the checkpoint can stand in
+  the question's place.
 - **An operator who is not sure lays the whole copy.** A whole copy loses the arrivals since it was taken, a loss that is
   known and bounded. The checkpoint on a root of two lives can leave a root that nothing tells.
 

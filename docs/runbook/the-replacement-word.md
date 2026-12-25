@@ -57,15 +57,17 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | 1 | `the stores did not open: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy`, or the same with another file or word in its places | `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` | Take `a-start-refused-by-the-word-rows.md` to its end. Then begin here again at step 1. |
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
-At any other line change nothing, read a name that the word left by step 3, and read the line in
-`docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds each text of the word.
+At any other line, run the word again only where it left a name `spool-next-<ms>`, as step 3 says. Then stop, and read the
+line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds each text of the
+word.
 
 ## 3. A name `spool-next-<ms>`
 
 The name is an unused replacement or the old spool, and neither the names nor the sizes of its files tell which
 (measured). The only tell is the answer of one word that runs at once behind the word that left the name, or that was
 killed, and ahead of any start. So where a word ended with this name left, or was killed, run the word again at once, and
-read that one answer:
+read that one answer. Where the word that brought you here was already that second one, its answer is the one, and no
+further word is run:
 
 | The answer | The name is | Act |
 |---|---|---|
@@ -73,8 +75,9 @@ read that one answer:
 | status 1, `the spool's whole range is left ...` | the old spool | Keep it, as a retired spool is kept. |
 | any other answer; a start ran first or may have; a further word ran between | not known | Keep it, as a retired spool is kept. |
 
-An unused replacement that is kept costs two small files. An old spool that is removed with a delivery unread costs an
-answered arrival. Behind the first two answers start the unit, as step 2 says.
+An unused replacement that is kept costs its few small files. An old spool that is removed with a delivery unread costs
+an answered arrival. Behind the first two answers start the unit, as step 2 says; behind any other, do the act that step
+2 gives for it.
 
 ## What was measured
 
@@ -82,9 +85,9 @@ Each row is an outside measurement of 24 or 25 December 2026 through the built b
 `7ca134c7b9d6` where the row names no other commit: one host, one file system (XFS), `flock` of util-linux 2.37.4.
 
 - **The lines (step 2).** Five refusal lines were met once each: the held lease, the deliveries not acknowledged, the whole
-  range left, the spool's held lock and the handle that stops the exchange. The act of the table brought the word to
-  status 0. At `7be82d48` the line on the sole lease was met in two rows, one run each, by the host's `sqlite3` 3.40.0
-  holding the spool's main file open: no name changed, and the start behind it read healthy.
+  range left, the spool's held lock and the handle that stops the exchange. At the four that have an act, that act brought
+  the word to status 0. At `7be82d48` the line on the sole lease was met in two rows, one run each, by the host's `sqlite3`
+  3.40.0 holding the spool's main file open: no name changed, and the start behind it read healthy.
 - **A writer with no lease (step 1).** At `8508533e` a writer that opened the spool behind the word's look and held its
   handle across the exchange was answered a position in 5 of 5 tries on a spool with range left, and each of the five
   deliveries stood unread in the retired spool. With the old spool at its range's end the same append was refused, 1 of 1.

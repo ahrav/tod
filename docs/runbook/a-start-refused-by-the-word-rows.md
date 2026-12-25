@@ -20,7 +20,8 @@ store, or of the spool with `spool: ` for `stores: `.
     data=$(realpath -e "<root>/var/tod/data") && at=$(date -u +%Y%m%dT%H%M%SZ) && test -d "$data/records" && echo "$data $at"
 
 Good end: status 0 with one line, the path and the time. Any other end: the path is wrong; correct it and run the command
-again. Write both values down as printed. A new shell sets the same two first: `data=<the path> at=<the time>`.
+again. Write both values down as printed. A new shell sets the same two first, `data="<the path>" at="<the time>"`, and
+`copy` by its own command of step 6.
 
 ## 1. Stop the unit
 
@@ -43,9 +44,9 @@ Count from the last start that read healthy: a refused start is no run. A restor
 - **Not sure:** the answer is yes.
 
 This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
-a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that only repeated old
-keys or changed rows in place. The laid file is the one that looks most like the right one. Laying a whole copy loses the
-arrivals since that copy: a loss that is known and bounded.
+a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
+main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
+most like the right one. Laying a whole copy loses the arrivals since that copy: a loss that is known and bounded.
 
 ## 3. The copy aside
 
@@ -60,7 +61,7 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
 - **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
   holds the lease. Go no further until the holder has ended: `fuser -v "$data"` names it, and `lslocks` read by the root's
   path answers nothing (measured). Then run the command again. Where `fuser` names no process, a `test` ended the
-  command: `<data>` is no directory, or the copy's name stands already.
+  command: `<data>` is no directory, so set the names again; or the copy's name stands already, so set a new `at`.
 - **Any other end,** or an end that you did not read: stop. The name can hold a part of a copy. A later try sets a new
   `at`.
 
@@ -74,18 +75,19 @@ the bytes that were set aside; at status 1 it changes no byte (measured).
 
 ## 4. The statement
 
-Only where the answer of step 2 is no. The host's `sqlite3` has to be at version 3.37.0 or later, since the store's tables
-are `STRICT` (`crates/tod-store-sqlite/src/layout.rs`; https://www.sqlite.org/stricttables.html). With an older one or
-none, stop.
+Only where the answer of step 2 is no. Run `sqlite3 --version` first: it has to read 3.37.0 or later, since the store's
+tables are `STRICT` (`crates/tod-store-sqlite/src/layout.rs`; https://www.sqlite.org/stricttables.html). At an older one
+or none, stop.
 
     test -d "$data" && flock -n "$data" sqlite3 "$data/records/store.db" "PRAGMA wal_checkpoint(TRUNCATE);"
 
-- **Good end:** status 0 with the line `0|0|0`.
+- **Good end:** status 0 with the line `0|0|0` (https://www.sqlite.org/c3ref/wal_checkpoint_v2.html).
 - **Status 1 with no line:** as at step 3.
-- **A line that opens with `1|` or holds `database is locked`:** another program has the store open and blocked the
-  statement (https://www.sqlite.org/pragma.html#pragma_wal_checkpoint). `fuser -v "$data/records/store.db"` names it. End
-  it and run the statement again.
-- **Any other end of the engine:** a failed check: step 6. Do not run the statement again: that does not help (measured).
+- **Status 11:** a failed check: step 6. Do not run the statement again: that does not help (measured).
+- **A line that opens with `1|` (https://www.sqlite.org/pragma.html#pragma_wal_checkpoint) or holds `database is locked`,**
+  the engine's text for a busy file: another program has the store open and blocked the statement.
+  `fuser -v "$data/records/store.db"` names it. End it and run the statement again.
+- **Any other end,** such as a full disk, or an end that you did not read: stop.
 
 ## 5. The checks
 
@@ -95,17 +97,19 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
        test -d "$data" && flock -n "$data" sqlite3 "$data/records/store.db" "PRAGMA integrity_check;"
 
-   Good end: status 0 with the one line `ok`. Status 1 with no line: as at step 3. `database is locked`: as at step 4. Any
-   other end of the engine is a failed check. This check counts above the rest: in measured runs it alone told a wrong act
-   that `tod status` and a start read as sound. `PRAGMA quick_check;` does not stand in its place (measured). On a sound
-   store the check prints nothing until it ends, and it is slow on a root put back from a copy by reference (measured).
-   Let it end. No time counts as hung.
+   Good end: status 0 with the one line `ok`. Any other answer at status 0, and status 11, is a failed check. Status 1 with
+   no line: as at step 3. `database is locked`: end the program as at step 4, and run this check again. Any other end:
+   stop.
+
+   This check counts above the rest: in measured runs it alone told a wrong act that `tod status` and a start read as
+   sound. `PRAGMA quick_check;` does not stand in its place (measured). On a sound store the check prints nothing until it
+   ends, and it is slow on a root put back from a copy by reference (measured). Let it end. No time counts as hung.
 
 2. The log is absent or holds 0 bytes:
 
-       test -f "$data/records/store.db" && test ! -s "$data/records/store.db-wal"
+       test -f "${data:?}/records/store.db" && test ! -s "$data/records/store.db-wal"
 
-   Good end: status 0. Any other end is a failed check.
+   Good end: status 0. Status 1 with no line is a failed check. At a line on `data`, set the names again.
 
 3. The word, with no front named, so that it reads this root and asks no running service (`forward::held`,
    `crates/tod/src/forward.rs`). It takes the lease itself, so run it without `flock`:
@@ -122,8 +126,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
   `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
-  `fuser -v "$data" "$data/spool" "$data/spool/spool.lock" <file>` names it. End it, and run the word or the start
-  again.
+  `fuser -v "$data" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names it. End it, and run the word or the
+  start again.
 - Any other line: stop.
 
 ## 6. The laying of one whole copy
@@ -135,7 +139,8 @@ as they were refused.
     copy=$(realpath -e "<the directory of that copy>") && test -d "$copy/records" && echo "$copy"
 
 Good end: status 0 with the path. Then run four acts in this order and read the status of each. **At the first status
-that is not 0, or that you did not read, stop, and leave the mark standing.** A held lease at act 2 is the one exception.
+that is not 0, or that you did not read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the one
+exception.
 
 1. The mark: `mkdir "${data%/*}/restoring"`. While this entry stands, a start and `tod status` are refused at status 1
    (`setup::restoring`, `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with these lines:
@@ -145,8 +150,8 @@ that is not 0, or that you did not read, stop, and leave the mark standing.** A 
 
    A mark that stands already belongs to a laying that is under way or was stopped.
 2. The move, under the lease: `test -d "$data" && flock -n "$data" mv -T "$data" "$data-moved-${at:?}"`. Status 1 with no
-   line: where `$data-moved-$at` stands, the move took place already; else the lease is held, as at step 3, so end the
-   holder with the mark standing and run the move again.
+   line: where `$data-moved-$at` stands, the move took place already, so go on with act 3; else the lease is held, as at
+   step 3, so end the holder with the mark standing and run the move again.
 3. The copy into its place, which has to be on XFS, since a start refuses another file system (`on_xfs`,
    `crates/tod/src/serve/setup.rs`): `test ! -e "$data" && cp -a --reflink=auto "$copy" "$data"`. It runs without `flock`,
    which would make a file at the absent name. Status 1 with no line: a data directory stands.
@@ -161,8 +166,9 @@ The acts' own statuses and the mark tell two ends of a failed laying, and nothin
 stopped ahead of the three logs leaves a root that reads sound, starts healthy and lacks the keys answered ahead of the
 copy. A copy that landed inside the standing data directory leaves the service on the directory that was to be replaced.
 
-Where a start came inside a laying all the same, stop the unit, set a new `at`, run the four acts again, and then run
-`mv -T "$data-moved-$at" "$data-answered-$at"`: the keys that this start answered stand in that directory, so keep it.
+Where a start came inside a laying all the same, stop the unit, set a new `at`, and run the four acts again with
+`$data-answered-$at` in the place of `$data-moved-$at`: the keys that this start answered stand in that directory, so
+keep it.
 
 ## 7. The start
 
@@ -176,7 +182,7 @@ Where a start came inside a laying all the same, stop the unit, set a new `at`, 
 `crates/tod/src/serve/health.rs`), and it holds the same bytes behind a clean stop as while the service ran (measured), so
 read it and the process id together, in this order:
 
-- **`MainPID=0`:** the start was refused.
+- **`MainPID=0`,** or the child that you started by hand has ended: the start was refused.
 - **Another `pid` than `MainPID`, or `starting`:** the start is under way. `starting` stands for the whole of a first
   open. Read both again.
 - **`healthy`:** the service has started healthy.
@@ -247,5 +253,5 @@ was run. *With the word `serve`* marks rows on that commit with ticket 223's ope
   the copy. The row of a full volume is a stand-in that writes a set count of bytes.
 
 **Not measured:** a pair made with the page count alone moved, which would show what sorts the statement's ends after a
-laying by hand; a volume that is full in fact; the line of step 4 that opens with `1|` or holds `database is locked`,
-which is read in SQLite's document.
+laying by hand; a volume that is full in fact; the end of step 4 at another program's open of the store, which is read in
+SQLite's documents.
