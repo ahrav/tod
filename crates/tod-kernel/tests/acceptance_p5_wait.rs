@@ -1599,9 +1599,58 @@ mod acceptance {
             assert_eq!(quotes.load(Ordering::SeqCst), 1, "the quote was asked once");
         }
 
+        #[derive(Debug, Clone, Copy)]
+        enum Failure {
+            Fault(ModelFault),
+            OutputPut,
+        }
+
+        #[track_caller]
+        fn failed_provider_call(
+            failure: Failure,
+            (refusal, charge): (RunRefusal, u64),
+            (budget, fits): (u64, bool),
+        ) {
+            let what = format!("{failure:?} under {budget}");
+            let mut world = under_a_provider_policy(World::new(tod_seed(), cost(0)), cost(budget));
+            let (store, named) = world.store(Route::Register);
+            let call = RunRequest::ProviderCall(world.bytes(100, 100));
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![store, call.clone(), effect, call]);
+            world.stored(Route::Register, named);
+            let model = world.rig.ports.model_access().clone();
+            match failure {
+                Failure::Fault(class) => model.fail_next(ModelError::new(class, "an armed fault")),
+                Failure::OutputPut => {
+                    let model = model.clone();
+                    let sent: Sent = Box::new(move || model.forwards().len());
+                    *locked(&world.puts.lost) = Some((sent, 0));
+                }
+            }
+            let refused = world.relayed().refused;
+            match failure {
+                Failure::Fault(_) => assert_eq!(refused, None, "{what}: no verb refused it"),
+                Failure::OutputPut => assert!(
+                    matches!(refused, Some(KernelError::Trace(_))),
+                    "{what}: the output's write failed: {refused:?}"
+                ),
+            }
+            assert_eq!(world.reply(), RunReply::Refused(refusal), "{what}");
+            assert_eq!(world.settled(), charge, "{what}");
+            assert_eq!(model.forwards().len(), 1, "{what}: the call was sent");
+            world.quiet(&format!("{what}: an effect behind the failed call"));
+            if fits {
+                world.answered(&format!("{what}: the next quote fits the rest"));
+            } else {
+                world.quiet(&format!("{what}: the next quote passes the rest"));
+            }
+            let sent = (model.calls().len(), model.forwards().len());
+            assert_eq!(sent, (0, 1 + usize::from(fits)), "{what}");
+        }
+
         #[test]
         fn a_wait_budget_holds_the_quotes_and_the_charges_of_provider_calls() {
-            for (budget, served) in [(400_000, 1), (800_000, 2)] {
+            for (budget, served) in [(400_000, 1), (583_999, 1), (584_000, 2), (800_000, 2)] {
                 let world = World::new(tod_seed(), cost(0));
                 let mut world = under_a_provider_policy(world, cost(budget));
                 let (store, named) = world.store(Route::Register);
@@ -1621,6 +1670,16 @@ mod acceptance {
                 let forwards = world.rig.ports.model_access().forwards();
                 assert_eq!(forwards.len() as u64, served);
             }
+
+            let retry = RunRefusal::Recover(ModelRecovery::Retry);
+            let server = Failure::Fault(ModelFault::Server);
+            failed_provider_call(server, (retry, 356_000), (711_999, false));
+            failed_provider_call(server, (retry, 356_000), (712_000, true));
+            let invalid = Failure::Fault(ModelFault::Invalid);
+            failed_provider_call(invalid, (RunRefusal::Invalid, 0), (356_000, true));
+            let unwritten = (RunRefusal::Invalid, 228_000);
+            failed_provider_call(Failure::OutputPut, unwritten, (583_999, false));
+            failed_provider_call(Failure::OutputPut, unwritten, (584_000, true));
         }
     }
 }

@@ -13,6 +13,8 @@ const PART_LEN: usize = 8_192;
 /// A body's manifest reserves 47 bytes of `MAX_MANIFEST_LEN` for its frame and allows 33 bytes for each blob part.
 const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
+/// The `ModelFault` is `Some` where the call's `ModelError` became the `ModelOutcome`, and `None` for every other
+/// outcome.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
 impl Kernel {

@@ -2,7 +2,9 @@
 Area: Kernel verbs
 
 `Kernel::charged_provider_call`, in `crates/tod-kernel/src/model/provider.rs`, is visible inside the crate alone and has
-two callers, `provider_call` and the relay. It takes an optional limit, as `charged_model_call` does. It returns the
+two callers, `provider_call` and the relay. It takes an optional limit, as `charged_model_call` does. A limit of `None`
+refuses every quote as `OverLimit`, a quote of zero included, behind the checks of the lease, the checkpoint and the
+position: `84-a-zero-wait-budget-hands-the-kernel-no-limit-and-the-kernel.md` gives the rule. The twin returns the
 charge, and beside it either an error or the outcome with the fault's class. The class stands where the outcome is
 `Faulted`. `provider_call` drops the charge and the class, so the verb and its twin are one body.
 

@@ -37,8 +37,14 @@ enum Refused {
 }
 
 pub(super) enum Policy {
-    Model(ModelPolicy, Cost),
-    Provider(ProviderPolicy, Cost),
+    Model {
+        policy: ModelPolicy,
+        wait_budget: Cost,
+    },
+    Provider {
+        policy: ProviderPolicy,
+        wait_budget: Cost,
+    },
 }
 
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
@@ -320,10 +326,14 @@ fn model(
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
     let policy = rule.policy.clone();
-    let Some(Policy::Model(policy, budget)) = policy.as_deref() else {
+    let Some(Policy::Model {
+        policy,
+        wait_budget,
+    }) = policy.as_deref()
+    else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
-    let outcome = rule.call(kernel, lease.task, *budget, |run, limit| {
+    let outcome = rule.call(kernel, lease.task, *wait_budget, |run, limit| {
         kernel.charged_model_call(lease, run, policy, bytes, limit)
     })?;
     handed(outcome, then)
@@ -343,11 +353,15 @@ fn provider(
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
     let policy = rule.policy.clone();
-    let Some(Policy::Provider(policy, budget)) = policy.as_deref() else {
+    let Some(Policy::Provider {
+        policy,
+        wait_budget,
+    }) = policy.as_deref()
+    else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let mut class = None;
-    let outcome = rule.call(kernel, lease.task, *budget, |run, limit| {
+    let outcome = rule.call(kernel, lease.task, *wait_budget, |run, limit| {
         let (classed, charge) = kernel.charged_provider_call(lease, run, policy, body, limit);
         let outcome = classed.map(|(outcome, fault)| {
             class = fault;
@@ -355,17 +369,17 @@ fn provider(
         });
         (outcome, charge)
     })?;
+    let Some(class) = class else {
+        return handed(outcome, then);
+    };
     match class {
-        Some(ModelFault::Invalid) => Err(Refused::ByRelay(RunRefusal::Invalid)),
-        Some(
-            ModelFault::Throttled
-            | ModelFault::Overloaded
-            | ModelFault::TooLong
-            | ModelFault::Server
-            | ModelFault::Unknown
-            | ModelFault::Unauthorized,
-        )
-        | None => handed(outcome, then),
+        ModelFault::Invalid => Err(Refused::ByRelay(RunRefusal::Invalid)),
+        ModelFault::Throttled
+        | ModelFault::Overloaded
+        | ModelFault::TooLong
+        | ModelFault::Server
+        | ModelFault::Unknown
+        | ModelFault::Unauthorized => handed(outcome, then),
     }
 }
 

@@ -5,7 +5,10 @@ Decision D5 of the specification in issue 239. A run makes model calls or provid
 
 - **The worker holds one policy of two kinds.** `relay::Policy` is a `ModelPolicy` or a `ProviderPolicy`, each with the
   run's wait budget. `Worker::with_model` sets the first and `Worker::with_provider` the second, and the later setter
-  replaces the earlier. A run keeps the policy that its worker held in the pass that prepared it, as before.
+  replaces the earlier. A run keeps the policy that its worker held in the pass that prepared it, as before. One sentence
+  of `84-the-waking-pass-mints-a-run-id-and-stores-the-run-s-checkpoi.md` says of `with_model` that "a worker built
+  without it holds no policy". A worker built with `with_provider` alone holds one, and still answers every model call as
+  invalid.
 - **The other kind's request reads `Refused(Invalid)`.** The relay compares the request with the run's policy ahead of
   every read, so it calls no verb and reads and writes nothing. The run goes on. A worker with no policy answers both
   kinds the same way.

@@ -91,8 +91,8 @@ pub enum RunRequest {
     /// `None` for the first page and the last key of the page before for each later one. The host replies
     /// `Invalid` for an `after` that no page lists: a key of another kind, or another task's key.
     RowKeys { after: Option<Key> },
-    /// The payload contains the body of one provider request, and the host's `ProviderPolicy` supplies the model
-    /// and the output limit. The host returns the provider's answer in `RunReply::Model`.
+    /// The payload contains the body of one provider request. The host returns the provider's answer in
+    /// `RunReply::Model`.
     ProviderCall(Vec<u8>),
 }
 

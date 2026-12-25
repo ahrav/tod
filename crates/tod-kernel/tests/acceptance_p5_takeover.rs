@@ -8344,6 +8344,7 @@ mod acceptance {
                 (ModelFault::Invalid, "invalid", 0, invalid),
                 (ModelFault::Unauthorized, "unauthorized", 0, None),
             ];
+            assert_eq!(ModelFault::ALL, table.map(|(class, ..)| class));
             let mut charged = 0;
             for (at, (class, name, charge, refusal)) in table.into_iter().enumerate() {
                 stand_in.fail_next(ModelError::new(class, "an armed fault"));
@@ -8420,10 +8421,7 @@ mod acceptance {
 
         fn past_the_term(world: &World) -> impl Fn() + Send + Sync + 'static {
             let observer = world.rig.worker_store();
-            move || {
-                let at = observer.now().unwrap().as_millis();
-                observer.set(Timestamp::from_millis(at + 31_000));
-            }
+            move || observer.advance(31_000)
         }
 
         #[test]

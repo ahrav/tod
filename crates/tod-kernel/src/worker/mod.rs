@@ -269,14 +269,20 @@ impl Worker {
     /// already prepared keeps the pair it started with.
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
-        self.policy = Some(Arc::new(relay::Policy::Model(policy, wait_budget)));
+        self.policy = Some(Arc::new(relay::Policy::Model {
+            policy,
+            wait_budget,
+        }));
         self
     }
 
     /// `with_provider` replaces any policy already set on the worker.
     #[must_use]
     pub fn with_provider(mut self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
-        self.policy = Some(Arc::new(relay::Policy::Provider(policy, wait_budget)));
+        self.policy = Some(Arc::new(relay::Policy::Provider {
+            policy,
+            wait_budget,
+        }));
         self
     }
 

@@ -6,10 +6,13 @@ behind `RowKeys`. This adds to `84-a-run-s-values-gain-presence-and-recover-and-
 stay: the wire form writes a variant as its number in declaration order, so a new one stands at the end. `RequestKind`
 gains `ProviderCall`, the kind that a relayed turn names.
 
-- **The variant holds the body's bytes and no other member.** The host's `ProviderPolicy` supplies the model and the
-  output limit, and the caller is the task of the lease, because the request came on that run's own pipe. A program can
-  still name a model inside the body. Sentence 2 of `241-forward-sends-a-provider-request-body-once-as-received.md`
-  binds each real adapter to refuse a body that names another model than the policy's.
+- **The variant holds the body's bytes and no other member.** The host's `ProviderPolicy` fixes the model and the
+  greatest output limit, which the kernel hands to the port beside the body and writes into no body. The caller is the
+  task of the lease, because the request came on that run's own pipe. A program can still name a model inside the body,
+  and it states its own output limit there, at or below the policy's. Sentence 2 of
+  `241-forward-sends-a-provider-request-body-once-as-received.md` binds each real adapter to refuse a body that names
+  another model than the policy's, a body whose output limit is absent or above the policy's, and a body that asks for a
+  stream. The kernel reads no member of a body, and the in-memory stand-in checks none.
 - **The reply is one the enum had.** An answer crosses as `RunReply::Model`, which here holds the provider's answer body
   as the port returned it, and a refusal as one of the tags of `RunRefusal`. No reply and no refusal is added, and the
   rustdoc of `RunRefusal` keeps its text. Where `Recover` and `Quiet` speak of the model call, a provider call takes the

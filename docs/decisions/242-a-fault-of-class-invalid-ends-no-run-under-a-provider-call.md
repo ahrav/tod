@@ -30,6 +30,10 @@ that the call was not served, and nothing of the cause or of whether a request l
 caused takes the same road: a policy whose model the provider no longer serves, or a correlation id spent twice. Under a
 policy whose model is gone the run sends its next body into the same refusal, up to its turn cap.
 
-**The reading that tells the two apart** is over the trace: `fault` entries whose payload is `invalid`, by task and by the
+**The reading that starts a diagnosis** is over the trace: `fault` entries whose payload is `invalid`, by task and by the
 policy version that each entry keeps. Entries of one task point at that task's program. Entries across several tasks under
-one policy version point at the policy. No report makes this reading today.
+one policy version point at what those tasks share: the policy, or one agent program that they all run. The `request`
+entry of the same run and position leads to the stored body, which shows a model other than the policy's, an output limit
+that is absent or too high, and a request for a stream. A model that the provider no longer serves, behind a well-formed
+body, leaves a `request` and a `fault` of the same form as a body with a member that the provider refuses. There the
+adapter's own detail can name the cause, and no record holds that detail. No report makes this reading today.
