@@ -57,6 +57,10 @@ required-features = ["intake-spool", "host-os", "destination-file", "listener-ht
 name = "deploy_contract"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
+[[example]]
+name = "stress_root"
+required-features = ["intake-spool", "destination-file", "host-os"]
+
 [[bench]]
 name = "burst_intake"
 harness = false
