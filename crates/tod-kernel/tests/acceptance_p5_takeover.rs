@@ -257,6 +257,16 @@ impl ModelAccess for Returned {
         locked(&self.answers).push(returned.clone());
         returned
     }
+
+    fn forward(
+        &self,
+        id: CorrelationId,
+        request: &tod_core::ports::model_access::ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let returned = self.inner.forward(id, request);
+        locked(&self.answers).push(returned.clone());
+        returned
+    }
 }
 
 impl Hand {
@@ -2624,6 +2634,16 @@ mod acceptance {
                 request: &ModelRequest<'_>,
             ) -> Result<ModelAnswer, ModelError> {
                 let mut answer = self.0.call(id, request)?;
+                answer.output.resize(request.max_output as usize, 42);
+                answer.usage.output = u64::from(request.max_output);
+                Ok(answer)
+            }
+            fn forward(
+                &self,
+                id: CorrelationId,
+                request: &tod_core::ports::model_access::ProviderRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                let mut answer = self.0.forward(id, request)?;
                 answer.output.resize(request.max_output as usize, 42);
                 answer.usage.output = u64::from(request.max_output);
                 Ok(answer)

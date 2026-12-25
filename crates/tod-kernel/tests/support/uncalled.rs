@@ -112,6 +112,8 @@ fail_on_use!(Uncalled, ModelAccess {}
     fn submit(CorrelationId, &[u8]) -> Result<Submitted, PortError>;
     fn quote(&ModelVersion, u64, u32) -> Cost;
     fn call(CorrelationId, &ModelRequest<'_>) -> Result<ModelAnswer, ModelError>;
+    fn forward(CorrelationId, &tod_core::ports::model_access::ProviderRequest<'_>)
+        -> Result<ModelAnswer, ModelError>;
 );
 fail_on_use!(GetOnly, RecordStore {
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {

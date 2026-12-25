@@ -271,6 +271,21 @@ mod acceptance {
                 });
                 returned
             }
+
+            fn forward(
+                &self,
+                correlation: CorrelationId,
+                request: &tod_core::ports::model_access::ProviderRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                let hold = (self.hold_of)(correlation);
+                let returned = self.inner.forward(correlation, request);
+                locked(&self.reached).push(Reached {
+                    hold,
+                    prompt_len: request.body.len() as u64,
+                    returned: returned.clone(),
+                });
+                returned
+            }
         }
 
         /// The wrapper quotes every request at zero, counts its quotes and forwards every other call.
@@ -299,6 +314,14 @@ mod acceptance {
                 request: &ModelRequest<'_>,
             ) -> Result<ModelAnswer, ModelError> {
                 self.inner.call(correlation, request)
+            }
+
+            fn forward(
+                &self,
+                correlation: CorrelationId,
+                request: &tod_core::ports::model_access::ProviderRequest<'_>,
+            ) -> Result<ModelAnswer, ModelError> {
+                self.inner.forward(correlation, request)
             }
         }
 

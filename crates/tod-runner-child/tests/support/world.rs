@@ -401,6 +401,20 @@ impl ModelAccess for Returned {
         }
         returned
     }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &tod_core::ports::model_access::ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let returned = self.inner.forward(correlation, request);
+        if let Ok(answer) = &returned {
+            let task = self.task.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
+            outputs.push((task.clone(), answer.output.clone()));
+        }
+        returned
+    }
 }
 
 /// One world of one seed: a scope that reads its own compartment and publishes to `tracker`, one source, the

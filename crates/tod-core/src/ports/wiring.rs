@@ -34,7 +34,7 @@ pub struct Ports {
     pub sandbox: Arc<dyn Sandbox>,
     /// Provisions the instance a task's tool calls run on.
     pub compute: Arc<dyn Compute>,
-    /// `Kernel::model_call` is its one caller.
+    /// `Kernel::model_call` and `Kernel::provider_call` are its two callers.
     pub model_access: Arc<dyn ModelAccess>,
 }
 

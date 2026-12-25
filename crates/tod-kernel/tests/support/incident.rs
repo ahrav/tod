@@ -299,6 +299,16 @@ impl ModelAccess for Double {
         answer.output = conclude(request.prompt).as_bytes().to_vec();
         Ok(answer)
     }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &tod_core::ports::model_access::ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let mut answer = self.inner.forward(correlation, request)?;
+        answer.output = conclude(request.body).as_bytes().to_vec();
+        Ok(answer)
+    }
 }
 
 pub struct Source {
