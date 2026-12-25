@@ -26,7 +26,8 @@ a process or replace a spool on the strength of the 503 alone.
 
     data=$(realpath -e "<root>/var/tod/data") && test -d "$data/records" && echo "$data"
 
-Good end: status 0 with the path. Any other end: the path is wrong; correct it and run the command again.
+Good end: status 0 with the path. Any other end: the path is wrong; correct it and run the command again. `README.md`
+says how to read `<root>` and `<data>`.
 
 ## 1. Stop every program that opens the spool
 
@@ -37,10 +38,11 @@ in the retired spool (measured). So keep each retired spool, `spool-retired-<ms>
 reads what it holds. The word gives no space back (measured), and no act of these lines removes a retired spool, so a root
 holds the spool's budget once more for each replacement.
 
-    fuser -v "$data" "$data/spool" "$data/spool/spool.db" "$data/spool/spool.lock"
+    fuser -v "$data" "${data:?}/spool" "$data/spool/spool.db" "$data/spool/spool.lock"
 
-Good end: status 1, and no process is named. Status 0 names each process: end it, and run the command again. At a line
-that a name does not exist, stop.
+Good end: status 1, and no process is named (*the read of the holders*, `README.md`), or status 0 with the row of a mount
+point at `<data>` alone. Status 0 with a process: end it, and run the command again. At a mount point at `<data>/spool`,
+and at a line that a name does not exist, stop.
 
 ## 2. The word
 
@@ -58,7 +60,7 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | Status | Text behind `tod replace-spool: ` | Place | Act |
 |---|---|---|---|
 | 3 | `the root is not stopped: another process holds its lease` | `main`, `crates/tod/src/main.rs` | End the holder, which `fuser -v "$data"` names. Run the word again. |
-| 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy, stop it, and read `unread=0` in the `spool` line of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
+| 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it, and read `unread=0` in the `spool` line of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
 | 1 | `the spool's whole range is left (left=<n>); nothing is to replace` | `replaced` | None: the spool is new. Read a name in `found=` by step 3, then start the unit. Do not run the word again. |
 | 1 | `the stores did not open: spool: <data>/spool: hold the live spool failed with code 0` | `LIVE`, `crates/tod-intake-spool/src/lib.rs` | A program holds the spool's lock, and no name was made. End the program, which the command of step 1 names. Run the word again. |
 | 1 | `the stores did not open: stores: <file>: no sole lease stood on <file> or its log`, with `spool: ` for `stores: ` where the file is the spool's | `stores::Error::Held`, `crates/tod/src/stores.rs` | A program has that file or its log open, and no name was made. End the program, which `fuser -v <file> <file>-wal` names. Run the word again. |
@@ -71,18 +73,23 @@ each text of the word.
 
 ## 3. A name `spool-next-<ms>`
 
-The name is an unused replacement or the old spool, and neither the names nor the sizes of its files tell which
-(measured). The only tell is the answer of one word that runs at once behind the word that left the name, or that was
-killed, and ahead of any start. So where a word ended with this name left, or was killed, run the word again at once, and
-read that one answer. Where the word that brought you here was already that second one, its answer is the one, and no
+The name is an unused replacement or the old spool, and the names of its files do not tell which (measured). The only
+tell is the answer of one word that runs at once behind the word that left the name, or that was killed, and ahead of any
+start. So where a word ended with this name left, or was killed, run the word again at once, and read
+that one answer. Where the word that brought you here was already that second one, its answer is the one, and no
 further word tells the name. Take the first row that fits:
 
 | The answer | The name is | Act |
 |---|---|---|
 | any, where a start ran first or may have, or a further word ran between | not known | Keep it, as a retired spool is kept. |
-| status 0, with the name in `found=` | an unused replacement | Behind the next start that reads healthy, `rm -r "$data/spool-next-<ms>"`. |
+| status 0, with the name in `found=` | an unused replacement | Behind the next start that reads healthy, remove it by the command below. |
 | status 1, `the spool's whole range is left ...` | the old spool | Keep it, as a retired spool is kept. |
 | any other | not known | Keep it, as a retired spool is kept. |
+
+    ms="<the digits of the name>" && test -d "${data:?}/spool-next-${ms:?}" && rm -r -- "$data/spool-next-$ms"
+
+The command builds the name itself, since the name cut short to `spool` is the live spool. Good end: status 0. At any
+other end, keep the directory. The command is not measured.
 
 An unused replacement that is kept costs its few small files. An old spool that is removed with a delivery unread costs
 an answered arrival. Behind status 0, and behind the line on the whole range, start the unit as step 2 says; behind any
@@ -93,9 +100,9 @@ other answer, do the act that step 2 gives for it.
 Each row is an outside measurement of 24 or 25 December 2026 on the default branch, at `7ca134c7b9d6` where the row names
 no other commit: one host, one file system (XFS), `flock` of util-linux 2.37.4. In a row with no overlay the service ran as
 the measurement's own child process over that commit's code, and `tod status` and the replacement word ran by that
-commit's built binary. At `7ca134c7b9d6` its sha256 opens `ef96edd4` in the rows whose receipts name that sum, those of
-24 December and of the night of 25 December. *The second build* is a further build of `7ca134c7b9d6` in a clone of its
-own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
+commit's built binary. At `7ca134c7b9d6` its sha256 opens `ef96edd4` in the rows whose outside records name that sum,
+those of 24 December and of the night of 25 December. *The second build* is a further build of `7ca134c7b9d6` in a clone
+of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
 
 - **The lines (step 2).** Five refusal lines were met once each: the held lease, the deliveries not acknowledged, the whole
   range left, the spool's held lock and the handle that stops the exchange. At the four that have an act, that act brought
@@ -106,8 +113,9 @@ own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
   deliveries stood unread in the retired spool. With the old spool at its range's end the same append was refused, 1 of 1.
   This is no rate: a tracer widened the time between the look and the exchange to about 300 ms, and with no tracer that
   time read 25 to 37 microseconds.
-- **The left-over name (step 3).** The first two answers of the table held for a word run ahead of any start. Behind a
-  start that took arrivals, the word ended at status 0 and named either kind in `found=`. At `8508533e` a killed word left
+- **The left-over name (step 3).** Two answers held for a word run ahead of any start: status 0 with the name in `found=`,
+  and status 1 with the line on the whole range. Behind a start that took arrivals, the word ended at status 0 and named
+  either kind in `found=`. At `8508533e` a killed word left
   under `spool-next-<ms>`, by the place of the kill: the lock file alone, 1 run; the main file and the lock file of a
   replacement, 1 run, and 3 runs of a whole one killed ahead of the exchange; all four names of an unused replacement, 3
   runs; all four names of the old spool with a log of 0 bytes, 2 runs.
@@ -115,8 +123,8 @@ own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
   patch is the production diff of that ticket's open pull request at its head `e10b81d8`, laid by `git apply`: 24,755
   bytes, sha256 opening `b8813c70`. The later head `b365e9ec` holds the same production lines. The row's binary is a
   release build in a clone and target directory of its own, with one constant of the diff, the client program's path, at
-  a stand-in. Its sha256 opens `827085cb`. It is the second of the three forms in "What was measured" of
-  `a-start-refused-by-the-word-rows.md`; this file has no row of the other two. A row of this file that names no overlay
+  a stand-in. Its sha256 opens `827085cb`. It is the second of the two forms in "What was measured" of
+  `a-start-refused-by-the-word-rows.md`; this file has no row of the first. A row of this file that names no overlay
   and no other commit ran on `7ca134c7b9d6` itself.
   16,367 posts of 1 MiB filled the spool to its budget. Then every post of any size was answered 503 with no byte, 700 of
   700 small posts on the second form and 300 of 300 on `7ca134c7b9d6` itself, each inside 6 ms. One second behind the
