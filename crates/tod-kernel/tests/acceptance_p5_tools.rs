@@ -3640,19 +3640,21 @@ mod acceptance {
         fn a_pause_behind_a_tool_call_s_first_read_fails_the_wait_s_commit() {
             let label = "a_pause_behind_a_tool_call_s_first_read_fails_the_wait_s_commit";
             let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
-            for (task_conflicts, bent, gets, want) in [
-                (0, false, 2, KernelError::Paused),
-                (0, true, 2, KernelError::Unavailable),
-                (7, false, 8, KernelError::Contended),
+            for (task_conflicts, paused, gets, want) in [
+                (0, Some(true), 2, KernelError::Paused),
+                (0, None, 2, KernelError::Unavailable),
+                (7, Some(true), 9, KernelError::Paused),
+                (7, None, 9, KernelError::Unavailable),
+                (7, Some(false), 9, KernelError::Contended),
             ] {
                 let row = format!("{want:?} behind {task_conflicts} task conflicts");
                 let world = World::new(label);
                 let lease = world.leased();
                 let request = world.input(8);
-                let stored = if bent {
-                    world.rig.bent_store_scope(None)
-                } else {
-                    world.rig.store_scope(Some(world.rig.at()))
+                let stored = match paused {
+                    Some(true) => world.rig.store_scope(Some(world.rig.at())),
+                    Some(false) => world.rig.store_scope(None),
+                    None => world.rig.bent_store_scope(None),
                 };
                 let (handoff, write) = (Handoff::new(), peer_put(&world.rig, stored));
                 let (handed, peer) = (handoff.clone(), world.rig.worker_store());

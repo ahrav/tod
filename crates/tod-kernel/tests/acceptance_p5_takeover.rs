@@ -8635,6 +8635,7 @@ mod acceptance {
             hand.start();
             world.rig.pause();
             let spend = world.spend();
+            let before = snapshot(world.rig.observer());
             let refused = turn(hand.did(), RequestKind::ModelCall).refused;
             assert_eq!(refused, Some(KernelError::Paused));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
@@ -8642,6 +8643,7 @@ mod acceptance {
             let sent = || (stand_in.calls().len(), stand_in.forwards().len());
             assert_eq!(sent(), (0, 0), "the paused call sends nothing");
             assert_eq!(world.spend(), spend, "the paused call holds nothing");
+            assert_eq!(snapshot(world.rig.observer()), before);
             world.rig.resume();
             assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
             assert!(matches!(hand.answered(2), RunReply::Model(_)));

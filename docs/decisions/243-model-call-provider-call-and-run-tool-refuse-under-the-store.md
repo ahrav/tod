@@ -50,8 +50,9 @@ moved, an absence check, or the task's version at the last attempt. The verb the
 the store's row, nothing is sent, and the next call reads the pause at its first read. `run_tool` plans its commit
 again, as on every conflict: it answers `Paused` where the row holds a time and `Unavailable` where the row cannot be
 read, and otherwise commits at the row's new version and serves the call. A plan that finds the task in another
-compartment reads no store row and is made again. A pause that conflicts the last of the kernel's attempts answers
-`Contended`, as in `claim`, with no wait stored and nothing submitted.
+compartment reads no store row and is made again. If the last commit conflicts on the store's row, `run_tool` reads
+that row once more. A pause answers `Paused`, a failed read answers `Unavailable`, and an unpaused row answers
+`Contended`. None of these outcomes stores a wait or submits a job.
 
 **A second answer differs through the relay.** The relay calls the charged twin of `model_call`, which answers
 `OutcomeUnknown` in place of `Contended` or `Paused` once the turn committed its `input` entry. So a `ModelCall` whose

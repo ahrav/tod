@@ -449,15 +449,26 @@ impl Kernel {
     /// attempt from fresh reads; each other commit failure ends the call.
     fn attempt<T>(
         &self,
-        mut plan: impl FnMut() -> Result<Plan<T>, KernelError>,
+        plan: impl FnMut() -> Result<Plan<T>, KernelError>,
     ) -> Result<T, KernelError> {
-        for _ in 0..ATTEMPTS {
+        self.attempt_with_conflict(plan, |_| KernelError::Contended)
+    }
+
+    fn attempt_with_conflict<T>(
+        &self,
+        mut plan: impl FnMut() -> Result<Plan<T>, KernelError>,
+        last_conflict: impl FnOnce(Key) -> KernelError,
+    ) -> Result<T, KernelError> {
+        for attempt in 1..=ATTEMPTS {
             match plan()? {
                 Plan::Done(value) => return Ok(value),
                 Plan::Retry => {}
                 Plan::Commit(transaction, value) => {
                     match self.ports.record_store.commit(transaction) {
                         Ok(()) => return Ok(value),
+                        Err(CommitError::Conflict(key)) if attempt == ATTEMPTS => {
+                            return Err(last_conflict(key));
+                        }
                         Err(CommitError::Conflict(_)) => {}
                         Err(error) => return Err(commit_error(error)),
                     }

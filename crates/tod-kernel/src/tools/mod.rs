@@ -110,7 +110,7 @@ impl Kernel {
         let correlation = self.mint(CorrelationId::mint)?;
         let id = call_note_id(CallKind::Tool, correlation, now).ok_or(KernelError::OutOfRange)?;
         let mut read = Some((task, version, store));
-        let committed = self.attempt(|| {
+        let plan = || {
             let (mut task, version, store) = match read.take() {
                 Some(first) => first,
                 None => match self.replanned(lease, compartment)? {
@@ -128,6 +128,15 @@ impl Kernel {
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);
             Ok(Plan::Commit(transaction, ()))
+        };
+        let committed = self.attempt_with_conflict(plan, |key| {
+            if key == Key::Scope(ScopeId::STORE) {
+                self.unpaused_store()
+                    .err()
+                    .unwrap_or(KernelError::Contended)
+            } else {
+                KernelError::Contended
+            }
         });
         self.after_contention(lease, committed)?;
         let submitted = self
