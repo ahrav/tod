@@ -91,6 +91,9 @@ pub enum RunRequest {
     /// `None` for the first page and the last key of the page before for each later one. The host replies
     /// `Invalid` for an `after` that no page lists: a key of another kind, or another task's key.
     RowKeys { after: Option<Key> },
+    /// The payload contains the body of one provider request. The host returns the provider's answer in
+    /// `RunReply::Model`.
+    ProviderCall(Vec<u8>),
 }
 
 /// The relay pairs a reply's kind with its request; the port carries any reply for any request.
@@ -288,6 +291,7 @@ mod tests {
             RunRequest::RowKeys {
                 after: Some(Key::Wait(correlation(5))),
             },
+            RunRequest::ProviderCall(vec![7; 3]),
         ]
     }
 
@@ -365,6 +369,7 @@ mod tests {
             RunRequest::ModelCall(_) => 7,
             RunRequest::JobRead { .. } => 8,
             RunRequest::RowKeys { .. } => 9,
+            RunRequest::ProviderCall(_) => 10,
         }
     }
 
@@ -419,7 +424,7 @@ mod tests {
     #[test]
     fn every_request_reply_and_refusal_round_trips() {
         let requests = requests();
-        assert_eq!(requests.len(), 10, "one value of each request kind");
+        assert_eq!(requests.len(), 11, "one value of each request kind");
         for request in &requests {
             round_trips(request_tag(request), request);
         }
@@ -481,10 +486,11 @@ mod tests {
             &RunRequest::RowKeys { after },
             &[&[9, 1][..], &wait].concat(),
         );
+        pinned(&RunRequest::ProviderCall(vec![7; 3]), &[10, 3, 7, 7, 7]);
         assert_eq!(
             variant_count::<RunRequest>(),
-            10,
-            "RowKeys stands last among the requests"
+            11,
+            "ProviderCall stands last among the requests, behind RowKeys"
         );
         let none = RunReply::RowKeys {
             keys: vec![],
