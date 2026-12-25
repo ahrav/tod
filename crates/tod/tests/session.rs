@@ -1,0 +1,159 @@
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use tod::session::{PROMPT_MAX, Settings, Unlaunched, launch};
+use tod::stores::Scratch;
+use tod_core::records::{TaskId, Timestamp};
+
+struct Roots {
+    scratch: Scratch,
+    settings: Settings,
+}
+
+impl Roots {
+    fn new(name: &str) -> Self {
+        let scratch = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
+        let scratch = scratch.expect("a scratch directory");
+        let root = |name: &str| {
+            let root = scratch.path().join(name);
+            fs::create_dir(&root).expect("a root");
+            root
+        };
+        let settings = Settings {
+            sessions: root("sessions"),
+            working: root("working"),
+            pairs: [("A", "1"), ("B", "x={port}")]
+                .map(|(name, value)| (name.into(), value.into()))
+                .into(),
+            program: ["/bin/p", "C=2", "--"].map(String::from).into(),
+        };
+        Self { scratch, settings }
+    }
+
+    fn paths(&self, task: TaskId) -> (PathBuf, PathBuf) {
+        let name = format!("{:032x}", u128::from_be_bytes(task.to_bytes()));
+        let Settings {
+            sessions, working, ..
+        } = &self.settings;
+        (sessions.join(&name), working.join(&name))
+    }
+
+    fn stood(&self, task: TaskId) -> [PathBuf; 3] {
+        let (session, place) = self.paths(task);
+        fs::create_dir(&session).expect("an old session directory");
+        fs::create_dir(&place).expect("an old working place");
+        let files = [
+            session.join("prompt.md"),
+            session.join("second"),
+            place.join("result.json"),
+        ];
+        for file in &files {
+            fs::write(file, "old").expect("an old file");
+        }
+        files
+    }
+
+    fn finish(self) {
+        fs::remove_dir_all(self.scratch.path()).expect("the scratch directory is removed");
+    }
+}
+
+fn task(draw: u128) -> TaskId {
+    TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+}
+
+fn names(dir: &Path) -> Vec<OsString> {
+    let entries = fs::read_dir(dir).expect("the directory lists");
+    entries
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect()
+}
+
+#[test]
+fn a_launch_makes_two_private_directories_and_returns_the_peers_words_alone() {
+    let roots = Roots::new("session-launch");
+    let prompt = "é".repeat(PROMPT_MAX / 2);
+    assert_eq!(prompt.len(), PROMPT_MAX);
+    for task in [task(1), task(2)] {
+        let words = launch(&roots.settings, task, prompt.as_bytes()).expect("a launch");
+        let (session, place) = roots.paths(task);
+        for dir in [&session, &place] {
+            let found = fs::symlink_metadata(dir).expect("the directory stands");
+            assert_eq!(found.permissions().mode(), 0o040_700, "{}", dir.display());
+        }
+        assert_eq!(names(&session), ["prompt.md"]);
+        let written = fs::read(session.join("prompt.md")).expect("the prompt");
+        assert!(written == prompt.as_bytes(), "the prompt's bytes");
+        assert!(names(&place).is_empty(), "an empty working place");
+        let expected: [&OsStr; 9] = [
+            "peer".as_ref(),
+            session.as_ref(),
+            place.as_ref(),
+            "A=1".as_ref(),
+            "B=x={port}".as_ref(),
+            "--".as_ref(),
+            "/bin/p".as_ref(),
+            "C=2".as_ref(),
+            "--".as_ref(),
+        ];
+        assert_eq!(words, expected);
+    }
+    roots.finish();
+}
+
+#[test]
+fn a_launch_remakes_the_directories_of_an_earlier_session() {
+    let roots = Roots::new("session-remade");
+    roots.stood(task(1));
+    launch(&roots.settings, task(1), b"new").expect("a launch");
+    let (session, place) = roots.paths(task(1));
+    assert_eq!(names(&session), ["prompt.md"]);
+    let prompt = fs::read(session.join("prompt.md")).expect("the prompt");
+    assert_eq!(prompt, b"new");
+    assert!(names(&place).is_empty(), "an empty working place");
+    roots.finish();
+}
+
+#[test]
+fn a_symbolic_link_at_the_tasks_path_is_removed_and_its_target_keeps_its_files() {
+    let roots = Roots::new("session-link");
+    let target = roots.scratch.path().join("target");
+    fs::create_dir(&target).expect("the link's target");
+    fs::write(target.join("kept"), "kept").expect("a file of the target");
+    let (_, place) = roots.paths(task(1));
+    symlink(&target, &place).expect("a symbolic link");
+    launch(&roots.settings, task(1), b"p").expect("a launch");
+    let found = fs::symlink_metadata(&place).expect("the working place stands");
+    assert!(found.is_dir(), "the link is gone: {found:?}");
+    let kept = fs::read_to_string(target.join("kept")).expect("the target's file");
+    assert_eq!(kept, "kept");
+    roots.finish();
+}
+
+#[test]
+fn a_refused_launch_changes_nothing() {
+    let long = vec![b'p'; PROMPT_MAX + 1];
+    let raw = OsStr::from_bytes(b"w\xff");
+    for (prompt, root, refusal) in [
+        (&long[..], None, Unlaunched::Prompt),
+        (b"p\xff", None, Unlaunched::Prompt),
+        (b"p", Some(raw), Unlaunched::WorkingRoot),
+    ] {
+        let mut roots = Roots::new("session-refused");
+        if let Some(root) = root {
+            roots.settings.working = roots.scratch.path().join(root);
+            fs::create_dir(&roots.settings.working).expect("a root that is no UTF-8");
+        }
+        let files = roots.stood(task(1));
+        let refused = launch(&roots.settings, task(1), prompt);
+        assert_eq!(refused, Err(refusal));
+        for file in files {
+            let kept = fs::read_to_string(&file).expect("an old file stands");
+            assert_eq!(kept, "old", "{}", file.display());
+        }
+        roots.finish();
+    }
+}
