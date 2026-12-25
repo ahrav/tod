@@ -46,7 +46,8 @@ set in the one function that makes a `CaseSet`, `CaseSet::new` of `crates/tod-si
   constants. One row compares the array with the three figures, and one hands `CaseSet::new` a case of 2^30 zeroed
   bytes that no code reads. That row reserves 2^30 bytes twice, one after the other and never both at once. It needs
   the address space, and the commit charge where the host counts one. A host that refuses the reservation aborts the
-  test process with no failed assertion. No row builds a million cases, so a `CaseSet::new` that hands over another
-  array with another bound on cases or inputs is for the reader of the change to see.
+  test process with no failed assertion. One row hands `CaseSet::new` 1,000,000 and 1,000,001 blank cases, and one
+  case of 4,000,000 and of 4,000,001 blank inputs, so a `CaseSet::new` that hands over a bound on cases or inputs
+  of one more or one fewer turns it red.
 - **What waits.** The case reader takes a file of any size, and `replay::directory` reads every case of the
   directory with no limit ahead of the admission. A figure for one case waits with the readings above.

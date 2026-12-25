@@ -343,20 +343,18 @@ fn change(set: &CaseSet, current: &mut version::Design, candidate: &mut version:
             WITHHELD.clone_into(text);
         }
     };
-    let mut changed = Vec::new();
-    for (name, from, to) in fields {
+    let changed = fields.map(|(name, from, to)| {
         from.take_if(|text| text.is_empty());
         to.take_if(|text| text.is_empty());
         let differs = from != to;
         from.iter_mut().chain(to.iter_mut()).for_each(cover);
-        if differs {
-            changed.push(Change::One(name, value(from), value(to)));
-        }
-    }
-    match (changed.pop(), changed.is_empty()) {
+        differs.then_some((name, from, to))
+    });
+    let mut changed = changed.into_iter().flatten();
+    match (changed.next(), changed.next()) {
         (None, _) => Change::None,
-        (Some(one), true) => one,
-        (Some(_), false) => Change::Several,
+        (Some((name, from, to)), None) => Change::One(name, value(from), value(to)),
+        (Some(_), Some(_)) => Change::Several,
     }
 }
 
@@ -647,7 +645,7 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use tod_core::records::ContentHash;
@@ -1024,37 +1022,49 @@ mod tests {
         assert_eq!(made.design, stated("[withheld]"));
     }
 
-    struct Counting(Cell<usize>);
+    #[derive(Default)]
+    struct Recording(RefCell<Vec<Vec<u8>>>);
 
-    impl Version for Counting {
+    impl Version for Recording {
         fn design(&self) -> version::Design {
             version::Design::default()
         }
 
-        fn attempt(&self, _: &Pinned, _: &Condition) -> Option<Verdict> {
-            self.0.set(self.0.get() + 1);
-            (self.0.get() == 1).then_some(Verdict::New)
+        fn attempt(&self, pinned: &Pinned, _: &Condition) -> Option<Verdict> {
+            let [input] = pinned.inputs() else {
+                panic!("expected one input per case");
+            };
+            let mut seen = self.0.borrow_mut();
+            seen.push(input.clone());
+            (seen.len() == 1).then_some(Verdict::New)
         }
     }
 
     #[test]
     fn the_third_version_handed_in_runs_once_on_each_replayable_case() {
-        let set = quartz(Some(FINDING), Some(FINDING));
-        let third = Counting(Cell::new(0));
+        let second = b"quartz finding 02";
+        let cases = vec![
+            case("quartz-01", Some(FINDING)),
+            held("quartz-02", second, Some(second), None),
+        ];
+        let set = CaseSet::new(cases).expect("a set");
+        let third = Recording::default();
         let made = report_with(&set, 0, [None; 3], &DoNothing, &DoNothing, &third);
         let validity = made.map(|made| made.validity);
         assert_eq!(validity, Ok(one_breach(Split::Probe)));
-        assert_eq!(third.0.get(), 2);
+        let mut seen = third.0.into_inner();
+        seen.sort_unstable();
+        assert_eq!(seen, [FINDING, second]);
     }
 
     #[test]
     fn report_refuses_a_changed_input_ahead_of_a_threshold_above_one_million_parts() {
         let set = quartz(Some(FINDING), Some(b"quartz finding 02"));
-        let version = Counting(Cell::new(0));
+        let version = Recording::default();
         let made = report(&set, 0, [None, None, Some(1_000_001)], &version, &version);
         let address = address(FINDING);
         assert_eq!(made, Err(Refused { address }));
-        assert_eq!(version.0.get(), 0);
+        assert!(version.0.into_inner().is_empty());
     }
 
     #[test]
