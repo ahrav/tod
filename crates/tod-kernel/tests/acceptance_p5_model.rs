@@ -121,6 +121,12 @@ impl Case {
         let observer = Observer::default();
         let scope = new_scope(&rig, &observer, cap);
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        let rows = rig.worker_store();
+        observer.name_turn_input(move || {
+            let input = |at| Key::TraceEntry(run_entry_id(run, TraceLabel::Input, at));
+            let vacant = (0..).find(|&at| rows.get(&input(at)).unwrap().is_none());
+            input(vacant.expect("a position with no input entry"))
+        });
         Self {
             rig,
             observer,
@@ -1058,11 +1064,7 @@ mod acceptance {
                 );
                 let moved = spend_of(rig, case.scope).unwrap().1 - version;
                 assert_eq!(moved, 2, "turn {at} reserves once and settles once");
-                assert_eq!(
-                    handle.draws.drawn(),
-                    minted + 1,
-                    "turn {at} mints one id, its hold's"
-                );
+                assert_eq!(handle.draws.drawn(), minted, "turn {at} mints no id");
                 let ModelOutcome::Answered {
                     output: returned,
                     stop: got,
@@ -1233,6 +1235,187 @@ mod acceptance {
                 *output
             );
             assert_eq!(case.entry(TraceLabel::Input, position + 1), None);
+            {
+                let (kernel, raced_lease) = (racer.worker.kernel.clone(), lease.clone());
+                let (raced_policy, append) = (case.policy.clone(), winner.clone());
+                let charges = Arc::new(Mutex::new(Vec::new()));
+                let ran = charges.clone();
+                let reserving = handle.worker.store.inner();
+                reserving.before_get(Key::Spend(case.scope), move || {
+                    let outcome =
+                        kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
+                    let Ok(ModelOutcome::Answered { charge, .. }) = outcome else {
+                        panic!("the first turn is answered: {outcome:?}")
+                    };
+                    ran.lock().unwrap().push(charge);
+                });
+                let (row, version) = spend_of(rig, case.scope).unwrap();
+                let logged = case.stand_in().calls().len();
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the second turn's position was taken ahead of its reservation";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let charges = charges.lock().unwrap().clone();
+                let [charge] = charges[..] else {
+                    panic!("the first turn ran once, inside the second's reservation: {charges:?}")
+                };
+                let sent = case.stand_in().calls().len();
+                assert_eq!(sent, logged + 1, "the second turn sent nothing");
+                let (spend, now) = spend_of(rig, case.scope).unwrap();
+                let rule = "the first turn alone moved the row, twice: the second reserved nothing";
+                assert_eq!(now, version + 2, "{rule}");
+                let settled = row.settled.billionths() + charge.billionths();
+                let held = (spend.holds.len(), spend.settled.billionths());
+                let rule = "the row holds no hold and the first turn's charge alone";
+                assert_eq!(held, (0, settled), "{rule}");
+                let input = case.entry(TraceLabel::Input, position + 1).unwrap();
+                let rule = "the next position holds the first turn's input";
+                assert_eq!(case.payload(&input), winner, "{rule}");
+            }
+            {
+                let dying = case.handle();
+                let records = dying.records();
+                records.kill_after(records.commits() + 1);
+                let answer = dying.call(&case, &lease, &winner);
+                let rule = "the first turn died behind its reservation";
+                assert!(records.killed(), "{rule}: {answer:?}");
+                let anchor = run_entry_id(run, TraceLabel::Input, position + 1).to_bytes();
+                let held = || {
+                    let (spend, version) = spend_of(rig, case.scope).unwrap();
+                    let ids = spend.holds.iter().map(|hold| hold.correlation.to_bytes());
+                    (ids.collect::<Vec<_>>(), version)
+                };
+                let (dead, version) = held();
+                let rule = "the dead turn's hold stands under the bytes of the entry behind it";
+                assert_eq!(dead, [anchor], "{rule}");
+                let refused = PortError::new(PortErrorKind::Unavailable, "a refused put");
+                handle.blobs.fail_put_of(&lost, refused);
+                let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the second turn failed at its append's put";
+                assert_eq!(
+                    answer,
+                    Err(kind_alone(PortErrorKind::Unavailable)),
+                    "{rule}"
+                );
+                let rule = "the second turn reserved under a minted id";
+                assert_eq!(handle.draws.drawn(), minted + 1, "{rule}");
+                assert_eq!(case.stand_in().calls().len(), logged, "neither turn sent");
+                let rule = "the second turn released its own hold, and the dead turn's stands";
+                assert_eq!(held(), (dead, version + 2), "{rule}");
+                assert_eq!(case.entry(TraceLabel::Input, position + 2), None);
+            }
+            {
+                let dying = case.handle();
+                let (kernel, store) = (dying.worker.kernel.clone(), dying.worker.store.clone());
+                let (raced_lease, raced_policy) = (lease.clone(), case.policy.clone());
+                let append = winner.clone();
+                let (reserving, spend) = (handle.worker.store.clone(), Key::Spend(case.scope));
+                let (second, read_again) = (reserving.clone(), spend.clone());
+                let first_turn = move || {
+                    let records = store.inner().records();
+                    records.kill_after(records.commits() + INPUT_COMMIT as u64);
+                    let outcome =
+                        kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
+                    let rule = "the first turn died behind its input commit";
+                    assert!(records.killed(), "{rule}: {outcome:?}");
+                };
+                reserving.inner().before_get(spend, move || {
+                    second.inner().before_get(read_again, first_turn);
+                });
+                let (_, version) = spend_of(rig, case.scope).unwrap();
+                let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the second turn's position was taken ahead of its second reservation";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let rule = "the second turn minted one id, behind the hold under its first";
+                assert_eq!(handle.draws.drawn(), minted + 1, "{rule}");
+                assert_eq!(case.stand_in().calls().len(), logged, "neither turn sent");
+                let (spend, now) = spend_of(rig, case.scope).unwrap();
+                let rule =
+                    "the dead turn's reservation alone moved the row: the second reserved nothing";
+                assert_eq!((spend.holds.len(), now), (2, version + 1), "{rule}");
+                let input = case.entry(TraceLabel::Input, position + 2).unwrap();
+                let rule = "the position holds the dead turn's input";
+                assert_eq!(case.payload(&input), winner, "{rule}");
+            }
+            {
+                let (store, dying) = (handle.worker.hooked(), case.handle());
+                let legs = [
+                    ("a put under the derived id", false),
+                    ("a put under a minted id", true),
+                ];
+                for (at, (name, held)) in (position + 3..).zip(legs) {
+                    if held {
+                        let records = dying.records();
+                        records.kill_after(records.commits() + 1);
+                        let answer = dying.call(&case, &lease, &winner);
+                        let rule = "a first turn died behind its reservation";
+                        assert!(records.killed(), "{name}: {rule}: {answer:?}");
+                    }
+                    let mut entry = case.entry(TraceLabel::Input, at - 1).unwrap();
+                    entry.id = run_entry_id(run, TraceLabel::Input, at);
+                    let (taken, peer) = (Key::TraceEntry(entry.id), rig.worker_store());
+                    store.before_commit(move || {
+                        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                        assert_eq!(peer.commit(put), Ok(()), "the position's input lands");
+                    });
+                    let row = spend_of(rig, case.scope).unwrap();
+                    let tried = store.commit_attempts().len();
+                    let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                    let answer = handle.call(&case, &lease, &lost);
+                    let rule = "the position's input landed at the reservation's put";
+                    assert_eq!(answer, Err(KernelError::Contended), "{name}: {rule}");
+                    let rule =
+                        "the turn's one commit, its reservation, is refused at the input's key";
+                    let refused = [Err(CommitError::Conflict(taken))];
+                    assert_eq!(store.commit_attempts()[tried..], refused, "{name}: {rule}");
+                    let rule = "the spend row took no hold and kept its version";
+                    assert_eq!(spend_of(rig, case.scope).unwrap(), row, "{name}: {rule}");
+                    let rule =
+                        "the turn sent nothing and minted one id behind a hold under its first";
+                    let after = (case.stand_in().calls().len(), handle.draws.drawn());
+                    assert_eq!(
+                        after,
+                        (logged, minted + usize::from(held)),
+                        "{name}: {rule}"
+                    );
+                }
+            }
+            {
+                let (store, dying) = (handle.worker.hooked(), case.handle());
+                let records = dying.records();
+                records.kill_after(records.commits() + 1);
+                let answer = dying.call(&case, &lease, &winner);
+                let rule = "a first turn died behind its reservation";
+                assert!(records.killed(), "{rule}: {answer:?}");
+                let mut entry = case.entry(TraceLabel::Input, position + 4).unwrap();
+                entry.id = run_entry_id(run, TraceLabel::Input, position + 5);
+                let peer = rig.worker_store();
+                store.before_get(Key::Spend(case.scope), move || {
+                    let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                    assert_eq!(peer.commit(put), Ok(()), "the position's input lands");
+                });
+                let row = spend_of(rig, case.scope).unwrap();
+                let tried = store.commit_attempts().len();
+                let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the position's input stands at the plan under the derived id";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let rule =
+                    "the input is judged ahead of the hold under the turn's id: no id is minted";
+                assert_eq!(handle.draws.drawn(), minted, "{rule}");
+                let rule = "the turn tried no commit, and the row keeps its holds and its version";
+                let after = (
+                    store.commit_attempts().len(),
+                    spend_of(rig, case.scope).unwrap(),
+                );
+                assert_eq!(after, (tried, row), "{rule}");
+                assert_eq!(
+                    case.stand_in().calls().len(),
+                    logged,
+                    "the turn sent nothing"
+                );
+            }
 
             // An output limit below the stand-in's 32-byte answer cuts it.
             let mut short = case.policy.clone();
@@ -1358,13 +1541,7 @@ mod acceptance {
                     "the task moved under the quote"
                 );
                 let planned = usize::from(moment != "the snapshot");
-                let want = (
-                    ran + 1,
-                    reads + 3,
-                    quotes + planned,
-                    minted + planned,
-                    tried,
-                );
+                let want = (ran + 1, reads + 3, quotes + planned, minted, tried);
                 let rule =
                     "the move fired once, the task was read three times, and no commit was tried";
                 assert_eq!(seen(), want, "{moment}: {rule}");
@@ -1616,13 +1793,7 @@ mod acceptance {
                     "the task changed compartment under the quote"
                 );
                 let planned = usize::from(moment != "the snapshot");
-                let want = (
-                    ran + 1,
-                    reads + 3,
-                    quotes + planned,
-                    minted + planned,
-                    tried,
-                );
+                let want = (ran + 1, reads + 3, quotes + planned, minted, tried);
                 let rule =
                     "the move fired once, the task was read three times, and no commit was tried";
                 assert_eq!(seen(), want, "{moment}: {rule}");
@@ -3021,6 +3192,121 @@ mod acceptance {
                 "the second refusal sends nothing"
             );
             assert_eq!(case.entry(TraceLabel::Input, 0), None);
+
+            let taken = Case::new(case.policy.clone(), ROOMY);
+            let rig = &taken.rig;
+            let handle = taken.handle();
+            let lease = handle.worker.lease(rig, taken.scope);
+            handle.kernel().begin_run(&lease, taken.run, &[]).unwrap();
+            let lens = [&first_append, &second_append]
+                .map(|append| taken.first_prefix().len() + append.len());
+            let quotes = lens.map(|len| taken.quote(len).billionths());
+            let cap = quotes.iter().min().unwrap() - short;
+            let version = set_cap(rig, &taken.observer, taken.scope, cap);
+            let note = budget_note(rig, taken.scope, version);
+            let landing = |position: u64| {
+                let mut entry = taken.entry(TraceLabel::Checkpoint, 0).unwrap();
+                entry.id = run_entry_id(taken.run, TraceLabel::Input, position);
+                entry.kind = TraceLabel::Input.kind();
+                let (key, peer) = (Key::TraceEntry(entry.id), rig.worker_store());
+                let lands = move || {
+                    let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                    assert_eq!(peer.commit(put), Ok(()), "the position's input lands");
+                };
+                (key, lands)
+            };
+            let store = handle.worker.hooked();
+            let alert = [b"tod alert v1: budget".to_vec()];
+            let (puts, tried) = (handle.blobs.puts().len(), store.commit_attempts().len());
+            store.before_get(Key::Spend(taken.scope), landing(0).1);
+            let answer = handle.call(&taken, &lease, &first_append);
+            let rule = "an input that stands at the plan is answered ahead of the cap";
+            assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+            let rule = "the turn put no blob, tried no commit and left no alert note";
+            let wrote = (handle.blobs.puts().len(), store.commit_attempts().len());
+            assert_eq!(wrote, (puts, tried), "{rule}");
+            assert_eq!(rig.observer().get(&note), Ok(None), "{rule}");
+            let (input, lands) = landing(1);
+            store.before_commit(lands);
+            let answer = handle.call(&taken, &lease, &second_append);
+            let rule = "an input that lands at the alert note's commit refuses that commit";
+            assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+            let refused = [Err(CommitError::Conflict(input))];
+            assert_eq!(store.commit_attempts()[tried..], refused, "{rule}");
+            assert_eq!(rig.observer().get(&note), Ok(None), "{rule}");
+            let rule = "the alert's text, put ahead of that commit, is the one blob put";
+            assert_eq!(handle.blobs.puts()[puts..], alert, "{rule}");
+            let answer = handle.call(&taken, &lease, &second_append);
+            let rule = "with no input in its way the next turn is over the cap and leaves the note";
+            let denied = Err(KernelError::Denied(DenialKind::Budget));
+            let noted = rig.observer().get(&note).unwrap().map(|row| row.version());
+            assert_eq!((answer, noted), (denied, Some(1)), "{rule}");
+            assert!(taken.stand_in().calls().is_empty(), "no turn sent");
+            {
+                set_cap(rig, &taken.observer, taken.scope, ROOMY);
+                let dying = taken.handle();
+                let records = dying.records();
+                records.kill_after(records.commits() + 1);
+                let answer = dying.call(&taken, &lease, &first_append);
+                let rule = "a first turn died behind its reservation";
+                assert!(records.killed(), "{rule}: {answer:?}");
+                let row = spend_of(rig, taken.scope).unwrap();
+                let held = row.0.sum().unwrap().billionths();
+                let version = set_cap(rig, &taken.observer, taken.scope, held);
+                let note = budget_note(rig, taken.scope, version);
+                let (input, lands) = landing(2);
+                store.before_commit(lands);
+                let (puts, tried) = (handle.blobs.puts().len(), store.commit_attempts().len());
+                let minted = handle.draws.drawn();
+                let answer = handle.call(&taken, &lease, &second_append);
+                let rule =
+                    "an input that lands at the alert note's commit under a minted id refuses it";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let refused = [Err(CommitError::Conflict(input))];
+                assert_eq!(store.commit_attempts()[tried..], refused, "{rule}");
+                assert_eq!(rig.observer().get(&note), Ok(None), "{rule}");
+                let rule = "the turn minted one id, behind the dead turn's hold under its first";
+                assert_eq!(handle.draws.drawn(), minted + 1, "{rule}");
+                let rule =
+                    "the alert's text is the one blob put, and the dead turn's hold stands alone";
+                assert_eq!(handle.blobs.puts()[puts..], alert, "{rule}");
+                assert_eq!(spend_of(rig, taken.scope).unwrap(), row, "{rule}");
+                assert!(taken.stand_in().calls().is_empty(), "no turn sent");
+            }
+            let input = Key::TraceEntry(run_entry_id(taken.run, TraceLabel::Input, 3));
+            for (name, held) in [("a quote over the cap", false), ("a held id", true)] {
+                let mut version = p5::scope_of(rig, taken.scope).1;
+                if held {
+                    version = set_cap(rig, &taken.observer, taken.scope, ROOMY);
+                    let dying = taken.handle();
+                    let records = dying.records();
+                    records.kill_after(records.commits() + 1);
+                    let answer = dying.call(&taken, &lease, &first_append);
+                    let rule = "a first turn died behind its reservation";
+                    assert!(records.killed(), "{name}: {rule}: {answer:?}");
+                }
+                let note = budget_note(rig, taken.scope, version);
+                let row = spend_of(rig, taken.scope).unwrap();
+                let seen = || {
+                    let tried = store.commit_attempts().len();
+                    let sent = taken.stand_in().calls().len();
+                    (handle.draws.drawn(), tried, handle.blobs.puts().len(), sent)
+                };
+                let (before, faults) = (seen(), store.ran().read_faults);
+                let (armed, key) = (handle.worker.store.clone(), input.clone());
+                store.before_get(Key::Spend(taken.scope), move || {
+                    armed.inner().fail_get_of(key, PortErrorKind::Unavailable);
+                });
+                let answer = handle.call(&taken, &lease, &second_append);
+                let rule = "the reservation's failed read of its input is answered as unavailable";
+                assert_eq!(answer, Err(KernelError::Unavailable), "{name}: {rule}");
+                assert_eq!(store.ran().read_faults, faults + 1, "{name}: {rule}");
+                let rule = "the turn mints no id, tries no commit, puts no blob and sends nothing";
+                assert_eq!(seen(), before, "{name}: {rule}");
+                let rule = "the spend row stands and no alert is noted";
+                assert_eq!(spend_of(rig, taken.scope).unwrap(), row, "{name}: {rule}");
+                assert_eq!(rig.observer().get(&note), Ok(None), "{name}: {rule}");
+            }
         }
 
         #[test]
@@ -3746,11 +4032,7 @@ mod acceptance {
                 assert_eq!(case.stand_in().calls().len(), 1, "{point}: one send");
                 assert_eq!(handle.quotes.invoked(), 1, "{point}");
                 assert_eq!(handle.quotes.seen().len(), 1, "{point}: one quote");
-                assert_eq!(
-                    handle.draws.drawn(),
-                    minted + 1,
-                    "{point}: one id, the hold's"
-                );
+                assert_eq!(handle.draws.drawn(), minted, "{point}: no id");
                 let wrote = handle.blobs.puts()[puts..].to_vec();
                 assert_eq!(
                     wrote[..2],

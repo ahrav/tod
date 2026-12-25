@@ -4,7 +4,7 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
     Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle,
-    Spend, Task, TaskState,
+    Spend, Task, TaskState, TraceEntry, TraceId,
 };
 use tod_core::verbs::Lease;
 
@@ -12,6 +12,15 @@ use crate::gate::is_canonical_store;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
+
+fn repeats_an_id(holds: &[Hold]) -> bool {
+    let mut ids: Vec<_> = holds
+        .iter()
+        .map(|hold| hold.correlation.to_bytes())
+        .collect();
+    ids.sort_unstable();
+    ids.windows(2).any(|pair| pair[0] == pair[1])
+}
 
 impl Kernel {
     /// An admitted hold commits under the lease's fence and a check of the scope row at the version the plan
@@ -34,20 +43,24 @@ impl Kernel {
         correlation: CorrelationId,
         amount: Cost,
     ) -> Result<(), KernelError> {
-        self.reserve_placed(lease, correlation, amount, None)
+        self.reserve_placed(lease, correlation, amount, None, None)
             .map(|_| ())
     }
 
     /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
-    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
-    /// returns the scope whose spend row took the hold.
+    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. Ahead of
+    /// `Spend::admit`, `reserve_placed` checks any supplied `input` for an existing `TraceEntry`, and an
+    /// existing entry is `Contended` before any write. It returns the scope whose spend row took the hold.
+    /// The spend put and the budget note's put each carry an `Expect::Absent` check of the supplied `input`
+    /// entry's key. The returned hold is the one the commit put.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
         correlation: CorrelationId,
         amount: Cost,
         quoted: Option<(ScopeId, CompartmentId)>,
-    ) -> Result<ScopeId, KernelError> {
+        input: Option<TraceId>,
+    ) -> Result<(ScopeId, Hold), KernelError> {
         self.attempt(|| {
             let task_key = Key::Task(lease.task);
             let held = self.fetch::<Task>(task_key.clone())?;
@@ -85,13 +98,21 @@ impl Kernel {
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(scope_key.clone(), Expect::Version(vs));
+            let fenced = match input.map(Key::TraceEntry) {
+                None => fenced,
+                Some(taken) if self.load::<TraceEntry>(&taken)?.is_some() => {
+                    return Err(KernelError::Contended);
+                }
+                Some(vacant) => fenced.check(vacant, Expect::Absent),
+            };
             // A task version change can leave the lease valid. The reservation may proceed if
             // the lease still passes fencing and the task is running in the original scope.
             let still_eligible = || -> Result<bool, KernelError> {
                 let current = self.fetch::<Task>(task_key.clone())?;
                 Ok(current.1 == vt || self.reservation_scope(lease, current)? == scope_id)
             };
-            let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
+            let hold = Hold::new(correlation, amount, now);
+            let refusal = match row.admit(scope.budget.cap(), hold.clone()) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
                     // The put takes one store version of the row, and each hold's settle takes one more.
@@ -105,7 +126,7 @@ impl Kernel {
                             return Ok(Plan::Retry);
                         }
                         let put = fenced.put(Record::Spend(grown), expect);
-                        return Ok(Plan::Commit(put, Ok(scope_id)));
+                        return Ok(Plan::Commit(put, Ok((scope_id, hold))));
                     }
                     KernelError::OutOfRange
                 }
@@ -161,26 +182,43 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
-        self.settle_applied(scope, correlation, charge).map(|_| ())
+        self.settle_applied(scope, correlation, charge, None, None)
+            .map(|_| ())
     }
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
-    /// matching hold is missing.
+    /// matching hold is missing. With `fence`, the commit also carries that lease's fence, and a row that repeats
+    /// a `correlation` value among its holds causes settlement to return `KernelError::Contended` before any
+    /// write. With `own`, a first hold under `correlation` that differs from `own` in its amount or its time counts
+    /// as missing.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
         correlation: CorrelationId,
         charge: Cost,
+        fence: Option<&Lease>,
+        own: Option<&Hold>,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
                 return Ok(Plan::Done(false));
             };
+            if fence.is_some() && repeats_an_id(&row.holds) {
+                return Err(KernelError::Contended);
+            }
+            let mut holds = row.holds.iter();
+            let first = holds.find(|held| held.correlation == correlation);
+            if own.is_some() && own != first {
+                return Ok(Plan::Done(false));
+            }
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
-                    let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                    let fenced = fence.map_or_else(Transaction::new, |lease| {
+                        Transaction::new().fence(lease.task, lease.token)
+                    });
+                    let put = fenced.put(Record::Spend(next), Expect::Version(version));
                     Ok(Plan::Commit(put, true))
                 }
             }

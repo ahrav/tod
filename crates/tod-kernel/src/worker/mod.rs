@@ -545,6 +545,7 @@ impl Worker {
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
         let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
+        let _ = self.kernel.settle_left_holds(lease, &owner);
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
