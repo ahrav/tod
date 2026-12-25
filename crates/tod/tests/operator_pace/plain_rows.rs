@@ -3392,18 +3392,19 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
                 stands_in(&data.join("spool"))
             ));
         }
-        if alone > 0 && looked_at.elapsed() >= Duration::from_millis(250) {
-            if let Some(zero) = cp_stamp() {
-                let at = now_ms();
-                let (look, _, _) = looked();
-                (count, looked_at) = (count + 1, Instant::now());
-                if look != last {
-                    reads.push(format!(
-                        "+{} ms, inside the laying: {look}",
-                        at.saturating_sub(zero)
-                    ));
-                    last = look;
-                }
+        if alone > 0
+            && looked_at.elapsed() >= Duration::from_millis(250)
+            && let Some(zero) = cp_stamp()
+        {
+            let at = now_ms();
+            let (look, _, _) = looked();
+            (count, looked_at) = (count + 1, Instant::now());
+            if look != last {
+                reads.push(format!(
+                    "+{} ms, inside the laying: {look}",
+                    at.saturating_sub(zero)
+                ));
+                last = look;
             }
         }
         code = laying.try_wait().expect("the laying's status reads");
