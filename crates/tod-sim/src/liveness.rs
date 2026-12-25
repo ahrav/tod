@@ -24,7 +24,14 @@ pub const PER_ARRIVAL: u32 = 6;
 pub const PER_FLOOR_ARRIVAL: u32 = 7;
 pub const PER_SEEK: u32 = 16;
 pub const PER_WAKE: u32 = 26;
-/// `credited` caps each phase's credit at `PASS_CREDIT`.
+/// `PER_GRANT` is the count of port calls of a granted claim beyond `PER_SEEK`.
+pub const PER_GRANT: u32 = 4;
+/// The start of an admitted claim's run earns `PER_UNKNOWN` for each `Unknown` operation of its task, in addition
+/// to `PER_WAKE`.
+pub const PER_UNKNOWN: u32 = 2;
+/// The end of an admitted claim's run earns `PER_END`.
+pub const PER_END: u32 = 1;
+/// `credited` caps each phase's landed credit at `PASS_CREDIT`.
 pub const PASS_CREDIT: u32 = RUN_BOUND;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
 /// arrival floor.

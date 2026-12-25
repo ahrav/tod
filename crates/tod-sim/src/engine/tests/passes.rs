@@ -693,7 +693,7 @@ fn judged(act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
         }
         let worker = WorkerId::mint(crate::engine::STORE_START, 98).expect("an id");
         let run = hold(&handle, "run").upgrade().expect("a live run");
-        run.core().credit[1] = PASS_CREDIT;
+        run.core().credited(PASS_CREDIT);
         act(Stage {
             kernel: Kernel::new(ctx.ports(), worker),
             fault: Arc::clone(&fault),

@@ -211,6 +211,22 @@ fn live_progress(world: &World, task: TaskId, planned: &PlannedTask, first: &Eve
     progress
 }
 
+/// `passed_unknowns` returns `Some(count)` of `task`'s `Unknown` operations when `worker::first_task` yields a
+/// `held.id` equal to `task` for an entry in `work.tasks` and `live_progress` returns `RowState::Passed` for that
+/// match.
+pub(crate) fn passed_unknowns(world: &World, task: TaskId, work: &ExpectedWork) -> Option<u32> {
+    let (planned, first) = work.tasks.iter().find_map(|planned| {
+        let (first, held) = worker::first_task(planned, world)?;
+        (held.id == task).then_some((planned, first))
+    })?;
+    let passed = live_progress(world, task, planned, &first) == RowState::Passed;
+    let operations = passed.then(|| world.task_operations(task))?;
+    let unknown = operations
+        .iter()
+        .filter(|op| op.state == OperationState::Unknown);
+    Some(u32::try_from(unknown.count()).unwrap_or(u32::MAX))
+}
+
 /// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
 /// state. The memory holds `attempt` where `act` changed nothing, and after `Contended` with the state the
 /// attempt ended on. A state change by any slot makes `attempt` eligible to run again.

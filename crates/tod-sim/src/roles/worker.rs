@@ -238,18 +238,20 @@ impl Role for Stepper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::liveness::{PER_SEEK, PER_WAKE};
+    use crate::liveness::{PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
     use crate::plan_waits::{WaitRow, completion, correlation};
     use crate::ports::Grant;
-    use crate::roles::claim;
+    use crate::ports::scripted::Seen;
     use crate::roles::faults::grant_delivery;
     use crate::roles::fixture::{another, before_calls, past, planned, step_and_dispatch};
     use crate::roles::tasks::Slot;
+    use crate::roles::{claim, passed_unknowns};
     use crate::scenarios::View;
     use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
-    use crate::world::testing::{A, Rig, START, arrival, rig};
+    use crate::world::testing::{A, Rig, START, arrival, rig, to};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::PlannedTask;
-    use tod_core::records::{Timestamp, WorkerId};
+    use tod_core::records::{EffectKind, OperationId, Serves, Timestamp, WorkerId};
     use tod_core::verbs::{LEASE_TERM_MS, SettleOutcome, Settlement};
     use tod_kernel::Kernel;
 
@@ -452,6 +454,63 @@ mod tests {
         assert_eq!(stage.step(), (Did::Acted, PER_WAKE), "a run's start");
         assert_eq!(stage.count(witness::STARTED), 1);
         stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_claim_a_start_and_an_end_of_a_passed_task_s_run_make_the_port_calls_of_its_terms() {
+        use crate::ports::Method::{Commit, Get, Lookup, Now};
+        for unknowns in [1, 2] {
+            let mut stage = Stage::new();
+            let (mut work, task) = planned(&stage.rig, &mut stage.slot);
+            assert_eq!(claim(&mut stage.slot, &work), Ok(Did::Acted));
+            grant_delivery(&stage.rig, Grant::FailBefore);
+            let row = work.tasks[0].rows[0].clone();
+            let sent = step_and_dispatch(&stage.rig, &mut stage.slot, task, &row);
+            assert_eq!(sent, OperationState::Unknown);
+            let world = Arc::clone(&stage.rig.shared.world);
+            if unknowns == 2 {
+                let mut second = world.task_operations(task).remove(0);
+                let (home, kind) = (
+                    second.compartment,
+                    EffectKind::new("send").expect("a label"),
+                );
+                second.id = OperationId::derive(home, task, Serves::Goal, &kind, &to(1));
+                second.destination = to(1);
+                let put = Transaction::new().put(Record::Operation(second), Expect::Absent);
+                let store = world.host().record_store();
+                store.commit(put).expect("a second operation");
+            }
+            let plan = (*stage.role.plan).clone();
+            work.tasks.push(plan.expected.tasks[0].clone());
+            assert_eq!(passed_unknowns(&world, task, &work), Some(unknowns));
+            stage.role = Stepper::new(Arc::new(TaskPlan {
+                expected: work,
+                ..plan
+            }));
+            stage.wait(LEASE_TERM_MS + 1);
+            let start = PER_WAKE + unknowns * PER_UNKNOWN;
+            let rows = [
+                (witness::CLAIMED, PER_SEEK + PER_GRANT),
+                (witness::STARTED, start),
+                (witness::ENDED, PER_END),
+            ];
+            let sent = rows.map(|(kind, calls)| {
+                let first = stage.rig.engine.seen().len();
+                assert_eq!(stage.step().1, calls, "{kind}, {unknowns} unknown");
+                assert_eq!(stage.count(kind), 1, "{kind}, {unknowns} unknown");
+                let seen = stage.rig.engine.seen().split_off(first);
+                let method = |entry: &Seen| match entry {
+                    Seen::Before(_, call) => Some(call.method),
+                    _ => None,
+                };
+                seen.iter().filter_map(method).collect::<Vec<_>>()
+            });
+            assert!(sent[0].ends_with(&[Get, Get, Now, Commit]), "{sent:?}");
+            let lookups = sent[1].iter().filter(|method| **method == Lookup);
+            assert_eq!(u32::try_from(lookups.count()), Ok(unknowns), "{sent:?}");
+            assert_eq!(sent[2], [Now]);
+            stage.rig.engine.release();
+        }
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub const RENEWAL_SPARED: &str = "renewal.spared";
 pub const RESUME_OWED: &str = "resume.owed";
 pub const BIND_OWED: &str = "bind.owed";
 pub const TAKE_IN_OWED: &str = "take_in.owed";
+pub const GUARD_OVER: &str = "guard.over";
 
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 

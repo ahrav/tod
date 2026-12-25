@@ -136,8 +136,129 @@ task and runs its rows. Episode 3 fires in no run of this case either, since the
 clock and a commit. A claim that the kernel refuses for the rest makes four too, three gets and the clock's reading, and
 the first of a stand makes two more, a blob put and the commit of the stand's note. The role's calls all fall in the
 fault phase and count toward the run's cap alone. A refused claim of the worker in the liveness phase counts toward the
-liveness bound, and no term of `liveness.rs` is for it: the slack of the planned terms carries it. No term changes here
-and no margin is added.
+liveness bound, and no term of `liveness.rs` is for it: the slack of the planned terms carries it. No margin is added.
+One kind of pass has terms of its own, and the next paragraph states them.
+
+**The term of the liveness bound.** A listed case cannot fail the unchanged kernel at any seed, and by the landed terms
+this case could. While one task rests at the bound with an open row, the stepper does not rest. The worker then claims a
+task whose rows are all passed again at each end of its lease, starts its run and ends it with no step. For one
+`Unknown` operation the claiming pass sends 20 port calls, the start 28 and the end 1: 49, where the landed terms credit
+42. With two such operations the start sends 30 and the claim 51. The decision panel ruled that such passes are credited
+what they send, and that this credit stands outside the ceiling of 1,200.
+
+Three constants of `liveness.rs` hold what was missing:
+
+- `PER_GRANT`, 4: what a granted claim sends behind the 16 of its seeking round, two gets, one reading of the store's
+  clock and one commit.
+- `PER_UNKNOWN`, 2: one get and one destination lookup, which the pass that starts the run sends for each `Unknown`
+  operation of the task beside its 26.
+- `PER_END`, 1: the one reading of the clock in the pass that ends the run as a gone peer.
+
+*Which task is passed.* `roles::passed_unknowns` finds the planned task by its first row's one stored event, as
+`first_task` does, and reads it by the role's own test, `live_progress`: no row is open and one at least is passed. It
+then answers the count of the task's `Unknown` operations. A task with an open row and a task that no planned row names
+answer none and gain nothing new.
+
+*Which task a pass claimed.* A worker that a slot hires mints an id of its own, so its claims stand under no id of
+`Core::workers`. The start mark keeps the token of each stored planned task. At the end mark a planned task is the one
+that this pass claimed where it is `Running` under a token that did not stand at the start mark and its `lease_holder` is
+no slot's id. So a claim of `Restarts` nested in the pass stays out. The slot keeps the claimed task up to the end mark
+that holds `ended`. The marks read the store and no snapshot, so the credit is equal with the oracle on and off.
+
+*What each pass gains.* Where the slot's claimed task is passed at the end mark, the pass that claimed it gains
+`PER_GRANT`, a pass whose mark holds `started` gains `PER_UNKNOWN` for each `Unknown` operation, and one whose mark holds
+`ended` gains `PER_END`. A mark with both flags counts as a start. Every other pass gains nothing new.
+
+*Outside the ceiling.* The engine keeps two sums for each phase. The landed sum holds each 16 and each 26 and has no
+stop. The passed sum holds every credit of a pass on a passed task: the new terms, and with them the 16 of the claiming
+pass, where that pass was credited it, and the 26 of the start, which leave the landed sum. The phase's credit is the
+landed sum stopped at 1,200, plus the passed sum. The mark of the ceiling is set where the landed sum passes 1,200, also
+where the 16 that passed it then moves out. A phase with no pass on a passed task has the sum it had.
+
+**The guard.** Under the term alone, two wrong kernels that never rest a passed task ended in a pass, measured outside
+this lane: their claims paid for themselves without end. So the credit outside the ceiling stops at the count of claims
+that the restart rule itself grants. For each phase the engine counts, for each passed task by its id, the claiming
+passes. Where a claim's count is at most `engine::most_claims()`, its three passes are credited as above. A claim past
+it gains none of the new terms, and its 16 and 26 stay in the landed sum, inside the ceiling. With one `Unknown`
+operation such a claim keeps 42 of its 49 port calls and loses 7. *The price:* a slot that claims one passed task without
+end is stopped at the liveness bound once its claims past the count have spent the planned terms, 7 port calls a claim.
+
+*The figure is 13, and no line of the engine names it.* `most_claims` walks a task that makes no step from a count of 0
+at time 0. Each grant raises the count by one under a lease of `LEASE_TERM_MS`. The next grant stands at that lease's
+end, and from `RESTART_BOUND` on at that end plus `rest_ms` of the count. The walk counts the grants inside
+`(REST_CEILING_TERMS + 1) * LEASE_TERM_MS`: the longest rest of another task and the lease term ahead of it. The grants
+stand at the terms 0 to 7, 18, 29, 50, 91 and 172. The next stands at 333, past 321.
+
+The figure is derived for the liveness phase. There the store's clock moves only past an instant that holds work back,
+and one rest of another task with the lease term ahead of it bounds the window. For the fault phase it is measured and
+not derived. The plan's clock draw moves the store's clock past the nearest instant, the end of a rest among them, so a
+passed task's claims there are not held to one rest. No line of the control holds `guard.over`, and past the count the
+landed credit applies as it did before the term. The guard reads the core's constants, so a kernel ticket that moves
+them moves its figure, and the row that asserts 13 says so. Under the planted kernels r5 and r6 of "The rows", whose
+wrong core would move the figure, the guard is not measured. `rest.early` judges those kernels by the rig's own three
+figures as before.
+
+*Its mark, witness and sentence.* Each claim past the count counts one witness `guard.over`, with the oracle on and off
+alike. It is stored at no count of zero, so no line of the unchanged kernel gains a name. The engine keeps for each phase
+the first such claim, its task and its number, and a bound's failure text names it behind the ceiling's clause:
+
+> ; the credit outside the ceiling stopped at claim 14 of the passed task TaskId(...), where the restart rule grants a
+> task that makes no step 13 claims inside one rest
+
+The text of the liveness bound names no guard of the fault phase, as it names no ceiling of it. Every landed text of a
+bound's failure keeps its bytes.
+
+**The unit rows of the term and the guard** stand in `engine/tests/passed_tasks.rs`, with the oracle off. One scripted
+slot commits a task, `Running` under an id that no slot holds, its event and its operation. A claim is then three marked
+passes of 20, 28 and 1 port calls, a split that the script sets by hand. The plan of one task is 56 port calls. Each row
+reads the count from `most_claims`.
+
+| The unit row | What the slot does | It ends in |
+|---|---|---|
+| `a_slot_that_claims_one_passed_task_without_end_ends_at_the_liveness_bound_by_the_guard` | claims without end, each with four readings of the worker's clock | the 18th claim, at a bound of 877: 56 planned and 821; the guard's sentence for claim 14 and no ceiling |
+| `a_claim_of_a_passed_task_that_sends_a_call_more_than_its_credit_ends_at_the_liveness_bound` | claims without end, each with one uncredited port call | a bound of 793: 56 and 737; the guard's sentence for claim 14 |
+| `claims_of_a_task_with_an_open_row_gain_the_landed_credit_alone` | four claims over an operation that is `Intended` | 168 of credit for 196 port calls and the one ahead of them, and a bound of 224 |
+| `a_slot_whose_every_pass_is_credited_behind_two_claims_of_a_passed_task_ends_by_the_ceiling` | two claims, then passes of one intake read each | a bound of 1,354: 56 and 1,298, and the ceiling's clause |
+| `the_restart_rule_s_constants_grant_a_task_that_makes_no_step_thirteen_claims_inside_one_rest` | reads `most_claims` | 13 |
+| `as_many_claims_of_one_passed_task_as_the_restart_rule_grants_keep_every_credit` | 13 claims | 637 of credit, no mark and no `guard.over` |
+| `one_claim_more_than_the_restart_rule_grants_keeps_its_landed_credit_and_meets_the_guard` | 14 claims | 679 of credit, one `guard.over`, and the guard's sentence with no ceiling |
+| `each_passed_task_has_a_count_of_claims_of_its_own` | 13 claims of each of two tasks in turn, then one more of the second | 1,274 of credit with no mark, then 1,316 and a mark of the second task at claim 14 |
+| `each_phase_has_a_count_of_claims_of_its_own` | 14 claims in the fault phase, then 13 in the liveness phase | 679 and 637 of credit, one `guard.over`, and a liveness bound whose text names no guard |
+| `a_claim_gains_two_calls_an_unknown_operation_and_the_landed_credit_alone_under_a_slot_s_id` | one claim with one operation, with two, and with one under the slot's own id | 49, 51 and 42 of credit |
+
+One row reads the kernel's own worker, in the test module of `roles/worker.rs`:
+`a_claim_a_start_and_an_end_of_a_passed_task_s_run_make_the_port_calls_of_its_terms`. Over a passed task with one
+`Unknown` operation and with two, the claiming step sends 20 port calls, the last four of them the claim's, the starting
+step 28 and 30 with one lookup an operation, and the ending step one reading of the clock.
+
+**The wrong kernels behind the guard.** The figures of this paragraph were measured outside this lane. With the count
+clause no built wrong kernel that miscounts reaches the guard. Under the guard alone, 19,717 of the 19,725 wrong runs of
+the kernel that stops counting at 7 and its two variants, on rows with an edited count, failed with the guard's sentence
+inside 3,642 port calls of the liveness phase, and eight passed. With both, none passed. A kernel that counts rightly
+and does not rest fails by `rest.early`.
+
+The guard has a wrong kernel of its own: one that counts each grant by one, rests by the rule and sets the count back at
+the start of every run. It passes both clauses on all 55,296 lines of six rows with an edited count. 6,503 of those lines
+fail by the liveness bound with the guard's witness inside 3,612 port calls, and 12 lines of this case at a count of 12
+pass with claims past the guard's count. No natural line fails it under any form, and the kernel's and the core's own
+cases fail that kernel in 10 of 1,467. Whether the guard stays in its softer form, in which a claim past the count keeps
+its 16 and 26, is before the decision panel again. This change builds the softer form as ruled.
+
+**The second run.** Each row that this entry gives as measured outside this lane ran once, on one host, on the tree of
+`7ca134c7` with this ticket's first three commits laid. The lane's own build with its control and its review round are
+the second run. The lane ran these itself, on the code of this change with the oracle on, and each line passes:
+
+| The lines | Seeds | Against the code ahead of the count clause |
+|---|---|---|
+| the seed run, 95 lines a case | `sim/seeds.txt` | 1,425 of 1,425 lines are equal in every field |
+| each of the 15 listed cases | 0 to 9,215 | 138,240 of 138,240 are equal in every field |
+| `I6_RESTED`, `I6_WORKER` and `I6_PAGED` | 0 to 65,535 | 65,536 of 65,536 each are equal in every field |
+| `I6_RESTED` at pages of 2 and of 8, in scratch copies | 0 to 9,215 | 9,216 of 9,216 each pass |
+
+No line holds `guard.over`. Over the 65,536 lines of `I6_RESTED`, 216 runs claim a passed task in the liveness phase, at
+most 8 times a phase. The least room of those lines under the liveness bound is 87, where it was 38 ahead of the term.
+The least room of the case stays 30, at a seed with no such claim. The rooms and the table of "The rows" below were read
+ahead of the count clause and the term.
 
 **The control.** The unchanged kernel is the control: a rig rule cannot fail a correct kernel, and a listed case cannot
 fail the unchanged kernel at any seed. On the code of this change, with the oracle on, each line passes:
@@ -306,6 +427,40 @@ how eight grants follow each other, and with no reading of the task's rows. In
 
 The new case stands under `sim::i6::` and counts none of the `commit_step` rule, as the two worker cases do.
 
+**The sentences that the term changes.** Two stood in this entry ahead of the term. Under "What the claims send":
+
+> No term changes here and no margin is added.
+
+Three terms stand now, for the passes on a passed task alone, and no margin is added. As the last limit:
+
+> While one task rests, the stepper does not rest for a task whose rows are all passed beside it, so the worker claims
+> that task again at each end of its lease, up to the bound. By a reading, each such run costs a few port calls more than
+> its credit. A run of the same 65,536 ends with one such task in 364 lines, where the least room is 38, and with two in
+> none.
+
+The claims go to 13 inside one rest, each costs 7 port calls more than the landed terms credit, and those are credited
+now. In `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`, which keeps its bytes, under "The terms":
+
+> The credit of a phase stops at `liveness::PASS_CREDIT`, 1,200, so the liveness bound and the cap stay finite whatever
+> the passes report, and the cap is at most 3,600.
+
+The landed credit of a phase stops at 1,200. The credit of passes on passed tasks stands outside it and stops, for each
+passed task, at the claims that the restart rule grants inside one rest. The bound and the cap stay finite, and the cap
+can stand above 3,600. Measured outside this lane on the largest plan that the case draws, three passed tasks of two
+effect rows each beside a rest at an edited count of 14: no run of the unchanged kernel made more than 2,730 port calls
+across both phases, in 18,004 runs. Under "The hold" and under "Doc comments the comment check refused" of the same
+entry:
+
+> A credit of exactly 1,200 adds no clause.
+
+and
+
+> The doc of `liveness::RUN_BOUND` keeps its base wording: a run that marks passes adds the credits of both phases to the
+> figure, at most `PASS_CREDIT` each.
+
+Both hold for the landed credit. A phase's whole credit can pass 1,200 with no clause. The doc comment of `PASS_CREDIT`
+names the landed credit now.
+
 **Limits.**
 
 - The stepper still rests behind a pass that ended with no put by another cause.
@@ -324,9 +479,29 @@ The new case stands under `sim::i6::` and counts none of the `commit_step` rule,
 - The rooms are sampled: a kernel change that costs a refused claim more calls meets this case's room under the liveness
   bound first.
 - While one task rests, the stepper does not rest for a task whose rows are all passed beside it, so the worker claims
-  that task again at each end of its lease, up to the bound. By a reading, each such run costs a few port calls more than
-  its credit. A run of the same 65,536 ends with one such task in 364 lines, where the least room is 38, and with two in
-  none.
+  that task again at each end of its lease, 13 claims at the most inside one rest. Each sends 7 port calls more than the
+  landed terms credit, and the term credits them. A run of the same 65,536 ends with one such task in 364 lines and with
+  two in none.
+- The first claims beside a rest send up to 12 port calls more than 49 each. The term does not credit those, and the
+  planned terms carry them. This was measured outside this lane.
+- The case hires one worker. With two, a claim of one inside the other's pass would be read as that pass's, so a case
+  with two hired workers is a row of the rig's list. Measured outside this lane, such a case fails 9,169 of 9,216 natural
+  lines at the liveness bound, without the term and with it alike.
+- A second rest of the open task inside one liveness phase was not found and is not proven absent. Measured outside this
+  lane over the seeds 0 to 65,535 of the three worker cases, no grant of a hired worker met a row that was not stored or
+  not bound, and the most claims of one passed task in a phase was 13, at an edited count of 14.
+- Past seed 65,535, three lines of 983,040 of `I6_PAGED`, at the seeds 376,563, 866,347 and 956,653, hold one grant of a
+  hired worker at a row not yet stored. Each such task has one such grant, and no line of 3,145,728 holds two. This was
+  measured outside this lane.
+- At a page of 1, seed 1,023,571 of the case fails the unchanged kernel without the term: `liveness-bound` at 600 port
+  calls, 174 planned and 426 of credit, with a passed task claimed 8 times beside the rest. With the term it passes, and
+  its least room under the liveness bound is 50. This lane read both. It is one natural line in 1,048,576 at that page.
+  Measured outside this lane, the term alone and the whole form each pass that range.
+- Every other failing row of that state is an edited row or arithmetic. No natural seed fails at the case's own page in
+  1,048,576, measured outside this lane.
+- The split of 20, 28 and 1 in the scripted rows is set by hand, and the row on the kernel's worker holds it to what the
+  worker sends.
 
 **Doc comments.** The comment check refused two wordings of a doc for the module `roles::restarts` and one for its
-function `is_open`, so both stand without one. The paragraph "The role" states what each would have said.
+function `is_open`, so both stand without one. The paragraph "The role" states what each would have said. It refused one
+for the engine's `guarded`, and "The guard" states what it holds.

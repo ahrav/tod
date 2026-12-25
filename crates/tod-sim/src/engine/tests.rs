@@ -38,6 +38,7 @@ mod nested;
 
 mod defining_commit;
 mod idle_marks;
+mod passed_tasks;
 mod passes;
 mod witness_table;
 
