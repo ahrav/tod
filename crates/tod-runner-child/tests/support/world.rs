@@ -32,8 +32,8 @@ use tod_core::records::{
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
-    CallKind, EffectRequest, Lease, ModelOutcome, ModelPolicy, Question, Settlement, StepEnd,
-    ToolRequest, call_note_id,
+    CallKind, EffectRequest, Lease, ModelOutcome, ModelPolicy, ProviderPolicy, Question,
+    Settlement, StepEnd, ToolRequest, call_note_id,
 };
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker};
 use tod_runner_child::ChildRunner;
@@ -427,6 +427,7 @@ pub struct World {
     pub scope: ScopeId,
     pub source: SourceId,
     pub policy: ModelPolicy,
+    pub provider: Option<ProviderPolicy>,
     pub tasks: Vec<(String, TaskId)>,
     pub store: Arc<Counted>,
     pub model: Arc<Returned>,
@@ -502,6 +503,7 @@ impl World {
             scope,
             source,
             policy,
+            provider: None,
             tasks,
             store,
             model: returned,
@@ -517,6 +519,14 @@ impl World {
         ports.record_store = self.store.clone();
         ports.model_access = self.model.clone();
         ports
+    }
+
+    fn with_policy(&self, worker: Worker) -> Worker {
+        let wait_budget = Cost::from_billionths(0);
+        match self.provider.clone() {
+            Some(provider) => worker.with_provider(provider, wait_budget),
+            None => worker.with_model(self.policy.clone(), wait_budget),
+        }
     }
 
     pub fn observer(&self) -> &InMemoryRecordStore {
@@ -1010,6 +1020,7 @@ pub fn kind_name(kind: RequestKind) -> &'static str {
         RequestKind::ModelCall => "model_call",
         RequestKind::JobRead => "job_read",
         RequestKind::RowKeys => "row_keys",
+        RequestKind::ProviderCall => "provider_call",
     }
 }
 
@@ -1025,6 +1036,7 @@ pub fn request_kind(request: &RunRequest) -> RequestKind {
         RunRequest::ModelCall(_) => RequestKind::ModelCall,
         RunRequest::JobRead { .. } => RequestKind::JobRead,
         RunRequest::RowKeys { .. } => RequestKind::RowKeys,
+        RunRequest::ProviderCall(_) => RequestKind::ProviderCall,
     }
 }
 
@@ -1111,9 +1123,8 @@ impl Wired {
     ) -> Self {
         let runner = Arc::new(ChildRunner::new(launch));
         let sources = vec![world.source.clone()];
-        let worker = Worker::new(ports, runner.clone(), sources, limits)
-            .expect("a worker")
-            .with_model(world.policy.clone(), Cost::from_billionths(0));
+        let worker = Worker::new(ports, runner.clone(), sources, limits).expect("a worker");
+        let worker = world.with_policy(worker);
         let tokens = world
             .tasks
             .iter()
@@ -1135,8 +1146,8 @@ impl Wired {
         let runner = Arc::new(ChildRunner::new(launch));
         let sources = vec![self.world.source.clone()];
         let worker = Worker::new(self.world.host_ports(), runner.clone(), sources, limits())
-            .expect("a worker")
-            .with_model(self.world.policy.clone(), Cost::from_billionths(0));
+            .expect("a worker");
+        let worker = self.world.with_policy(worker);
         drop(std::mem::replace(&mut self.worker, worker));
         drop(std::mem::replace(&mut self.runner, runner));
     }
@@ -1416,8 +1427,12 @@ impl Bare {
             }
             RunRequest::RegisterWait(_)
             | RunRequest::JobRead { .. }
-            | RunRequest::RowKeys { .. } => {
-                panic!("the task script asks no wait registration, no job read and no page of keys")
+            | RunRequest::RowKeys { .. }
+            | RunRequest::ProviderCall(_) => {
+                panic!(
+                    "the task script asks no wait registration, no job read, no page of keys and no \
+                     provider call"
+                )
             }
         };
         Ok(answered.unwrap_or_else(|error| RunReply::Refused(refusal(&error))))

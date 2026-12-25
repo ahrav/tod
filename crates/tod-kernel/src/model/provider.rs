@@ -28,11 +28,38 @@ impl Kernel {
         body: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
+        self.charged_provider_call(lease, run, policy, body, Some(limit))
+            .0
+    }
+
+    pub(crate) fn charged_provider_call(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ProviderPolicy,
+        body: &[u8],
+        limit: Option<Cost>,
+    ) -> (Result<ModelOutcome, KernelError>, Cost, Option<ModelFault>) {
+        let mut told = (NOTHING, None);
+        let outcome = self.provided(lease, run, policy, body, limit, &mut told);
+        (outcome, told.0, told.1)
+    }
+
+    /// `provided` sets `class` to `Some(error.fault())` when `sent` is `Ok(Err(error))` and `turn.close` succeeds.
+    fn provided(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ProviderPolicy,
+        body: &[u8],
+        limit: Option<Cost>,
+        (charged, class): &mut (Cost, Option<ModelFault>),
+    ) -> Result<ModelOutcome, KernelError> {
         let (task, mut admission, _) = self.begun(lease, run)?;
         let position = self.request_position(&task, run)?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
-        if hold > limit {
+        if limit.is_none_or(|limit| hold > limit) {
             return Ok(ModelOutcome::OverLimit);
         }
         let correlation = self.mint(CorrelationId::mint)?;
@@ -62,8 +89,13 @@ impl Kernel {
             };
             model.forward(correlation, &request).and_then(bounded)
         });
-        let mut charged = NOTHING;
-        turn.close(sent, &admission, &mut charged)
+        let fault = match &sent {
+            Ok(Err(error)) => Some(error.fault()),
+            _ => None,
+        };
+        let outcome = turn.close(sent, &admission, charged)?;
+        *class = fault;
+        Ok(outcome)
     }
 
     fn request_position(&self, task: &Task, run: RunId) -> Result<u64, KernelError> {

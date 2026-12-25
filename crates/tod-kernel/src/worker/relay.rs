@@ -6,7 +6,7 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use tod_core::port_error::PortError;
-use tod_core::ports::model_access::{ModelRecovery, StopReason};
+use tod_core::ports::model_access::{ModelFault, ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
     CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
@@ -16,10 +16,11 @@ use tod_core::run::{
     render_tool_result,
 };
 use tod_core::verbs::{
-    EffectRequest, Lease, ModelOutcome, ModelPolicy, Step, StepEnd, WaitRequest,
+    EffectRequest, Lease, ModelOutcome, ModelPolicy, ProviderPolicy, Step, StepEnd, WaitRequest,
 };
 
 use super::{EndCause, RequestKind, Turn};
+use crate::model::MAX_ANSWER_LEN;
 use crate::{Kernel, KernelError};
 
 pub(super) struct Answer {
@@ -35,8 +36,10 @@ enum Refused {
     Ends(EndCause),
 }
 
-/// The host's model policy and wait budget. A run keeps the pair its worker held in the pass that prepared it.
-pub(super) type Policy = (ModelPolicy, Cost);
+pub(super) enum Policy {
+    Model(ModelPolicy, Cost),
+    Provider(ProviderPolicy, Cost),
+}
 
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
 /// `charged` is what this run's model calls charged under an open wait of the set, and never falls. `budgeted`
@@ -130,7 +133,8 @@ impl Rule {
             | RunRequest::RegisterWait(_)
             | RunRequest::ModelCall(_)
             | RunRequest::JobRead { .. }
-            | RunRequest::RowKeys { .. } => false,
+            | RunRequest::RowKeys { .. }
+            | RunRequest::ProviderCall(_) => false,
         };
         if !held {
             return Ok(());
@@ -145,17 +149,16 @@ impl Rule {
     fn call(
         &mut self,
         kernel: &Kernel,
-        lease: &Lease,
-        (model, budget): &Policy,
-        bytes: &[u8],
+        task: TaskId,
+        budget: Cost,
+        charged_call: impl FnOnce(RunId, Option<Cost>) -> (Result<ModelOutcome, KernelError>, Cost),
     ) -> Result<Result<ModelOutcome, KernelError>, RunRefusal> {
-        if !self.reload(kernel, lease.task)? {
+        if !self.reload(kernel, task)? {
             let limit = Some(Cost::from_billionths(u64::MAX));
-            let (outcome, _) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
-            return Ok(outcome);
+            return Ok(charged_call(self.run_id, limit).0);
         }
-        let limit = (budget.billionths() > 0).then(|| rest(*budget, self.charged));
-        let (outcome, charge) = kernel.charged_model_call(lease, self.run_id, model, bytes, limit);
+        let limit = (budget.billionths() > 0).then(|| rest(budget, self.charged));
+        let (outcome, charge) = charged_call(self.run_id, limit);
         if !matches!(outcome, Ok(ModelOutcome::OverLimit)) {
             self.charged = sum(self.charged, charge);
             self.budgeted = true;
@@ -196,6 +199,7 @@ pub(super) fn relay(
                 job_read(kernel, lease, (job, from, max), rule)
             }
             RunRequest::RowKeys { after } => row_keys(kernel, task, after.as_ref()),
+            RunRequest::ProviderCall(body) => provider(kernel, lease, &body, rule, &mut then),
         },
     };
     let refusal = match answered {
@@ -262,6 +266,7 @@ const fn kind_of(request: &RunRequest) -> RequestKind {
         RunRequest::ModelCall(_) => RequestKind::ModelCall,
         RunRequest::JobRead { .. } => RequestKind::JobRead,
         RunRequest::RowKeys { .. } => RequestKind::RowKeys,
+        RunRequest::ProviderCall(_) => RequestKind::ProviderCall,
     }
 }
 
@@ -314,18 +319,65 @@ fn model(
     rule: &mut Rule,
     then: &mut Option<EndCause>,
 ) -> Result<RunReply, Refused> {
-    let Some(policy) = rule.policy.clone() else {
+    let policy = rule.policy.clone();
+    let Some(Policy::Model(policy, budget)) = policy.as_deref() else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let outcome = rule
-        .call(kernel, lease, &policy, bytes)
+        .call(kernel, lease.task, *budget, |run, limit| {
+            kernel.charged_model_call(lease, run, policy, bytes, limit)
+        })
         .map_err(Refused::ByRelay)?;
+    handed(outcome, then)
+}
+
+/// A provider call that encounters `ModelFault::Invalid` leaves the run open:
+/// `docs/decisions/242-a-fault-of-class-invalid-ends-no-run-under-a-provider-call.md`.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+fn provider(
+    kernel: &Kernel,
+    lease: &Lease,
+    body: &[u8],
+    rule: &mut Rule,
+    then: &mut Option<EndCause>,
+) -> Result<RunReply, Refused> {
+    let policy = rule.policy.clone();
+    let Some(Policy::Provider(policy, budget)) = policy.as_deref() else {
+        return Err(Refused::ByRelay(RunRefusal::Invalid));
+    };
+    let mut class = None;
+    let outcome = rule
+        .call(kernel, lease.task, *budget, |run, limit| {
+            let (outcome, charge, fault) =
+                kernel.charged_provider_call(lease, run, policy, body, limit);
+            class = fault;
+            (outcome, charge)
+        })
+        .map_err(Refused::ByRelay)?;
+    match class {
+        Some(ModelFault::Invalid) => Err(Refused::ByRelay(RunRefusal::Invalid)),
+        Some(
+            ModelFault::Throttled
+            | ModelFault::Overloaded
+            | ModelFault::TooLong
+            | ModelFault::Server
+            | ModelFault::Unknown
+            | ModelFault::Unauthorized,
+        )
+        | None => handed(outcome, then),
+    }
+}
+
+fn handed(
+    outcome: Result<ModelOutcome, KernelError>,
+    then: &mut Option<EndCause>,
+) -> Result<RunReply, Refused> {
     match outcome {
         Ok(ModelOutcome::Answered { output, stop, .. }) => {
-            // At the frame limit, postcard uses one tag byte and a three-byte length for Model(Vec<u8>).
-            const MAX_MODEL_BYTES: usize = MAX_FRAME_BODY_LEN - 4;
-            const { assert!(MAX_MODEL_BYTES >= 1 << 14 && MAX_MODEL_BYTES < 1 << 21) };
-            let fits = output.len() <= MAX_MODEL_BYTES;
+            let fits = output.len() <= MAX_ANSWER_LEN;
             if stop == StopReason::Refused {
                 *then = Some(if fits {
                     EndCause::ModelRefused

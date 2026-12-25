@@ -191,6 +191,7 @@ mod acceptance {
             sent: Vec<Call>,
             submitted: Vec<Submission>,
             calls: usize,
+            forwards: usize,
             puts: usize,
         }
 
@@ -464,6 +465,7 @@ mod acceptance {
                     sent: self.rig.destination.log(),
                     submitted: self.rig.ports.sandbox().submitted(),
                     calls: self.rig.ports.model_access().calls().len(),
+                    forwards: self.rig.ports.model_access().forwards().len(),
                     puts: self.puts.count.load(Ordering::SeqCst),
                 }
             }
@@ -1567,6 +1569,57 @@ mod acceptance {
         #[test]
         fn a_run_reads_its_own_job_while_it_reads_and_plans() {
             own_job_read(tod_seed());
+        }
+
+        fn under_a_provider_policy(mut world: World, budget: Cost) -> World {
+            world.policy.max_output = 64;
+            let policy = &world.policy;
+            let (model, rules) = (policy.model.clone(), policy.instructions.clone());
+            let policy = tod_core::verbs::ProviderPolicy::new(model, rules, 64);
+            world.worker = world.worker.with_provider(policy, budget);
+            world
+        }
+
+        #[test]
+        fn a_provider_call_under_an_open_wait_and_no_budget_is_quoted_and_quiet() {
+            let quotes = Arc::new(AtomicUsize::new(0));
+            let counted = quotes.clone();
+            let world = World::over(tod_seed(), cost(0), move |inner| {
+                Arc::new(Free {
+                    inner,
+                    quotes: counted,
+                })
+            });
+            let mut world = under_a_provider_policy(world, cost(0));
+            let (store, named) = world.store(Route::Register);
+            let call = RunRequest::ProviderCall(world.bytes(100, 100));
+            world.start(vec![store, call]);
+            world.stored(Route::Register, named);
+            world.quiet("a provider call under the zero budget");
+            assert_eq!(quotes.load(Ordering::SeqCst), 1, "the quote was asked once");
+            let stand_in = world.rig.ports.model_access();
+            assert_eq!((stand_in.calls(), stand_in.forwards()), (vec![], vec![]));
+        }
+
+        #[test]
+        fn a_wait_budget_of_one_quote_serves_one_provider_call() {
+            let budget = cost(400_000);
+            let world = World::new(tod_seed(), cost(0));
+            let mut world = under_a_provider_policy(world, budget);
+            let (store, named) = world.store(Route::Register);
+            let calls = [(); 3].map(|()| RunRequest::ProviderCall(world.bytes(100, 100)));
+            let [first, second, settled] = calls;
+            let effect = RunRequest::RequestEffect(world.effect("send"));
+            world.start(vec![store, first, second, effect, settled]);
+            let id = world.stored(Route::Register, named);
+            world.answered("the first call fits the budget");
+            assert_eq!(world.settled(), 228_000);
+            world.quiet("the second call's quote passes the rest");
+            world.quiet("an effect behind the budgeted call");
+            assert_eq!(world.rig.ports.model_access().forwards().len(), 1);
+            world.settle(id, Route::Register);
+            world.answered("a call once the wait settled");
+            assert_eq!(world.settled(), 456_000);
         }
     }
 }
