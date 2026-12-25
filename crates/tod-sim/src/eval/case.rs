@@ -457,9 +457,21 @@ pub fn pin(case: &Case) -> Pin {
 pub enum SetRefusal {
     Empty,
     Twice(CaseId),
-    Cases,
-    Inputs,
-    Bytes,
+    /// The set holds `found` cases, more than `most`.
+    Cases {
+        found: u64,
+        most: u64,
+    },
+    /// The set holds `found` inputs, more than `most`.
+    Inputs {
+        found: u64,
+        most: u64,
+    },
+    /// The set's inputs hold `found` bytes, more than `most`.
+    Bytes {
+        found: u64,
+        most: u64,
+    },
 }
 
 /// A set admits at most [`MOST_CASES`] cases.
@@ -472,6 +484,11 @@ pub const MOST_INPUTS: u64 = 4_000_000;
 pub const MOST_BYTES: u64 = 1 << 30;
 
 const BOUNDS: [u64; 3] = [MOST_CASES, MOST_INPUTS, MOST_BYTES];
+
+const _: () = assert!(
+    MOST_CASES <= MOST_INPUTS,
+    "the bound on inputs is below one input a case"
+);
 
 /// Only this module and its descendants can construct `CaseSet` directly:
 ///
@@ -509,16 +526,19 @@ impl CaseSet {
 
 fn admit(mut cases: Vec<Case>, bounds: [u64; 3]) -> Result<CaseSet, SetRefusal> {
     let [most_cases, most_inputs, most_bytes] = bounds;
-    if cases.len() as u64 > most_cases {
-        return Err(SetRefusal::Cases);
+    let (found, most) = (cases.len() as u64, most_cases);
+    if found > most {
+        return Err(SetRefusal::Cases { found, most });
     }
     let inputs = || cases.iter().flat_map(|case| &case.inputs);
-    if inputs().count() as u64 > most_inputs {
-        return Err(SetRefusal::Inputs);
+    let (found, most) = (inputs().count() as u64, most_inputs);
+    if found > most {
+        return Err(SetRefusal::Inputs { found, most });
     }
     let sizes = inputs().map(|(_, bytes)| bytes.as_ref().map_or(0, Vec::len) as u64);
-    if sizes.sum::<u64>() > most_bytes {
-        return Err(SetRefusal::Bytes);
+    let (found, most) = (sizes.sum::<u64>(), most_bytes);
+    if found > most {
+        return Err(SetRefusal::Bytes { found, most });
     }
     cases.sort_unstable_by(|one, other| one.id.cmp(&other.id));
     if let Some(pair) = cases.windows(2).find(|pair| pair[0].id == pair[1].id) {
@@ -1180,13 +1200,16 @@ mod tests {
         let at_each_bound = vec![first.clone(), held("b", &[Some(two)])];
         assert_eq!(admitted(at_each_bound), Ok(2));
         let cases = vec![first.clone(), held("a", &[Some(three)]), held("b", &[None])];
-        assert_eq!(admitted(cases), Err(SetRefusal::Cases));
+        let refusal = SetRefusal::Cases { found: 3, most: 2 };
+        assert_eq!(admitted(cases), Err(refusal));
         let cases = vec![first, held("a", &[Some(three), None])];
-        assert_eq!(admitted(cases), Err(SetRefusal::Inputs));
+        let refusal = SetRefusal::Inputs { found: 4, most: 3 };
+        assert_eq!(admitted(cases), Err(refusal));
+        let refusal = SetRefusal::Bytes { found: 5, most: 4 };
         let cases = vec![held("a", &[Some(two), Some(three)]), held("a", &[None])];
-        assert_eq!(admitted(cases), Err(SetRefusal::Bytes));
+        assert_eq!(admitted(cases), Err(refusal.clone()));
         let cases = vec![held("a", &[None, Some(two)]), held("a", &[Some(three)])];
-        assert_eq!(admitted(cases), Err(SetRefusal::Bytes));
+        assert_eq!(admitted(cases), Err(refusal));
     }
 
     #[test]
@@ -1205,7 +1228,8 @@ mod tests {
         let most = 1 << 30;
         assert_eq!(count(vec![sized("a", most)]), Ok(1));
         let over = count(vec![sized("a", most), sized("b", 1)]);
-        assert_eq!(over, Err(SetRefusal::Bytes));
+        let (found, most) = (1_073_741_825, 1_073_741_824);
+        assert_eq!(over, Err(SetRefusal::Bytes { found, most }));
     }
 
     #[test]

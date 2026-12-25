@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use tod_core::records::ContentHash;
 
-use super::case::{Case, CaseId, CaseSet, Label, Pin, Split, Verdict, pin};
+use super::case::{Case, CaseId, CaseSet, Label, MOST_CASES, Pin, Split, Verdict, pin};
 use super::interval::{self, Interval, MILLION, RESAMPLES};
 use super::replay::{self, Changed, Outcome};
 use super::version::{self, Condition, DoNothing, Version};
@@ -16,6 +16,11 @@ pub const SCORER: &str = "label-map/1";
 
 /// The attempts of each version on each replayable case.
 pub const ATTEMPTS: u32 = 1;
+
+const _: () = assert!(
+    MOST_CASES * ATTEMPTS as u64 <= interval::MOST_RUNS,
+    "the runs of an arm on an admitted set pass the bound of one interval"
+);
 
 /// A report holds `WITHHELD` in place of a `prompt`, `rule` or `model` that contains the id of a `holdout` or
 /// `probe` case of the set.
@@ -64,8 +69,13 @@ pub struct Design {
     pub seed: u64,
     pub resamples: usize,
     /// At most one threshold a split, in whole parts per million, in the order of [`SPLITS`].
+    /// [`report`] and [`assemble`] panic if any threshold exceeds [`MILLION`].
     pub thresholds: [Option<u32>; 3],
+    /// In a [`Report`], [`WITHHELD`] replaces a field value that contains the id of a `holdout` or `probe` case of
+    /// the set.
     pub current: version::Design,
+    /// In a [`Report`], [`WITHHELD`] replaces a field value that contains the id of a `holdout` or `probe` case of
+    /// the set.
     pub candidate: version::Design,
 }
 
@@ -75,6 +85,7 @@ pub enum Change {
     None,
     /// The field's name, its current value and its candidate value.
     /// [`WITHHELD`] replaces a value that contains the id of a `holdout` or `probe` case of the set.
+    /// The two values differed before that replacement, so both can equal [`WITHHELD`].
     One(&'static str, String, String),
     Several,
 }
@@ -254,6 +265,8 @@ impl Report {
         &self.validity
     }
 
+    /// Where the current and candidate values of a field differed and both equal [`WITHHELD`] here,
+    /// [`Report::change`] still counts that field as changed.
     #[must_use]
     pub const fn design(&self) -> &Design {
         &self.design
@@ -307,7 +320,7 @@ pub fn passes(label: Label, verdict: Option<Verdict>) -> bool {
     verdict == Some(expected(label))
 }
 
-fn change(current: &mut version::Design, candidate: &mut version::Design) -> Change {
+fn change(set: &CaseSet, current: &mut version::Design, candidate: &mut version::Design) -> Change {
     let version::Design {
         prompt,
         rule,
@@ -319,40 +332,31 @@ fn change(current: &mut version::Design, candidate: &mut version::Design) -> Cha
         model: model_to,
     } = candidate;
     let value = |field: &Option<String>| field.clone().unwrap_or_default();
-    let mut fields = [
+    let fields = [
         ("prompt", prompt, prompt_to),
         ("rule", rule, rule_to),
         ("model", model, model_to),
     ];
-    for (_, from, to) in &mut fields {
-        from.take_if(|text| text.is_empty());
-        to.take_if(|text| text.is_empty());
-    }
-    let mut changed = fields.into_iter().filter(|(_, from, to)| from != to);
-    match (changed.next(), changed.next()) {
-        (None, _) => Change::None,
-        (Some((name, from, to)), None) => Change::One(name, value(from), value(to)),
-        (Some(_), Some(_)) => Change::Several,
-    }
-}
-
-fn withhold(set: &CaseSet, design: &mut Design, change: &mut Change) {
     let cover = |text: &mut String| {
         let mut reserved = set.cases().iter().filter(|case| case.split() != Split::Dev);
         if reserved.any(|case| text.contains(case.id().as_str())) {
             WITHHELD.clone_into(text);
         }
     };
-    for version in [&mut design.current, &mut design.candidate] {
-        let version::Design {
-            prompt,
-            rule,
-            model,
-        } = version;
-        [prompt, rule, model].into_iter().flatten().for_each(cover);
+    let mut changed = Vec::new();
+    for (name, from, to) in fields {
+        from.take_if(|text| text.is_empty());
+        to.take_if(|text| text.is_empty());
+        let differs = from != to;
+        from.iter_mut().chain(to.iter_mut()).for_each(cover);
+        if differs {
+            changed.push(Change::One(name, value(from), value(to)));
+        }
     }
-    if let Change::One(_, from, to) = change {
-        [from, to].into_iter().for_each(cover);
+    match (changed.pop(), changed.is_empty()) {
+        (None, _) => Change::None,
+        (Some(one), true) => one,
+        (Some(_), false) => Change::Several,
     }
 }
 
@@ -384,9 +388,15 @@ fn holdouts(set: &CaseSet) -> Holdouts {
     counts
 }
 
+/// # Errors
+///
+/// `report` returns [`Refused`] with the address from `replay::check(set)` when that check fails, whatever the
+/// `thresholds`.
+///
 /// # Panics
 ///
 /// After `replay::check(set)` succeeds, `report` panics if any threshold in `thresholds` exceeds [`MILLION`].
+#[track_caller]
 pub fn report(
     set: &CaseSet,
     seed: u64,
@@ -397,6 +407,7 @@ pub fn report(
     report_with(set, seed, thresholds, current, candidate, &DoNothing)
 }
 
+#[track_caller]
 fn report_with(
     set: &CaseSet,
     seed: u64,
@@ -483,6 +494,9 @@ fn listed(
 /// unreplayable case. For rows with intervals, `interval::suite` computes each over the arm's results on the
 /// split's replayable cases using `design.seed`.
 ///
+/// `assemble` compares each field of `design.current` with the same field of `design.candidate` as given. A field
+/// that equals [`WITHHELD`] in both counts as unchanged.
+///
 /// # Panics
 ///
 /// The replay slot of each supplied outcome must match the case's recorded verdict.
@@ -515,8 +529,7 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
 }
 
 fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> Report {
-    let mut change = change(&mut design.current, &mut design.candidate);
-    withhold(set, &mut design, &mut change);
+    let change = change(set, &mut design.current, &mut design.candidate);
     let controlled = matches!(change, Change::One(..));
     let cases: Vec<_> = set.cases().iter().zip(outcomes).collect();
     let breaches = breaches(&cases);
@@ -640,8 +653,8 @@ mod tests {
     use tod_core::records::ContentHash;
 
     use super::{
-        ATTEMPTS, Arm, Breach, Breached, Change, Design, Outcomes, Paired, SCORER, Validity,
-        assemble, report_with,
+        ATTEMPTS, Arm, Breach, Breached, Change, Design, Outcomes, Paired, Refused, SCORER,
+        Validity, assemble, report, report_with,
     };
     use crate::eval::case::{Case, CaseId, CaseSet, Label, Pinned, Split, Verdict, hex};
     use crate::eval::interval::RESAMPLES;
@@ -1020,7 +1033,7 @@ mod tests {
 
         fn attempt(&self, _: &Pinned, _: &Condition) -> Option<Verdict> {
             self.0.set(self.0.get() + 1);
-            None
+            (self.0.get() == 1).then_some(Verdict::New)
         }
     }
 
@@ -1029,8 +1042,19 @@ mod tests {
         let set = quartz(Some(FINDING), Some(FINDING));
         let third = Counting(Cell::new(0));
         let made = report_with(&set, 0, [None; 3], &DoNothing, &DoNothing, &third);
-        assert!(made.is_ok(), "a report");
+        let validity = made.map(|made| made.validity);
+        assert_eq!(validity, Ok(one_breach(Split::Probe)));
         assert_eq!(third.0.get(), 2);
+    }
+
+    #[test]
+    fn report_refuses_a_changed_input_ahead_of_a_threshold_above_one_million_parts() {
+        let set = quartz(Some(FINDING), Some(b"quartz finding 02"));
+        let version = Counting(Cell::new(0));
+        let made = report(&set, 0, [None, None, Some(1_000_001)], &version, &version);
+        let address = address(FINDING);
+        assert_eq!(made, Err(Refused { address }));
+        assert_eq!(version.0.get(), 0);
     }
 
     #[test]
