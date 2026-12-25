@@ -104,7 +104,13 @@ Each row is an outside measurement of 24 or 25 December 2026 through the built b
   replacement, 1 run, and 3 runs of a whole one killed ahead of the exchange; all four names of an unused replacement, 3
   runs; all four names of the old spool with a log of 0 bytes, 2 runs.
 - **The measured size-limit case.** One row on `7ca134c7b9d6`, and one on that base with a patch from ticket 223. The
-  record does not identify the patch revision; figures pooled across the rows cannot be assigned to the base alone.
+  patch is the production diff of that ticket's open pull request at its head `e10b81d8`, laid by `git apply`: 24,755
+  bytes, sha256 opening `b8813c70`. The later head `b365e9ec` holds the same production lines. The row's binary is a
+  release build in a clone and target directory of its own, with one constant of the diff, the client program's path, at
+  a stand-in. Its sha256 opens `827085cb`. It is the second of the three forms in "What was measured" of
+  `a-start-refused-by-the-word-rows.md`; this file has no row of the other two. A row of this file that names no overlay
+  and no other commit ran on `7ca134c7b9d6` itself, `tod status` and the replacement word by that commit's built binary,
+  whose sha256 opens `ef96edd4`.
   16,367 posts of 1 MiB filled the spool to its budget. Then every post of any size was answered 503 with no byte, 700 of
   700 and 300 of 300 small posts, each inside 6 ms. One second behind the reader's end posts were answered 202 again, 600
   of 600, and 29,167 of 29,167 keys were handled in each row. The spool's file kept its size behind the drain, about

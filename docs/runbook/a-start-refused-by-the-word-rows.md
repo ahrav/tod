@@ -219,8 +219,21 @@ identify the path from this recovery's record, keep it.
 Each row is an outside measurement of 24 or 25 December 2026 through the built binary of the default branch, at
 `7ca134c7b9d6` where the row names no other commit: one host, one file system (XFS), cuts that the measurement wrote into
 stopped roots, the host's `sqlite3` 3.40.0, `flock` of util-linux 2.37.4 and a record store of about 540 MB. No power cut
-was run. *With the word `serve`* marks historical observations on that base with a patch from ticket 223. The measurement
-record does not identify the patch revision; the figures from those builds cannot be attributed to an exact commit.
+was run. *With the word `serve`* marks a row that ran on that base with the production diff of ticket 223's open pull
+request laid by `git apply`. That diff holds the changes of the crates' `src` directories and `Cargo.toml` files at the
+head `e10b81d8`: 24,755 bytes as `git diff -U2 --abbrev=9` prints them, sha256 opening `b8813c70`. The later head
+`b365e9ec` holds the same production lines. Three built forms stand behind these rows, each a release build in a clone
+and target directory of its own:
+
+1. The diff with one constant changed, the client program's path. The binary's sha256 opens `0acdc368`. Its rows: the
+   unit's streams and stops, the mark under a unit, the put-back and the failed laying.
+2. The diff with the same constant at a stand-in. The binary's sha256 opens `827085cb`. Its rows: a laying under a
+   restart loop, with and without the mark, and the fill to the spool's budget behind a held record log.
+3. The first form with four scratch lines by which the in-memory runner refuses each submit while a named file stands.
+   The binary's sha256 opens `b7781284`. Its rows: those of a refused submit alone.
+
+A row with no such mark that these lists do not name, and that names no other commit, ran on `7ca134c7b9d6` itself.
+There `tod status` and the replacement word ran by that commit's built binary, whose sha256 opens `ef96edd4`.
 
 - **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
   of 22 tries, and on a stopped root at status 0 in 10 of 10. The ends of `flock` at an absent name and at a file inside
