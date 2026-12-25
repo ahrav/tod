@@ -220,12 +220,15 @@ pub trait ModelAccess: Send + Sync {
     /// 1. The first `forward` under a correlation id makes one synchronous attempt. It returns an answer or a
     ///    fault in one of the seven `ModelFault` classes, under the classification and charging rules of `call`.
     ///    An answer costs at most `quote(model, body.len(), max_output)`.
-    /// 2. Request-body acceptance and forwarding rules:
+    /// 2. An adapter must send the body's bytes unchanged. It must answer `Invalid`, with nothing sent, to a body
+    ///    that names another model than `model`, to a body whose output limit is above `max_output` or absent,
+    ///    and to a body that asks for a stream.
     ///    `docs/decisions/241-forward-sends-a-provider-request-body-once-as-received.md`.
     /// 3. `call` and `forward` spend correlation ids in one set, so one reservation pairs with one attempt of
     ///    either. A `forward` or a `call` under a spent id, overlapping the first or after it, sends nothing
     ///    and answers `Invalid` at once. `submit` keeps ids of its own.
-    /// 4. `ModelAnswer::output` contains the provider's answer body as the adapter received it.
+    /// 4. An adapter must report the outcome through the return value alone. `ModelAnswer::output` contains the
+    ///    provider's answer body as the adapter received it.
     fn forward(
         &self,
         correlation: CorrelationId,
