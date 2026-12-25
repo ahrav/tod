@@ -8,6 +8,7 @@ use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
     Task, TaskState, TraceEntry, TraceId,
 };
+use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel, run_entry_id,
 };
@@ -17,10 +18,25 @@ use crate::gate::chain_reads;
 use crate::trace::{Written, kind_only, stored_hash};
 use crate::{ATTEMPTS, DenialKind, Kernel, KernelError, commit_error};
 
+mod provider;
+
 const NOTHING: Cost = Cost::from_billionths(0);
 
+/// `provider_call` checks `answer.output` against `MAX_ANSWER_LEN` before settlement.
+/// At the frame limit, postcard uses one tag byte and a three-byte length for `RunReply::Model`.
+pub(crate) const MAX_ANSWER_LEN: usize = MAX_FRAME_BODY_LEN - 4;
+const _: () = assert!(MAX_ANSWER_LEN >= 1 << 14 && MAX_ANSWER_LEN < 1 << 21);
+
+const ENDS: [TraceLabel; 3] = [
+    TraceLabel::Output,
+    TraceLabel::Fault,
+    TraceLabel::LateOutput,
+];
+
 /// An input commit adds at most six entries (`INPUT_ROOM`) to its admission: five absence checks and one put.
+/// The request commit of `provider_call` adds four: an absence check for each label of `ENDS` and one put.
 const INPUT_ROOM: usize = 6;
+const _: () = assert!(ENDS.len() < INPUT_ROOM);
 
 /// A turn's manifest reserves 84 bytes of `MAX_MANIFEST_LEN` for its frame and allows 17 bytes for each trace
 /// part.
@@ -38,6 +54,10 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
         .ok()
         .and_then(|more| len.checked_add(more))
         .ok_or(KernelError::OutOfRange)
+}
+
+fn malformed(error: ManifestError) -> KernelError {
+    KernelError::Trace(TraceError::MalformedManifest(error))
 }
 
 impl Kernel {
@@ -102,6 +122,18 @@ impl Kernel {
         Ok((task, admission))
     }
 
+    fn begun(
+        &self,
+        lease: &Lease,
+        run: RunId,
+    ) -> Result<(Task, Transaction, TraceEntry), KernelError> {
+        let (task, admission) = self.turn_admission(lease, self.running(lease)?)?;
+        let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
+        let checkpoint = self.run_entry(id, &task, run, TraceLabel::Checkpoint)?;
+        let checkpoint = checkpoint.ok_or(KernelError::NotFound(Key::TraceEntry(id)))?;
+        Ok((task, admission, checkpoint))
+    }
+
     pub(crate) fn run_entry(
         &self,
         id: TraceId,
@@ -138,8 +170,7 @@ impl Kernel {
         let keep = |history: &mut History, entry: &TraceEntry| -> Result<(), KernelError> {
             let index = history.payloads.len() + 1;
             if index >= MOST_PARTS {
-                let long = TraceError::MalformedManifest(ManifestError::TooLong);
-                return Err(KernelError::Trace(long));
+                return Err(malformed(ManifestError::TooLong));
             }
             let hash = stored_hash(entry, compartment, index).map_err(kind_only)?;
             history.payloads.push(hash);
@@ -185,12 +216,7 @@ impl Kernel {
             };
             history.parts.push(EvidenceRef::Trace(input));
             keep(&mut history, &entry)?;
-            let ends = [
-                TraceLabel::Output,
-                TraceLabel::Fault,
-                TraceLabel::LateOutput,
-            ];
-            previous = Some(ends.map(|label| run_entry_id(run, label, position)));
+            previous = Some(ENDS.map(|label| run_entry_id(run, label, position)));
             history.position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
     }
@@ -264,11 +290,7 @@ impl Kernel {
         limit: Option<Cost>,
         (charged, input): &mut (Cost, bool),
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, mut admission) = self.turn_admission(lease, self.running(lease)?)?;
-        let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        let Some(checkpoint) = self.run_entry(id, &task, run, TraceLabel::Checkpoint)? else {
-            return Err(KernelError::NotFound(Key::TraceEntry(id)));
-        };
+        let (task, mut admission, checkpoint) = self.begun(lease, run)?;
         let history = self.history(&task, run, &checkpoint)?;
         let last = self.last_request(&task, run, history.position, &policy.instruction_text)?;
         let mut hasher = ContentHasher::default();
@@ -312,13 +334,8 @@ impl Kernel {
             scope,
             hold,
         };
-        match turn.send(&mut admission, history, append, len, hash, input) {
-            Ok(sent) => turn.settle(sent, &admission, charged),
-            Err(error) => {
-                let _ = self.settle_spend(scope, correlation, NOTHING);
-                Err(error)
-            }
-        }
+        let sent = turn.send(&mut admission, history, append, len, hash, input);
+        turn.close(sent, &admission, charged)
     }
 }
 
@@ -427,6 +444,17 @@ impl Turn<'_> {
         Ok(())
     }
 
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, KernelError> {
+        let stored = self
+            .kernel
+            .ports
+            .blob_store
+            .put(self.task.compartment, bytes);
+        stored.map_err(|error| kind_only(TraceError::Port(error)))
+    }
+
+    /// `send` returns an outer `Err` only for a failure ahead of `ModelAccess::call`, and returns the answer or the
+    /// fault of that call as `Ok(reply)`.
     fn send(
         &self,
         admission: &mut Transaction,
@@ -437,13 +465,9 @@ impl Turn<'_> {
         committed: &mut bool,
     ) -> Result<Reply, KernelError> {
         let (kernel, policy) = (self.kernel, self.policy);
-        let put = |bytes: &[u8]| {
-            let stored = kernel.ports.blob_store.put(self.task.compartment, bytes);
-            stored.map_err(|error| kind_only(TraceError::Port(error)))
-        };
-        let instructions = put(&policy.instruction_text)?;
+        let instructions = self.put(&policy.instruction_text)?;
         let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
-        let stored = put(append)?;
+        let stored = self.put(append)?;
         self.admit(
             admission,
             TraceLabel::Input,
@@ -456,8 +480,7 @@ impl Turn<'_> {
         parts.insert(0, EvidenceRef::Blob(instructions));
         parts.push(EvidenceRef::Trace(input));
         let count = parts.len() as u64;
-        let manifest = Manifest::new(parts, vec![1, count], len, hash)
-            .map_err(|error| KernelError::Trace(TraceError::MalformedManifest(error)))?;
+        let manifest = Manifest::new(parts, vec![1, count], len, hash).map_err(malformed)?;
         let request = self.id(TraceLabel::Request);
         let (payload, stored) = kernel
             .request_blob(&context, &manifest)
@@ -490,6 +513,26 @@ impl Turn<'_> {
         Ok(kernel.ports.model_access.call(self.correlation, &sent))
     }
 
+    /// The caller passes an outer `Err` in `sent` only for a failure ahead of the model port's call. `close` then
+    /// attempts to settle the hold at `NOTHING` and returns that error. The caller passes every port outcome, an
+    /// answer or a fault, as `Ok(reply)`.
+    fn close(
+        &self,
+        sent: Result<Reply, KernelError>,
+        admission: &Transaction,
+        charged: &mut Cost,
+    ) -> Result<ModelOutcome, KernelError> {
+        match sent {
+            Ok(sent) => self.settle(sent, admission, charged),
+            Err(error) => {
+                let _ = self
+                    .kernel
+                    .settle_spend(self.scope, self.correlation, NOTHING);
+                Err(error)
+            }
+        }
+    }
+
     fn settle(
         &self,
         sent: Reply,
@@ -497,12 +540,7 @@ impl Turn<'_> {
         charged: &mut Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let kernel = self.kernel;
-        let ends = [
-            TraceLabel::Output,
-            TraceLabel::Fault,
-            TraceLabel::LateOutput,
-        ];
-        let [output, fault, late] = ends.map(|label| self.id(label));
+        let [output, fault, late] = ENDS.map(|label| self.id(label));
         let next = self.position.checked_add(1);
         let next = next.map(|next| run_entry_id(self.run, TraceLabel::Input, next));
         let (label, context, payload) = match &sent {
