@@ -1460,6 +1460,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "judged" => judged(label, kept),
             "unit-mark" => unit_mark(label, kept),
             "failed-laying" => failed_laying(label, kept),
+            "log-bound" => log_bound(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
@@ -2460,6 +2461,94 @@ fn failed_laying(label: &str, kept: Option<&Path>) {
          keys: {}",
         moved(&copy, &sums_of(&aside)),
         stands_in(&tod),
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn log_bound(label: &str, kept: Option<&Path>) {
+    let goals = knob("TOD_PLAIN_GOALS", 12_000);
+    let hold = knob("TOD_PLAIN_HOLD_S", 90);
+    let senders = knob("TOD_PLAIN_SENDERS", 8);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let main = data(root).join("records/store.db");
+    let log = || std::fs::metadata(format!("{}-wal", main.display())).map_or(0, |log| log.len());
+    let reader = format!(
+        "(printf 'BEGIN;\\nSELECT count(*) FROM sqlite_master;\\n'; sleep {hold}) | sqlite3 {}",
+        main.display()
+    );
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(reader).stdin(Stdio::null());
+    let mut reader = command
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("the reader runs");
+    std::thread::sleep(Duration::from_millis(500));
+    let (from, halt) = (Instant::now(), AtomicBool::new(false));
+    let (mut taken, mut other, mut looks, mut word) = (0, 0, Vec::new(), None);
+    std::thread::scope(|scope| {
+        let each = goals / senders;
+        let sent: Vec<_> = (0..senders)
+            .map(|nth| {
+                let side = &side;
+                scope.spawn(move || {
+                    let mut ids = Vec::new();
+                    let counts = posts(side, &format!("log-bound-{nth}"), each, &mut ids);
+                    (counts, ids, from.elapsed().as_millis())
+                })
+            })
+            .collect();
+        let watcher = scope.spawn(|| {
+            let (mut looks, mut word) = (Vec::new(), None);
+            while !halt.load(Ordering::SeqCst) {
+                let on = from.elapsed().as_secs();
+                let size = log();
+                looks.push(format!(
+                    "{on} s: the log {size} bytes; the health file {}; the document: {}",
+                    health_of(root),
+                    document_line(&side)
+                ));
+                if word.is_none() && size >= 256 << 20 {
+                    word = Some((on, binary(root, &["status"])));
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            (looks, word)
+        });
+        let mut ends = Vec::new();
+        for sender in sent {
+            let ((took, not), ids, at) = sender.join().expect("the sender ends");
+            taken += took;
+            other += not;
+            fed.extend(ids);
+            ends.push(at);
+        }
+        let gone = reader.wait().expect("the reader is reaped");
+        looks.push(format!(
+            "the senders ended {ends:?} ms on; the reader ended {} ms on with {gone:?}",
+            from.elapsed().as_millis()
+        ));
+        std::thread::sleep(Duration::from_secs(9));
+        halt.store(true, Ordering::SeqCst);
+        let (seen, said) = watcher.join().expect("the watcher ends");
+        looks.extend(seen);
+        word = said;
+    });
+    let rest = rested(&side, Duration::from_secs(900));
+    let (size, err) = (log(), side.text("err"));
+    let said = ended(process, support::SIGTERM);
+    println!(
+        "{label}: log-bound: healthy {came} ms behind the start; a reader of the host's sqlite3 holds one \
+         read of the record store open for {hold} s; {goals} goals by {senders} senders (202, other) \
+         ({taken}, {other}); the status word at the first look with the log at 256 MiB or more (s, \
+         word): {word:?}; at rest behind the reader {rest:?}; the log then {size} bytes; standard \
+         error whole: {err:?}; {said}; rows of {} keys: {}; looks: {looks:?}",
         fed.len(),
         rows(root, &fed).line()
     );
