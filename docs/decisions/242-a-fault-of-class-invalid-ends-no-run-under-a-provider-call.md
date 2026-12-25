@@ -4,7 +4,8 @@ Area: Worker loop
 Decision D9 of the specification in issue 239. The relay answers a provider call that faulted with the class `Invalid` as
 `Refused(Invalid)`, and the run goes on. Every other class is answered by its recovery, on the lines that the model arm
 uses: `BackOff`, `Compact` and `Retry` as `Refused(Recover(..))`, and `Stop` as the end `ModelStop` with no reply. Today
-the one class that ends a run under a provider call is `Unauthorized`.
+the one class that ends a run under a provider call is `Unauthorized`. An answer whose stop reason is `Refused` is no
+fault: the run reads it and then ends `ModelRefused`, under either kind of call.
 
 This is the one exception to the rule that a recovery of stop ends the run. It makes two sentences inexact:
 

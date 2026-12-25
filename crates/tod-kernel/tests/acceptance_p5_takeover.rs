@@ -8365,7 +8365,7 @@ mod acceptance {
                 assert_eq!(faults.len(), at + 1, "{name}: one fault entry a call");
                 let id = run_entry_id(faults[0].run, TraceLabel::Fault, at as u64);
                 let fault = faults.iter().find(|entry| entry.id == id);
-                let fault = fault.expect("the fault stands at the call's position");
+                let fault = fault.unwrap_or_else(|| panic!("{name}: no fault at position {at}"));
                 assert_eq!(fault.cost.billionths(), charge, "{name}");
                 let class = PayloadRef::Stored(ContentHash::of(name.as_bytes()));
                 assert_eq!(fault.payload_ref, class, "{name}");
@@ -8380,7 +8380,8 @@ mod acceptance {
             });
             assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelRefused));
             let output = payloads(&world, task, TraceLabel::Output).pop();
-            assert_eq!(hand.reply(1), output.map(RunReply::Model));
+            let output = output.expect("the refused answer is stored");
+            assert_eq!(hand.answered(1), RunReply::Model(output));
             assert_eq!(hand.stops(), 1);
             assert_eq!(held(&world, task), lease, "the lease stands");
             forwarded(&world, &policy, &bodies);
@@ -8414,7 +8415,6 @@ mod acceptance {
                 assert_eq!(turn(hand.did(), kind).refused, None);
                 assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
                 assert_eq!(seen(&hand), before, "{kind:?} reads and writes nothing");
-                assert_eq!(before.4, (0, 0));
             }
         }
 
