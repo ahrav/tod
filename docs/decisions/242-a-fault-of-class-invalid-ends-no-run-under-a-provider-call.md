@@ -26,8 +26,8 @@ sorts it. `Refused(Recover(Stop))` is a value of the reply type that the relay n
 
 **What the tag does not tell.** `Refused(Invalid)` is the tag of every refusal that no other tag names. It tells a run
 that the call was not served, and nothing of the cause or of whether a request left the host. An `Invalid` that the host
-caused takes the same road: a policy whose model the provider no longer serves, or a correlation id spent twice. The
-run then sends its next body into the same refusal, up to its turn cap.
+caused takes the same road: a policy whose model the provider no longer serves, or a correlation id spent twice. Under a
+policy whose model is gone the run sends its next body into the same refusal, up to its turn cap.
 
 **The reading that tells the two apart** is over the trace: `fault` entries whose payload is `invalid`, by task and by the
 policy version that each entry keeps. Entries of one task point at that task's program. Entries across several tasks under

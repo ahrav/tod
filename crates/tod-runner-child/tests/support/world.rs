@@ -32,8 +32,8 @@ use tod_core::records::{
 };
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{
-    CallKind, EffectRequest, Lease, ModelOutcome, ModelPolicy, ProviderPolicy, Question,
-    Settlement, StepEnd, ToolRequest, call_note_id,
+    CallKind, EffectRequest, Lease, ModelOutcome, ModelPolicy, Question, Settlement, StepEnd,
+    ToolRequest, call_note_id,
 };
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker};
 use tod_runner_child::ChildRunner;
@@ -427,7 +427,7 @@ pub struct World {
     pub scope: ScopeId,
     pub source: SourceId,
     pub policy: ModelPolicy,
-    pub provider: Option<ProviderPolicy>,
+    pub provider: Option<tod_core::verbs::ProviderPolicy>,
     pub tasks: Vec<(String, TaskId)>,
     pub store: Arc<Counted>,
     pub model: Arc<Returned>,
@@ -1427,13 +1427,10 @@ impl Bare {
             }
             RunRequest::RegisterWait(_)
             | RunRequest::JobRead { .. }
-            | RunRequest::RowKeys { .. }
-            | RunRequest::ProviderCall(_) => {
-                panic!(
-                    "the task script asks no wait registration, no job read, no page of keys and no \
-                     provider call"
-                )
+            | RunRequest::RowKeys { .. } => {
+                panic!("the task script asks no wait registration, no job read and no page of keys")
             }
+            RunRequest::ProviderCall(_) => panic!("the task script asks no provider call"),
         };
         Ok(answered.unwrap_or_else(|error| RunReply::Refused(refusal(&error))))
     }

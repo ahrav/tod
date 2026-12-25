@@ -87,10 +87,7 @@ mod acceptance {
                     Part::Script(Box::new(ExitBehindReport { script, calls: 0 }), hook)
                 }
                 PAGING_ROLE => Part::script(PagingPeer::default()),
-                PROVIDER_ROLE => Part::script(ProviderPeer {
-                    seed,
-                    pending: Vec::new(),
-                }),
+                PROVIDER_ROLE => Part::script(ProviderPeer(seed)),
                 PAGING_MIXED_ROLE => Part::script(PagingPeer {
                     small: true,
                     ..PagingPeer::default()
@@ -1262,28 +1259,16 @@ mod acceptance {
             Draws::new(seed).bytes(1_048_577)
         }
 
-        struct ProviderPeer {
-            seed: u64,
-            pending: Vec<tod_core::records::EventId>,
-        }
+        struct ProviderPeer(u64);
 
         impl ScriptedPeer for ProviderPeer {
             fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
                 PeerMove::Ask(match reply {
-                    None => RunRequest::WakeContext,
-                    Some(RunReply::WakeContext(context)) => {
-                        self.pending.clone_from(&context.pending_events);
-                        RunRequest::ProviderCall(widest_body(self.seed))
-                    }
+                    None => RunRequest::ProviderCall(widest_body(self.0)),
                     Some(RunReply::Model(answer)) => {
-                        let payload = [&world::effect_payload(self.seed)[..], answer].concat();
+                        let payload = [&world::effect_payload(self.0)[..], answer].concat();
                         let (kind, tracker) = (world::comment(), world::tracker());
                         RunRequest::RequestEffect(EffectRequest::new(kind, tracker, payload))
-                    }
-                    Some(RunReply::Effect(_, OperationState::Confirmed)) => {
-                        let handled = std::mem::take(&mut self.pending);
-                        let step = Step::new(handled, vec![], vec![], StepEnd::Finish);
-                        RunRequest::CommitStep(step)
                     }
                     Some(_) => return PeerMove::Exit,
                 })
@@ -1309,10 +1294,9 @@ mod acceptance {
                 }
                 matches!(did, PassKind::Ended(_))
             });
-            assert_eq!(end, PassKind::Ended(EndCause::Finished), "{turns:?}");
-            let (wake, effect) = (RequestKind::WakeContext, RequestKind::RequestEffect);
-            let relayed = [wake, RequestKind::ProviderCall, effect].map(|kind| (kind, None));
-            assert_eq!(turns, relayed);
+            assert_eq!(end, PassKind::Ended(EndCause::PeerGone), "{turns:?}");
+            let relayed = [RequestKind::ProviderCall, RequestKind::RequestEffect];
+            assert_eq!(turns, relayed.map(|kind| (kind, None)));
             let stand_in = wired.world.ports.model_access();
             assert!(stand_in.calls().is_empty(), "no `call` was sent");
             let forwards = stand_in.forwards();

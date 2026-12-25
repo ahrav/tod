@@ -115,8 +115,8 @@ impl Rule {
         Ok(open)
     }
 
-    /// Admits an effect, a tool call, a question or a step with an effect unless a budgeted model call stands
-    /// under an open wait of the set. Every other request passes with no load.
+    /// `admit` reloads for effects, tool calls, questions, and steps with an effect. It refuses those requests when
+    /// `self.budgeted` is true after the reload. `admit` accepts every other request directly.
     fn admit(
         &mut self,
         kernel: &Kernel,
@@ -152,10 +152,10 @@ impl Rule {
         task: TaskId,
         budget: Cost,
         charged_call: impl FnOnce(RunId, Option<Cost>) -> (Result<ModelOutcome, KernelError>, Cost),
-    ) -> Result<Result<ModelOutcome, KernelError>, RunRefusal> {
-        if !self.reload(kernel, task)? {
+    ) -> Result<ModelOutcome, Refused> {
+        if !self.reload(kernel, task).map_err(Refused::ByRelay)? {
             let limit = Some(Cost::from_billionths(u64::MAX));
-            return Ok(charged_call(self.run_id, limit).0);
+            return verb(charged_call(self.run_id, limit).0);
         }
         let limit = (budget.billionths() > 0).then(|| rest(budget, self.charged));
         let (outcome, charge) = charged_call(self.run_id, limit);
@@ -163,7 +163,7 @@ impl Rule {
             self.charged = sum(self.charged, charge);
             self.budgeted = true;
         }
-        Ok(outcome)
+        verb(outcome)
     }
 }
 
@@ -323,11 +323,9 @@ fn model(
     let Some(Policy::Model(policy, budget)) = policy.as_deref() else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
-    let outcome = rule
-        .call(kernel, lease.task, *budget, |run, limit| {
-            kernel.charged_model_call(lease, run, policy, bytes, limit)
-        })
-        .map_err(Refused::ByRelay)?;
+    let outcome = rule.call(kernel, lease.task, *budget, |run, limit| {
+        kernel.charged_model_call(lease, run, policy, bytes, limit)
+    })?;
     handed(outcome, then)
 }
 
@@ -349,14 +347,14 @@ fn provider(
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let mut class = None;
-    let outcome = rule
-        .call(kernel, lease.task, *budget, |run, limit| {
-            let (outcome, charge, fault) =
-                kernel.charged_provider_call(lease, run, policy, body, limit);
+    let outcome = rule.call(kernel, lease.task, *budget, |run, limit| {
+        let (classed, charge) = kernel.charged_provider_call(lease, run, policy, body, limit);
+        let outcome = classed.map(|(outcome, fault)| {
             class = fault;
-            (outcome, charge)
-        })
-        .map_err(Refused::ByRelay)?;
+            outcome
+        });
+        (outcome, charge)
+    })?;
     match class {
         Some(ModelFault::Invalid) => Err(Refused::ByRelay(RunRefusal::Invalid)),
         Some(
@@ -371,12 +369,9 @@ fn provider(
     }
 }
 
-fn handed(
-    outcome: Result<ModelOutcome, KernelError>,
-    then: &mut Option<EndCause>,
-) -> Result<RunReply, Refused> {
+fn handed(outcome: ModelOutcome, then: &mut Option<EndCause>) -> Result<RunReply, Refused> {
     match outcome {
-        Ok(ModelOutcome::Answered { output, stop, .. }) => {
+        ModelOutcome::Answered { output, stop, .. } => {
             let fits = output.len() <= MAX_ANSWER_LEN;
             if stop == StopReason::Refused {
                 *then = Some(if fits {
@@ -391,15 +386,14 @@ fn handed(
                 RunReply::Refused(RunRefusal::Invalid)
             })
         }
-        Ok(ModelOutcome::Faulted {
+        ModelOutcome::Faulted {
             recovery: ModelRecovery::Stop,
             ..
-        }) => Err(Refused::Ends(EndCause::ModelStop)),
-        Ok(ModelOutcome::Faulted { recovery, .. }) => {
+        } => Err(Refused::Ends(EndCause::ModelStop)),
+        ModelOutcome::Faulted { recovery, .. } => {
             Err(Refused::ByRelay(RunRefusal::Recover(recovery)))
         }
-        Ok(ModelOutcome::OverLimit) => Err(Refused::ByRelay(RunRefusal::Quiet)),
-        Err(error) => Err(Refused::ByVerb(error)),
+        ModelOutcome::OverLimit => Err(Refused::ByRelay(RunRefusal::Quiet)),
     }
 }
 

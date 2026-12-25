@@ -10,13 +10,14 @@ Decision D5 of the specification in issue 239. A run makes model calls or provid
   every read, so it calls no verb and reads and writes nothing. The run goes on. A worker with no policy answers both
   kinds the same way.
 - **The relay is the one place that keeps the rule.** `Kernel::model_call` and `Kernel::provider_call` check no kind. A
-  host caller that mixed them in one run would leave `model_call` answering `Contended` for that run: it walks the
-  run's positions by their `input` entries, and a provider call's position holds a `request` and no `input`.
+  host caller that mixed them in one run would leave `model_call` answering `Contended` for the rest of that run.
 
-The reason: each request of a run is rebuilt from the trace by the reader of its own kind. A model call's prompt is the
-run's `input` entries under the policy's text. A provider call's body is a manifest of its own parts. One kind a run
-keeps both readers exact with no new trace label.
+The reason is how each verb finds its position in a run. `model_call` walks the run's `input` entries, builds the next
+prompt from what stands there, and refuses a position that holds a `request` with no `input`. `provider_call` walks the
+`request` entries and writes no `input`. One kind a run keeps both walks exact with no new trace label. The rebuild of a
+stored request is one function for both kinds, since each manifest lists its own parts.
 
-Both kinds share the wait rule. `Rule::call` runs the verb of either kind under the limit that the rule gives, and adds
-its charge to the run's one sum, so `84-the-wait-rule-of-a-run-lives-in-the-worker-for-one-run.md` and
+Both kinds share the wait rule. `Rule::call` runs the verb of either kind under the limit that the rule gives, and while
+a wait of the run's set stands `Open` it adds the charge to the run's one sum. So
+`84-the-wait-rule-of-a-run-lives-in-the-worker-for-one-run.md` and
 `84-a-zero-wait-budget-hands-the-kernel-no-limit-and-the-kernel.md` hold for a provider call as they stand.

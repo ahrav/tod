@@ -136,7 +136,7 @@ pub enum EndCause {
     LeaseLost,
     /// A model call faulted with the recovery `Stop`, and the request had no answer.
     ModelStop,
-    /// A model call's answer was refused: the run had that answer, then ended.
+    /// The run ended after an answer with stop reason `StopReason::Refused`.
     ModelRefused,
 }
 

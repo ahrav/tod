@@ -10,6 +10,8 @@ use crate::{Kernel, KernelError};
 
 const PART_LEN: usize = 8_192;
 
+type Classed = (ModelOutcome, Option<ModelFault>);
+
 impl Kernel {
     /// `provider_call` forwards `body` at most once per call, after reserving the quoted cost and successfully
     /// recording `body`.
@@ -28,8 +30,8 @@ impl Kernel {
         body: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        self.charged_provider_call(lease, run, policy, body, Some(limit))
-            .0
+        let (outcome, _) = self.charged_provider_call(lease, run, policy, body, Some(limit));
+        outcome.map(|(outcome, _)| outcome)
     }
 
     pub(crate) fn charged_provider_call(
@@ -39,28 +41,27 @@ impl Kernel {
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-    ) -> (Result<ModelOutcome, KernelError>, Cost, Option<ModelFault>) {
-        let mut told = (NOTHING, None);
-        let outcome = self.provided(lease, run, policy, body, limit, &mut told);
-        (outcome, told.0, told.1)
+    ) -> (Result<Classed, KernelError>, Cost) {
+        let mut charged = NOTHING;
+        let outcome = self.provider_turn(lease, run, policy, body, limit, &mut charged);
+        (outcome, charged)
     }
 
-    /// `provided` sets `class` to `Some(error.fault())` when `sent` is `Ok(Err(error))` and `turn.close` succeeds.
-    fn provided(
+    fn provider_turn(
         &self,
         lease: &Lease,
         run: RunId,
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-        (charged, class): &mut (Cost, Option<ModelFault>),
-    ) -> Result<ModelOutcome, KernelError> {
+        charged: &mut Cost,
+    ) -> Result<Classed, KernelError> {
         let (task, mut admission, _) = self.begun(lease, run)?;
         let position = self.request_position(&task, run)?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
         if limit.is_none_or(|limit| hold > limit) {
-            return Ok(ModelOutcome::OverLimit);
+            return Ok((ModelOutcome::OverLimit, None));
         }
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
@@ -89,13 +90,11 @@ impl Kernel {
             };
             model.forward(correlation, &request).and_then(bounded)
         });
-        let fault = match &sent {
+        let class = match &sent {
             Ok(Err(error)) => Some(error.fault()),
             _ => None,
         };
-        let outcome = turn.close(sent, &admission, charged)?;
-        *class = fault;
-        Ok(outcome)
+        Ok((turn.close(sent, &admission, charged)?, class))
     }
 
     fn request_position(&self, task: &Task, run: RunId) -> Result<u64, KernelError> {

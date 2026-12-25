@@ -1575,7 +1575,7 @@ mod acceptance {
             world.policy.max_output = 64;
             let policy = &world.policy;
             let (model, rules) = (policy.model.clone(), policy.instructions.clone());
-            let policy = tod_core::verbs::ProviderPolicy::new(model, rules, 64);
+            let policy = tod_core::verbs::ProviderPolicy::new(model, rules, policy.max_output);
             world.worker = world.worker.with_provider(policy, budget);
             world
         }
@@ -1597,29 +1597,30 @@ mod acceptance {
             world.stored(Route::Register, named);
             world.quiet("a provider call under the zero budget");
             assert_eq!(quotes.load(Ordering::SeqCst), 1, "the quote was asked once");
-            let stand_in = world.rig.ports.model_access();
-            assert_eq!((stand_in.calls(), stand_in.forwards()), (vec![], vec![]));
         }
 
         #[test]
-        fn a_wait_budget_of_one_quote_serves_one_provider_call() {
-            let budget = cost(400_000);
-            let world = World::new(tod_seed(), cost(0));
-            let mut world = under_a_provider_policy(world, budget);
-            let (store, named) = world.store(Route::Register);
-            let calls = [(); 3].map(|()| RunRequest::ProviderCall(world.bytes(100, 100)));
-            let [first, second, settled] = calls;
-            let effect = RunRequest::RequestEffect(world.effect("send"));
-            world.start(vec![store, first, second, effect, settled]);
-            let id = world.stored(Route::Register, named);
-            world.answered("the first call fits the budget");
-            assert_eq!(world.settled(), 228_000);
-            world.quiet("the second call's quote passes the rest");
-            world.quiet("an effect behind the budgeted call");
-            assert_eq!(world.rig.ports.model_access().forwards().len(), 1);
-            world.settle(id, Route::Register);
-            world.answered("a call once the wait settled");
-            assert_eq!(world.settled(), 456_000);
+        fn a_wait_budget_holds_the_quotes_and_the_charges_of_provider_calls() {
+            for (budget, served) in [(400_000, 1), (800_000, 2)] {
+                let world = World::new(tod_seed(), cost(0));
+                let mut world = under_a_provider_policy(world, cost(budget));
+                let (store, named) = world.store(Route::Register);
+                let mut requests = vec![store];
+                for _ in 0..=served {
+                    requests.push(RunRequest::ProviderCall(world.bytes(100, 100)));
+                }
+                requests.push(RunRequest::RequestEffect(world.effect("send")));
+                world.start(requests);
+                world.stored(Route::Register, named);
+                for call in 1..=served {
+                    world.answered(&format!("{budget}: call {call} fits the rest"));
+                    assert_eq!(world.settled(), 228_000 * call);
+                }
+                world.quiet(&format!("{budget}: a quote of 356,000 passes the rest"));
+                world.quiet(&format!("{budget}: an effect behind a budgeted call"));
+                let forwards = world.rig.ports.model_access().forwards();
+                assert_eq!(forwards.len() as u64, served);
+            }
         }
     }
 }

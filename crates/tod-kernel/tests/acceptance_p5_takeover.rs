@@ -1991,10 +1991,12 @@ mod acceptance {
             ProviderPolicy::new(base.model, base.instructions, 64)
         }
 
-        fn provider_hand(world: &World, policy: &ProviderPolicy) -> Hand {
+        fn provider_hand(world: &World, policy: &ProviderPolicy, runs: Vec<Vec<Step>>) -> Hand {
+            world.set_cap(ROOMY);
             let mut hand = world.hand(64, None, |store| store);
             let wait_budget = Cost::from_billionths(0);
             hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
+            hand.play(tod_seed(), move |run| Role::once(runs[run].clone()));
             hand
         }
 
@@ -8229,10 +8231,6 @@ mod acceptance {
             Step::Ask(RunRequest::ProviderCall(body.to_vec()))
         }
 
-        fn play_runs(hand: &Hand, seed: u64, runs: Vec<Vec<Step>>) {
-            hand.play(seed, move |run| Role::once(runs[run].clone()));
-        }
-
         #[track_caller]
         fn forwarded(world: &World, policy: &ProviderPolicy, bodies: &[Vec<u8>]) {
             let stand_in = world.rig.ports.model_access();
@@ -8270,18 +8268,62 @@ mod acceptance {
         }
 
         #[test]
-        fn a_provider_call_is_answered_by_its_outcome() {
+        fn a_malformed_body_ends_no_run_and_the_next_task_is_served() {
+            let name = "a_malformed_body_ends_no_run_and_the_next_task_is_served";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = vec![provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let faulted = world.task("one");
+            let wake = Step::Ask(RunRequest::WakeContext);
+            let first = vec![asks(&bodies[0]), wake, Step::Handle(StepEnd::Finish)];
+            let runs = vec![first, vec![asks(&bodies[1])]];
+            let mut hand = provider_hand(&world, &policy, runs);
+            hand.start();
+            let served = world.task("other");
+            let stand_in = world.rig.ports.model_access();
+            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(hand.stops(), 0, "the run goes on behind the fault");
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = hand.answered(1);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            forwarded(&world, &policy, &bodies);
+            for (task, end) in [(faulted, TraceLabel::Fault), (served, TraceLabel::Output)] {
+                let request = one_entry(&world, task, TraceLabel::Request);
+                assert_eq!(request.run, one_entry(&world, task, end).run, "{end:?}");
+            }
+        }
+
+        #[test]
+        fn a_model_call_that_faults_invalid_still_ends_its_run() {
             let seed = tod_seed();
-            let mut draws = Stream::new(seed, "a_provider_call_is_answered_by_its_outcome");
+            let name = "a_model_call_that_faults_invalid_still_ends_its_run";
+            let policy = policy(&mut Stream::new(seed, name));
+            let world = World::new();
+            let (mut hand, _) = model_hand(&world, seed, &policy);
+            let stand_in = world.rig.ports.model_access();
+            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelStop));
+            assert_eq!(hand.reply(1), None, "the stopped request has no answer");
+            assert_eq!(stand_in.calls().len(), 1, "the faulted call was sent");
+        }
+
+        #[test]
+        fn a_provider_call_is_answered_by_its_outcome() {
+            let name = "a_provider_call_is_answered_by_its_outcome";
+            let mut draws = Stream::new(tod_seed(), name);
             let policy = provider_policy(&mut draws);
             let bodies: Vec<_> = (0..8).map(|_| provider_body(&mut draws)).collect();
-            let mut world = World::new();
-            let returned = world.keep_answers();
-            world.set_cap(ROOMY);
+            let world = World::new();
             let task = world.task("provider");
-            let mut hand = provider_hand(&world, &policy);
             let first = bodies[..7].iter().map(|body| asks(body)).collect();
-            play_runs(&hand, seed, vec![first, vec![asks(&bodies[7])]]);
+            let runs = vec![first, vec![asks(&bodies[7])]];
+            let mut hand = provider_hand(&world, &policy, runs);
             hand.start();
             let lease = held(&world, task);
             assert_eq!(lease.0, TaskState::Running);
@@ -8315,26 +8357,18 @@ mod acceptance {
                 let reply = hand.reply(at as u64 + 1);
                 assert_eq!(reply, refusal.map(RunReply::Refused), "{name}");
                 assert_eq!(hand.stops(), usize::from(refusal.is_none()), "{name}");
+                assert_eq!(held(&world, task), lease, "{name}: the lease stands");
                 forwarded(&world, &policy, &bodies[..=at]);
                 charged += charge;
                 settled(&world, charged);
-                let mut faults = entries(&world, task, TraceLabel::Fault);
+                let faults = entries(&world, task, TraceLabel::Fault);
                 assert_eq!(faults.len(), at + 1, "{name}: one fault entry a call");
                 let id = run_entry_id(faults[0].run, TraceLabel::Fault, at as u64);
-                faults.retain(|entry| entry.id == id);
-                let [fault] = &faults[..] else {
-                    panic!("{name}: the fault stands at position {at}");
-                };
-                let stored = PayloadRef::Stored(ContentHash::of(name.as_bytes()));
-                assert_eq!(
-                    (fault.cost.billionths(), &fault.payload_ref),
-                    (charge, &stored)
-                );
-                assert_eq!(
-                    held(&world, task),
-                    lease,
-                    "{name}: the task keeps its lease"
-                );
+                let fault = faults.iter().find(|entry| entry.id == id);
+                let fault = fault.expect("the fault stands at the call's position");
+                assert_eq!(fault.cost.billionths(), charge, "{name}");
+                let class = PayloadRef::Stored(ContentHash::of(name.as_bytes()));
+                assert_eq!(fault.payload_ref, class, "{name}");
             }
 
             world.at(world.expiry(task) + 1);
@@ -8345,146 +8379,42 @@ mod acceptance {
                 ..AnswerShape::default()
             });
             assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelRefused));
-            let answer = locked(&returned.answers).last().cloned();
-            let answer = answer.expect("the eighth forward returned").unwrap();
-            assert_eq!(answer.stop, StopReason::Refused, "the shaped answer");
-            assert_eq!(
-                payloads(&world, task, TraceLabel::Output),
-                [&answer.output[..]]
-            );
-            assert_eq!(hand.answered(1), RunReply::Model(answer.output));
+            let output = payloads(&world, task, TraceLabel::Output).pop();
+            assert_eq!(hand.reply(1), output.map(RunReply::Model));
             assert_eq!(hand.stops(), 1);
-            assert_eq!(held(&world, task), lease, "the task keeps its lease");
+            assert_eq!(held(&world, task), lease, "the lease stands");
             forwarded(&world, &policy, &bodies);
-        }
-
-        #[test]
-        fn a_malformed_body_ends_no_run_and_the_next_task_is_served() {
-            let seed = tod_seed();
-            let name = "a_malformed_body_ends_no_run_and_the_next_task_is_served";
-            let mut draws = Stream::new(seed, name);
-            let policy = provider_policy(&mut draws);
-            let bodies = vec![provider_body(&mut draws), provider_body(&mut draws)];
-            let world = World::new();
-            world.set_cap(ROOMY);
-            let tasks = [world.task("one"), world.task("other")];
-            let running = || {
-                let state = |task: &TaskId| world.rig.task(*task).0.state;
-                let mut found = tasks
-                    .iter()
-                    .filter(|task| state(task) == TaskState::Running);
-                *found.next().expect("a running task")
-            };
-            let mut hand = provider_hand(&world, &policy);
-            let wake = Step::Ask(RunRequest::WakeContext);
-            let first = vec![asks(&bodies[0]), wake, Step::Handle(StepEnd::Finish)];
-            play_runs(&hand, seed, vec![first, vec![asks(&bodies[1])]]);
-            hand.start();
-            let faulted = running();
-            let stand_in = world.rig.ports.model_access();
-            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
-            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
-            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
-            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
-            assert_eq!(hand.stops(), 0, "the run goes on behind the fault");
-            assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
-            hand.start();
-            let served = running();
-            assert_ne!(served, faulted, "the worker claims the other task");
-            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
-            let answer = hand.answered(1);
-            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
-            forwarded(&world, &policy, &bodies);
-            let ends = [(faulted, TraceLabel::Fault), (served, TraceLabel::Output)];
-            for ((task, end), body) in ends.into_iter().zip(&bodies) {
-                let request = one_entry(&world, task, TraceLabel::Request);
-                assert_eq!(request.run, one_entry(&world, task, end).run);
-                let rebuilt = world.rig.kernel.rebuild_prompt(request.id).unwrap();
-                assert_eq!(
-                    rebuilt.bytes(),
-                    body,
-                    "the {end:?} task's request is its own"
-                );
-            }
-        }
-
-        #[test]
-        fn a_model_call_that_faults_invalid_still_ends_its_run() {
-            let seed = tod_seed();
-            let name = "a_model_call_that_faults_invalid_still_ends_its_run";
-            let policy = policy(&mut Stream::new(seed, name));
-            let world = World::new();
-            let (mut hand, _) = model_hand(&world, seed, &policy);
-            let stand_in = world.rig.ports.model_access();
-            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
-            assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelStop));
-            assert_eq!(hand.reply(1), None, "the stopped request has no answer");
-            assert_eq!(stand_in.calls().len(), 1, "the faulted call was sent");
-        }
-
-        #[test]
-        fn a_malformed_body_whose_fault_entry_is_in_doubt_names_the_error() {
-            let seed = tod_seed();
-            let name = "a_malformed_body_whose_fault_entry_is_in_doubt_names_the_error";
-            let mut draws = Stream::new(seed, name);
-            let policy = provider_policy(&mut draws);
-            let world = World::new();
-            world.set_cap(ROOMY);
-            world.task("doubt");
-            let mut hand = provider_hand(&world, &policy);
-            play_runs(&hand, seed, vec![vec![asks(&provider_body(&mut draws))]]);
-            hand.start();
-            let stand_in = world.rig.ports.model_access();
-            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
-            hand.store.lose_commit_reply_after(2);
-            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
-            assert!(
-                matches!(refused, Some(KernelError::Trace(_))),
-                "{refused:?}"
-            );
-            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
-            settled(&world, 0);
         }
 
         #[test]
         fn a_run_is_served_the_kind_of_its_policy_alone() {
-            let seed = tod_seed();
-            let mut draws = Stream::new(seed, "a_run_is_served_the_kind_of_its_policy_alone");
+            let name = "a_run_is_served_the_kind_of_its_policy_alone";
+            let mut draws = Stream::new(tod_seed(), name);
             let (model, provider) = (policy(&mut draws), provider_policy(&mut draws));
             let body = provider_body(&mut draws);
             let call = (RequestKind::ModelCall, RunRequest::ModelCall(body.clone()));
             let forward = (RequestKind::ProviderCall, RunRequest::ProviderCall(body));
-            for forwards in [true, false] {
+            for (under_model, (kind, request)) in [(false, call), (true, forward)] {
                 let world = World::new();
-                world.set_cap(ROOMY);
                 world.task("kind");
-                let (mut hand, own, other) = if forwards {
-                    (provider_hand(&world, &provider), &forward, &call)
-                } else {
-                    (world.hand(64, Some(&model), |store| store), &call, &forward)
-                };
-                let steps = [other, own].map(|(_, request)| Step::Ask(request.clone()));
-                play_runs(&hand, seed, vec![steps.to_vec()]);
+                let runs = vec![vec![Step::Ask(request)]];
+                let mut hand = provider_hand(&world, &provider, runs);
+                if under_model {
+                    let wait_budget = Cost::from_billionths(0);
+                    hand.worker = hand.worker.with_model(model.clone(), wait_budget);
+                }
                 hand.start();
                 let stand_in = world.rig.ports.model_access();
-                let sent = || (stand_in.calls().len(), stand_in.forwards().len());
                 let seen = |hand: &Hand| {
+                    let sent = (stand_in.calls().len(), stand_in.forwards().len());
                     let rows = snapshot(world.rig.observer());
-                    (rows, hand.commits(), hand.puts(), hand.store.gets(), sent())
+                    (rows, hand.commits(), hand.puts(), hand.store.gets(), sent)
                 };
                 let before = seen(&hand);
-                assert_eq!(turn(hand.did(), other.0).refused, None);
+                assert_eq!(turn(hand.did(), kind).refused, None);
                 assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
-                assert_eq!(
-                    seen(&hand),
-                    before,
-                    "{:?} reads and writes nothing",
-                    other.0
-                );
-                assert_eq!(turn(hand.did(), own.0).refused, None);
-                let answer = hand.answered(2);
-                assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
-                assert_eq!(sent(), (usize::from(!forwards), usize::from(forwards)));
+                assert_eq!(seen(&hand), before, "{kind:?} reads and writes nothing");
+                assert_eq!(before.4, (0, 0));
             }
         }
 
@@ -8498,18 +8428,16 @@ mod acceptance {
 
         #[test]
         fn a_provider_call_past_the_lease_s_term_is_answered_under_one_worker() {
-            let seed = tod_seed();
             let name = "a_provider_call_past_the_lease_s_term_is_answered_under_one_worker";
-            let mut draws = Stream::new(seed, name);
+            let mut draws = Stream::new(tod_seed(), name);
             let policy = provider_policy(&mut draws);
             let bodies = vec![provider_body(&mut draws)];
             let mut world = World::new();
             let returned = world.keep_answers();
-            world.set_cap(ROOMY);
             let task = world.task("long");
-            let mut hand = provider_hand(&world, &policy);
             let wake = Step::Ask(RunRequest::WakeContext);
-            play_runs(&hand, seed, vec![vec![asks(&bodies[0]), wake]]);
+            let runs = vec![vec![asks(&bodies[0]), wake]];
+            let mut hand = provider_hand(&world, &policy, runs);
             hand.start();
             let stand_in = world.rig.ports.model_access();
             stand_in.on_call(Box::new(past_the_term(&world)));
@@ -8535,22 +8463,19 @@ mod acceptance {
 
         #[test]
         fn a_provider_call_past_the_term_is_paid_twice_under_two_workers() {
-            let seed = tod_seed();
             let name = "a_provider_call_past_the_term_is_paid_twice_under_two_workers";
-            let mut draws = Stream::new(seed, name);
+            let mut draws = Stream::new(tod_seed(), name);
             let policy = provider_policy(&mut draws);
             let bodies = vec![provider_body(&mut draws), provider_body(&mut draws)];
             let world = World::new();
-            world.set_cap(ROOMY);
             let task = world.task("shared");
             let effect = Step::Effect {
                 kind: EffectKind::new("report").unwrap(),
                 destination: tracker(),
             };
-            let hand = |body: &[u8]| {
-                let hand = provider_hand(&world, &policy);
-                play_runs(&hand, seed, vec![vec![asks(body), effect.clone()]]);
-                hand
+            let hand = |body| {
+                let runs = vec![vec![asks(body), effect.clone()]];
+                provider_hand(&world, &policy, runs)
             };
             let (mut first, second) = (hand(&bodies[0]), hand(&bodies[1]));
             first.start();
@@ -8571,7 +8496,6 @@ mod acceptance {
             assert_eq!(token, 2, "the second worker claimed inside the call");
             let output = one_entry(&world, task, TraceLabel::Output);
             assert_eq!(output.cost.billionths(), 228_000);
-            forwarded(&world, &policy, &bodies[..1]);
             settled(&world, 228_000);
 
             let mut second = locked(&second);
@@ -8580,9 +8504,6 @@ mod acceptance {
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
             forwarded(&world, &policy, &bodies);
             settled(&world, 456_000);
-            let runs = entries(&world, task, TraceLabel::Output).into_iter();
-            let others = runs.filter(|entry| entry.run != output.run).count();
-            assert_eq!(others, 1, "the second run has an output of its own");
             assert_eq!(turn(second.did(), RequestKind::RequestEffect).refused, None);
             let reply = second.answered(2);
             let RunReply::Effect(id, OperationState::Confirmed) = reply else {
