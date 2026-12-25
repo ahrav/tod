@@ -25,12 +25,15 @@ apply and the hold stays.
 
 - *The input of a model turn.* The hold's commit and the `input` commit check no row of the store. A pause that commits
   behind a model turn's first read and ahead of its `request` commit lets both apply, and the `request` commit refuses:
-  nothing is sent, the settle is called at nothing and the `input` entry stands. Where the verb answers `Paused`, the
-  relay answers `Refused(Denied)`, as for a pause at the first read. Where `OverLimit`, `Denied(Budget)` or another
-  refusal answers ahead of the `input` commit, no `input` entry stands. Every later prompt of the run holds the standing
-  `input`. So a run that asks again with the same bytes behind the resume takes the next position, holds its bytes twice
-  in the prompt and pays for both copies. `Denied(Read)` behind the input reads the same in landed code, and `Contended`
-  behind the input reads `OutcomeUnknown`.
+  nothing is sent, the settle is called at nothing and the `input` entry stands. There `model_call` answers `Paused`,
+  its charged twin answers `OutcomeUnknown`, and the relay answers `Refused(OutcomeUnknown)`. A pause and its resume
+  that both commit in that window read the same word: the `request` commit refuses on the row that moved, `model_call`
+  answers `Contended`, and the twin answers `OutcomeUnknown`. The decision panel ruled so on 25 December 2026: with
+  or without a resume the `input` stands and a retry repeats its bytes, so one word answers both. Every later prompt
+  of the run holds the standing `input`. So a run that asks again with the same bytes behind the resume takes the next
+  position, holds its bytes twice in the prompt and pays for both copies. Where `OverLimit`, `Denied(Budget)` or another
+  refusal answers ahead of the `input` commit, no `input` entry stands. The ruling covers the store's pause alone:
+  `Denied(Read)` behind the input reads `Denied`, as in landed code.
 - *The body of a provider call.* Where the verb answers `Paused` behind its first read and ahead of its `request` entry,
   the relay's `map` gives `Denied`. No trace entry of the call stands, and the scope's spend row stands as the hold and
   its settle wrote it. The body's parts and the manifest stand as blobs that no row names, and a call again with the
@@ -50,9 +53,9 @@ read, and otherwise commits at the row's new version and serves the call. A plan
 compartment reads no store row and is made again. A pause that conflicts the last of the kernel's attempts answers
 `Contended`, as in `claim`, with no wait stored and nothing submitted.
 
-**One answer differs through the relay.** The relay calls the charged twin of `model_call`, which answers
-`OutcomeUnknown` in place of `Contended` once the turn committed its `input` entry. So a `ModelCall` whose request
-commit meets a row that moved and holds no time reads `Refused(OutcomeUnknown)`, though nothing was sent. The
+**A second answer differs through the relay.** The relay calls the charged twin of `model_call`, which answers
+`OutcomeUnknown` in place of `Contended` or `Paused` once the turn committed its `input` entry. So a `ModelCall` whose
+request commit meets a row that moved and holds no time reads `Refused(OutcomeUnknown)`, though nothing was sent. The
 specification's record PS-7 says `Refused(Busy)`. This follows the landed twin and adds no line for the difference.
 
 **The boundary is the checked commit.** A model call whose `request` entry committed before the pause is sent, stored,
@@ -74,10 +77,27 @@ it has room for, and holds 63 of the 64 entries of a transaction at that depth.
 refuses no claim. The wider rule comes back with the first operator who pauses one scope and finds its runs still
 calling. `ask_person` reads no pause.
 
-**The tag.** The relay's `map` answers `Paused` with `RunRefusal::Denied`. The tag keeps its sentence "The gate or the
-cap denied the call": the pause is read through the gate's loader. An unreadable row answers `Unavailable`, which `map`
-gives as `OutcomeUnknown`. There the tag says less than the kernel knows, since nothing was sent. Under an open wait a
-`Paused` model call starts the read-and-plan state, as every error of such a call does.
+**The tag.** The relay's `map` answers `Paused` with `RunRefusal::Denied`, and `Paused` reaches it where no trace entry
+and no wait of the call stands. The tag keeps its sentence "The gate or the cap denied the call": the pause is read
+through the gate's loader. Behind a model turn's committed `input` the charged twin hands `map` the error
+`OutcomeUnknown`, which reads `RunRefusal::OutcomeUnknown`. In this state the pass's `turn.refused` reads
+`OutcomeUnknown` and no longer names the pause, and the stored state is what tells it from a call whose outcome a
+provider left unknown: the paused turn has an `input` entry and no `request` entry at its position, and a call that a
+provider received has its `request` entry. An unreadable row answers `Unavailable`, which `map` gives as
+`OutcomeUnknown`. There the tag says less than the kernel knows, since nothing was sent. Under an open wait a model call
+that the pause refused starts the read-and-plan state, as every error of such a call does.
+
+Three published sentences stop at a model turn's committed `input`:
+
+- PS-10 of the catalog that issue 239 names, `docs/properties/forced-model-path.md`: "Through the relay a call that the
+  pause refused reads `Refused(Denied)`, and the run goes on." Behind the `input` the call reads
+  `Refused(OutcomeUnknown)`, and the run goes on there too.
+- The last sentence of requirement R9 of issue 239: "The relay answers `Paused` with the tag `Denied`." Behind the
+  `input` the relay answers the pause with the tag `OutcomeUnknown`.
+- The Goal of issue 243: "Callers see three changes: the three verbs can answer `Paused`, and `Unavailable` for an
+  unreadable store row; through the relay a paused call reads `Refused(Denied)`; and each call makes one more get, of
+  the store's scope row, and its checked commit one more check." The second change stops there. The first and the third
+  hold.
 
 **The cost.** Each call makes one more get, of the store's row, and its checked commit carries one more check. A failed
 check costs a model verb one further get. `run_tool` reads the lease and the store's row again ahead of each new plan of

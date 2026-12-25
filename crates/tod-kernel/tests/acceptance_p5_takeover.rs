@@ -8648,25 +8648,29 @@ mod acceptance {
             assert_eq!(sent(), (1, 0), "the run's next call is served");
         }
 
-        #[test]
-        fn a_pause_behind_a_model_turn_s_input_reads_denied_and_the_input_stands() {
+        fn paused_behind_the_input(name: &str, resumed: bool) {
             let seed = tod_seed();
-            let name = "a_pause_behind_a_model_turn_s_input_reads_denied_and_the_input_stands";
             let [policy] = planned(&mut Stream::new(seed, name), [16]);
             let world = World::new();
             let (mut hand, task) = model_hand(&world, seed, &policy);
-            let mut pause = Some(world.rig.pause_hook());
+            let resume = resumed.then(|| peer_put(&world.rig, world.rig.store_scope(None)));
+            let mut moves = Some((world.rig.pause_hook(), resume));
             hand.store.record_commits(move |tx| {
                 let mut puts = tx.puts().iter().map(|put| put.record());
                 let input = TraceLabel::Input.kind();
                 if puts.any(|put| matches!(put, Record::TraceEntry(entry) if entry.kind == input)) {
-                    pause.take().expect("one input commit")();
+                    let (pause, resume) = moves.take().expect("one input commit");
+                    pause();
+                    if let Some(resume) = resume {
+                        resume();
+                    }
                 }
             });
             let tried = hand.store.commit_attempts().len();
             let refused = turn(hand.did(), RequestKind::ModelCall).refused;
-            assert_eq!(refused, Some(KernelError::Paused));
-            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            assert_eq!(refused, Some(KernelError::OutcomeUnknown));
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(1), unknown);
             let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
             assert_eq!(
                 hand.store.commit_attempts()[tried..],
@@ -8679,6 +8683,24 @@ mod acceptance {
             assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
             let stand_in = world.rig.ports.model_access();
             assert_eq!((stand_in.calls().len(), stand_in.forwards().len()), (0, 0));
+            let store = world.rig.row(&Key::Scope(ScopeId::STORE));
+            let paused =
+                matches!(store.record(), Record::Scope(scope) if scope.paused_at.is_some());
+            let moved = if resumed { (false, 2) } else { (true, 1) };
+            assert_eq!((paused, store.version()), moved, "the store's row");
+        }
+
+        #[test]
+        fn a_pause_behind_a_model_turn_s_input_reads_outcome_unknown_and_the_input_stands() {
+            let name =
+                "a_pause_behind_a_model_turn_s_input_reads_outcome_unknown_and_the_input_stands";
+            paused_behind_the_input(name, false);
+        }
+
+        #[test]
+        fn a_pause_and_its_resume_behind_a_model_turn_s_input_read_outcome_unknown() {
+            let name = "a_pause_and_its_resume_behind_a_model_turn_s_input_read_outcome_unknown";
+            paused_behind_the_input(name, true);
         }
 
         #[test]

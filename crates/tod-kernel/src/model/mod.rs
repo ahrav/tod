@@ -263,8 +263,8 @@ impl Kernel {
         self.turn(lease, run, policy, append, Some(limit), &mut told)
     }
 
-    /// `charged_model_call` returns `OutcomeUnknown` in place of `Contended` once the turn has committed its
-    /// input entry.
+    /// `charged_model_call` returns `OutcomeUnknown` in place of `Contended` or `Paused` once the turn has
+    /// committed its input entry.
     pub(crate) fn charged_model_call(
         &self,
         lease: &Lease,
@@ -275,7 +275,9 @@ impl Kernel {
     ) -> (Result<ModelOutcome, KernelError>, Cost) {
         let mut told = (NOTHING, false);
         let outcome = match self.turn(lease, run, policy, append, limit, &mut told) {
-            Err(KernelError::Contended) if told.1 => Err(KernelError::OutcomeUnknown),
+            Err(KernelError::Contended | KernelError::Paused) if told.1 => {
+                Err(KernelError::OutcomeUnknown)
+            }
             outcome => outcome,
         };
         (outcome, told.0)
