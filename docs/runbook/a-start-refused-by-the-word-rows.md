@@ -277,8 +277,8 @@ and target directory of its own:
 3. The first form with four scratch lines by which the in-memory runner refuses each submit while a named file stands.
    The binary's sha256 opens `b7781284`. Its rows: those of a refused submit alone.
 
-A bullet says where the receipt of a row names no tree. Every other row that neither these lists nor its own bullet puts
-on a built form, and that names no other commit, ran on `7ca134c7b9d6` itself.
+Every row that neither these lists nor its own bullet puts on a built form, and that names no other commit, ran on
+`7ca134c7b9d6` itself.
 
 - **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
   of 22 tries, and on a stopped root at status 0 in 10 of 10. The ends of `flock` at an absent name and at a file inside
@@ -325,8 +325,10 @@ on a built form, and that names no other commit, ran on `7ca134c7b9d6` itself.
   row ran on `7ca134c7b9d6` unchanged with the second build (`b5f71619`). `mkdir` refuses a mark that stands (measured).
   The look at the name judges no kind (`stores::stands`, `crates/tod/src/stores.rs`). In five rows a root of 2.1 GB laid
   by `cp` in its own order landed inside 227 to 241 ms, and no start of a restarting unit fell inside a laying: that is no
-  proof that none can, and the mark and the stop word stay the guard. The receipt of these five rows names no tree, and
-  neither does that of the first start behind a laid copy, which step 7 states.
+  proof that none can, and the mark and the stop word stay the guard. These five rows ran on `7ca134c7b9d6` itself with
+  the second build (`b5f71619`), the service as the measurement's own child under a unit of the user's manager: four at a
+  restart interval of 2 s, and one at 100 ms with the start limit off. The first start behind a laid copy, which step 7
+  states, was read in the same five rows, on that tree and by that build.
 - **A unit's restarts (steps 1 and 6).** With the word `serve`, under the user's manager and with no mark, a unit with a
   restart interval of 1.9 s or more never reached the default start limit and was started 0.7 to 4.3 s into a laying, in 13
   rows of 13, and with the limit turned off 0.3 s into it. A unit stopped by the manager's word stayed out, in 3 rows of 3.
