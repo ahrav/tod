@@ -1,14 +1,17 @@
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
 use tod_core::ports::record_store::Transaction;
 use tod_core::records::{ContentHash, CorrelationId, Cost, EvidenceRef, RunId, Task};
-use tod_core::trace::{Manifest, ManifestError, TraceError, TraceLabel, run_entry_id};
+use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, ProviderPolicy};
 
-use super::{ENDS, MAX_ANSWER_LEN, NOTHING, Turn};
+use super::{ENDS, MAX_ANSWER_LEN, NOTHING, Turn, malformed};
 use crate::trace::kind_only;
 use crate::{Kernel, KernelError};
 
 const PART_LEN: usize = 8_192;
+
+/// A body's manifest reserves 47 bytes of `MAX_MANIFEST_LEN` for its frame and allows 33 bytes for each blob part.
+const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
 type Classed = (ModelOutcome, Option<ModelFault>);
 
@@ -17,8 +20,10 @@ impl Kernel {
     /// recording `body`.
     ///
     /// An answer longer than `MAX_ANSWER_LEN` becomes `ModelOutcome::Faulted` with `ModelRecovery::Retry`, and the
-    /// charge equals the full hold. A committed `TraceLabel::Request` entry causes `model_call` to return
-    /// `KernelError::Contended` when it checks the same `task`, `run`, and `position`.
+    /// charge equals the full hold. `MAX_ANSWER_LEN` is 1,048,577 bytes.
+    ///
+    /// `provider_call` commits a `TraceLabel::Request` entry. `model_call` returns `KernelError::Contended` when its
+    /// selected position for the same `task` and `run` holds that `TraceLabel::Request` entry.
     ///
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
@@ -118,12 +123,10 @@ impl Kernel {
 impl Turn<'_> {
     fn record_body(&self, admission: &mut Transaction, body: &[u8]) -> Result<(), KernelError> {
         let kernel = self.kernel;
-        let malformed = |error| KernelError::Trace(TraceError::MalformedManifest(error));
         manifest_fits(body.len()).map_err(malformed)?;
         let mut parts = Vec::with_capacity(body.len().div_ceil(PART_LEN));
         for part in body.chunks(PART_LEN) {
-            let put = kernel.ports.blob_store.put(self.task.compartment, part);
-            put.map_err(|error| kind_only(TraceError::Port(error)))?;
+            self.put(part)?;
             parts.push(EvidenceRef::Blob(ContentHash::of(part)));
         }
         let hash = ContentHash::of(body);
@@ -142,10 +145,10 @@ impl Turn<'_> {
 }
 
 fn manifest_fits(len: usize) -> Result<(), ManifestError> {
-    let blank = ContentHash::of(b"");
-    let parts = vec![EvidenceRef::Blob(blank); len.div_ceil(PART_LEN)];
-    let sized = Manifest::new(parts, Vec::new(), len as u64, blank)?;
-    sized.to_bytes().map(drop)
+    if len.div_ceil(PART_LEN) > MOST_BODY_PARTS {
+        return Err(ManifestError::TooLong);
+    }
+    Ok(())
 }
 
 fn bounded(answer: ModelAnswer) -> Result<ModelAnswer, ModelError> {
@@ -158,9 +161,31 @@ fn bounded(answer: ModelAnswer) -> Result<ModelAnswer, ModelError> {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::trace::ManifestError;
+    use tod_core::records::{ContentHash, EvidenceRef};
+    use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
 
-    use super::manifest_fits;
+    use super::{MOST_BODY_PARTS, manifest_fits};
+
+    #[test]
+    fn the_most_body_parts_fill_the_manifest_bound_at_every_length() {
+        let encoded = |parts: usize, len: u64| {
+            let blank = ContentHash::of(b"");
+            let parts = vec![EvidenceRef::Blob(blank); parts];
+            let manifest = Manifest::new(parts, Vec::new(), len, blank).unwrap();
+            manifest.to_bytes().map(|bytes| bytes.len())
+        };
+        assert_eq!(MOST_BODY_PARTS, 31_773);
+        assert_eq!(
+            encoded(MOST_BODY_PARTS, u64::MAX),
+            Ok(MAX_MANIFEST_LEN - 20),
+            "the most parts at the widest length leave less than one part's 33 bytes"
+        );
+        assert_eq!(
+            encoded(MOST_BODY_PARTS + 1, 0),
+            Err(ManifestError::TooLong),
+            "one part more passes the bound at the narrowest length"
+        );
+    }
 
     #[test]
     fn a_body_of_the_most_parts_fits_the_manifest() {
