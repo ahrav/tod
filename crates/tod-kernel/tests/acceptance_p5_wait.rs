@@ -363,6 +363,7 @@ mod acceptance {
                 wrap: impl FnOnce(Arc<dyn ModelAccess>) -> Arc<dyn ModelAccess>,
             ) -> Self {
                 let mut draws = Stream::new(seed, "wait-budget");
+                let policy = policy(&mut draws);
                 let rig = Rig::new();
                 let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
                 scope.budget = Budget::capped_at(Cost::from_billionths(u64::MAX / 4));
@@ -407,7 +408,6 @@ mod acceptance {
                     let listed = locked(&queued).pop_front().unwrap_or_default();
                     Box::new(Listed(listed.into())) as Box<dyn ScriptedPeer>
                 }));
-                let policy = policy(&mut draws);
                 let limits = RunLimits::new(64, LONG, PageLimit::MAX);
                 let sources = vec![rig.source.clone()];
                 let worker = Worker::new(ports, runner.clone(), sources, limits).unwrap();
@@ -625,8 +625,7 @@ mod acceptance {
             }
 
             fn bytes(&mut self, low: u64, high: u64) -> Vec<u8> {
-                let len = self.draws.between(low, high);
-                (0..len).map(|_| self.draws.draw() as u8).collect()
+                drawn_bytes(&mut self.draws, low, high)
             }
 
             fn model_call(&mut self) -> RunRequest {
@@ -1580,11 +1579,19 @@ mod acceptance {
             world
         }
 
+        fn drawn_bytes(draws: &mut Stream, low: u64, high: u64) -> Vec<u8> {
+            let len = draws.between(low, high);
+            (0..len).map(|_| draws.draw() as u8).collect()
+        }
+
         #[test]
         fn a_provider_call_under_an_open_wait_and_no_budget_is_quoted_and_quiet() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "provider-zero-budget");
+            let call = RunRequest::ProviderCall(drawn_bytes(&mut draws, 100, 100));
             let quotes = Arc::new(AtomicUsize::new(0));
             let counted = quotes.clone();
-            let world = World::over(tod_seed(), cost(0), move |inner| {
+            let world = World::over(seed, cost(0), move |inner| {
                 Arc::new(Free {
                     inner,
                     quotes: counted,
@@ -1592,7 +1599,6 @@ mod acceptance {
             });
             let mut world = under_a_provider_policy(world, cost(0));
             let (store, named) = world.store(Route::Register);
-            let call = RunRequest::ProviderCall(world.bytes(100, 100));
             world.start(vec![store, call]);
             world.stored(Route::Register, named);
             world.quiet("a provider call under the zero budget");
@@ -1607,6 +1613,8 @@ mod acceptance {
 
         #[track_caller]
         fn failed_provider_call(
+            call: &RunRequest,
+            effect: &RunRequest,
             failure: Failure,
             (refusal, charge): (RunRefusal, u64),
             (budget, fits): (u64, bool),
@@ -1614,9 +1622,7 @@ mod acceptance {
             let what = format!("{failure:?} under {budget}");
             let mut world = under_a_provider_policy(World::new(tod_seed(), cost(0)), cost(budget));
             let (store, named) = world.store(Route::Register);
-            let call = RunRequest::ProviderCall(world.bytes(100, 100));
-            let effect = RunRequest::RequestEffect(world.effect("send"));
-            world.start(vec![store, call.clone(), effect, call]);
+            world.start(vec![store, call.clone(), effect.clone(), call.clone()]);
             world.stored(Route::Register, named);
             let model = world.rig.ports.model_access().clone();
             match failure {
@@ -1650,15 +1656,24 @@ mod acceptance {
 
         #[test]
         fn a_wait_budget_holds_the_quotes_and_the_charges_of_provider_calls() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "provider-wait-budget");
+            let calls: [RunRequest; 3] = std::array::from_fn(|_| {
+                RunRequest::ProviderCall(drawn_bytes(&mut draws, 100, 100))
+            });
+            let effect = RunRequest::RequestEffect(EffectRequest::new(
+                EffectKind::new("send").unwrap(),
+                tracker(),
+                drawn_bytes(&mut draws, 1, 16),
+            ));
+            let model_call = RunRequest::ModelCall(drawn_bytes(&mut draws, 1, 24));
             for (budget, served) in [(400_000, 1), (583_999, 1), (584_000, 2), (800_000, 2)] {
-                let world = World::new(tod_seed(), cost(0));
+                let world = World::new(seed, cost(0));
                 let mut world = under_a_provider_policy(world, cost(budget));
                 let (store, named) = world.store(Route::Register);
                 let mut requests = vec![store];
-                for _ in 0..=served {
-                    requests.push(RunRequest::ProviderCall(world.bytes(100, 100)));
-                }
-                requests.push(RunRequest::RequestEffect(world.effect("send")));
+                requests.extend_from_slice(&calls[..=served as usize]);
+                requests.push(effect.clone());
                 world.start(requests);
                 world.stored(Route::Register, named);
                 for call in 1..=served {
@@ -1673,20 +1688,22 @@ mod acceptance {
 
             let retry = RunRefusal::Recover(ModelRecovery::Retry);
             let server = Failure::Fault(ModelFault::Server);
-            failed_provider_call(server, (retry, 356_000), (711_999, false));
-            failed_provider_call(server, (retry, 356_000), (712_000, true));
+            let failed = |failure, outcome, budget| {
+                failed_provider_call(&calls[0], &effect, failure, outcome, budget);
+            };
+            failed(server, (retry, 356_000), (711_999, false));
+            failed(server, (retry, 356_000), (712_000, true));
             let invalid = Failure::Fault(ModelFault::Invalid);
-            failed_provider_call(invalid, (RunRefusal::Invalid, 0), (356_000, true));
+            failed(invalid, (RunRefusal::Invalid, 0), (356_000, true));
             let unwritten = (RunRefusal::Invalid, 228_000);
-            failed_provider_call(Failure::OutputPut, unwritten, (583_999, false));
-            failed_provider_call(Failure::OutputPut, unwritten, (584_000, true));
+            failed(Failure::OutputPut, unwritten, (583_999, false));
+            failed(Failure::OutputPut, unwritten, (584_000, true));
 
             let roomy = cost(u64::MAX);
             let mut world = under_a_provider_policy(World::new(tod_seed(), cost(0)), roomy);
             world.worker = world.worker.with_model(world.policy.clone(), cost(0));
             let (store, named) = world.store(Route::Register);
-            let call = world.model_call();
-            world.start(vec![store, call]);
+            world.start(vec![store, model_call]);
             world.stored(Route::Register, named);
             world.quiet("a model policy set behind a provider policy rules by its own zero budget");
         }

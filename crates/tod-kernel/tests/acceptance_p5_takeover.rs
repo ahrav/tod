@@ -8416,7 +8416,15 @@ mod acceptance {
             let seen = |hand: &Hand| {
                 let sent = (stand_in.calls().len(), stand_in.forwards().len());
                 let rows = snapshot(world.rig.observer());
-                (rows, hand.commits(), hand.puts(), hand.store.gets(), sent)
+                let blobs = (hand.puts(), hand.puts.gets(), hand.puts.withins());
+                let reads = (
+                    hand.store.gets(),
+                    hand.store.page_reads(),
+                    hand.store.due_read_indexes(),
+                    hand.store.lookups(),
+                    hand.store.wait_limits(),
+                );
+                (rows, hand.commits(), blobs, reads, sent)
             };
             let before = seen(hand);
             assert_eq!(turn(hand.did(), kind).refused, None);
@@ -8495,6 +8503,7 @@ mod acceptance {
             };
             let (mut first, second) = (hand(&bodies[0]), hand(&bodies[1]));
             first.start();
+            let first_run = one_entry(&world, task, TraceLabel::Checkpoint).run;
             let second = Arc::new(Mutex::new(second));
             let (rival, late) = (Mutex::new(Some(second.clone())), past_the_term(&world));
             let stand_in = world.rig.ports.model_access();
@@ -8511,6 +8520,7 @@ mod acceptance {
             let (_, _, token) = held(&world, task);
             assert_eq!(token, 2, "the second worker claimed inside the call");
             let output = one_entry(&world, task, TraceLabel::Output);
+            assert_eq!(output.run, first_run);
             assert_eq!(output.cost.billionths(), 228_000);
             settled(&world, 228_000);
 
