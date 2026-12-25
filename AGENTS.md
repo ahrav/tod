@@ -25,8 +25,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or
   walks the process's descriptors also counts what a sibling case opens or what a sibling's child inherits, so a
   run of that form is no verdict on such a case.
-- `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
-  descriptor check, whose feature no default build of `tod` holds
+- `cargo nextest run -p tod --features runner-child --test start`, the cases behind the feature `runner-child`, which
+  no default build of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer` and the wired
+  cases of a session
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`

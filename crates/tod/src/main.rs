@@ -9,6 +9,7 @@ use tod::forward::{self, Client};
 use tod::link;
 use tod::load;
 use tod::operator::{self, Exit};
+use tod::peer::{self, Ended, LinkProcess};
 use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
@@ -20,6 +21,10 @@ use tod_host_os::OsClock;
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
+}
+
+fn outside_unit() -> bool {
+    std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
 }
 
 fn main() -> ExitCode {
@@ -69,10 +74,21 @@ fn main() -> ExitCode {
         }
         Ok(Line::Link(words)) => {
             drop(out);
-            let value = std::env::var_os("TOD_SESSION_TEST_NO_UNIT");
-            let Err(unstarted) = link::run::run(words, value.is_some_and(|value| value == "1"));
+            let Err(unstarted) = link::run::run(words, outside_unit());
             let _ = writeln!(err, "{}", unstarted.line());
             Exit::Failed
+        }
+        Ok(Line::Peer(words)) => {
+            drop(out);
+            let image = drill::kill::image();
+            let ended = peer::host::run(outside_unit().then_some(LinkProcess { image, words }));
+            if let Some(line) = ended.line() {
+                let _ = writeln!(err, "{line}");
+            }
+            match ended {
+                Ended::Stepped => Exit::Ran,
+                Ended::NoStep | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+            }
         }
         Ok(Line::Version) => {
             let line = format!(

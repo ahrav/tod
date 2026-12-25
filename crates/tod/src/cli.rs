@@ -15,6 +15,7 @@ pub enum Line {
     Version,
     ReplaceSpool(PathBuf),
     Link(Link),
+    Peer(Vec<OsString>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +84,8 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -157,6 +160,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
     }
     if args.first().is_some_and(|word| word == "link") {
         return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
+    }
+    if args.first().is_some_and(|word| word == "peer") {
+        let words = &args[1..];
+        return link(words)
+            .map(|_| Line::Peer(words.to_vec()))
+            .ok_or(PEER_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -322,6 +331,24 @@ mod tests {
             assert_eq!(line(words.clone()), Err(LINK_USAGE), "{words:?}");
         }
         assert!(LINK_USAGE.starts_with("usage: tod link <session directory> "));
+    }
+
+    #[test]
+    fn the_word_peer_takes_the_words_of_link_and_keeps_them_as_given() {
+        use super::{Line, PEER_USAGE, line};
+
+        let good = ["s", "w", "A=1", "--", "/bin/p", "C=2", "--", "x"];
+        let words = |words: &[&str]| args(&[&["peer"], words].concat());
+        assert_eq!(line(words(&good)), Ok(Line::Peer(args(&good))));
+        for refused in [
+            &["s", "w", "A=1", "/bin/p"][..],
+            &["s", "w", "A=1", "--"],
+            &["s", "w", "--", "p"],
+            &["s", "w", "A", "--", "/bin/p"],
+        ] {
+            assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
+        }
+        assert!(PEER_USAGE.starts_with("usage: tod peer <session directory> "));
     }
 
     #[test]
