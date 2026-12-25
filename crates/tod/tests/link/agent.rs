@@ -35,6 +35,8 @@ pub struct Report {
     pub cwd: String,
     pub prompt: String,
     pub descriptors: BTreeMap<u32, String>,
+    pub parent: (u32, u64),
+    pub grandparent: (u32, u64),
 }
 
 pub fn pairs() -> [String; 2] {
@@ -75,6 +77,9 @@ pub fn play() {
     front.respond("initialize", json!({"protocolVersion": 1}));
     let session = front.respond("session/new", json!({"sessionId": "s1"}));
     let asked = front.request("session/prompt");
+    let (link, _) = process(std::process::id());
+    let (peer, link_started) = process(link);
+    let (_, peer_started) = process(peer);
     let report = Report {
         pid: std::process::id(),
         env: std::env::vars().collect(),
@@ -83,6 +88,8 @@ pub fn play() {
         cwd: text(&session["params"]["cwd"]),
         prompt: text(&asked["params"]["prompt"][0]["text"]),
         descriptors,
+        parent: (link, link_started),
+        grandparent: (peer, peer_started),
     };
     let report = serde_json::to_vec(&report).expect("the report encodes");
     fs::write(REPORT, report).expect("the report");
@@ -151,16 +158,28 @@ fn connected() -> TcpStream {
     TcpStream::connect(address).expect("the listener takes a connection")
 }
 
+/// `post` returns the answer's body as `escape_ascii` writes it.
 fn post(body: &str) -> String {
     let mut stream = connected();
     let head = "POST /messages HTTP/1.1\r\nhost: localhost\r\nx-api-key: none\r\n";
     let request = format!("{head}content-length: {}\r\n\r\n{body}", body.len());
     stream.write_all(request.as_bytes()).expect("the request");
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("the answer");
-    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer's head");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).expect("the answer");
+    let answer = answer.escape_ascii().to_string();
+    let head = answer.split_once(r"\r\n\r\n");
+    let (head, body) = head.expect("an answer's head");
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     body.to_owned()
+}
+
+/// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.
+fn process(pid: u32) -> (u32, u64) {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("a process");
+    let (_, fields) = stat.rsplit_once(')').expect("a command in parentheses");
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let field = |at: usize| fields[at].parse::<u64>().expect("a number");
+    (u32::try_from(field(1)).expect("a process id"), field(19))
 }
 
 fn descriptors() -> BTreeMap<u32, String> {

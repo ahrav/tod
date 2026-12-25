@@ -16,12 +16,18 @@ mod agent;
 mod peer;
 #[path = "start/peer_loop.rs"]
 mod peer_loop;
+#[path = "start/wired.rs"]
+mod wired;
+#[path = "../../tod-runner-child/tests/support/world.rs"]
+#[allow(dead_code, reason = "a session takes a part of the world alone")]
+mod world;
 
 const PART: &str = "part";
 
 #[test]
 fn part() {
     agent::play();
+    peer::play(wired::part);
 }
 
 const ROLE: &str = "TOD_START_ROLE";
