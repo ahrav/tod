@@ -93,7 +93,9 @@ other answer, do the act that step 2 gives for it.
 Each row is an outside measurement of 24 or 25 December 2026 on the default branch, at `7ca134c7b9d6` where the row names
 no other commit: one host, one file system (XFS), `flock` of util-linux 2.37.4. In a row with no overlay the service ran as
 the measurement's own child process over that commit's code, and `tod status` and the replacement word ran by that
-commit's built binary, whose sha256 opens `ef96edd4` at `7ca134c7b9d6`.
+commit's built binary. At `7ca134c7b9d6` its sha256 opens `ef96edd4` in the rows whose receipts name that sum, those of
+24 December and of the night of 25 December. *The second build* is a further build of `7ca134c7b9d6` in a clone of its
+own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
 
 - **The lines (step 2).** Five refusal lines were met once each: the held lease, the deliveries not acknowledged, the whole
   range left, the spool's held lock and the handle that stops the exchange. At the four that have an act, that act brought
@@ -124,8 +126,10 @@ commit's built binary, whose sha256 opens `ef96edd4` at `7ca134c7b9d6`.
   looks read no failed append.
 - **The end of a held read.** The reader was the host's own `sqlite3`. Ending it by TERM, and in a second row by KILL,
   gave the record store's log back inside the same second, and every answered key was handled, 12,000 of 12,000 in each
-  row. The receipt of these two rows names no build.
-- **The cost in space (step 1).** One row on `7ca134c7b9d6`, at rest behind a full drain: the word ended at status 0
-  inside 170 ms and left a new spool of 20,480 bytes. The old spool's file of 17.18 GB stood whole under the retired name,
-  and the volume's used bytes fell by 43 MB. A start behind the word read healthy and took posts at once, and 29,267 of
-  29,267 answered keys were handled.
+  row. Both rows ran on `7ca134c7b9d6` unchanged, with the service as the measurement's own child and the second build
+  (`b5f71619`).
+- **The cost in space (step 1).** One row on `7ca134c7b9d6` unchanged, with the service as the measurement's own child and
+  the word by the second build (`b5f71619`), at rest behind a full drain: the word ended at status 0 inside 170 ms and left
+  a new spool of 20,480 bytes. The old spool's file of 17.18 GB stood whole under the retired name, and the volume's used
+  bytes fell by 43 MB. A start behind the word read healthy and took posts at once, and 29,267 of 29,267 answered keys
+  were handled.

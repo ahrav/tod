@@ -44,15 +44,25 @@ Count from the last start that read healthy: a refused start is no run. A restor
 
 Behind a refused start no read of the health file gives that last healthy one, since each start writes the file anew
 (measured). The journal gives it. A start that comes up writes the line `tod serve: started on <address>` to standard
-output, behind its `healthy` in the health file (`STARTED` and `entry`, `crates/tod/src/serve.rs`), and a start refused
-by `rows` ends ahead of that line. This command prints the newest such line with its time; it is read in the code and
-not measured:
+output, behind its `healthy` in the health file (`STARTED` and `entry`, `crates/tod/src/serve.rs`). The line says that
+this start opened its listener. It does not say that the start went on to serve: a start on a record store with two zeroed
+pages wrote it and, 0.4 ms later, the refusal below, and the health file then read `unhealthy` with the reason `stores`
+(measured):
 
-    journalctl -r -o short-iso -n 1 -g '^tod serve: started on ' -u <unit>
+    tod serve: stores: <data>/records: read failed: corrupt error, code 11
 
-A start with no trust anchor writes the same line and reads `unhealthy` with the reason `gate`. Where a record of your own
-holds the last healthy start, count from that record. Otherwise, where the command prints no line, or you cannot say that
-this start had its trust anchor, the answer is "not sure".
+So a start counts as the last one that came up where its start line is followed by no refusal line of the same process.
+This command prints each start line with its time, the newest first (measured, on systemd 252):
+
+    journalctl -r -o short-iso -g 'tod serve: started on ' -u <unit>
+
+Read each start line, from the newest on, beside the line that the same process wrote next in the unit's journal, and
+take the first one that no refusal follows. A start with no trust anchor writes the same start line and reads `unhealthy`
+with the reason `gate`.
+
+Where a record of your own holds the last healthy start, count from that record. Otherwise the answer is "not sure" where
+the command prints no line, where a refusal line of the same process follows the newest start line and no earlier start
+line can be read as sound, or where you cannot say that the start had its trust anchor.
 
 - **No:** step 3, then steps 4, 5 and 7.
 - **Yes,** a newer file or an older one: step 3, then steps 6 and 7.
@@ -220,6 +230,12 @@ read it and the process id together, in this order:
 - **`MainPID=0`,** or the child that you started by hand has ended: the start was refused.
 - **Another `pid` than `MainPID`, or `starting`:** the start is under way. `starting` stands for the whole of a first
   open. Read both again.
+
+  Behind a copy of 2.1 GB that `cp` had laid inside a quarter of a second, the unit's own next start read `starting` 1.5 s
+  on, with the listener not yet answering. A stop word said in that state took 14.3 to 14.9 s and ended the process by
+  TERM, and the next start read healthy 26 ms on, with 2,010 of 2,010 keys handled (measured). So the first start behind
+  a laid copy can stand in `starting` far longer than a start on a root at rest: read both again, and say no stop word for
+  that reason alone. The time to healthy of such a start when it is left alone is not measured.
 - **`healthy`:** the service has started healthy.
 - **`unhealthy`:** the start was refused, or, with the reason `gate`, the service runs with no trust anchor
   (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`.
@@ -240,9 +256,12 @@ identify the path from this recovery's record, keep it.
 
 Each row is an outside measurement of 24 or 25 December 2026 on the default branch, at `7ca134c7b9d6` where the row names
 no other commit: one host, one file system (XFS), cuts that the measurement wrote into stopped roots, the host's
-`sqlite3` 3.40.0, `flock` of util-linux 2.37.4 and a record store of about 540 MB. No power cut was run. In a row with no
-overlay the service ran as the measurement's own child process over that commit's code, and `tod status` and the
-replacement word ran by that commit's built binary, whose sha256 opens `ef96edd4` at `7ca134c7b9d6`.
+`sqlite3` 3.40.0, `flock` of util-linux 2.37.4 and, outside the plays and the rows on a root of 2.1 GB, a record store of
+about 540 MB. No power cut was run. In a row with no overlay the service ran as the measurement's own child process over
+that commit's code, or in the plays as the unit's program that "The lines played" names. `tod status` and the replacement
+word ran by that commit's built binary. At `7ca134c7b9d6` its sha256 opens `ef96edd4` in the rows whose receipts name that
+sum, those of 24 December and of the night of 25 December. *The second build* is a further build of `7ca134c7b9d6` in a
+clone of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
 
 *With the word `serve`* marks a row with an overlay: it ran on that base with the production diff of ticket 223's open
 pull request laid by `git apply`. That diff holds the changes of the crates' `src` directories and `Cargo.toml` files at
@@ -258,7 +277,7 @@ and target directory of its own:
 3. The first form with four scratch lines by which the in-memory runner refuses each submit while a named file stands.
    The binary's sha256 opens `b7781284`. Its rows: those of a refused submit alone.
 
-A bullet says where the receipt of a row names no build. Every other row that neither these lists nor its own bullet puts
+A bullet says where the receipt of a row names no tree. Every other row that neither these lists nor its own bullet puts
 on a built form, and that names no other commit, ran on `7ca134c7b9d6` itself.
 
 - **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
@@ -302,9 +321,12 @@ on a built form, and that names no other commit, ran on `7ca134c7b9d6` itself.
   between the main files and the logs that step 6 names, ran on `7ca134c7b9d6` itself. The first built form repeated the
   put-back under the mark and the start between the main files and the logs, one row each, and read the same. The stated
   rows laid the mark as an empty file. One row more made it by `mkdir`, as step 6 words it: a start and `tod status` were
-  refused with the same two lines, no byte of the data directory changed, and behind `rmdir` the start read healthy. The
-  receipt of that row names no build. `mkdir` refuses a mark that stands (measured). The look at the name judges no kind
-  (`stores::stands`, `crates/tod/src/stores.rs`).
+  refused with the same two lines, no byte of the data directory changed, and behind `rmdir` the start read healthy. That
+  row ran on `7ca134c7b9d6` unchanged with the second build (`b5f71619`). `mkdir` refuses a mark that stands (measured).
+  The look at the name judges no kind (`stores::stands`, `crates/tod/src/stores.rs`). In five rows a root of 2.1 GB laid
+  by `cp` in its own order landed inside 227 to 241 ms, and no start of a restarting unit fell inside a laying: that is no
+  proof that none can, and the mark and the stop word stay the guard. The receipt of these five rows names no tree, and
+  neither does that of the first start behind a laid copy, which step 7 states.
 - **A unit's restarts (steps 1 and 6).** With the word `serve`, under the user's manager and with no mark, a unit with a
   restart interval of 1.9 s or more never reached the default start limit and was started 0.7 to 4.3 s into a laying, in 13
   rows of 13, and with the limit turned off 0.3 s into it. A unit stopped by the manager's word stayed out, in 3 rows of 3.
@@ -316,17 +338,33 @@ on a built form, and that names no other commit, ran on `7ca134c7b9d6` itself.
   empty spool files are refused by their lines. The other two are the ends that step 6 names; the root of the first lacked
   the ten keys answered ahead of the copy. The row of a full volume is a stand-in that writes a set count of bytes. The
   first built form repeated two of the five, the volume's and the spool's, and read the same.
+- **A damaged record store (steps 4 to 6).** On a record store with two zeroed pages the statement of step 4 passed with
+  `0|0|0`, the integrity check of step 5 told the damage at status 11, and the laying of step 6 brought a healthy start
+  with 25 of 25 keys handled. This is one row, on `7ca134c7b9d6` unchanged with the second build (`b5f71619`). A start on
+  that store wrote its start line and then its refusal, as step 2 says. Two refusal lines that step 5 does not list were
+  read in that row, `tod status: the status read failed` and the line of step 2 that ends with `corrupt error, code 11`;
+  both fall under "Any other line: stop".
 - **What the reads print (the state, steps 2 and 4).** The opening of a line under `journalctl -o cat` and in the plain
   form, the health file written anew by each start, and the first line of `sqlite3` at a terminal are measured as those
-  places state them. The receipt of these reads names no build.
-- **The lines played.** At `c8583683`, a head of these files, a script that says each act by its wording in this file and
-  in `the-replacement-word.md` played both procedures on a sound stopped root under a unit of the user's manager: 43 acts,
-  each good end as the lines state it, both to a healthy start, and all 25 answered keys were handled. The receipt names
-  the head of the lines and no build. Not played: a root refused by the word `rows` in fact, the bad ends of steps 4 and
-  5, the other rows of the word's table, a left-over `spool-next-<ms>`, and the commands of steps 2 to 7 in the wording
-  that they took behind that head.
+  places state them, in the plays' rows on `7ca134c7b9d6` unchanged, with the host's `sqlite3` 3.40.0.
+- **The lines played.** Twice a script that says each act by its wording in this file and in `the-replacement-word.md`
+  played both procedures under a unit of the user's manager, each time at a head of these files. At `c8583683` it played 43
+  acts on a sound stopped root, each good end as the lines state it, both procedures to a healthy start, and all 25
+  answered keys were handled. At `a5a55558` it played 54 acts: the same on a sound root, then on a record store with two
+  zeroed pages, then through step 6, step 7 and the second procedure. Each act that `a5a55558` had changed was played, and
+  all 25 answered keys were handled.
+
+  In every play the unit started the measurement's own test program, which runs the serve entry of the package's library
+  on the tree of `7ca134c7b9d6` unchanged, since the binary of that tree holds no word `serve`. `tod status` and
+  `tod replace-spool` ran from that tree's built binary, the second build (`b5f71619`). The receipt names the head of the
+  lines and that build.
+
+  Not played: a root refused by the word `rows` in fact, a start with no trust anchor, the bad ends of steps 4 and 5 but
+  for those of the damaged record store above, the other rows of the word's table, and a left-over `spool-next-<ms>`.
 
 **Not measured:** a pair made with the page count alone moved, which would show what sorts the statement's ends after a
-laying by hand; a volume that is full in fact; the command of step 2 that reads the journal for the last start; the end of
-step 4 at another program's open of the store, which is read in SQLite's documents; the ends at which steps 4 and 5 stop,
-which are read from what each command needs.
+laying by hand; a volume that is full in fact; a start refused by the word `rows` in fact, with the order of its lines;
+the command of step 2 on a unit whose service writes the start line itself; a start with no trust anchor; the time to
+healthy of the first start behind a laid copy when it is left alone, and whether a sync behind the copy shortens it; a
+copy laid from another volume; the end of step 4 at another program's open of the store, which is read in SQLite's
+documents; the ends at which steps 4 and 5 stop, which are read from what each command needs.
