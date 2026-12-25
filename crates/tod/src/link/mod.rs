@@ -1,12 +1,18 @@
 pub mod acp;
+mod frame;
+
+pub use frame::{
+    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, write_answer,
+    write_call, write_end,
+};
 
 /// How a turn ended: `Failed`, or one of the Agent Client Protocol's five stop reasons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEnd {
-    Failed,
-    EndTurn,
-    MaxTokens,
-    MaxTurnRequests,
-    Refusal,
-    Cancelled,
+    Failed = 0,
+    EndTurn = 1,
+    MaxTokens = 2,
+    MaxTurnRequests = 3,
+    Refusal = 4,
+    Cancelled = 5,
 }
