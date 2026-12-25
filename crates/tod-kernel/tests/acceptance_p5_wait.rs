@@ -1707,5 +1707,83 @@ mod acceptance {
             world.stored(Route::Register, named);
             world.quiet("a model policy set behind a provider policy rules by its own zero budget");
         }
+
+        #[test]
+        fn a_provider_fault_is_counted_by_its_charge_under_an_open_wait() {
+            let mut draws = Stream::new(tod_seed(), "provider-fault-charges");
+            let call = RunRequest::ProviderCall(drawn_bytes(&mut draws, 100, 100));
+            let effect = RunRequest::RequestEffect(EffectRequest::new(
+                EffectKind::new("send").unwrap(),
+                tracker(),
+                drawn_bytes(&mut draws, 1, 16),
+            ));
+            let failed = |class, outcome, budget| {
+                failed_provider_call(&call, &effect, Failure::Fault(class), outcome, budget);
+            };
+            let back_off = RunRefusal::Recover(ModelRecovery::BackOff);
+            let compact = RunRefusal::Recover(ModelRecovery::Compact);
+            for (class, refusal) in [
+                (ModelFault::Throttled, back_off),
+                (ModelFault::Overloaded, back_off),
+                (ModelFault::TooLong, compact),
+            ] {
+                failed(class, (refusal, 0), (356_000, true));
+            }
+            let retry = RunRefusal::Recover(ModelRecovery::Retry);
+            failed(ModelFault::Server, (retry, 356_000), (356_000, false));
+            failed(ModelFault::Unknown, (retry, 356_000), (356_000, false));
+            failed(ModelFault::Unknown, (retry, 356_000), (711_999, false));
+            failed(ModelFault::Unknown, (retry, 356_000), (712_000, true));
+        }
+
+        #[test]
+        fn a_wait_budget_counts_no_quiet_provider_call_and_none_ahead_of_the_wait() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "provider-uncounted-calls");
+            let wide = RunRequest::ProviderCall(drawn_bytes(&mut draws, 100, 100));
+            let narrow = RunRequest::ProviderCall(drawn_bytes(&mut draws, 10, 10));
+            let mut world = under_a_provider_policy(World::new(seed, cost(0)), cost(300_000));
+            let (store, named) = world.store(Route::Register);
+            world.start(vec![wide.clone(), store, wide, narrow.clone(), narrow]);
+            world.answered("a call ahead of the wait runs under no budget");
+            world.stored(Route::Register, named);
+            world.quiet("a quote of 356,000 passes the budget of 300,000");
+            world.answered("a quote of 266,000 fits the budget, which no earlier call reduced");
+            assert_eq!(world.settled(), 228_000 + 138_000);
+            world.quiet("a quote of 266,000 passes the rest of 162,000");
+            let forwards = world.rig.ports.model_access().forwards();
+            assert_eq!(forwards.len(), 2, "neither quiet call was sent");
+        }
+
+        #[test]
+        fn a_provider_policy_set_behind_another_replaces_it_and_its_budget() {
+            let seed = tod_seed();
+            let mut draws = Stream::new(seed, "provider-policy-replaced");
+            let call = RunRequest::ProviderCall(drawn_bytes(&mut draws, 100, 100));
+            let roomy = cost(u64::MAX);
+
+            let world = under_a_provider_policy(World::new(seed, cost(0)), roomy);
+            let mut world = under_a_provider_policy(world, cost(0));
+            let (store, named) = world.store(Route::Register);
+            world.start(vec![store, call.clone()]);
+            world.stored(Route::Register, named);
+            world.quiet("the later provider policy rules by its own zero budget");
+
+            let mut world = under_a_provider_policy(World::new(seed, cost(0)), cost(0));
+            let later = replacement(&world.policy);
+            let (model, rules) = (later.model.clone(), later.instructions.clone());
+            let policy = tod_core::verbs::ProviderPolicy::new(model, rules, 32);
+            world.worker = world.worker.with_provider(policy, roomy);
+            let (store, named) = world.store(Route::Register);
+            world.start(vec![store, call]);
+            world.stored(Route::Register, named);
+            let reply = world.passes("the later provider policy rules by its own roomy budget");
+            assert!(matches!(reply, RunReply::Model(_)), "{reply:?}");
+            let forwards = world.rig.ports.model_access().forwards();
+            let [sent] = &forwards[..] else {
+                panic!("one forward: {}", forwards.len());
+            };
+            assert_eq!((&sent.model, sent.max_output), (&later.model, 32));
+        }
     }
 }
