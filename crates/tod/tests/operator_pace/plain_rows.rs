@@ -1459,6 +1459,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "put-back" => put_back(label, kept),
             "judged" => judged(label, kept),
             "unit-mark" => unit_mark(label, kept),
+            "failed-laying" => failed_laying(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
@@ -2321,6 +2322,144 @@ fn unit_mark(label: &str, kept: Option<&Path>) {
          taken out: {}; rows of {} keys: {}",
         ends_read(&ends),
         unlinked.0,
+        fed.len(),
+        rows(root, &fed).line()
+    );
+    case.finish();
+    held.finish();
+}
+
+fn failed_laying(label: &str, kept: Option<&Path>) {
+    let way = std::env::var("TOD_PLAIN_FAIL").unwrap_or_else(|_| "source".to_owned());
+    let budget = knob("TOD_PLAIN_BUDGET_MIB", 400);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (tod, data) = (root.join("var/tod"), data(root));
+    let (process, came) = service_within(root, &side, None, &[], Duration::from_secs(900));
+    let keys = posts(&side, "failed-laying-a", 10, &mut fed);
+    let rest = rested(&side, Duration::from_secs(120));
+    let said = ended(process, support::SIGTERM);
+    let tag = now_ms();
+    let aside = tod.join(format!("data.aside-{tag}"));
+    let away = tod.join(format!("data.away-{tag}"));
+    let mark = tod.join("restoring");
+    let shown = |path: &Path| path.display().to_string();
+    let run =
+        |line: String| output_of(&format!("{line}; echo exit=$?")).replace(&shown(&tod), "<tod>");
+    let ahead = sums_of(&data);
+    let copied = run(format!(
+        "flock -n {0} cp -a --reflink=auto {0} {1}",
+        shown(&data),
+        shown(&aside)
+    ));
+    let copy = sums_of(&aside);
+    std::fs::write(&mark, "").expect("the mark is laid");
+    if way == "move" {
+        std::fs::write(&away, "").expect("a file stands at the name of the move");
+    }
+    let moved_away = run(format!("mv {} {}", shown(&data), shown(&away)));
+    let laying = match way.as_str() {
+        "source" => run(format!(
+            "cp -a --reflink=auto {}.gone {}",
+            shown(&aside),
+            shown(&data)
+        )),
+        "empty" => {
+            let pattern = std::env::var("TOD_PLAIN_EMPTY").unwrap_or_else(|_| "*-wal".to_owned());
+            run(format!(
+                "umask 077; mkdir {1} && cd {0} && find . -type f | sort | while IFS= read -r f; do \
+                 mkdir -p \"$(dirname {1}/\"$f\")\"; case \"$f\" in {pattern}) : > {1}/\"$f\" ;; *) dd \
+                 if=\"$f\" of={1}/\"$f\" bs=1M status=none ;; esac; done; echo \"the laying wrote \
+                 no byte of the files named {pattern}\" >&2; false",
+                shown(&aside),
+                shown(&data)
+            ))
+        }
+        "cut" => run(format!(
+            "umask 077; left=$(({budget} * 1048576)); mkdir {1} && cd {0} && find . -type f | sort | \
+             while IFS= read -r f; do mkdir -p \"$(dirname {1}/\"$f\")\"; size=$(stat -c %s \"$f\"); \
+             if [ \"$size\" -le \"$left\" ]; then dd if=\"$f\" of={1}/\"$f\" bs=1M status=none; \
+             left=$((left - size)); else head -c \"$left\" \"$f\" > {1}/\"$f\"; left=0; fi; done; \
+             echo 'the laying wrote its budget of bytes and no byte more' >&2; false",
+            shown(&aside),
+            shown(&data)
+        )),
+        _ => run(format!(
+            "cp -a --reflink=auto {} {}",
+            shown(&aside),
+            shown(&data)
+        )),
+    };
+    let stood = (stands_in(&tod), sums_of(&data));
+    let word_marked = binary(root, &["status"]);
+    let (process, start_marked) = tried(root, &side, Duration::from_secs(60));
+    assert!(process.is_none(), "a start beside the mark leaves");
+    let unchanged = moved(&stood.1, &sums_of(&data));
+    std::fs::remove_file(&mark).expect("the mark is taken away");
+    let word = binary(root, &["status"]);
+    let (process, start) = tried(root, &side, Duration::from_secs(60));
+    let health = health_text(root);
+    let served = process.map_or_else(
+        || "no process".to_owned(),
+        |process| {
+            let line = document_line(&side);
+            let keys = posts(&side, "failed-laying-b", 3, &mut fed);
+            let rest = rested(&side, Duration::from_secs(60));
+            let said = ended(process, support::SIGTERM);
+            format!("the document: {line}; three keys {keys:?}; at rest {rest:?}; {said}")
+        },
+    );
+    println!(
+        "{label}: failed-laying: {way}: the first life healthy {came} ms on; ten keys {keys:?}; at rest \
+         {rest:?}; {said}; the copy aside under the lease: {copied:?}, against the root: {}; the mark \
+         laid; the move away: {moved_away:?}; the laying: {laying:?}; var/tod then held {}; data then \
+         against the copy aside: {}; beside the mark the status word: {word_marked}; the start: \
+         {start_marked}; data behind both: {unchanged}; the mark taken away; the status word: {word}; \
+         the start: {start}; the health file's bytes {health:?}; {served}; data then against the copy \
+         aside: {}; var/tod holds {}; rows of the {} keys answered so far, read where data stands and \
+         a status word ends at status 0: {}",
+        moved(&ahead, &copy),
+        stood.0,
+        moved(&copy, &stood.1),
+        moved(&copy, &sums_of(&data)),
+        stands_in(&tod),
+        fed.len(),
+        if binary(root, &["status"]).starts_with("code=Some(0)") {
+            rows(root, &fed).line()
+        } else {
+            "not read".to_owned()
+        }
+    );
+    std::fs::write(&mark, "").expect("the mark is laid again");
+    let failed = tod.join(format!("data.failed-{tag}"));
+    let again = run(format!(
+        "if [ -e {0} ]; then mv {0} {1}; fi; cp -a --reflink=auto {2} {0}",
+        shown(&data),
+        shown(&failed),
+        shown(&aside)
+    ));
+    std::fs::remove_file(&mark).expect("the mark is taken away again");
+    let (process, start) = tried(root, &side, Duration::from_secs(120));
+    let ended_line = process.map_or_else(
+        || "no process to stop".to_owned(),
+        |process| {
+            let keys = posts(&side, "failed-laying-c", 5, &mut fed);
+            let rest = rested(&side, Duration::from_secs(120));
+            format!(
+                "five keys {keys:?}; at rest {rest:?}; {}",
+                ended(process, support::SIGTERM)
+            )
+        },
+    );
+    println!(
+        "{label}: failed-laying: {way}: the way back under the mark (what stands at data moved to a \
+         name of its own, the copy aside laid by reference): {again:?}; the start behind the removal: \
+         {start}; {ended_line}; the copy aside against its first read: {}; var/tod holds {}; rows of {} \
+         keys: {}",
+        moved(&copy, &sums_of(&aside)),
+        stands_in(&tod),
         fed.len(),
         rows(root, &fed).line()
     );
