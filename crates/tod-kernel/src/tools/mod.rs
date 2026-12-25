@@ -197,6 +197,9 @@ impl Kernel {
         })
     }
 
+    /// `serve_gone` returns `Ok(true)` when a report in `jobs` has presence `Gone`, `lease_held` succeeds, and every
+    /// `serve_call` succeeds, including when `is_clear` returns `false`.
+    ///
     /// When `serve_call` invokes `cancel`, `serve_gone` calls `is_clear`. `serve_gone` calls `cancel_call` if `is_clear`
     /// returns `true` and leaves the wait `Open` otherwise. See
     /// `docs/decisions/501-the-waking-pass-cancels-a-gone-call-only-where-the-worker-ha.md`.

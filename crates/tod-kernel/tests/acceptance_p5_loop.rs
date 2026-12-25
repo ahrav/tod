@@ -9823,18 +9823,18 @@ mod acceptance {
             #[test]
             fn a_waking_pass_leaves_a_gone_call_s_wait_open_for_its_answer_behind_one_chunk() {
                 use WaitState::{Completed, Open};
-                for is_due in [false, true] {
+                for past in [None, Some(0), Some(1)] {
                     let (mut fx, intake, job) = abandoned_call();
                     super::arrive(&fx, "answer", job);
-                    if is_due {
-                        fx.at(fx.rig.wait(job).deadline.as_millis() - START);
+                    if let Some(past) = past {
+                        fx.at(fx.rig.wait(job).deadline.as_millis() + past - START);
                     }
                     assert_eq!(fx.did(), PassKind::Claimed);
                     let read = waking_pass(&mut fx, &intake, job);
-                    let what = "at the wait's deadline";
-                    assert_eq!(read, (PassKind::Started, Open, 1), "{what}: {is_due}");
+                    let what = "ms past the wait's deadline";
+                    assert_eq!(read, (PassKind::Started, Open, 1), "{what}: {past:?}");
                     assert_eq!(answer(&fx), None, "the wake leaves the answer unread");
-                    assert_eq!(taken(&mut fx, [job], 1), [[Completed]], "{what}: {is_due}");
+                    assert_eq!(taken(&mut fx, [job], 1), [[Completed]], "{what}: {past:?}");
                 }
             }
 

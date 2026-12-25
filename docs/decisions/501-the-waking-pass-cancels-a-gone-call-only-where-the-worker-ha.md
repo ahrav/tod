@@ -9,7 +9,7 @@ So a result that stood unread in a source when the worker claimed the task was l
 stored the result against the cancelled wait, and the run could make the call again.
 
 An outside measurement of 24 December read that loss in runs with no fault, on the default branch at `e1aab2901b0c` with the
-kernel change of entry 492 laid on it.
+kernel change of entry 492 laid on it. The record that reached this entry gives neither its stores nor its count of runs.
 
 The *waking pass* is `Worker::prepare` in `crates/tod-kernel/src/worker/mod.rs`. A *gone call* is an open tool call whose job a
 probe reads `Gone`. Its cancel is *in question* where `serve_call` in `crates/tod-kernel/src/tools/mod.rs` calls its cancel
@@ -34,7 +34,9 @@ in `reached` at or past the position that `Intake::last` answers for it.
    task of a waking pass runs.
 5. *What ends the call then.* Three of the four ends are landed rules.
    - Its result, taken in by a later take-in, settles the wait `Completed`.
-   - With no result, the walk cancels it under its own hold once the run has parked.
+   - With no result, the walk cancels it under its own hold once the run has parked, outside the states that "The limits" names in
+     the bullets on the store's pause and on a failing ask. By a note that it took ahead of the wake, the walk can also cancel a
+     call whose result stands unread, as the bullet on a kept wait has it.
    - At its deadline the due walk times it out, as entry 480 has it, outside the two states named under "The limits", in the
      bullet on a failing ask.
    - A later wake cancels it where the worker is then clear. This end is the rule of this entry at a later pass.
@@ -65,26 +67,39 @@ The form weighed first kept a note at the wake, as the walk does at its first go
 
 - The service of kept waits serves a parked task alone, and it drops the note ahead of its serve. The task of a waking pass
   runs, so a note that the take reaches while the run is under way would leave with nothing done.
-- It moves the time of the cancel and changes no end of the call. Behind a park the walk meets the call and takes its own note.
+- Where the walk holds no note of the call from before the wake, a note kept at the wake moves the time of the cancel and changes
+  no end of the call: behind a park the walk meets the call and takes its own note. Where the walk holds one, it serves the call
+  by that note.
 - `Worker::wake` and `Worker::prepare` take `&self`. A note would change both landed signatures to `&mut self`.
 
 ## What the rule costs
 
 Each row of this section and the next is read from the code, and no figure stands behind it, unless the row says that it is
 measured. A measured row is an outside read of a scratch form of the rule on 24 December, on the default branch with the kernel
-change of entry 492.
+change of entry 492. It is no read of the code that this entry lands with. The record that reached this entry gives no stores, no
+host and no count of jobs or trials for these rows, so each shows what its own runs read and bounds nothing.
 
 - *The calls.* An ask calls `Intake::last` once for each source with an entry in `reached`. A failed call also reads the store's
   clock and stores its failure on the source's cursor where no newer check or failure stands there. No waking pass wrote that
   row before. `intake_health`, and the kernel's `status` through it, read the failure until the source's next good check, as
   limit (b) of entry 480 has it.
 - *Measured, on the default branch at `98e5ea07f21d` with that change laid on it:* with no result, the cancel moves from the
-  waking pass to the walk at 0.99 port calls more a job in the mean.
+  waking pass to the walk at 0.99 port calls more a job in the mean. The record does not say which ports or passes were counted.
+- *A held call's second reads.* `serve_gone` answers `true`, so `prepare` reads the task's jobs again, as before this entry. The
+  wait of a held call is still `Open`, so that read loads the call's note again and, where the note matches the wait, probes the
+  sandbox for the call once more. The run's checkpoint then reads the wait and the note again. A cancelled call was in neither
+  read. A held cancel makes none of the reads of `cancel_call` and no commit.
 - *A later cancel.* Where the wake holds the cancel and no result comes, the cancel moves to the walk, which serves a parked task
-  alone. The task makes one run more, up to its park. The walk's page comes up to one period on, and up to one idle period more
-  where the service's loop rests.
+  alone. The task makes one run more, up to its park. The walk reads one page of open waits a take-in. A walk under way that has
+  passed the call's wait first reads its remaining pages. The next walk starts once one period has passed since the clock reading
+  of the last of them, and it reaches the call in as many take-ins as it has pages up to it. Each take-in can come one idle
+  period later where the service's loop rests. This bounds the take-in whose page lists the call. The cancel comes there where
+  the worker is clear, and else at a later take-in. For such a call the walk reads the task, the note, the wait, the instances and
+  the stored completions, probes the sandbox and asks `last`. The walk listed no call that a wake had cancelled.
 - *Measured, through the service's entry:* the cancel came one period of the walk behind the wake. A result that arrived ahead of
-  that lap ended the wait `Completed`. The rows under a pause of the store showed no difference.
+  that lap ended the wait `Completed`. The rows under a pause of the store showed no difference. The record names no commit for
+  these rows. For those under a pause it says neither what they were compared with nor whether the pause stood ahead of the
+  claim. The limit "The store's pause" below is read from the code, for a task claimed ahead of the pause.
 
 ## The limits
 
@@ -97,9 +112,15 @@ change of entry 492.
 - *The store's pause.* The walk visits no call under it. So with no result, a call whose cancel a wake held and whose task parks
   under a pause stays `Open` until the resume or its deadline. The waking pass reads no pause, so before this entry its cancel
   came at once.
-- *A kept wait at its task's wake.* The waking pass reads and drops no note. Where the wake holds the cancel and the take reaches
-  the walk's note while the run is under way, the service of the kept waits drops the note with nothing done. The walk then
-  meets the call of the parked task as at a first sight.
+- *A kept wait at its task's wake.* The waking pass reads and drops no note, and its ask changes no position of a note. Where the
+  wake holds the cancel of a call that the walk has noted, two orders follow.
+  - The take reaches the note while the run is under way. The service of the kept waits drops the note with nothing done, and the
+    walk then meets the call of the parked task as at a first sight.
+  - The run parks first. The note still holds the positions of its first sight. A source that the note lacks can join it, and a
+    position that it holds stays. Once the take reaches the note, the service of the kept waits can cancel the wait ahead of its
+    deadline, where no instance of its limit stands and no stored or deferred completion answers it. A result at or below a noted
+    position is still waited for. A result appended behind the first sight can lose its wait here, also where it stood unread
+    when the waking pass asked. Entry 492 states that limit for the walk, and this entry leaves the note as it is.
 - *A source that does not read, a failing ask, and a take that ends ahead of its commit pass after pass* each hold the cancel
   wake after wake, as each holds the walk's (entry 492). The due walk times the call out behind the first. It holds the call in
   the other two, by limits (b) and (d) of entry 480: there nothing ends a call with no result, ahead of its deadline or behind
@@ -145,8 +166,9 @@ waking pass cancels only where the worker is clear when the cancel is in questio
   same take-in deferred." Now it is held in the waking pass behind the worker's unread deliveries as well.
 - Line 315: "A result that the intake has not stored yet, as one that stands in the source behind a backlog, does not hold it:
   its wait is cancelled, the result then ends `Handled` with no row changed, and the run makes the call a second time." Now a
-  result that stands in a source of the worker when the waking pass asks holds the cancel, and the take-in that reaches it
-  settles the wait `Completed`. One appended behind the ask can still lose its wait.
+  result that stands in a source of the worker when the waking pass asks holds that pass's cancel. The take-in that reaches the
+  result settles the wait `Completed` where the wait is still `Open`. The walk can cancel it first by an older note, as the limit
+  on a kept wait has it. A result appended behind the ask can still lose its wait.
 - Line 317: "This needs the call's instance to be lost while the result is still under way to the store." Now the waking pass
   needs more: the result was appended behind the ask, or it stands in a source that this worker does not read.
 - Line 318: "The same holds for a result that another worker stores from the rule's search's first read to its cancel's
@@ -156,7 +178,8 @@ waking pass cancels only where the worker is clear when the cancel is in questio
   waits a take-in, and stores the task `Pending`; the task's other open calls, and the calls of each task that was running,
   are cancelled at its next wake." Now that wake cancels them where the worker is clear, and else leaves their waits `Open`.
 - Line 323: "The run reads the cancel; what it loses is the work of the job that was running." Now a run that begins behind a
-  held cancel reads the wait `Open` and the job `Gone`, and a result that stood unread is not lost.
+  held cancel reads the wait `Open` and the job `Gone`, and that wake cancels no wait whose result stood unread in a source of the
+  worker when it asked.
 - Line 324, its second sentence: "A worker whose adapters are another backend, as a second process over the workspace's
   in-memory adapters is, reads every other worker's parked call as gone with no instance and cancels its wait, one call a
   parked task in each of its walks, the first starting at its first take-in; in its waking pass it does the same for a task
@@ -180,9 +203,9 @@ ends no wake: the run begins.
 - Line 72: "A pass with no due sight makes the port calls it made before, in their order, with one exception: a walk that
   reaches the cancel of a parked call reads the store's clock once more for each attempt of that cancel that reaches the
   deadline's check." Now a waking pass with a cancel in question also calls `last` once for each source with an entry in
-  `reached`, for each such call.
-- Line 173, its second sentence: "A waking pass of the task still cancels such a wait, with its answer unread." Now a waking pass
-  leaves the wait `Open` while an answer stands unread in a source of the worker.
+  `reached`, for each such call. Where it holds the cancel it also makes the second reads named under "What the rule costs".
+- Line 173: "A waking pass of the task still cancels such a wait, with its answer unread." Now a waking pass leaves the wait
+  `Open` while an answer stands unread in a source of the worker.
 - Line 279: "A waking pass still cancels it." Now it does so only where the worker is clear.
 
 **Of `492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.**
@@ -208,8 +231,8 @@ repeat is a delivery of a handled key.
 
 - W1, `a_waking_pass_leaves_a_gone_call_s_wait_open_for_its_answer_behind_one_chunk`: the result behind one chunk of repeats. The
   wake reads `Started` and the wait `Open`, with one call of `last` and the result unread. Behind one take-in the wait reads
-  `Completed`. The second leg starts the seeking pass at the wait's deadline and reads the same. Before this entry the wake
-  reads `Cancelled`.
+  `Completed`. The second leg starts the seeking pass at the wait's deadline and the third 1 ms past it, and both read the same.
+  Before this entry the wake reads `Cancelled`.
 - W2, `a_failed_last_at_the_wake_holds_the_cancel_and_is_told_by_the_source_s_health`: nothing stands unread, and the wake's one
   call of `last` fails. The wake reads `Started` and the wait `Open`, the armed failure is used up, and the source reads
   `Unreadable`.
