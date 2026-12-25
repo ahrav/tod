@@ -3275,10 +3275,12 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
     let (process, came) = service(root, &side, None, &[]);
     let keys = posts(&side, "unit-laying-a", 10, &mut fed);
     let fill = knob("TOD_PLAIN_LAY_FILL", 0);
-    let (filled, answers, slowest) = told_posts(&side, "unit-laying-fill", fill, 1_048_300, 5);
+    let fill_body = usize::try_from(knob("TOD_PLAIN_LAY_FILL_BODY", 1_048_300));
+    let fill_body = fill_body.expect("a body length");
+    let (filled, answers, slowest) = told_posts(&side, "unit-laying-fill", fill, fill_body, 5);
     fed.extend(filled);
     println!(
-        "{label}: unit-laying: a fill of {fill} posts of 1,048,300 bytes: {answers:?}, slowest {slowest} ms"
+        "{label}: unit-laying: a fill of {fill} posts of {fill_body} bytes: {answers:?}, slowest {slowest} ms"
     );
     let rest = rested(&side, Duration::from_secs(knob("TOD_PLAIN_REST_S", 120)));
     let said = ended(process, KILL);
@@ -3511,22 +3513,51 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
     };
     let mut worked = Vec::new();
     let work = knob("TOD_PLAIN_LAY_WORK", 0);
+    let each = knob("TOD_PLAIN_LAY_WORK_EACH", 30);
+    let work_body = usize::try_from(knob("TOD_PLAIN_LAY_WORK_BODY", 1_048_300));
+    let work_body = work_body.expect("a body length");
+    let shared = || {
+        let main = shown(&data.join("records/store.db"));
+        output_of(&format!(
+            "stat -c 'main file %s bytes' {main}; filefrag -v {main} | awk -F: '/shared/ {{ blocks += $4 }} \
+             END {{ print blocks + 0, \"shared blocks\" }}'; filefrag -v {main} | tail -1"
+        ))
+        .replace('\n', ", ")
+    };
     if serves && work > 0 {
+        worked.push(format!(
+            "the record store ahead of the work, with its shared blocks of 4,096 bytes: {}",
+            shared()
+        ));
         for nth in 0..work {
             let from = Instant::now();
             let prefix = format!("unit-laying-work-{nth}");
-            let (taken, answers, slowest) = told_posts(&side, &prefix, 30, 1_048_300, 5);
+            let (taken, answers, slowest) = told_posts(&side, &prefix, each, work_body, 5);
             let took = from.elapsed().as_millis();
             fed.extend(taken);
+            let whole = side.call(&get("/v1/health")).map_or_else(
+                |error| error,
+                |(_, body)| String::from_utf8_lossy(&body).into_owned(),
+            );
+            let sizes = output_of(&format!(
+                "stat -c '%n %s' {0}/records/store.db-wal {0}/blobs/*.db-wal {0}/spool/* | sed -e 's#.*/##' | tr '\\n' ' '",
+                shown(&data)
+            ));
             worked.push(format!(
-                "chunk {nth}: {answers:?} inside {took} ms, slowest {slowest} ms; the document then: {}",
+                "chunk {nth}: {answers:?} inside {took} ms, slowest {slowest} ms; the document then: {}; \
+                 whole: {whole}; the logs and the spool's files then: {sizes}",
                 document_line(&side)
             ));
         }
         let rest = rested(&side, Duration::from_secs(120));
         worked.push(format!("at rest {rest:?}"));
+        worked.push(format!(
+            "the record store behind the rest, with its shared blocks of 4,096 bytes: {}",
+            shared()
+        ));
     }
-    let beside = format!("{beside}; chunks of 30 posts of 1,048,300 bytes behind it: {worked:?}");
+    let beside =
+        format!("{beside}; chunks of {each} posts of {work_body} bytes behind it: {worked:?}");
     let took = unit.stop();
     std::thread::sleep(Duration::from_millis(500));
     let journal = manager_said(&unit, at);
