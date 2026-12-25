@@ -25,7 +25,9 @@ of the wake context and finishes. The hosting starts the link and waits for its 
 | 13 | `Finishing` | the first `Refused(Busy)` | sends the same step again | `Finishing` |
 
 **Every other event closes its state.** Ahead of the link's start the peer exits. In `Serving`, `InCall` and
-`EndTaken` it ends the link, plain, and exits. In `Finishing` it exits with no repeat. No step is sent in any of them.
+`EndTaken` it ends the link, plain, and exits. In `Finishing` it exits with no repeat. No closing sends a step. Behind
+a `CommitStep` that was sent, the input's end, a wire fault and `OutcomeUnknown` leave the step unknown to the peer, so
+`Ended::NoStep` says that the peer read no `Stepped` and does not say that no step stands.
 
 **The endings are one chain in one order.** Behind an end frame: the frame is read whole, the link's input is closed,
 one read of its output returns no byte, the link is reaped, the document is checked, `CommitStep` is written, `Stepped`

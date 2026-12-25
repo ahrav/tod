@@ -1,5 +1,8 @@
+#![cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -81,6 +84,9 @@ fn names(dir: &Path) -> Vec<OsString> {
 #[test]
 fn a_launch_makes_two_private_directories_and_returns_the_peers_words_alone() {
     let roots = Roots::new("session-launch");
+    let root = fs::symlink_metadata(&roots.settings.sessions).expect("the root stands");
+    let wide = root.permissions().mode() & 0o077;
+    assert_ne!(wide, 0, "the mask leaves a bit for the launch to narrow");
     let prompt = "é".repeat(PROMPT_MAX / 2);
     assert_eq!(prompt.len(), PROMPT_MAX);
     for task in [task(1), task(2)] {
@@ -140,20 +146,55 @@ fn a_symbolic_link_at_the_tasks_path_is_removed_and_its_target_keeps_its_files()
 }
 
 #[test]
+fn a_file_at_the_tasks_path_fails_the_launch_and_no_working_place_is_made() {
+    let roots = Roots::new("session-file");
+    let (session, _) = roots.paths(task(1));
+    fs::write(&session, "old").expect("a file at the session's path");
+    let failed = launch(&roots.settings, task(1), b"p");
+    let expected = Unlaunched::Directory(ErrorKind::NotADirectory);
+    assert_eq!(failed, Err(expected));
+    let kept = fs::read_to_string(&session).expect("the file stands");
+    assert_eq!(kept, "old");
+    let made = names(&roots.settings.working);
+    assert!(made.is_empty(), "no working place: {made:?}");
+    roots.finish();
+}
+
+#[test]
 fn a_refused_launch_changes_nothing() {
     let long = vec![b'p'; PROMPT_MAX + 1];
     let mut roots = Roots::new("session-refused");
-    let root = roots.settings.working.clone();
-    let raw = root.join(OsStr::from_bytes(b"w\xff"));
+    let good = roots.settings.clone();
+    let raw = good.working.join(OsStr::from_bytes(b"w\xff"));
     fs::create_dir(&raw).expect("a root that is no UTF-8");
+    let working = |working| Settings {
+        working,
+        ..good.clone()
+    };
+    let program = |words: &[&str]| Settings {
+        program: words.iter().copied().map(String::from).collect(),
+        ..good.clone()
+    };
+    let pair = |name: &str| Settings {
+        pairs: vec![(name.into(), "1".into())],
+        ..good.clone()
+    };
     let rows = [
-        (&long[..], root.clone(), Unlaunched::Prompt),
-        (b"p\xff", root.clone(), Unlaunched::Prompt),
-        (b"p", raw, Unlaunched::WorkingRoot),
-        (b"p", relative(&root), Unlaunched::WorkingRoot),
+        (&long[..], good.clone(), Unlaunched::Prompt),
+        (b"p\xff", good.clone(), Unlaunched::Prompt),
+        (b"p", working(raw), Unlaunched::WorkingRoot),
+        (
+            b"p",
+            working(relative(&good.working)),
+            Unlaunched::WorkingRoot,
+        ),
+        (b"p", program(&[]), Unlaunched::Words),
+        (b"p", program(&["agent"]), Unlaunched::Words),
+        (b"p", pair(""), Unlaunched::Words),
+        (b"p", pair("A=B"), Unlaunched::Words),
     ];
-    for (draw, (prompt, working, refusal)) in (1..).zip(rows) {
-        roots.settings.working = working;
+    for (draw, (prompt, settings, refusal)) in (1..).zip(rows) {
+        roots.settings = settings;
         let files = roots.stood(task(draw));
         let refused = launch(&roots.settings, task(draw), prompt);
         assert_eq!(refused, Err(refusal), "row {draw}");

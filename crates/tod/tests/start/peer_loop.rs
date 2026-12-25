@@ -67,6 +67,7 @@ impl Sessions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     Sent(RunRequest),
+    Context,
     Started,
     Wrote(Vec<u8>),
     Ended,
@@ -97,7 +98,11 @@ impl HostSide for ScriptedHost {
     }
 
     fn reply(&mut self) -> io::Result<Option<RunReply>> {
-        Ok(self.replies.pop_front())
+        let reply = self.replies.pop_front();
+        if matches!(reply, Some(RunReply::WakeContext(_))) {
+            self.log.push(Entry::Context);
+        }
+        Ok(reply)
     }
 }
 
@@ -237,7 +242,11 @@ fn stepped() -> Entry {
 }
 
 fn hosted(rest: &[Entry]) -> Vec<Entry> {
-    let opened = [Entry::Sent(RunRequest::WakeContext), Entry::Started];
+    let opened = [
+        Entry::Sent(RunRequest::WakeContext),
+        Entry::Context,
+        Entry::Started,
+    ];
     [&opened[..], rest].concat()
 }
 
@@ -278,6 +287,15 @@ fn a_busy_call_is_asked_once_more_and_every_other_refusal_ends_the_session() {
         asked(next),
         Entry::Ended,
     ];
+    let each = [
+        asked(first),
+        asked(first),
+        answered(b"answer"),
+        asked(next),
+        asked(next),
+        answered(b"next"),
+        Entry::Ended,
+    ];
     let recover = |recovery| refused(RunRefusal::Recover(recovery));
     let once = [asked(first), Entry::Ended];
     for (replies, frames, expected) in [
@@ -285,6 +303,11 @@ fn a_busy_call_is_asked_once_more_and_every_other_refusal_ends_the_session() {
             vec![busy.clone(), model(b"answer")],
             &waiting,
             &repeated[..],
+        ),
+        (
+            vec![busy.clone(), model(b"answer"), busy.clone(), model(b"next")],
+            &waiting,
+            &each,
         ),
         (
             vec![busy.clone(), busy],
@@ -335,10 +358,12 @@ fn a_refused_context_starts_no_link_and_a_busy_step_is_asked_once_more() {
 fn a_frame_out_of_its_bound_and_bytes_behind_the_end_frame_end_the_session() {
     let over = u32::try_from(BODY_MAX + 1).expect("a length of 32 bits");
     let header = [&call(b"x")[..1], &over.to_le_bytes()].concat();
+    let full = call(&vec![b'g'; BODY_MAX]);
     for (name, frames) in [
-        ("a length over the bound", [header, call(b"good")]),
+        ("a length over the bound", [header.clone(), call(b"good")]),
+        ("the same and a full pipe", [header, full]),
         ("one byte", [end(TurnEnd::EndTurn), vec![0]]),
-        ("a full pipe", [end(TurnEnd::EndTurn), vec![0; 70_000]]),
+        ("a full pipe", [end(TurnEnd::EndTurn), vec![0; BODY_MAX]]),
     ] {
         let found = played(&[context()], &frames, Behind::OutputHeld);
         assert_eq!(found, (Ended::NoStep, hosted(&[Entry::Ended])), "{name}");
@@ -355,8 +380,23 @@ fn an_answer_to_a_link_that_left_changes_nothing_and_its_end_frame_decides() {
 }
 
 #[test]
+fn a_body_and_an_answer_at_the_links_bound_cross_the_runners_wire_and_one_byte_more_does_not() {
+    let bound = vec![b'x'; BODY_MAX];
+    let request = RunRequest::ProviderCall(bound.clone());
+    let frame = wire::request_frame(&request).expect("a call at the bound");
+    assert!(wire::read_request(&mut &frame[..]) == Ok(Some(request)));
+    let frame = wire::reply_frame(&model(&bound)).expect("an answer at the bound");
+    assert!(wire::read_reply(&mut &frame[..]) == Ok(Some(model(&bound))));
+    let over = [&bound[..], b"x"].concat();
+    let request = wire::request_frame(&RunRequest::ProviderCall(over.clone()));
+    assert_eq!(request, Err(wire::Fault::Encode));
+    let reply = wire::reply_frame(&model(&over));
+    assert_eq!(reply, Err(wire::Fault::Encode));
+}
+
+#[test]
 fn the_built_peer_hosts_nothing_where_the_test_variable_does_not_hold_1() {
-    for value in [None, Some("")] {
+    for value in [None, Some(""), Some("01"), Some("10"), Some("true")] {
         guarded("the built peer", move || {
             let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
             let sessions = Sessions::new("peer-refused", &acts);

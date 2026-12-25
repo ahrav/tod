@@ -86,10 +86,13 @@ pub fn run<H: Hosting>(mut host: impl HostSide, hosting: Option<H>) -> Ended {
             State::InCall(session, call) => session
                 .answer(&mut host, call)
                 .unwrap_or_else(Course::refused),
-            State::EndTaken(session, end, document) => match session.end_behind_frame() {
-                Ok(()) => course.judge(&mut host, end, &document),
-                Err(_) => State::Exit(Ended::NoStep),
-            },
+            State::EndTaken(session, end, document) => {
+                if session.end_behind_frame() {
+                    course.judge(&mut host, end, &document)
+                } else {
+                    State::Exit(Ended::NoStep)
+                }
+            }
             State::Finishing(step) => Course::settle(&mut host, step),
             State::Exit(ended) => return ended,
         };
@@ -132,7 +135,7 @@ impl<H: Hosting> Session<H> {
                 Ok(self.call(host, call.again()))
             }
             Ok(Some(RunReply::Refused(refusal))) => {
-                let _ = self.end();
+                self.end();
                 Err(refusal)
             }
             _ => Ok(self.close()),
@@ -140,26 +143,23 @@ impl<H: Hosting> Session<H> {
     }
 
     fn close(self) -> State<H> {
-        let _ = self.end();
+        self.end();
         State::Exit(Ended::NoStep)
     }
 
-    fn end(self) -> io::Result<()> {
+    fn end(self) {
         drop(self.input);
         // Closing the output pipe's last reader unblocks a pending write before `H::end` waits for the child.
         drop(self.output);
-        H::end(self.child)
+        let _ = H::end(self.child);
     }
 
-    fn end_behind_frame(mut self) -> io::Result<()> {
+    fn end_behind_frame(mut self) -> bool {
         drop(self.input);
         let rest = self.output.read_exact(&mut [0]);
         drop(self.output);
-        H::end(self.child)?;
-        match rest {
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
-            _ => Err(ErrorKind::InvalidData.into()),
-        }
+        H::end(self.child).is_ok()
+            && rest.is_err_and(|error| error.kind() == ErrorKind::UnexpectedEof)
     }
 }
 

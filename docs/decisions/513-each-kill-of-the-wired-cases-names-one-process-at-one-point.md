@@ -6,6 +6,10 @@ finishes the task (KTD23 of #509). The peer and the link hold no store handle, s
 `5-the-kill-is-a-crash-at-a-commit-boundary.md` is not the tool here. The case's own process holds the worker and the
 in-memory stores, so both outlive each kill.
 
+KTD23 says of this method: "It is a test method and owes no decision file: it stands in the module doc of the wired
+cases' file and in T2's description." The comment check refused three wordings of that doc, so this file takes its
+place.
+
 | Kill | Who receives it | The point of the exchange | Who sends it |
 |---|---|---|---|
 | inside a call, the peer | `tod peer`, the parent of the program's parent | the second sent call: its hold and its `request` entry are committed, its `output` entry and its settle follow | the hook of the model stand-in, on the worker's thread |
@@ -30,5 +34,8 @@ of the costs of the task's trace entries, which equals the scope's settled spend
 that the hook sent one signal.
 
 **What no case reads.** The refusal of a reused process id. That the link ended the program behind the peer's kill,
-which a case of `crates/tod/tests/link.rs` holds. A case that hangs until its guard can leave the processes of its
-session behind; no case bounds that by a clock.
+which a case of `crates/tod/tests/link.rs` holds.
+
+**What a red case leaves.** Each case drives the worker on its own thread, and the landed drive fails the case where 20 s
+pass with no progress. That panic unwinds through the worker, whose drop stops the run, so the peer ends with the case
+and the link and the program end behind it.

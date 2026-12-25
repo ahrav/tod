@@ -25,9 +25,15 @@ of `host.rs`.
 `runner-child`, and the cases of `crates/tod/tests/features.rs` hold it unchanged. No command of any build calls
 `descriptors::child_runner` or builds a `ChildRunner`: `tod peer` is a runner's child and starts none.
 
+**Who judges the test variable for the link.** The real hosting, `LinkProcess`, hands the link the variable at `1` with
+no read of its own, so the link admits every session that it starts. The caller that builds a `LinkProcess` owes the
+read. `main` is that caller in the binary, and builds one only where `in_test` holds.
+
 **The cases stand in the target `start`.** It stays the one test target whose required features reach the runner. Its
 table gains the binary's four features, since its cases run the built binary. The gate's command keeps its words, and
-the guide's sentence on it changes.
+the guide's sentence on it changes. The gate's two nextest commands for the package `tod` build that binary with two
+feature sets at one path, so they run one after the other in one target directory, never at one time. Beside a run of
+the other command, a case of `start` can meet the build with no runner.
 
 - Old: "`cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
   descriptor check, whose feature no default build of `tod` holds"

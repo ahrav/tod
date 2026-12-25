@@ -17,7 +17,7 @@ use tod_runner_child::Launch;
 use crate::PART;
 use crate::agent::{self, Act, Report};
 use crate::peer::identity::Identity;
-use crate::peer::{self, GRACE, Part, guarded};
+use crate::peer::{self, GRACE, Part};
 use crate::peer_loop::{NO_FIFO, QUIET, Sessions, VARIABLE};
 use crate::world::{Wired, World};
 
@@ -195,66 +195,58 @@ pub fn part(_: &str, _: u64) -> Part {
 
 #[test]
 fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
-    guarded("the session", || {
-        let held = tod::descriptors::inherited().expect("the descriptor table");
-        let mut case = Case::new("wired-done", launch);
-        assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
-        case.assert_records(1, &BODIES);
-        let world = &case.wired.world;
-        let worker = WorkerId::mint(Timestamp::from_millis(1), 1).expect("an id");
-        let kernel = Kernel::new(world.host_ports(), worker);
-        let of = |label: TraceLabel| {
-            case.entries()
-                .filter(move |entry| entry.kind == label.kind())
-        };
-        let mut bodies: Vec<Vec<u8>> = of(TraceLabel::Request)
-            .map(|entry| kernel.rebuild_prompt(entry.id).expect("a stored body"))
-            .map(|body| body.bytes().to_vec())
-            .collect();
-        bodies.sort_by_key(Vec::len);
-        assert_eq!(bodies, BODIES.map(|body| body.as_bytes().to_vec()));
-        assert_eq!(of(TraceLabel::Output).count(), BODIES.len());
-        let spend = case.spend();
-        assert_eq!(spend.settled, Cost::from_billionths(case.costs));
-        assert_eq!(spend.holds, [], "no hold stands");
-        let report = agent::read_report(&place(&case.sessions, case.task));
-        agent::judge_descriptors(&report, &held, Path::new(NO_FIFO));
-        case.finish();
-    });
+    let held = tod::descriptors::inherited().expect("the descriptor table");
+    let mut case = Case::new("wired-done", launch);
+    assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
+    case.assert_records(1, &BODIES);
+    let world = &case.wired.world;
+    let worker = WorkerId::mint(Timestamp::from_millis(1), 1).expect("an id");
+    let kernel = Kernel::new(world.host_ports(), worker);
+    let of = |label: TraceLabel| {
+        case.entries()
+            .filter(move |entry| entry.kind == label.kind())
+    };
+    let mut bodies: Vec<Vec<u8>> = of(TraceLabel::Request)
+        .map(|entry| kernel.rebuild_prompt(entry.id).expect("a stored body"))
+        .map(|body| body.bytes().to_vec())
+        .collect();
+    bodies.sort_by_key(Vec::len);
+    assert_eq!(bodies, BODIES.map(|body| body.as_bytes().to_vec()));
+    assert_eq!(of(TraceLabel::Output).count(), BODIES.len());
+    let spend = case.spend();
+    assert_eq!(spend.settled, Cost::from_billionths(case.costs));
+    assert_eq!(spend.holds, [], "no hold stands");
+    let report = agent::read_report(&place(&case.sessions, case.task));
+    agent::judge_descriptors(&report, &held, Path::new(NO_FIFO));
+    case.finish();
 }
 
 #[test]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
-    guarded("the sessions", || {
-        let mut case = Case::new("wired-peer", launch);
-        let kills = case.kill_in_call(2, |report| report.grandparent);
-        let armed = case.run_to_its_end();
-        let admitted = [(EndCause::AnswerFailed, 2), (EndCause::PeerGone, 3)];
-        assert!(admitted.contains(&armed), "{armed:?}");
-        let [one, two, three] = BODIES;
-        case.finished_by_a_fresh_session(&[one, two, one, two, three]);
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
-    });
+    let mut case = Case::new("wired-peer", launch);
+    let kills = case.kill_in_call(2, |report| report.grandparent);
+    let armed = case.run_to_its_end();
+    let admitted = [(EndCause::AnswerFailed, 2), (EndCause::PeerGone, 3)];
+    assert!(admitted.contains(&armed), "{armed:?}");
+    let [one, two, three] = BODIES;
+    case.finished_by_a_fresh_session(&[one, two, one, two, three]);
+    assert_eq!(kills.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
-    guarded("the sessions", || {
-        let mut case = Case::new("wired-link", launch);
-        let kills = case.kill_in_call(1, |report| report.parent);
-        assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 2));
-        let [one, two, three] = BODIES;
-        case.finished_by_a_fresh_session(&[one, one, two, three]);
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
-    });
+    let mut case = Case::new("wired-link", launch);
+    let kills = case.kill_in_call(1, |report| report.parent);
+    assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 2));
+    let [one, two, three] = BODIES;
+    case.finished_by_a_fresh_session(&[one, one, two, three]);
+    assert_eq!(kills.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
-    guarded("the sessions", || {
-        let role = |_: &Sessions, _| peer::launch(PART, "killed-ahead-of-its-step", SEED, GRACE);
-        let mut case = Case::new("wired-step", role);
-        assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 4));
-        case.finished_by_a_fresh_session(&[BODIES, BODIES].concat());
-    });
+    let role = |_: &Sessions, _| peer::launch(PART, "killed-ahead-of-its-step", SEED, GRACE);
+    let mut case = Case::new("wired-step", role);
+    assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 4));
+    case.finished_by_a_fresh_session(&[BODIES, BODIES].concat());
 }

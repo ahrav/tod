@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use tod_core::records::TaskId;
 
+use crate::cli;
+
 pub const PROMPT_MAX: usize = 65_536;
 
 #[derive(Debug, Clone)]
@@ -20,12 +22,14 @@ pub struct Settings {
 pub enum Unlaunched {
     Prompt,
     WorkingRoot,
+    Words,
     Directory(ErrorKind),
 }
 
 /// Before removing or creating either task directory, `launch` returns `Unlaunched::Prompt` if `prompt` exceeds
 /// `PROMPT_MAX` bytes or contains invalid UTF-8. It returns `Unlaunched::WorkingRoot` if `settings.working` contains
-/// invalid UTF-8 or is a relative path.
+/// invalid UTF-8 or is a relative path. `launch` returns `Unlaunched::Words` if `cli::link(&words[1..])` returns
+/// `None` or parses pairs that differ from `settings.pairs`.
 pub fn launch(
     settings: &Settings,
     task: TaskId,
@@ -39,12 +43,15 @@ pub fn launch(
     }
     let name = task.to_string();
     let (session, place) = (settings.sessions.join(&name), settings.working.join(&name));
-    remade(&session, &place, prompt).map_err(|error| Unlaunched::Directory(error.kind()))?;
-    let mut words: Vec<OsString> = vec!["peer".into(), session.into(), place.into()];
+    let mut words: Vec<OsString> = vec!["peer".into(), (&session).into(), (&place).into()];
     let pairs = settings.pairs.iter();
     words.extend(pairs.map(|(name, value)| format!("{name}={value}").into()));
     words.push("--".into());
     words.extend(settings.program.iter().map(OsString::from));
+    if cli::link(&words[1..]).is_none_or(|read| read.pairs != settings.pairs) {
+        return Err(Unlaunched::Words);
+    }
+    remade(&session, &place, prompt).map_err(|error| Unlaunched::Directory(error.kind()))?;
     Ok(words)
 }
 
