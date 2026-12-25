@@ -22,6 +22,12 @@ passes the second expiry too. The next step answers `Did::Acted` on an unmoved s
 `pass.swept`, and the step behind it claims the task again. The row is red on the stepper of before this change, which
 answers `Did::Idle`.
 
+The row `a_slot_that_dies_in_a_pass_that_ends_by_a_lost_lease_answers_idle`, in the same test module, holds the dead
+slot's answer. It brings the worker to the same step and crashes the slot at each port call of that step in turn. Each
+crash ends in `Did::Idle` and a dead slot, with no `pass.ended` for a crash at the first call and one for a crash at any
+later call. With no crash the step answers `Did::Acted`. The row is red where the stepper tests the lost lease ahead of
+the dead slot.
+
 *Its control is equality.* No pass of a case that the base lists ends by a lost lease. That is a reading: the worker
 alone claims in the two worker cases and their plan cancels no task, so no token of a held task rises, and a held task
 stays `Running` up to the worker's own park or finish. On the code of the commit that brings this step, with the oracle
@@ -243,9 +249,9 @@ bound's failure keeps its bytes.
 
 **The unit rows of the term and the guard** stand in `engine/tests/passed_tasks.rs`, with the oracle off. One scripted
 slot commits a task, `Running` under an id that no slot holds, its event and its operation. A claim is then three marked
-passes of 20, 28 and 1 port calls, a split that the script sets by hand. The plan of one task is 56 port calls. Nine of
-the 24 rows read `most_claims`, two of them through the helper `stop`. Six of the nine also state a bound that holds at
-a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558. The other 15 rows do not read `most_claims`. The first ten rows
+passes of 20, 28 and 1 port calls, a split that the script sets by hand. The plan of one task is 56 port calls. Ten of
+the 29 rows read `most_claims`, two of them through the helper `stop`. Six of the ten also state a bound that holds at
+a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558. The other 19 rows do not read `most_claims`. The first ten rows
 are these:
 
 | The unit row | What the slot does | It ends in |
@@ -278,6 +284,16 @@ The following thirteen hold the branches of the credit that these leave open. Th
 | `the_text_of_the_run_s_cap_names_the_guard_of_each_phase` | 14 claims in each phase, of one task or of two | the cap of 2,558, with one sentence of the guard for each phase |
 | `a_credit_moved_outside_saturates_and_one_that_no_pass_earned_fails_the_run` | a term of `u32::MAX`; a debit of 16 from a landed sum of 0 | a credit of `u32::MAX`; a run that fails by its panic |
 | `a_claim_of_the_kernel_s_worker_earns_its_run_s_calls_and_one_under_the_slot_s_id_its_seek` | `Stepper` steps the kernel's worker over a passed task that a real intake, bind, step and lost delivery left; then `Kernel::claim` under the slot's own id in a marked pass | 49 of credit for 49 port calls and a count of 1; then 16 more and the same count |
+
+The last five hold wrong builds that every row above passed. A session that built none of this change planted those builds:
+
+| The unit row | What the slot does | It ends in | It is red |
+|---|---|---|---|
+| `a_commit_that_leaves_a_running_task_s_token_is_no_claim` | a claiming pass that puts the passed task again with a new expiry under the token it holds | 16 in the landed sum and no count | where a commit that leaves the task's token is recorded as a claim |
+| `a_commit_of_two_tasks_behind_a_refused_put_of_one_is_no_claim` | a claiming pass whose put of the first task is refused at a stale version, then one commit of the first task under a higher token and of the second unchanged | 16 in the landed sum and no count | where the token read ahead of the refused put stays for a later call of the pass, and where the first of several task puts is read |
+| `a_claim_of_a_task_that_no_planned_row_names_gains_the_landed_credit_alone` | one claim of a stored task that the plan does not name | 42 in the landed sum and no count | where `passed_unknowns` answers a count for such a task |
+| `a_worker_s_next_claim_takes_the_place_of_a_claim_that_did_not_end` | a claiming pass of an open task, then one of a passed task, then one start and one end | 16 in the landed sum and 49 outside, a count of 1 for the passed task and none for the open one | where a slot keeps its first claim behind its worker's next one |
+| `the_guard_keeps_the_task_of_the_first_claim_past_the_count` | 14 claims of one passed task, then 14 of another | a mark of the first task, a count of 14 for each and two `guard.over` | where the guard keeps the task of its last claim past the count |
 
 Each of the wrong builds that a row is there for was planted alone in a scratch copy and turned it red.
 
