@@ -617,6 +617,11 @@ The unit remains port calls. The ceiling applies to the phase's landed credit al
   switch, the liveness phase of this case did not end in 372 of 373 lines with a million port calls of room, measured
   outside this lane. The cause is not read, and nothing is concluded from it here. The listed worker cases do not end
   with two hired workers under the landed rule, and a form for them goes to the decision panel after this change.
+  Measured outside this lane in one run on one host, on a tree of the default branch with this draft laid at
+  `64f5cc39`, a scratch form of a rest rule that leaves uncounted a hired worker's own put of the source's cursor with
+  its stored value changes one line of this case with its one hired worker, seed 7,635, to no idle pass and 436 port
+  calls of the liveness phase, where the landed rule reads `pass.idle:1` and 450 on this lane's host, so a rule for
+  two hired workers keeps a worker's own put counted.
 - A second rest of the open task inside one liveness phase was not found and is not proven absent. Measured outside this
   lane over the seeds 0 to 65,535 of the three worker cases, no grant of a hired worker met a row that was not stored or
   not bound, and the most claims of one passed task in a phase was 13, at an edited count of 14.
