@@ -422,6 +422,35 @@ fn a_hire_alone_drops_the_claim_that_a_quiet_pass_keeps() {
 }
 
 #[test]
+fn an_overlapping_pass_does_not_count_another_slots_grant() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        let outer = SlotId(1);
+        stage.run.pass(
+            outer,
+            PassMark::Start {
+                lease: None,
+                kept: &[],
+            },
+        );
+        assert!(stage.grant(0));
+        stage.run.pass(
+            outer,
+            PassMark::End {
+                started: false,
+                ended: false,
+                renewed: false,
+                slack: true,
+            },
+        );
+        assert_eq!(stage.counted(0), Some(1));
+        assert_eq!(stage.sums(), [0, CLAIM]);
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 1 + CLAIM);
+}
+
+#[test]
 fn a_claim_with_no_intake_read_moves_no_landed_credit() {
     let report = staged(1, LIVENESS, |stage| {
         stage.store(0, LOST);

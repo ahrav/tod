@@ -211,22 +211,14 @@ fn live_progress(world: &World, task: TaskId, planned: &PlannedTask, first: &Eve
     progress
 }
 
-pub(crate) fn planned_tasks<'a>(
-    world: &'a World,
-    work: &'a ExpectedWork,
-) -> impl Iterator<Item = (&'a PlannedTask, Event, Task)> {
-    work.tasks.iter().filter_map(move |planned| {
-        let (first, task) = worker::first_task(planned, world)?;
-        Some((planned, first, task))
-    })
-}
-
 /// `passed_unknowns` returns `Some(count)` of `task`'s `Unknown` operations when `worker::first_task` yields a
 /// `held.id` equal to `task` for an entry in `work.tasks` and `live_progress` returns `RowState::Passed` for that
 /// match.
 pub(crate) fn passed_unknowns(world: &World, task: TaskId, work: &ExpectedWork) -> Option<u32> {
-    let mut tasks = planned_tasks(world, work);
-    let (planned, first, _) = tasks.find(|(_, _, held)| held.id == task)?;
+    let (planned, first) = work.tasks.iter().find_map(|planned| {
+        let (first, held) = worker::first_task(planned, world)?;
+        (held.id == task).then_some((planned, first))
+    })?;
     let passed = live_progress(world, task, planned, &first) == RowState::Passed;
     let operations = passed.then(|| world.task_operations(task))?;
     let unknown = operations

@@ -166,13 +166,13 @@ Three constants of `liveness.rs` hold what was missing:
 then answers the count of the task's `Unknown` operations. A task with an open row and a task that no planned row names
 answer none and gain nothing new.
 
-*Which task a pass claimed.* A worker that a slot hires mints an id of its own, so its claims stand under no id of
-`Core::workers`. The start mark keeps the token of each stored planned task. At the end mark a planned task is the one
-that this pass claimed where it is `Running` under a token that did not stand at the start mark and its `lease_holder` is
-no slot's id. So a claim of `Restarts` nested in the pass stays out. The slot keeps the claimed task up to the end mark
-that holds `ended`, to its worker's next claim or to the hire of its next worker, whichever comes first. The marks read
-the store and no snapshot, so the credit is equal with the oracle on and off. `roles::planned_tasks` finds the planned
-tasks for both marks and for `passed_unknowns`, by `first_task`.
+*Which task a pass claimed.* A worker that a slot hires mints an id of its own. A claim writes one task. After any
+nested step and before the commit reaches the store, the engine reads that task's token. If the commit applies and
+leaves the task `Running` under a higher token and a holder other than the slot's own worker, the engine records the
+task for the committing slot's pass. An overlapping pass earns no credit for that grant. The slot keeps the claimed
+task up to the end mark that holds `ended`, its worker's next claim or the hire of its next worker, whichever comes
+first. The marks read the live store, so the credit is equal with the oracle on and off. `passed_unknowns` uses
+`first_task` to find the claim in the plan.
 
 *What each pass gains.* Where the slot's claimed task is passed at the end mark, the pass that claimed it gains
 `PER_GRANT`, the first pass of that claim whose mark holds `started` gains `PER_UNKNOWN` for each `Unknown` operation,
@@ -244,8 +244,8 @@ bound's failure keeps its bytes.
 **The unit rows of the term and the guard** stand in `engine/tests/passed_tasks.rs`, with the oracle off. One scripted
 slot commits a task, `Running` under an id that no slot holds, its event and its operation. A claim is then three marked
 passes of 20, 28 and 1 port calls, a split that the script sets by hand. The plan of one task is 56 port calls. Nine of
-the 23 rows read `most_claims`, two of them through the helper `stop`. Six of the nine also state a bound that holds at
-a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558. The other 14 rows read no count. The first ten rows
+the 24 rows read `most_claims`, two of them through the helper `stop`. Six of the nine also state a bound that holds at
+a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558. The other 15 rows do not read `most_claims`. The first ten rows
 are these:
 
 | The unit row | What the slot does | It ends in |
@@ -261,7 +261,7 @@ are these:
 | `each_phase_has_a_count_of_claims_of_its_own` | 14 claims in the fault phase, then 13 in the liveness phase | 679 and 637 of credit, one `guard.over`, and a liveness bound whose text names no guard |
 | `a_claim_gains_two_calls_an_unknown_operation_and_the_landed_credit_alone_under_a_slot_s_id` | one claim with one operation, with two, with one beside a `Confirmed` one, and with one under the slot's own id | 49, 51, 49 and 42 of credit |
 
-The other thirteen hold the branches of the credit that these leave open. A review round named them.
+The following thirteen hold the branches of the credit that these leave open. The overlap test is described under "Limits".
 
 | The unit row | What the slot does | It ends in |
 |---|---|---|
@@ -579,6 +579,14 @@ and
 Each holds for the landed credit. A phase's whole credit can pass 1,200 with no clause. The doc comment of `PASS_CREDIT`
 names the landed credit now.
 
+The same entry also describes the scope of `PASS_CREDIT`:
+
+> In the second round it refused three wordings of a doc for `SlotContext::hire`, whose condition on the destructors
+> stands in "The role" and beside the sentences of decision 28, and three that gave `liveness::PASS_CREDIT` its unit: it
+> is the ceiling of one phase's accumulated credit, in port calls.
+
+The unit remains port calls. The ceiling applies to the phase's landed credit alone.
+
 **Limits.**
 
 - The stepper still rests behind a pass that ended with no put by another cause.
@@ -602,9 +610,10 @@ names the landed credit now.
   two in none.
 - The first claims beside a rest send up to 12 port calls more than 49 each. The term does not credit those, and the
   planned terms carry them. This was measured outside this lane.
-- The case hires one worker. With two, a claim of one inside the other's pass would be read as that pass's, so a case
-  with two hired workers is a row of the rig's list. Measured outside this lane, such a case fails 9,169 of 9,216 natural
-  lines at the liveness bound, without the term and with it alike. *An open read:* with two hired workers under a scratch
+- The case hires one worker. The engine test `an_overlapping_pass_does_not_count_another_slots_grant` puts a grant
+  between two slots' pass marks and checks that it spends one place in the guard and earns one claim's credit.
+  Measured outside this lane before credit was attributed to the committing slot, a two-worker case failed 9,169 of
+  9,216 natural lines at the liveness bound, without the term and with it alike. *An open read:* with two hired workers under a scratch
   switch, the liveness phase of this case did not end in 372 of 373 lines with a million port calls of room, measured
   outside this lane. The cause is not read, and nothing is concluded from it here. The listed worker cases do not end
   with two hired workers under the landed rule, and a form for them goes to the decision panel after this change.

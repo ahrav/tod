@@ -41,7 +41,7 @@ use crate::ports::{
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
-use crate::roles::{Did, Role, classify, passed_unknowns, planned_tasks};
+use crate::roles::{Did, Role, classify, passed_unknowns};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
@@ -222,7 +222,8 @@ struct CurrentPass {
     faulted: bool,
     read_intake: bool,
     seek_credited: bool,
-    stood: Vec<Leased>,
+    before_task_put: Option<Leased>,
+    claimed: Option<TaskId>,
     reading: Option<Timestamp>,
     lease: Option<Leased>,
     /// At the start mark, `least` records `after(at, LEASE_TERM_MS)` when `due` is true.
@@ -1930,7 +1931,17 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
-        if let Some(Passes { current, .. }) = core.passes.get_mut(&slot) {
+        if let Some(Passes {
+            current, passing, ..
+        }) = core.passes.get_mut(&slot)
+        {
+            current.before_task_put = match call.tasks.as_slice() {
+                [put] if *passing != Passing::Outside => self
+                    .world
+                    .task(put.id)
+                    .map(|task| (task.id, task.fencing_token)),
+                _ => None,
+            };
             current.faulted |= answer.grant != Grant::Proceed;
             current.read_intake |= call.method == Method::Read;
             current.reading = current.reading.or(reading);
@@ -2044,6 +2055,17 @@ impl Engine for Run {
                 core.changed();
                 if let Some(passes) = core.passes.get_mut(&slot).filter(|_| passing) {
                     passes.own = passes.own.wrapping_add(1);
+                    if applied
+                        && let Some((id, token)) = passes.current.before_task_put.take()
+                        && let Some(task) = self.world.task(id)
+                        && task.state == TaskState::Running
+                        && task.fencing_token > token
+                        && task
+                            .lease_holder
+                            .is_some_and(|holder| Some(holder) != worker)
+                    {
+                        passes.current.claimed = Some(id);
+                    }
                 }
                 if core.stack.len() > 1 {
                     core.plan.land(Word::Reorder);
@@ -2380,17 +2402,11 @@ impl Engine for Run {
 impl Run {
     fn credit_passed(&self, passes: &mut Passes, started: bool, ended: bool) {
         let current = &passes.current;
-        let mut tasks = planned_tasks(&self.world, &self.expected).map(|(.., task)| task);
-        let claimed = tasks.find(|task| {
-            task.state == TaskState::Running
-                && !current.stood.contains(&(task.id, task.fencing_token))
-                && !self.core().workers.contains(&task.lease_holder)
-        });
-        let claims = claimed.is_some();
+        let claims = current.claimed.is_some();
         let seen = &mut passes.worker.claim;
-        if let Some(task) = claimed {
+        if let Some(task) = current.claimed {
             *seen = Some(SeenClaim {
-                task: task.id,
+                task,
                 admitted: None,
                 start_paid: false,
             });
@@ -2433,11 +2449,8 @@ impl Run {
         let last = kept.iter().rev().take(page);
         let woken =
             last.filter_map(|&entry| Some((entry, self.stands(entry, TaskState::Pending)?)));
-        let stood = planned_tasks(&self.world, &self.expected);
-        let stood = stood.map(|(.., task)| (task.id, task.fencing_token));
         let mut start = CurrentPass {
             lease,
-            stood: stood.collect(),
             kept: kept.to_vec(),
             woken: woken.collect(),
             ..CurrentPass::default()
