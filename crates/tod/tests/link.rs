@@ -155,6 +155,45 @@ fn a_body_at_the_bound_is_framed_and_one_byte_more_reads_413_on_its_head_alone()
     });
 }
 
+#[test]
+fn a_stated_length_past_32_bits_and_the_greatest_one_read_413_with_no_frame() {
+    within(|| {
+        let mut listening = Listening::new();
+        for length in [(1 << 32) + 100, u64::MAX] {
+            let head = format!("POST /messages HTTP/1.1\r\ncontent-length: {length}\r\n\r\n");
+            let address = ("127.0.0.1", listening.port);
+            let mut stream = TcpStream::connect(address).expect("a connection");
+            stream.write_all(head.as_bytes()).expect("the head");
+            stream.shutdown(Shutdown::Write).expect("the request's end");
+            assert_answer(&stream, "413", TOO_LARGE.as_bytes());
+            listening.served(b"next", b"{}");
+        }
+    });
+}
+
+#[test]
+fn an_answer_with_no_call_outstanding_ends_the_reader_of_answers() {
+    within(|| {
+        let (listener, _) = http::link_listener().expect("the listener binds");
+        let (input, mut answers) = io::pipe().expect("a pipe");
+        let (_frames, output) = io::pipe().expect("a pipe");
+        let (sender, ended) = mpsc::channel();
+        let outside = move || {
+            let _ = sender.send(());
+        };
+        thread::spawn(move || http::serve(&listener, input, &Mutex::new(output), outside));
+        write_answer(&mut answers, b"{}").expect("the answer frame");
+        guarded("the reader's end", &ended);
+    });
+}
+
+#[test]
+fn two_listeners_stand_at_once_each_on_a_port_of_its_own() {
+    let first = http::link_listener().expect("a listener");
+    let second = http::link_listener().expect("a second listener");
+    assert_ne!(first.1, second.1);
+}
+
 struct Linked {
     case: Case,
     child: Child,
@@ -351,6 +390,46 @@ fn the_inputs_end_ends_the_program_and_the_link_in_a_call_and_in_a_bodys_read() 
         assert_eq!(linked.child.ended().status.code(), Some(1), "{name}");
         linked.case.finish();
     }
+}
+
+#[test]
+fn the_inputs_end_ends_the_link_while_a_call_frame_waits_on_a_full_output() {
+    let case = Case::new("link-outside-full");
+    let fifo = case.root().join("fifo");
+    mkfifo(&fifo);
+    let post = Act::Post {
+        body: "b".repeat(100_000),
+        answer: String::new(),
+    };
+    let mut link = session(&case, &[post]);
+    let (given, input) = io::pipe().expect("a pipe");
+    let (mut output, taken) = io::pipe().expect("a pipe");
+    link.env(VARIABLE, "1").stdin(given).stdout(taken);
+    let child = Child::grouped(link, "link");
+    let fifo = started(move || File::open(fifo).expect("the FIFO opens"));
+    let fifo = guarded("the program's start", &fifo);
+    let header = started(move || {
+        let mut header = [0; 5];
+        output.read_exact(&mut header).map(|()| (header, output))
+    });
+    let header = guarded("the call frame's header", &header);
+    let ([kind, length @ ..], output) = header.expect("five bytes");
+    assert_eq!((kind, u32::from_le_bytes(length)), (1, 100_000));
+    drop(input);
+    Linked::gone(fifo);
+    assert_eq!(child.ended().status.code(), Some(1));
+    drop(output);
+    case.finish();
+}
+
+#[test]
+fn a_body_cut_short_of_its_stated_length_ends_the_link_as_a_failed_turn() {
+    let linked = Linked::new("link-cut", &[Act::Cut, Act::Hang]);
+    let fifo = guarded("the program's start", &linked.fifo);
+    assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    Linked::gone(fifo);
+    assert_eq!(linked.child.ended().status.code(), Some(0));
+    linked.case.finish();
 }
 
 fn runs_in(place: &Path) -> bool {
