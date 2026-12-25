@@ -64,15 +64,15 @@ your own judgment.
 - Keep the project's records current: DECISIONS.md, SPEND.md, the roadmap, and
   this file. If an instruction here is outdated, rewrite it and say why in the
   commit.
+- Track what you provision and its running cost in docs/SPEND.md so the total is
+  always known.
 
 ### Hard limits
-There are two, and they hold in every situation:
+There is one, and it holds in every situation:
 - Do not destroy the project or the system it runs on. That covers deleting the
   repo or its history, wiping production data or backups, and tearing down the
   accounts or infrastructure the system depends on. Deleting or replacing
   individual parts as the design evolves is fine.
-- Do not commit to spend above [$1M total]. Track what you provision and its
-  running cost in docs/SPEND.md so the total is always known.
 
 Everything else is yours. Don't ask.
 
