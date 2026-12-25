@@ -3316,10 +3316,10 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         shown(&data),
         shown(&failed)
     ));
-    let sparse = if knob("TOD_PLAIN_LAY_CP", 0) == 2 {
-        " --sparse=always"
-    } else {
-        ""
+    let sparse = match knob("TOD_PLAIN_LAY_CP", 0) {
+        2 => "never --sparse=always",
+        3 => "auto",
+        _ => "never",
     };
     let synced = if knob("TOD_PLAIN_LAY_SYNC_CP", 0) == 1 {
         " sync; stamp synced;"
@@ -3327,7 +3327,7 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         ""
     };
     let by_cp = format!(
-        "umask 077; stamp() {{ echo \"$1 $(date +%s%3N)\" >> {2}; }}; stamp begun; cp -a --reflink=never{sparse} \
+        "umask 077; stamp() {{ echo \"$1 $(date +%s%3N)\" >> {2}; }}; stamp begun; cp -a --reflink={sparse} \
          {0} {1}; stamp \"cp-status-$?\";{synced} stamp ended",
         shown(&aside),
         shown(&data),
