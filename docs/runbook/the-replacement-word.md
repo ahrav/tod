@@ -8,13 +8,16 @@ refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). `tod replace-spool 
 file is for the word's ends at status 1 or 3, each with one line `tod replace-spool: <text>` on standard error, and for a
 name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of a word in milliseconds.
 
-**A state that the word does not cure.** Posts are answered 503 with no byte, while `health.json` reads `healthy` and the
-health document (`GET /v1/health`) reads `"status":"healthy"` with `"state":"stale"` and `unread` above 0. This is a spool
-at its size budget (`FILE_FULL`, `crates/tod-intake-spool/src/lib.rs`) behind a record log that a reader holds (measured).
-Do not run the word. End the reader: `fuser -v <data>/records/store.db` names each process that has the record store
-open, and the one with the unit's `MainPID` is the service. The posts come back by themselves, and nothing answered is
-lost (measured). No read names the budget in this state. `unread` is its sign; the size of the spool's file is none, and
-`append_failure_age_ms` does not tell how long posts were refused (measured).
+**An empty 503 does not identify the cause.** `unappended` returns the same empty 503 for every append error
+(`crates/tod/src/serve/endpoints/intake.rs`), including an exhausted range. A healthy service with a stale source and
+`unread` above 0 has a backlog; those readings do not establish a size limit or a blocking reader. Use the stopped
+root's `range` reading above to identify exhausted positions.
+
+In the measured size-limit case, a known read transaction held the record log. If the same transaction is confirmed
+in the reader's own session, finish it there and check that posts resume and `unread` drains. A successful drain needs
+no replacement. `fuser -v <data>/records/store.db` identifies processes with the file open, including the service; it
+does not identify a blocking transaction. Without independent confirmation, stop rather than end a process or replace
+a spool on the strength of the 503 alone.
 
 ## Set the name
 
@@ -42,7 +45,8 @@ that a name does not exist, stop.
 The word takes the lease itself, so run it without `flock`. Good end: status 0 with one line on standard output that opens
 with `spool source=intake` and holds `retired=spool-retired-<ms> found=<list>`. `found=` lists the names under `<data>`
 that opened with `spool-` ahead of the word. Read each `spool-next-<ms>` in it by step 3. Then start the unit by step 7 of
-`a-start-refused-by-the-word-rows.md`; at a refused start, stop.
+`a-start-refused-by-the-word-rows.md`; at a refused start, stop. Return here after the health check. Spool replacement
+creates no recovery copies and does not use the restore cleanup instructions.
 
 At status 1 or 3, find the text here and do its act. The texts of `replaced` and `exchanged`
 (`crates/tod/src/serve/replace.rs`) end with ` found=<list>`.
@@ -99,7 +103,8 @@ Each row is an outside measurement of 24 or 25 December 2026 through the built b
   under `spool-next-<ms>`, by the place of the kill: the lock file alone, 1 run; the main file and the lock file of a
   replacement, 1 run, and 3 runs of a whole one killed ahead of the exchange; all four names of an unused replacement, 3
   runs; all four names of the old spool with a log of 0 bytes, 2 runs.
-- **The state that the word does not cure.** One row on `7ca134c7b9d6`, and one on it with ticket 223's open change laid.
+- **The measured size-limit case.** One row on `7ca134c7b9d6`, and one on that base with a patch from ticket 223. The
+  record does not identify the patch revision; figures pooled across the rows cannot be assigned to the base alone.
   16,367 posts of 1 MiB filled the spool to its budget. Then every post of any size was answered 503 with no byte, 700 of
   700 and 300 of 300 small posts, each inside 6 ms. One second behind the reader's end posts were answered 202 again, 600
   of 600, and 29,167 of 29,167 keys were handled in each row. The spool's file kept its size behind the drain, about

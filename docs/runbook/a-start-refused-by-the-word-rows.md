@@ -56,8 +56,8 @@ The service holds an exclusive advisory lock on the directory `<data>` itself wh
 for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *the lease*, and a command behind
 `test -d "$data" && flock -n "$data"` runs *under the lease*.
 
-- **Good end:** status 0. It shows that no service holds the root, and the copy is the one way back on both answers. Keep
-  it until the service has started healthy (step 7) and you are sure of the root.
+- **Good end:** status 0. Record the absolute path of the copy just made. It is the way back on both answers. Keep it
+  until the service has started healthy (step 7) and you are sure of the root.
 - **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
   holds the lease. Go no further until the holder has ended: `fuser -v "$data"` names it, and `lslocks` read by the root's
   path answers nothing (measured). Then run the command again. Where `fuser` names no process, a `test` ended the
@@ -71,8 +71,8 @@ an absent name in a directory that stands, `flock` makes an empty file, runs the
 0, and that file refuses a later start while `<data>` is absent. At a file inside the data directory it ends at status 0
 beside a live holder (measured).
 
-Run no `tod status` on this copy. At status 0 the word rewrites the copy's files, so the copy stays sound and is no longer
-the bytes that were set aside; at status 1 it changes no byte (measured).
+Run no `tod status` on this copy. Even on a sound copy the word can rewrite files. Status 1 does not prove that the bytes
+are unchanged: `status` can commit an alert before its output fails (`crates/tod/src/operator.rs`).
 
 ## 4. The statement
 
@@ -80,7 +80,7 @@ Only where the answer of step 2 is no. Run `sqlite3 --version` first: it has to 
 tables are `STRICT` (`crates/tod-store-sqlite/src/layout.rs`; https://www.sqlite.org/stricttables.html). At an older one
 or none, stop.
 
-    test -d "$data" && flock -n "$data" sqlite3 "$data/records/store.db" "PRAGMA wal_checkpoint(TRUNCATE);"
+    test -d "$data" && flock -n "$data" sqlite3 -init /dev/null -noheader -list -separator '|' "$data/records/store.db" "PRAGMA wal_checkpoint(TRUNCATE);"
 
 - **Good end:** status 0 with the line `0|0|0` (https://www.sqlite.org/c3ref/wal_checkpoint_v2.html).
 - **Status 1 with no line:** as at step 3.
@@ -96,7 +96,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
 1. The integrity check:
 
-       test -d "$data" && flock -n "$data" sqlite3 "$data/records/store.db" "PRAGMA integrity_check;"
+       test -d "$data" && flock -n "$data" sqlite3 -init /dev/null -noheader -list -separator '|' "$data/records/store.db" "PRAGMA integrity_check;"
 
    Good end: status 0 with the one line `ok`. Any other answer at status 0, and status 11, is a failed check. Status 1 with
    no line: as at step 3. `database is locked`: end the program as at step 4, and run this check again. Any other end:
@@ -155,10 +155,16 @@ read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the
        tod serve: stores: <root>/var/tod/restoring: the mark of a root under restore
        tod status: the stores did not open
 
+   While `<data>` is absent after the move, `tod status` can instead print the line below. `<count>` is eight or more
+   entries counted beside `<data>` (`Layout::beside`, `crates/tod/src/serve/layout.rs`). The mark stays in place.
+
+       tod status: the stores did not open: <root>/var/tod: <count> entries beside data, at the bound of 8
+
    A mark that stands already belongs to a laying that is under way or was stopped.
 2. The move, under the lease: `test -d "$data" && flock -n "$data" mv -T "$data" "$data-moved-${at:?}"`. Status 1 with no
-   line: where `$data-moved-$at` stands, the move took place already, so go on with act 3; else the lease is held, as at
-   step 3, so end the holder with the mark standing and run the move again.
+   line: where `$data-moved-$at` stands and the move is recorded for this recovery, go on with act 3; if its origin
+   is uncertain, stop. Otherwise find the lease holder as at step 3 and retry after it ends, with the mark standing.
+   On status 0, record the absolute destination of the move and whether another start could have answered on that root.
 3. The copy into its place, which has to be on XFS, since a start refuses another file system (`on_xfs`,
    `crates/tod/src/serve/setup.rs`): `test ! -e "$data" && cp -a --reflink=auto "$copy" "$data"`. It runs without `flock`,
    which would make a file at the absent name. Status 1 with no line: a data directory stands.
@@ -200,16 +206,21 @@ A refused start's line is the newest one of `journalctl -r -u <unit>` that opens
 this start. Behind step 5, read it as step 5 says; a failed check then takes steps 1 and 6. With no such line, and
 everywhere else, stop.
 
-Remove what is left only once the service has started healthy. Where another start read healthy, or may have, between step
-3 and the move of step 6, keep `$data-moved-$at`: the keys that it answered stand there. Else `rm -r "$data-moved-$at"`.
-When you are sure of the root, `rm -r "$data-aside-$at"`.
+## Cleanup after recovery
+
+Only clean up paths you recorded as created by this recovery, after step 7 reads healthy. If step 6 moved the root,
+keep that directory if a start ran or may have run between the copy aside and the move. Keep every answered directory
+from a start during a laying. Otherwise the moved directory from step 6 can be removed. Once sure of the recovered
+root, remove the copy aside from step 3. For each removal use `rm -r -- "<recorded absolute path>"`. If you cannot
+identify the path from this recovery's record, keep it.
 
 ## What was measured
 
 Each row is an outside measurement of 24 or 25 December 2026 through the built binary of the default branch, at
 `7ca134c7b9d6` where the row names no other commit: one host, one file system (XFS), cuts that the measurement wrote into
 stopped roots, the host's `sqlite3` 3.40.0, `flock` of util-linux 2.37.4 and a record store of about 540 MB. No power cut
-was run. *With the word `serve`* marks rows on that commit with ticket 223's open change laid.
+was run. *With the word `serve`* marks historical observations on that base with a patch from ticket 223. The measurement
+record does not identify the patch revision; the figures from those builds cannot be attributed to an exact commit.
 
 - **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
   of 22 tries, and on a stopped root at status 0 in 10 of 10. The ends of `flock` at an absent name and at a file inside
@@ -245,8 +256,8 @@ was run. *With the word `serve`* marks rows on that commit with ticket 223's ope
 - **`tod status` on a stopped root.** The first word at status 0 folds the three logs: the main files change, and the logs
   and index files of the record store and the blob store leave. A later one changes the spool's index file alone, and the
   first one behind the source's turn to stale writes the record store again. A root read so starts and serves. A root put
-  back from a copy on which the word was run passed every check and served at 12 stops of 12. At status 1 the word changed
-  no byte of the root or of a copy, at eight stops.
+  back from a copy on which the word was run passed every check and served at 12 stops of 12. In eight measured refusals
+  at status 1, the bytes compared before and after the word were unchanged.
 - **The laying (steps 6 and 7).** With the mark, a start and `tod status` refused at status 1 and changed no byte of the
   data directory; behind its removal the start read healthy and the copy aside kept its bytes. The measured rows laid the
   mark as an empty file. That a directory of the name does the same is read in the code: the look at the name judges no
