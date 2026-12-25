@@ -2044,23 +2044,69 @@ fn put_back(label: &str, kept: Option<&Path>) {
             shown(&data)
         ))
     } else {
-        let mut command = Command::new("cp");
-        command
-            .args(["-a", "--reflink=never"])
-            .arg(&aside)
-            .arg(&data);
-        laying = Some(command.stdin(Stdio::null()).spawn().expect("cp runs"));
+        let mut command = if std::env::var_os("TOD_PLAIN_LAY_SYNC").is_some() {
+            let hold = knob("TOD_PLAIN_LAY_HOLD_S", 0);
+            let (first, flag, last) = if hold == 0 {
+                ("", "oflag=dsync", String::new())
+            } else {
+                let last = format!(
+                    "; sleep {hold}; find . -type f -name '*-wal' | sort | while IFS= read -r f; do \
+                     dd if=\"$f\" of={}/\"$f\" bs=1M status=none; done",
+                    shown(&data)
+                );
+                ("! -name '*-wal'", "", last)
+            };
+            let script = format!(
+                "umask 077; mkdir {1} && cd {0} && find . -type f {first} | sort | while IFS= read -r \
+                 f; do mkdir -p \"$(dirname {1}/\"$f\")\"; dd if=\"$f\" of={1}/\"$f\" bs=1M {flag} \
+                 status=none; done{last}",
+                shown(&aside),
+                shown(&data)
+            );
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script);
+            command
+        } else {
+            let mut command = Command::new("cp");
+            command
+                .args(["-a", "--reflink=never"])
+                .arg(&aside)
+                .arg(&data);
+            command
+        };
+        let mut child = command
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("the laying runs");
         std::thread::sleep(Duration::from_millis(inside));
-        format!("by bytes, {inside} ms in flight at the start")
+        let runs = child
+            .try_wait()
+            .expect("the laying's status reads")
+            .is_none();
+        laying = Some(child);
+        format!("by bytes, {inside} ms in flight at the start, still running={runs}")
     };
     let stood = (
         stands_in(&tod),
         stands_in(&data),
-        stands_in(&data.join("records")),
+        format!(
+            "{} and blobs held {} and spool held {}",
+            stands_in(&data.join("records")),
+            stands_in(&data.join("blobs")),
+            stands_in(&data.join("spool"))
+        ),
     );
     let word = binary(root, &["status"]);
     let (process, start) = tried(root, &side, Duration::from_secs(60));
     let health = health_text(root);
+    let still = laying.as_mut().map(|laying| {
+        let ran = laying.try_wait().expect("the laying's status reads");
+        (from.elapsed().as_millis(), ran.is_none())
+    });
+    println!(
+        "{label}: put-back: the laying behind the start's answer (ms behind its own start, still \
+         running): {still:?}"
+    );
     println!(
         "{label}: put-back: mark={marked} inside={inside}: the first life healthy {came} ms on; ten keys \
          {keys:?}; at rest {rest:?}; {said}; the files under data: {ahead:?}; the copy aside under the \
