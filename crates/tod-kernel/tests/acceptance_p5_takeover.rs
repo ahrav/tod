@@ -8455,8 +8455,12 @@ mod acceptance {
                 world.task("kind");
                 let wait = wait_on(world.rig.correlation(), START + LONG);
                 let store = RunRequest::RegisterWait(wait);
-                let asked = [served.1, store, refused.1];
-                let runs = vec![asked.into_iter().map(Step::Ask).collect()];
+                let asked = [served.1, store, refused.1].map(Step::Ask);
+                let effect = Step::Effect {
+                    kind: EffectKind::new("report").unwrap(),
+                    destination: tracker(),
+                };
+                let runs = vec![asked.into_iter().chain([effect]).collect()];
                 let mut hand = provider_hand(&world, &provider, runs);
                 if under_model {
                     let wait_budget = Cost::from_billionths(0);
@@ -8469,6 +8473,13 @@ mod acceptance {
                 assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
                 assert_eq!(hand.answered(2), RunReply::Wait(WaitState::Open));
                 refused_at(&world, &mut hand, refused.0, 3);
+                assert_eq!(turn(hand.did(), RequestKind::RequestEffect).refused, None);
+                let reply = hand.answered(4);
+                let confirmed = matches!(reply, RunReply::Effect(_, OperationState::Confirmed));
+                assert!(
+                    confirmed,
+                    "the refused request starts no read and plan: {reply:?}"
+                );
             }
         }
 
