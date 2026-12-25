@@ -18,7 +18,6 @@ use tod_core::ports::record_store::{
 use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
 use tod_core::records::Authority;
-use tod_core::records::Scope;
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, InstructionVersion, Key, Locator, ModelVersion,
@@ -5763,19 +5762,26 @@ mod acceptance {
                 };
                 rig.pause();
                 refused(KernelError::Paused, "the store's pause");
-                let (paused, _) = p5::scope_of(rig, ScopeId::STORE);
-                for paused_at in [paused.paused_at, None] {
-                    let mut other = paused.clone();
-                    other.authority = other.authority.with_publish(tracker());
-                    other.paused_at = paused_at;
-                    rig.put(Record::Scope(other));
-                    refused(KernelError::Unavailable, "a row out of the store's shape");
-                }
+                let (mut other, _) = p5::scope_of(rig, ScopeId::STORE);
+                other.authority = other.authority.with_publish(tracker());
+                rig.put(Record::Scope(other.clone()));
+                refused(KernelError::Unavailable, "another shape under a pause");
+                other.paused_at = None;
+                rig.put(Record::Scope(other));
+                refused(KernelError::Unavailable, "another shape with no pause");
                 rig.resume();
                 let (resumed, _) = p5::scope_of(rig, ScopeId::STORE);
                 assert_eq!(resumed.paused_at, None, "the row stands with no time");
                 verb.served(&handle, &case, &lease, &body);
+            }
+        }
 
+        #[test]
+        fn a_pause_on_the_task_s_own_scope_refuses_no_model_turn() {
+            let mut draws = stream("a_pause_on_the_task_s_own_scope_refuses_no_model_turn");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for verb in [Verb::Model, Verb::Provider] {
                 let case = Case::new(policy.clone(), ROOMY);
                 let handle = case.handle();
                 let lease = handle.worker.lease(&case.rig, case.scope);
@@ -5798,39 +5804,36 @@ mod acceptance {
             let policy = policy_at_64(&mut draws);
             let body = no_text(&mut draws, 100);
             for (verb, request) in [(Verb::Model, REQUEST_COMMIT), (Verb::Provider, 2)] {
-                for (resumed, lifted) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    let row = format!("{verb:?}, paused before {resumed}, lifted {lifted}");
+                for (paused_before, lifted, want) in [
+                    (false, false, KernelError::Paused),
+                    (true, false, KernelError::Paused),
+                    (false, true, KernelError::Contended),
+                    (true, true, KernelError::Contended),
+                ] {
+                    let row = format!("{verb:?}, paused before {paused_before}, lifted {lifted}");
                     let case = Case::new(policy.clone(), ROOMY);
                     let rig = &case.rig;
                     let handle = case.handle();
                     let lease = handle.worker.lease(rig, case.scope);
                     handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
-                    if resumed {
+                    if paused_before {
                         rig.pause();
                         rig.resume();
                     }
-                    let ran = Arc::new(AtomicUsize::new(0));
-                    let (count, pause) = (ran.clone(), rig.pause_hook());
-                    let resume = peer_put(rig, Record::Scope(Scope::store(rig.at())));
+                    let (pause, resume) = (rig.pause_hook(), peer_put(rig, rig.store_scope(None)));
                     before_commit(&handle.worker.store, request, move || {
                         pause();
                         if lifted {
                             resume();
                         }
-                        count.fetch_add(1, Ordering::SeqCst);
                     });
                     let tried = handle.worker.hooked().commit_attempts().len();
-                    let want = if lifted {
-                        KernelError::Contended
-                    } else {
-                        KernelError::Paused
-                    };
                     assert_eq!(verb.ask(&handle, &case, &lease, &body), Err(want), "{row}");
-                    assert_eq!(ran.load(Ordering::SeqCst), 1, "{row}: the hook ran once");
-                    let (store, _) = p5::scope_of(rig, ScopeId::STORE);
-                    assert_eq!(store.paused_at.is_none(), lifted, "{row}");
+                    let ran = handle.worker.hooked().ran().before_commit;
+                    assert_eq!(
+                        ran, request,
+                        "{row}: one hook a commit, the pause at the last"
+                    );
                     let mut attempts = vec![Ok(()); request - 1];
                     attempts.push(Err(CommitError::Conflict(Key::Scope(ScopeId::STORE))));
                     attempts.push(Ok(()));
@@ -5845,6 +5848,41 @@ mod acceptance {
                     rig.resume();
                     verb.served(&handle, &case, &lease, &body);
                 }
+            }
+        }
+
+        #[test]
+        fn a_request_commit_planned_again_keeps_its_check_of_the_store_s_row() {
+            let mut draws =
+                stream("a_request_commit_planned_again_keeps_its_check_of_the_store_s_row");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for (verb, request) in [(Verb::Model, REQUEST_COMMIT), (Verb::Provider, 2)] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let ((renew, renewed), pause) =
+                    (renewal(&case.handle(), &lease), case.rig.pause_hook());
+                before_commit(&handle.worker.store, request, move || {
+                    renew();
+                    pause();
+                });
+                let tried = handle.worker.hooked().commit_attempts().len();
+                let answer = verb.ask(&handle, &case, &lease, &body);
+                assert_eq!(answer, Err(KernelError::Paused), "{verb:?}");
+                assert_eq!(renewed.load(Ordering::SeqCst), 1, "{verb:?}");
+                let moved = [Key::Task(lease.task), Key::Scope(ScopeId::STORE)];
+                let mut attempts = vec![Ok(()); request - 1];
+                attempts.extend(moved.map(|key| Err(CommitError::Conflict(key))));
+                attempts.push(Ok(()));
+                assert_eq!(
+                    handle.worker.hooked().commit_attempts()[tried..],
+                    attempts,
+                    "{verb:?}: the commit behind the renewal fails on the store's row"
+                );
+                verb.sent_alone(&case, 0);
+                case.spent(&[], 0);
             }
         }
 

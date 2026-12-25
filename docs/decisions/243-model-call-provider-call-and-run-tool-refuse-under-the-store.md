@@ -19,9 +19,15 @@ of `OverLimit` and of `Denied(Budget)`, so a paused call writes no budget alert.
 `Refused` stand ahead of it.
 
 **What a refusal leaves.** At the first read: nothing is sent, quoted, reserved, provisioned or stored, and no id is
-minted. At the commit: nothing is sent or submitted, no `request` entry and no wait stands, and the hold is settled at
-nothing. Blobs of the call, an `input` entry of `model_call` and an instance that `run_tool` provisioned may stand. The
-task's next tool call uses that instance until its limit, since no kernel code releases one.
+minted. At the commit: nothing is sent or submitted, and no `request` entry and no wait stands. The call then settles
+the hold at nothing in one attempt, and `241-a-dead-run-s-hold-is-left-standing.md` says when a hold stays. Blobs of the
+call, an `input` entry of `model_call` and an instance that `run_tool` provisioned may stand.
+
+- *The input.* The run's next model call holds that `input` entry as a part of its prompt. `Denied` does not tell the
+  run whether the entry stands, so a run that asks again with the same bytes sends and pays for them twice.
+- *The instance.* The task's next tool call uses it until its limit, since no kernel code releases one. Where the pause
+  outlasts the limit, `run_tool` answers `Unavailable` for that task while `Compute::held` lists the instance, as "A call
+  at the limit" of `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md` says.
 
 **Behind a failed check.** A model verb reads the row again. It answers `Paused` where the row holds a time,
 `Unavailable` where the row cannot be read, and `Contended` where the row moved and holds no time. `run_tool` plans its
@@ -54,7 +60,8 @@ gives as `OutcomeUnknown`. There the tag says less than the kernel knows, since 
 `Paused` model call starts the read-and-plan state, as every error of such a call does.
 
 **The cost.** Each call makes one more get, of the store's row, and its checked commit carries one more check. A failed
-check costs one further get.
+check costs a model verb one further get. `run_tool` reads the lease and the store's row again ahead of each new plan of
+its commit, so each conflict there costs two gets where it cost one.
 
 **#72's blocking condition on a pause is met for the store's pause.** Ticket 215 stops the claims, and this change stops
 the model and tool calls of a run that holds its lease.
@@ -89,4 +96,7 @@ The landed files keep their bytes.
 - `80-the-request-commit-admits-the-model-send.md`: "The input and request commits each require the lease token and the
   task and scope versions of the snapshot they rest on". The request commit also requires the store's row as read.
 - `241-provider-call-is-a-second-caller-of-the-model-access-port.md`: "there the request commit holds 62 of the 64
-  entries of a transaction". It holds 63. That file foresees the fifth entry.
+  entries of a transaction". It holds 63. That file foresees the entry: "a later check of the store's row makes five".
+  "The verb reads the lease and takes the admission snapshot, requires the run's checkpoint": the pause read stands
+  between the two. "Its commit carries the fence, the admission's checks, and the absence of the position's `output`,
+  `fault` and `late-output` ids": it also checks the store's row.

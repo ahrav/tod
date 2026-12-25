@@ -149,7 +149,7 @@ impl Rig {
         assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
     }
 
-    fn store_scope(&self, paused_at: Option<Timestamp>) -> Record {
+    pub fn store_scope(&self, paused_at: Option<Timestamp>) -> Record {
         let mut store = Scope::store(self.at());
         store.paused_at = paused_at;
         Record::Scope(store)

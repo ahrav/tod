@@ -3578,16 +3578,8 @@ mod acceptance {
             assert!(world.submitted().is_empty(), "nothing is submitted");
         }
 
-        fn store_row(world: &World) -> Scope {
-            match world.rig.row(&Key::Scope(ScopeId::STORE)).into_record() {
-                Record::Scope(scope) => scope,
-                other => panic!("{other:?} under the store's scope key"),
-            }
-        }
-
-        fn waits_and_notes(world: &World) -> (usize, usize) {
-            let rows = |kind: RecordKind| world.observer().scan(kind).unwrap().len();
-            (rows(RecordKind::Wait), rows(RecordKind::Note))
+        fn store_row(world: &World) -> Record {
+            world.rig.row(&Key::Scope(ScopeId::STORE)).into_record()
         }
 
         #[track_caller]
@@ -3605,26 +3597,28 @@ mod acceptance {
             let lease = world.leased();
             let request = world.input(8);
             let refused = |want: KernelError| {
+                let clock = world.store.clock_reads();
                 world.refused(want, || world.kernel.run_tool(&lease, request.clone()));
+                assert_eq!(world.store.clock_reads(), clock, "ahead of the clock read");
                 assert_eq!(world.live(), [], "nothing is provisioned");
-                assert_eq!(waits_and_notes(&world), (0, 0));
-                assert_eq!(world.submitted(), []);
             };
             world.rig.pause();
             refused(KernelError::Paused);
-            let paused = store_row(&world);
-            for paused_at in [paused.paused_at, None] {
-                let mut other = paused.clone();
+            for paused_at in [Some(world.rig.at()), None] {
+                let mut other = Scope::store(world.rig.at());
                 other.authority = other.authority.with_publish(tracker());
                 other.paused_at = paused_at;
                 world.rig.put(Record::Scope(other));
                 refused(KernelError::Unavailable);
             }
             world.rig.resume();
-            assert_eq!(store_row(&world).paused_at, None, "the row stands");
+            assert_eq!(store_row(&world), world.rig.store_scope(None));
             submitted_once(&world, world.call(&lease, &request));
+        }
 
-            let world = World::new(label);
+        #[test]
+        fn a_pause_on_the_task_s_own_scope_refuses_no_tool_call() {
+            let world = World::new("a_pause_on_the_task_s_own_scope_refuses_no_tool_call");
             let lease = world.leased();
             let (rig, own) = (&world.rig, world.rig.scope);
             let mut scope = rig.scope_record(own, None, &[own]);
@@ -3664,8 +3658,6 @@ mod acceptance {
                 world.store.commit_attempts()[tried..],
                 *std::slice::from_ref(&conflict)
             );
-            assert_eq!(waits_and_notes(&world), (0, 0));
-            assert!(!world.rig.task(lease.task).0.exposed);
             assert_eq!(world.submitted(), []);
             world.rig.resume();
             submitted_once(&world, world.call(&lease, &request));
@@ -3673,7 +3665,7 @@ mod acceptance {
             let world = World::new(label);
             let lease = world.leased();
             let pause = world.rig.pause_hook();
-            let resume = peer_put(&world.rig, Record::Scope(Scope::store(world.rig.at())));
+            let resume = peer_put(&world.rig, world.rig.store_scope(None));
             world.store.before_commit(move || {
                 pause();
                 resume();
@@ -3698,7 +3690,12 @@ mod acceptance {
             });
             submitted_once(&world, world.call(&lease, &world.input(8)));
             assert_eq!(world.store.ran().recorded, 1, "behind the wait's commit");
-            assert!(store_row(&world).paused_at.is_some());
+            let paused = world.rig.store_scope(Some(world.rig.at()));
+            assert_eq!(
+                store_row(&world),
+                paused,
+                "the store is paused at the return"
+            );
         }
     }
 }

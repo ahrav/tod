@@ -8210,21 +8210,26 @@ mod acceptance {
             let name = "a_model_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
             let [policy] = planned(&mut Stream::new(seed, name), [16]);
             let world = World::new();
-            let (mut hand, _) = model_hand(&world, seed, &policy);
+            world.set_cap(ROOMY);
+            world.task("paused");
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            hand.play(seed, |_| {
+                Role::once(vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec())); 2])
+            });
+            hand.start();
             world.rig.pause();
             let spend = world.spend();
             let refused = turn(hand.did(), RequestKind::ModelCall).refused;
             assert_eq!(refused, Some(KernelError::Paused));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
             let stand_in = world.rig.ports.model_access();
-            let sent = (stand_in.calls().len(), stand_in.forwards().len());
-            assert_eq!(sent, (0, 0), "the paused call sends nothing");
+            let sent = || (stand_in.calls().len(), stand_in.forwards().len());
+            assert_eq!(sent(), (0, 0), "the paused call sends nothing");
             assert_eq!(world.spend(), spend, "the paused call holds nothing");
-            assert_eq!(
-                hand.did(),
-                PassKind::Ended(EndCause::PeerGone),
-                "the run stands until its peer exits"
-            );
+            world.rig.resume();
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            assert!(matches!(hand.answered(2), RunReply::Model(_)));
+            assert_eq!(sent(), (1, 0), "the run's next call is served");
         }
     }
 }
