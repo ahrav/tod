@@ -57,8 +57,8 @@ Ticket 511 is an addition to the eval and replay rig (#212) ahead of the package
 - **The do-nothing arm is handed in.** `report::report` is one call of the private `report_with`, which takes the
   three versions that run, in the order of `ARMS`, and holds the body that `report::report` held.
   `report::report` hands it `version::DoNothing` as the third. The arm is silent, so no line of a report tells a
-  replay of it that was skipped from one that ran. A row hands `report_with` a third version that counts its calls
-  and passes one case, and reads its verdict as the breach of the do-nothing arm.
+  replay of it that was skipped from one that ran. A row gives the third version two cases with distinct inputs.
+  It checks that the version receives each input once and that its one passing verdict produces a do-nothing breach.
 - **A threshold is at most 1,000,000 parts per million.** Decision 231 says: "The design holds at most one threshold
   a split". Each is now at most `interval::MILLION`, since no lower end of an interval lies above it and a row under
   a larger threshold would read `not-met` whatever the version did. One private check, `check_thresholds`, panics on

@@ -992,6 +992,7 @@ mod tests {
         let set = quartz(Some(FINDING), Some(FINDING));
         let stated = |model: &str| {
             let mut design = design(&set);
+            design.candidate.prompt = Some("candidate prompt".to_owned());
             design.candidate.model = Some(model.to_owned());
             design
         };
