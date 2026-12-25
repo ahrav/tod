@@ -70,11 +70,9 @@ impl Asked {
         }
     }
 
-    fn again(self) -> Self {
-        Self {
-            repeated: true,
-            ..self
-        }
+    const fn again(mut self) -> Self {
+        self.repeated = true;
+        self
     }
 }
 

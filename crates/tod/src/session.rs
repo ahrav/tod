@@ -25,7 +25,7 @@ pub enum Unlaunched {
 
 /// Before removing or creating either task directory, `launch` returns `Unlaunched::Prompt` if `prompt` exceeds
 /// `PROMPT_MAX` bytes or contains invalid UTF-8. It returns `Unlaunched::WorkingRoot` if `settings.working` contains
-/// invalid UTF-8.
+/// invalid UTF-8 or is a relative path.
 pub fn launch(
     settings: &Settings,
     task: TaskId,
@@ -34,7 +34,7 @@ pub fn launch(
     if prompt.len() > PROMPT_MAX || std::str::from_utf8(prompt).is_err() {
         return Err(Unlaunched::Prompt);
     }
-    if settings.working.to_str().is_none() {
+    if settings.working.to_str().is_none() || !settings.working.is_absolute() {
         return Err(Unlaunched::WorkingRoot);
     }
     let name = task.to_string();

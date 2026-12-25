@@ -61,7 +61,7 @@ from outside: the deadline, a cancel, a lost lease or a stop, then the launch's 
 link then reads its input's end and ends the program. A session holds no call budget; the run's turn cap ends an
 overrun, so a session finishes only where its calls and its `Busy` repeats are at most the cap less two.
 
-Two more limits follow. Behind signal 9 to the peer, the link and the program have no parent that waits for them until
+Three more limits follow. Behind signal 9 to the peer, the link and the program have no parent that waits for them until
 the link ends, and where the host's own process dies the session stands until the program's next frame. A session that
 ends with no step repeats at the restart bound's pace: each repeat pays its session's calls again, and the scope's cap
 is the one bound on that spend.

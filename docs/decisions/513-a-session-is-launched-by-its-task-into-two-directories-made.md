@@ -16,10 +16,11 @@ The 32 digits are the task id as its `Display` writes it. `PROMPT_MAX` is 65,536
 
 **The steps, in order.**
 
-1. A prompt over `PROMPT_MAX`, a prompt that is no UTF-8 and a working root that is no UTF-8 are refused, with nothing
-   removed and nothing made. The working root is judged because the working place becomes the session's `cwd`, a JSON
-   text. The sessions' root reaches no JSON and is not judged. The prompt's size is judged here alone, at its
-   one writer; the link also refuses a prompt that is no UTF-8.
+1. A prompt over `PROMPT_MAX`, a prompt that is no UTF-8, and a working root that is no UTF-8 or no absolute path are
+   refused, with nothing removed and nothing made. The working root is judged because the working place becomes the
+   session's `cwd`, a JSON text that the protocol asks to be an absolute path. A root that is no UTF-8 fails each turn
+   in the link, and a program may refuse a relative one. The sessions' root reaches no JSON and is not judged. The
+   prompt's size is judged here alone, at its one writer; the link also refuses a prompt that is no UTF-8.
 2. What stands at the task's two paths is removed by `std::fs::remove_dir_all`, which removes a symbolic link as a link.
    An absent path counts as removed. A regular file there is a failed removal.
 3. Both directories are made with mode 0700, by a create that fails where the name stands.

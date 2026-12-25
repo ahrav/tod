@@ -65,6 +65,12 @@ fn task(draw: u128) -> TaskId {
     TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
 }
 
+fn relative(path: &Path) -> PathBuf {
+    let dir = std::env::current_dir().expect("the working directory");
+    let up: PathBuf = dir.components().skip(1).map(|_| "..").collect();
+    up.join(path.strip_prefix("/").expect("an absolute path"))
+}
+
 fn names(dir: &Path) -> Vec<OsString> {
     let entries = fs::read_dir(dir).expect("the directory lists");
     entries
@@ -136,24 +142,25 @@ fn a_symbolic_link_at_the_tasks_path_is_removed_and_its_target_keeps_its_files()
 #[test]
 fn a_refused_launch_changes_nothing() {
     let long = vec![b'p'; PROMPT_MAX + 1];
-    let raw = OsStr::from_bytes(b"w\xff");
-    for (prompt, root, refusal) in [
-        (&long[..], None, Unlaunched::Prompt),
-        (b"p\xff", None, Unlaunched::Prompt),
-        (b"p", Some(raw), Unlaunched::WorkingRoot),
-    ] {
-        let mut roots = Roots::new("session-refused");
-        if let Some(root) = root {
-            roots.settings.working = roots.scratch.path().join(root);
-            fs::create_dir(&roots.settings.working).expect("a root that is no UTF-8");
-        }
-        let files = roots.stood(task(1));
-        let refused = launch(&roots.settings, task(1), prompt);
-        assert_eq!(refused, Err(refusal));
+    let mut roots = Roots::new("session-refused");
+    let root = roots.settings.working.clone();
+    let raw = root.join(OsStr::from_bytes(b"w\xff"));
+    fs::create_dir(&raw).expect("a root that is no UTF-8");
+    let rows = [
+        (&long[..], root.clone(), Unlaunched::Prompt),
+        (b"p\xff", root.clone(), Unlaunched::Prompt),
+        (b"p", raw, Unlaunched::WorkingRoot),
+        (b"p", relative(&root), Unlaunched::WorkingRoot),
+    ];
+    for (draw, (prompt, working, refusal)) in (1..).zip(rows) {
+        roots.settings.working = working;
+        let files = roots.stood(task(draw));
+        let refused = launch(&roots.settings, task(draw), prompt);
+        assert_eq!(refused, Err(refusal), "row {draw}");
         for file in files {
             let kept = fs::read_to_string(&file).expect("an old file stands");
             assert_eq!(kept, "old", "{}", file.display());
         }
-        roots.finish();
     }
+    roots.finish();
 }
