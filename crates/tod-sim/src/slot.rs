@@ -917,6 +917,8 @@ const REST_LEASES: u64 = 10;
 /// `grants_since_step` and `fencing_token` are higher in `after`. Clause `rest.early` fails at that task when its
 /// row in `before` has no `lease_expires_at`, or when
 /// `after.at().as_millis() <= lease_expires_at.as_millis().saturating_add(300_000)`.
+/// Clause `rest.count` enforces that a grant raises `grants_since_step` by one, both below and at or above
+/// `REST_BOUND`.
 pub fn rests(before: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "rests";
     let mut tally = rule(NAME, false);
@@ -936,6 +938,17 @@ pub fn rests(before: &Snapshot, after: &Snapshot) -> Tally {
         };
         if row.lease_expires_at.is_none_or(rests) {
             fail(&mut tally, NAME, "rest.early", Key::Task(row.id));
+        }
+    }
+    for row in before.tasks() {
+        let miscounted = after.task(row.id).is_some_and(|later| {
+            later.fencing_token > row.fencing_token
+                && later.state == TaskState::Running
+                && later.lease_expires_at.is_some()
+                && later.grants_since_step != row.grants_since_step.saturating_add(1)
+        });
+        if miscounted {
+            fail(&mut tally, NAME, "rest.count", Key::Task(row.id));
         }
     }
     tally
@@ -3088,6 +3101,78 @@ mod tests {
             }
             let none = judge(None, (8, 4), (9, 5), 600_000);
             assert_eq!(none, early, "no earlier expiry, at a time past 300,000 ms");
+        }
+
+        #[test]
+        fn rests_fails_a_grant_that_does_not_raise_the_count_by_one() {
+            use tod_core::records::TaskState::{Cancelled, Pending, Running};
+            use tod_core::records::{TaskState, Timestamp};
+
+            use super::super::rests;
+            type Held = (TaskState, u32, u64, Option<u64>);
+            const EXPIRY: Option<u64> = Some(30_000);
+            const RESTED: u64 = 330_001;
+            const LATER: Option<u64> = Some(RESTED + 30_000);
+            let time = |ms| Timestamp::from_millis(START.as_millis() + ms);
+            let view = |now, version, (state, count, token, expiry): Held| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                (held.state, held.grants_since_step) = (state, count);
+                held.fencing_token = FencingToken::new(token).expect("a token");
+                held.lease_expires_at = expiry.map(time);
+                let row = Versioned::new(Record::Task(held), version);
+                Snapshot::new(time(now), [row], Vec::new(), Vec::new())
+            };
+            let pending = |count| (Pending, count, 4, None);
+            let running = |count| (Running, count, 4, EXPIRY);
+            let granted = |count| (Running, count, 5, LATER);
+            let miss = Some("rest.count");
+            let table = [
+                ("a grant", pending(3), granted(4), None, 0),
+                ("the count left", pending(3), granted(3), miss, 0),
+                ("two added", pending(3), granted(5), miss, 0),
+                ("the count set to 0", pending(3), granted(0), miss, 0),
+                ("a cancel", running(3), (Cancelled, 3, 5, EXPIRY), None, 0),
+                ("a renewal", running(3), (Running, 3, 4, LATER), None, 0),
+                ("no expiry", running(3), (Running, 3, 5, None), None, 0),
+                ("a takeover", running(3), granted(4), None, 0),
+                (
+                    "a takeover, the count left",
+                    running(3),
+                    granted(3),
+                    miss,
+                    0,
+                ),
+                ("at the bound", running(8), granted(9), None, 1),
+                (
+                    "at the bound, the count left",
+                    running(8),
+                    granted(8),
+                    miss,
+                    0,
+                ),
+                ("at the bound, two added", running(8), granted(10), miss, 1),
+                (
+                    "under the bound, the count left",
+                    running(7),
+                    granted(7),
+                    miss,
+                    0,
+                ),
+                (
+                    "at the largest count",
+                    running(u32::MAX),
+                    granted(u32::MAX),
+                    None,
+                    0,
+                ),
+            ];
+            for (leg, ahead, behind, clause, premises) in table {
+                let tally = rests(&view(0, 1, ahead), &view(RESTED, 2, behind));
+                let key = |clause| (clause, Concern::Key(Key::Task(task())));
+                let end: Vec<_> = clause.into_iter().map(key).collect();
+                assert_eq!(concerns(&tally), end, "{leg}");
+                assert_eq!(tally.premises["rests"], premises, "{leg}");
+            }
         }
 
         #[test]

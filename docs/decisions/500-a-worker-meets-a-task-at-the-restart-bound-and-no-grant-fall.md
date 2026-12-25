@@ -72,6 +72,41 @@ the failures and the count of `rests` by index, so a build that stores no zero i
 | 8 | the count alone rose | 1 ms | no failure | 0 | where the count alone makes a grant |
 | 8, with no expiry | a grant | the snapshot stands past 300,000 ms | `rest.early` | 1 | where no expiry passes, and where it is read as zero |
 
+**The count clause.** `rests` holds a second clause, `rest.count`: a grant raises its task's count by one. It reads each
+task of the earlier snapshot. Where the task's later row holds a higher `fencing_token`, is `Running` and holds a
+`lease_expires_at`, the later `grants_since_step` must be the earlier one plus one, by a saturating add as
+`Kernel::claim` adds; else the clause fails at the task's key. It judges a task at every count, and it counts no premise,
+so the count under `rests` stays the count of grants at the bound. A grant that leaves the count, raises it by two or
+sets it to 0 fails. Three changes are not judged: a cancel, which raises the token and leaves the task `Cancelled`; a
+renewal, which leaves the token; and a raised token on a row with no expiry. `Run::judge` joins `rests` as before.
+
+`rest.early` reads the count that the kernel stored. A kernel whose claim stops counting below the bound therefore
+grants a task without end and never meets it, and `rest.count` fails that kernel at its first miscounted grant. Measured
+outside this lane, a kernel whose claim stops counting at 7 passes every natural line under `rest.early` alone. With
+this clause it and two variants of it fail by `rest.count`, in about 6,550 of 138,240 natural lines and in 63 or 64 of
+the case's 95 lines of the seed run. The six planted kernels of "The rows" keep every verdict under the clause, measured
+outside this lane too.
+
+The unit rows stand in `rests_fails_a_grant_that_does_not_raise_the_count_by_one`, beside the rows above. Each later
+snapshot stands 1 ms behind the rest of an earlier expiry, and the row is red without the clause.
+
+| The earlier row | The later row | It ends in | Premises |
+|---|---|---|---|
+| `Pending` at a count of 3, token 4, no expiry | `Running` under token 5 and a live expiry, at 4; then at 3, at 5 and at 0 | no failure; then `rest.count` three times | 0 |
+| `Running` at 3, token 4 | `Cancelled` at 3, token 5 | no failure | 0 |
+| `Running` at 3, token 4 | the same row with a later expiry | no failure | 0 |
+| `Running` at 3, token 4 | `Running` at 3, token 5, no expiry | no failure | 0 |
+| `Running` at 3, token 4 | `Running` under token 5 and a live expiry, at 4; then at 3 | no failure; then `rest.count` | 0 |
+| `Running` at 8, token 4 | `Running` under token 5 behind the rest, at 9; at 8; at 10 | no failure; `rest.count`; `rest.count` | 1; 0; 1 |
+| `Running` at 7, token 4 | `Running` at 7, token 5 | `rest.count` | 0 |
+| `Running` at `u32::MAX`, token 4 | `Running` at `u32::MAX`, token 5 | no failure, since the add saturates | 0 |
+
+Two landed unit rows write a grant by hand and left the count, so the clause failed them. One added line behind each
+raised token now raises the count too: in `taken_over` of `engine/tests/defining_commit.rs`, read by
+`row_13_counts_no_fence_behind_a_nested_put_that_grants_the_other_slot_nothing`, and in `nested` and `kept_first_holder`
+of `engine/tests/witness_table.rs`, both read by
+`a_forged_commit_earns_nothing_and_the_kernel_s_own_commit_counts_once`. No assertion of either row changes.
+
 **The role.** `roles::restarts::Restarts` is a second claimant beside the worker. It holds the plan and a count of
 claims for each planned task. Its step is idle where the slot is dead or the phase is not `Phase::Fault`. Else it makes
 one claim for the first planned task, in plan order, that is open, through `SlotContext::call` under `Verb::Claim` with
@@ -284,6 +319,8 @@ The new case stands under `sim::i6::` and counts none of the `commit_step` rule,
   behind a clock move past the rest's end passes it.
 - A kernel that shortens a rest only above a count of 9 passes the clause. The case does reach such a count: 612 of
   the same runs hold a grant of a task that stood at ten grants or more, and the clause judges it by ten lease terms.
+- A change that is neither a grant nor a committed step must leave the count too. No clause of the rig holds that part
+  of the rule; the kernel's own cases fail a renewal that sets the count to 0.
 - The rooms are sampled: a kernel change that costs a refused claim more calls meets this case's room under the liveness
   bound first.
 - While one task rests, the stepper does not rest for a task whose rows are all passed beside it, so the worker claims
