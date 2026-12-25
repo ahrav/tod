@@ -424,3 +424,315 @@ fn the_built_peer_hosts_nothing_where_the_test_variable_does_not_hold_1() {
         });
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Send(usize),
+    Reply(usize),
+}
+
+struct FaultyHost {
+    host: ScriptedHost,
+    fault: Option<Fault>,
+    sends: usize,
+    replies: usize,
+}
+
+impl HostSide for FaultyHost {
+    fn send(&mut self, request: &RunRequest) -> io::Result<()> {
+        self.sends += 1;
+        self.host.send(request)?;
+        match self.fault {
+            Some(Fault::Send(at)) if at == self.sends => Err(io::ErrorKind::BrokenPipe.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn reply(&mut self) -> io::Result<Option<RunReply>> {
+        self.replies += 1;
+        match self.fault {
+            Some(Fault::Reply(at)) if at == self.replies => Err(io::ErrorKind::InvalidData.into()),
+            _ => self.host.reply(),
+        }
+    }
+}
+
+fn faulty(log: &Log, fault: Option<Fault>, replies: &[RunReply]) -> FaultyHost {
+    let host = ScriptedHost {
+        log: log.clone(),
+        replies: replies.iter().cloned().collect(),
+    };
+    FaultyHost {
+        host,
+        fault,
+        sends: 0,
+        replies: 0,
+    }
+}
+
+fn looped<H>(log: &Log, host: FaultyHost, hosting: H) -> (Ended, Vec<Entry>)
+where
+    H: Hosting + Send + 'static,
+{
+    let ended = guarded("the peer's loop", move || run(host, Some(hosting)));
+    let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+    (ended, log.clone())
+}
+
+#[test]
+fn an_input_that_ends_in_place_of_the_steps_reply_ends_the_peer_with_one_step_sent() {
+    let frames = [end(TurnEnd::EndTurn)];
+    let found = played(&[context()], &frames, Behind::OutputClosed);
+    assert_eq!(found, (Ended::NoStep, hosted(&[Entry::Ended, stepped()])));
+}
+
+fn closes(
+    name: &str,
+    fault: Option<Fault>,
+    replies: &[RunReply],
+    frames: &[Vec<u8>],
+    expected: &[Entry],
+) {
+    let log = Log::default();
+    let link = ScriptedLink {
+        log: log.clone(),
+        written: frames.concat(),
+        behind: Behind::OutputClosed,
+    };
+    let found = looped(&log, faulty(&log, fault, replies), link);
+    assert_eq!(found, (Ended::NoStep, expected.to_vec()), "{name}");
+}
+
+#[test]
+fn every_other_reply_and_every_fault_of_the_wire_ends_the_peer_with_no_repeat() {
+    let (busy, stepped_reply) = (refused(RunRefusal::Busy), RunReply::Stepped);
+    let (send, reply) = (|at| Some(Fault::Send(at)), |at| Some(Fault::Reply(at)));
+    let ends = [end(TurnEnd::EndTurn)];
+    let calls = [call(b"x"), end(TurnEnd::EndTurn)];
+    let shut = [Entry::Sent(RunRequest::WakeContext)];
+    let cut = hosted(&[asked(b"x"), Entry::Ended]);
+    let one = hosted(&[Entry::Ended, stepped()]);
+    let two = hosted(&[Entry::Ended, stepped(), stepped()]);
+    let late = [busy.clone(), context()];
+    let open = [context()];
+    let fine = [context(), model(b"a")];
+    let done = [context(), stepped_reply.clone()];
+    let both = [context(), busy.clone(), busy, stepped_reply.clone()];
+    let lost = refused(RunRefusal::OutcomeUnknown);
+    let lost = [context(), lost, stepped_reply.clone()];
+    let early = [model(b"a"), context()];
+    let odd = [context(), stepped_reply.clone(), model(b"a")];
+    let mixed = [context(), model(b"a"), stepped_reply];
+    closes("context: Busy", None, &late, &ends, &shut);
+    closes("context: a fault", reply(1), &open, &ends, &shut);
+    closes("context: a failed send", send(1), &open, &ends, &shut);
+    closes("context: the input's end", None, &[], &ends, &shut);
+    closes("context: another reply", None, &early, &ends, &shut);
+    closes("call: a failed send", send(2), &fine, &calls, &cut);
+    closes("call: a fault", reply(2), &fine, &calls, &cut);
+    closes("call: another reply", None, &odd, &calls, &cut);
+    closes("step: a second Busy", None, &both, &ends, &two);
+    closes("step: OutcomeUnknown", None, &lost, &ends, &one);
+    closes("step: a fault", reply(2), &done, &ends, &one);
+    closes("step: a failed send", send(2), &done, &ends, &one);
+    closes("step: another reply", None, &mixed, &ends, &one);
+}
+
+struct BrokenLink {
+    log: Log,
+    starts: bool,
+}
+
+impl Hosting for BrokenLink {
+    type Input = io::Sink;
+    type Output = io::Cursor<Vec<u8>>;
+    type Child = Log;
+
+    fn start(self) -> io::Result<(io::Sink, io::Cursor<Vec<u8>>, Log)> {
+        self.log.push(Entry::Started);
+        if !self.starts {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok((io::sink(), io::Cursor::new(end(TurnEnd::EndTurn)), self.log))
+    }
+
+    fn end(log: Log) -> io::Result<()> {
+        log.push(Entry::Ended);
+        Err(io::ErrorKind::Other.into())
+    }
+}
+
+#[test]
+fn a_link_that_does_not_start_and_a_wait_that_fails_send_no_step() {
+    for (starts, expected) in [(false, vec![]), (true, vec![Entry::Ended])] {
+        let log = Log::default();
+        let host = faulty(&log, None, &[context(), RunReply::Stepped]);
+        let link = BrokenLink {
+            log: log.clone(),
+            starts,
+        };
+        let found = looped(&log, host, link);
+        assert_eq!(found, (Ended::NoStep, hosted(&expected)), "{starts}");
+    }
+}
+
+struct TurnLink {
+    log: Log,
+    bodies: Vec<Vec<u8>>,
+}
+
+impl Hosting for TurnLink {
+    type Input = Answers;
+    type Output = PipeReader;
+    type Child = Playing;
+
+    fn start(self) -> io::Result<(Answers, PipeReader, Playing)> {
+        self.log.push(Entry::Started);
+        let (mut answers, pipe) = io::pipe()?;
+        let (output, mut frames) = io::pipe()?;
+        let input = Answers {
+            log: self.log.clone(),
+            pipe,
+        };
+        let bodies = self.bodies;
+        let writes = thread::spawn(move || {
+            for body in bodies {
+                let written = frames.write_all(&call(&body));
+                written.expect("the peer reads a call frame");
+                tod::link::read_answer(&mut answers).expect("the call's answer");
+            }
+            let written = frames.write_all(&end(TurnEnd::EndTurn));
+            written.expect("the peer reads the end frame");
+            let _ = io::copy(&mut answers, &mut io::sink());
+            None
+        });
+        let playing = Playing {
+            log: self.log,
+            writes,
+            answers: None,
+        };
+        Ok((input, output, playing))
+    }
+
+    fn end(playing: Playing) -> io::Result<()> {
+        ScriptedLink::end(playing)
+    }
+}
+
+#[test]
+fn a_link_that_waits_for_each_answer_is_served_in_turn_and_every_byte_crosses_as_written() {
+    let every: Vec<u8> = (0..=u8::MAX).collect();
+    let bodies = [&b" \xff\x00 a body \n"[..], b"{}", &every];
+    let answers = [&b"\n\xfe an answer \x00"[..], &every, b" "];
+    let log = Log::default();
+    let replies = answers.iter().map(|answer| model(answer));
+    let replies: Vec<RunReply> = [context()]
+        .into_iter()
+        .chain(replies)
+        .chain([RunReply::Stepped])
+        .collect();
+    let link = TurnLink {
+        log: log.clone(),
+        bodies: bodies.iter().map(|body| body.to_vec()).collect(),
+    };
+    let turns = bodies.iter().zip(answers);
+    let mut expected: Vec<Entry> = turns
+        .flat_map(|(body, answer)| [asked(body), answered(answer)])
+        .collect();
+    expected.extend([Entry::Ended, stepped()]);
+    let found = looped(&log, faulty(&log, None, &replies), link);
+    assert_eq!(found, (Ended::Stepped, hosted(&expected)));
+}
+
+type Seen = Arc<Mutex<Vec<(Vec<u8>, std::path::PathBuf)>>>;
+
+struct Watching {
+    context: Option<RunReply>,
+    place: std::path::PathBuf,
+    seen: Seen,
+}
+
+impl HostSide for Watching {
+    fn send(&mut self, _: &RunRequest) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn reply(&mut self) -> io::Result<Option<RunReply>> {
+        if let Some(context) = self.context.take() {
+            return Ok(Some(context));
+        }
+        let (link, _) = agent::read_report(&self.place).parent;
+        let environment = fs::read(format!("/proc/{link}/environ"))?;
+        let errors = fs::read_link(format!("/proc/{link}/fd/2"))?;
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.push((environment, errors));
+        Ok(None)
+    }
+}
+
+#[test]
+fn the_link_of_a_session_holds_the_test_variable_alone_and_the_null_device_as_its_error_stream() {
+    let post = Act::Post {
+        body: "one".into(),
+        answer: String::new(),
+    };
+    let sessions = Sessions::new("peer-link", &[post]);
+    let mut words = sessions.words(task());
+    let place = std::path::PathBuf::from(&words[2]);
+    let link = tod::peer::LinkProcess {
+        image: env!("CARGO_BIN_EXE_tod").into(),
+        words: words.split_off(1),
+    };
+    let seen = Seen::default();
+    let host = Watching {
+        context: Some(context()),
+        place,
+        seen: Arc::clone(&seen),
+    };
+    let ended = guarded("the peer's loop", move || run(host, Some(link)));
+    assert_eq!(ended, Ended::NoStep);
+    let found = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let variable = format!("{VARIABLE}=1\0").into_bytes();
+    assert_eq!(found, [(variable, std::path::PathBuf::from("/dev/null"))]);
+    sessions.finish();
+}
+
+#[test]
+fn the_built_peer_exits_0_behind_stepped_and_failed_where_its_input_ends_in_place_of_that_reply() {
+    for (reply, status) in [(None, 1), (Some(RunReply::Stepped), 0)] {
+        guarded("the built peer", move || {
+            let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+            let sessions = Sessions::new("peer-step", &acts);
+            let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
+                .args(sessions.words(task()))
+                .env_clear()
+                .env(VARIABLE, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the built peer starts");
+            let mut input = child.stdin.take().expect("a piped input");
+            let mut output = child.stdout.take().expect("a piped output");
+            let first = wire::read_request(&mut output);
+            assert_eq!(first, Ok(Some(RunRequest::WakeContext)), "{status}");
+            let context = wire::reply_frame(&context()).expect("the context encodes");
+            input
+                .write_all(&context)
+                .expect("the peer reads its context");
+            let step = Step::new(events(), vec![], vec![], StepEnd::Finish);
+            let step = Ok(Some(RunRequest::CommitStep(step)));
+            assert_eq!(wire::read_request(&mut output), step, "{status}");
+            if let Some(reply) = &reply {
+                let reply = wire::reply_frame(reply).expect("the reply encodes");
+                input.write_all(&reply).expect("the peer reads its reply");
+            }
+            drop(input);
+            assert_eq!(wire::read_request(&mut output), Ok(None), "{status}");
+            let ran = child.wait_with_output().expect("the peer's exit");
+            assert_eq!(ran.stderr, b"", "{status}");
+            assert_eq!(ran.status.code(), Some(status));
+            sessions.finish();
+        });
+    }
+}

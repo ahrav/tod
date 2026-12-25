@@ -205,3 +205,51 @@ fn a_refused_launch_changes_nothing() {
     }
     roots.finish();
 }
+
+#[test]
+fn no_source_file_names_the_module_of_the_launch_by_a_path() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut dirs, mut naming) = (vec![src.clone()], Vec::new());
+    let word =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("a source directory lists") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let text = fs::read(&path).expect("a source file reads");
+            let named = text.windows(7).enumerate().any(|(at, found)| {
+                let (ahead, behind) = (&text[..at], &text[at + 7..]);
+                let alone = !word(ahead.last()) && !word(behind.first());
+                let pathed = ahead.ends_with(b"::") || behind.starts_with(b"::");
+                found == b"session" && alone && pathed
+            });
+            if named {
+                naming.push(path);
+            }
+        }
+    }
+    assert_eq!(naming, Vec::<PathBuf>::new());
+}
+
+#[cfg(not(feature = "runner-child"))]
+#[test]
+fn a_build_with_no_runner_refuses_the_word_peer_by_its_fixed_line() {
+    use std::process::{Command, Stdio};
+
+    for value in [None, Some("1")] {
+        let ran = Command::new(env!("CARGO_BIN_EXE_tod"))
+            .args(["peer", "s", "w", "--", "/bin/p"])
+            .env_clear()
+            .envs(value.map(|value| ("TOD_SESSION_TEST_NO_UNIT", value)))
+            .stdin(Stdio::null())
+            .output()
+            .expect("the built binary runs");
+        let line = String::from_utf8(ran.stderr).expect("a text");
+        assert_eq!(line, "tod peer: this build holds no child-process runner\n");
+        assert_eq!(ran.stdout, b"", "{value:?}");
+        assert_eq!(ran.status.code(), Some(1), "{value:?}");
+    }
+}
