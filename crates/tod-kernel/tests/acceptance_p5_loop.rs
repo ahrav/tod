@@ -9796,7 +9796,11 @@ mod acceptance {
             }
 
             fn abandoned_call() -> (Fixture, Arc<CountedReads>, CorrelationId) {
-                let (mut fx, intake) = counted();
+                abandoned_call_over(&[])
+            }
+
+            fn abandoned_call_over(extra: &[&str]) -> (Fixture, Arc<CountedReads>, CorrelationId) {
+                let (mut fx, intake) = counted_over(extra);
                 handled(&mut fx, "seen");
                 let lease = fx.rig.leased_task("call");
                 let request = ToolRequest::new(vec![COMMAND_V1, 7]);
@@ -9902,6 +9906,19 @@ mod acceptance {
                     ((PassKind::Started, WaitState::Open, 1), 2)
                 );
                 assert_eq!(jobs, expected);
+            }
+
+            #[test]
+            fn a_waking_pass_beside_a_second_source_not_yet_read_holds_the_cancel() {
+                let (mut fx, intake, job) = abandoned_call_over(&["side"]);
+                let side = SourceId::new("side").unwrap();
+                let done = arrival("answer").with_correlation_id(job);
+                fx.rig.ports.intake().push(&side, done);
+                fx.rig.ports.intake().fail_next_reads(&side, 1);
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let (did, state, _) = waking_pass(&mut fx, &intake, job);
+                assert_eq!((did, state), (PassKind::Started, WaitState::Open));
+                assert_eq!(taken(&mut fx, [job], 1), [[WaitState::Completed]]);
             }
 
             #[test]

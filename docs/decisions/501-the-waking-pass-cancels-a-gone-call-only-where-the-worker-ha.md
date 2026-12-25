@@ -266,6 +266,10 @@ repeat is a delivery of a handled key.
   cancel with one call of `last` and submits the second call again. The run begins with the first job `Gone` and the second
   `Live`. A `serve_gone` that answers `false` behind a held cancel is an equal build only in a wake that serves no other gone
   call. In this wake that build begins the run with both jobs `Gone`.
+- W6, `a_waking_pass_beside_a_second_source_not_yet_read_holds_the_cancel`: the worker reads a second source, and the result
+  stands there. That source's read fails in the claiming pass, and the first source is read to its end. The wake reads `Started`
+  and the wait `Open`, and behind one take-in the wait reads `Completed`. A wake that tests the reached positions alone where one
+  source has read cancels here.
 
 No landed case changes. `stored_call_with_no_live_instance_of_its_limit_is_cancelled` of
 `crates/tod-kernel/tests/acceptance_p5_takeover.rs` holds the cancel of a clear worker's wake. No case pins how many asks a wake
