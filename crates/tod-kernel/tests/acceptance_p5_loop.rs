@@ -9855,6 +9855,19 @@ mod acceptance {
             }
 
             #[test]
+            fn a_clear_wake_cancels_without_a_second_check_of_the_source() {
+                let (mut fx, intake, job) = abandoned_call();
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let armed = Arc::clone(&intake);
+                *locked(&intake.at_last) = Some(Box::new(move || {
+                    armed.fail_lasts.store(1, Ordering::SeqCst);
+                }));
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Cancelled, 1));
+                assert_eq!(intake.fail_lasts.load(Ordering::SeqCst), 1);
+            }
+
+            #[test]
             fn a_waking_pass_whose_one_source_is_not_yet_read_holds_the_cancel() {
                 let (mut fx, intake, job) = abandoned_call();
                 fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);

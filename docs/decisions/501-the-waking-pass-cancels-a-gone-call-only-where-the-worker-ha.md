@@ -107,7 +107,7 @@ runs read, and it bounds nothing beyond them.
   at `7ca134c7b9d6`, the base, and the same commit with this entry's production change as it stood at `7328ccc0`. The production
   statements that land with this entry equal that change. The rows ran on one host beside other load, so no figure is a time.
   - *The result unread at the task's wake:* five trials a tree. The base cancels the call in 5 of 5, and the change ends it
-    `Completed` in 5 of 5.
+    `Completed` in 5 of 5. This row reports the stored wait state. It does not report what the task's next run read.
   - *No result:* two trials at one host wait and one at the service's own period. The change cancels the call one period of the
     walk behind the wake, 30.0 s of store time, about 59 minutes ahead of the wait's deadline.
   - *A sweep:* 18 rows over 10,400 seeds read equal lines on both trees, with 0 failing seeds.
@@ -247,8 +247,9 @@ ends no wake: the run begins.
 
 The new cases stand in `claim_behind_each_chunk` of `crates/tod-kernel/tests/acceptance_p5_loop.rs`. In each a task leased by the
 fixture's own kernel makes its tool call and commits no park, its instance is ended, and the clock moves 1 ms past that lease.
-The worker's seeking pass claims the task behind one chunk of `COMMIT_BOUND` deliveries, and its next pass is the waking pass. A
-repeat is a delivery of a handled key.
+The worker's seeking pass claims the task after attempting to read one chunk of `COMMIT_BOUND` deliveries from each source.
+In W3 the only source's read fails, so the worker claims the task without consuming a chunk. Its next pass is the waking pass.
+A repeat is a delivery of a handled key.
 
 - W1, `a_waking_pass_leaves_a_gone_call_s_wait_open_for_its_answer_behind_one_chunk`: the result behind one chunk of repeats. The
   wake reads `Started` and the wait `Open`, with one call of `last` and the result unread. Behind one take-in the wait reads
@@ -270,6 +271,10 @@ repeat is a delivery of a handled key.
   stands there. That source's read fails in the claiming pass, and the first source is read to its end. The wake reads `Started`
   and the wait `Open`, and behind one take-in the wait reads `Completed`. A wake that tests the reached positions alone where one
   source has read cancels here.
+
+- W7, `a_clear_wake_cancels_without_a_second_check_of_the_source`: the source has nothing unread. Its first `last` succeeds
+  and arms a failure for the next call. The wake reads `Started` and the wait `Cancelled`, with one call of `last` and the
+  failure still armed. A wake that requires a second successful check leaves the wait `Open`.
 
 No landed case changes. `stored_call_with_no_live_instance_of_its_limit_is_cancelled` of
 `crates/tod-kernel/tests/acceptance_p5_takeover.rs` holds the cancel of a clear worker's wake. No case pins how many asks a wake
