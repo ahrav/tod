@@ -3492,6 +3492,24 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
     } else {
         "no post told".to_owned()
     };
+    let mut worked = Vec::new();
+    let work = knob("TOD_PLAIN_LAY_WORK", 0);
+    if serves && work > 0 {
+        for nth in 0..work {
+            let from = Instant::now();
+            let prefix = format!("unit-laying-work-{nth}");
+            let (taken, answers, slowest) = told_posts(&side, &prefix, 30, 1_048_300, 5);
+            let took = from.elapsed().as_millis();
+            fed.extend(taken);
+            worked.push(format!(
+                "chunk {nth}: {answers:?} inside {took} ms, slowest {slowest} ms; the document then: {}",
+                document_line(&side)
+            ));
+        }
+        let rest = rested(&side, Duration::from_secs(120));
+        worked.push(format!("at rest {rest:?}"));
+    }
+    let beside = format!("{beside}; chunks of 30 posts of 1,048,300 bytes behind it: {worked:?}");
     let took = unit.stop();
     std::thread::sleep(Duration::from_millis(500));
     let journal = manager_said(&unit, at);
