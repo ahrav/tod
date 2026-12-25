@@ -332,7 +332,7 @@ impl Worker {
 
     /// `is_clear` returns `true` only when `reached` holds every source of the worker, each at or past the position that
     /// `last_positions` returned for it. An `Err` from `last_positions` makes `is_clear` return `false`.
-    fn is_clear(&self, lasts: &Lasts) -> bool {
+    pub(super) fn is_clear(&self, lasts: &Lasts) -> bool {
         let reached = |lasts| has_reached(&self.reached, lasts);
         self.every_source_read() && lasts.as_ref().is_ok_and(reached)
     }
@@ -344,7 +344,7 @@ impl Worker {
 
     /// `last_positions` queries every key in `reached` even if a query fails. It returns the first error in `SourceId`
     /// order.
-    fn last_positions(&self) -> Lasts {
+    pub(super) fn last_positions(&self) -> Lasts {
         let mut lasts = Ok(BTreeMap::new());
         for source in self.reached.keys() {
             let answer = self.kernel.last_position(source);
