@@ -20,6 +20,7 @@ const HANG: Duration = Duration::from_secs(120);
 pub enum Act {
     Post { body: String, answer: String },
     Withhold,
+    Cut,
     Result(String),
     Say(String),
     Hang,
@@ -103,6 +104,11 @@ pub fn play() {
                 stream.write_all(head.as_bytes()).expect("the head");
                 held.push(stream);
                 fifo.write_all(b"x").expect("the FIFO takes a byte");
+            }
+            Act::Cut => {
+                let request = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\ncut";
+                let sent = connected().write_all(request.as_bytes());
+                sent.expect("a request cut short");
             }
             Act::Result(document) => fs::write("result.json", document).expect("the document"),
             Act::Say(line) => front.say(&line),

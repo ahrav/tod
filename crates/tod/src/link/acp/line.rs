@@ -25,6 +25,7 @@ mod tests {
 
     #[test]
     fn a_line_is_taken_up_to_its_bound_and_only_behind_its_line_feed() {
+        assert_eq!(LINE_MAX, 1_048_576, "the stated bound of a line");
         let line = |length: usize| [vec![b'x'; length], vec![b'\n']].concat();
         let bounded = LINE_MAX as u64 + 1;
         for (name, source, expected, taken) in [

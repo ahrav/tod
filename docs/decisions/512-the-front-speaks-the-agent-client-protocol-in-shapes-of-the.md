@@ -2,18 +2,35 @@
 Area: Sessions
 
 The front is the host's side of the Agent Client Protocol: `tod::link::acp::turn` runs one prompt with a wrapped agent
-program over two streams and answers how the turn ended. Its message shapes and its line loop are written in the
-workspace, and no crate of the protocol joins a manifest (KTD12 and KTD20 of #509).
+program over two streams and answers how the turn ended. The managed front of a deployment, which
+`218-a-managed-front-names-the-caller-and-the-gate-authenticates.md` describes, is another thing of the same name. The
+message shapes of this front and its line loop are written in the workspace, and no crate of the protocol joins a
+manifest (KTD12 and KTD20 of #509).
 
 **The session is one prompt.** The front writes three requests under the ids 0, 1 and 2, one open at a time:
 `initialize` with protocol version 1 and no file system and no terminal capability, `session/new` with the working place
 as `cwd` and no MCP server, and `session/prompt` with the prompt as one text block. The outgoing lines are fixed text,
-and `serde_json` escapes each variable text. An incoming line is read as one JSON value by its members. The front drops
-every notification in every phase and every response under an id that is not open. It rejects a permission request,
-answers every other request with the error `-32601`, and fails the turn on a line that is no message of the protocol.
-The turn's end is one of six values: failed, or one of the protocol's five stop reasons.
+and `serde_json` escapes each variable text. An incoming line is parsed as one JSON value and read by its members. Of
+the lines that parse (point 4 below), the front drops every notification in every phase and every response under an id
+that is not open. It rejects a permission request, answers every other request with the error `-32601`, and fails the
+turn on a line that is no message of the protocol. The turn's end is one of six values: failed, or one of the
+protocol's five stop reasons.
 
-**Why no crate.** The need is about 180 lines of code. The schema crate `agent-client-protocol-schema`, as a plain
+**What fails a turn.** A working place that is no absolute UTF-8 path, ahead of the first line. A failed read or write,
+a failed flush among them. The end of the program's output ahead of the prompt's response, inside a line too. A line
+longer than `LINE_MAX`. A line that is no message: no JSON, no object, neither `method` nor `id`, a `method` that is no
+text, or a request whose id is neither a text nor a whole number in the range of a signed 64-bit integer. And a
+response to the open request that holds an `error` or no `result`, another protocol version than 1, no text
+`sessionId`, or no `stopReason` of the five. An id of `null` reads as absent.
+
+**The turn sets no timer.** It writes each line on the thread that reads the program's lines, so it reads nothing while
+a write waits for room. Where a program has filled its own output and reads no input until that drains, and the front's
+line is longer than the room left in the program's input, each side waits in a write. A program that keeps reading its
+input while it writes does not meet this. The wait covers each line of the front: an answer, `session/new` and
+`session/prompt`. A silent program holds the turn in a read the same way. The caller ends such a turn from outside, by
+ending the program or its streams.
+
+**Why no crate.** The need is about 210 lines of code. The schema crate `agent-client-protocol-schema`, as a plain
 dependency of `tod`, asks the shared JSON parser for features that change its key order and that a landed guard of the
 eval rig refuses. Behind a feature it would add a second feature set of that parser, on which the workspace's whole test
 run is never made. Every update is dropped unread, so what the crate's parse of an update gives has no reader.
@@ -37,28 +54,37 @@ examples over several lines, so they give member names and no bytes.
 
 1. A permission request is judged by its options list alone.
 2. An update is dropped unread, so no update's shape is exercised.
-3. A working place that is no UTF-8 fails the turn.
-4. The whole line is parsed as one JSON value ahead of its sort, so a notification whose dropped params hold an unpaired
-   surrogate escape (`\ud83d` alone) or a number outside the range of 64-bit floats fails the turn.
+3. A working place that is no UTF-8 fails the turn. A relative or empty one fails it too, since the protocol says of
+   `cwd` that it "MUST be an absolute path". The companion of #509 does not list that second failure; it is added here.
+   The front reads the path's text alone, so whether the directory exists is the caller's to know.
+4. The whole line is parsed as one JSON value ahead of its sort. So any line fails the turn where it holds an unpaired
+   surrogate escape (`\ud83d` alone), a number outside the range of 64-bit floats, or 128 nested containers, the
+   message's own object counted as the first (127 pass). This holds for content that the front never reads: the params
+   of a notification or of a request, a response under an id that is not open, and the members of the awaited response
+   that the front does not name.
 
 The first ticket that reads an update by its kind, or a second front, brings the crate back to the table.
 
-**Four notes.**
+**Five notes.**
 
 - The member `version` of the `initialize` line is the package's, so a version change turns no case red. Every other
   byte of that line is the crate's literal.
 - The line reader takes at most `LINE_MAX` + 1 bytes of a line from the buffered reader it is given, so it holds the
   bound and one byte for a moment ahead of a refusal.
-- The parsed value of a line is bounded by `LINE_MAX` and the parser's depth of 128. A line of 1,047,505 bytes of nested
-  objects took 126 times its bytes, and the value stands while the line's answer is written.
+- The parsed value of a line is bounded by `LINE_MAX` and the parser's depth, by which a line of 128 nested containers
+  fails (point 4). A line of 1,047,505 bytes of nested objects took 126 times its bytes, and the value stands while the
+  line's answer is written.
+- The parser reads the integer `-0` as a float, and gives `-0.0` the same value. The front therefore writes a bare `-0`
+  outside a string as ` 0` ahead of the parse. An id written `-0` is the whole number 0: a request under it is answered
+  under the id `0`, and a response under it answers `initialize`. An id written `-0.0` or `-0e0` stays no whole number.
 - When the front was built outside the repository, the test targets `serve` and `features` alone ran over its files. A
   landed source check of any other target is first judged by this ticket's own checks.
 
 **What is exercised of the build plan's sentence on this protocol.** The sentence asks a sandboxed local runner to
 "Exercise streamed updates, permission requests, cancellation and capability-checked resume." Two of the four are
-exercised, against a scripted program: updates, read to their envelope and dropped, and permission requests, rejected.
-Cancellation and resume wait for a placed program. The front sends `session/new` whatever a program advertises and
-writes no cancel notice.
+exercised, against a scripted program: updates, parsed whole, sorted by `method` and `id` and dropped, and permission
+requests, rejected. Cancellation and resume wait for a placed program. The front sends `session/new` whatever a program
+advertises and writes no cancel notice.
 
 **The rule on the binary's commands.** `220-load-concurrent-is-the-binary-s-first-command-that-steps-a-w.md` states it:
 "No command of the binary calls `descriptors::child_runner` or builds a `ChildRunner`, which holds #72's rule S12 for
