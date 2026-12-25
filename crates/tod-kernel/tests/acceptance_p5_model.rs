@@ -18,6 +18,7 @@ use tod_core::ports::record_store::{
 use tod_core::ports::sandbox::Presence;
 use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets};
 use tod_core::records::Authority;
+use tod_core::records::Scope;
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, InstructionVersion, Key, Locator, ModelVersion,
@@ -709,6 +710,48 @@ impl Case {
         let entries = self.rig.trace_entries();
         let stray = entries.iter().find(|entry| barred.contains(&entry.kind));
         assert_eq!(stray, None, "no input and no late output stands");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Verb {
+    Model,
+    Provider,
+}
+
+impl Verb {
+    fn ask(
+        self,
+        handle: &Handle,
+        case: &Case,
+        lease: &Lease,
+        bytes: &[u8],
+    ) -> Result<ModelOutcome, KernelError> {
+        match self {
+            Self::Model => handle.call(case, lease, bytes),
+            Self::Provider => handle.provide(case, lease, case.run, bytes),
+        }
+    }
+
+    #[track_caller]
+    fn sent_alone(self, case: &Case, sent: usize) {
+        let logs = (case.stand_in().calls(), case.stand_in().forwards());
+        let want = match self {
+            Self::Model => (sent, 0),
+            Self::Provider => (0, sent),
+        };
+        let rule = "the stand-in's calls and forwards";
+        assert_eq!((logs.0.len(), logs.1.len()), want, "{self:?}: {rule}");
+    }
+
+    #[track_caller]
+    fn served(self, handle: &Handle, case: &Case, lease: &Lease, bytes: &[u8]) {
+        let outcome = self.ask(handle, case, lease, bytes);
+        assert!(
+            matches!(&outcome, Ok(ModelOutcome::Answered { output, .. }) if output.len() == 32),
+            "{self:?} is served: {outcome:?}"
+        );
+        self.sent_alone(case, 1);
     }
 }
 
@@ -5400,8 +5443,8 @@ mod acceptance {
             let request = applied.iter().find(|tx| tx.puts()[0].key() == key);
             assert_eq!(
                 request.expect("the request's commit").len(),
-                TRANSACTION_BOUND - 2,
-                "one put and three absence checks join the admission"
+                TRANSACTION_BOUND - 1,
+                "one put, three absence checks and the check of the store's row join the admission"
             );
 
             deepen(&case, root, DEEPEST, DEEPEST + 1);
@@ -5687,6 +5730,148 @@ mod acceptance {
                 case.spent(&[], settled);
                 case.forwarded_alone(at + 1);
             }
+        }
+
+        #[test]
+        fn a_paused_store_refuses_a_model_turn_ahead_of_its_quote() {
+            let mut draws = stream("a_paused_store_refuses_a_model_turn_ahead_of_its_quote");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for verb in [Verb::Model, Verb::Provider] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let rig = &case.rig;
+                let handle = case.handle();
+                let lease = handle.worker.lease(rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let refused = |want: KernelError, row: &str| {
+                    let seen = || {
+                        (
+                            handle.quotes.seen().len(),
+                            handle.draws.drawn(),
+                            handle.blobs.puts().len(),
+                        )
+                    };
+                    let before = seen();
+                    let (caller, destination) = (handle.records(), &rig.destination);
+                    assert_refused(rig.observer(), caller, destination, want, || {
+                        verb.ask(&handle, &case, &lease, &body)
+                    });
+                    let rule = "asks no quote, mints no id and puts no blob";
+                    assert_eq!(seen(), before, "{verb:?}, {row}: the call {rule}");
+                    verb.sent_alone(&case, 0);
+                    case.spent(&[], 0);
+                };
+                rig.pause();
+                refused(KernelError::Paused, "the store's pause");
+                let (paused, _) = p5::scope_of(rig, ScopeId::STORE);
+                for paused_at in [paused.paused_at, None] {
+                    let mut other = paused.clone();
+                    other.authority = other.authority.with_publish(tracker());
+                    other.paused_at = paused_at;
+                    rig.put(Record::Scope(other));
+                    refused(KernelError::Unavailable, "a row out of the store's shape");
+                }
+                rig.resume();
+                let (resumed, _) = p5::scope_of(rig, ScopeId::STORE);
+                assert_eq!(resumed.paused_at, None, "the row stands with no time");
+                verb.served(&handle, &case, &lease, &body);
+
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (mut own, version) = p5::scope_of(&case.rig, case.scope);
+                own.paused_at = Some(case.rig.at());
+                let cap = own.budget.cap();
+                case.rig.put(Record::Scope(own.clone()));
+                case.observer.cap(case.scope, version + 1, cap);
+                assert_eq!(p5::scope_of(&case.rig, case.scope).0, own);
+                let store = case.rig.observer().get(&Key::Scope(ScopeId::STORE));
+                assert_eq!(store, Ok(None), "the task's own scope alone is paused");
+                verb.served(&handle, &case, &lease, &body);
+            }
+        }
+
+        #[test]
+        fn a_pause_behind_the_first_read_fails_a_turn_s_request_commit() {
+            let mut draws = stream("a_pause_behind_the_first_read_fails_a_turn_s_request_commit");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for (verb, request) in [(Verb::Model, REQUEST_COMMIT), (Verb::Provider, 2)] {
+                for (resumed, lifted) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let row = format!("{verb:?}, paused before {resumed}, lifted {lifted}");
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let rig = &case.rig;
+                    let handle = case.handle();
+                    let lease = handle.worker.lease(rig, case.scope);
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                    if resumed {
+                        rig.pause();
+                        rig.resume();
+                    }
+                    let ran = Arc::new(AtomicUsize::new(0));
+                    let (count, pause) = (ran.clone(), rig.pause_hook());
+                    let resume = peer_put(rig, Record::Scope(Scope::store(rig.at())));
+                    before_commit(&handle.worker.store, request, move || {
+                        pause();
+                        if lifted {
+                            resume();
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                    });
+                    let tried = handle.worker.hooked().commit_attempts().len();
+                    let want = if lifted {
+                        KernelError::Contended
+                    } else {
+                        KernelError::Paused
+                    };
+                    assert_eq!(verb.ask(&handle, &case, &lease, &body), Err(want), "{row}");
+                    assert_eq!(ran.load(Ordering::SeqCst), 1, "{row}: the hook ran once");
+                    let (store, _) = p5::scope_of(rig, ScopeId::STORE);
+                    assert_eq!(store.paused_at.is_none(), lifted, "{row}");
+                    let mut attempts = vec![Ok(()); request - 1];
+                    attempts.push(Err(CommitError::Conflict(Key::Scope(ScopeId::STORE))));
+                    attempts.push(Ok(()));
+                    assert_eq!(
+                        handle.worker.hooked().commit_attempts()[tried..],
+                        attempts,
+                        "{row}: the request commit fails on the store's row and the hold is settled"
+                    );
+                    assert_eq!(case.entry(TraceLabel::Request, 0), None, "{row}");
+                    verb.sent_alone(&case, 0);
+                    case.spent(&[], 0);
+                    rig.resume();
+                    verb.served(&handle, &case, &lease, &body);
+                }
+            }
+        }
+
+        #[test]
+        fn a_provider_call_sent_before_a_pause_is_settled_and_released() {
+            let mut draws = stream("a_provider_call_sent_before_a_pause_is_settled_and_released");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let ran = case.inside_the_send(case.rig.pause_hook());
+            let outcome = handle.provide(&case, &lease, case.run, &body);
+            let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
+                panic!("a call sent before the pause is answered: {outcome:?}")
+            };
+            assert_eq!((output.len(), charge.billionths()), (32, 228_000));
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
+            let (store, _) = p5::scope_of(&case.rig, ScopeId::STORE);
+            assert!(
+                store.paused_at.is_some(),
+                "the store is paused at the return"
+            );
+            assert!(case.entry(TraceLabel::Output, 0).is_some());
+            case.spent(&[], 228_000);
+            case.forwarded_alone(1);
         }
     }
 }

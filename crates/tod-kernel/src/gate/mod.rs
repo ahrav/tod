@@ -347,6 +347,14 @@ impl Kernel {
         Ok(loaded)
     }
 
+    pub(crate) fn unpaused_store(&self) -> Result<Expect, KernelError> {
+        let store = self.load_store_scope()?;
+        match store {
+            Some((scope, _)) if scope.paused_at.is_some() => Err(KernelError::Paused),
+            store => Ok(expect_of(store.map(|(_, version)| version))),
+        }
+    }
+
     /// Judges the pause of `scope`'s chain from `store`, the store's scope as the caller read it, and the chain
     /// walk that follows that read. `rows` gains the store's scope and then each scope the walk loaded, each with
     /// its version or as absent, so the caller guards every row the judgment rests on. For a chain the walk

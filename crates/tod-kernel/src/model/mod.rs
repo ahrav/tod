@@ -34,9 +34,8 @@ const ENDS: [TraceLabel; 3] = [
 ];
 
 /// An input commit adds at most six entries (`INPUT_ROOM`) to its admission: five absence checks and one put.
-/// The request commit of `provider_call` adds four: an absence check for each label of `ENDS` and one put.
 const INPUT_ROOM: usize = 6;
-const _: () = assert!(ENDS.len() < INPUT_ROOM);
+const _: () = assert!(ENDS.len() + 2 <= INPUT_ROOM);
 
 /// A turn's manifest reserves 84 bytes of `MAX_MANIFEST_LEN` for its frame and allows 17 bytes for each trace
 /// part.
@@ -126,12 +125,13 @@ impl Kernel {
         &self,
         lease: &Lease,
         run: RunId,
-    ) -> Result<(Task, Transaction, TraceEntry), KernelError> {
+    ) -> Result<(Task, Transaction, Expect, TraceEntry), KernelError> {
         let (task, admission) = self.turn_admission(lease, self.running(lease)?)?;
+        let store = self.unpaused_store()?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let checkpoint = self.run_entry(id, &task, run, TraceLabel::Checkpoint)?;
         let checkpoint = checkpoint.ok_or(KernelError::NotFound(Key::TraceEntry(id)))?;
-        Ok((task, admission, checkpoint))
+        Ok((task, admission, store, checkpoint))
     }
 
     pub(crate) fn run_entry(
@@ -290,7 +290,7 @@ impl Kernel {
         limit: Option<Cost>,
         (charged, input): &mut (Cost, bool),
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, mut admission, checkpoint) = self.begun(lease, run)?;
+        let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
         let history = self.history(&task, run, &checkpoint)?;
         let last = self.last_request(&task, run, history.position, &policy.instruction_text)?;
         let mut hasher = ContentHasher::default();
@@ -330,6 +330,7 @@ impl Kernel {
             run,
             policy,
             position: history.position,
+            store,
             correlation,
             scope,
             hold,
@@ -348,6 +349,7 @@ struct Turn<'a> {
     run: RunId,
     policy: &'a ModelPolicy,
     position: u64,
+    store: Expect,
     correlation: CorrelationId,
     scope: ScopeId,
     hold: Cost,
@@ -378,9 +380,12 @@ impl Turn<'_> {
     ) -> Result<(), KernelError> {
         let (kernel, task, id) = (self.kernel, self.task, self.id(label));
         for attempt in 1..=ATTEMPTS {
-            let guarded = absent.iter().fold(admission.clone(), |tx, &id| {
+            let mut guarded = absent.iter().fold(admission.clone(), |tx, &id| {
                 tx.check(Key::TraceEntry(id), Expect::Absent)
             });
+            if label == TraceLabel::Request {
+                guarded = guarded.check(Key::Scope(ScopeId::STORE), self.store);
+            }
             let wrote = kernel.commit_entry(id, context, label.kind(), stored, &guarded);
             match wrote.map_err(kind_only)? {
                 Written::New => return Ok(()),
@@ -394,6 +399,10 @@ impl Turn<'_> {
                         return Err(KernelError::Contended);
                     }
                     *admission = fresh;
+                }
+                Written::Guarded(Key::Scope(ScopeId::STORE)) => {
+                    kernel.unpaused_store()?;
+                    break;
                 }
                 Written::Taken | Written::Guarded(_) => break,
                 Written::Fenced => return Err(self.lost()),

@@ -33,7 +33,7 @@ impl Kernel {
         body: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, mut admission, _) = self.begun(lease, run)?;
+        let (task, mut admission, store, _) = self.begun(lease, run)?;
         let position = self.request_position(&task, run)?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
@@ -55,6 +55,7 @@ impl Kernel {
                 policy.max_output,
             ),
             position,
+            store,
             correlation,
             scope,
             hold,

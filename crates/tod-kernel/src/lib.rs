@@ -101,7 +101,7 @@ pub enum KernelError {
     Unproven(CheckStage),
     LeaseLost,
     LeaseHeld,
-    /// `claim` read a pause time on the store's own scope row.
+    /// The store's scope row has a `paused_at` value.
     Paused,
     /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`.
     RestartBound,
