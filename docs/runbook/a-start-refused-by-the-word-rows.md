@@ -97,21 +97,25 @@ most like the right one. Laying a whole copy loses the arrivals since that copy,
 ## 3. The copy aside
 
 Stop independent writers, readers and their launchers as well as the unit, and keep them stopped until step 7.
-With root's rights read the holders: `fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Use the good end
-and mount-point rules of step 6, act 1. An empty reading only describes that instant. If you cannot keep other programs
+Read the holders with root's rights, since without them status 1 with no line is no proof here (`README.md`):
+`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Use the good end and mount-point rules of step 6, act 1. An
+empty reading only describes that instant. If you cannot keep other programs
 off the root throughout recovery, stop before copying: a standalone spool writer does not take the directory lease.
 
 For each copy, **open the flush session** before starting `cp`. In a second terminal set `data` to the recorded absolute
 path and run `: "${data:?}" && xfs_io -r "${data%/*}"`. This opens the destination's parent on its XFS volume. At the
 `xfs_io>` prompt type `help syncfs` and verify that the command exists. Leave the session open. Use Linux 5.8 or later,
-where `syncfs(2)` reports filesystem writeback errors since the last call on that descriptor. Stop if unavailable.
+as `uname -r` prints it, where `syncfs(2)` reports filesystem writeback errors since the last call on that descriptor.
+Stop if unavailable.
 
 To **finish the flush**, after `cp` succeeds type `syncfs` at that same prompt. Good end: the prompt returns without a
 diagnostic. Then type `quit`. On any error, interruption or lost session, stop; do not open a new session to certify an
 earlier copy. A plain `sync` does not report writeback errors. Neither a successful flush nor `cp` verifies backup contents.
 
-On an XFS volume that shares blocks (`reflink=1` in `xfs_info`) the copy can share its blocks with `<data>`. On any other
-volume `--reflink=auto` writes every byte, with no line that says so. There see first that `df -h "$data"` shows more
+On an XFS volume that shares blocks the copy can share its blocks with `<data>`. `xfs_info <mount point>` prints
+`reflink=1` for such a volume, and `df -h "$data"` prints the mount point in its last column. On `<data>` itself, where it
+is no mount point, `xfs_info` ends at status 1 with `Is a directory` (measured). On any other volume `--reflink=auto`
+writes every byte, with no line that says so. There see first that `df -h "$data"` shows more
 room than `du -sh "$data"` takes (not measured), and stop where it does not.
 
     test ! -e "$data-aside-${at:?}" && test -d "$data" && flock -n "$data" cp -a --reflink=auto "$data" "$data-aside-$at" && echo "$data-aside-$at"
@@ -124,10 +128,13 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
   both answers: keep it until "Cleanup after recovery" lets you remove it.
   Then finish the flush before step 4 or step 6. Do not change the root unless the flush succeeded.
 - **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
-  holds the lease. Go no further until the holder has ended: `fuser -v "${data:?}"` names it (*the read of the holders*,
-  `README.md`), and `lslocks` read by the root's path answers nothing (measured). Then run the command again. Where `fuser`
-  names no process, a `test` ended the command: `<data>` is no directory, so set both names to the values that you wrote
-  down; or the copy's name stands already, so set a new `at` and write it down.
+  holds the lease. Go no further until the holder has ended: with root's rights `fuser -v "${data:?}"` names it (*the
+  read of the holders*, `README.md`), and `lslocks` read by the root's path answers nothing (measured). Without root's
+  rights `fuser` names no service here, so read the unit's main process by the two commands that `README.md` gives. Then
+  run the command again. Behind a copy that ended so, type `quit` in the flush session, and open a new one ahead of the
+  next copy. Where `fuser` with root's rights names no process, a `test` ended the command: `<data>` is no directory, so
+  set both names to the values that you wrote down; or the copy's name stands already, so set a new `at` and write it
+  down.
 - **Any other end,** or an end that you did not read: stop. The name can hold a part of a copy. A later try sets a new
   `at`.
 
@@ -162,7 +169,8 @@ The input is `/dev/null` because at a terminal, without it, the host's `sqlite3`
   does not help (measured).
 - **A line that opens with `1|` (https://www.sqlite.org/pragma.html#pragma_wal_checkpoint) or holds `database is locked`,**
   the engine's text for a busy file: another program has the store open and blocked the statement.
-  `fuser -v "$data/records/store.db"` names it. End it and run the statement again.
+  With root's rights `fuser -v "$data/records/store.db"` names it. End it and run the statement again, which then gave
+  `0|0|0` (measured).
 - **Any other end,** such as a full disk, or an end that you did not read: stop. "Where steps 4 and 5 say stop", at the end
   of step 5, names the cures.
 
@@ -210,8 +218,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
   `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
-  `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names it. End it, and run
-  the word or the start again.
+  With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names
+  it. End it, and run the word or the start again.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`registered_in`,
   `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused the health file reads `unhealthy` with the reason
   `spool`.
@@ -237,9 +245,10 @@ Good end: status 0 with the path. The files and directories are those that a sta
 `crates/tod/src/serve/setup.rs`). Write down when the copy was taken: the arrivals since then are the loss. At any other
 end the path is wrong or the copy lacks a part: correct the path and run the command again, or stop.
 
-Where the volume shares no blocks, or the copy stands on another volume, act 3 writes every byte. There see first that
-`df -h "${data:?}"` shows more room than `du -sh "$copy"` takes, and stop where it does not, with nothing changed (not
-measured). The room can still run out, so read the status of act 3.
+Where `xfs_info` on the mount point of `<data>` prints no `reflink=1` (step 3), or `df "${data:?}" "$copy"` prints two
+filesystems in its first column, act 3 writes every byte. There see first that `df -h "${data:?}"` shows more room than
+`du -sh "$copy"` takes, and stop where it does not, with nothing changed (not measured). The room can still run out, so
+read the status of act 3.
 
 Run the first command of step 4 too, to its good end, since the laid root is read by the same `sqlite3`. At any other end,
 stop, with nothing changed.
@@ -262,13 +271,14 @@ good end is status 1, and status 1 with no line at act 2.
 
    A mark that stands already belongs to a laying that is under way or was stopped: stop, and leave it.
 
-   With the mark standing, and ahead of act 2, read which processes hold the root or a file of it:
+   With the mark standing, and ahead of act 2, read with root's rights which processes hold the root or a file of it:
 
        fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
    Go on only at its good end: status 1 with no line, or status 0 with the row of a mount point at `<root>/var/tod`
    alone. Status 0 with a process: end it, and run the command again. A mount point at `<data>` or below it: stop, since
-   act 2 moves a directory and no mount. At any other end, stop. The read is not measured. The lease proves that no
+   act 2 moves a directory and no mount. At any other end, stop. Without root's rights status 1 with no line is no proof
+   here (`README.md`); the read so ran in one play, and with root's rights it is not measured. The lease proves that no
    service holds the root, and a program without the lease, such as an engine shell left from step 4, would go on writing
    into the moved directory.
 2. The move, under the lease:
@@ -327,7 +337,8 @@ the copy can hold the original arrival without its task. On restart `bind_event`
 Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
 At any other cancel error, lay the mark again and stop. A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
-could not tell, say so to whoever owns the deployment. These reads and words are not measured behind a laying.
+could not tell, say so to whoever owns the deployment. The cancel that finds no task, with the pause and the mark behind
+it, ran in one play; the other reads and words of this passage are not measured behind a laying.
 
 ## 7. The start
 
@@ -391,11 +402,14 @@ laying the time of the laid copy, to whoever owns the deployment, and remove it 
 
 Remove one directory at a time, with the time in its name and its whole path as you recorded them:
 
-    old="${data:?}-aside-<the time in its name>" && test "$old" = "<recorded absolute path>" && test -d "$old" && flock -n "$old" rm -r -- "$old"
+    old="${data:?}-aside-<the time in its name>" && test "$old" = "<recorded absolute path>" && test -d "$old" && flock -n "$old" rm -r -- "<recorded absolute path>"
 
-For the moved directory, `-moved-` stands in the place of `-aside-`. The command builds the name itself, so a path cut
-short to `<data>` ends at the test and removes nothing. Good end: status 0. At any other end, and where this recovery's
-record does not name the path, keep the directory. The command is not measured.
+For the moved directory, `-moved-` stands in the place of `-aside-`, in each path too. The command builds `old` from
+`data`, so a path behind `=` that is cut short to `<data>` ends at the first test and removes nothing (measured). The
+operand of `rm` is the recorded path typed out, so that the removal names what the record names, whatever a variable
+holds. No test reads that operand: ahead of the run, see that it is the same path as the one behind `=`, to its last
+digit. Good end: status 0 (measured, on a copy aside and on a moved directory). At any other end, and where this
+recovery's record does not name the path, keep the directory.
 
 ## What was measured
 
@@ -425,8 +439,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
 
 - **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
   of 22 tries, and on a stopped root at status 0 in 10 of 10. The ends of `flock` at an absent name and at a file inside
-  the data directory, and the answers of `fuser -v` on the data directory and of `lslocks`, are measured as step 3 states
-  them.
+  the data directory, and the answer of `lslocks`, are measured as step 3 states them. In these rows `fuser -v` on the data
+  directory named the holder; the code at `7ca134c7b9d6` leaves the dumpable flag of the service's process set.
 - **A copy with no lease.** Of 30 copies taken beside a running service under a feed, one run a row, 25 held every key
   answered ahead of the copy, 3 were refused at their start by the line on the stored cursor, and 2 started healthy over
   events whose payloads are gone. This is why the copy aside is taken under the lease.
@@ -531,15 +545,48 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
 
   Not played: a root refused by the word `rows` in fact, a start with no trust anchor, the bad ends of steps 4 and 5 but
   for those of the damaged record store above, the other rows of the word's table, and a left-over `spool-next-<ms>`.
+- **The lines played at the head.** The two lists above say what the two earlier plays left out. At `1c90686e` a session
+  that built none of these files played both procedures by scripts that hold each command as worded there, but for the
+  operand of `rm` in the removals, which stood typed out as these files word it now: 25 plays of 500 acts. 473 acts ended
+  at the stated good end, 24 at another end that the files name, and 3 at neither, each of the three a read of the
+  holders beside a running service without root's rights. One run a row:
 
-**Not measured:** a pair made with the page count alone moved, which would show what sorts the statement's ends after a
-laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the copy and the sync;
-the `xfs_io` flush session, including a writeback failure during copying; a file system that shares no
-blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by reference; a
-copy laid from another volume; the end of step 4 at another program's open of the store, which is read in SQLite's
-documents; the ends at which steps 4 and 5 stop, which are read from what each command needs; a line `-- Boot <id> --` in
-step 2, read in the output of systemd 252 on another unit; a host restart inside the procedure; the first command of
-step 4; the read of the holders of step 6, the path `<root>/var/tod` in the `fuser` command of step 5, and either on a
-root whose directory is a mount point; the room ahead of a copy; the second run of the five acts; the read of the laid
-root, with its pause, its resume and its cancels; a start that the manager denies at the unit's start limit; `<data>`
-taken from a line of the unit; the command of the cleanup.
+  - A told cut, the main file one version of a row ahead of its log: five stops of a unit under a feed, and one of a unit
+    that restarts. Steps 1 to 5 and 7 brought each to a start that read healthy twice, with every answered key handled
+    once.
+  - A root of two lives, once by each answer of step 2. By "yes" and by "no" step 6 brought a start that read healthy
+    twice, with 200 of 200 keys of the laid copy handled; by "yes" the 500 keys since that copy were absent, as step 2
+    says. By "no" the statement ended at status 11, a start and `tod status` were refused under the mark, and the copy
+    aside kept its bytes.
+  - A cancel that found no task: status 1, then the pause at status 0 with `paused=yes`, the mark laid again, and the stop.
+  - The copy of step 3 beside a running service: status 1, no line, and nothing at the copy's name.
+  - Check 2 of step 5: status 0 with the log absent and with an empty one, 1 at 4,152 bytes, 2 with a directory that did
+    not list and with `data` empty.
+  - The statement beside an open read of another `sqlite3`: `1|1|1` at status 0. `fuser` named that program, and behind
+    its end the statement gave `0|0|0`.
+  - The removals of the cleanup: a copy aside and a moved directory went at status 0, and a path cut short to `<data>`
+    behind `=` ended at status 1 with nothing removed.
+  - The flush session, opened 16 times: `syncfs` returned the prompt with no line, 14 times of 14.
+  - The second reading of step 7, 58 to 66 s behind the first, at 18 starts: `healthy` with the same `pid`, and no
+    refusal in the lines of the start.
+  - The replacement word: "What was measured" of `the-replacement-word.md` states its rows.
+
+  The host: aarch64, kernel 6.18.65-130.183.amzn2023, XFS with `reflink=1`, `xfs_io` 6.12.0, `sqlite3` 3.40.0, `flock`
+  and `lslocks` of util-linux 2.37.4, `fuser` of PSmisc 23.4, systemd 252. The units' program, `tod status` and
+  `tod replace-spool` were one release build of ticket 223's branch at `f187926a`, whose sha256 opens `3eefab77`. By that
+  branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
+  descriptors of its process are root's to read.
+
+**Not measured:** any read of the holders with root's rights, which the host of the play at the head does not grant; in
+that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
+the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the
+statement's ends after a laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the
+copy and the sync; a writeback failure during copying, which the flush session is there to tell; a file system that
+shares no blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by
+reference; a copy laid from another volume; the end `database is locked` of steps 4 and 5, which is read in SQLite's
+documents; the ends at which steps 4 and 5 stop, which are read from what each command needs, but for status 2 of check
+2; a line `-- Boot <id> --` in step 2, read in the output of systemd 252 on another unit; a host restart inside the
+procedure; the first command of step 4; the path `<root>/var/tod` in the `fuser` command of step 5, and a read of the
+holders on a root whose directory is a mount point; the room ahead of a copy; the second run of the five acts; the read of
+the laid root, with its resume and its cancels that find a task; a start that the manager denies at the unit's start
+limit; `<data>` taken from a line of the unit.

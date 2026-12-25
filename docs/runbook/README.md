@@ -22,11 +22,21 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
 - *Status* is the exit status of a command, which `echo $?` prints directly behind it.
 - Run every command on the root as the user that the service runs as: a start, `tod status` and `tod replace-spool`
   refuse a data directory of another user (`kept`, `crates/tod/src/serve/setup.rs`). Run the `tod` that the unit starts.
-- *The read of the holders* is `fuser -v` on the paths that a step names. Run it with root's rights, since without them
-  it can pass by a process of another user. Each row names a process that has the path open, with two exceptions. A `c`
-  under `ACCESS` marks a process whose current directory is that path, such as your own shell: leave the directory, and
-  read again. A row with `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that
-  a name ending in `-wal` does not exist says that this log is absent, which is no fault.
+- *The read of the holders* is `fuser -v` on the paths that a step names. Run it with root's rights. Without them it can
+  pass by a process of another user, and by the service for the service's own user too: beside a running service it named
+  no process at `<data>` and none at the paths of step 1 of `the-replacement-word.md`, and in the read of step 3 of
+  `a-start-refused-by-the-word-rows.md` it named the service at the three `-shm` files alone (measured). So without
+  root's rights status 1 with no line is no proof that no process holds the root. Read the unit's main process then by
+  `systemctl show -p MainPID <unit>`, as step 1 of that file does, and by `lslocks -p <pid>`, whose rows of the kind
+  `FLOCK` show its locks with an empty path (measured).
+
+  Each row of `fuser -v` names a process that has the path open, with two exceptions. A `c` under `ACCESS` marks a
+  process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
+  `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
+  does not exist says that this log is absent, which is no fault.
+- *End* a process that a read names: the unit's main process by the stop of step 1 of
+  `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
+  printed.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text

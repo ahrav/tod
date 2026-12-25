@@ -18,7 +18,8 @@ In the measured size-limit case, a known read transaction held the record log. W
 of the health document (`GET /v1/health`) stands still and its `host_ms` ages. If the same transaction is confirmed
 in the reader's own session, finish it there and check that posts resume and `unread` drains. Where you can name the
 engine that holds the read, ending it by TERM or by KILL gives the log back (measured). A successful drain needs
-no replacement. `fuser -v <data>/records/store.db` names each process with the file open, including the service, and not
+no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including
+the service, and not
 the one that holds the read: where you cannot name that one, stop. Without independent confirmation, stop rather than end
 a process or replace a spool on the strength of the 503 alone.
 
@@ -39,11 +40,15 @@ reads what it holds. Allow space for each retained spool at its actual size and 
 renames the old spool without resizing it (`exchanged`, `crates/tod/src/serve/replace.rs`). The space measurement below
 used a previously full spool; it does not give a fixed cost per replacement.
 
+Run this read with root's rights, since without them it named no process beside a running service (measured), and status 1
+is then no good end:
+
     fuser -v "$data" "${data:?}/spool" "$data/spool/spool.db" "$data/spool/spool.lock"
 
-Good end: status 1, and no process is named (*the read of the holders*, `README.md`), or status 0 with the row of a mount
-point at `<data>` alone. Status 0 with a process: end it, and run the command again. At a mount point at `<data>/spool`,
-and at a line that a name does not exist, stop.
+Good end: status 1, and no process is named (*the read of the holders*, `README.md`, which gives the two commands that
+read the unit's main process without root's rights), or status 0 with the row of a mount point at `<data>` alone. Status 0
+with a process: end it, and run the command again. At a mount point at `<data>/spool`, and at a line that a name does not
+exist, stop.
 
 ## 2. The word
 
@@ -52,19 +57,21 @@ and at a line that a name does not exist, stop.
 The word takes the lease itself, so run it without `flock`. Good end: status 0 with one line on standard output that opens
 with `spool source=intake` and holds `retired=spool-retired-<ms> found=<list>`. `found=` lists the names under `<data>`
 that opened with `spool-` ahead of the word, and an empty list prints as `found=-`. Read each `spool-next-<ms>` in it by
-step 3. Then start the unit by step 7 of `a-start-refused-by-the-word-rows.md`; at a refused start, stop. Return here
-after the health check. Spool replacement creates no recovery copies and does not use the restore cleanup instructions.
+step 3. Then start the unit by step 7 of `a-start-refused-by-the-word-rows.md`; at a refused start, stop. Where `found=`
+held a `spool-next-<ms>`, return here after the health check. Where it held none, the procedure ends at the health check,
+and nothing is left to remove. Spool replacement creates no recovery copies and does not use the restore cleanup
+instructions.
 
 At status 1 or 3, find the text here and do its act. The texts of `replaced` and `exchanged`
 (`crates/tod/src/serve/replace.rs`) end with ` found=<list>`.
 
 | Status | Text behind `tod replace-spool: ` | Place | Act |
 |---|---|---|---|
-| 3 | `the root is not stopped: another process holds its lease` | `main`, `crates/tod/src/main.rs` | End the holder, which `fuser -v "$data"` names. Run the word again. |
-| 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it, and read `unread=0` in the `spool` line of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
+| 3 | `the root is not stopped: another process holds its lease` | `main`, `crates/tod/src/main.rs` | End the holder. Where it is the unit's main process, that is the stop of step 1 of `a-start-refused-by-the-word-rows.md`. With root's rights `fuser -v "$data"` names it; without them read the unit's main process by the two commands of `README.md`. Run the word again. |
+| 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and read `unread=0` in the `spool` line of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
 | 1 | `the spool's whole range is left (left=<n>); nothing is to replace` | `replaced` | None: the spool is new. Read a name in `found=` by step 3, then start the unit. Do not run the word again. |
 | 1 | `the stores did not open: spool: <data>/spool: hold the live spool failed with code 0` | `LIVE`, `crates/tod-intake-spool/src/lib.rs` | A program holds the spool's lock, and no name was made. End the program, which the command of step 1 names. Run the word again. |
-| 1 | `the stores did not open: stores: <file>: no sole lease stood on <file> or its log`, with `spool: ` for `stores: ` where the file is the spool's | `stores::Error::Held`, `crates/tod/src/stores.rs` | A program has that file or its log open, and no name was made. End the program, which `fuser -v <file> <file>-wal` names. Run the word again. |
+| 1 | `the stores did not open: stores: <file>: no sole lease stood on <file> or its log`, with `spool: ` for `stores: ` where the file is the spool's | `stores::Error::Held`, `crates/tod/src/stores.rs` | The word takes this lease only where the file's log stands with bytes (`drop_logs`, `crates/tod/src/stores.rs`), and a program has that file or its log open. No name was made. With no log, or an empty one, a program that holds the main file open does not stop the word; beside no log it ran to status 0 (measured). End the program, which `fuser -v <file> <file>-wal` with root's rights names. Run the word again. |
 | 1 | `the stores did not open: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy`, or the same with another file or word in its places | `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` | Take `a-start-refused-by-the-word-rows.md` to its end. Then begin here again at step 1. |
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
@@ -87,10 +94,13 @@ further word tells the name. Take the first row that fits:
 | status 1, `the spool's whole range is left ...` | the old spool | Keep it, as a retired spool is kept. |
 | any other | not known | Keep it, as a retired spool is kept. |
 
-    ms="<the digits of the name>" && test -d "${data:?}/spool-next-${ms:?}" && rm -r -- "$data/spool-next-$ms"
+    ms="<the digits of the name>" && test -d "${data:?}/spool-next-${ms:?}" && rm -r -- "<recorded absolute path>"
 
-The command builds the name itself, since the name cut short to `spool` is the live spool. Good end: status 0. At any
-other end, keep the directory. The command is not measured.
+The recorded path is `<data>/spool-next-<ms>`, written down whole and typed out as the operand of `rm`, so that the
+removal names what the record names, whatever a variable holds. The test builds the name itself and does not read that
+operand, and the name cut short to `spool` is the live spool: ahead of the run, see that the operand ends in
+`/spool-next-` and the same digits. Good end: status 0. At any other end, keep the directory. The command ran in one play,
+and with no digits it ended at status 1 and removed nothing (measured).
 
 An unused replacement that is kept costs its few small files. An old spool that is removed with a delivery unread costs
 an answered arrival. Behind status 0, and behind the line on the whole range, start the unit as step 2 says; behind any
@@ -137,6 +147,20 @@ of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran 
   gave the record store's log back inside the same second, and every answered key was handled, 12,000 of 12,000 in each
   row. Both rows ran on `7ca134c7b9d6` unchanged, with the service as the measurement's own child and the second build
   (`b5f71619`).
+- **The lines played at the head.** The play at `1c90686e` of "What was measured" of
+  `a-start-refused-by-the-word-rows.md`, on the host and by the build that its bullet names, one run a row. It reached all
+  seven lines of the table of step 2. Behind the act of each of the six that have one the word ended at status 0, and
+  behind the word, as behind the line on the whole range, the start read healthy.
+
+  - The held lease: `fuser` without root's rights named no process, and the holder was the unit's main process, which
+    `MainPID` and `lslocks -p` told.
+  - The line on the sole lease: a shell of the host's `sqlite3` had left `store.db-wal` with 8,272 bytes and held both
+    files open. With `store.db` held open by another program and no log beside it, the word ran to status 0 and replaced
+    the spool. An empty log was not played.
+  - The exchange that a handle stopped: the word run again named the left-over in `found=`, and the removal of step 3
+    took it behind a healthy start.
+
+  No read of the holders ran with root's rights.
 - **The cost in space (step 1).** One row on `7ca134c7b9d6` unchanged, with the service as the measurement's own child and
   the word by the second build (`b5f71619`), at rest behind a full drain: the word ended at status 0 inside 170 ms and left
   a new spool of 20,480 bytes. The old spool's file of 17.18 GB stood whole under the retired name, and the volume's used
