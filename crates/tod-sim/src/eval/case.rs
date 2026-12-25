@@ -1218,6 +1218,34 @@ mod tests {
     }
 
     #[test]
+    fn new_names_cases_at_one_blank_case_past_the_most_and_inputs_at_one_blank_input_past_it() {
+        let blank = |inputs: usize| Case {
+            id: CaseId(String::new()),
+            split: Split::Dev,
+            label: Label::Quiet,
+            project: String::new(),
+            inputs: vec![(String::new(), None); inputs],
+            verdict: None,
+        };
+        let most = |bound: u64| usize::try_from(bound).expect("a count");
+        let (cases, inputs) = (most(super::MOST_CASES), most(super::MOST_INPUTS));
+        let twice = Err(SetRefusal::Twice(CaseId(String::new())));
+        let count = |set: Vec<Case>| CaseSet::new(set).map(|set| set.cases().len());
+        assert_eq!(count(vec![blank(0); cases]), twice);
+        let refusal = SetRefusal::Cases {
+            found: 1_000_001,
+            most: 1_000_000,
+        };
+        assert_eq!(count(vec![blank(0); cases + 1]), Err(refusal));
+        assert_eq!(count(vec![blank(inputs)]), Ok(1));
+        let refusal = SetRefusal::Inputs {
+            found: 4_000_001,
+            most: 4_000_000,
+        };
+        assert_eq!(count(vec![blank(inputs + 1)]), Err(refusal));
+    }
+
+    #[test]
     fn a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused() {
         let sized = |name, size| {
             let inputs = vec![(H0.to_owned(), Some(vec![0; size]))];
@@ -1230,6 +1258,26 @@ mod tests {
         let over = count(vec![sized("a", most), sized("b", 1)]);
         let (found, most) = (1_073_741_825, 1_073_741_824);
         assert_eq!(over, Err(SetRefusal::Bytes { found, most }));
+    }
+
+    #[test]
+    fn the_admission_names_the_cases_bound_where_one_later_bound_is_passed_beside_it() {
+        let held = |name, inputs: &[Option<&[u8]>]| {
+            let inputs: Vec<_> = inputs.iter().map(|bytes| (H0, *bytes)).collect();
+            build((name, Split::Dev, Label::Quiet, "atlas"), &inputs, None).expect("a case")
+        };
+        let admitted = |cases| admit(cases, [2, 3, 4]).map(|set| set.cases().len());
+        let (two, three): (&[u8], &[u8]) = (b"ab", b"cde");
+        let last = held("c", &[None]);
+        let past_bytes = vec![
+            held("a", &[Some(two)]),
+            held("b", &[Some(three)]),
+            last.clone(),
+        ];
+        let refusal = SetRefusal::Cases { found: 3, most: 2 };
+        assert_eq!(admitted(past_bytes), Err(refusal.clone()));
+        let past_inputs = vec![held("a", &[Some(two), None]), held("b", &[Some(two)]), last];
+        assert_eq!(admitted(past_inputs), Err(refusal));
     }
 
     #[test]

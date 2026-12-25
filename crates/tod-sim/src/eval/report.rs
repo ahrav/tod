@@ -1058,6 +1058,40 @@ mod tests {
     }
 
     #[test]
+    fn a_model_is_withheld_where_an_id_stands_inside_a_longer_word_and_where_it_holds_two_ids() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        for model in ["xquartz-021", "quartz-01quartz-02"] {
+            let mut stated = design(&set);
+            stated.candidate.model = Some(model.to_owned());
+            let made = assemble(&set, stated, &ONE_LOSS);
+            let shown = made.design.candidate.model.as_deref();
+            assert_eq!(shown, Some("[withheld]"), "{model}");
+            for form in [text(&made), format!("{made:?}")] {
+                assert!(!form.contains("quartz"), "{form}");
+            }
+        }
+    }
+
+    #[test]
+    fn report_takes_a_threshold_at_one_million_parts_and_names_the_split_of_one_above() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        for (at, split) in ["dev", "holdout", "probe"].into_iter().enumerate() {
+            let run = |parts| {
+                let mut thresholds = [None; 3];
+                thresholds[at] = Some(parts);
+                super::report(&set, 0, thresholds, &DoNothing, &DoNothing)
+            };
+            let made = run(1_000_000).expect("a report");
+            assert_eq!(made.design.thresholds[at], Some(1_000_000));
+            let above = catch_unwind(AssertUnwindSafe(|| run(1_000_001)));
+            let payload = above.expect_err("a panic of the report");
+            let message = payload.downcast_ref::<String>().cloned();
+            let named = format!("the threshold of {split} is 1000001 parts");
+            assert_eq!(message, Some(named));
+        }
+    }
+
+    #[test]
     fn the_design_line_states_the_largest_seed_in_decimal() {
         let set = quartz(Some(FINDING), Some(FINDING));
         let mut design = design(&set);
