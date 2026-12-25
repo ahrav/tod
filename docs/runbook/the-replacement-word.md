@@ -13,11 +13,14 @@ name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of a word in mill
 `unread` above 0 has a backlog; those readings do not establish a size limit or a blocking reader. Use the stopped
 root's `range` reading above to identify exhausted positions.
 
-In the measured size-limit case, a known read transaction held the record log. If the same transaction is confirmed
-in the reader's own session, finish it there and check that posts resume and `unread` drains. A successful drain needs
-no replacement. `fuser -v <data>/records/store.db` identifies processes with the file open, including the service; it
-does not identify a blocking transaction. Without independent confirmation, stop rather than end a process or replace
-a spool on the strength of the 503 alone.
+In the measured size-limit case, a known read transaction held the record log. What tells such a hold:
+`<data>/records/store.db-wal` stands at 256 MiB (268,435,456 bytes, or a little above) from look to look, while `pending`
+of the health document (`GET /v1/health`) stands still and its `host_ms` ages. If the same transaction is confirmed
+in the reader's own session, finish it there and check that posts resume and `unread` drains. Where you can name the
+engine that holds the read, ending it by TERM or by KILL gives the log back (measured). A successful drain needs
+no replacement. `fuser -v <data>/records/store.db` names each process with the file open, including the service, and not
+the one that holds the read: where you cannot name that one, stop. Without independent confirmation, stop rather than end
+a process or replace a spool on the strength of the 503 alone.
 
 ## Set the name
 
@@ -31,7 +34,8 @@ Stop the unit by step 1 of `a-start-refused-by-the-word-rows.md`, and then each 
 `<data>/spool`. The service's lease (step 3 of that file) does not bind a program that opens the spool by its path: while
 the word runs on a spool with range left, such a writer can be answered a position for a delivery that then stands unread
 in the retired spool (measured). So keep each retired spool, `spool-retired-<ms>`, until a word or a rule of the binary
-reads what it holds.
+reads what it holds. The word gives no space back (measured), and no act of these lines removes a retired spool, so a root
+holds the spool's budget once more for each replacement.
 
     fuser -v "$data" "$data/spool" "$data/spool/spool.db" "$data/spool/spool.lock"
 
@@ -44,9 +48,9 @@ that a name does not exist, stop.
 
 The word takes the lease itself, so run it without `flock`. Good end: status 0 with one line on standard output that opens
 with `spool source=intake` and holds `retired=spool-retired-<ms> found=<list>`. `found=` lists the names under `<data>`
-that opened with `spool-` ahead of the word. Read each `spool-next-<ms>` in it by step 3. Then start the unit by step 7 of
-`a-start-refused-by-the-word-rows.md`; at a refused start, stop. Return here after the health check. Spool replacement
-creates no recovery copies and does not use the restore cleanup instructions.
+that opened with `spool-` ahead of the word, and an empty list prints as `found=-`. Read each `spool-next-<ms>` in it by
+step 3. Then start the unit by step 7 of `a-start-refused-by-the-word-rows.md`; at a refused start, stop. Return here
+after the health check. Spool replacement creates no recovery copies and does not use the restore cleanup instructions.
 
 At status 1 or 3, find the text here and do its act. The texts of `replaced` and `exchanged`
 (`crates/tod/src/serve/replace.rs`) end with ` found=<list>`.
@@ -86,8 +90,10 @@ other answer, do the act that step 2 gives for it.
 
 ## What was measured
 
-Each row is an outside measurement of 24 or 25 December 2026 through the built binary of the default branch, at
-`7ca134c7b9d6` where the row names no other commit: one host, one file system (XFS), `flock` of util-linux 2.37.4.
+Each row is an outside measurement of 24 or 25 December 2026 on the default branch, at `7ca134c7b9d6` where the row names
+no other commit: one host, one file system (XFS), `flock` of util-linux 2.37.4. In a row with no overlay the service ran as
+the measurement's own child process over that commit's code, and `tod status` and the replacement word ran by that
+commit's built binary, whose sha256 opens `ef96edd4` at `7ca134c7b9d6`.
 
 - **The lines (step 2).** Five refusal lines were met once each: the held lease, the deliveries not acknowledged, the whole
   range left, the spool's held lock and the handle that stops the exchange. At the four that have an act, that act brought
@@ -109,11 +115,17 @@ Each row is an outside measurement of 24 or 25 December 2026 through the built b
   release build in a clone and target directory of its own, with one constant of the diff, the client program's path, at
   a stand-in. Its sha256 opens `827085cb`. It is the second of the three forms in "What was measured" of
   `a-start-refused-by-the-word-rows.md`; this file has no row of the other two. A row of this file that names no overlay
-  and no other commit ran on `7ca134c7b9d6` itself, `tod status` and the replacement word by that commit's built binary,
-  whose sha256 opens `ef96edd4`.
+  and no other commit ran on `7ca134c7b9d6` itself.
   16,367 posts of 1 MiB filled the spool to its budget. Then every post of any size was answered 503 with no byte, 700 of
-  700 and 300 of 300 small posts, each inside 6 ms. One second behind the reader's end posts were answered 202 again, 600
-  of 600, and 29,167 of 29,167 keys were handled in each row. The spool's file kept its size behind the drain, about
-  17.18 GB with `unread` 0. The one look at the document between the last 503 and the first 202 read
-  `append_failure_kind` `unavailable` with an age of 502 ms behind 41 s of refusals, and 473 of 474 looks read no failed
-  append.
+  700 small posts on the second form and 300 of 300 on `7ca134c7b9d6` itself, each inside 6 ms. One second behind the
+  reader's end posts were answered 202 again, 600 of 600, and 29,167 of 29,167 keys were handled in each row. The spool's
+  file kept its size behind the drain, about 17.18 GB with `unread` 0. The one look at the document between the last 503
+  and the first 202 read `append_failure_kind` `unavailable` with an age of 502 ms behind 41 s of refusals, and 473 of 474
+  looks read no failed append.
+- **The end of a held read.** The reader was the host's own `sqlite3`. Ending it by TERM, and in a second row by KILL,
+  gave the record store's log back inside the same second, and every answered key was handled, 12,000 of 12,000 in each
+  row. The receipt of these two rows names no build.
+- **The cost in space (step 1).** One row on `7ca134c7b9d6`, at rest behind a full drain: the word ended at status 0
+  inside 170 ms and left a new spool of 20,480 bytes. The old spool's file of 17.18 GB stood whole under the retired name,
+  and the volume's used bytes fell by 43 MB. A start behind the word read healthy and took posts at once, and 29,267 of
+  29,267 answered keys were handled.
