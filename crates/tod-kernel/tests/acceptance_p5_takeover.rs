@@ -8231,5 +8231,38 @@ mod acceptance {
             assert!(matches!(hand.answered(2), RunReply::Model(_)));
             assert_eq!(sent(), (1, 0), "the run's next call is served");
         }
+
+        #[test]
+        fn a_pause_behind_a_model_turn_s_input_reads_denied_and_the_input_stands() {
+            let seed = tod_seed();
+            let name = "a_pause_behind_a_model_turn_s_input_reads_denied_and_the_input_stands";
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let world = World::new();
+            let (mut hand, task) = model_hand(&world, seed, &policy);
+            let mut pause = Some(world.rig.pause_hook());
+            hand.store.record_commits(move |tx| {
+                let mut puts = tx.puts().iter().map(|put| put.record());
+                let input = TraceLabel::Input.kind();
+                if puts.any(|put| matches!(put, Record::TraceEntry(entry) if entry.kind == input)) {
+                    pause.take().expect("one input commit")();
+                }
+            });
+            let tried = hand.store.commit_attempts().len();
+            let refused = turn(hand.did(), RequestKind::ModelCall).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
+            assert_eq!(
+                hand.store.commit_attempts()[tried..],
+                [Ok(()), Ok(()), conflict, Ok(())],
+                "the hold, the input, the refused request and the settle"
+            );
+            assert_eq!(payloads(&world, task, TraceLabel::Input), [b"turn"]);
+            assert!(payloads(&world, task, TraceLabel::Request).is_empty());
+            let spend = world.spend().unwrap();
+            assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
+            let stand_in = world.rig.ports.model_access();
+            assert_eq!((stand_in.calls().len(), stand_in.forwards().len()), (0, 0));
+        }
     }
 }

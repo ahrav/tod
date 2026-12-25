@@ -3592,8 +3592,7 @@ mod acceptance {
 
         #[test]
         fn a_paused_store_refuses_a_tool_call_ahead_of_its_provision() {
-            let label = "a_paused_store_refuses_a_tool_call_ahead_of_its_provision";
-            let world = World::new(label);
+            let world = World::new("a_paused_store_refuses_a_tool_call_ahead_of_its_provision");
             let lease = world.leased();
             let request = world.input(8);
             let refused = |want: KernelError| {

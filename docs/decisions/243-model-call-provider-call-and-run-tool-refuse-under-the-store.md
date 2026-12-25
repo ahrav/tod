@@ -19,14 +19,21 @@ of `OverLimit` and of `Denied(Budget)`, so a paused call writes no budget alert.
 `Refused` stand ahead of it.
 
 **What a refusal leaves.** At the first read: nothing is sent, quoted, reserved, provisioned or stored, and no id is
-minted. At the commit: nothing is sent or submitted, and no `request` entry and no wait stands. The call then settles
-the hold at nothing in one attempt, and `241-a-dead-run-s-hold-is-left-standing.md` says when a hold stays. Blobs of the
-call, an `input` entry of `model_call` and an instance that `run_tool` provisioned may stand.
+minted. At the commit: nothing is sent or submitted, and no `request` entry and no wait stands. A model verb then calls
+the settle of its hold once, at nothing. `241-a-dead-run-s-hold-is-left-standing.md` says when that settle does not
+apply and the hold stays.
 
-- *The input.* The run's next model call holds that `input` entry as a part of its prompt. `Denied` does not tell the
-  run whether the entry stands, so a run that asks again with the same bytes sends and pays for them twice.
-- *The instance.* The task's next tool call uses it until its limit, since no kernel code releases one. Where the pause
-  outlasts the limit, `run_tool` answers `Unavailable` for that task while `Compute::held` lists the instance, as "A call
+- *The input of a model turn.* A pause can commit between a model turn's `input` commit and its `request` commit: nothing
+  is sent, the hold is settled at nothing and the `input` entry stands. The relay answers `Refused(Denied)`, as for a
+  pause at the first read. A run that asks again with the same bytes behind the resume takes the next position, holds
+  its bytes twice in the prompt and pays for both copies. `Denied(Read)` behind the input reads the same in landed code,
+  and `Contended` behind the input reads `OutcomeUnknown`.
+- *The body of a provider call.* A pause between its hold and its `request` entry answers `Paused`, which the relay's
+  `map` gives as `Denied`. No row of the call stands. The body's parts and the manifest stand as blobs that no row
+  names, and a call again with the same body takes the same position and stores them under the same hashes.
+- *The instance of a tool call.* An instance that `run_tool` provisioned and the input's blob may stand. The task's next
+  tool call uses the instance until its limit, since no kernel code releases one. Where the pause outlasts the limit,
+  `run_tool` answers `Unavailable` for that task behind the resume while `Compute::held` lists the instance, as "A call
   at the limit" of `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md` says.
 
 **Behind a failed check.** A model verb reads the row again. It answers `Paused` where the row holds a time,
