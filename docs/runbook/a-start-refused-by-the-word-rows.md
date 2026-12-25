@@ -132,6 +132,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   start again.
 - Any other line: stop.
 
+**Where steps 4 and 5 say stop,** the root stays stopped, with the copy aside. Where the end names a thing of the host, such
+as an absent or older `sqlite3`, a full disk, a file that does not open, or the process's mask or file size limit, cure it
+and run the same command again. Any other end goes to whoever owns the deployment, with the command's whole output.
+
 ## 6. The laying of one whole copy
 
 This step loses the arrivals since the copy. It needs the deployment's own copy of the whole directory `<data>`, taken
@@ -259,4 +263,4 @@ was run. *With the word `serve`* marks rows on that commit with ticket 223's ope
 
 **Not measured:** a pair made with the page count alone moved, which would show what sorts the statement's ends after a
 laying by hand; a volume that is full in fact; the end of step 4 at another program's open of the store, which is read in
-SQLite's documents.
+SQLite's documents; the ends at which steps 4 and 5 stop, which are read from what each command needs.

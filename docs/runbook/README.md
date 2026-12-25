@@ -19,4 +19,4 @@ code that a sentence was read in.
   refuse a data directory of another user (`kept`, `crates/tod/src/serve/setup.rs`). Run `fuser` with root's rights,
   since without them it can pass by a process of another user. Run the `tod` that the unit starts.
 - *Stop* means: run no further command, start nothing, remove nothing, and hand the command, its status and its lines
-  to whoever keeps the service.
+  to whoever owns the deployment.
