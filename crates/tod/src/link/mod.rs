@@ -1,5 +1,19 @@
 pub mod acp;
 mod frame;
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file",
+    feature = "listener-https"
+))]
+pub mod http;
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file",
+    feature = "listener-https"
+))]
+pub mod run;
 
 pub use frame::{
     BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, write_answer,

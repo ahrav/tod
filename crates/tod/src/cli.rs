@@ -14,6 +14,7 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
+    Link(Link),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,15 @@ pub struct Hold {
     pub dir: PathBuf,
     pub at: Timestamp,
     pub seed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub session: PathBuf,
+    pub place: PathBuf,
+    pub pairs: Vec<(String, String)>,
+    pub program: String,
+    pub words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +82,8 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
+pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
 
@@ -92,6 +104,30 @@ fn hold(words: &[OsString]) -> Option<Hold> {
         dir: PathBuf::from(dir),
         at: Timestamp::from_millis(number(at)?),
         seed: number(seed)?,
+    })
+}
+
+fn link(args: &[OsString]) -> Option<Link> {
+    let [session, place, rest @ ..] = args else {
+        return None;
+    };
+    let rest: Vec<String> = rest
+        .iter()
+        .map(|word| word.to_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    let at = rest.iter().position(|word| word == "--")?;
+    let pair = |word: &String| {
+        let (name, value) = word.split_once('=')?;
+        (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+    };
+    let pairs = rest[..at].iter().map(pair).collect::<Option<_>>()?;
+    let (program, words) = rest[at + 1..].split_first()?;
+    Path::new(program).is_absolute().then(|| Link {
+        session: session.into(),
+        place: place.into(),
+        pairs,
+        program: program.clone(),
+        words: words.to_vec(),
     })
 }
 
@@ -118,6 +154,9 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             [root] => Ok(Line::ReplaceSpool(root.into())),
             _ => Err(REPLACE_SPOOL_USAGE),
         };
+    }
+    if args.first().is_some_and(|word| word == "link") {
+        return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -245,6 +284,44 @@ mod tests {
         }
         assert_eq!(REPLACE_SPOOL_USAGE, "usage: tod replace-spool <root>");
         assert_eq!(parse(args(&["replace-spool", "r"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_link_takes_two_directories_the_pairs_and_the_programs_words() {
+        use super::{LINK_USAGE, Line, Link, line};
+
+        let good = [
+            "link",
+            "s",
+            "w",
+            "A=1",
+            "B=x={port}",
+            "--",
+            "/bin/p",
+            "C=2",
+            "--",
+            "{port}",
+        ];
+        let pairs = [("A", "1"), ("B", "x={port}")];
+        let link = Link {
+            session: PathBuf::from("s"),
+            place: PathBuf::from("w"),
+            pairs: pairs
+                .map(|(name, value)| (name.into(), value.into()))
+                .into(),
+            program: "/bin/p".into(),
+            words: ["C=2", "--", "{port}"].map(String::from).into(),
+        };
+        assert_eq!(line(args(&good)), Ok(Line::Link(link)));
+        for words in [
+            args(&["link", "s", "w", "A=1", "/bin/p"]),
+            args(&["link", "s", "w", "A=1", "--"]),
+            args(&["link", "s", "w", "--", "p"]),
+            args(&["link", "s", "w", "A", "--", "/bin/p"]),
+        ] {
+            assert_eq!(line(words.clone()), Err(LINK_USAGE), "{words:?}");
+        }
+        assert!(LINK_USAGE.starts_with("usage: tod link <session directory> "));
     }
 
     #[test]

@@ -1,0 +1,194 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const ROLE: &str = "TOD_LINK_ROLE";
+pub const ADDRESS: &str = "TOD_LINK_ADDRESS";
+pub const REPORT: &str = "report";
+const LINE: &str = "exec \"$0\" \"$@\" 9>&1 1>&2";
+const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
+const HANG: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Act {
+    Post { body: String, answer: String },
+    Withhold,
+    Result(String),
+    Say(String),
+    Hang,
+    End(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Report {
+    pub pid: u32,
+    pub env: BTreeMap<String, String>,
+    pub args: Vec<String>,
+    pub dir: String,
+    pub cwd: String,
+    pub prompt: String,
+    pub descriptors: BTreeMap<u32, String>,
+}
+
+pub fn pairs() -> [String; 2] {
+    [
+        format!("{ROLE}=agent"),
+        format!("{ADDRESS}=127.0.0.1:{{port}}"),
+    ]
+}
+
+pub fn words(case: &str, fifo: &Path, acts: &[Act]) -> Vec<OsString> {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let acts = serde_json::to_string(acts).expect("the script encodes");
+    let mut words: Vec<OsString> = ["/bin/sh", "-c", LINE].map(OsString::from).into();
+    words.extend([exe.into(), case.into()]);
+    words.extend(FLAGS.map(OsString::from));
+    words.extend([fifo.into(), acts.into(), "port={port}".into()]);
+    words
+}
+
+pub fn play() {
+    if std::env::var_os(ROLE).is_none() {
+        return;
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let [.., fifo, acts, _] = &args[..] else {
+        panic!("the script's words: {args:?}");
+    };
+    let mut fifo = File::options().write(true).open(fifo).expect("the FIFO");
+    let descriptors = descriptors();
+    let acts: Vec<Act> = serde_json::from_str(acts).expect("the script decodes");
+    let mut front = Front {
+        input: io::stdin(),
+        output: File::options()
+            .write(true)
+            .open("/proc/self/fd/9")
+            .expect("the protocol's stream"),
+    };
+    front.respond("initialize", json!({"protocolVersion": 1}));
+    let session = front.respond("session/new", json!({"sessionId": "s1"}));
+    let asked = front.request("session/prompt");
+    let report = Report {
+        pid: std::process::id(),
+        env: std::env::vars().collect(),
+        args,
+        dir: shown(&std::env::current_dir().expect("the working directory")),
+        cwd: text(&session["params"]["cwd"]),
+        prompt: text(&asked["params"]["prompt"][0]["text"]),
+        descriptors,
+    };
+    let report = serde_json::to_vec(&report).expect("the report encodes");
+    fs::write(REPORT, report).expect("the report");
+    let mut held = Vec::new();
+    for act in acts {
+        match act {
+            Act::Post { body, answer } => assert_eq!(post(&body), answer),
+            Act::Withhold => {
+                let mut stream = connected();
+                let head = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\n";
+                stream.write_all(head.as_bytes()).expect("the head");
+                held.push(stream);
+                fifo.write_all(b"x").expect("the FIFO takes a byte");
+            }
+            Act::Result(document) => fs::write("result.json", document).expect("the document"),
+            Act::Say(line) => front.say(&line),
+            Act::Hang => std::thread::sleep(HANG),
+            Act::End(reason) => front.result(&asked, json!({"stopReason": reason})),
+        }
+    }
+    let _ = io::copy(&mut front.input, &mut io::sink());
+    std::process::exit(0);
+}
+
+struct Front {
+    input: io::Stdin,
+    output: File,
+}
+
+impl Front {
+    fn request(&mut self, method: &str) -> Value {
+        let mut line = String::new();
+        self.input.lock().read_line(&mut line).expect("a line");
+        let request: Value = serde_json::from_str(&line).expect("a request");
+        assert_eq!(request["method"], method);
+        request
+    }
+
+    fn respond(&mut self, method: &str, result: Value) -> Value {
+        let request = self.request(method);
+        self.result(&request, result);
+        request
+    }
+
+    fn result(&mut self, request: &Value, result: Value) {
+        let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+        self.say(&response.to_string());
+    }
+
+    fn say(&mut self, line: &str) {
+        let line = format!("{line}\n");
+        self.output.write_all(line.as_bytes()).expect("a line");
+    }
+}
+
+fn shown(path: &Path) -> String {
+    path.to_str().expect("a UTF-8 path").to_owned()
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().expect("a text").to_owned()
+}
+
+fn connected() -> TcpStream {
+    let address = std::env::var(ADDRESS).expect("the provider's address");
+    TcpStream::connect(address).expect("the listener takes a connection")
+}
+
+fn post(body: &str) -> String {
+    let mut stream = connected();
+    let head = "POST /messages HTTP/1.1\r\nhost: localhost\r\nx-api-key: none\r\n";
+    let request = format!("{head}content-length: {}\r\n\r\n{body}", body.len());
+    stream.write_all(request.as_bytes()).expect("the request");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("the answer");
+    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer's head");
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    body.to_owned()
+}
+
+fn descriptors() -> BTreeMap<u32, String> {
+    let listing = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+    let entries = listing.map(|entry| entry.expect("an entry"));
+    let read = entries.filter_map(|entry| {
+        let target = fs::read_link(entry.path()).ok()?;
+        let number = entry.file_name().to_str()?.parse().ok()?;
+        Some((number, shown(&target)))
+    });
+    read.collect()
+}
+
+pub fn read_report(place: &Path) -> Report {
+    let report = fs::read(place.join(REPORT)).expect("the program's report");
+    serde_json::from_slice(&report).expect("the report decodes")
+}
+
+pub fn judge_descriptors(report: &Report, held: &[u32], fifo: &Path) {
+    let (listing, fifo) = (format!("/proc/{}/fd", report.pid), shown(fifo));
+    for (number, target) in &report.descriptors {
+        let expected = match number {
+            0 | 9 => target.starts_with("pipe:"),
+            1 | 2 => target == "/dev/null",
+            _ => held.contains(number) || *target == fifo || *target == listing,
+        };
+        assert!(expected, "descriptor {number} of the program is {target}");
+    }
+    let given = [0, 1, 2, 9].map(|number| report.descriptors.contains_key(&number));
+    assert_eq!(given, [true; 4], "the program's four streams");
+}
