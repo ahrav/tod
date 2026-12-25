@@ -8604,5 +8604,33 @@ mod acceptance {
             let stand_in = world.rig.ports.model_access();
             assert_eq!((stand_in.calls().len(), stand_in.forwards().len()), (0, 0));
         }
+
+        #[test]
+        fn a_provider_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let name = "a_provider_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = [provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let task = world.task("paused");
+            let run = bodies.iter().map(|body| asks(body)).collect();
+            let mut hand = provider_hand(&world, &policy, vec![run]);
+            hand.start();
+            world.rig.pause();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            forwarded(&world, &policy, &[]);
+            let after = snapshot(world.rig.observer());
+            assert_eq!(after, before, "no entry and no hold stands");
+            world.rig.resume();
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = hand.answered(2);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            forwarded(&world, &policy, &bodies[1..]);
+            one_entry(&world, task, TraceLabel::Request);
+            settled(&world, 228_000);
+        }
     }
 }
