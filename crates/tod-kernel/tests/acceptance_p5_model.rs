@@ -5200,48 +5200,49 @@ mod acceptance {
                 PortErrorKind::Refused,
                 PortErrorKind::OutcomeUnknown,
             ];
-            let kind = kinds[draws.index(3)];
             let body = no_text(&mut draws, 100);
             let part = ContentHash::of(&body);
             let listed = Manifest::new(vec![EvidenceRef::Blob(part)], vec![], 100, part);
             let manifest = listed.unwrap().to_bytes().unwrap();
             let detail = "a blob store's own detail";
-            let missing = KernelError::Trace(TraceError::MissingPart(0));
-            for (leg, refusal, refused) in [
-                ("part", kind_alone(kind), vec![part]),
-                ("read-back", kind_alone(kind), vec![part]),
-                ("lost part", missing, vec![part]),
-                (
-                    "manifest",
-                    kind_alone(kind),
-                    vec![ContentHash::of(&manifest)],
-                ),
-                ("other manifest", KernelError::Contended, vec![]),
-            ] {
-                let case = Case::new(policy.clone(), ROOMY);
-                let handle = case.handle();
-                let lease = handle.worker.lease(&case.rig, case.scope);
-                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
-                let (blobs, error) = (&handle.blobs, PortError::new(kind, detail));
-                match leg {
-                    "part" => blobs.fail_put_of(&body, error),
-                    "read-back" => blobs.fail_next_get(error),
-                    "lost part" => blobs.lose_next_get(),
-                    "manifest" => blobs.fail_put_of(&manifest, error),
-                    _ => blobs.answer_put_of(&manifest, b"other bytes"),
+            for kind in kinds {
+                let missing = KernelError::Trace(TraceError::MissingPart(0));
+                for (leg, refusal, refused) in [
+                    ("part", kind_alone(kind), vec![part]),
+                    ("read-back", kind_alone(kind), vec![part]),
+                    ("lost part", missing, vec![part]),
+                    (
+                        "manifest",
+                        kind_alone(kind),
+                        vec![ContentHash::of(&manifest)],
+                    ),
+                    ("other manifest", KernelError::Contended, vec![]),
+                ] {
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let handle = case.handle();
+                    let lease = handle.worker.lease(&case.rig, case.scope);
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                    let (blobs, error) = (&handle.blobs, PortError::new(kind, detail));
+                    match leg {
+                        "part" => blobs.fail_put_of(&body, error),
+                        "read-back" => blobs.fail_next_get(error),
+                        "lost part" => blobs.lose_next_get(),
+                        "manifest" => blobs.fail_put_of(&manifest, error),
+                        _ => blobs.answer_put_of(&manifest, b"other bytes"),
+                    }
+                    let tried = handle.worker.hooked().commit_attempts().len();
+                    let answer = handle.provide(&case, &lease, case.run, &body);
+                    assert_eq!(answer, Err(refusal), "the {leg} leg");
+                    assert_eq!(blobs.refused(), refused, "the {leg} leg's blob");
+                    assert_eq!(
+                        handle.worker.hooked().commit_attempts()[tried..],
+                        [Ok(()), Ok(())],
+                        "the {leg} leg reserves once and settles once"
+                    );
+                    case.spent(&[], 0);
+                    assert_eq!(case.entry(TraceLabel::Request, 0), None, "the {leg} leg");
+                    case.forwarded_alone(0);
                 }
-                let tried = handle.worker.hooked().commit_attempts().len();
-                let answer = handle.provide(&case, &lease, case.run, &body);
-                assert_eq!(answer, Err(refusal), "the {leg} leg");
-                assert_eq!(blobs.refused(), refused, "the {leg} leg's blob");
-                assert_eq!(
-                    handle.worker.hooked().commit_attempts()[tried..],
-                    [Ok(()), Ok(())],
-                    "the {leg} leg reserves once and settles once"
-                );
-                case.spent(&[], 0);
-                assert_eq!(case.entry(TraceLabel::Request, 0), None, "the {leg} leg");
-                case.forwarded_alone(0);
             }
         }
 

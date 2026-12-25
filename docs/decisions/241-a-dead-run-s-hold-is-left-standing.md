@@ -20,6 +20,6 @@ What a kill ahead of each commit of an answered call leaves:
 
 **No stored record pairs a hold with its call.** A hold holds a correlation id, an amount and a time, and a trace entry
 holds no correlation id. So a reader classes a dead call from the trace alone: a `request` entry with no terminal entry
-may have been sent and billed, by at most its quote. Holds that stand accumulate, and at a full cap every call of the
-scope answers `Denied(Budget)`. The rule that clears such a hold is a later ticket's, due ahead of the first real
+may have been sent and billed, by at most its quote. When settled spend plus holds equals the cap, a positive quote
+is denied and a zero quote still fits. The rule that clears such a hold is a later ticket's, due ahead of the first real
 provider. It must tell a hold whose call was never sent from one whose call may have been billed.
