@@ -223,6 +223,9 @@ pub trait ModelAccess: Send + Sync {
     ///    either. A `forward` or a `call` under a spent id, overlapping the first or after it, sends nothing
     ///    and answers `Invalid` at once. `submit` keeps ids of its own.
     /// 4. `ModelAnswer::output` contains the provider's answer body as the adapter received it.
+    ///
+    /// Request-body acceptance and forwarding rules:
+    /// `docs/decisions/241-forward-sends-a-provider-request-body-once-as-received.md`.
     fn forward(
         &self,
         correlation: CorrelationId,
@@ -636,6 +639,7 @@ pub fn conformance_offsets(model: &dyn ModelAccess, request: &ModelRequest<'_>, 
     }
 }
 
+/// The suite checks quote bounds and correlation ID reuse.
 pub fn conformance_forward(
     model: &dyn ModelAccess,
     requests: [&ProviderRequest<'_>; 2],
