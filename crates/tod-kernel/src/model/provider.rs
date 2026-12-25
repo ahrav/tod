@@ -13,6 +13,10 @@ const PART_LEN: usize = 8_192;
 /// A body's manifest reserves 47 bytes of `MAX_MANIFEST_LEN` for its frame and allows 33 bytes for each blob part.
 const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
+/// The `ModelFault` is `Some` where the call's `ModelError` became the `ModelOutcome`, and `None` for every other
+/// outcome.
+type Classed = (ModelOutcome, Option<ModelFault>);
+
 impl Kernel {
     /// `provider_call` forwards `body` at most once per call, after reserving the quoted cost and successfully
     /// recording `body`.
@@ -33,12 +37,38 @@ impl Kernel {
         body: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
+        let (outcome, _) = self.charged_provider_call(lease, run, policy, body, Some(limit));
+        outcome.map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn charged_provider_call(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ProviderPolicy,
+        body: &[u8],
+        limit: Option<Cost>,
+    ) -> (Result<Classed, KernelError>, Cost) {
+        let mut charged = NOTHING;
+        let outcome = self.provider_turn(lease, run, policy, body, limit, &mut charged);
+        (outcome, charged)
+    }
+
+    fn provider_turn(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        policy: &ProviderPolicy,
+        body: &[u8],
+        limit: Option<Cost>,
+        charged: &mut Cost,
+    ) -> Result<Classed, KernelError> {
         let (task, mut admission, _) = self.begun(lease, run)?;
         let position = self.request_position(&task, run)?;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
-        if hold > limit {
-            return Ok(ModelOutcome::OverLimit);
+        if limit.is_none_or(|limit| hold > limit) {
+            return Ok((ModelOutcome::OverLimit, None));
         }
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
@@ -67,8 +97,11 @@ impl Kernel {
             };
             model.forward(correlation, &request).and_then(bounded)
         });
-        let mut charged = NOTHING;
-        turn.close(sent, &admission, &mut charged)
+        let class = match &sent {
+            Ok(Err(error)) => Some(error.fault()),
+            _ => None,
+        };
+        Ok((turn.close(sent, &admission, charged)?, class))
     }
 
     fn request_position(&self, task: &Task, run: RunId) -> Result<u64, KernelError> {
