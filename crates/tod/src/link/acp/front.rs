@@ -37,12 +37,16 @@ impl<'a> Front<'a> {
         Ok(Self { open, cwd, prompt })
     }
 
+    /// `Ok(Some(end))` signals that the prompt's response ended the turn; `Ok(None)` signals that the turn continues.
+    /// `step` treats a `null` id as absent. For requests with a non-null id, `step` accepts an `i64` or a string and
+    /// returns `Err(Failed)` for other values.
     pub(super) fn step(
         &mut self,
-        line: &[u8],
+        mut line: Vec<u8>,
         output: &mut impl Write,
     ) -> Result<Option<TurnEnd>, Failed> {
-        let Ok(Value::Object(message)) = serde_json::from_slice(line) else {
+        unsign_zeros(&mut line);
+        let Ok(Value::Object(message)) = serde_json::from_slice(&line) else {
             return Err(Failed);
         };
         let id = message.get("id").filter(|id| !id.is_null());
@@ -106,6 +110,29 @@ impl<'a> Front<'a> {
     }
 }
 
+/// `unsign_zeros` replaces the minus sign in integer `-0` tokens with a space when another byte follows, so
+/// `serde_json` parses them as integer zero rather than floating-point zero.
+fn unsign_zeros(line: &mut [u8]) {
+    let (mut in_string, mut escaped, mut last) = (false, false, b' ');
+    for at in 0..line.len() {
+        let byte = line[at];
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = in_string,
+            b'"' => in_string = !in_string,
+            b'-' if !in_string && !matches!(last, b'e' | b'E') => {
+                if let [b'0', behind, ..] = line[at + 1..]
+                    && !matches!(behind, b'0'..=b'9' | b'.' | b'e' | b'E')
+                {
+                    line[at] = b' ';
+                }
+            }
+            _ => {}
+        }
+        last = byte;
+    }
+}
+
 fn request(
     open: Open,
     method: &str,
@@ -152,4 +179,24 @@ fn options(params: &Value) -> Option<Vec<(&str, &str)>> {
             Some((id.as_str()?, kind.as_str()?))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsign_zeros;
+
+    #[test]
+    fn a_minus_ahead_of_an_integer_zero_alone_becomes_a_space() {
+        for (written, expected) in [
+            (r#"{"id":-0}"#, r#"{"id": 0}"#),
+            ("[-0,-0]\n", "[ 0, 0]\n"),
+            ("[-0.5,-0e1,-0E1,-00,-10]", "[-0.5,-0e1,-0E1,-00,-10]"),
+            ("[1e-0,1E-0]", "[1e-0,1E-0]"),
+            (r#"["-0","\"-0","\\",-0]"#, r#"["-0","\"-0","\\", 0]"#),
+        ] {
+            let mut line = written.as_bytes().to_vec();
+            unsign_zeros(&mut line);
+            assert_eq!(line, expected.as_bytes(), "{written}");
+        }
+    }
 }
