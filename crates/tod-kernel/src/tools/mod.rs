@@ -208,18 +208,30 @@ impl Kernel {
         })
     }
 
+    /// `serve_gone` returns `Ok(true)` when a report in `jobs` has presence `Gone`, `lease_held` succeeds, and every
+    /// `serve_call` succeeds, including when `is_clear` returns `false`.
+    ///
+    /// When `serve_call` invokes `cancel`, `serve_gone` calls `is_clear`. `serve_gone` calls `cancel_call` if `is_clear`
+    /// returns `true` and leaves the wait `Open` otherwise. See
+    /// `docs/decisions/501-the-waking-pass-cancels-a-gone-call-only-where-the-worker-ha.md`.
     pub(crate) fn serve_gone(
         &self,
         lease: &Lease,
         owner: &Task,
         jobs: &[JobReport],
+        is_clear: impl Fn() -> bool,
     ) -> Result<bool, KernelError> {
         if !jobs.iter().any(|job| job.presence == Presence::Gone) {
             return Ok(false);
         }
         self.lease_held(lease)?;
         for report in jobs {
-            self.serve_call(owner, report, |_| self.cancel_call(lease, report.job))?;
+            self.serve_call(owner, report, |_| {
+                if !is_clear() {
+                    return Ok(());
+                }
+                self.cancel_call(lease, report.job)
+            })?;
         }
         Ok(true)
     }
