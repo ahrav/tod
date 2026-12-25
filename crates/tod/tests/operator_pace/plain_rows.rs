@@ -1458,6 +1458,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "refused" => refused(label, kept),
             "put-back" => put_back(label, kept),
             "judged" => judged(label, kept),
+            "unit-mark" => unit_mark(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
@@ -2241,6 +2242,88 @@ fn judged(label: &str, kept: Option<&Path>) {
             health_of(root)
         );
     }
+    case.finish();
+    held.finish();
+}
+
+fn unit_mark(label: &str, kept: Option<&Path>) {
+    if !manager() {
+        return;
+    }
+    let watch = knob("TOD_PLAIN_WATCH_S", 8);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (root, mut fed) = (case.root(), Vec::new());
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let (process, came) = service(root, &side, None, &[]);
+    let keys = posts(&side, "unit-mark-a", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(90));
+    let said = ended(process, support::SIGTERM);
+    let mark = root.join("var/tod/restoring");
+    std::fs::write(&mark, "").expect("the mark is laid");
+    let ends = held.root().join("ends");
+    let settings = unit_settings(&ends, 0);
+    let (lines, at, from) = (side.lines(), now_ms(), Instant::now());
+    let unit = file_unit("mark", &settings, root, &side);
+    let mut looks = Vec::new();
+    for second in 1..=watch {
+        std::thread::sleep(Duration::from_secs(second).saturating_sub(from.elapsed()));
+        looks.push(format!(
+            "{second} s: {}; the health file {}",
+            shown_line(&unit),
+            health_of(root)
+        ));
+    }
+    let refused = side.text("err").lines().count();
+    let removed = Instant::now();
+    std::fs::remove_file(&mark).expect("the mark is taken away");
+    let came_up = comes_inside(Duration::from_secs(20), || {
+        side.lines() > lines && health_through(&side).is_ok()
+    });
+    let came_ms = removed.elapsed().as_millis();
+    let state = shown_line(&unit);
+    let behind = posts(&side, "unit-mark-b", 5, &mut fed);
+    let again = rested(&side, Duration::from_secs(30));
+    let word = ctl(&["start", &unit.name]);
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (worded, health) = (shown_line(&unit), health_of(root));
+    let later = posts(&side, "unit-mark-c", 3, &mut fed);
+    let later_rest = rested(&side, Duration::from_secs(30));
+    let took = unit.stop();
+    std::thread::sleep(Duration::from_millis(500));
+    let journal = manager_said(&unit, at);
+    let count = |word: &str| {
+        journal
+            .iter()
+            .filter(|(_, line)| line.contains(word))
+            .count()
+    };
+    let counts = (
+        count("Scheduled restart job"),
+        count("Failed with result"),
+        count("Start request repeated too quickly"),
+        count("Started"),
+    );
+    let last: Vec<&(u64, String)> = journal.iter().rev().take(8).collect();
+    let name = unit.name.clone();
+    drop(unit);
+    let unlinked = ctl(&["disable", "--runtime", &name]);
+    println!(
+        "{label}: unit-mark: the unit's settings {settings:?}; a first life by a plain child healthy \
+         {came} ms on, five keys {keys:?}, at rest {rest:?}, {said}; the mark laid and the unit \
+         started; looks: {looks:?}; lines on standard error by then: {refused}; the mark taken away \
+         {watch} s behind the unit's start; healthy by itself={came_up} {came_ms} ms behind the \
+         removal, the unit then: {state}; five keys {behind:?}; at rest {again:?}; systemctl start \
+         said {word:?}, 1.5 s on the unit: {worded}, the health file {health}; three keys {later:?}; \
+         at rest {later_rest:?}; systemctl stop took {took} ms; what the manager gave its stop hook, \
+         one line an end: {}; the manager's lines by kind (scheduled restarts, failed results, \
+         start limit, started): {counts:?}; its last eight lines, newest first: {last:?}; the link \
+         taken out: {}; rows of {} keys: {}",
+        ends_read(&ends),
+        unlinked.0,
+        fed.len(),
+        rows(root, &fed).line()
+    );
     case.finish();
     held.finish();
 }
