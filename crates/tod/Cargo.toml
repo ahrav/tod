@@ -58,6 +58,10 @@ name = "deploy_contract"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[example]]
+name = "recovered_intake"
+test = true
+
+[[example]]
 name = "stress_root"
 required-features = ["intake-spool", "destination-file", "host-os"]
 

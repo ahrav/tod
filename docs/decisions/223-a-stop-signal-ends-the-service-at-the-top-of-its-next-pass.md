@@ -68,10 +68,11 @@ In `crates/tod/tests/deploy_contract.rs`:
   `Host::system` and holds its first pass open. Three posts are answered 202, the log holds bytes, and the signal
   comes. The child ends at status 0 after that one pass, the log holds 0 bytes, no arrival has an event, and the next
   start leaves one event and one finished task for each.
-- `a_request_in_service_at_a_stop_signal_is_answered_202_and_stands_at_the_next_start`: a connection has sent its
+- `a_request_in_service_at_a_stop_signal_settles_before_the_final_store_health_check`: a connection has sent its
   request but the last byte when the signal comes. The child prints a mark at the loop's read of the stop, and the last
   byte follows that mark. The answer is 202, the child ends at status 0, the log holds 0 bytes, and the next start leaves
-  one event and one finished task of the arrival.
+  one event and one finished task of the arrival. When the same append kills the producer handle, the answer is 503,
+  the health file reads `unhealthy` with `stores`, and the process names the failed producer and exits 1.
 - `an_arrival_and_then_a_stop_signal_each_end_an_idle_wait_with_no_period`: the child's wait is the host's own, called
   with the longest period. A post ends the first wait and the signal the second, so an intake whose wake is lost, or a
   handler that sets the flag and does not wake the wait, leaves the child to the case's hang guard.
@@ -118,8 +119,8 @@ service's own answer to the signal is held by the cases above, which run `Host::
   the client.
 - Behind the first of these signals each later SIGTERM and SIGINT does nothing, so neither ends a pass or a close that
   hangs. The unit's SIGKILL does.
-- The loop reads no store fault between its last check of a pass and the read of the stop. A handle that fails in that
-  moment ends the service at status 0, as one that fails during the close does.
+- After the listener workers join, the entry checks the store handles before returning a clean stop. This includes
+  faults from requests that completed after the last pass. A failure inside a handle's destructor comes after this check.
 - Where every copy of the wake that `run::waking` returns has been dropped, each wait returns at once and an idle loop
   takes no rest. The service keeps a copy for the loop's life: `Host::system` gives one to the thread of the stop signal,
   and the entry gives one to the listener's handler. So no guard is built for that state. A later caller that drops

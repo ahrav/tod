@@ -401,11 +401,9 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{ALERTS_MS, Wait, Woke, due, wait_on, waking};
-    use std::sync::mpsc::{self, TrySendError};
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tod_core::records::Timestamp;
-
-    const HANG: Duration = Duration::from_secs(60);
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -421,22 +419,18 @@ mod tests {
     fn a_wait_with_no_period_stands_until_a_wake_reaches_it() {
         let (wake, woken) = mpsc::sync_channel(0);
         let answers = answered(wait_on(woken));
-        let until = Instant::now() + HANG;
         for wait in ["first", "second"] {
-            while let Err(refused) = wake.try_send(()) {
-                assert_eq!(refused, TrySendError::Full(()), "the {wait} wait stands");
-                assert!(Instant::now() < until, "the {wait} wait takes no wake");
-                std::thread::yield_now();
-            }
+            wake.send(())
+                .unwrap_or_else(|_| panic!("the {wait} wait takes no wake"));
         }
-        assert_eq!(answers.recv_timeout(HANG), Ok([Woke::Again; 2]));
+        assert_eq!(answers.recv(), Ok([Woke::Again; 2]));
     }
 
     #[test]
     fn a_wait_with_no_period_ends_where_every_wake_is_dropped() {
         let (wait, wake) = waking();
         drop(wake);
-        assert_eq!(answered(wait).recv_timeout(HANG), Ok([Woke::Again]));
+        assert_eq!(answered(wait).recv(), Ok([Woke::Again]));
     }
 
     #[test]

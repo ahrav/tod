@@ -339,7 +339,7 @@ fn served(args: &args::Args, root: &Path, host: Host, references: References, cl
         settled: settled_flag.clone(),
     });
     let address = wired.listener.address();
-    let _serving = match wired.listener.serve(handler) {
+    let serving = match wired.listener.serve(handler) {
         Ok(serving) => serving,
         Err(error) => return listener_down(&mut health, address, format!("{error:?}")),
     };
@@ -368,9 +368,17 @@ fn served(args: &args::Args, root: &Path, host: Host, references: References, cl
         }
         return status;
     }
-    if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
+    let status = if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         let found = "the start line was not written inside 100 ms";
-        return said(rooted("standard output", found));
+        said(rooted("standard output", found))
+    } else {
+        status
+    };
+    drop(serving);
+    if let Some(refusal) = faults.named(wired.layout.data()) {
+        let status = run::unhealthy(&mut health);
+        said(refusal);
+        return status;
     }
     status
 }

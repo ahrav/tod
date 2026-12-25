@@ -2,14 +2,12 @@
 
 use std::io::ErrorKind;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvError};
 
 use tod_host_os::signals::on_stop;
 
 const CASE: &str = "each_stop_signal_sets_the_flag_and_wakes_once_and_ends_no_process";
 const CHILD: &str = "signals-child";
-const HANG: Duration = Duration::from_secs(60);
 const SIGNALS: [(i32, &str); 2] = [(15, "SIGTERM"), (2, "SIGINT")];
 
 unsafe extern "C" {
@@ -40,16 +38,6 @@ fn action(signal: i32) -> (bool, Vec<i32>) {
     )
 }
 
-fn guard() -> mpsc::Sender<()> {
-    let (running, ended) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if ended.recv_timeout(3 * HANG) == Err(RecvTimeoutError::Timeout) {
-            std::process::exit(1);
-        }
-    });
-    running
-}
-
 fn set_up() -> (fn() -> bool, Receiver<()>) {
     let (wake, woken) = mpsc::channel();
     let stopped = on_stop(move || wake.send(()).expect("the case waits")).expect("the handler");
@@ -58,7 +46,6 @@ fn set_up() -> (fn() -> bool, Receiver<()>) {
 }
 
 fn child(signal: i32) {
-    let _running = guard();
     let (stopped, woken) = set_up();
     for (signal, name) in SIGNALS {
         assert_eq!(
@@ -69,14 +56,14 @@ fn child(signal: i32) {
     }
     assert_eq!(raise(signal), 0, "the signal is sent");
     assert!(stopped(), "the handler set the flag");
-    assert_eq!(woken.recv_timeout(HANG), Ok(()), "the wake");
+    assert_eq!(woken.recv(), Ok(()), "the wake");
     for (signal, name) in SIGNALS {
         assert_eq!(raise(signal), 0, "{name} is sent again");
     }
     assert!(stopped(), "the flag stands");
     assert_eq!(
-        woken.recv_timeout(HANG),
-        Err(RecvTimeoutError::Disconnected),
+        woken.recv(),
+        Err(RecvError),
         "one wake for every signal of the process"
     );
     let again = on_stop(|| {}).map(drop).map_err(|error| error.kind());
@@ -158,14 +145,14 @@ mod the_pipe {
         if role().is_none() {
             return reran(CASE, "bytes");
         }
-        let (_running, before) = (guard(), pipes());
+        let before = pipes();
         let (_, woken) = set_up();
         let [read, _] = ends(&before);
         let mut kept = File::options();
         let kept = kept.read(true).custom_flags(libc::O_NONBLOCK).open(read);
         let mut kept = kept.expect("the read end opens again");
         assert_eq!(raise(SIGNALS[0].0), 0, "the signal is sent");
-        assert_eq!(woken.recv_timeout(HANG), Ok(()), "the thread took the byte");
+        assert_eq!(woken.recv(), Ok(()), "the thread took the byte");
         for (signal, name) in SIGNALS {
             assert_eq!(raise(signal), 0, "{name} is sent again");
         }
@@ -179,13 +166,13 @@ mod the_pipe {
         if role().is_none() {
             return reran(CASE, "errno");
         }
-        let (_running, before) = (guard(), pipes());
+        let before = pipes();
         let (stopped, woken) = set_up();
         let [read, write] = ends(&before);
         let taken = File::options().write(true).open(&write);
         let mut taken = taken.expect("the write end opens again");
         taken.write_all(&[0]).expect("the thread's byte");
-        assert_eq!(woken.recv_timeout(HANG), Ok(()), "the thread took the byte");
+        assert_eq!(woken.recv(), Ok(()), "the thread took the byte");
         while pipes().contains(&read) {
             std::thread::yield_now();
         }

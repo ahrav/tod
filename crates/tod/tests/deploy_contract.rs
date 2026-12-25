@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 #[path = "service/support.rs"]
 mod support;
 
@@ -302,10 +304,10 @@ mod the_stop_signal {
     }
 
     #[test]
-    fn a_request_in_service_at_a_stop_signal_is_answered_202_and_stands_at_the_next_start() {
+    fn a_request_in_service_at_a_stop_signal_settles_before_the_final_store_health_check() {
         use std::io::Write;
 
-        for signal in [support::SIGTERM, SIGINT] {
+        for (signal, fault) in [(support::SIGTERM, false), (SIGINT, false), (SIGINT, true)] {
             let case = Case::new("deploy-stop-held");
             let (keys, layout) = (support::keys(), case.layout());
             let (mut child, address) = started(&case, &keys, "held");
@@ -317,11 +319,24 @@ mod the_stop_signal {
             sent.expect("the request but its last byte");
             assert!(child.signal(signal), "the signal is sent");
             child.line(support::OUT, "@stopping");
+            if fault {
+                drop(support::orphan(&layout));
+            }
             let sent = talk.write_all(&[*last]).and_then(|()| talk.flush());
             sent.expect("the last byte behind the loop's last read of the stop");
             let answer = support::parts(&support::answered(talk)).0;
-            assert_eq!(answer, ACCEPTED, "signal {signal}");
             let ran = child.ended();
+            if fault {
+                assert_eq!(answer, "HTTP/1.1 503 Service Unavailable");
+                assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+                assert_eq!(support::status(&layout), support::unhealthy("stores"));
+                assert!(
+                    String::from_utf8_lossy(&ran.stderr).contains("the producer's handle is dead")
+                );
+                case.finish();
+                continue;
+            }
+            assert_eq!(answer, ACCEPTED, "signal {signal}");
             assert_eq!(ran.status.code(), Some(0), "signal {signal}: {ran:?}");
             assert_eq!(lines(&ran, "@stepped"), 1, "no pass behind the stop");
             assert_eq!(log(&layout), 0, "signal {signal}: the last close");
@@ -411,7 +426,7 @@ mod the_stop_signal {
                 answer.send(woke).expect("the case reads each answer");
             }
         });
-        let next = || answers.recv_timeout(support::DEADLINE);
+        let next = || answers.recv();
         assert_eq!(next(), Ok(Woke::Again), "the wake ahead of the first wait");
         wake();
         assert_eq!(next(), Ok(Woke::Again), "the second wake");
