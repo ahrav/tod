@@ -8423,6 +8423,30 @@ mod acceptance {
         }
 
         #[test]
+        fn a_malformed_body_whose_fault_entry_is_in_doubt_names_the_error() {
+            let seed = tod_seed();
+            let name = "a_malformed_body_whose_fault_entry_is_in_doubt_names_the_error";
+            let mut draws = Stream::new(seed, name);
+            let policy = provider_policy(&mut draws);
+            let world = World::new();
+            world.set_cap(ROOMY);
+            world.task("doubt");
+            let mut hand = provider_hand(&world, &policy);
+            play_runs(&hand, seed, vec![vec![asks(&provider_body(&mut draws))]]);
+            hand.start();
+            let stand_in = world.rig.ports.model_access();
+            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
+            hand.store.lose_commit_reply_after(2);
+            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+            assert!(
+                matches!(refused, Some(KernelError::Trace(_))),
+                "{refused:?}"
+            );
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
+            settled(&world, 0);
+        }
+
+        #[test]
         fn a_run_is_served_the_kind_of_its_policy_alone() {
             let seed = tod_seed();
             let mut draws = Stream::new(seed, "a_run_is_served_the_kind_of_its_policy_alone");
