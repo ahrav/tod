@@ -47,6 +47,7 @@ fn child() {
         "busy" => the_stop_signal::busy(),
         "idle" => the_stop_signal::idle(),
         "held" => the_stop_signal::held(),
+        "unwritten" => the_stop_signal::unwritten(),
         "late" => the_stop_signal::late(),
         "conflict" => every_start_calls_the_connections_writer::conflicting(&dir),
         other => panic!("an unknown role {other}"),
@@ -166,6 +167,8 @@ mod the_stop_signal {
     use tod_reference_reader::Fault;
 
     const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
+    const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable";
+    const LISTENING: &str = "@listening ";
     const SIGINT: i32 = 2;
 
     fn system() -> Host {
@@ -198,6 +201,25 @@ mod the_stop_signal {
                 println!("@stopping");
             }
             stop
+        });
+        host
+    }
+
+    pub fn unwritten() -> Host {
+        support::fill(std::io::stdout());
+        let mut host = system();
+        let asked = Arc::clone(&host.stop_asked);
+        host.stops = support::stops(move |stop| match stop {
+            Stop::Written(status) => eprintln!("@written {}", status.word()),
+            Stop::Stepped(_) => {
+                for address in support::listeners() {
+                    eprintln!("{LISTENING}{address}");
+                }
+                while !asked() {
+                    std::thread::yield_now();
+                }
+            }
+            _ => {}
         });
         host
     }
@@ -327,7 +349,7 @@ mod the_stop_signal {
             let answer = support::parts(&support::answered(talk)).0;
             let ran = child.ended();
             if fault {
-                assert_eq!(answer, "HTTP/1.1 503 Service Unavailable");
+                assert_eq!(answer, UNAVAILABLE);
                 assert_eq!(ran.status.code(), Some(1), "{ran:?}");
                 assert_eq!(support::status(&layout), support::unhealthy("stores"));
                 assert!(
@@ -344,6 +366,51 @@ mod the_stop_signal {
             start_until_idle(&case, &clock, &["a"]);
             case.finish();
         }
+    }
+
+    #[test]
+    fn a_refused_start_line_at_a_stop_leaves_the_join_and_the_store_check_in_their_place() {
+        use std::io::Write;
+
+        let case = Case::new("deploy-stop-unwritten");
+        let (keys, layout) = (support::keys(), case.layout());
+        let stand_in = support::StandIn::serving(&keys);
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let mut command = support::rerun("child", "unwritten", case.root(), &LINE);
+        support::give(&mut command, &stand_in, &support::references());
+        command.stdout(writer).stderr(Stdio::piped());
+        let mut child = support::Child::start(command, "unwritten");
+        let address = child.line(support::ERR, LISTENING);
+        let address = address[LISTENING.len()..].parse().expect("an address");
+        let mut talk = support::shaken(address, &support::client(&keys, true));
+        let request = request("a");
+        let (last, held) = request.split_last().expect("a request");
+        let sent = talk.write_all(held).and_then(|()| talk.flush());
+        sent.expect("the request but its last byte");
+        assert!(child.signal(SIGINT), "the signal is sent");
+        let unwritten = child.line(support::ERR, "tod serve: ");
+        assert_eq!(
+            unwritten,
+            "tod serve: root: standard output: the start line was not written inside 100 ms"
+        );
+        drop(support::orphan(&layout));
+        let sent = talk.write_all(&[*last]).and_then(|()| talk.flush());
+        sent.expect("the last byte behind the refusal of the start line");
+        let answer = support::parts(&support::answered(talk)).0;
+        let ran = child.ended();
+        assert_eq!(answer, UNAVAILABLE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        let err = String::from_utf8_lossy(&ran.stderr);
+        let behind = err.split_once(&format!("{unwritten}\n"));
+        let spool = layout.data().join(SPOOL);
+        let named = format!(
+            "@written unhealthy\ntod serve: stores: {}: the producer's handle is dead\n",
+            spool.display()
+        );
+        assert_eq!(behind.map(|(_, behind)| behind), Some(&*named), "{err}");
+        drop(reader);
+        case.finish();
     }
 
     #[test]

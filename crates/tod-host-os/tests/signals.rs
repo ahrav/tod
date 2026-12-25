@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::io::ErrorKind;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvError};
 
 use tod_host_os::signals::on_stop;
@@ -38,7 +38,15 @@ fn action(signal: i32) -> (bool, Vec<i32>) {
     )
 }
 
+fn leave_with_the_parent() {
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(1);
+    });
+}
+
 fn set_up() -> (fn() -> bool, Receiver<()>) {
+    leave_with_the_parent();
     let (wake, woken) = mpsc::channel();
     let stopped = on_stop(move || wake.send(()).expect("the case waits")).expect("the handler");
     assert!(!stopped(), "ahead of the signal");
@@ -75,11 +83,17 @@ fn role() -> Option<String> {
 }
 
 fn reran(case: &str, role: &str) {
-    let ran = Command::new(std::env::current_exe().expect("the test binary"))
+    let mut child = Command::new(std::env::current_exe().expect("the test binary"))
         .args(["--exact", case, "--nocapture", "--test-threads=1", CHILD])
         .arg(role)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("the child runs");
+    let held = child.stdin.take();
+    let ran = child.wait_with_output().expect("the child's output");
+    drop(held);
     assert_eq!(ran.status.code(), Some(0), "{role}: {ran:?}");
     let out = String::from_utf8_lossy(&ran.stdout);
     assert!(out.contains("1 passed"), "{role}: the child ran: {out}");

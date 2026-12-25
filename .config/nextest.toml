@@ -1,1 +1,9 @@
 nextest-version = "0.9.77"
+
+# Each case below waits on a channel with no limit, so a lost wake ends the case as failed at 60 s.
+[[profile.default.overrides]]
+filter = '''
+(package(=tod-host-os) & binary(=signals) & (test(=each_stop_signal_sets_the_flag_and_wakes_once_and_ends_no_process) | test(=the_pipe::a_later_signal_writes_no_byte)))
+| (package(=tod) & binary(=deploy_contract) & test(=the_stop_signal::a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period))
+'''
+slow-timeout = { period = "30s", terminate-after = 2 }
