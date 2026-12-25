@@ -66,7 +66,9 @@ which keeps its bytes.
 standard streams and what the host's own process passed on. That the host passes on none is the precondition of
 `84-the-child-process-runner-is-built-behind-a-descriptor-check.md` ("the host holds no descriptor above 2 with
 close-on-exec clear"), which the ticket that wires the runner into the service holds through
-`descriptors::child_runner`.
+`descriptors::child_runner`. The scripted program of the cases takes its protocol's stream at descriptor 9: the
+listener has the number 3 in the link, and a shell redirection onto 3 would replace a listener that reached the
+program before the program lists its descriptors.
 
 **The limits.** No sandbox unit stands. The program runs as the host's user, reads that user's files and reaches any
 network address. Nothing ends a descendant of the program, or a program whose link was killed. That no configured pair
