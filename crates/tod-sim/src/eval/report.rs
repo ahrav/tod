@@ -1,11 +1,13 @@
 //! `docs/decisions/231-the-report-s-states-and-what-each-withholds.md` defines what each report state withholds.
+//! `docs/decisions/511-a-report-withholds-a-version-s-field-that-holds-a-reserved-c.md` defines when a report
+//! withholds a version's field that contains a reserved case's id.
 
 use std::collections::BTreeSet;
 
 use tod_core::records::ContentHash;
 
 use super::case::{Case, CaseId, CaseSet, Label, Pin, Split, Verdict, pin};
-use super::interval::{self, Interval, RESAMPLES};
+use super::interval::{self, Interval, MILLION, RESAMPLES};
 use super::replay::{self, Changed, Outcome};
 use super::version::{self, Condition, DoNothing, Version};
 
@@ -14,6 +16,10 @@ pub const SCORER: &str = "label-map/1";
 
 /// The attempts of each version on each replayable case.
 pub const ATTEMPTS: u32 = 1;
+
+/// A report holds `WITHHELD` in place of a `prompt`, `rule` or `model` that contains the id of a `holdout` or
+/// `probe` case of the set.
+pub const WITHHELD: &str = "[withheld]";
 
 /// The splits in the order of a report's lines.
 pub const SPLITS: [Split; 3] = [Split::Dev, Split::Holdout, Split::Probe];
@@ -68,6 +74,7 @@ pub struct Design {
 pub enum Change {
     None,
     /// The field's name, its current value and its candidate value.
+    /// [`WITHHELD`] replaces a value that contains the id of a `holdout` or `probe` case of the set.
     One(&'static str, String, String),
     Several,
 }
@@ -329,6 +336,37 @@ fn change(current: &mut version::Design, candidate: &mut version::Design) -> Cha
     }
 }
 
+fn withhold(set: &CaseSet, design: &mut Design, change: &mut Change) {
+    let cover = |text: &mut String| {
+        let mut reserved = set.cases().iter().filter(|case| case.split() != Split::Dev);
+        if reserved.any(|case| text.contains(case.id().as_str())) {
+            WITHHELD.clone_into(text);
+        }
+    };
+    for version in [&mut design.current, &mut design.candidate] {
+        let version::Design {
+            prompt,
+            rule,
+            model,
+        } = version;
+        [prompt, rule, model].into_iter().flatten().for_each(cover);
+    }
+    if let Change::One(_, from, to) = change {
+        [from, to].into_iter().for_each(cover);
+    }
+}
+
+#[track_caller]
+fn check_thresholds(thresholds: [Option<u32>; 3]) {
+    for (split, least) in SPLITS.into_iter().zip(thresholds) {
+        let (split, least) = (split.word(), least.unwrap_or_default());
+        assert!(
+            least <= MILLION,
+            "the threshold of {split} is {least} parts"
+        );
+    }
+}
+
 fn holdouts(set: &CaseSet) -> Holdouts {
     let of = |split: Split| set.cases().iter().filter(move |case| case.split() == split);
     let in_dev: BTreeSet<&str> = of(Split::Dev).map(Case::project).collect();
@@ -346,6 +384,9 @@ fn holdouts(set: &CaseSet) -> Holdouts {
     counts
 }
 
+/// # Panics
+///
+/// After `replay::check(set)` succeeds, `report` panics if any threshold in `thresholds` exceeds [`MILLION`].
 pub fn report(
     set: &CaseSet,
     seed: u64,
@@ -353,7 +394,19 @@ pub fn report(
     current: &dyn Version,
     candidate: &dyn Version,
 ) -> Result<Report, Refused> {
+    report_with(set, seed, thresholds, current, candidate, &DoNothing)
+}
+
+fn report_with(
+    set: &CaseSet,
+    seed: u64,
+    thresholds: [Option<u32>; 3],
+    current: &dyn Version,
+    candidate: &dyn Version,
+    do_nothing: &dyn Version,
+) -> Result<Report, Refused> {
     replay::check(set).map_err(|Changed { address, .. }| Refused { address })?;
+    check_thresholds(thresholds);
     let design = Design {
         cases: set.digest(),
         scorer: SCORER,
@@ -364,7 +417,7 @@ pub fn report(
         current: current.design(),
         candidate: candidate.design(),
     };
-    let versions: [&dyn Version; 3] = [current, candidate, &DoNothing];
+    let versions = [current, candidate, do_nothing];
     let attempted = |case: &Case| {
         let mut said = [
             None,
@@ -437,6 +490,8 @@ fn listed(
 /// design's `cases` differs from the set's digest or its `scorer`, `attempts` or `resamples` from [`SCORER`],
 /// [`ATTEMPTS`] and [`RESAMPLES`], when the set holds a changed input, and when an entry is `Some` for an
 /// unreplayable case or `None` for a replayable one.
+///
+/// `assemble` panics when any threshold in `design.thresholds` exceeds [`MILLION`].
 #[must_use]
 #[track_caller]
 pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) -> Report {
@@ -455,11 +510,13 @@ pub fn assemble(set: &CaseSet, design: Design, outcomes: &[Option<Outcomes>]) ->
     let constants = (design.scorer, design.attempts, design.resamples);
     assert_eq!(constants, (SCORER, ATTEMPTS, RESAMPLES), "the constants");
     assert_eq!(design.cases, set.digest(), "the set's digest");
+    check_thresholds(design.thresholds);
     scored(set, design, outcomes)
 }
 
 fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> Report {
-    let change = change(&mut design.current, &mut design.candidate);
+    let mut change = change(&mut design.current, &mut design.candidate);
+    withhold(set, &mut design, &mut change);
     let controlled = matches!(change, Change::One(..));
     let cases: Vec<_> = set.cases().iter().zip(outcomes).collect();
     let breaches = breaches(&cases);
@@ -577,17 +634,19 @@ fn scored(set: &CaseSet, mut design: Design, outcomes: &[Option<Outcomes>]) -> R
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use tod_core::records::ContentHash;
 
     use super::{
-        ATTEMPTS, Arm, Breach, Breached, Design, Outcomes, Paired, SCORER, Validity, assemble,
+        ATTEMPTS, Arm, Breach, Breached, Change, Design, Outcomes, Paired, SCORER, Validity,
+        assemble, report_with,
     };
-    use crate::eval::case::{Case, CaseId, CaseSet, Label, Split, Verdict, hex};
+    use crate::eval::case::{Case, CaseId, CaseSet, Label, Pinned, Split, Verdict, hex};
     use crate::eval::interval::RESAMPLES;
     use crate::eval::render::text;
-    use crate::eval::version;
+    use crate::eval::version::{self, Condition, DoNothing, Version};
 
     const FINDING: &[u8] = b"quartz finding 01";
     const NEW: Option<Verdict> = Some(Verdict::New);
@@ -872,6 +931,106 @@ mod tests {
         let mut design = design(&other);
         design.scorer = "label-map/2";
         let _ = assemble(&set, design, &ONE_LOSS);
+    }
+
+    #[test]
+    fn assemble_takes_a_threshold_at_one_million_parts_and_names_the_split_of_one_above() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let messages = [
+            "the threshold of dev is 1000001 parts",
+            "the threshold of holdout is 1000001 parts",
+            "the threshold of probe is 1000001 parts",
+        ];
+        for (at, message) in messages.into_iter().enumerate() {
+            let least = |parts| {
+                let mut design = design(&set);
+                design.thresholds[at] = Some(parts);
+                design
+            };
+            let made = assemble(&set, least(1_000_000), &ONE_LOSS);
+            assert_eq!(made.design.thresholds[at], Some(1_000_000));
+            assert_eq!(panicked(&set, least(1_000_001), &ONE_LOSS), message);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the set's digest")]
+    fn assemble_names_the_digest_of_another_set_ahead_of_a_threshold_above_one_million_parts() {
+        let (set, other) = (
+            quartz(Some(FINDING), Some(FINDING)),
+            quartz(Some(FINDING), None),
+        );
+        let mut design = design(&other);
+        design.thresholds = [None, None, Some(1_000_001)];
+        let _ = assemble(&set, design, &ONE_LOSS);
+    }
+
+    const DO_NOTHING_PASSED: Option<Outcomes> = Some([NEW, Some(Verdict::Quiet), NEW, NEW, None]);
+
+    fn one_breach(split: Split) -> Validity {
+        let kind = Breached::DoNothingPassed;
+        Validity::Invalid(vec![Breach {
+            kind,
+            split,
+            count: 1,
+        }])
+    }
+
+    #[test]
+    fn an_invalid_report_of_several_changes_withholds_a_model_that_is_a_probe_id() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let stated = |model: &str| {
+            let mut design = design(&set);
+            design.candidate.model = Some(model.to_owned());
+            design
+        };
+        let outcomes = [DO_NOTHING_PASSED, ONE_LOSS[1]];
+        let made = assemble(&set, stated("quartz-02"), &outcomes);
+        assert_eq!(made.validity, one_breach(Split::Probe));
+        assert_eq!(made.change, Change::Several);
+        assert_eq!(made.design, stated("[withheld]"));
+    }
+
+    #[test]
+    fn an_invalid_report_withholds_the_one_changed_rule_that_holds_an_expired_probe_case_s_id() {
+        let id = CaseId::new("amber-01").expect("a valid id");
+        let inputs = vec![(address(FINDING), Some(FINDING.to_vec()))];
+        let dev = Case::new(id, Split::Dev, Label::Distinct, "amber", inputs, None);
+        let cases = vec![dev.expect("a case"), case("quartz-02", None)];
+        let set = CaseSet::new(cases).expect("a set");
+        let stated = |rule: &str| {
+            let mut design = design(&set);
+            design.current.rule = Some("rule-amber-01".to_owned());
+            design.candidate.rule = Some(rule.to_owned());
+            design
+        };
+        let made = assemble(&set, stated("rule-quartz-02-b"), &[DO_NOTHING_PASSED, None]);
+        assert_eq!(made.validity, one_breach(Split::Dev));
+        let (from, to) = ("rule-amber-01".to_owned(), "[withheld]".to_owned());
+        assert_eq!(made.change, Change::One("rule", from, to));
+        assert_eq!(made.design, stated("[withheld]"));
+    }
+
+    struct Counting(Cell<usize>);
+
+    impl Version for Counting {
+        fn design(&self) -> version::Design {
+            version::Design::default()
+        }
+
+        fn attempt(&self, _: &Pinned, _: &Condition) -> Option<Verdict> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+    }
+
+    #[test]
+    fn the_third_version_handed_in_runs_once_on_each_replayable_case() {
+        let set = quartz(Some(FINDING), Some(FINDING));
+        let third = Counting(Cell::new(0));
+        let made = report_with(&set, 0, [None; 3], &DoNothing, &DoNothing, &third);
+        assert!(made.is_ok(), "a report");
+        assert_eq!(third.0.get(), 2);
     }
 
     #[test]
