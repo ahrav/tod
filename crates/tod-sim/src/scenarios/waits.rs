@@ -101,14 +101,14 @@ fn worked(
     })
 }
 
-fn rested(seed: u64, oracle: Oracle) -> Report {
+fn rested(seed: u64, oracle: Oracle, stepper: fn(Arc<TaskPlan>) -> Stepper) -> Report {
     captured(I6_RESTED, seed, || {
         let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_RESTED, seed);
         plan.worker = true;
         let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
         let plan = Arc::new(plan);
         scenario.slots[0].push(Box::new(Restarts::new(Arc::clone(&plan))));
-        scenario.slots.push(vec![Box::new(Stepper::new(plan))]);
+        scenario.slots.push(vec![Box::new(stepper(plan))]);
         run(scenario, I6_RESTED, seed, oracle)
     })
 }
@@ -154,7 +154,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I6_RESTED,
             invariant: 6,
-            run: rested,
+            run: |seed, oracle| rested(seed, oracle, Stepper::new),
         },
         Case {
             name: I11,
@@ -223,6 +223,46 @@ mod tests {
             }
             assert!(differs, "{name}: a control");
         }
+    }
+
+    #[test]
+    fn the_rested_case_draws_its_plan_under_its_own_name_and_leaves_it_to_a_worker_at_a_page_of_4()
+    {
+        use super::{Arc, I6_RESTED, I6_WORKER, PageLimit, Stepper, rested};
+        use crate::roles::intake::{BATCH, PUMP};
+        use crate::roles::tasks::{KIND_BIND, KIND_ROLE_ORDER, KIND_RUN_ORDER};
+        use crate::roles::waits::KIND_SETTLE;
+        fn at<const ROWS: usize>(plan: Arc<TaskPlan>) -> Stepper {
+            Stepper::paged(plan, PageLimit::new(ROWS).expect("a page of rows"))
+        }
+        let case = cases().into_iter().find(|case| case.name == I6_RESTED);
+        let case = case.expect("a listed case");
+        let (mut page_differs, mut name_differs) = (false, false);
+        for seed in 0..8 {
+            let listed = (case.run)(seed, Oracle::Off);
+            let digest = |stepper| rested(seed, Oracle::Off, stepper).digest();
+            assert_eq!(listed.digest(), digest(at::<4>), "seed {seed}");
+            page_differs |= listed.digest() != digest(at::<2>);
+            let records = listed.trace.records();
+            let plans = |d: &&_| {
+                let d: &crate::report::Decision = d;
+                (KIND_PLAN..=KIND_PLAN_DEADLINE).contains(&d.kind)
+            };
+            let recorded: Vec<(u16, u64)> = records
+                .iter()
+                .filter(plans)
+                .map(|d| (d.kind, d.value))
+                .collect();
+            let drawn = |under| TaskPlan::new(&I6_CRASH_SHAPE, under, seed).decisions();
+            assert_eq!(recorded, drawn(I6_RESTED), "seed {seed}");
+            name_differs |= recorded != drawn(I6_WORKER);
+            let made = |kind| records.iter().any(|record| record.kind == kind);
+            assert!(made(KIND_ROLE_ORDER), "seed {seed}: a plan's slot steps");
+            let left = [PUMP, BATCH, KIND_BIND, KIND_SETTLE, KIND_RUN_ORDER];
+            assert_eq!(left.map(made), [false; 5], "seed {seed}");
+        }
+        assert!(page_differs, "a control of the page");
+        assert!(name_differs, "a control of the name");
     }
 
     #[test]

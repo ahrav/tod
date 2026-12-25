@@ -241,9 +241,10 @@ mod tests {
     use crate::liveness::{PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
     use crate::plan_waits::{WaitRow, completion, correlation};
     use crate::ports::Grant;
-    use crate::ports::scripted::Seen;
     use crate::roles::faults::grant_delivery;
-    use crate::roles::fixture::{another, before_calls, past, planned, step_and_dispatch};
+    use crate::roles::fixture::{
+        another, before_calls, methods_since, past, planned, step_and_dispatch,
+    };
     use crate::roles::tasks::Slot;
     use crate::roles::{claim, passed_unknowns};
     use crate::scenarios::View;
@@ -495,15 +496,10 @@ mod tests {
                 (witness::ENDED, PER_END),
             ];
             let sent = rows.map(|(kind, calls)| {
-                let first = stage.rig.engine.seen().len();
+                let first = before_calls(&stage.rig, A);
                 assert_eq!(stage.step().1, calls, "{kind}, {unknowns} unknown");
                 assert_eq!(stage.count(kind), 1, "{kind}, {unknowns} unknown");
-                let seen = stage.rig.engine.seen().split_off(first);
-                let method = |entry: &Seen| match entry {
-                    Seen::Before(_, call) => Some(call.method),
-                    _ => None,
-                };
-                seen.iter().filter_map(method).collect::<Vec<_>>()
+                methods_since(&stage.rig, A, first).collect::<Vec<_>>()
             });
             assert!(sent[0].ends_with(&[Get, Get, Now, Commit]), "{sent:?}");
             let lookups = sent[1].iter().filter(|method| **method == Lookup);

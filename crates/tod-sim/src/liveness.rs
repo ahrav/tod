@@ -26,12 +26,13 @@ pub const PER_SEEK: u32 = 16;
 pub const PER_WAKE: u32 = 26;
 /// `PER_GRANT` is the count of port calls of a granted claim beyond `PER_SEEK`.
 pub const PER_GRANT: u32 = 4;
-/// The start of an admitted claim's run earns `PER_UNKNOWN` for each `Unknown` operation of its task, in addition
-/// to `PER_WAKE`.
+/// The first `started` end mark at which `passed_unknowns` returns `Some(unknowns)` for an admitted claim's task
+/// credits `unknowns.saturating_mul(PER_UNKNOWN)`.
 pub const PER_UNKNOWN: u32 = 2;
-/// The end of an admitted claim's run earns `PER_END`.
+/// An end mark with `ended` and without `started` credits `PER_END` where `passed_unknowns` returns `Some` for an
+/// admitted claim's task.
 pub const PER_END: u32 = 1;
-/// `credited` caps each phase's landed credit at `PASS_CREDIT`.
+/// `sum_credit` takes at most `PASS_CREDIT` of each phase's `landed_credit` into `credit`.
 pub const PASS_CREDIT: u32 = RUN_BOUND;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
 /// arrival floor.

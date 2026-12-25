@@ -1,21 +1,27 @@
 use std::sync::Arc;
 
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, PageLimit, Record, Transaction};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
-    CompartmentId, ContentHash, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind,
-    Operation, OperationId, OperationState, Position, ScopeId, Serves, Task, TaskId, TaskState,
-    WorkerId,
+    CompartmentId, ContentHash, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId,
+    EventKind, Operation, OperationId, OperationState, Position, ScopeId, Serves, Task, TaskId,
+    TaskState, WorkerId,
 };
-use tod_kernel::{EndCause, PassKind, WorkerPass};
+use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Step, StepEnd};
+use tod_kernel::{EndCause, Kernel, PassKind, WorkerPass};
 
-use super::{CASE, execute, passed, run_handle, scenario, script, source, to, witness};
-use crate::engine::{Run, STORE_START, most_claims};
-use crate::liveness::{PASS_CREDIT, PER_SEEK, PER_WAKE};
-use crate::ports::hold;
+use super::{
+    CASE, Hooks, execute, one_arrival, passed, run_handle, scenario, script, source, to, witness,
+};
+use crate::engine::{Run, STORE_START, after, most_claims};
+use crate::liveness::{PASS_CREDIT, PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
+use crate::plan_tasks::TaskPlan;
+use crate::ports::{Engine, Grant, Method, PassMark, SlotId, hold};
 use crate::report::{FailureId, Oracle, Report};
-use crate::roles::Did;
+use crate::roles::worker::{Stepper, witness as worker};
+use crate::roles::{Did, Role};
 use crate::scenarios::Scenario;
+use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
 use crate::slot::{Phase, SlotContext};
 
 const CLAIM: u32 = PER_SEEK + 4;
@@ -32,6 +38,10 @@ fn task(nth: u128) -> TaskId {
     TaskId::mint(STORE_START, nth).expect("an id")
 }
 
+fn own(nth: u128, ordinal: usize) -> DestinationId {
+    to((usize::try_from(nth).expect("a small ordinal") + ordinal) % 2)
+}
+
 struct Stage<'a> {
     ctx: &'a SlotContext,
     run: Arc<Run>,
@@ -39,7 +49,7 @@ struct Stage<'a> {
 }
 
 impl Stage<'_> {
-    fn store(&self, nth: u128, state: OperationState, operations: usize) {
+    fn store(&self, nth: u128, states: &[OperationState]) {
         let at = STORE_START;
         let scope = ScopeId::mint(at, 1).expect("an id");
         let home = CompartmentId::of(scope);
@@ -53,10 +63,11 @@ impl Stage<'_> {
         let mut puts = Transaction::new()
             .put(Record::Task(held), Expect::Absent)
             .put(Record::Event(event), Expect::Absent);
-        for ordinal in 0..operations {
+        for (ordinal, &state) in states.iter().enumerate() {
             let kind = EffectKind::new("send").expect("a valid label");
-            let id = OperationId::derive(home, task(nth), Serves::Goal, &kind, &to(ordinal));
-            let mut sent = Operation::new(id, task(nth), hash, to(ordinal), scope, home, at);
+            let to = own(nth, ordinal);
+            let id = OperationId::derive(home, task(nth), Serves::Goal, &kind, &to);
+            let mut sent = Operation::new(id, task(nth), hash, to, scope, home, at);
             sent.state = state;
             puts = puts.put(Record::Operation(sent), Expect::Absent);
         }
@@ -85,21 +96,49 @@ impl Stage<'_> {
     }
 
     fn raise(&self, nth: u128) -> bool {
+        self.raise_as(nth, TaskState::Running)
+    }
+
+    fn raise_as(&self, nth: u128, state: TaskState) -> bool {
         let key = tod_core::records::Key::Task(task(nth));
         let row = self.ctx.world().stored(&key).expect("the task");
         let Record::Task(mut held) = row.record().clone() else {
             panic!("a task under the task's key");
         };
+        held.state = state;
         held.fencing_token = held.fencing_token.successor().expect("a later token");
         held.grants_since_step += 1;
         let put = Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
         self.ctx.store().commit(put).is_ok()
     }
 
-    fn claim(&self, nth: u128, ends: impl FnOnce() -> bool) -> bool {
+    fn lose(&self, nth: u128) {
+        let mut sent = self.ctx.world().task_operations(task(nth)).remove(0);
+        sent.state = OperationState::Unknown;
+        let record = Record::Operation(sent);
+        let row = self.ctx.world().stored(&record.key());
+        let version = row.expect("the operation").version();
+        let put = Transaction::new().put(record, Expect::Version(version));
+        self.ctx.store().commit(put).expect("the commit applies");
+    }
+
+    fn grant(&self, nth: u128) -> bool {
         self.pass(PassKind::Claimed, || {
             self.read() && self.raise(nth) && self.calls(CLAIM - 2)
-        }) && self.pass(PassKind::Started, || self.calls(START))
+        })
+    }
+
+    fn start(&self) -> bool {
+        self.pass(PassKind::Started, || self.calls(START))
+    }
+
+    fn end(&self) -> bool {
+        self.pass(PassKind::Ended(EndCause::PeerGone), || self.calls(1))
+    }
+
+    fn claim(&self, nth: u128, ends: impl FnOnce() -> bool) -> bool {
+        self.grant(nth)
+            && self.start()
             && self.pass(PassKind::Ended(EndCause::PeerGone), || {
                 self.calls(1) && ends()
             })
@@ -113,8 +152,25 @@ impl Stage<'_> {
         self.run.core().credit
     }
 
-    fn guarded(&self) -> [Option<(TaskId, u32)>; 2] {
+    fn sums(&self) -> [u32; 2] {
+        let core = self.run.core();
+        [core.landed_credit[1], core.passed_credit[1]]
+    }
+
+    fn counted(&self, nth: u128) -> Option<u32> {
+        self.run.core().passed_claims[1].get(&task(nth)).copied()
+    }
+
+    fn guarded(&self) -> [Option<TaskId>; 2] {
         self.run.core().guarded
+    }
+
+    fn under_the_slot_s_id(&self) -> Self {
+        Stage {
+            holder: self.ctx.worker(),
+            run: Arc::clone(&self.run),
+            ..*self
+        }
     }
 }
 
@@ -138,7 +194,7 @@ fn staged(
         Ok(Did::Acted)
     });
     let planned = (0..tasks).map(|nth| {
-        let row = Row::new(delivery(nth), RowKind::Effect(to(0)));
+        let row = Row::new(delivery(nth), RowKind::Effect(own(nth, 0)));
         PlannedTask::new(vec![row], false)
     });
     let case = Scenario {
@@ -149,6 +205,16 @@ fn staged(
 }
 
 const LIVENESS: &[Phase] = &[Phase::Liveness];
+const LOST: &[OperationState] = &[OperationState::Unknown];
+const UNSENT: &[OperationState] = &[OperationState::Intended];
+
+fn stop(phase: &str, task: TaskId) -> String {
+    let most = most_claims();
+    format!(
+        "; the credit outside the ceiling of the {phase} phase stopped at claim {} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest",
+        most + 1
+    )
+}
 
 fn ends(report: &Report, bound: u32, planned: u32, guarded: Option<TaskId>, clipped: bool) {
     let failure = report.failure.as_ref().expect("the claims reach the bound");
@@ -159,15 +225,11 @@ fn ends(report: &Report, bound: u32, planned: u32, guarded: Option<TaskId>, clip
         "the liveness phase reached its bound of {bound} port calls, {planned} planned and {credit} for the passes of its workers, where"
     );
     assert!(detail.starts_with(&text), "{detail}");
-    let stop = "; the credit outside the ceiling stopped at claim ";
-    assert_eq!(detail.contains(stop), guarded.is_some(), "{detail}");
+    let guard = "; the credit outside the ceiling ";
+    let guards = usize::from(guarded.is_some());
+    assert_eq!(detail.matches(guard).count(), guards, "{detail}");
     if let Some(task) = guarded {
-        let most = most_claims();
-        let text = format!(
-            "{stop}{} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest",
-            most + 1
-        );
-        assert!(detail.contains(&text), "{detail}");
+        assert!(detail.contains(&stop("liveness", task)), "{detail}");
     }
     let stop = format!(
         "; the pass credit of the liveness phase stopped at its ceiling of {PASS_CREDIT} port calls"
@@ -178,7 +240,7 @@ fn ends(report: &Report, bound: u32, planned: u32, guarded: Option<TaskId>, clip
 #[test]
 fn a_slot_that_claims_one_passed_task_without_end_ends_at_the_liveness_bound_by_the_guard() {
     let report = staged(1, LIVENESS, |stage| {
-        stage.store(0, OperationState::Unknown, 1);
+        stage.store(0, LOST);
         let clock = stage.ctx.ports().clock;
         let ends = || {
             (0..4).for_each(|_| _ = clock.now());
@@ -192,9 +254,10 @@ fn a_slot_that_claims_one_passed_task_without_end_ends_at_the_liveness_bound_by_
 #[test]
 fn claims_of_a_task_with_an_open_row_gain_the_landed_credit_alone() {
     let report = staged(1, LIVENESS, |stage| {
-        stage.store(0, OperationState::Intended, 1);
+        stage.store(0, UNSENT);
         stage.claims(0, 4);
         assert_eq!(stage.credit(), [0, 4 * LANDED]);
+        assert_eq!(stage.counted(0), None);
         assert_eq!(stage.run.spent(), 1 + 4 * SENT);
         while stage.calls(1) {}
     });
@@ -204,7 +267,7 @@ fn claims_of_a_task_with_an_open_row_gain_the_landed_credit_alone() {
 #[test]
 fn a_slot_whose_every_pass_is_credited_behind_two_claims_of_a_passed_task_ends_by_the_ceiling() {
     let report = staged(1, LIVENESS, |stage| {
-        stage.store(0, OperationState::Unknown, 1);
+        stage.store(0, LOST);
         stage.claims(0, 2);
         while stage.pass(PassKind::Claimed, || stage.read()) {}
     });
@@ -214,7 +277,7 @@ fn a_slot_whose_every_pass_is_credited_behind_two_claims_of_a_passed_task_ends_b
 #[test]
 fn a_claim_of_a_passed_task_that_sends_a_call_more_than_its_credit_ends_at_the_liveness_bound() {
     let report = staged(1, LIVENESS, |stage| {
-        stage.store(0, OperationState::Unknown, 1);
+        stage.store(0, LOST);
         while stage.claim(0, || true) && stage.calls(1) {}
     });
     ends(&report, 793, 56, Some(task(0)), false);
@@ -228,19 +291,20 @@ fn the_restart_rule_s_constants_grant_a_task_that_makes_no_step_thirteen_claims_
 #[test]
 fn as_many_claims_of_one_passed_task_as_the_restart_rule_grants_keep_every_credit() {
     let report = staged(1, LIVENESS, |stage| {
-        stage.store(0, OperationState::Unknown, 1);
+        stage.store(0, LOST);
         stage.claims(0, most_claims());
         assert_eq!(stage.credit(), [0, most_claims() * SENT]);
         assert_eq!(stage.guarded(), [None; 2]);
     });
     passed(&report);
+    assert_eq!(report.liveness_calls, 1 + most_claims() * SENT);
     assert_eq!(report.witnesses.get(witness::GUARD_OVER), None);
 }
 
 #[test]
 fn one_claim_more_than_the_restart_rule_grants_keeps_its_landed_credit_and_meets_the_guard() {
     let report = staged(1, LIVENESS, |stage| {
-        stage.store(0, OperationState::Unknown, 1);
+        stage.store(0, LOST);
         stage.claims(0, most_claims() + 1);
         assert_eq!(stage.credit(), [0, most_claims() * SENT + LANDED]);
         while stage.calls(1) {}
@@ -253,7 +317,7 @@ fn one_claim_more_than_the_restart_rule_grants_keeps_its_landed_credit_and_meets
 fn each_passed_task_has_a_count_of_claims_of_its_own() {
     let report = staged(2, LIVENESS, |stage| {
         let most = most_claims();
-        (0..2).for_each(|nth| stage.store(nth, OperationState::Unknown, 1));
+        (0..2).for_each(|nth| stage.store(nth, LOST));
         for _ in 0..most {
             (0..2).for_each(|nth| stage.claims(nth, 1));
         }
@@ -262,8 +326,11 @@ fn each_passed_task_has_a_count_of_claims_of_its_own() {
         assert_eq!(stage.guarded(), [None; 2]);
         stage.claims(1, 1);
         assert_eq!(stage.credit(), [0, 2 * most * SENT + LANDED]);
-        assert_eq!(stage.guarded(), [None, Some((task(1), most + 1))]);
-        assert_eq!(stage.run.core().passed_claims[1][&task(0)], most);
+        assert_eq!(stage.guarded(), [None, Some(task(1))]);
+        assert_eq!(
+            [0, 1].map(|nth| stage.counted(nth)),
+            [Some(most), Some(most + 1)]
+        );
         while stage.calls(1) {}
     });
     ends(&report, 1_428, 112, Some(task(1)), false);
@@ -274,9 +341,9 @@ fn each_phase_has_a_count_of_claims_of_its_own() {
     let report = staged(1, &[Phase::Fault, Phase::Liveness], |stage| {
         let most = most_claims();
         let fault = most * SENT + LANDED;
-        let guarded = [Some((task(0), most + 1)), None];
+        let guarded = [Some(task(0)), None];
         if stage.ctx.phase() == Phase::Fault {
-            stage.store(0, OperationState::Unknown, 1);
+            stage.store(0, LOST);
             stage.claims(0, most + 1);
             assert_eq!(stage.credit(), [fault, 0]);
             assert_eq!(stage.guarded(), guarded);
@@ -293,22 +360,325 @@ fn each_phase_has_a_count_of_claims_of_its_own() {
 
 #[test]
 fn a_claim_gains_two_calls_an_unknown_operation_and_the_landed_credit_alone_under_a_slot_s_id() {
-    for (operations, own, credit) in [(1, false, 49), (2, false, 51), (1, true, 42)] {
+    let two: &[OperationState] = &[OperationState::Unknown; 2];
+    let beside: &[OperationState] = &[OperationState::Unknown, OperationState::Confirmed];
+    for (states, own, credit) in [
+        (LOST, false, 49),
+        (two, false, 51),
+        (beside, false, 49),
+        (LOST, true, 42),
+    ] {
         let report = staged(1, LIVENESS, move |stage| {
-            let holder = if own {
-                stage.ctx.worker()
-            } else {
-                stage.holder
-            };
-            let stage = Stage {
-                holder,
-                run: Arc::clone(&stage.run),
-                ..*stage
-            };
-            stage.store(0, OperationState::Unknown, operations);
+            let own = own.then(|| stage.under_the_slot_s_id());
+            let stage = own.as_ref().unwrap_or(stage);
+            stage.store(0, states);
             stage.claims(0, 1);
-            assert_eq!(stage.credit(), [0, credit], "{operations} {own}");
+            assert_eq!(stage.credit(), [0, credit], "{states:?}");
         });
         passed(&report);
+        assert_eq!(report.liveness_calls, 1 + SENT, "{states:?} {own}");
     }
+}
+
+#[test]
+fn a_second_start_of_one_claim_keeps_its_landed_credit_inside_the_ceiling() {
+    for (calls, bound, clipped) in [(START, 468, false), (PER_WAKE, 1_304, true)] {
+        let report = staged(1, LIVENESS, move |stage| {
+            stage.store(0, LOST);
+            assert!(stage.grant(0) && stage.start());
+            assert_eq!(stage.sums(), [0, CLAIM + START]);
+            let again = |_: &u32| stage.pass(PassKind::Started, || stage.calls(calls));
+            let starts = (1..=100).take_while(again).count();
+            assert!(starts < 100, "{calls}: the starts end");
+            assert_eq!(stage.sums()[1], CLAIM + START, "{calls}");
+        });
+        ends(&report, bound, 56, None, clipped);
+    }
+}
+
+#[test]
+fn a_hire_alone_drops_the_claim_that_a_quiet_pass_keeps() {
+    for (hires, sums) in [
+        (false, [0, CLAIM + START + PER_END]),
+        (true, [PER_WAKE, CLAIM]),
+    ] {
+        let report = staged(1, LIVENESS, move |stage| {
+            stage.store(0, LOST);
+            assert!(stage.grant(0));
+            assert_eq!(stage.sums(), [0, CLAIM]);
+            if hires {
+                let page = PageLimit::new(1).expect("a page of one row");
+                stage.ctx.scans(&source(0), page);
+            } else {
+                assert!(stage.pass(PassKind::Quiet, || true));
+            }
+            assert!(stage.start() && stage.end());
+            assert_eq!(stage.sums(), sums, "hires: {hires}");
+            assert_eq!(stage.counted(0), Some(1), "hires: {hires}");
+        });
+        passed(&report);
+        assert_eq!(report.liveness_calls, 1 + SENT, "hires: {hires}");
+    }
+}
+
+#[test]
+fn a_claim_with_no_intake_read_moves_no_landed_credit() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        assert!(stage.pass(PassKind::Claimed, || stage.raise(0)));
+        assert_eq!(stage.sums(), [0, PER_GRANT]);
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 2);
+}
+
+#[test]
+fn a_run_behind_an_ended_one_gains_nothing_from_its_claim() {
+    let report = staged(2, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        let own = stage.under_the_slot_s_id();
+        own.store(1, LOST);
+        stage.claims(0, 1);
+        own.claims(1, 1);
+        assert_eq!(stage.sums(), [LANDED, SENT]);
+        assert_eq!([0, 1].map(|nth| stage.counted(nth)), [Some(1), None]);
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 2 + 2 * SENT);
+}
+
+#[test]
+fn a_claim_of_an_open_task_takes_its_place_in_the_count_at_the_first_mark_that_reads_it_passed() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, UNSENT);
+        assert!(stage.grant(0) && stage.start());
+        assert_eq!((stage.sums(), stage.counted(0)), ([LANDED, 0], None));
+        stage.lose(0);
+        assert!(stage.end());
+        assert_eq!(
+            (stage.sums(), stage.counted(0)),
+            ([LANDED, PER_END], Some(1))
+        );
+        stage.claims(0, most_claims() - 1);
+        assert_eq!(stage.guarded(), [None; 2]);
+        stage.claims(0, 1);
+        assert_eq!(stage.guarded(), [None, Some(task(0))]);
+        let outside = PER_END + (most_claims() - 1) * SENT;
+        assert_eq!(stage.sums(), [2 * LANDED, outside]);
+    });
+    passed(&report);
+}
+
+#[test]
+fn a_start_behind_the_claim_of_an_open_task_is_credited_outside_where_the_task_is_passed() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, UNSENT);
+        assert!(stage.grant(0));
+        stage.lose(0);
+        assert!(stage.start());
+        assert_eq!(stage.sums(), [PER_SEEK, PER_WAKE + PER_UNKNOWN]);
+        assert_eq!(stage.counted(0), Some(1));
+        assert!(stage.end());
+        assert_eq!(stage.sums(), [PER_SEEK, START + PER_END]);
+        assert_eq!(stage.counted(0), Some(1));
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 2 + SENT);
+}
+
+#[test]
+fn an_end_mark_that_holds_both_flags_credits_a_passed_task_s_start_and_drops_its_claim() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        assert!(stage.grant(0));
+        let (run, slot, lease) = (&stage.run, SlotId(0), None);
+        run.pass(slot, PassMark::Start { lease, kept: &[] });
+        let (started, slack, renewed, ended) = (true, false, false, true);
+        run.pass(
+            slot,
+            PassMark::End {
+                started,
+                slack,
+                renewed,
+                ended,
+            },
+        );
+        assert_eq!(stage.sums(), [0, CLAIM + START]);
+        assert!(stage.end());
+        assert_eq!(stage.sums(), [0, CLAIM + START]);
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 1 + CLAIM + 1);
+}
+
+#[test]
+fn a_token_raised_on_a_task_that_does_not_run_is_no_claim() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        assert!(stage.pass(PassKind::Claimed, || {
+            stage.read() && stage.raise_as(0, TaskState::Cancelled)
+        }));
+        assert_eq!((stage.sums(), stage.counted(0)), ([PER_SEEK, 0], None));
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 3);
+}
+
+#[test]
+fn a_passed_task_behind_an_open_one_in_the_plan_is_credited_by_its_own_rows() {
+    let report = staged(2, LIVENESS, |stage| {
+        stage.store(0, UNSENT);
+        stage.store(1, LOST);
+        stage.claims(1, 1);
+        assert_eq!(stage.sums(), [0, SENT]);
+        stage.claims(0, 1);
+        assert_eq!(stage.sums(), [LANDED, SENT]);
+        assert_eq!([0, 1].map(|nth| stage.counted(nth)), [None, Some(1)]);
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 2 + 2 * SENT);
+}
+
+#[test]
+fn a_credit_that_returns_the_landed_sum_to_the_ceiling_leaves_no_clause_in_the_bound_s_text() {
+    for starts in [false, true] {
+        let report = staged(1, LIVENESS, move |stage| {
+            stage.store(0, LOST);
+            let fill = || stage.run.core().credited(PASS_CREDIT);
+            if starts {
+                assert!(stage.grant(0));
+                fill();
+                assert!(stage.start());
+            } else {
+                fill();
+                assert!(stage.grant(0));
+            }
+            assert_eq!(stage.sums()[0], PASS_CREDIT);
+            while stage.calls(1) {}
+        });
+        let outside = CLAIM + if starts { START } else { 0 };
+        ends(&report, 56 + PASS_CREDIT + outside, 56, None, false);
+    }
+}
+
+#[test]
+fn the_text_of_the_run_s_cap_names_the_guard_of_each_phase() {
+    for last in 0..2 {
+        let report = staged(2, &[Phase::Fault, Phase::Liveness], move |stage| {
+            if stage.ctx.phase() == Phase::Fault {
+                (0..2).for_each(|nth| stage.store(nth, LOST));
+                stage.claims(0, most_claims() + 1);
+                assert!(stage.calls(1_830 - stage.run.spent()));
+            } else {
+                stage.claims(last, most_claims() + 1);
+                while stage.calls(1) {}
+            }
+        });
+        let detail = &report
+            .failure
+            .as_ref()
+            .expect("the calls reach the cap")
+            .detail;
+        let text = "the run reached its cap of 2558 port calls across both phases";
+        let guards = [("fault", 0), ("liveness", last)].map(|(phase, nth)| stop(phase, task(nth)));
+        assert!(
+            detail.starts_with(&format!("{text}{}", guards.concat())),
+            "{detail}"
+        );
+    }
+}
+
+#[test]
+fn a_credit_moved_outside_saturates_and_one_that_no_pass_earned_fails_the_run() {
+    let report = staged(1, LIVENESS, |stage| {
+        let mut core = stage.run.core();
+        core.credited(PER_SEEK);
+        core.credited_outside(PER_SEEK, u32::MAX);
+        assert_eq!((core.landed_credit[1], core.credit[1]), (0, u32::MAX));
+        drop(core);
+        assert!(stage.calls(1));
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 1);
+    let report = staged(1, LIVENESS, |stage| {
+        stage.run.core().credited_outside(PER_SEEK, 0);
+    });
+    let failure = report.failure.expect("the moved credit was never earned");
+    assert_eq!(failure.id, FailureId::Panic);
+    assert!(
+        failure.detail.contains("a pass credited what it moves"),
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn a_claim_of_the_kernel_s_worker_earns_its_run_s_calls_and_one_under_the_slot_s_id_its_seek() {
+    let (hooks, handle) = run_handle();
+    let hooks = Hooks {
+        forced: Some(Box::new(|_, call| {
+            (call.method == Method::Deliver).then_some(Grant::FailBefore)
+        })),
+        ..hooks
+    };
+    let planned = ["k0", "k1"].map(|key| {
+        let key = DeliveryKey::new(key).expect("a valid key");
+        let row = Row::new(DeliveryId::new(source(0), key), RowKind::Effect(to(0)));
+        PlannedTask::new(vec![row], false)
+    });
+    let expected = ExpectedWork::new(planned.to_vec());
+    let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
+    plan.expected = expected.clone();
+    let mut stepper = Stepper::new(Arc::new(plan));
+    let mut acted = false;
+    let role = script(move |ctx| {
+        if ctx.phase() == Phase::Fault || std::mem::replace(&mut acted, true) {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&handle, "run").upgrade().expect("a live run");
+        let host = Kernel::new(ctx.ports(), WorkerId::mint(STORE_START, 98).expect("an id"));
+        let event = host.intake(&source(0), 1).expect("an intake").stored[0];
+        let task = host.bind(event).expect("a bind").expect("a new task");
+        let lease = host.claim(task).expect("a claim");
+        let kind = EffectKind::new("send").expect("a valid label");
+        let send = EffectRequest::new(kind, to(0), b"x".to_vec());
+        let step = Step::new(vec![event], Vec::new(), vec![send], StepEnd::Continue);
+        assert_eq!(host.commit_step(&lease, step), Ok(()));
+        let sent = || run.world.task_operations(task).remove(0);
+        let _ = host.dispatch(&lease, sent().id);
+        assert_eq!(sent().state, OperationState::Unknown);
+        let run_out = || run.move_store(after(run.world.store_time(), LEASE_TERM_MS + 1));
+        let read = || {
+            let core = run.core();
+            let counted = core.passed_claims[1].get(&task).copied();
+            (core.spent[1], core.credit[1], counted)
+        };
+        run_out();
+        let (calls, credit, counted) = read();
+        assert_eq!(counted, None);
+        for kind in [worker::CLAIMED, worker::STARTED, worker::ENDED] {
+            stepper.step(ctx)?;
+            assert_eq!(ctx.counters().get(kind), Some(&1), "{kind}");
+        }
+        assert_eq!(read(), (calls + SENT, credit + SENT, Some(1)));
+        run_out();
+        let own = Kernel::new(ctx.ports(), ctx.worker());
+        ctx.marked(None, &[], || {
+            own.intake(&source(0), 1).expect("an empty intake");
+            own.claim(task).expect("a claim under the slot's id");
+            WorkerPass {
+                renewed: false,
+                did: PassKind::Claimed,
+            }
+        });
+        let (_, gained, counted) = read();
+        assert_eq!((gained, counted), (credit + SENT + PER_SEEK, Some(1)));
+        Ok(Did::Acted)
+    });
+    let case = Scenario {
+        expected,
+        ..scenario(vec![vec![role]], one_arrival())
+    };
+    let (report, _) = execute(case, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    assert!(report.liveness_calls > SENT, "the role acted");
 }
