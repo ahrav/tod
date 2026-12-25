@@ -155,10 +155,11 @@ Each quoted text keeps its bytes where it stands.
   stands.
 - `427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`: "with the two modules that allow it, `cache`
   and `nowait`", and "the modules `cache` and `nowait` stand under `#[allow(unsafe_code)]`, each under its own". The
-  modules are four, `cache`, `dumps`, `nowait` and `signals`, each under its own attribute.
+  modules are five, `cache`, `dumps`, `exchange`, `nowait` and `signals`, each under its own attribute.
 - The same file: "`crates/tod-host-os/src/nowait.rs` holds `unsafe` too, one block, the third library file of the
-  workspace that does." `crates/tod-host-os/src/signals.rs` is the fourth, with five blocks in the build of one target, and
-  `crates/tod-host-os/src/dumps.rs` the fifth, with three.
+  workspace that does." Six library files do: `crates/tod-runner-child/src/status.rs` and those five modules. Of the three
+  that came behind `nowait.rs`, `exchange.rs` is issue 491's and holds one block, `signals.rs` holds five in the build of
+  one target, and `dumps.rs` holds three. `223-the-sentences-that-the-word-serve-ends.md` gives the command of the count.
 - The same file's reading of the crate's role in `216-tod-host-os-joins-the-workspace-eleven-crates.md`, which quotes
   the manifest's `description`: the description also names the stop signals and their one handler, and the end of core dumps.
 - SV-30 of the catalog `docs/properties/tod-serve-first-deployment.md` at the commit `91bc08de`: "the stop signal ends the

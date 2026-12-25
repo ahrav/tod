@@ -31,8 +31,8 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   reads the usage line of `serve`.
 - `222-the-sentences-of-the-drill-decisions-that-kill-after-accept.md`: "every line whose first word is none of `load`,
   `drill` and `drill-holder` goes to `cli::parse`", which `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`
-  narrowed to "`cli::line` answers the first word `version` itself and routes a line to one of five arms". The arms are six,
-  with `serve`.
+  narrowed to "`cli::line` answers the first word `version` itself and routes a line to one of five arms". The arms are seven,
+  with `replace-spool` and `serve`. The section on the take of the default branch gives the command of the count.
 - `71-the-command-line-its-exit-statuses-and-its-lines.md`: "The binary takes `tod status <root>`, `tod pause <root>`,
   `tod resume <root>` and `tod cancel <root> <task id>`" gains the word `serve`, as `load`, `drill` and `version` joined.
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "`main` reads the three names from the environment
@@ -64,3 +64,68 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   service writes, and for a core file of the service's process, which `serve::start` rules out. For a dump of the platform's
   client it holds where the start finds a hard core limit of 1 byte or more and `core_pattern` names a file or a program, as
   `223-the-binary-takes-the-word-serve.md` states.
+
+## The sentences that came with the take of the default branch
+
+The merge `e10b81d8` of 24 December joined this ticket with the landed entries of issues 472, 489 and 491. They state the loop
+and the binary ahead of the word `serve`. On the merged tree `run` of `crates/tod/src/serve/run.rs` reads a stop at the top of
+each pass.
+
+`489-the-pending-scan-lists-its-pages-with-no-body-and-reads-on-p.md`:
+
+- "**A stop is not read while the loop claims with no idle step.**" The loop reads it at the top of the next pass, behind a
+  claiming pass too.
+- "Read from the code: `run` of `crates/tod/src/serve/run.rs` returns for a stop only where its wait answers one, and it waits
+  only behind an idle step that is not mid-way." `run` returns 0 where `stop_asked` reads true at the top of a pass. The clause
+  on where it waits holds.
+- "On the default branch and on this head no host under `crates/tod/src` answers a stop from that wait." The wait of
+  `Host::system` still answers none. That host hands its stop to the loop through `stop_asked`, and the signal's wake ends the
+  wait.
+- "The binary holds no word for the service yet, by `216-the-service-s-entry-is-library-code-of-the-package-tod.md`, and it ends
+  by its process's death. So no landed stop is delayed." The binary holds the word `serve`, and SIGTERM and SIGINT end the
+  service at status 0. Such a stop waits for the pass in hand and for the rest of the bound that
+  `223-a-stop-signal-ends-the-service-at-the-top-of-its-next-pass.md` gives.
+- "It does not bring back the loop's idle waits in that state: beside 4,000 refused tasks the loop takes 0 to 2 idle passes in
+  each 30 s and beside 6,000 none for 240 s, so a stop laid there is still read late." The last clause ends: by the code, a stop
+  laid there is read at the top of the next pass.
+- "Now a stop there meets a lap of three passes, each longer than one of that form." It meets the rest of one pass.
+- "The fifth lists two, ends `Idle` and reads not mid-way, where the service's loop takes its idle wait and reads a stop." The
+  loop takes its idle wait there, and it reads a stop ahead of every pass.
+- "Owed, with the lead as holder: the loop reads a stop at a step. It comes with the first ticket that gives the binary a stop
+  which the loop reads. This ticket changes no line of the service." This ticket is the one it names, and it brings the read.
+- "So is a service loop that reads a stop at a step, which the lead holds: "The limits" state what a stop meets until then." This
+  ticket brings that loop, and the wait for it ends.
+
+`472-a-seeking-worker-passes-by-the-tasks-it-knows-to-rest-at-the.md`:
+
+- "So in each of the three states, while each lap ends in a grant, the loop goes on with no idle wait, and it reads a stop at its
+  next one." The loop reads the stop at the top of the next pass. What the sentence says of the idle wait holds.
+- "A loop whose every step has work reads no stop before this entry either; the added steps are the mid-way passes between two
+  grants." Such a loop reads a stop ahead of each step.
+  `a_stop_set_behind_a_busy_pass_ends_the_loop_at_the_top_of_the_next_pass` of `crates/tod/tests/deploy_contract.rs` holds it.
+- "With no grant and no unread delivery a stop is read behind at most 65 passes, so its time depends on where in that row it is
+  asked for." A stop is read at the top of the next pass, a pass in the middle of work included, so its time depends on the
+  rest of the pass in hand.
+
+`491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`:
+
+- "Narrowed: `cli::line` answers `version` and `replace-spool` itself and routes a line to one of six arms." The arms are seven,
+  one for each variant of `cli::Line`: `Operator`, `Load`, `Drill`, `Hold`, `Version`, `ReplaceSpool` and `Serve`. The count is
+  the answer of `sed -n '/^pub enum Line {/,/^}/p' crates/tod/src/cli.rs | grep -cE '^    [A-Z]'`.
+- "Narrowed: `crates/tod-host-os/src/exchange.rs` holds one block too, so four library files of the workspace hold `unsafe`, three
+  of them modules of the host adapter." Six library files hold `unsafe`, and five of them are modules of the host adapter:
+  `cache.rs`, `dumps.rs`, `exchange.rs`, `nowait.rs` and `signals.rs`. The sixth is `crates/tod-runner-child/src/status.rs`.
+  `git grep -lE '^[^/]*\bunsafe *\{' -- 'crates/*/src/*.rs'` lists the six, and with `'crates/tod-host-os/src/*.rs'` in the place
+  of its last word it lists the five.
+- "The four words on a stopped root are five, a root can hold retired spools and other spool left-overs beside its four parts, the
+  adapter has three modules that allow `unsafe`, and each rule that an entry gives `leased` for the four words holds for the
+  fifth." The modules that allow it are the five above. The other clauses hold.
+
+## What is measured of a stop on the merged loop
+
+Entry 489's rows on a stop during the claim phase were read on a loop with no read of the stop at the top of a pass. On that
+entry's head a stop laid 106 s into the phase took 13.5 to 13.6 s beside 4,000 refused goals, and none returned inside 90 s beside
+6,000. On the merged loop the stress stage of this ticket read stops of a release build of `f476afdc`, on the worker's own host
+over XFS, with a synthetic client and one run a row. Two idle stops took 107 and 113 ms. Behind 1,000 preloaded keys, stops under
+a feed of 100, 150 and 400 new keys a second for 15 s took 84, 102 and 75 ms. Each ended at status 0 with the spool's log at 0
+bytes, and every acknowledged key was handled once. A stop beside refused goals is not measured on the merged loop.
