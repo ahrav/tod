@@ -2493,10 +2493,26 @@ fn log_bound(label: &str, kept: Option<&Path>) {
         .stdout(Stdio::null())
         .spawn()
         .expect("the reader runs");
+    let reader_pid = reader.id();
     std::thread::sleep(Duration::from_millis(500));
     let (from, halt) = (Instant::now(), AtomicBool::new(false));
     let (mut taken, mut other, mut looks, mut word) = (0, 0, Vec::new(), None);
     std::thread::scope(|scope| {
+        let ender = scope.spawn(move || {
+            let after = knob("TOD_PLAIN_END_READER_S", 0);
+            if after == 0 {
+                return "no signal was sent to the reader's engine".to_owned();
+            }
+            std::thread::sleep(Duration::from_secs(after));
+            let signal = std::env::var("TOD_PLAIN_END_SIGNAL");
+            let signal = signal.unwrap_or_else(|_| "TERM".to_owned());
+            let line = format!("pkill -{signal} -P {reader_pid} sqlite3; echo exit=$?");
+            let said = output_of(&line);
+            format!(
+                "the reader's engine was sent {signal} {} ms on: {said:?}",
+                from.elapsed().as_millis()
+            )
+        });
         let each = goals / senders;
         let sent: Vec<_> = (0..senders)
             .map(|nth| {
@@ -2538,6 +2554,7 @@ fn log_bound(label: &str, kept: Option<&Path>) {
             "the senders ended {ends:?} ms on; the reader ended {} ms on with {gone:?}",
             from.elapsed().as_millis()
         ));
+        looks.push(ender.join().expect("the ender ends"));
         std::thread::sleep(Duration::from_secs(9));
         halt.store(true, Ordering::SeqCst);
         let (seen, said) = watcher.join().expect("the watcher ends");
@@ -3105,7 +3122,13 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
     let (tod, data) = (root.join("var/tod"), data(root));
     let (process, came) = service(root, &side, None, &[]);
     let keys = posts(&side, "unit-laying-a", 10, &mut fed);
-    let rest = rested(&side, Duration::from_secs(120));
+    let fill = knob("TOD_PLAIN_LAY_FILL", 0);
+    let (filled, answers, slowest) = told_posts(&side, "unit-laying-fill", fill, 1_048_300, 5);
+    fed.extend(filled);
+    println!(
+        "{label}: unit-laying: a fill of {fill} posts of 1,048,300 bytes: {answers:?}, slowest {slowest} ms"
+    );
+    let rest = rested(&side, Duration::from_secs(knob("TOD_PLAIN_REST_S", 120)));
     let said = ended(process, KILL);
     let tag = now_ms();
     let aside = tod.join(format!("data.aside-{tag}"));
@@ -3158,6 +3181,18 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         shown(&data),
         shown(&failed)
     ));
+    let sparse = if knob("TOD_PLAIN_LAY_CP", 0) == 2 {
+        " --sparse=always"
+    } else {
+        ""
+    };
+    let by_cp = format!(
+        "umask 077; stamp() {{ echo \"$1 $(date +%s%3N)\" >> {2}; }}; stamp begun; cp -a --reflink=never{sparse} \
+         {0} {1}; stamp \"cp-status-$?\"; stamp ended",
+        shown(&aside),
+        shown(&data),
+        shown(&phases)
+    );
     let script = format!(
         "umask 077; stamp() {{ echo \"$1 $(date +%s%3N)\" >> {2}; }}; stamp begun; mkdir {1} && cd {0} \
          && find . -type f ! -name '*-wal' | sort | while IFS= read -r f; do mkdir -p \
@@ -3168,6 +3203,11 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         shown(&data),
         shown(&phases)
     );
+    let script = if knob("TOD_PLAIN_LAY_CP", 0) >= 1 {
+        by_cp
+    } else {
+        script
+    };
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(script).stdin(Stdio::null());
     let (laying_at, mut laying) = (now_ms(), command.spawn().expect("the laying runs"));
