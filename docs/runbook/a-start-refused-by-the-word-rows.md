@@ -96,6 +96,20 @@ most like the right one. Laying a whole copy loses the arrivals since that copy,
 
 ## 3. The copy aside
 
+Stop independent writers, readers and their launchers as well as the unit, and keep them stopped until step 7.
+With root's rights read the holders: `fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Use the good end
+and mount-point rules of step 6, act 1. An empty reading only describes that instant. If you cannot keep other programs
+off the root throughout recovery, stop before copying: a standalone spool writer does not take the directory lease.
+
+For each copy, **open the flush session** before starting `cp`. In a second terminal set `data` to the recorded absolute
+path and run `: "${data:?}" && xfs_io -r "${data%/*}"`. This opens the destination's parent on its XFS volume. At the
+`xfs_io>` prompt type `help syncfs` and verify that the command exists. Leave the session open. Use Linux 5.8 or later,
+where `syncfs(2)` reports filesystem writeback errors since the last call on that descriptor. Stop if unavailable.
+
+To **finish the flush**, after `cp` succeeds type `syncfs` at that same prompt. Good end: the prompt returns without a
+diagnostic. Then type `quit`. On any error, interruption or lost session, stop; do not open a new session to certify an
+earlier copy. A plain `sync` does not report writeback errors. Neither a successful flush nor `cp` verifies backup contents.
+
 On an XFS volume that shares blocks (`reflink=1` in `xfs_info`) the copy can share its blocks with `<data>`. On any other
 volume `--reflink=auto` writes every byte, with no line that says so. There see first that `df -h "$data"` shows more
 room than `du -sh "$data"` takes (not measured), and stop where it does not.
@@ -108,9 +122,7 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
 
 - **Good end:** status 0 with one line, the absolute path of the copy just made. Record it. The copy is the way back on
   both answers: keep it until "Cleanup after recovery" lets you remove it.
-  Then run `sync` and read its status, ahead of step 4 or step 6: the copy has to be durable before a later step changes
-  the root. Good end: status 0. Act 4 of step 6 says what that status shows and why the wait can be long. Any other end:
-  stop.
+  Then finish the flush before step 4 or step 6. Do not change the root unless the flush succeeded.
 - **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
   holds the lease. Go no further until the holder has ended: `fuser -v "${data:?}"` names it (*the read of the holders*,
   `README.md`), and `lslocks` read by the root's path answers nothing (measured). Then run the command again. Where `fuser`
@@ -172,10 +184,14 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
 2. The log is absent or holds 0 bytes:
 
-       test -f "${data:?}/records/store.db" && test ! -s "$data/records/store.db-wal"
+       (
+           test -n "${data:-}" && test -f "$data/records/store.db" && test -r "$data/records/store.db" || exit 2
+           wal=$(find "$data/records" -maxdepth 1 -name store.db-wal -printf '%y:%s') || exit 2
+           case "$wal" in ''|f:0) exit 0;; f:[1-9]*) exit 1;; *) exit 2;; esac
+       )
 
-   Good end: status 0. Status 1 with no line is a failed check. At a line on `data`, set both names to the values that you
-   wrote down, and run the check again.
+   Status 0: the directory was listed and the WAL was absent or an empty regular file. Status 1: a regular WAL still
+   held bytes; take step 6. At any other end, stop and verify the recorded path, the main file and directory access.
 
 3. The word, with no front named, so that it reads this root and asks no running service (`forward::held`,
    `crates/tod/src/forward.rs`). It takes the lease itself, so run it without `flock`:
@@ -261,16 +277,17 @@ good end is status 1, and status 1 with no line at act 2.
    is uncertain, stop. Otherwise find the lease holder as at step 3 and retry after it ends, with the mark standing.
    Good end: status 0 with one line, the absolute path that the directory was moved to. Record it, and whether another
    start could have answered on that root.
-3. The copy into its place, which has to be on XFS, since a start refuses another file system (`on_xfs`,
+3. After the move, open the flush session as in step 3. The copy into its place has to be on XFS, since a start refuses
+   another file system (`on_xfs`,
    `crates/tod/src/serve/setup.rs`): `test ! -e "${data:?}" && cp -a --reflink=auto "$copy" "$data"`. It runs without
    `flock`, which would make a file at the absent name. Status 1 with no line: a data directory stands.
-4. The sync: `sync`. It waits for every mounted file system of the host, so the size of the root does not bound the wait:
-   let it end. Good end: status 0. Another status says that the command could not run, so stop there with the mark
-   standing, while status 0 says nothing of a failed write, since the call answers no error
-   (https://man7.org/linux/man-pages/man2/sync.2.html). The copied files have to be durable ahead of the mark's removal. A
+4. After the copy succeeds, finish the flush as in step 3. On any error leave the mark standing. The call flushes the
+   destination filesystem, so the size of this copy does not bound the wait (https://man7.org/linux/man-pages/man2/sync.2.html).
+   The copied files have to be durable ahead of the mark's removal. A
    start behind that removal syncs the directory that holds the mark and `<data>` (`open`,
    `crates/tod/src/serve/setup.rs`), and so can make the removal durable while copied bytes still stand in memory alone. No
-   crash was measured. On a root of 2.1 GB the sync took 9 to 23 ms where the copy shared its blocks with its source, as
+   crash was measured. In the measurements, which used plain `sync`, the flush on a root of 2.1 GB took 9 to 23 ms
+   where the copy shared its blocks with its source, as
    act 3 can where the copy and `<data>` stand on one XFS volume that shares blocks, and 15.5 to 15.7 s where the laying
    wrote the bytes (measured).
 5. The mark away: `: "${data:?}" && rmdir "${data%/*}/restoring"`. This is the last act of the laying. The stop of step 1
@@ -302,9 +319,13 @@ The line of the word that opens with `status at_ms=` holds `paused=yes` or `paus
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
 `env -u TOD_FRONT_FOR tod pause "$data"`. Good end: status 0 with `paused=yes`. Where the line reads `paused=yes` and the
 store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`.
-Then say each cancel since the copy again: `env -u TOD_FRONT_FOR tod cancel "$data" <task id>`. Good end: status 0, or a
-line that ends with `no task stands at the id`, since that task is newer than the copy, or with `the task is done`
-(`cancel`, `crates/tod/src/operator.rs`). At any other end, lay the mark again, and stop. A paused service reads healthy
+Then replay each recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "$data" <task id>`. Good end: status 0
+or `the task is done` (`cancel`, `crates/tod/src/operator.rs`). At `no task stands at the id`, keep the unit stopped:
+the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
+(`crates/tod-kernel/src/router/mod.rs`). At that end, or if the list of cancels is incomplete, run
+`env -u TOD_FRONT_FOR tod pause "$data"`, read its status, lay the mark again and stop even if the pause failed.
+Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
+At any other cancel error, lay the mark again and stop. A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
 could not tell, say so to whoever owns the deployment. These reads and words are not measured behind a laying.
 
@@ -329,8 +350,8 @@ id together, in this order:
 
   How long the first start behind a laying stood in `starting`, on a root of 2.1 GB with 2,010 keys (measured):
 
-  - Behind a laying as step 6 words it, by `cp -a --reflink=auto` on one XFS volume that shares blocks and then `sync`, the
-    start read healthy inside 0.4 s behind the start word, in four rows, three of them with the sync.
+  - Behind a laying by `cp -a --reflink=auto` on one XFS volume that shares blocks, the
+    start read healthy inside 0.4 s behind the start word, in four rows, three of them with plain `sync`.
   - Behind a laying that wrote the bytes, by `cp -a --reflink=never`, and said no sync, the start read healthy 15.6 to
     16.3 s on, in three rows. It stood in `starting` until then: the listener refused each connection, while the manager
     read `active (running)` from 0.9 s on. With `sync` said behind such a copy the wait stood in the sync, 15.5 to 15.7 s,
@@ -503,8 +524,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   head of the lines and that build.
 
   Not played as worded here, since they changed behind `a5a55558`: the second reading of step 1; the sentences of step 2
-  around its journal commands; the `sync` of step 3; the first command of step 4; the `fuser` command of step 5; step 6 as
-  five acts, with its test of the copy, the read of the holders, the sync, the read of the laid root and the second run
+  around its journal commands; the holder and flush checks of step 3; the first command of step 4; the WAL and holder checks of step 5; step 6 as
+  five acts, with its test of the copy, the read of the holders, the checked flush, the read of the laid root, cancellation reconciliation and the second run
   behind a start inside a laying; the second reading and the lines of the start in step 7; the removals of both files; the
   `fuser` command of the second procedure; and the stop of the unit ahead of a hand-over.
 
@@ -513,7 +534,7 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
 
 **Not measured:** a pair made with the page count alone moved, which would show what sorts the statement's ends after a
 laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the copy and the sync;
-`sync -f <data>`, the form that syncs the one file system and can answer a write error; a file system that shares no
+the `xfs_io` flush session, including a writeback failure during copying; a file system that shares no
 blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by reference; a
 copy laid from another volume; the end of step 4 at another program's open of the store, which is read in SQLite's
 documents; the ends at which steps 4 and 5 stop, which are read from what each command needs; a line `-- Boot <id> --` in

@@ -35,8 +35,9 @@ Stop the unit by step 1 of `a-start-refused-by-the-word-rows.md`, and then each 
 `<data>/spool`. The service's lease (step 3 of that file) does not bind a program that opens the spool by its path: while
 the word runs on a spool with range left, such a writer can be answered a position for a delivery that then stands unread
 in the retired spool (measured). So keep each retired spool, `spool-retired-<ms>`, until a word or a rule of the binary
-reads what it holds. The word gives no space back (measured), and no act of these lines removes a retired spool, so a root
-holds the spool's budget once more for each replacement.
+reads what it holds. Allow space for each retained spool at its actual size and for the new live spool. Replacement
+renames the old spool without resizing it (`exchanged`, `crates/tod/src/serve/replace.rs`). The space measurement below
+used a previously full spool; it does not give a fixed cost per replacement.
 
     fuser -v "$data" "${data:?}/spool" "$data/spool/spool.db" "$data/spool/spool.lock"
 
