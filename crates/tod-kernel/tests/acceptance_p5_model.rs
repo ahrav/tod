@@ -5200,48 +5200,49 @@ mod acceptance {
                 PortErrorKind::Refused,
                 PortErrorKind::OutcomeUnknown,
             ];
-            let kind = kinds[draws.index(3)];
             let body = no_text(&mut draws, 100);
             let part = ContentHash::of(&body);
             let listed = Manifest::new(vec![EvidenceRef::Blob(part)], vec![], 100, part);
             let manifest = listed.unwrap().to_bytes().unwrap();
             let detail = "a blob store's own detail";
-            let missing = KernelError::Trace(TraceError::MissingPart(0));
-            for (leg, refusal, refused) in [
-                ("part", kind_alone(kind), vec![part]),
-                ("read-back", kind_alone(kind), vec![part]),
-                ("lost part", missing, vec![part]),
-                (
-                    "manifest",
-                    kind_alone(kind),
-                    vec![ContentHash::of(&manifest)],
-                ),
-                ("other manifest", KernelError::Contended, vec![]),
-            ] {
-                let case = Case::new(policy.clone(), ROOMY);
-                let handle = case.handle();
-                let lease = handle.worker.lease(&case.rig, case.scope);
-                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
-                let (blobs, error) = (&handle.blobs, PortError::new(kind, detail));
-                match leg {
-                    "part" => blobs.fail_put_of(&body, error),
-                    "read-back" => blobs.fail_next_get(error),
-                    "lost part" => blobs.lose_next_get(),
-                    "manifest" => blobs.fail_put_of(&manifest, error),
-                    _ => blobs.answer_put_of(&manifest, b"other bytes"),
+            for kind in kinds {
+                let missing = KernelError::Trace(TraceError::MissingPart(0));
+                for (leg, refusal, refused) in [
+                    ("part", kind_alone(kind), vec![part]),
+                    ("read-back", kind_alone(kind), vec![part]),
+                    ("lost part", missing, vec![part]),
+                    (
+                        "manifest",
+                        kind_alone(kind),
+                        vec![ContentHash::of(&manifest)],
+                    ),
+                    ("other manifest", KernelError::Contended, vec![]),
+                ] {
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let handle = case.handle();
+                    let lease = handle.worker.lease(&case.rig, case.scope);
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                    let (blobs, error) = (&handle.blobs, PortError::new(kind, detail));
+                    match leg {
+                        "part" => blobs.fail_put_of(&body, error),
+                        "read-back" => blobs.fail_next_get(error),
+                        "lost part" => blobs.lose_next_get(),
+                        "manifest" => blobs.fail_put_of(&manifest, error),
+                        _ => blobs.answer_put_of(&manifest, b"other bytes"),
+                    }
+                    let tried = handle.worker.hooked().commit_attempts().len();
+                    let answer = handle.provide(&case, &lease, case.run, &body);
+                    assert_eq!(answer, Err(refusal), "the {leg} leg");
+                    assert_eq!(blobs.refused(), refused, "the {leg} leg's blob");
+                    assert_eq!(
+                        handle.worker.hooked().commit_attempts()[tried..],
+                        [Ok(()), Ok(())],
+                        "the {leg} leg reserves once and settles once"
+                    );
+                    case.spent(&[], 0);
+                    assert_eq!(case.entry(TraceLabel::Request, 0), None, "the {leg} leg");
+                    case.forwarded_alone(0);
                 }
-                let tried = handle.worker.hooked().commit_attempts().len();
-                let answer = handle.provide(&case, &lease, case.run, &body);
-                assert_eq!(answer, Err(refusal), "the {leg} leg");
-                assert_eq!(blobs.refused(), refused, "the {leg} leg's blob");
-                assert_eq!(
-                    handle.worker.hooked().commit_attempts()[tried..],
-                    [Ok(()), Ok(())],
-                    "the {leg} leg reserves once and settles once"
-                );
-                case.spent(&[], 0);
-                assert_eq!(case.entry(TraceLabel::Request, 0), None, "the {leg} leg");
-                case.forwarded_alone(0);
             }
         }
 
@@ -5419,6 +5420,98 @@ mod acceptance {
                 "one scope more is refused"
             );
             assert_eq!(seen(), before, "no id, no blob, no quote and no hold");
+            case.forwarded_alone(1);
+        }
+
+        #[test]
+        fn a_provider_call_refuses_a_task_that_moved_under_its_quote() {
+            let mut draws = stream("a_provider_call_refuses_a_task_that_moved_under_its_quote");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let case = Case::new(policy, ROOMY);
+            let rig = &case.rig;
+            let other = new_scope(rig, &case.observer, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let (mut held, _) = rig.task(lease.task);
+            held.scope = other;
+            let hooked = handle.worker.hooked();
+            let walked = Key::TraceEntry(run_entry_id(case.run, TraceLabel::LateOutput, 0));
+            hooked.after_get(walked, peer_put(rig, Record::Task(held)));
+            let seen = || {
+                (
+                    hooked.ran().after_get,
+                    handle.quotes.seen().len(),
+                    handle.draws.drawn(),
+                    hooked.commit_attempts().len(),
+                    handle.blobs.puts().len(),
+                )
+            };
+            let (ran, quotes, minted, tried, puts) = seen();
+            assert_eq!(
+                handle.provide(&case, &lease, case.run, &body),
+                Err(KernelError::Contended),
+                "the task moved under the quote"
+            );
+            let rule = "the move fired once; the call asked one quote, minted one id, tried no commit and put no blob";
+            assert_eq!(
+                seen(),
+                (ran + 1, quotes + 1, minted + 1, tried, puts),
+                "{rule}"
+            );
+            let (task, _) = rig.task(lease.task);
+            assert_eq!(
+                (task.compartment, task.scope, task.fencing_token),
+                (case.compartment(), other, lease.token),
+                "the scope alone moved, inside the call"
+            );
+            for scope in [case.scope, other] {
+                assert!(spend_of(rig, scope).is_none(), "no scope's row took a hold");
+            }
+            assert_eq!(case.entry(TraceLabel::Request, 0), None);
+            case.forwarded_alone(0);
+        }
+
+        #[test]
+        fn a_provider_answer_behind_a_failed_settle_is_charged_its_hold_which_stands() {
+            let mut draws =
+                stream("a_provider_answer_behind_a_failed_settle_is_charged_its_hold_which_stands");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let (replies, row) = (handle.replies.clone(), Key::Spend(case.scope));
+            let ran = case.inside_the_send(move || {
+                let fault = PortError::new(PortErrorKind::Unavailable, "a placed fault");
+                replies.refuse_get_of(row, fault);
+            });
+            let tried = handle.worker.hooked().commit_attempts().len();
+            let outcome = handle.provide(&case, &lease, case.run, &body);
+            let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
+                panic!("an answer behind a failed settle is released: {outcome:?}")
+            };
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
+            assert!(
+                !handle.replies.get_armed(),
+                "the settle's read of the spend row failed"
+            );
+            assert_eq!(
+                charge.billionths(),
+                356_000,
+                "a failed settle reports the hold's amount"
+            );
+            let stored = case.entry(TraceLabel::Output, 0).unwrap();
+            assert_eq!(stored.cost.billionths(), 228_000);
+            assert_eq!(case.payload(&stored), output, "the answer is stored");
+            assert_eq!(
+                handle.worker.hooked().commit_attempts()[tried..],
+                [Ok(()), Ok(()), Ok(()), Ok(())],
+                "the hold, the request, the output and the release guard"
+            );
+            case.spent(&[356_000], 0);
             case.forwarded_alone(1);
         }
     }

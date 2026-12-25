@@ -22,6 +22,11 @@ returns `OverLimit` with nothing written and no id minted. Then it makes four co
 An answer then takes the release guard that `model_call` uses, one check-only commit. A fault takes none, since it holds
 no byte of an answer. Where the guard fails, the caller reads the refusal, and the output and the charge stand once.
 
+The reservation checks placement when it reads the task. Its commit checks the fence and scope version. If the task
+moves between that read and the commit without changing its token, the old scope can briefly hold the quote. The
+request commit detects the move and prevents the send, but the body can already have been put in the old compartment.
+The verb attempts to settle the hold at zero; a failed settlement can leave it standing.
+
 - **The code it shares with `model_call`.** The landed `run_entry`, `reserve_placed`, `request_blob` and `Turn::admit`
   serve both verbs. `begun`, `Turn::put`, `Turn::close` and `malformed` are new with this change and hold lines moved out
   of the landed model path. `begun` takes the admission and reads the run's checkpoint. `Turn::put` stores one blob and
