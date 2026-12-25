@@ -23,6 +23,7 @@ pub mod link;
 pub mod load;
 pub mod mix;
 pub mod operator;
+pub mod peer;
 pub mod recovery;
 mod render;
 #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
