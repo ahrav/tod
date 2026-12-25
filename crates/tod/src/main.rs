@@ -23,7 +23,7 @@ fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
 }
 
-fn outside_unit() -> bool {
+fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
 }
 
@@ -74,14 +74,14 @@ fn main() -> ExitCode {
         }
         Ok(Line::Link(words)) => {
             drop(out);
-            let Err(unstarted) = link::run::run(words, outside_unit());
+            let Err(unstarted) = link::run::run(words, in_test());
             let _ = writeln!(err, "{}", unstarted.line());
             Exit::Failed
         }
         Ok(Line::Peer(words)) => {
             drop(out);
             let image = drill::kill::image();
-            let ended = peer::host::run(outside_unit().then_some(LinkProcess { image, words }));
+            let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
             if let Some(line) = ended.line() {
                 let _ = writeln!(err, "{line}");
             }

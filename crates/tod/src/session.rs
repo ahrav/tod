@@ -55,9 +55,8 @@ fn remade(session: &Path, place: &Path, prompt: &[u8]) -> io::Result<()> {
             _ => {}
         }
     }
-    let mut private = DirBuilder::new();
-    private.mode(0o700);
-    private.create(session)?;
-    private.create(place)?;
+    for dir in [session, place] {
+        DirBuilder::new().mode(0o700).create(dir)?;
+    }
     fs::write(session.join("prompt.md"), prompt)
 }

@@ -62,22 +62,37 @@ struct Asked {
     repeated: bool,
 }
 
+impl Asked {
+    const fn first(request: RunRequest) -> Self {
+        Self {
+            request,
+            repeated: false,
+        }
+    }
+
+    fn again(self) -> Self {
+        Self {
+            repeated: true,
+            ..self
+        }
+    }
+}
+
 pub fn run<H: Hosting>(mut host: impl HostSide, hosting: Option<H>) -> Ended {
     let mut course = Course::default();
     let mut state = Course::open(&mut host, hosting);
     loop {
         state = match state {
-            State::AwaitContext(hosting) => course.start(host.reply(), hosting),
+            State::AwaitContext(hosting) => course.take_context(&mut host, hosting),
             State::Serving(session) => session.serve(&mut host),
-            State::InCall(session, call) => match session.answer(&mut host, call) {
-                Ok(next) => next,
-                Err(refusal) => Course::refused(refusal),
-            },
+            State::InCall(session, call) => session
+                .answer(&mut host, call)
+                .unwrap_or_else(Course::refused),
             State::EndTaken(session, end, document) => match session.end_behind_frame() {
-                Ok(()) => course.finish(&mut host, end, &document),
+                Ok(()) => course.judge(&mut host, end, &document),
                 Err(_) => State::Exit(Ended::NoStep),
             },
-            State::Finishing(step) => Course::close(&mut host, step),
+            State::Finishing(step) => Course::settle(&mut host, step),
             State::Exit(ended) => return ended,
         };
     }
@@ -92,15 +107,17 @@ struct Session<H: Hosting> {
 impl<H: Hosting> Session<H> {
     fn serve(mut self, host: &mut impl HostSide) -> State<H> {
         match read_link(&mut self.output) {
-            Ok(LinkFrame::Call(body)) => self.call(host, RunRequest::ProviderCall(body), false),
+            Ok(LinkFrame::Call(body)) => {
+                self.call(host, Asked::first(RunRequest::ProviderCall(body)))
+            }
             Ok(LinkFrame::End(end, document)) => State::EndTaken(self, end, document),
             Err(_) => self.close(),
         }
     }
 
-    fn call(self, host: &mut impl HostSide, request: RunRequest, repeated: bool) -> State<H> {
-        match host.send(&request) {
-            Ok(()) => State::InCall(self, Asked { request, repeated }),
+    fn call(self, host: &mut impl HostSide, call: Asked) -> State<H> {
+        match host.send(&call.request) {
+            Ok(()) => State::InCall(self, call),
             Err(_) => self.close(),
         }
     }
@@ -114,7 +131,7 @@ impl<H: Hosting> Session<H> {
                 Ok(State::Serving(self))
             }
             Ok(Some(RunReply::Refused(RunRefusal::Busy))) if !call.repeated => {
-                Ok(self.call(host, call.request, true))
+                Ok(self.call(host, call.again()))
             }
             Ok(Some(RunReply::Refused(refusal))) => {
                 let _ = self.end();
@@ -161,12 +178,12 @@ impl Course {
         }
     }
 
-    fn start<H: Hosting>(
+    fn take_context<H: Hosting>(
         &mut self,
-        reply: io::Result<Option<RunReply>>,
+        host: &mut impl HostSide,
         hosting: Option<H>,
     ) -> State<H> {
-        let Ok(Some(RunReply::WakeContext(context))) = reply else {
+        let Ok(Some(RunReply::WakeContext(context))) = host.reply() else {
             return State::Exit(Ended::NoStep);
         };
         let Some(hosting) = hosting else {
@@ -187,7 +204,7 @@ impl Course {
         State::Exit(Ended::NoStep)
     }
 
-    fn finish<H: Hosting>(
+    fn judge<H: Hosting>(
         &mut self,
         host: &mut impl HostSide,
         end: TurnEnd,
@@ -197,24 +214,24 @@ impl Course {
             Ok(Act::Quiet) => {
                 let pending = std::mem::take(&mut self.pending);
                 let step = Step::new(pending, Vec::new(), Vec::new(), StepEnd::Finish);
-                Self::step(host, RunRequest::CommitStep(step), false)
+                Self::step(host, Asked::first(RunRequest::CommitStep(step)))
             }
             Err(_) => State::Exit(Ended::NoStep),
         }
     }
 
-    fn step<H: Hosting>(host: &mut impl HostSide, request: RunRequest, repeated: bool) -> State<H> {
-        match host.send(&request) {
-            Ok(()) => State::Finishing(Asked { request, repeated }),
+    fn step<H: Hosting>(host: &mut impl HostSide, step: Asked) -> State<H> {
+        match host.send(&step.request) {
+            Ok(()) => State::Finishing(step),
             Err(_) => State::Exit(Ended::NoStep),
         }
     }
 
-    fn close<H: Hosting>(host: &mut impl HostSide, step: Asked) -> State<H> {
+    fn settle<H: Hosting>(host: &mut impl HostSide, step: Asked) -> State<H> {
         match host.reply() {
             Ok(Some(RunReply::Stepped)) => State::Exit(Ended::Stepped),
             Ok(Some(RunReply::Refused(RunRefusal::Busy))) if !step.repeated => {
-                Self::step(host, step.request, true)
+                Self::step(host, step.again())
             }
             _ => State::Exit(Ended::NoStep),
         }

@@ -61,6 +61,11 @@ from outside: the deadline, a cancel, a lost lease or a stop, then the launch's 
 link then reads its input's end and ends the program. A session holds no call budget; the run's turn cap ends an
 overrun, so a session finishes only where its calls and its `Busy` repeats are at most the cap less two.
 
+Two more limits follow. Behind signal 9 to the peer, the link and the program have no parent that waits for them until
+the link ends, and where the host's own process dies the session stands until the program's next frame. A session that
+ends with no step repeats at the restart bound's pace: each repeat pays its session's calls again, and the scope's cap
+is the one bound on that spend.
+
 **An ending that the host makes.** #242 says "a refused answer is read as `Model` and the run then ends `ModelRefused`".
 A session whose provider answers so commits no step, whatever the program does next. That is no refused call.
 
@@ -90,8 +95,15 @@ process that left returns an error, and row 7 rests on that.
 - `216-how-each-part-of-72-s-blocking-condition-is-met.md` says of a peer that makes a model call "the first peer that
   makes one returns to this question". No run of the service starts this peer, so the question returns with the ticket
   that wires the child-process runner into the service.
+- `220-load-concurrent-is-the-binary-s-first-command-that-steps-a-w.md` says "every peer is still scripted". Narrowed:
+  every peer that a command of the binary or the service starts is scripted. `tod peer` is none, no run of either starts
+  it, and the program behind it is scripted in every case.
+- `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md` says "The read stands in the arm of `link`, and
+  the ticket of `peer` moves it ahead of both arms." It stands now in the function `in_test` of `src/main.rs`, which
+  both arms call.
 
-**What #239 said of this increment and what stands here.** Each phrase is from its paragraph on the next increment.
+**What #239 said of this increment and what stands here.** Each phrase but the last is from its
+paragraph on the next increment, and the last is from its bullet on mediation.
 
 | #239's words | Here |
 |---|---|

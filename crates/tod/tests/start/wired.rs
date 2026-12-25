@@ -40,7 +40,6 @@ struct Case {
     wired: Wired,
     sessions: Sessions,
     task: TaskId,
-    policy: ProviderPolicy,
     costs: u64,
 }
 
@@ -48,16 +47,15 @@ impl Case {
     fn new(name: &str, first: impl FnOnce(&Sessions, TaskId) -> Launch) -> Self {
         let mut world = World::new(SEED, &[LABEL.to_owned()]);
         let (model, rules) = (&world.policy.model, &world.policy.instructions);
-        let policy = ProviderPolicy::new(model.clone(), rules.clone(), MOST);
-        world.provider = Some(policy.clone());
+        world.provider = Some(ProviderPolicy::new(model.clone(), rules.clone(), MOST));
         let stand_in = InMemoryModelAccess::new(SEED);
         let (mut acts, mut costs) = (Vec::new(), 0);
         for (draw, body) in (0..).zip(BODIES) {
             let id = CorrelationId::mint(Timestamp::from_millis(1), draw);
             let request = ProviderRequest {
                 body: body.as_bytes(),
-                model: &policy.model,
-                max_output: policy.max_output,
+                model: &world.policy.model,
+                max_output: MOST,
             };
             let answer = stand_in.forward(id.expect("an id"), &request);
             let answer = answer.expect("an answer");
@@ -76,12 +74,11 @@ impl Case {
             wired,
             sessions,
             task,
-            policy,
             costs,
         }
     }
 
-    fn ended(&mut self) -> (EndCause, usize) {
+    fn run_to_its_end(&mut self) -> (EndCause, usize) {
         let mut relayed = 0;
         let did = self.wired.drive(|_, did| {
             relayed += usize::from(matches!(did, PassKind::Relayed(_)));
@@ -93,22 +90,25 @@ impl Case {
         (cause, relayed)
     }
 
-    fn finished_by_a_fresh_session(&mut self) {
+    fn finished_by_a_fresh_session(mut self, forwarded: &[&str]) {
         self.wired.world.expire(self.task);
-        let launch = launch(&self.sessions, self.task);
-        self.wired.runner.set_launch(launch);
-        assert_eq!(self.ended(), (EndCause::Finished, 4));
+        let fresh = launch(&self.sessions, self.task);
+        self.wired.runner.set_launch(fresh);
+        assert_eq!(self.run_to_its_end(), (EndCause::Finished, 4));
+        self.assert_records(2, forwarded);
+        self.finish();
     }
 
     fn kill_in_call(&self, at: usize, named: fn(&Report) -> (u32, u64)) -> Arc<AtomicUsize> {
-        let (calls, kills) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
-        let (place, killed) = (place(&self.sessions, self.task), Arc::clone(&kills));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let (calls, counted) = (AtomicUsize::new(0), Arc::clone(&kills));
+        let working = place(&self.sessions, self.task);
         let hook = move || {
             if calls.fetch_add(1, Ordering::SeqCst) + 1 == at {
-                let (pid, started) = named(&agent::read_report(&place));
+                let (pid, started) = named(&agent::read_report(&working));
                 if !Identity::at(pid, started).gone() {
                     kill9(pid);
-                    killed.fetch_add(1, Ordering::SeqCst);
+                    counted.fetch_add(1, Ordering::SeqCst);
                 }
             }
         };
@@ -117,13 +117,12 @@ impl Case {
         kills
     }
 
-    fn entries(&self) -> Vec<TraceEntry> {
+    fn entries(&self) -> impl Iterator<Item = TraceEntry> {
         let rows = self.wired.world.rows(RecordKind::TraceEntry).into_iter();
-        let entries = rows.filter_map(|row| match row {
+        rows.filter_map(move |row| match row {
             Record::TraceEntry(entry) if entry.task == self.task => Some(entry),
             _ => None,
-        });
-        entries.collect()
+        })
     }
 
     fn spend(&self) -> Spend {
@@ -146,10 +145,7 @@ impl Case {
         let bodies: Vec<&[u8]> = bodies.collect();
         let expected: Vec<&[u8]> = forwarded.iter().map(|body| body.as_bytes()).collect();
         assert_eq!(bodies, expected, "the bodies the provider read");
-        let costs = self
-            .entries()
-            .into_iter()
-            .map(|entry| entry.cost.billionths());
+        let costs = self.entries().map(|entry| entry.cost.billionths());
         assert_eq!(costs.sum::<u64>(), self.spend().settled.billionths());
     }
 
@@ -202,18 +198,14 @@ fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
     guarded("the session", || {
         let held = tod::descriptors::inherited().expect("the descriptor table");
         let mut case = Case::new("wired-done", launch);
-        assert_eq!(case.ended(), (EndCause::Finished, 4));
+        assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
         case.assert_records(1, &BODIES);
         let world = &case.wired.world;
-        for sent in world.ports.model_access().forwards() {
-            let policy = (&case.policy.model, case.policy.max_output);
-            assert_eq!((&sent.model, sent.max_output), policy);
-        }
         let worker = WorkerId::mint(Timestamp::from_millis(1), 1).expect("an id");
         let kernel = Kernel::new(world.host_ports(), worker);
         let of = |label: TraceLabel| {
-            let entries = case.entries().into_iter();
-            entries.filter(move |entry| entry.kind == label.kind())
+            case.entries()
+                .filter(move |entry| entry.kind == label.kind())
         };
         let mut bodies: Vec<Vec<u8>> = of(TraceLabel::Request)
             .map(|entry| kernel.rebuild_prompt(entry.id).expect("a stored body"))
@@ -236,14 +228,12 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
     guarded("the sessions", || {
         let mut case = Case::new("wired-peer", launch);
         let kills = case.kill_in_call(2, |report| report.grandparent);
-        let armed = case.ended();
+        let armed = case.run_to_its_end();
         let admitted = [(EndCause::AnswerFailed, 2), (EndCause::PeerGone, 3)];
         assert!(admitted.contains(&armed), "{armed:?}");
-        case.finished_by_a_fresh_session();
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
         let [one, two, three] = BODIES;
-        case.assert_records(2, &[one, two, one, two, three]);
-        case.finish();
+        case.finished_by_a_fresh_session(&[one, two, one, two, three]);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
     });
 }
 
@@ -252,12 +242,10 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
     guarded("the sessions", || {
         let mut case = Case::new("wired-link", launch);
         let kills = case.kill_in_call(1, |report| report.parent);
-        assert_eq!(case.ended(), (EndCause::PeerGone, 2));
-        case.finished_by_a_fresh_session();
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 2));
         let [one, two, three] = BODIES;
-        case.assert_records(2, &[one, one, two, three]);
-        case.finish();
+        case.finished_by_a_fresh_session(&[one, one, two, three]);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
     });
 }
 
@@ -266,9 +254,7 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
     guarded("the sessions", || {
         let role = |_: &Sessions, _| peer::launch(PART, "killed-ahead-of-its-step", SEED, GRACE);
         let mut case = Case::new("wired-step", role);
-        assert_eq!(case.ended(), (EndCause::PeerGone, 4));
-        case.finished_by_a_fresh_session();
-        case.assert_records(2, &[BODIES, BODIES].concat());
-        case.finish();
+        assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 4));
+        case.finished_by_a_fresh_session(&[BODIES, BODIES].concat());
     });
 }

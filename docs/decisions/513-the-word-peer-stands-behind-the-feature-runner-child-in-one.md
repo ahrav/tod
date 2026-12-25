@@ -2,10 +2,10 @@
 Area: Sessions
 
 `tod peer` speaks the child-process runner's wire to its host. That wire is
-`tod_runner_child::wire::{request_frame, read_reply}`, and one file of `tod` names it: `crates/tod/src/peer/host.rs`
-(KTD21 of #509). Under the feature `runner-child` the file builds the host side from two streams and runs the loop on
-the process's standard streams. In a build without the feature its twin answers the word with
-`tod peer: this build holds no child-process runner` and the failed status. The feature stays outside the default
+`tod_runner_child::wire::{request_frame, read_reply}`, and one source file of `tod` names it:
+`crates/tod/src/peer/host.rs` (KTD21 of #509). Under the feature `runner-child` the file builds the host side from two
+streams and runs the loop on the process's standard streams. In a build without the feature its twin answers the word
+with `tod peer: this build holds no child-process runner` and the failed status. The feature stays outside the default
 features. The loop, the document's check, the launch and the parse of the word compile in every build and name no item
 of `host.rs`.
 
@@ -39,5 +39,5 @@ the guide's sentence on it changes.
 second gated test target would need a second command of the gate. The wire module in a place that both crates share was
 not taken: the test files of the runner crate use the module, and a second home would turn false the sentence "A frame
 of `tod-runner-child`'s `wire` is five header bytes and a body." of
-`83-the-child-process-runner-s-frame-its-faults-and-its-strict-d.md`. A second caller of the wire outside the runner
-crate and `peer/host.rs` brings that course back.
+`83-the-child-process-runner-s-frame-its-faults-and-its-strict-d.md`. A second source file that calls the wire
+outside the runner crate, beside `peer/host.rs`, brings that course back.

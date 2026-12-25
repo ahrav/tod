@@ -141,6 +141,7 @@ fn link(args: &[OsString]) -> Option<Link> {
 /// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
+/// Malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|word| word == HOLDER) {
@@ -162,9 +163,8 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
         return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
     }
     if args.first().is_some_and(|word| word == "peer") {
-        let words = &args[1..];
-        return link(words)
-            .map(|_| Line::Peer(words.to_vec()))
+        return link(&args[1..])
+            .map(|_| Line::Peer(args[1..].to_vec()))
             .ok_or(PEER_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {

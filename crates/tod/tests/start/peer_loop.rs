@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::io::{self, PipeReader, PipeWriter, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -103,9 +103,9 @@ impl HostSide for ScriptedHost {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behind {
-    Closed,
-    HeldOpen,
-    Left,
+    OutputClosed,
+    OutputHeld,
+    BothClosed,
 }
 
 struct ScriptedLink {
@@ -134,7 +134,7 @@ impl Write for Answers {
 struct Playing {
     log: Log,
     writes: JoinHandle<Option<PipeWriter>>,
-    _answers: Option<PipeReader>,
+    answers: Option<PipeReader>,
 }
 
 impl Hosting for ScriptedLink {
@@ -143,31 +143,28 @@ impl Hosting for ScriptedLink {
     type Child = Playing;
 
     fn start(self) -> io::Result<(Answers, PipeReader, Playing)> {
-        let Self {
-            log,
-            written,
-            behind,
-        } = self;
-        log.push(Entry::Started);
+        self.log.push(Entry::Started);
         let (answers, pipe) = io::pipe()?;
         let (output, mut frames) = io::pipe()?;
-        let writes = thread::spawn(move || {
-            let _ = frames.write_all(&written);
-            (behind == Behind::HeldOpen).then_some(frames)
-        });
         let input = Answers {
-            log: log.clone(),
+            log: self.log.clone(),
             pipe,
         };
         let playing = Playing {
-            log,
-            writes,
-            _answers: (behind != Behind::Left).then_some(answers),
+            log: self.log,
+            writes: thread::spawn(move || {
+                let _ = frames.write_all(&self.written);
+                (self.behind == Behind::OutputHeld).then_some(frames)
+            }),
+            answers: (self.behind != Behind::BothClosed).then_some(answers),
         };
         Ok((input, output, playing))
     }
 
     fn end(playing: Playing) -> io::Result<()> {
+        if let Some(mut answers) = playing.answers {
+            io::copy(&mut answers, &mut io::sink())?;
+        }
         let written = playing.writes.join();
         drop(written.expect("the link's writes return"));
         playing.log.push(Entry::Ended);
@@ -240,11 +237,8 @@ fn stepped() -> Entry {
 }
 
 fn hosted(rest: &[Entry]) -> Vec<Entry> {
-    [
-        &[Entry::Sent(RunRequest::WakeContext), Entry::Started],
-        rest,
-    ]
-    .concat()
+    let opened = [Entry::Sent(RunRequest::WakeContext), Entry::Started];
+    [&opened[..], rest].concat()
 }
 
 #[test]
@@ -267,7 +261,7 @@ fn a_session_of_three_calls_ends_the_link_and_then_commits_one_finishing_step() 
         Entry::Ended,
         stepped(),
     ]);
-    let found = played(&replies, &frames, Behind::Closed);
+    let found = played(&replies, &frames, Behind::OutputClosed);
     assert_eq!(found, (Ended::Stepped, expected));
 }
 
@@ -306,16 +300,20 @@ fn a_busy_call_is_asked_once_more_and_every_other_refusal_ends_the_session() {
         (vec![], &waiting, &once),
     ] {
         let given = [&[context()][..], &replies].concat();
-        let found = played(&given, frames, Behind::HeldOpen);
+        let found = played(&given, frames, Behind::OutputClosed);
         assert_eq!(found, (Ended::NoStep, hosted(expected)), "{replies:?}");
     }
 }
 
 #[test]
 fn a_failed_turn_and_an_output_that_ends_with_no_end_frame_commit_no_step() {
-    let failed = played(&[context()], &[end(TurnEnd::Failed)], Behind::Closed);
+    let failed = played(&[context()], &[end(TurnEnd::Failed)], Behind::OutputClosed);
     assert_eq!(failed, (Ended::NoStep, hosted(&[Entry::Ended])));
-    let gone = played(&[context(), model(b"1")], &[call(b"one")], Behind::Closed);
+    let gone = played(
+        &[context(), model(b"1")],
+        &[call(b"one")],
+        Behind::OutputClosed,
+    );
     let expected = hosted(&[asked(b"one"), answered(b"1"), Entry::Ended]);
     assert_eq!(gone, (Ended::NoStep, expected));
 }
@@ -324,12 +322,12 @@ fn a_failed_turn_and_an_output_that_ends_with_no_end_frame_commit_no_step() {
 fn a_refused_context_starts_no_link_and_a_busy_step_is_asked_once_more() {
     let frames = [end(TurnEnd::EndTurn)];
     let too_large = [refused(RunRefusal::TooLarge)];
-    let unstarted = played(&too_large, &frames, Behind::Closed);
-    let asked = vec![Entry::Sent(RunRequest::WakeContext)];
-    assert_eq!(unstarted, (Ended::NoStep, asked));
+    let unstarted = played(&too_large, &frames, Behind::OutputClosed);
+    let context_alone = vec![Entry::Sent(RunRequest::WakeContext)];
+    assert_eq!(unstarted, (Ended::NoStep, context_alone));
     let busy = [context(), refused(RunRefusal::Busy), RunReply::Stepped];
     let repeated = hosted(&[Entry::Ended, stepped(), stepped()]);
-    let found = played(&busy, &frames, Behind::Closed);
+    let found = played(&busy, &frames, Behind::OutputClosed);
     assert_eq!(found, (Ended::Stepped, repeated));
 }
 
@@ -342,7 +340,7 @@ fn a_frame_out_of_its_bound_and_bytes_behind_the_end_frame_end_the_session() {
         ("one byte", [end(TurnEnd::EndTurn), vec![0]]),
         ("a full pipe", [end(TurnEnd::EndTurn), vec![0; 70_000]]),
     ] {
-        let found = played(&[context()], &frames, Behind::HeldOpen);
+        let found = played(&[context()], &frames, Behind::OutputHeld);
         assert_eq!(found, (Ended::NoStep, hosted(&[Entry::Ended])), "{name}");
     }
 }
@@ -352,7 +350,7 @@ fn an_answer_to_a_link_that_left_changes_nothing_and_its_end_frame_decides() {
     let replies = [context(), model(&[b'a'; 70_000]), RunReply::Stepped];
     let frames = [call(&[b'b'; 10]), end(TurnEnd::EndTurn)];
     let expected = hosted(&[asked(&[b'b'; 10]), Entry::Ended, stepped()]);
-    let found = played(&replies, &frames, Behind::Left);
+    let found = played(&replies, &frames, Behind::BothClosed);
     assert_eq!(found, (Ended::Stepped, expected));
 }
 
@@ -373,17 +371,15 @@ fn the_built_peer_hosts_nothing_where_the_test_variable_does_not_hold_1() {
                 .expect("the built peer starts");
             let mut input = child.stdin.take().expect("a piped input");
             let mut output = child.stdout.take().expect("a piped output");
-            let mut errors = child.stderr.take().expect("a piped error stream");
             let first = wire::read_request(&mut output);
             assert_eq!(first, Ok(Some(RunRequest::WakeContext)), "{value:?}");
             let reply = wire::reply_frame(&context()).expect("the context encodes");
             input.write_all(&reply).expect("the peer reads its reply");
             assert_eq!(wire::read_request(&mut output), Ok(None), "{value:?}");
-            let mut line = String::new();
-            errors.read_to_string(&mut line).expect("a text");
+            let ran = child.wait_with_output().expect("the peer's exit");
+            let line = String::from_utf8(ran.stderr).expect("a text");
             assert_eq!(line, "tod peer: no session runs outside a test\n");
-            let status = child.wait().expect("the peer's exit");
-            assert_eq!(status.code(), Some(1), "{value:?}");
+            assert_eq!(ran.status.code(), Some(1), "{value:?}");
             sessions.finish();
         });
     }
