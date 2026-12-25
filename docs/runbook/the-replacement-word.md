@@ -77,8 +77,8 @@ further word tells the name. Take the first row that fits:
 | any other | not known | Keep it, as a retired spool is kept. |
 
 An unused replacement that is kept costs its few small files. An old spool that is removed with a delivery unread costs
-an answered arrival. Behind the first two answers start the unit, as step 2 says; behind any other, do the act that step
-2 gives for it.
+an answered arrival. Behind status 0, and behind the line on the whole range, start the unit as step 2 says; behind any
+other answer, do the act that step 2 gives for it.
 
 ## What was measured
 

@@ -61,7 +61,8 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
 - **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
   holds the lease. Go no further until the holder has ended: `fuser -v "$data"` names it, and `lslocks` read by the root's
   path answers nothing (measured). Then run the command again. Where `fuser` names no process, a `test` ended the
-  command: `<data>` is no directory, so set the names again; or the copy's name stands already, so set a new `at`.
+  command: `<data>` is no directory, so set both names to the values that you wrote down; or the copy's name stands
+  already, so set a new `at` and write it down.
 - **Any other end,** or an end that you did not read: stop. The name can hold a part of a copy. A later try sets a new
   `at`.
 
