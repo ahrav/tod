@@ -5249,7 +5249,7 @@ mod acceptance {
         fn a_provider_call_passes_over_a_request_with_no_terminal_entry() {
             let mut draws = stream("a_provider_call_passes_over_a_request_with_no_terminal_entry");
             let policy = policy_at_64(&mut draws);
-            let [lost, next] = [0, 1].map(|_| no_text(&mut draws, 100));
+            let [lost, next, third] = [0, 1, 2].map(|_| no_text(&mut draws, 100));
             let case = Case::new(policy, ROOMY);
             let handle = case.handle();
             let lease = handle.worker.lease(&case.rig, case.scope);
@@ -5267,40 +5267,58 @@ mod acceptance {
             case.forwarded_alone(0);
 
             let request = case.entry(TraceLabel::Request, 0);
+            let passed = || {
+                let labels = [
+                    TraceLabel::Request,
+                    TraceLabel::Output,
+                    TraceLabel::Fault,
+                    TraceLabel::LateOutput,
+                ];
+                labels.map(|label| case.entry(label, 0))
+            };
+            let lone = [request.clone(), None, None, None];
+            assert_eq!(passed(), lone, "the request stands alone at position 0");
+            let outcome = handle.provide(&case, &lease, case.run, &next);
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                "the call behind a lone request is answered: {outcome:?}"
+            );
+            case.stores_body(1, &[&next], &next);
+            assert!(case.entry(TraceLabel::Output, 1).is_some());
+            assert_eq!(passed(), lone, "the passed position gains no row");
+            case.spent(&[], 228_000);
+            case.forwarded_alone(1);
+
             let mut stray = request.clone().unwrap();
             stray.id = run_entry_id(case.run, TraceLabel::LateOutput, 0);
             stray.kind = TraceLabel::LateOutput.kind();
             peer_put(&case.rig, Record::TraceEntry(stray.clone()))();
-            let outcome = handle.provide(&case, &lease, case.run, &next);
+            let outcome = handle.provide(&case, &lease, case.run, &third);
             assert!(
                 matches!(outcome, Ok(ModelOutcome::Answered { .. })),
-                "the run's next call is answered: {outcome:?}"
+                "a late output beside a passed request refuses no call: {outcome:?}"
             );
-            case.stores_body(1, &[&next], &next);
-            assert!(case.entry(TraceLabel::Output, 1).is_some());
-            let labels = [
-                TraceLabel::Request,
-                TraceLabel::Output,
-                TraceLabel::Fault,
-                TraceLabel::LateOutput,
-            ];
+            case.stores_body(2, &[&third], &third);
+            assert!(case.entry(TraceLabel::Output, 2).is_some());
             assert_eq!(
-                labels.map(|label| case.entry(label, 0)),
+                passed(),
                 [request, None, None, Some(stray)],
                 "the passed position keeps its rows and gains none"
             );
-            case.spent(&[], 228_000);
+            case.spent(&[], 456_000);
+            assert!(case.stand_in().calls().is_empty());
             let sent = case.stand_in().forwards();
             let sent: Vec<_> = sent.iter().map(|sent| &sent.body).collect();
-            assert_eq!(sent, [&next], "the next body alone is sent");
+            assert_eq!(sent, [&next, &third], "the later bodies alone are sent");
         }
 
         #[test]
         fn a_provider_body_past_the_manifest_bound_puts_no_part() {
             let mut draws = stream("a_provider_body_past_the_manifest_bound_puts_no_part");
             let policy = policy_at_64(&mut draws);
-            let fill = draws.draw() as u8;
-            let body = vec![fill; 31_773 * 8_192 + 1];
+            let mut body = vec![0; 31_773 * 8_192 + 1];
+            let at = draws.index(body.len());
+            body[at] = draws.draw() as u8 | 0x80;
             let case = Case::new(policy, ROOMY);
             let handle = case.handle();
             let lease = handle.worker.lease(&case.rig, case.scope);
@@ -5322,6 +5340,86 @@ mod acceptance {
             case.spent(&[], 0);
             assert_eq!(case.entry(TraceLabel::Request, 0), None);
             case.forwarded_alone(0);
+        }
+
+        #[test]
+        fn a_provider_answer_ahead_of_a_later_input_is_stored_as_a_late_output() {
+            let mut draws =
+                stream("a_provider_answer_ahead_of_a_later_input_is_stored_as_a_late_output");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let mut later = case.entry(TraceLabel::Checkpoint, 0).unwrap();
+            later.id = run_entry_id(case.run, TraceLabel::Input, 1);
+            later.kind = TraceLabel::Input.kind();
+            peer_put(&case.rig, Record::TraceEntry(later.clone()))();
+
+            let outcome = handle.provide(&case, &lease, case.run, &body);
+            let Ok(ModelOutcome::Answered { output, charge, .. }) = outcome else {
+                panic!("a later input refuses no provider call: {outcome:?}")
+            };
+            assert_eq!(charge.billionths(), 228_000);
+            case.stores_body(0, &[&body], &body);
+            let model = &case.policy.model;
+            case.holds(TraceLabel::LateOutput, 0, lease.task, charge, model);
+            let late = case.entry(TraceLabel::LateOutput, 0).unwrap();
+            assert_eq!(case.payload(&late), output, "the answer is stored");
+            assert_eq!(
+                [TraceLabel::Output, TraceLabel::Fault].map(|label| case.entry(label, 0)),
+                [None, None],
+                "the late output is the call's one terminal entry"
+            );
+            assert_eq!(case.entry(TraceLabel::Input, 1), Some(later));
+            case.spent(&[], 228_000);
+            let logs = (case.stand_in().forwards(), case.stand_in().calls());
+            assert_eq!((logs.0.len(), logs.1.len()), (1, 0));
+        }
+
+        #[test]
+        fn a_provider_call_takes_the_deepest_scope_chain_of_a_turn() {
+            let mut draws = stream("a_provider_call_takes_the_deepest_scope_chain_of_a_turn");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let case = Case::new(policy, ROOMY);
+            let root = deepen(&case, case.scope, 1, DEEPEST);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            handle.replies.record_applied();
+            let outcome = handle.provide(&case, &lease, case.run, &body);
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                "the deepest chain's provider call is answered: {outcome:?}"
+            );
+            let key = Key::TraceEntry(run_entry_id(case.run, TraceLabel::Request, 0));
+            let applied = handle.replies.take_applied();
+            let request = applied.iter().find(|tx| tx.puts()[0].key() == key);
+            assert_eq!(
+                request.expect("the request's commit").len(),
+                TRANSACTION_BOUND - 2,
+                "one put and three absence checks join the admission"
+            );
+
+            deepen(&case, root, DEEPEST, DEEPEST + 1);
+            let seen = || {
+                (
+                    handle.draws.drawn(),
+                    handle.blobs.puts().len(),
+                    handle.quotes.seen().len(),
+                    spend_of(&case.rig, case.scope),
+                )
+            };
+            let before = seen();
+            assert_eq!(
+                handle.provide(&case, &lease, case.run, &body),
+                Err(KernelError::TooLarge),
+                "one scope more is refused"
+            );
+            assert_eq!(seen(), before, "no id, no blob, no quote and no hold");
+            case.forwarded_alone(1);
         }
     }
 }

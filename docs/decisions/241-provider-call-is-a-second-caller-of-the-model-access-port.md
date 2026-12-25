@@ -22,11 +22,12 @@ returns `OverLimit` with nothing written and no id minted. Then it makes four co
 An answer then takes the release guard that `model_call` uses, one check-only commit. A fault takes none, since it holds
 no byte of an answer. Where the guard fails, the caller reads the refusal, and the output and the charge stand once.
 
-- **The landed code it reuses.** `begun`, `run_entry`, `reserve_placed`, `request_blob`, `Turn::admit` and `Turn::close`
-  serve both verbs. `begun` takes the admission and reads the run's checkpoint. `Turn::close` settles a reply through
-  `Turn::settle` and an error ahead of the send at nothing. The branch of `Turn::settle` for a late output needs a later
-  `input` entry, and a run of provider calls has none. The verb writes no `input` entry, since the body is the whole
-  request.
+- **The code it shares with `model_call`.** The landed `run_entry`, `reserve_placed`, `request_blob` and `Turn::admit`
+  serve both verbs. `begun`, `Turn::put`, `Turn::close` and `malformed` are new with this change and hold lines moved out
+  of the landed model path. `begun` takes the admission and reads the run's checkpoint. `Turn::put` stores one blob and
+  keeps a failure's kind alone. `Turn::close` settles a reply through the landed `Turn::settle` and an error ahead of the
+  send at nothing. The branch of `Turn::settle` for a late output needs a later `input` entry, and a run of provider
+  calls has none. The verb writes no `input` entry, since the body is the whole request.
 - **One settle on every return behind the hold.** Ahead of the send every return settles the hold at nothing: a failed
   put or read-back of a part, a manifest over its own bound or whose put failed, another hash than the kernel's own for
   the manifest, and a request commit that was refused or whose outcome is unknown. In the last case the `request` entry
@@ -43,11 +44,24 @@ no byte of an answer. Where the guard fails, the caller reads the refusal, and t
   admission, one put and three checks, within the six it has room for, and a later check of the store's row makes five.
   The check reaches as far as the request commit. A terminal row that lands during the send still refuses the call's own
   terminal entry, behind the charge.
+- **The deepest chain.** A chain of 56 scopes takes a provider call, as it takes a model turn, and there the request
+  commit holds 62 of the 64 entries of a transaction. A case reads that length, so an entry added to the commit fails it.
+- **The fourth id of the settle is not looked for ahead of the send.** `Turn::settle` writes an answer as an `output`
+  entry where the `input` id of the next position is absent, and as a `late-output` entry where that input stands. A run
+  that mixed the two verbs can hold it: a `model_call` committed its input at a position and no request, and a later
+  `model_call` took the next position. A provider call then takes the earlier position. Its answer is stored whole as a
+  `late-output` entry, charged once at its cost and released, and a reader who pairs the request with an `output` or a
+  `fault` entry finds neither. The same holds where the input lands during the send. The verb does not refuse such a run,
+  since D5 leaves the rule on a run's kind to the relay. A refusal would also answer `Contended` to every later provider
+  call of the run, because the walk always takes the same gap, and its check would leave the later check of the store's
+  row the last of the six entries. A case holds the outcome.
 - **What the walk to the position reads.** With k `request` entries at the run's first positions, a call reads those k
   rows, one absent `request` id and the three terminal ids: k + 4 reads of the record store by key. The verb sets no
   bound on k. The worker's turn cap bounds it for a run that comes through the worker.
-- **No kind of a run is checked.** `model_call` refuses a position that holds a request with no input as `Contended`, so
-  a host that mixed the two verbs in one run would stop its later model calls. The relay is to keep a run of one kind.
+- **No kind of a run is checked.** `model_call` answers `Contended` where the run's first position with no `input` holds a
+  `request`, and where the run's latest `request` is a provider call's. So a host that mixed the two verbs in one run
+  would as a rule stop its later model calls. One such run goes on: a provider call that fills a gap ahead of a whole
+  model turn stops none. The relay is to keep a run of one kind.
 
 **Who decides each value of one call.**
 

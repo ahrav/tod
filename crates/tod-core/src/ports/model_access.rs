@@ -705,6 +705,10 @@ pub fn conformance_forward(
         );
     }
     fresh(submitted, 0, "rule 5");
+    invalid(
+        model.forward(submitted, requests[1]),
+        "rule 5, a second forward under a submitted id",
+    );
     for id in [first, called] {
         invalid(
             model.forward(id, requests[0]),
@@ -1266,6 +1270,7 @@ mod tests {
         ForwardIgnoresCalls,
         ForwardSpendsWithBody,
         SubmitFrees,
+        SubmittedStaysFresh,
     }
 
     struct Flawed {
@@ -1285,6 +1290,12 @@ mod tests {
             }
             if self.flaw == Flaw::SubmitFrees {
                 self.seen.lock().unwrap().0.remove(&correlation);
+            }
+            if self.flaw == Flaw::SubmittedStaysFresh {
+                let (ids, others, _) = &mut *self.seen.lock().unwrap();
+                if !ids.contains(&correlation) {
+                    others.insert(correlation.to_bytes().to_vec());
+                }
             }
             Ok(Submitted::New)
         }
@@ -1325,6 +1336,7 @@ mod tests {
                 | Flaw::ForwardIgnoresCalls
                 | Flaw::ForwardSpendsWithBody
                 | Flaw::SubmitFrees
+                | Flaw::SubmittedStaysFresh
                 | Flaw::RefusesEmptyPrefix => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::LowestIdSpent => ids.first().is_some_and(|low| correlation >= *low),
@@ -1405,6 +1417,7 @@ mod tests {
                     ids.last().is_none_or(|top| correlation > *top) && ids.insert(correlation)
                 }
                 Flaw::ForgetsAfterInvalid => !ids.remove(&correlation) && ids.insert(correlation),
+                Flaw::SubmittedStaysFresh => others.contains(&own) || ids.insert(correlation),
                 _ => ids.insert(correlation),
             };
             if !fresh {
@@ -1760,6 +1773,11 @@ mod tests {
         assert_eq!(stand_in.submit(submitted, &body), Ok(Submitted::New));
         assert!(stand_in.forward(submitted, &request).is_ok());
         assert_eq!(sent(), (2, 1), "a submitted id is fresh for a forward");
+        assert_eq!(
+            class(stand_in.forward(submitted, &other)),
+            ModelFault::Invalid
+        );
+        assert_eq!(sent(), (2, 1), "its second forward is not sent");
     }
 
     #[test]
@@ -1823,6 +1841,10 @@ mod tests {
                 "rule 5: a forward under a fresh correlation id",
             ),
             (Flaw::SubmitFrees, "rule 5, a forward behind a submit"),
+            (
+                Flaw::SubmittedStaysFresh,
+                "rule 5, a second forward under a submitted id",
+            ),
         ] {
             let message = suite(flaw, [&first, &second]).unwrap_err();
             assert!(message.contains(rule), "{flaw:?}: {message}");

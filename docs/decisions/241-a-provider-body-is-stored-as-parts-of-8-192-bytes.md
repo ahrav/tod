@@ -40,5 +40,6 @@ changes.
 - **What is bounded.** Stored bytes are bounded for one run: its turn cap times one body of 1,048,577 bytes with a
   manifest of at most 4,546, and as much again for the answers, about 401 MiB at a turn cap of 200. A faulted call keeps
   its body, so the spend cap bounds no stored byte, and no rule removes a blob. The verb sets no bound on a body: the
-  runner's frame does, at 1,048,577 bytes. The manifest's own bound of 1 MiB holds 31,773 parts. The verb refuses a body
-  of more parts ahead of its first put, as the manifest's `TooLong`, and settles the hold at nothing.
+  runner's frame does, at 1,048,577 bytes. The manifest's own bound of 1 MiB holds 31,773 parts at every length of a body,
+  and one part more passes it at every length, so the count of the parts decides. The verb refuses a body of more parts
+  ahead of its first put, as the manifest's `TooLong`, and settles the hold at nothing.
