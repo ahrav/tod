@@ -1,9 +1,9 @@
 # The link and its parent speak three kinds of frame with no version
 Area: Sessions
 
-`tod link` writes frames to its parent on its standard output and reads frames on its standard input. The frames are
-private to the package `tod`, and `tod::link` holds a writer and a bounded reader of each direction (section 2.3 of the
-companion of #509).
+`tod link` writes frames to its parent on its standard output and reads frames on its standard input. Its parent is
+`tod peer`, the word of a later ticket. The frames are private to the package `tod`, and `tod::link` holds a writer and
+a bounded reader of each direction (section 2.3 of the companion of #509).
 
 A frame is one kind byte and four length bytes, least significant first, ahead of the body.
 
@@ -28,7 +28,22 @@ of a `ModelCall` or a `Model` on the runner's wire. `DOCUMENT_MAX` is 65,536.
 **The reader** takes the kinds of its direction alone. It judges the stated length against the kind's bound ahead of any
 buffer, so a header whose length is out of its bound is refused with no body byte read. It refuses an unknown kind, a
 kind of the other direction, a length outside the bound, a cut header, a cut body, and an end byte that is none of the
-six. The input's end ahead of a frame reads as a cut header, since both readers end the session on either.
+six.
 
-**No version stands in a frame.** The parent starts the link from its own image, so one build writes and reads every
-frame. A second build on either end brings a version byte.
+| `FrameFault` | What the reader met |
+|---|---|
+| `Kind` | an unknown kind, or a kind of the other direction |
+| `Bound` | a stated length outside the kind's bound |
+| `Cut` | a header or a body that did not read whole: a failed read, a short one, or the input's end ahead of a frame |
+| `End` | an end byte that is none of the six |
+
+The input's end ahead of a frame has no fault of its own, since a session ends on it as on a cut header: the link ends
+so, and `tod peer` is to do the same. The comment check refused this meaning of `Cut` as a doc comment.
+
+**The writers** judge no kind's bound. Each refuses a body whose length does not fit 32 bits ahead of its first byte and
+writes every other, and the reader of the other end refuses a frame out of its bound from its header. The link's bodies
+are bounded ahead of their writers: the listener admits 1 to `BODY_MAX` bytes, and the result file's read hands at most
+`DOCUMENT_MAX`.
+
+**No version stands in a frame.** `tod peer` is to start the link from its own image, so one build writes and reads
+every frame. A second build on either end brings a version byte.

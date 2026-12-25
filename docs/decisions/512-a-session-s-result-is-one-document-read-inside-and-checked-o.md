@@ -41,3 +41,8 @@ is granted again at the restart bound's pace.
 
 **The limit.** The document is the word of whatever wrote `result.json`. Until the sandbox unit stands, that can be any
 process of the host's user, a descendant of an ended program among them.
+
+**A precondition of the start.** The working place holds no `result.json` when `tod link` starts. The link neither
+looks for one nor removes one, so behind a stop reason it hands over a file that stood there before the program started.
+The launch of the later ticket makes the place new for each session (R15 of #509), and a test that starts the link
+itself owes the same. A new place keeps an earlier session's file out. It does not show who wrote a later one.

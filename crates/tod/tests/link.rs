@@ -28,6 +28,9 @@ const DOCUMENT: &str = r#"{"act":"quiet"}"#;
 const PROMPT: &str = "Read the bundle and say what failed.";
 const REFUSED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The request is refused."}}"#;
 const TOO_LARGE: &str = r#"{"type":"error","error":{"type":"request_too_large","message":"The request is too large."}}"#;
+const OUTSIDE: &str = "tod link: no session runs outside a test";
+
+const _: () = assert!(agent::HANG.as_secs() >= 8 * DEADLINE.as_secs());
 
 fn started<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (sender, receiver) = mpsc::channel();
@@ -125,6 +128,10 @@ fn every_other_request_reads_400_with_no_frame_and_the_listener_goes_on() {
         for request in [
             "GET /messages HTTP/1.1\r\ncontent-length: 1\r\n\r\nx",
             "POST /other HTTP/1.1\r\ncontent-length: 1\r\n\r\nx",
+            "post /messages HTTP/1.1\r\ncontent-length: 1\r\n\r\nx",
+            "POST /Messages HTTP/1.1\r\ncontent-length: 1\r\n\r\nx",
+            "POST /messages?a=1 HTTP/1.1\r\ncontent-length: 1\r\n\r\nx",
+            "POST /messages/ HTTP/1.1\r\ncontent-length: 1\r\n\r\nx",
             "POST /messages HTTP/1.1\r\n\r\n",
             "POST /messages HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n",
             "no head at all\r\n\r\n",
@@ -194,48 +201,134 @@ fn two_listeners_stand_at_once_each_on_a_port_of_its_own() {
     assert_ne!(first.1, second.1);
 }
 
+#[test]
+fn the_links_listener_names_its_socket_type_on_four_lines() {
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src/link/http.rs");
+    let source = fs::read_to_string(source).expect("the listener's source");
+    let code = source.lines().map(str::trim);
+    let naming = code.filter(|line| line.contains("TcpListener") && !line.starts_with("//"));
+    assert_eq!(
+        naming.collect::<Vec<_>>(),
+        [
+            "use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};",
+            "pub fn link_listener() -> io::Result<(TcpListener, u16)> {",
+            "let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;",
+            "listener: &TcpListener,",
+        ]
+    );
+}
+
+type Next = Result<Option<LinkFrame>, FrameFault>;
+
+fn next(output: &mut PipeReader) -> Next {
+    let mut first = [0];
+    if output.read(&mut first).expect("the output reads") == 0 {
+        return Ok(None);
+    }
+    read_link(&mut first.chain(output)).map(Some)
+}
+
+fn closed(frames: &Receiver<Next>) {
+    let end = guarded("the output's end", frames);
+    assert_eq!(end, Ok(None), "no byte behind the last frame");
+}
+
+fn marked(mut fifo: File) -> File {
+    let mark = started(move || {
+        let mut mark = [0];
+        fifo.read_exact(&mut mark).map(|()| (mark, fifo))
+    });
+    let (mark, fifo) = guarded("the program's mark", &mark).expect("a byte");
+    assert_eq!(mark, *b"x", "the program's mark");
+    fifo
+}
+
+struct Launched {
+    child: Child,
+    input: PipeWriter,
+    output: PipeReader,
+    fifo: Receiver<File>,
+}
+
 struct Linked {
     case: Case,
     child: Child,
     input: PipeWriter,
-    frames: Receiver<Result<LinkFrame, FrameFault>>,
+    frames: Receiver<Next>,
     fifo: Receiver<File>,
 }
 
-fn session(case: &Case, acts: &[Act]) -> Command {
-    let (session, place) = (case.root().join("session"), case.root().join("place"));
+fn fifo(case: &Case) -> PathBuf {
+    case.root().join("fifo")
+}
+
+fn place(case: &Case) -> PathBuf {
+    case.root().join("place")
+}
+
+fn prompt(case: &Case) -> PathBuf {
+    case.root().join("session/prompt.md")
+}
+
+fn word(case: &Case) -> Command {
+    let session = case.root().join("session");
     fs::create_dir(&session).expect("the session directory");
-    fs::create_dir(&place).expect("the working place");
-    fs::write(session.join("prompt.md"), PROMPT).expect("the prompt");
+    fs::create_dir(place(case)).expect("the working place");
+    fs::write(prompt(case), PROMPT).expect("the prompt");
+    mkfifo(&fifo(case));
+    mkfifo(&place(case).join(agent::GATE));
     let mut link = Command::new(env!("CARGO_BIN_EXE_tod"));
-    link.arg("link").args([session, place]);
+    link.arg("link").args([session, place(case)]);
     link.args(agent::pairs()).arg("--");
-    link.args(agent::words("agent", &case.root().join("fifo"), acts));
     link.env_remove(VARIABLE).env(CANARY, "a value of the host");
     link
+}
+
+fn session(case: &Case, acts: &[Act]) -> Command {
+    let mut link = word(case);
+    link.args(agent::words("agent", &fifo(case), acts));
+    link
+}
+
+fn launched(case: &Case, mut link: Command) -> Launched {
+    let (given, input) = io::pipe().expect("a pipe");
+    let (output, taken) = io::pipe().expect("a pipe");
+    link.env(VARIABLE, "1").stdin(given).stdout(taken);
+    let child = Child::grouped(link, "link");
+    let fifo = fifo(case);
+    let fifo = started(move || File::open(fifo).expect("the FIFO opens"));
+    Launched {
+        child,
+        input,
+        output,
+        fifo,
+    }
 }
 
 impl Linked {
     fn new(name: &str, acts: &[Act]) -> Self {
         let case = Case::new(name);
-        let fifo = case.root().join("fifo");
-        mkfifo(&fifo);
-        let mut link = session(&case, acts);
-        let (given, input) = io::pipe().expect("a pipe");
-        let (mut output, taken) = io::pipe().expect("a pipe");
-        link.env(VARIABLE, "1").stdin(given).stdout(taken);
-        let child = Child::grouped(link, "link");
+        let link = session(&case, acts);
+        Self::of(case, link)
+    }
+
+    fn of(case: Case, link: Command) -> Self {
+        let Launched {
+            child,
+            input,
+            mut output,
+            fifo,
+        } = launched(&case, link);
         let (sender, frames) = mpsc::channel();
         thread::spawn(move || {
             loop {
-                let frame = read_link(&mut output);
-                let last = frame.is_err();
+                let frame = next(&mut output);
+                let last = !matches!(frame, Ok(Some(_)));
                 if sender.send(frame).is_err() || last {
                     return;
                 }
             }
         });
-        let fifo = started(move || File::open(fifo).expect("the FIFO opens"));
         Self {
             case,
             child,
@@ -246,7 +339,8 @@ impl Linked {
     }
 
     fn frame(&self) -> LinkFrame {
-        guarded("a frame of the link", &self.frames).expect("a whole frame")
+        let frame = guarded("a frame of the link", &self.frames);
+        frame.expect("a whole frame").expect("a frame")
     }
 
     fn gone(fifo: File) {
@@ -283,8 +377,7 @@ fn the_link_runs_one_prompt_with_a_program_that_holds_its_pairs_and_pipes_alone(
     }
     let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
     assert_eq!(linked.frame(), end);
-    let rest = guarded("the output's end", &linked.frames);
-    assert_eq!(rest, Err(FrameFault::Cut), "no frame behind the end frame");
+    closed(&linked.frames);
     Linked::gone(fifo);
     let ran = linked.child.ended();
     assert_eq!(ran.status.code(), Some(0));
@@ -292,7 +385,7 @@ fn the_link_runs_one_prompt_with_a_program_that_holds_its_pairs_and_pipes_alone(
 }
 
 fn judge(linked: &Linked, held: &[u32]) {
-    let place = linked.case.root().join("place");
+    let place = place(&linked.case);
     let report = agent::read_report(&place);
     let mut env = report.env.clone();
     for name in ["PWD", "OLDPWD", "SHLVL", "_"] {
@@ -311,7 +404,7 @@ fn judge(linked: &Linked, held: &[u32]) {
     assert_eq!(PathBuf::from(&report.dir), place);
     assert_eq!(PathBuf::from(&report.cwd), place);
     assert_eq!(report.prompt, PROMPT);
-    agent::judge_descriptors(&report, held, &linked.case.root().join("fifo"));
+    agent::judge_descriptors(&report, held, &fifo(&linked.case));
     let refused = TcpStream::connect(("127.0.0.2", port)).map(drop);
     let refused = refused.expect_err("the listener stands on 127.0.0.1 alone");
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
@@ -334,6 +427,11 @@ fn the_result_file_is_a_regular_file_inside_its_bound() {
         let (place, file) = row("over");
         fs::write(file, vec![b'd'; DOCUMENT_MAX + 1]).expect("a file past the bound");
         assert_eq!(result(&place), None, "one byte over");
+        let (place, file) = row("empty");
+        fs::write(file, b"").expect("an empty file");
+        assert_eq!(result(&place), None, "an empty file");
+        let (place, _) = row("absent");
+        assert_eq!(result(&place), None, "no file");
         let (place, file) = row("link");
         let target = place.join("target");
         fs::write(&target, DOCUMENT).expect("a valid document");
@@ -359,9 +457,48 @@ fn a_failed_turn_ends_the_program_and_hands_no_document() {
     let linked = Linked::new("link-failed", &acts);
     let fifo = guarded("the program's start", &linked.fifo);
     assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(0));
+    assert_document(&linked.case);
     linked.case.finish();
+}
+
+fn assert_document(case: &Case) {
+    let document = fs::read_to_string(place(case).join("result.json"));
+    assert_eq!(document.expect("the program's document"), DOCUMENT);
+}
+
+fn released(case: &Case) {
+    let gate = place(case).join(agent::GATE);
+    let opened = started(move || File::options().write(true).open(gate));
+    drop(guarded("the program at its gate", &opened).expect("the gate opens"));
+}
+
+#[test]
+fn a_stop_reason_ends_the_session_while_a_connection_is_held_open() {
+    for (name, act) in [
+        ("link-held-body", Act::Withhold),
+        ("link-held-call", Act::Ask(3)),
+    ] {
+        let asks = matches!(act, Act::Ask(_));
+        let result = Act::Result(DOCUMENT.to_owned());
+        let acts = [act, Act::Wait, result, Act::End("end_turn".to_owned())];
+        let linked = Linked::new(name, &acts);
+        let mut fifo = guarded("the program's start", &linked.fifo);
+        if asks {
+            assert_eq!(linked.frame(), LinkFrame::Call(b"bbb".to_vec()), "{name}");
+        } else {
+            fifo = marked(fifo);
+        }
+        released(&linked.case);
+        let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
+        assert_eq!(linked.frame(), end, "{name}");
+        closed(&linked.frames);
+        Linked::gone(fifo);
+        assert_eq!(linked.child.ended().status.code(), Some(0), "{name}");
+        linked.case.finish();
+    }
 }
 
 #[test]
@@ -379,13 +516,10 @@ fn the_inputs_end_ends_the_program_and_the_link_in_a_call_and_in_a_bodys_read() 
         if let [Act::Post { .. }] = acts[..] {
             assert_eq!(linked.frame(), LinkFrame::Call(b"one".to_vec()), "{name}");
         } else {
-            let byte = started(move || {
-                let mut byte = [0];
-                fifo.read_exact(&mut byte).map(|()| fifo)
-            });
-            fifo = guarded("the program's byte", &byte).expect("a byte");
+            fifo = marked(fifo);
         }
         drop(linked.input);
+        closed(&linked.frames);
         Linked::gone(fifo);
         assert_eq!(linked.child.ended().status.code(), Some(1), "{name}");
         linked.case.finish();
@@ -395,30 +529,27 @@ fn the_inputs_end_ends_the_program_and_the_link_in_a_call_and_in_a_bodys_read() 
 #[test]
 fn the_inputs_end_ends_the_link_while_a_call_frame_waits_on_a_full_output() {
     let case = Case::new("link-outside-full");
-    let fifo = case.root().join("fifo");
-    mkfifo(&fifo);
-    let post = Act::Post {
-        body: "b".repeat(100_000),
-        answer: String::new(),
-    };
-    let mut link = session(&case, &[post]);
-    let (given, input) = io::pipe().expect("a pipe");
-    let (mut output, taken) = io::pipe().expect("a pipe");
-    link.env(VARIABLE, "1").stdin(given).stdout(taken);
-    let child = Child::grouped(link, "link");
-    let fifo = started(move || File::open(fifo).expect("the FIFO opens"));
+    let Launched {
+        child,
+        input,
+        mut output,
+        fifo,
+    } = launched(&case, session(&case, &[Act::Ask(BODY_MAX)]));
     let fifo = guarded("the program's start", &fifo);
     let header = started(move || {
         let mut header = [0; 5];
         output.read_exact(&mut header).map(|()| (header, output))
     });
     let header = guarded("the call frame's header", &header);
-    let ([kind, length @ ..], output) = header.expect("five bytes");
-    assert_eq!((kind, u32::from_le_bytes(length)), (1, 100_000));
+    let ([kind, length @ ..], mut output) = header.expect("five bytes");
+    let length = usize::try_from(u32::from_le_bytes(length));
+    assert_eq!((kind, length), (1, Ok(BODY_MAX)));
     drop(input);
     Linked::gone(fifo);
     assert_eq!(child.ended().status.code(), Some(1));
-    drop(output);
+    let rest = started(move || output.read_to_end(&mut Vec::new()));
+    let rest = guarded("the output's rest", &rest).expect("the output reads");
+    assert!(rest < BODY_MAX, "the output held the whole body");
     case.finish();
 }
 
@@ -426,10 +557,98 @@ fn the_inputs_end_ends_the_link_while_a_call_frame_waits_on_a_full_output() {
 fn a_body_cut_short_of_its_stated_length_ends_the_link_as_a_failed_turn() {
     let linked = Linked::new("link-cut", &[Act::Cut, Act::Hang]);
     let fifo = guarded("the program's start", &linked.fifo);
+    let fifo = marked(fifo);
     assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(0));
     linked.case.finish();
+}
+
+const KILL: Option<u32> = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
+    Some(129)
+} else if cfg!(target_arch = "x86_64") {
+    Some(62)
+} else {
+    None
+};
+
+fn refuse_kill(link: &mut Command, kill: u32) {
+    #[repr(C)]
+    struct Step(u16, u8, u8, u32);
+    #[repr(C)]
+    struct Filter(u16, *const Step);
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const NO_NEW_PRIVS: i32 = 38;
+    const SECCOMP: i32 = 22;
+    const BY_FILTER: usize = 2;
+    const EPERM: u32 = 1;
+    let install = move || {
+        let steps = [
+            Step(0x20, 0, 0, 0),
+            Step(0x15, 0, 1, kill),
+            Step(0x06, 0, 0, 0x0005_0000 | EPERM),
+            Step(0x06, 0, 0, 0x7fff_0000),
+        ];
+        let filter = Filter(4, steps.as_ptr());
+        // SAFETY: `filter` and `steps` outlive both calls, and the closure allocates nothing between fork and exec.
+        let set = unsafe {
+            prctl(NO_NEW_PRIVS, 1_usize, 0_usize, 0_usize, 0_usize) == 0
+                && prctl(SECCOMP, BY_FILTER, &raw const filter) == 0
+        };
+        set.then_some(()).ok_or_else(io::Error::last_os_error)
+    };
+    // SAFETY: `install` makes two system calls and touches no lock and no heap.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(link, install) };
+}
+
+#[test]
+fn a_program_that_the_link_may_not_kill_ends_the_session_as_a_failed_turn() {
+    let Some(kill) = KILL else {
+        return;
+    };
+    let acts = [
+        Act::Result(DOCUMENT.to_owned()),
+        Act::End("end_turn".to_owned()),
+        Act::Wait,
+    ];
+    let case = Case::new("link-unkilled");
+    let mut link = session(&case, &acts);
+    refuse_kill(&mut link, kill);
+    let linked = Linked::of(case, link);
+    let fifo = guarded("the program's start", &linked.fifo);
+    assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    closed(&linked.frames);
+    assert_eq!(linked.child.ended().status.code(), Some(0));
+    assert_document(&linked.case);
+    released(&linked.case);
+    Linked::gone(fifo);
+    linked.case.finish();
+}
+
+#[test]
+fn a_stop_reason_hands_the_document_where_the_link_inherits_an_ignored_sigchld() {
+    let reason = || "end_turn".to_owned();
+    for (name, last) in [
+        ("link-sigchld-killed", Act::End(reason())),
+        ("link-sigchld-exited", Act::Last(reason())),
+    ] {
+        let case = Case::new(name);
+        let link = session(&case, &[Act::Result(DOCUMENT.to_owned()), last]);
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "trap '' CHLD; exec \"$0\" \"$@\""]);
+        shell.arg(link.get_program()).args(link.get_args());
+        let linked = Linked::of(case, shell);
+        let fifo = guarded("the program's start", &linked.fifo);
+        let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
+        assert_eq!(linked.frame(), end, "{name}");
+        closed(&linked.frames);
+        Linked::gone(fifo);
+        assert_eq!(linked.child.ended().status.code(), Some(0), "{name}");
+        linked.case.finish();
+    }
 }
 
 fn runs_in(place: &Path) -> bool {
@@ -438,33 +657,70 @@ fn runs_in(place: &Path) -> bool {
     dirs.any(|dir| fs::read_link(dir).is_ok_and(|dir| dir == place))
 }
 
+fn refused(case: Case, mut link: Command, line: &str) {
+    link.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let ran = Child::grouped(link, "link").ended();
+    let program = runs_in(&place(&case));
+    if program {
+        let fifo = fifo(&case);
+        drop(guarded(
+            "the program's start",
+            &started(move || File::open(fifo)),
+        ));
+    }
+    assert!(!program, "no program runs behind the link's exit");
+    assert_eq!(ran.stdout, b"", "no frame");
+    let found = String::from_utf8(ran.stderr).expect("a text");
+    assert_eq!(found, format!("{line}\n"));
+    assert_eq!(ran.status.code(), Some(1));
+    assert!(!place(&case).join(agent::REPORT).exists(), "no report");
+    case.finish();
+}
+
+fn ended() -> [Act; 1] {
+    [Act::End("end_turn".to_owned())]
+}
+
 #[test]
 fn the_link_starts_nothing_where_the_test_variable_does_not_hold_1() {
-    for value in [None, Some("0")] {
+    for value in [
+        None,
+        Some("0"),
+        Some(""),
+        Some("true"),
+        Some("01"),
+        Some("10"),
+    ] {
+        println!("the variable at {value:?}");
         let case = Case::new("link-refused");
-        let (fifo, place) = (case.root().join("fifo"), case.root().join("place"));
-        mkfifo(&fifo);
-        let mut link = session(&case, &[Act::End("end_turn".to_owned())]);
+        let mut link = session(&case, &ended());
         if let Some(value) = value {
             link.env(VARIABLE, value);
         }
-        link.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let ran = Child::grouped(link, "link").ended();
-        let program = runs_in(&place);
-        if program {
-            drop(guarded(
-                "the program's start",
-                &started(move || File::open(fifo)),
-            ));
-        }
-        assert!(!program, "{value:?}: no program started");
-        assert_eq!(ran.stdout, b"", "{value:?}: no frame");
-        let line = String::from_utf8(ran.stderr).expect("a text");
-        assert_eq!(line, "tod link: no session runs outside a test\n");
-        assert_eq!(ran.status.code(), Some(1), "{value:?}");
-        assert!(!place.join(agent::REPORT).exists(), "{value:?}: no report");
-        case.finish();
+        refused(case, link, OUTSIDE);
     }
+}
+
+#[test]
+fn a_refused_link_opens_no_prompt_that_would_block_it() {
+    let case = Case::new("link-refused-prompt");
+    let link = session(&case, &ended());
+    fs::remove_file(prompt(&case)).expect("the prompt is removed");
+    mkfifo(&prompt(&case));
+    refused(case, link, OUTSIDE);
+}
+
+#[test]
+fn an_unread_prompt_and_an_absent_program_each_write_their_line_and_no_frame() {
+    let case = Case::new("link-no-prompt");
+    let mut link = session(&case, &ended());
+    fs::remove_file(prompt(&case)).expect("the prompt is removed");
+    link.env(VARIABLE, "1");
+    refused(case, link, "tod link: the prompt did not read");
+    let case = Case::new("link-no-program");
+    let mut link = word(&case);
+    link.arg(case.root().join("absent")).env(VARIABLE, "1");
+    refused(case, link, "tod link: the program did not start");
 }

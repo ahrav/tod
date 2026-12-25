@@ -19,7 +19,12 @@ program sends is never framed, stored or logged.
 |---|---|---|
 | a head that the reader refuses; another method or target than `POST` and `/messages`, compared as exact bytes; a target, coding or length that `framing` refuses; a length absent or 0 | 400 | none |
 | a stated length over `BODY_MAX`, compared as 64 bits ahead of any buffer | 413 | none |
-| every other | 200, once the answer frame arrives | one call frame that equals the body |
+| every other, once its whole body has arrived | 200, once the answer frame arrives | one call frame that equals the body |
+
+A request of the last row whose body ends early, by a close, a reset or any other failed read, gets no status and no
+call frame. The link then ends the session as a failed turn, as the decision on the peer and the program states. A
+body that is still arriving ends nothing: it holds the listener, as "One at a time" says. Behind a 400 or a 413 a body
+cut short is dropped, and the listener goes on.
 
 **The answer.** `HTTP/1.1 200 OK`, `HTTP/1.1 400 Bad Request` or `HTTP/1.1 413 Content Too Large`, then
 `Content-Length`, `Content-Type: application/json` and `Connection: close`, in the order and letter case of the
@@ -36,7 +41,8 @@ ends at the program's close alone. The drop keeps no byte.
 **One at a time.** One connection is served at a time, with one request each, and the next waits in the system's
 accept queue. The link owns no timer: a held connection holds the listener until the session ends, which costs the
 program's own session alone. A client that closes ahead of its answer loses it, and the late answer is written to no
-later connection.
+later connection, as long as the parent writes one answer for each call frame. The link does not check that: the
+decision on the peer and the program states what its mark does not see.
 
 **No caller check, under the test bypass alone.** The project's security policy says:
 
@@ -55,9 +61,11 @@ as the last asks, which a later increment builds. Whether that namespace is the 
 policy's sense is a decision of its own, recorded before any code path starts a session outside a test.
 
 **What the bypass costs while it is on.** A process on the same host that learns the port can post a body, which becomes
-one provider call of the task against the in-memory model stand-in: a red case, with no credential, no provider and no
+one call frame to the link's parent. Once `tod peer`, a later ticket's word, is that parent, the frame becomes one
+provider call of the task against the in-memory model stand-in: a red case, with no credential, no provider and no
 spend. That holds while no code path joins a child-process runner to a real provider, which the landed source check on
-the runner's names and the in-memory stand-ins of the service's ports hold today.
+the runner's names and the in-memory stand-ins of the service's ports hold today. The same process can also hold the
+listener, or end the running test session as a failed turn with a body that it cuts short.
 
 **The landed sentences this decision narrows.** Each landed file keeps its bytes.
 
