@@ -112,6 +112,17 @@ impl Stage<'_> {
         self.ctx.store().commit(put).is_ok()
     }
 
+    fn renew(&self, nth: u128) -> bool {
+        let key = tod_core::records::Key::Task(task(nth));
+        let row = self.ctx.world().stored(&key).expect("the task");
+        let Record::Task(mut held) = row.record().clone() else {
+            panic!("a task under the task's key");
+        };
+        held.lease_expires_at = Some(after(STORE_START, LEASE_TERM_MS));
+        let put = Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
+        self.ctx.store().commit(put).is_ok()
+    }
+
     fn lose(&self, nth: u128) {
         let mut sent = self.ctx.world().task_operations(task(nth)).remove(0);
         sent.state = OperationState::Unknown;
@@ -337,6 +348,19 @@ fn each_passed_task_has_a_count_of_claims_of_its_own() {
 }
 
 #[test]
+fn the_guard_keeps_the_task_of_the_first_claim_past_the_count() {
+    let report = staged(2, LIVENESS, |stage| {
+        let over = most_claims() + 1;
+        (0..2).for_each(|nth| stage.store(nth, LOST));
+        (0..2).for_each(|nth| stage.claims(nth, over));
+        assert_eq!(stage.guarded(), [None, Some(task(0))]);
+        assert_eq!([0, 1].map(|nth| stage.counted(nth)), [Some(over); 2]);
+    });
+    passed(&report);
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&2));
+}
+
+#[test]
 fn each_phase_has_a_count_of_claims_of_its_own() {
     let report = staged(1, &[Phase::Fault, Phase::Liveness], |stage| {
         let most = most_claims();
@@ -477,6 +501,20 @@ fn a_run_behind_an_ended_one_gains_nothing_from_its_claim() {
 }
 
 #[test]
+fn a_worker_s_next_claim_takes_the_place_of_a_claim_that_did_not_end() {
+    let report = staged(2, LIVENESS, |stage| {
+        stage.store(0, UNSENT);
+        stage.store(1, LOST);
+        assert!(stage.grant(0) && stage.grant(1));
+        assert!(stage.start() && stage.end());
+        assert_eq!(stage.sums(), [PER_SEEK, SENT]);
+        assert_eq!([0, 1].map(|nth| stage.counted(nth)), [None, Some(1)]);
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 2 + CLAIM + SENT);
+}
+
+#[test]
 fn a_claim_of_an_open_task_takes_its_place_in_the_count_at_the_first_mark_that_reads_it_passed() {
     let report = staged(1, LIVENESS, |stage| {
         stage.store(0, UNSENT);
@@ -551,6 +589,58 @@ fn a_token_raised_on_a_task_that_does_not_run_is_no_claim() {
     });
     passed(&report);
     assert_eq!(report.liveness_calls, 3);
+}
+
+#[test]
+fn a_commit_that_leaves_a_running_task_s_token_is_no_claim() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        assert!(stage.pass(PassKind::Claimed, || stage.read() && stage.renew(0)));
+        assert_eq!((stage.sums(), stage.counted(0)), ([PER_SEEK, 0], None));
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 3);
+}
+
+#[test]
+fn a_commit_of_two_tasks_behind_a_refused_put_of_one_is_no_claim() {
+    let report = staged(2, LIVENESS, |stage| {
+        (0..2).for_each(|nth| stage.store(nth, LOST));
+        let row = |nth| {
+            let key = tod_core::records::Key::Task(task(nth));
+            let row = stage.ctx.world().stored(&key).expect("the task");
+            let Record::Task(held) = row.record().clone() else {
+                panic!("a task under the task's key");
+            };
+            (held, row.version())
+        };
+        assert!(stage.pass(PassKind::Claimed, || {
+            let ((mut first, version), (second, beside)) = (row(0), row(1));
+            let stale = Expect::Version(version + 1);
+            let stale = Transaction::new().put(Record::Task(first.clone()), stale);
+            let refused = stage.ctx.store().commit(stale).is_err();
+            first.fencing_token = first.fencing_token.successor().expect("a later token");
+            first.grants_since_step += 1;
+            let both = Transaction::new()
+                .put(Record::Task(first), Expect::Version(version))
+                .put(Record::Task(second), Expect::Version(beside));
+            refused && stage.read() && stage.ctx.store().commit(both).is_ok()
+        }));
+        assert_eq!((stage.sums(), stage.counted(0)), ([PER_SEEK, 0], None));
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 5);
+}
+
+#[test]
+fn a_claim_of_a_task_that_no_planned_row_names_gains_the_landed_credit_alone() {
+    let report = staged(1, LIVENESS, |stage| {
+        (0..2).for_each(|nth| stage.store(nth, LOST));
+        stage.claims(1, 1);
+        assert_eq!((stage.sums(), stage.counted(1)), ([LANDED, 0], None));
+    });
+    passed(&report);
+    assert_eq!(report.liveness_calls, 2 + SENT);
 }
 
 #[test]

@@ -812,6 +812,34 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_that_dies_in_a_pass_that_ends_by_a_lost_lease_answers_idle() {
+        let lost = |crash: Option<u32>| {
+            let mut stage = Stage::new();
+            stage.arrive(0);
+            stage.step_until(witness::CLAIMED, 1);
+            let (task, _) = stage.stored();
+            stage.wait(LEASE_TERM_MS + 1);
+            stage.host().claim(task).expect("another worker's claim");
+            stage.wait(LEASE_TERM_MS + 1);
+            if let Some(nth) = crash {
+                let first = before_calls(&stage.rig, A);
+                stage.rig.engine.grant(A, first + nth, Grant::Crash);
+            }
+            let (did, calls) = stage.step();
+            let seen = (did, stage.count(witness::ENDED), stage.slot.is_dead());
+            stage.rig.engine.release();
+            (seen, calls)
+        };
+        let (seen, calls) = lost(None);
+        assert_eq!(seen, (Did::Acted, 1, false));
+        assert!(calls > 1, "the pass sends calls behind its first");
+        for nth in 0..calls {
+            let ended = u64::from(nth > 0);
+            assert_eq!(lost(Some(nth)).0, (Did::Idle, ended, true), "call {nth}");
+        }
+    }
+
+    #[test]
     fn a_worker_s_plan_takes_the_pump_the_bind_the_settlement_and_the_run_from_its_slots() {
         let states = [
             ("an untaken arrival", false, false, false),
