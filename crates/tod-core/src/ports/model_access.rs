@@ -29,6 +29,7 @@ pub struct ModelRequest<'a> {
     pub max_output: u32,
 }
 
+/// `ProviderPolicy` supplies the request's `model` and `max_output`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderRequest<'a> {
     pub body: &'a [u8],
@@ -219,13 +220,12 @@ pub trait ModelAccess: Send + Sync {
     /// 1. The first `forward` under a correlation id makes one synchronous attempt. It returns an answer or a
     ///    fault in one of the seven `ModelFault` classes, under the classification and charging rules of `call`.
     ///    An answer costs at most `quote(model, body.len(), max_output)`.
+    /// 2. Request-body acceptance and forwarding rules:
+    ///    `docs/decisions/241-forward-sends-a-provider-request-body-once-as-received.md`.
     /// 3. `call` and `forward` spend correlation ids in one set, so one reservation pairs with one attempt of
     ///    either. A `forward` or a `call` under a spent id, overlapping the first or after it, sends nothing
     ///    and answers `Invalid` at once. `submit` keeps ids of its own.
     /// 4. `ModelAnswer::output` contains the provider's answer body as the adapter received it.
-    ///
-    /// Request-body acceptance and forwarding rules:
-    /// `docs/decisions/241-forward-sends-a-provider-request-body-once-as-received.md`.
     fn forward(
         &self,
         correlation: CorrelationId,
@@ -657,11 +657,15 @@ pub fn conformance_forward(
     let quote = |request: &ProviderRequest<'_>| {
         model.quote(request.model, request.body.len() as u64, request.max_output)
     };
-    let quotes = requests.map(quote);
-    let quotes_stand = || {
-        let rule = "rule 1: quotes of one model, body length and output limit are equal";
-        assert_eq!(requests.map(quote), quotes, "{rule}");
-    };
+    let quotes = requests.map(|request| {
+        let first = quote(request);
+        assert_eq!(
+            quote(request),
+            first,
+            "rule 1: two quotes of one model, body length and output limit are equal"
+        );
+        first
+    });
     let fresh = |id, at: usize, rule: &str| {
         let answer = model.forward(id, requests[at]).unwrap_or_else(|error| {
             panic!("{rule}: a forward under a fresh correlation id answers: {error:?}")
@@ -678,7 +682,6 @@ pub fn conformance_forward(
             "{rule}: a spent correlation id answers Invalid"
         );
     };
-    quotes_stand();
     fresh(second, 1, "rule 2");
     fresh(first, 0, "rule 2");
     for at in [0, 1] {
@@ -702,7 +705,19 @@ pub fn conformance_forward(
         );
     }
     fresh(submitted, 0, "rule 5");
-    quotes_stand();
+    for id in [first, called] {
+        invalid(
+            model.forward(id, requests[0]),
+            "rule 5, a forward behind a submit",
+        );
+    }
+    for (request, first) in requests.into_iter().zip(quotes) {
+        assert_eq!(
+            quote(request),
+            first,
+            "rule 1: a quote after the sends equals the quote before them"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1248,6 +1263,9 @@ mod tests {
         RefusesRepeated,
         RefusesEmptyPrefix,
         ForwardApart,
+        ForwardIgnoresCalls,
+        ForwardSpendsWithBody,
+        SubmitFrees,
     }
 
     struct Flawed {
@@ -1264,6 +1282,9 @@ mod tests {
             }
             if self.flaw == Flaw::SubmitSpends {
                 self.seen.lock().unwrap().0.insert(correlation);
+            }
+            if self.flaw == Flaw::SubmitFrees {
+                self.seen.lock().unwrap().0.remove(&correlation);
             }
             Ok(Submitted::New)
         }
@@ -1301,6 +1322,9 @@ mod tests {
                 | Flaw::RefusesPast
                 | Flaw::RefusesRepeated
                 | Flaw::ForwardApart
+                | Flaw::ForwardIgnoresCalls
+                | Flaw::ForwardSpendsWithBody
+                | Flaw::SubmitFrees
                 | Flaw::RefusesEmptyPrefix => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::LowestIdSpent => ids.first().is_some_and(|low| correlation >= *low),
@@ -1363,18 +1387,33 @@ mod tests {
             correlation: CorrelationId,
             request: &ProviderRequest<'_>,
         ) -> Result<ModelAnswer, ModelError> {
-            let id = if self.flaw == Flaw::ForwardApart {
-                let draw = u128::from_be_bytes(correlation.to_bytes());
-                CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
-            } else {
-                correlation
-            };
             let mut seen = self.seen.lock().unwrap();
-            if !seen.0.insert(id) {
-                if self.flaw == Flaw::ForgetsAfterInvalid {
-                    seen.0.remove(&id);
+            let (ids, others, _) = &mut *seen;
+            let mut own = correlation.to_bytes().to_vec();
+            let fresh = match self.flaw {
+                Flaw::ForwardApart => others.insert(own),
+                Flaw::ForwardIgnoresCalls => {
+                    ids.insert(correlation);
+                    others.insert(own)
                 }
-                return Err(ModelError::new(ModelFault::Invalid, "spent"));
+                Flaw::ForwardSpendsWithBody => {
+                    ids.insert(correlation);
+                    own.extend_from_slice(request.body);
+                    others.insert(own)
+                }
+                Flaw::HighestIdSpent => {
+                    ids.last().is_none_or(|top| correlation > *top) && ids.insert(correlation)
+                }
+                Flaw::ForgetsAfterInvalid => !ids.remove(&correlation) && ids.insert(correlation),
+                _ => ids.insert(correlation),
+            };
+            if !fresh {
+                let class = if self.flaw == Flaw::SpentAnswersUnknown {
+                    ModelFault::Unknown
+                } else {
+                    ModelFault::Invalid
+                };
+                return Err(ModelError::new(class, "spent"));
             }
             let mut answer = InMemoryModelAccess::default().forward(correlation, request)?;
             if self.flaw == Flaw::FirstCostAboveQuote {
@@ -1638,6 +1677,40 @@ mod tests {
     }
 
     #[test]
+    fn a_hook_finds_its_forward_logged() {
+        let (body, model) = (no_text(), ModelVersion::new("model-1").unwrap());
+        let [answered, faulted] =
+            [1, 2].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let request = ProviderRequest {
+            body: &body,
+            model: &model,
+            max_output: 64,
+        };
+        let stand_in = Arc::new(InMemoryModelAccess::default());
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let (weak, seen) = (Arc::downgrade(&stand_in), logs.clone());
+        stand_in.on_call(Box::new(move || {
+            let log = weak.upgrade().unwrap().forwards();
+            seen.lock().unwrap().push(log);
+        }));
+        assert!(stand_in.forward(answered, &request).is_ok());
+        let scripted = ModelError::new(ModelFault::Server, "a placed fault");
+        stand_in.fail_next(scripted.clone());
+        assert_eq!(stand_in.forward(faulted, &request), Err(scripted));
+        let sent = [answered, faulted].map(|correlation| Forwarded {
+            correlation,
+            body: body.clone(),
+            model: model.clone(),
+            max_output: 64,
+        });
+        assert_eq!(
+            *logs.lock().unwrap(),
+            [sent[..1].to_vec(), sent.to_vec()],
+            "the hook of each sent forward finds it as the log's last entry"
+        );
+    }
+
+    #[test]
     fn call_and_forward_spend_ids_in_one_set_and_submit_in_another() {
         let (body, model) = (no_text(), ModelVersion::new("model-1").unwrap());
         let instructions = InstructionVersion::new("instructions-1").unwrap();
@@ -1725,10 +1798,31 @@ mod tests {
         };
         assert_eq!(suite(Flaw::Sound, [&first, &second]), Ok(()));
         for (flaw, rule) in [
-            (Flaw::FirstCostAboveQuote, "rule 2"),
-            (Flaw::ForgetsAfterInvalid, "rule 3"),
-            (Flaw::ForwardApart, "rule 4"),
-            (Flaw::SharedHistory, "rule 5"),
+            (Flaw::QuoteAlternates, "rule 1: two quotes"),
+            (Flaw::QuoteGrows, "rule 1: a quote after the sends"),
+            (Flaw::FirstCostAboveQuote, "rule 2: an answer costs"),
+            (
+                Flaw::HighestIdSpent,
+                "rule 2: a forward under a fresh correlation id",
+            ),
+            (Flaw::ForgetsAfterInvalid, "rule 3: a spent correlation id"),
+            (Flaw::SpentAnswersUnknown, "rule 3: a spent correlation id"),
+            (
+                Flaw::ForwardSpendsWithBody,
+                "rule 3: a spent correlation id",
+            ),
+            (Flaw::ForwardApart, "rule 4, a call behind a forward"),
+            (
+                Flaw::LowestIdSpent,
+                "rule 4: a call under a fresh correlation id",
+            ),
+            (Flaw::ForwardIgnoresCalls, "rule 4, a forward behind a call"),
+            (Flaw::SharedHistory, "rule 5: submit keeps correlation ids"),
+            (
+                Flaw::SubmitSpends,
+                "rule 5: a forward under a fresh correlation id",
+            ),
+            (Flaw::SubmitFrees, "rule 5, a forward behind a submit"),
         ] {
             let message = suite(flaw, [&first, &second]).unwrap_err();
             assert!(message.contains(rule), "{flaw:?}: {message}");

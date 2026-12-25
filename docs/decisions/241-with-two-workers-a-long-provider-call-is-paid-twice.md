@@ -21,4 +21,5 @@ granted inside the send, the output and the charge once, `LeaseLost`, and the ol
 **The way back.** The form that keeps the lease has the request commit put the task row with the expiry at the store's
 time plus a constant term, and the verb renew behind the settle. It gives the lease's expiry a third writer and leaves a
 task unclaimable for up to that term behind a host killed inside a call. It comes back with two workers on one store, or
-with figures of sessions that a lost lease ended inside a call.
+with figures of sessions that a lost lease ended inside a call. No report gives those figures today: the service reads
+that a pass ended and drops the cause. So the second condition needs a count of that cause first.

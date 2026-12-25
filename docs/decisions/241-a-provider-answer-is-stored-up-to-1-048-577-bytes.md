@@ -15,3 +15,7 @@ name, charges the hold and returns the fault. None of the answer's bytes is stor
   quote. The class `Unknown` charges the whole hold, which bounds that bill.
 - **What a reader cannot tell.** Such an entry reads the same as a lost reply: both are a `fault` named `unknown`,
   charged the hold.
+- **What the caller receives.** The verb returns `Faulted` with the recovery `Retry` and the hold as the charge, which
+  can stand above the provider's bill. `Retry` permits a new call that the host admits on its own, at a new position and
+  under a new hold. That call can be answered over the bound again and charged its hold again. The scope's cap bounds the
+  repeats of every caller, and the run's turn cap bounds those of a run that comes through the worker.

@@ -4730,12 +4730,14 @@ mod acceptance {
             let inside = Arc::new(Mutex::new(None));
             let (kept, store, scope) = (inside.clone(), rig.worker_store(), case.scope);
             let reader = case.handle().worker.kernel;
+            let stand_in = Arc::downgrade(case.stand_in());
             let ran = case.inside_the_send(move || {
+                let logged = stand_in.upgrade().unwrap().forwards();
                 let labels = [TraceLabel::Request, TraceLabel::Output, TraceLabel::Fault];
                 let entries = labels.map(|label| entry_at(&store, run_entry_id(run, label, 0)));
                 let rebuilt = reader.rebuild_prompt(run_entry_id(run, TraceLabel::Request, 0));
                 let rebuilt = rebuilt.map(|prompt| prompt.bytes().to_vec());
-                *kept.lock().unwrap() = Some((entries, spend_in(&store, scope), rebuilt));
+                *kept.lock().unwrap() = Some((entries, spend_in(&store, scope), rebuilt, logged));
             });
             case.stand_in().shape_next(AnswerShape {
                 served_by: Some(served.clone()),
@@ -4754,21 +4756,23 @@ mod acceptance {
             assert_eq!((output.len(), stop, charge), (32, StopReason::End, cost));
             assert_eq!(output, handle.quotes.last_answer().output);
             assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
-            let (entries, spend, rebuilt) = inside.lock().unwrap().take().unwrap();
+            let (entries, spend, rebuilt, logged) = inside.lock().unwrap().take().unwrap();
             let [held] = &spend.holds[..] else {
                 panic!("one hold stands inside the send: {spend:?}")
             };
             assert_eq!((held.amount, spend.settled), (hold, NOTHING));
+            let sent = [Forwarded {
+                correlation: held.correlation,
+                body: body.clone(),
+                model: provider.model.clone(),
+                max_output: 64,
+            }];
             assert_eq!(
                 case.stand_in().forwards(),
-                [Forwarded {
-                    correlation: held.correlation,
-                    body: body.clone(),
-                    model: provider.model.clone(),
-                    max_output: 64,
-                }],
+                sent,
                 "one forward under the hold's id: the body, the policy's model and limit"
             );
+            assert_eq!(logged, sent, "the log holds it before the hook runs");
             assert_eq!(handle.quotes.invoked(), 1, "the verb asks the port once");
             let request = case.entry(TraceLabel::Request, 0);
             assert!(request.is_some());
@@ -4833,14 +4837,16 @@ mod acceptance {
             let inside = Arc::new(Mutex::new(None));
             let (kept, store, scope) = (inside.clone(), rig.worker_store(), case.scope);
             let (kernel, provider) = (second.worker.kernel.clone(), case.provider());
+            let stand_in = Arc::downgrade(case.stand_in());
             let ran = case.inside_the_send(move || {
                 let answer = kernel.provider_call(&rival, other, &provider, &refused, NO_LIMIT);
-                *kept.lock().unwrap() = Some((answer, spend_in(&store, scope)));
+                let logged = stand_in.upgrade().unwrap().forwards();
+                *kept.lock().unwrap() = Some((answer, spend_in(&store, scope), logged));
             });
             let outcome = first.provide(&case, &lease, case.run, &body).unwrap();
             assert_eq!(charge_of(&outcome).billionths(), 228_000);
             assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
-            let (answer, spend) = inside.lock().unwrap().take().unwrap();
+            let (answer, spend, logged) = inside.lock().unwrap().take().unwrap();
             assert_eq!(answer, Err(KernelError::Denied(DenialKind::Budget)));
             let holds: Vec<(CorrelationId, u64)> = spend
                 .holds
@@ -4848,6 +4854,11 @@ mod acceptance {
                 .map(|hold| (hold.correlation, hold.amount.billionths()))
                 .collect();
             let sent = case.stand_in().forwards()[0].correlation;
+            assert_eq!(
+                logged,
+                case.stand_in().forwards(),
+                "the first call's forward stands in the log inside its send"
+            );
             assert_eq!(holds, [(sent, 356_000)], "the first call's hold alone");
             assert_eq!(
                 second.blobs.puts()[puts..],
@@ -5118,6 +5129,199 @@ mod acceptance {
                 case.spent(holds, total);
                 case.forwarded_alone(sent + 1);
             }
+        }
+
+        #[test]
+        fn a_provider_call_refuses_a_position_that_holds_a_terminal_entry() {
+            let mut draws =
+                stream("a_provider_call_refuses_a_position_that_holds_a_terminal_entry");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for label in [
+                TraceLabel::Output,
+                TraceLabel::Fault,
+                TraceLabel::LateOutput,
+            ] {
+                for raced in [false, true] {
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let rig = &case.rig;
+                    let handle = case.handle();
+                    let lease = handle.worker.lease(rig, case.scope);
+                    let (caller, destination) = (handle.records(), &rig.destination);
+                    let seen = || (handle.draws.drawn(), handle.blobs.puts().len());
+                    let provide = || handle.provide(&case, &lease, case.run, &body);
+                    let checkpoint = run_entry_id(case.run, TraceLabel::Checkpoint, 0);
+                    let before = seen();
+                    let absent = KernelError::NotFound(Key::TraceEntry(checkpoint));
+                    assert_refused(rig.observer(), caller, destination, absent, provide);
+                    assert_eq!(seen(), before, "a run that never began");
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+
+                    let mut stray = case.entry(TraceLabel::Checkpoint, 0).unwrap();
+                    stray.id = run_entry_id(case.run, label, 0);
+                    stray.kind = label.kind();
+                    let key = Key::TraceEntry(stray.id);
+                    let place = peer_put(rig, Record::TraceEntry(stray.clone()));
+                    let leg = format!("{label:?}, raced: {raced}");
+                    if raced {
+                        before_commit(&handle.worker.store, 2, place);
+                        let tried = handle.worker.hooked().commit_attempts().len();
+                        assert_eq!(provide(), Err(KernelError::Contended), "{leg}");
+                        assert_eq!(
+                            handle.worker.hooked().commit_attempts()[tried..],
+                            [Ok(()), Err(CommitError::Conflict(key)), Ok(())],
+                            "{leg}: the hold, the refused request commit and the settle"
+                        );
+                        case.spent(&[], 0);
+                    } else {
+                        place();
+                        let before = seen();
+                        let contended = KernelError::Contended;
+                        assert_refused(rig.observer(), caller, destination, contended, provide);
+                        assert_eq!(seen(), before, "{leg}: no id is minted, no blob is put");
+                        assert_eq!(handle.quotes.seen(), [], "{leg}: no quote is asked");
+                    }
+                    assert_eq!(case.entry(TraceLabel::Request, 0), None, "{leg}");
+                    assert_eq!(case.entry(label, 0), Some(stray), "{leg}: the row stands");
+                    let (stand_in, invoked) = (case.stand_in(), handle.quotes.invoked());
+                    let logs = (stand_in.forwards().len(), stand_in.calls().len(), invoked);
+                    assert_eq!(logs, (0, 0, 0), "{leg}: nothing is sent");
+                }
+            }
+        }
+
+        #[test]
+        fn a_provider_call_settles_at_nothing_where_its_body_is_not_recorded() {
+            let mut draws =
+                stream("a_provider_call_settles_at_nothing_where_its_body_is_not_recorded");
+            let policy = policy_at_64(&mut draws);
+            let kinds = [
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ];
+            let kind = kinds[draws.index(3)];
+            let body = no_text(&mut draws, 100);
+            let part = ContentHash::of(&body);
+            let listed = Manifest::new(vec![EvidenceRef::Blob(part)], vec![], 100, part);
+            let manifest = listed.unwrap().to_bytes().unwrap();
+            let detail = "a blob store's own detail";
+            let missing = KernelError::Trace(TraceError::MissingPart(0));
+            for (leg, refusal, refused) in [
+                ("part", kind_alone(kind), vec![part]),
+                ("read-back", kind_alone(kind), vec![part]),
+                ("lost part", missing, vec![part]),
+                (
+                    "manifest",
+                    kind_alone(kind),
+                    vec![ContentHash::of(&manifest)],
+                ),
+                ("other manifest", KernelError::Contended, vec![]),
+            ] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let handle = case.handle();
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (blobs, error) = (&handle.blobs, PortError::new(kind, detail));
+                match leg {
+                    "part" => blobs.fail_put_of(&body, error),
+                    "read-back" => blobs.fail_next_get(error),
+                    "lost part" => blobs.lose_next_get(),
+                    "manifest" => blobs.fail_put_of(&manifest, error),
+                    _ => blobs.answer_put_of(&manifest, b"other bytes"),
+                }
+                let tried = handle.worker.hooked().commit_attempts().len();
+                let answer = handle.provide(&case, &lease, case.run, &body);
+                assert_eq!(answer, Err(refusal), "the {leg} leg");
+                assert_eq!(blobs.refused(), refused, "the {leg} leg's blob");
+                assert_eq!(
+                    handle.worker.hooked().commit_attempts()[tried..],
+                    [Ok(()), Ok(())],
+                    "the {leg} leg reserves once and settles once"
+                );
+                case.spent(&[], 0);
+                assert_eq!(case.entry(TraceLabel::Request, 0), None, "the {leg} leg");
+                case.forwarded_alone(0);
+            }
+        }
+
+        #[test]
+        fn a_provider_call_passes_over_a_request_with_no_terminal_entry() {
+            let mut draws = stream("a_provider_call_passes_over_a_request_with_no_terminal_entry");
+            let policy = policy_at_64(&mut draws);
+            let [lost, next] = [0, 1].map(|_| no_text(&mut draws, 100));
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let replies = handle.replies.clone();
+            before_commit(&handle.worker.store, 2, move || replies.lose_next());
+            assert_eq!(
+                handle.provide(&case, &lease, case.run, &lost),
+                Err(kind_alone(PortErrorKind::OutcomeUnknown)),
+                "the request commit applied and its reply was lost"
+            );
+            assert_eq!(handle.replies.lost(), 1);
+            case.stores_body(0, &[&lost], &lost);
+            case.spent(&[], 0);
+            case.forwarded_alone(0);
+
+            let request = case.entry(TraceLabel::Request, 0);
+            let mut stray = request.clone().unwrap();
+            stray.id = run_entry_id(case.run, TraceLabel::LateOutput, 0);
+            stray.kind = TraceLabel::LateOutput.kind();
+            peer_put(&case.rig, Record::TraceEntry(stray.clone()))();
+            let outcome = handle.provide(&case, &lease, case.run, &next);
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                "the run's next call is answered: {outcome:?}"
+            );
+            case.stores_body(1, &[&next], &next);
+            assert!(case.entry(TraceLabel::Output, 1).is_some());
+            let labels = [
+                TraceLabel::Request,
+                TraceLabel::Output,
+                TraceLabel::Fault,
+                TraceLabel::LateOutput,
+            ];
+            assert_eq!(
+                labels.map(|label| case.entry(label, 0)),
+                [request, None, None, Some(stray)],
+                "the passed position keeps its rows and gains none"
+            );
+            case.spent(&[], 228_000);
+            let sent = case.stand_in().forwards();
+            let sent: Vec<_> = sent.iter().map(|sent| &sent.body).collect();
+            assert_eq!(sent, [&next], "the next body alone is sent");
+        }
+
+        #[test]
+        fn a_provider_body_past_the_manifest_bound_puts_no_part() {
+            let mut draws = stream("a_provider_body_past_the_manifest_bound_puts_no_part");
+            let policy = policy_at_64(&mut draws);
+            let fill = draws.draw() as u8;
+            let body = vec![fill; 31_773 * 8_192 + 1];
+            let case = Case::new(policy, ROOMY);
+            let handle = case.handle();
+            let lease = handle.worker.lease(&case.rig, case.scope);
+            handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+            let before = handle.blobs.puts().len();
+            let tried = handle.worker.hooked().commit_attempts().len();
+            let long = TraceError::MalformedManifest(ManifestError::TooLong);
+            assert_eq!(
+                handle.provide(&case, &lease, case.run, &body),
+                Err(KernelError::Trace(long)),
+                "the manifest of 31,774 parts passes its bound"
+            );
+            assert_eq!(handle.blobs.puts().len(), before, "no part is put");
+            assert_eq!(
+                handle.worker.hooked().commit_attempts()[tried..],
+                [Ok(()), Ok(())],
+                "the call reserves once and settles once"
+            );
+            case.spent(&[], 0);
+            assert_eq!(case.entry(TraceLabel::Request, 0), None);
+            case.forwarded_alone(0);
         }
     }
 }

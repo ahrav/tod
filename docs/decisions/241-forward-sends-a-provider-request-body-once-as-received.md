@@ -17,8 +17,8 @@ a flat prompt that the host builds. `forward` carries that request. Its contract
    ids of its own.
 4. The outcome is the return value, and the answer's output is the provider's answer body as received.
 
-This file holds the sentences whole. The method's rustdoc holds sentences 1 and 3 in shorter
-words and the second half of sentence 4.
+This file holds the sentences whole. The method's rustdoc holds sentences 1 and 3 in shorter words and the second half
+of sentence 4, and its item 2 names this file in the place of sentence 2.
 
 - **No default body.** A default body lets an adapter that forgot the method pass the build. With none, the build names
   every implementor.
@@ -40,8 +40,13 @@ words and the second half of sentence 4.
   methods. `forwards()` returns an owned snapshot of a second log. The sentence of point 5 of
   `78-the-model-access-port-quotes-and-calls-with-seven-fault-clas.md`, "the log of every sent call (`calls`)", stays
   true of `call`, and a reader that asserts "nothing sent" reads both logs.
-- **The suite's ids.** `conformance_forward` mints its ids with the draws `0x8200` to `0x8203`, apart from those of
-  `conformance_calls` and `conformance_offsets`, so the three suites can run over one adapter value under one `run`.
+- **The suite's inputs and ids.** A caller passes two requests whose bodies differ and that the adapter answers, a `call`
+  request that it answers, and a first body that `submit` takes as a payload. `conformance_forward` mints its ids from
+  `run` with the draws `0x8200` to `0x8203`, apart from those of `conformance_calls` and `conformance_offsets`, so the
+  three suites can run over one adapter value under one `run`. A second run of this suite over that value takes a fresh
+  `run`. The suite panics at the first broken rule, and its rule numbers are its own and not the sentence numbers above:
+  1, equal quotes; 2, a fresh id answered within its quote; 3, a spent id answered `Invalid`; 4, one set of ids for
+  `call` and `forward`; 5, a history of `submit`'s own.
 
 This adds to `78-the-model-access-port-quotes-and-calls-with-seven-fault-clas.md` and
 `80-the-model-access-port-after-its-first-caller.md`. The sentences of `quote` and `submit` keep their bytes.
