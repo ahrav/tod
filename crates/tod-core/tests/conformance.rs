@@ -1621,6 +1621,7 @@ mod conformance {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
+        use tod_core::ports::model_access::{Forwarded, ProviderRequest, conformance_forward};
         use tod_core::ports::model_access::{
             InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRequest, Sent,
             conformance, conformance_calls, conformance_offsets,
@@ -1873,6 +1874,60 @@ mod conformance {
                 (seen.lock().unwrap().len(), later.load(Ordering::SeqCst)),
                 (3, 1),
                 "a later hook replaces the first"
+            );
+        }
+
+        #[test]
+        fn in_memory_forwards_within_the_quote() {
+            let model = ModelVersion::new("model-1").unwrap();
+            let instructions = InstructionVersion::new("instructions-1").unwrap();
+            let first = ProviderRequest {
+                body: b"\xfffirst\0 body",
+                model: &model,
+                max_output: 8,
+            };
+            let second = ProviderRequest {
+                body: b"\xfesecond body",
+                model: &model,
+                max_output: 64,
+            };
+            let call = ModelRequest {
+                prompt: b"a prompt",
+                breakpoints: &[],
+                model: &model,
+                instructions: &instructions,
+                max_output: 8,
+            };
+            let adapter = InMemoryModelAccess::default();
+            for run in [1, 2] {
+                conformance_forward(&adapter, [&first, &second], &call, run);
+            }
+            let id = |run: u128, draw: u128| {
+                CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
+            };
+            let sent = |correlation, request: &ProviderRequest<'_>| Forwarded {
+                correlation,
+                body: request.body.to_vec(),
+                model: request.model.clone(),
+                max_output: request.max_output,
+            };
+            let forwards = [1, 2].map(|run| {
+                [
+                    sent(id(run, 0x8201), &second),
+                    sent(id(run, 0x8200), &first),
+                    sent(id(run, 0x8203), &first),
+                ]
+            });
+            assert_eq!(
+                adapter.forwards(),
+                forwards.concat(),
+                "each run forwards three times, under ids of its own"
+            );
+            let calls = adapter.calls().into_iter().map(|sent| sent.correlation);
+            assert_eq!(
+                calls.collect::<Vec<_>>(),
+                [1, 2].map(|run| id(run, 0x8202)),
+                "each run calls once"
             );
         }
     }

@@ -179,7 +179,27 @@ impl ModelPolicy {
     }
 }
 
-/// What one model turn of `Kernel::model_call` came to. `charge` is what the turn settled against its hold, or
+/// The host's policy for a run's provider calls. `instructions` names the policy as a whole, so a changed
+/// `max_output` is a changed version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderPolicy {
+    pub model: ModelVersion,
+    pub instructions: InstructionVersion,
+    pub max_output: u32,
+}
+
+impl ProviderPolicy {
+    #[must_use]
+    pub fn new(model: ModelVersion, instructions: InstructionVersion, max_output: u32) -> Self {
+        Self {
+            model,
+            instructions,
+            max_output,
+        }
+    }
+}
+
+/// Outcome of a `model_call` or `provider_call`. `charge` records the amount settled against the hold, or
 /// the hold's amount where the settle failed. `OverLimit` is a quote above the caller's limit, with nothing
 /// written and nothing sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
