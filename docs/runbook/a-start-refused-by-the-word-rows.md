@@ -109,7 +109,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
        test -f "${data:?}/records/store.db" && test ! -s "$data/records/store.db-wal"
 
-   Good end: status 0. Status 1 with no line is a failed check. At a line on `data`, set the names again.
+   Good end: status 0. Status 1 with no line is a failed check. At a line on `data`, set both names to the values that you
+   wrote down, and run the check again.
 
 3. The word, with no front named, so that it reads this root and asks no running service (`forward::held`,
    `crates/tod/src/forward.rs`). It takes the lease itself, so run it without `flock`:
@@ -138,9 +139,10 @@ as they were refused.
 
     copy=$(realpath -e "<the directory of that copy>") && test -d "$copy/records" && echo "$copy"
 
-Good end: status 0 with the path. Then run four acts in this order and read the status of each. **At the first status
-that is not 0, or that you did not read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the one
-exception.
+Good end: status 0 with the path. Any other end: correct the path and run the command again.
+
+Then run four acts in this order and read the status of each. **At the first status that is not 0, or that you did not
+read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the one exception.
 
 1. The mark: `mkdir "${data%/*}/restoring"`. While this entry stands, a start and `tod status` are refused at status 1
    (`setup::restoring`, `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with these lines:
@@ -190,10 +192,12 @@ read it and the process id together, in this order:
   (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`.
 
 A refused start's line is the newest one of `journalctl -r -u <unit>` that opens with `tod serve: ` and is not older than
-this start. Behind step 5, read it as step 5 says; a failed check then takes steps 1 and 6. Everywhere else, stop.
+this start. Behind step 5, read it as step 5 says; a failed check then takes steps 1 and 6. With no such line, and
+everywhere else, stop.
 
-Remove what is left only once the service has started healthy: `rm -r "$data-moved-$at"`, and `rm -r "$data-aside-$at"`
-when you are sure of the root.
+Remove what is left only once the service has started healthy. Where another start read healthy, or may have, between step
+3 and the move of step 6, keep `$data-moved-$at`: the keys that it answered stand there. Else `rm -r "$data-moved-$at"`.
+When you are sure of the root, `rm -r "$data-aside-$at"`.
 
 ## What was measured
 

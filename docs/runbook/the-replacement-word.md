@@ -57,9 +57,9 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | 1 | `the stores did not open: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy`, or the same with another file or word in its places | `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` | Take `a-start-refused-by-the-word-rows.md` to its end. Then begin here again at step 1. |
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
-At any other line, run the word again only where it left a name `spool-next-<ms>`, as step 3 says. Then stop, and read the
-line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds each text of the
-word.
+At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
+stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds
+each text of the word.
 
 ## 3. A name `spool-next-<ms>`
 
@@ -67,13 +67,14 @@ The name is an unused replacement or the old spool, and neither the names nor th
 (measured). The only tell is the answer of one word that runs at once behind the word that left the name, or that was
 killed, and ahead of any start. So where a word ended with this name left, or was killed, run the word again at once, and
 read that one answer. Where the word that brought you here was already that second one, its answer is the one, and no
-further word is run:
+further word tells the name. Take the first row that fits:
 
 | The answer | The name is | Act |
 |---|---|---|
+| any, where a start ran first or may have, or a further word ran between | not known | Keep it, as a retired spool is kept. |
 | status 0, with the name in `found=` | an unused replacement | Behind the next start that reads healthy, `rm -r "$data/spool-next-<ms>"`. |
 | status 1, `the spool's whole range is left ...` | the old spool | Keep it, as a retired spool is kept. |
-| any other answer; a start ran first or may have; a further word ran between | not known | Keep it, as a retired spool is kept. |
+| any other | not known | Keep it, as a retired spool is kept. |
 
 An unused replacement that is kept costs its few small files. An old spool that is removed with a delivery unread costs
 an answered arrival. Behind the first two answers start the unit, as step 2 says; behind any other, do the act that step

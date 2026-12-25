@@ -12,7 +12,7 @@ things.
 - **The checkpoint is a way on for a told cut alone.** The procedure asks one question ahead of it: was any file of the
   record store's directory laid, copied or restored by hand since the service last ran? A refused start is no run. The
   answer no takes the checkpoint and then the checks, the engine's integrity check first. The answer yes lays the whole
-  directory of one copy, and so does a failed check: status 11 of the engine, an integrity check that does not answer
+  directory of one copy, and so does a failed check: status 11 of the engine, another answer of the integrity check than
   `ok`, a log that still holds bytes, or a refusal of a store that is not of one life. At any other end the operator ends
   the program that holds a file, or stops. In outside runs of 24 December 2026 on the default branch at `7ca134c7b9d6`,
   the checkpoint on a told cut lost no answered arrival at 8 stops of 8, and on a newer main file laid beside an older
