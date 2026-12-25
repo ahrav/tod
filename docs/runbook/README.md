@@ -12,11 +12,11 @@ sets `data`, the name that every later command uses; the steps, each with its co
 ends mean; and "What was measured". A place such as `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the
 code that a sentence was read in.
 
-`<unit>` is the name of the service's unit under `systemd`, and *status* is the exit status of a command, which
-`echo $?` prints directly behind it. Run every command on the root as the user that the service runs as: a start,
-`tod status` and `tod replace-spool` refuse a data directory of another user (`kept`,
-`crates/tod/src/serve/setup.rs`). Run the `tod` that the unit starts. *Stop* means: run no further command, start
-nothing, remove nothing, and hand the command, its status and its lines to whoever keeps the service.
-
-The word `serve` enters the binary with ticket 223. The lines of a start are those of `serve::entry`,
-`crates/tod/src/serve.rs`, which that word calls.
+- `<unit>` is the name of the service's unit under `systemd`. A unit of a user's manager takes `--user` behind
+  `systemctl` and `journalctl`.
+- *Status* is the exit status of a command, which `echo $?` prints directly behind it.
+- Run every command on the root as the user that the service runs as: a start, `tod status` and `tod replace-spool`
+  refuse a data directory of another user (`kept`, `crates/tod/src/serve/setup.rs`). Run `fuser` with root's rights,
+  since without them it can pass by a process of another user. Run the `tod` that the unit starts.
+- *Stop* means: run no further command, start nothing, remove nothing, and hand the command, its status and its lines
+  to whoever keeps the service.
