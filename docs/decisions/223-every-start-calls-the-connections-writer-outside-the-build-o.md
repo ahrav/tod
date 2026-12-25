@@ -68,11 +68,21 @@ and the sentence is a row of the documents list.
   rows. In 48 of them the refused sync was that of the blob store's root, inside the start's manifest put and inside a
   step's put of a payload. In 36 it was that of a compartment's main file and of its log. On each image every manifest and
   payload read by its key, every answered arrival's event stood with a whole payload, and a start on the image came up.
+- An outside measurement of 25 December 2026 ran the deployed artifact of `b365e9ec99a6`, unchanged, under its unit on a
+  scratch host and one tagged test volume, one run a row. In 24 runs a write-back really failed and the service restarted with
+  no copy: 7 at the sync of the blob store's root with 4,830 accepted events, 8 at the compartment's main file with 6,966 and
+  9 at its log with 8,024. Of the 19,820 accepted events 0 were lost and 0 were handled twice, and 0 referenced bytes were
+  absent or damaged. Against the control with the copy, 9 runs with 18,967 keys, 0 were different.
 
 **Its limits.**
 
 - The 84 rows are a library's model on one host, with a restart by a script and no unit. In the model a refused sync drops
-  a file's dirty marks, and a directory's names become durable with any passed sync.
+  a file's dirty marks, and a directory's names become durable with any passed sync. The 24 device rows ran under the unit.
+  They do not show a real power cut of the host, a disk that loses confirmed writes, a torn sector or the second region.
+- On a disk that reports a lost write as done, an accepted event of 512 bytes that was answered 202 was absent behind a kill
+  inside the sync of a log and a start, in 3 of 3 runs, while the service read healthy. With five events of 1 MB, each start
+  refused until the volume was mounted anew, in 9 of 9. The stores' full durability rests on the sync's answer, and no conduct
+  at a restart keeps what a device dropped behind its own answer.
 - In a harsher model, where a refused sync of a directory loses the names that waited on it while later syncs pass, one
   cell loses: behind a clean stop, with the root's sync refused at the first put of the next start and the process ended
   inside that call, the restart answers arrivals whose payloads a power loss then takes, with the service healthy. That
@@ -80,6 +90,14 @@ and the sentence is a row of the documents list.
 - On XFS under a kernel an outside row reads that a refused sync which commits names shuts the file system down, so that
   cell ends loud there.
 - Neither a mark in the root nor a sync and a read of the names at the start tells that cell.
+
+**Observations beside the 24 device rows.**
+
+- On the healed device the first start behind a log fault was refused once, since the spool's log could not be emptied (engine
+  code 1034). Behind 20 s of refused writes that happened twice in a row. Each next start opened.
+- Behind a fault at the sync of the root the file system shut down, and no start succeeded until it was mounted anew.
+- The health read stayed healthy while the oldest pending event was 205 s old against the bound of 120 s, so a deployment's
+  alarm reads the age.
 
 **What it owes.** A device row ahead of the first deployment's act, in this ticket's chaos stage: on the deployment's own
 XFS volume, kernel and mount options, under the unit's restart with no copy, a real write-back failure at each of the three
