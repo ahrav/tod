@@ -3722,5 +3722,47 @@ mod acceptance {
                 "the store is paused at the return"
             );
         }
+
+        #[test]
+        fn a_lease_the_check_refuses_answers_a_tool_call_under_the_store_s_pause() {
+            let label = "a_lease_the_check_refuses_answers_a_tool_call_under_the_store_s_pause";
+            let world = World::new(label);
+            let refusals = world.lease_refusals();
+            world.rig.pause();
+            assert_eq!(
+                store_row(&world),
+                world.rig.store_scope(Some(world.rig.at()))
+            );
+            for (lease, want) in refusals {
+                let (row, gets) = (format!("{want:?}"), store_gets(&world));
+                let request = world.input(8);
+                world.refused(want, || world.kernel.run_tool(&lease, request));
+                assert_eq!(store_gets(&world), gets, "{row}: no get of the store's row");
+            }
+        }
+
+        #[test]
+        fn a_malformed_command_under_the_store_s_pause_is_refused_by_its_form() {
+            let label = "a_malformed_command_under_the_store_s_pause_is_refused_by_its_form";
+            let world = World::new(label);
+            let lease = world.leased();
+            world.rig.pause();
+            let mut long = world.input(8).input;
+            long.resize(MAX_FRAME_BODY_LEN + 1, 0);
+            for input in [vec![], vec![0, 1], vec![COMMAND_V1 + 1, 1], long] {
+                let (row, gets) = (format!("{} bytes", input.len()), store_gets(&world));
+                let request = ToolRequest::new(input);
+                world.refused(KernelError::Refused, || {
+                    world.kernel.run_tool(&lease, request)
+                });
+                assert_eq!(store_gets(&world), gets, "{row}: no get of the store's row");
+            }
+            let (gets, request) = (store_gets(&world), world.input(8));
+            world.refused(KernelError::Paused, || {
+                world.kernel.run_tool(&lease, request)
+            });
+            let rule = "a command of the form reads the pause";
+            assert_eq!(store_gets(&world), gets + 1, "{rule}");
+        }
     }
 }

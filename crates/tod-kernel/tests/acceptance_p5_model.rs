@@ -5937,5 +5937,115 @@ mod acceptance {
             case.spent(&[], 228_000);
             case.forwarded_alone(1);
         }
+
+        #[test]
+        fn a_lease_lost_under_the_store_s_pause_answers_a_model_turn_as_lost() {
+            let mut draws =
+                stream("a_lease_lost_under_the_store_s_pause_answers_a_model_turn_as_lost");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for verb in [Verb::Model, Verb::Provider] {
+                for want in [KernelError::LeaseLost, KernelError::TaskCancelled] {
+                    let row = format!("{verb:?}, {want:?}");
+                    let case = Case::new(policy.clone(), ROOMY);
+                    let rig = &case.rig;
+                    let (handle, peer) = (case.handle(), case.handle());
+                    let lease = handle.worker.lease(rig, case.scope);
+                    handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                    let taker = &peer.worker.kernel;
+                    let lost = if want == KernelError::LeaseLost {
+                        rig.worker_store().advance(LEASE_TERM_MS + 1);
+                        taker.claim(lease.task).map(drop)
+                    } else {
+                        taker.cancel_task(lease.task)
+                    };
+                    assert_eq!(lost, Ok(()), "{row}: the lease is lost ahead of the pause");
+                    rig.pause();
+                    let gets = store_gets(&handle);
+                    let (caller, destination) = (handle.records(), &rig.destination);
+                    assert_refused(rig.observer(), caller, destination, want, || {
+                        verb.ask(&handle, &case, &lease, &body)
+                    });
+                    let rule = "no get of the store's row";
+                    assert_eq!(store_gets(&handle), gets, "{row}: {rule}");
+                    verb.sent_alone(&case, 0);
+                }
+            }
+        }
+
+        #[test]
+        fn a_read_denied_under_the_store_s_pause_answers_a_model_turn_as_denied() {
+            let mut draws =
+                stream("a_read_denied_under_the_store_s_pause_answers_a_model_turn_as_denied");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for verb in [Verb::Model, Verb::Provider] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let rig = &case.rig;
+                let handle = case.handle();
+                let lease = handle.worker.lease(rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (granted, version) = p5::scope_of(rig, case.scope);
+                let (mut bare, cap) = (granted.clone(), granted.budget.cap());
+                bare.authority = Authority::empty();
+                rig.put(Record::Scope(bare));
+                case.observer.cap(case.scope, version + 1, cap);
+                rig.pause();
+                let gets = store_gets(&handle);
+                let (caller, destination) = (handle.records(), &rig.destination);
+                let denied = KernelError::Denied(DenialKind::Read);
+                assert_refused(rig.observer(), caller, destination, denied, || {
+                    verb.ask(&handle, &case, &lease, &body)
+                });
+                let rule = "no get of the store's row";
+                assert_eq!(store_gets(&handle), gets, "{verb:?}: {rule}");
+                rig.put(Record::Scope(granted));
+                case.observer.cap(case.scope, version + 2, cap);
+                let paused = KernelError::Paused;
+                assert_refused(rig.observer(), caller, destination, paused, || {
+                    verb.ask(&handle, &case, &lease, &body)
+                });
+                let rule = "with the read granted the call reads the pause";
+                assert_eq!(store_gets(&handle), gets + 1, "{verb:?}: {rule}");
+                verb.sent_alone(&case, 0);
+            }
+        }
+
+        #[test]
+        fn a_run_with_no_checkpoint_reads_the_store_s_pause_ahead_of_its_checkpoint() {
+            let mut draws =
+                stream("a_run_with_no_checkpoint_reads_the_store_s_pause_ahead_of_its_checkpoint");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            for verb in [Verb::Model, Verb::Provider] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let rig = &case.rig;
+                let handle = case.handle();
+                let lease = handle.worker.lease(rig, case.scope);
+                let id = run_entry_id(case.run, TraceLabel::Checkpoint, 0);
+                let checkpoint = Key::TraceEntry(id);
+                let reads = || {
+                    let read = handle.worker.hooked().reads(&checkpoint);
+                    (store_gets(&handle), read)
+                };
+                let (caller, destination) = (handle.records(), &rig.destination);
+                rig.pause();
+                let before = reads();
+                let paused = KernelError::Paused;
+                assert_refused(rig.observer(), caller, destination, paused, || {
+                    verb.ask(&handle, &case, &lease, &body)
+                });
+                let rule = "one get of the store's row and none of the checkpoint";
+                assert_eq!(reads(), (before.0 + 1, before.1), "{verb:?}: {rule}");
+                rig.resume();
+                let absent = KernelError::NotFound(checkpoint.clone());
+                assert_refused(rig.observer(), caller, destination, absent, || {
+                    verb.ask(&handle, &case, &lease, &body)
+                });
+                let rule = "behind the resume the call reads the absent checkpoint";
+                assert_eq!(reads(), (before.0 + 2, before.1 + 1), "{verb:?}: {rule}");
+                verb.sent_alone(&case, 0);
+            }
+        }
     }
 }
