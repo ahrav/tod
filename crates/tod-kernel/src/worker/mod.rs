@@ -548,7 +548,8 @@ impl Worker {
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
-        if self.kernel.serve_gone(lease, &owner, &jobs)? {
+        let is_clear = || self.is_clear(&self.last_positions());
+        if self.kernel.serve_gone(lease, &owner, &jobs, is_clear)? {
             jobs = self.kernel.jobs(lease.task)?;
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
