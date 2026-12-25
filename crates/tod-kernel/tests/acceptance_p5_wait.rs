@@ -1680,6 +1680,15 @@ mod acceptance {
             let unwritten = (RunRefusal::Invalid, 228_000);
             failed_provider_call(Failure::OutputPut, unwritten, (583_999, false));
             failed_provider_call(Failure::OutputPut, unwritten, (584_000, true));
+
+            let roomy = cost(u64::MAX);
+            let mut world = under_a_provider_policy(World::new(tod_seed(), cost(0)), roomy);
+            world.worker = world.worker.with_model(world.policy.clone(), cost(0));
+            let (store, named) = world.store(Route::Register);
+            let call = world.model_call();
+            world.start(vec![store, call]);
+            world.stored(Route::Register, named);
+            world.quiet("a model policy set behind a provider policy rules by its own zero budget");
         }
     }
 }

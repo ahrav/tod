@@ -8406,17 +8406,35 @@ mod acceptance {
                     hand.worker = hand.worker.with_model(model.clone(), wait_budget);
                 }
                 hand.start();
-                let stand_in = world.rig.ports.model_access();
-                let seen = |hand: &Hand| {
-                    let sent = (stand_in.calls().len(), stand_in.forwards().len());
-                    let rows = snapshot(world.rig.observer());
-                    (rows, hand.commits(), hand.puts(), hand.store.gets(), sent)
-                };
-                let before = seen(&hand);
-                assert_eq!(turn(hand.did(), kind).refused, None);
-                assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
-                assert_eq!(seen(&hand), before, "{kind:?} reads and writes nothing");
+                refused_with_nothing_read(&world, &mut hand, kind);
             }
+        }
+
+        #[track_caller]
+        fn refused_with_nothing_read(world: &World, hand: &mut Hand, kind: RequestKind) {
+            let stand_in = world.rig.ports.model_access();
+            let seen = |hand: &Hand| {
+                let sent = (stand_in.calls().len(), stand_in.forwards().len());
+                let rows = snapshot(world.rig.observer());
+                (rows, hand.commits(), hand.puts(), hand.store.gets(), sent)
+            };
+            let before = seen(hand);
+            assert_eq!(turn(hand.did(), kind).refused, None);
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
+            assert_eq!(seen(hand), before, "{kind:?} reads and writes nothing");
+        }
+
+        #[test]
+        fn a_provider_call_under_no_policy_is_refused_with_nothing_read() {
+            let name = "a_provider_call_under_no_policy_is_refused_with_nothing_read";
+            let body = provider_body(&mut Stream::new(tod_seed(), name));
+            let world = World::new();
+            world.task("bare");
+            world.set_cap(ROOMY);
+            let mut hand = world.hand(64, None, |store| store);
+            hand.play(tod_seed(), move |_| Role::once(vec![asks(&body)]));
+            hand.start();
+            refused_with_nothing_read(&world, &mut hand, RequestKind::ProviderCall);
         }
 
         fn past_the_term(world: &World) -> impl Fn() + Send + Sync + 'static {
