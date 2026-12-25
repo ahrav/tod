@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     Case, KEY, Side, Unit, at_rest, binary, comes_inside, ctl, data, document_line, event, file,
-    health_of, health_through, knob, manager, now_ms, out_of_cache, post, program, rows, shell,
-    support,
+    get, health_of, health_through, knob, manager, now_ms, out_of_cache, post, program, rows,
+    shell, support,
 };
 
 const INT: i32 = 2;
@@ -2637,16 +2637,34 @@ fn bound_posts(label: &str, kept: Option<&Path>) {
         .expect("the reader runs");
     std::thread::sleep(Duration::from_millis(500));
     let (from, halt) = (Instant::now(), AtomicBool::new(false));
+    let aged = || {
+        let read = side.call(&get("/v1/health")).ok();
+        let read =
+            read.and_then(|(_, body)| serde_json::from_slice::<serde_json::Value>(&body).ok());
+        read.map_or_else(
+            || "unread".to_owned(),
+            |read| {
+                let age = read["host_ms"]
+                    .as_u64()
+                    .map(|at| now_ms().saturating_sub(at));
+                format!(
+                    "made {age:?} ms ago, passes {}, unread {}",
+                    read["passes"], read["sources"][0]["unread"]
+                )
+            },
+        )
+    };
     let look = || {
         format!(
             "{} s: the log {} bytes; the spool's file and log {:?}; the health file {}; standard error \
-             {} bytes; the process stands={}; the document: {}",
+             {} bytes; the process stands={}; the document, {}: {}",
             from.elapsed().as_secs(),
             log(),
             spooled(),
             health_of(root),
             side.text("err").len(),
             Path::new(&format!("/proc/{pid}")).exists(),
+            aged(),
             document_line(&side)
         )
     };
@@ -2827,6 +2845,22 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         ));
     }
     let phases = held.root().join("phases");
+    let marked = knob("TOD_PLAIN_LAY_MARK", 0) == 1;
+    let stopped_ahead = knob("TOD_PLAIN_LAY_STOP", 0) == 1;
+    let mark = tod.join("restoring");
+    let unit_text = std::fs::read_to_string(held.root().join(&unit.name)).unwrap_or_default();
+    let ahead = if stopped_ahead {
+        let took = unit.stop();
+        format!(
+            "systemctl stop said ahead of the laying, {took} ms; the unit then: {}",
+            shown_line(&unit)
+        )
+    } else {
+        "no word to the manager ahead of the laying".to_owned()
+    };
+    if marked {
+        std::fs::write(&mark, "").expect("the mark is laid");
+    }
     let moved_away = output_of(&format!(
         "mv {} {}; echo exit=$?",
         shown(&data),
@@ -2851,9 +2885,11 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         if now > seen {
             seen = now;
             starts.push(format!(
-                "a start line {} ms behind the laying's start; records then held {}",
+                "a start line {} ms behind the laying's start; records then held {}; blobs {}; spool {}",
                 now_ms().saturating_sub(laying_at),
-                stands_in(&data.join("records"))
+                stands_in(&data.join("records")),
+                stands_in(&data.join("blobs")),
+                stands_in(&data.join("spool"))
             ));
         }
         code = laying.try_wait().expect("the laying's status reads");
@@ -2866,6 +2902,31 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         Some(format!("{name} {} ms", at.saturating_sub(laying_at)))
     };
     let phases_said: Vec<String> = phases_said.lines().filter_map(stamp).collect();
+    let up = || side.lines() > seen && health_through(&side).is_ok();
+    let behind = if marked {
+        let refused = side.text("err").lines().count();
+        let state = shown_line(&unit);
+        let removed = Instant::now();
+        std::fs::remove_file(&mark).expect("the mark is taken away");
+        let came_up = comes_inside(Duration::from_secs(15), up);
+        format!(
+            "under the mark at the laying's end the unit: {state}, {refused} lines on standard error; \
+             the mark taken away; healthy by itself={came_up} {} ms behind the removal",
+            removed.elapsed().as_millis()
+        )
+    } else if stopped_ahead {
+        let state = shown_line(&unit);
+        let from = Instant::now();
+        let word = ctl(&["start", &unit.name]);
+        let came_up = comes_inside(Duration::from_secs(15), up);
+        format!(
+            "the stopped unit at the laying's end: {state}; systemctl start said {word:?}; \
+             healthy={came_up} {} ms behind the word",
+            from.elapsed().as_millis()
+        )
+    } else {
+        "no mark and no stop".to_owned()
+    };
     std::thread::sleep(Duration::from_millis(1_500));
     let (state, health, document) = (shown_line(&unit), health_of(root), document_line(&side));
     let serves = health_through(&side).is_ok();
@@ -2894,6 +2955,11 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         count("Started"),
     );
     let (stopped, name) = (shown_line(&unit), unit.name.clone());
+    let by_the_journal: Vec<String> = unit
+        .journal()
+        .into_iter()
+        .map(|(noted, line)| format!("{} ms: {line}", i128::from(noted) - i128::from(laying_at)))
+        .collect();
     drop(unit);
     let unlinked = ctl(&["disable", "--runtime", &name]);
     let err = side.text("err").replace(&shown(&data), "<data>");
@@ -2930,9 +2996,10 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         "{label}: unit-laying: the unit's settings {settings:?}; a first life by a plain child healthy \
          {came} ms on, ten keys {keys:?}, at rest {rest:?}, {said}; the copy aside under the lease: \
          {copied:?}, its files {copy:?}; the first page of the record store's main file zeroed and its log emptied: \
-         {damaged:?}; the unit started on that root; looks: {looks:?}; the move away: {moved_away:?}; \
-         the laying with no mark, the logs {hold} s behind the main files: phases {phases_said:?}, \
-         code {code:?}; start lines inside it: {starts:?}; 1.5 s behind the laying's end the unit: \
+         {damaged:?}; the unit started on that root; looks: {looks:?}; {ahead}; the mark laid={marked}; \
+         the move away: {moved_away:?}; \
+         the laying, the logs {hold} s behind the main files: phases {phases_said:?}, \
+         code {code:?}; start lines inside it: {starts:?}; {behind}; 1.5 s on the unit: \
          {state}, the health file {health}, the document: {document}; {beside}; systemctl stop took \
          {took} ms, the unit then: {stopped}; what the manager gave its stop hook, one line an end: \
          {}; the manager's lines by kind (scheduled restarts, failed results, start limit, \
@@ -2940,6 +3007,10 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
          joined: {reasons:?}",
         ends_read(&ends),
         unlinked.0
+    );
+    println!(
+        "{label}: unit-laying: the unit file whole: {unit_text:?}; the manager's journal of the unit, \
+         each line by its ms from the laying's start: {by_the_journal:?}"
     );
     println!(
         "{label}: unit-laying: what the root holds behind the unit's stop: data against the copy \
