@@ -46,8 +46,7 @@ Behind a refused start no read of the health file gives that last healthy one, s
 (measured). The journal gives it. A start that comes up writes the line `tod serve: started on <address>` to standard
 output, behind its `healthy` in the health file (`STARTED` and `entry`, `crates/tod/src/serve.rs`). The line says that
 this start opened its listener. It does not say that the start went on to serve: a start on a record store with two zeroed
-pages wrote it and, 0.4 ms later, the refusal below, and the health file then read `unhealthy` with the reason `stores`
-(measured):
+pages wrote it and then the refusal below, and the health file then read `unhealthy` with the reason `stores` (measured):
 
     tod serve: stores: <data>/records: read failed: corrupt error, code 11
 
@@ -56,9 +55,15 @@ This command prints each start line with its time, the newest first (measured, o
 
     journalctl -r -o short-iso -g 'tod serve: started on ' -u <unit>
 
-Read each start line, from the newest on, beside the line that the same process wrote next in the unit's journal, and
-take the first one that no refusal follows. A start with no trust anchor writes the same start line and reads `unhealthy`
-with the reason `gate`.
+Go through the start lines from the newest on. For each, print the lines of its process, the oldest first, with the process
+id that the start line's own entry prints in brackets behind the program's name (measured):
+
+    journalctl -o short-iso -u <unit> _PID=<pid>
+
+Take the first start line that no refusal follows. The order of the lines is what counts: a start on a record store with
+two zeroed pages wrote its start line and then its refusal, in three rows of three. A start refused by the word `rows`
+wrote no start line, in two rows of two, so in the unit's journal its refusal stands behind the manager's start line alone
+(measured). A start with no trust anchor writes the same start line and reads `unhealthy` with the reason `gate`.
 
 Where a record of your own holds the last healthy start, count from that record. Otherwise the answer is "not sure" where
 the command prints no line, where a refusal line of the same process follows the newest start line and no earlier start
@@ -83,6 +88,8 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
 
 - **Good end:** status 0 with one line, the absolute path of the copy just made. Record it. The copy is the way back on
   both answers. Keep it until the service has started healthy (step 7) and you are sure of the root.
+  Then run `sync` and read its status, ahead of step 4 or step 6: the copy has to be durable before a later step changes
+  the root. Good end: status 0, which act 4 of step 6 explains. Any other end: stop.
 - **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
   holds the lease. Go no further until the holder has ended: `fuser -v "$data"` names it, and `lslocks` read by the root's
   path answers nothing (measured). Then run the command again. Where `fuser` names no process, a `test` ended the
@@ -153,11 +160,16 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
 - It holds `are not of one life`: a failed check.
 - Status 3, or a line that ends with one of these: a program holds the root or one of its files.
+  `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
+  first path of the command below,
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
   `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
-  `fuser -v "$data" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names it. End it, and run the word or the
-  start again.
+  `fuser -v "${data%/*}" "$data" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names it. End it, and run the
+  word or the start again.
+- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`registered_in`,
+  `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused the health file reads `unhealthy` with the reason
+  `spool`.
 - Any other line: stop.
 
 **Where steps 4 and 5 say stop,** the root stays stopped, with the copy aside. Where the end names a thing of the host, such
@@ -176,8 +188,9 @@ stays stopped.
 
 Good end: status 0 with the path. Any other end: correct the path and run the command again.
 
-Then run four acts in this order and read the status of each. **At the first status that is not 0, or that you did not
-read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the one exception.
+Then run five acts in this order and read the status of each. **At the first status that is not 0, or that you did not
+read, stop, and leave the mark standing.** There are two exceptions: the read of the holders between acts 1 and 2, whose
+good end is status 1, and status 1 with no line at act 2.
 
 1. The mark: `mkdir "${data%/*}/restoring"`. While this entry stands, a start and `tod status` are refused at status 1
    (`setup::restoring`, `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with these lines:
@@ -191,6 +204,15 @@ read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the
        tod status: the stores did not open: <root>/var/tod: <count> entries beside data, at the bound of 8
 
    A mark that stands already belongs to a laying that is under way or was stopped.
+
+   With the mark standing, and ahead of act 2, read which processes hold the root or a file of it:
+
+       fuser -v "${data%/*}" "$data" "$data"/* "$data"/*/*
+
+   Go on only at its good end: status 1 with no line. Status 0 names each process: end it, and run the command again. A `c`
+   under `ACCESS` marks a process whose current directory is one of these, such as your own shell: leave that directory,
+   and run the command again. At any other end, stop. The lease proves that no service holds the root, and a program
+   without the lease, such as an engine shell left from step 4, would go on writing into the moved directory.
 2. The move, under the lease:
    `test -d "$data" && flock -n "$data" mv -T "$data" "$data-moved-${at:?}" && echo "$data-moved-$at"`. Status 1 with no
    line: where `$data-moved-$at` stands and the move is recorded for this recovery, go on with act 3; if its origin
@@ -200,7 +222,15 @@ read, stop, and leave the mark standing.** Status 1 with no line at act 2 is the
 3. The copy into its place, which has to be on XFS, since a start refuses another file system (`on_xfs`,
    `crates/tod/src/serve/setup.rs`): `test ! -e "$data" && cp -a --reflink=auto "$copy" "$data"`. It runs without `flock`,
    which would make a file at the absent name. Status 1 with no line: a data directory stands.
-4. The mark away: `rmdir "${data%/*}/restoring"`. This is the last act of the laying. Where a restart policy still runs,
+4. The sync: `sync`. Good end: status 0. Another status says that the command could not run, so stop there with the mark
+   standing, while status 0 says nothing of a failed write, since the call answers no error
+   (https://man7.org/linux/man-pages/man2/sync.2.html). The copied files have to be durable ahead of the mark's removal. A
+   start behind that removal syncs the directory that holds the mark and `<data>` (`open`,
+   `crates/tod/src/serve/setup.rs`), and so can make the removal durable while copied bytes still stand in memory alone. No
+   crash was measured. On a root of 2.1 GB the sync took 9 to 23 ms where the copy shared its blocks with its source, as
+   act 3 does where the copy and `<data>` stand on one XFS volume, and 15.5 to 15.7 s where the laying wrote the bytes
+   (measured).
+5. The mark away: `rmdir "${data%/*}/restoring"`. This is the last act of the laying. Where a restart policy still runs,
    the removal is itself the start (measured). Then take step 7.
 
 The mark is there because, with none, a start told between the main files and the logs came up healthy, answered posts with
@@ -211,7 +241,7 @@ The acts' own statuses and the mark tell two ends of a failed laying, and nothin
 stopped ahead of the three logs leaves a root that reads sound, starts healthy and lacks the keys answered ahead of the
 copy. A copy that landed inside the standing data directory leaves the service on the directory that was to be replaced.
 
-Where a start came inside a laying all the same, stop the unit, set a new `at`, and run the four acts again with
+Where a start came inside a laying all the same, stop the unit, set a new `at`, and run the five acts again with
 `$data-answered-$at` in both places of `$data-moved-$at`, so that act 2 prints that path to record: the keys that this
 start answered stand in that directory, so keep it.
 
@@ -231,11 +261,19 @@ read it and the process id together, in this order:
 - **Another `pid` than `MainPID`, or `starting`:** the start is under way. `starting` stands for the whole of a first
   open. Read both again.
 
-  Behind a copy of 2.1 GB that `cp` had laid inside a quarter of a second, the unit's own next start read `starting` 1.5 s
-  on, with the listener not yet answering. A stop word said in that state took 14.3 to 14.9 s and ended the process by
-  TERM, and the next start read healthy 26 ms on, with 2,010 of 2,010 keys handled (measured). So the first start behind
-  a laid copy can stand in `starting` far longer than a start on a root at rest: read both again, and say no stop word for
-  that reason alone. The time to healthy of such a start when it is left alone is not measured.
+  How long the first start behind a laying stood in `starting`, on a root of 2.1 GB with 2,010 keys (measured):
+
+  - Behind a laying as step 6 words it, by `cp -a --reflink=auto` on one XFS volume and then `sync`, the start read healthy
+    inside 0.4 s behind the start word, in four rows, three of them with the sync.
+  - Behind a laying that wrote the bytes, by `cp -a --reflink=never`, and said no sync, the start read healthy 15.6 to
+    16.3 s on, in three rows. It stood in `starting` until then: the listener refused each connection, while the manager
+    read `active (running)` from 0.9 s on. With `sync` said behind such a copy the wait stood in the sync, 15.5 to 15.7 s,
+    and the start read healthy 0.2 s behind its word, in three rows.
+  - A stop word said in `starting` took 14.3 to 14.9 s and ended the process by TERM. The next start read healthy 26 ms
+    on, with 2,010 of 2,010 keys handled. These roots were laid with `--reflink=never`, in two of the five rows with
+    `--sparse=always` beside it, and with no sync.
+
+  So where `starting` stands long behind a laying, read both again, and say no stop word for that reason alone.
 - **`healthy`:** the service has started healthy.
 - **`unhealthy`:** the start was refused, or, with the reason `gate`, the service runs with no trust anchor
   (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`.
@@ -278,7 +316,7 @@ and target directory of its own:
    The binary's sha256 opens `b7781284`. Its rows: those of a refused submit alone.
 
 Every row that neither these lists nor its own bullet puts on a built form, and that names no other commit, ran on
-`7ca134c7b9d6` itself.
+`7ca134c7b9d6` itself. One set of rows ran with the word `serve` on `182d2dbd02b0`, and its bullet names that build.
 
 - **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
   of 22 tries, and on a stopped root at status 0 in 10 of 10. The ends of `flock` at an absent name and at a file inside
@@ -324,11 +362,22 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   refused with the same two lines, no byte of the data directory changed, and behind `rmdir` the start read healthy. That
   row ran on `7ca134c7b9d6` unchanged with the second build (`b5f71619`). `mkdir` refuses a mark that stands (measured).
   The look at the name judges no kind (`stores::stands`, `crates/tod/src/stores.rs`). In five rows a root of 2.1 GB laid
-  by `cp` in its own order landed inside 227 to 241 ms, and no start of a restarting unit fell inside a laying: that is no
-  proof that none can, and the mark and the stop word stay the guard. These five rows ran on `7ca134c7b9d6` itself with
-  the second build (`b5f71619`), the service as the measurement's own child under a unit of the user's manager: four at a
-  restart interval of 2 s, and one at 100 ms with the start limit off. The first start behind a laid copy, which step 7
-  states, was read in the same five rows, on that tree and by that build.
+  by `cp` in its own order was written in 227 to 241 ms, and no start of a restarting unit fell inside a laying: that is no
+  proof that none can, and the mark and the stop word stay the guard. The five were laid with `--reflink=never`, in two of
+  the five rows with `--sparse=always` beside it, and with no sync. They ran on `7ca134c7b9d6` itself with the second
+  build (`b5f71619`), the service as the measurement's own child under a unit of the user's manager: four at a restart
+  interval of 2 s, and one at 100 ms with the start limit off. The stop word that step 7 states was said in the same five
+  rows, on that tree and by that build. By reference, as step 6 words the line, the copy ended inside 6 ms, on the tree and
+  by the build of the next bullet.
+- **The sync and the first start (steps 6 and 7).** These rows ran on `182d2dbd02b0` unchanged, with the measurement's own
+  test files and not with the word `serve`, by a release build whose binary's sha256 opens `1b45ddfd`: one XFS volume, a
+  root of 2.1 GB with 2,010 keys, and the service as the measurement's own child under a unit of the user's manager. Where
+  the copy shared its blocks, the sync took 9 to 23 ms in three rows, and the start read healthy inside 0.4 s behind the
+  start word in four rows, three of them with the sync. Where the laying wrote the bytes, by `cp -a --reflink=never`, the
+  sync took 15.5 to 15.7 s in five rows. The start then read healthy 0.2 s behind its word in three rows, and with no sync
+  15.6 to 16.3 s on in three rows. A service at work behind each form of the laying took 300 posts of 1 MiB in 8.93 to
+  8.96 s, with the same pending age and the same rest, in two rows of each form. That workload appends, and it times the
+  spool's commits.
 - **A unit's restarts (steps 1 and 6).** With the word `serve`, under the user's manager and with no mark, a unit with a
   restart interval of 1.9 s or more never reached the default start limit and was started 0.7 to 4.3 s into a laying, in 13
   rows of 13, and with the limit turned off 0.3 s into it. A unit stopped by the manager's word stayed out, in 3 rows of 3.
@@ -348,7 +397,11 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   both fall under "Any other line: stop".
 - **What the reads print (the state, steps 2 and 4).** The opening of a line under `journalctl -o cat` and in the plain
   form, the health file written anew by each start, and the first line of `sqlite3` at a terminal are measured as those
-  places state them, in the plays' rows on `7ca134c7b9d6` unchanged, with the host's `sqlite3` 3.40.0.
+  places state them, in the plays' rows on `7ca134c7b9d6` unchanged, with the host's `sqlite3` 3.40.0. The order of a
+  start's lines, and the command that prints the lines of one process, ran with the word `serve` on `182d2dbd02b0`: the
+  diff above with the client program's path at a stand-in, a release build whose binary's sha256 opens `4b8dd93b`, and a
+  unit of the user's manager whose program is that binary's `serve`, on a root of 2.1 GB with 2,010 keys. The command ran
+  in three rows, the start refused by `rows` in two, and the start on two zeroed pages in three.
 - **The lines played.** Twice a script that says each act by its wording in this file and in `the-replacement-word.md`
   played both procedures under a unit of the user's manager, each time at a head of these files. At `c8583683` it played 43
   acts on a sound stopped root, each good end as the lines state it, both procedures to a healthy start, and all 25
@@ -365,8 +418,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   for those of the damaged record store above, the other rows of the word's table, and a left-over `spool-next-<ms>`.
 
 **Not measured:** a pair made with the page count alone moved, which would show what sorts the statement's ends after a
-laying by hand; a volume that is full in fact; a start refused by the word `rows` in fact, with the order of its lines;
-the command of step 2 on a unit whose service writes the start line itself; a start with no trust anchor; the time to
-healthy of the first start behind a laid copy when it is left alone, and whether a sync behind the copy shortens it; a
+laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the copy and the sync;
+`sync -f <data>`, the form that syncs the one file system and can answer a write error; a file system that shares no
+blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by reference; a
 copy laid from another volume; the end of step 4 at another program's open of the store, which is read in SQLite's
 documents; the ends at which steps 4 and 5 stop, which are read from what each command needs.
