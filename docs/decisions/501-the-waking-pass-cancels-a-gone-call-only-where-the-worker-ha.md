@@ -8,8 +8,11 @@ every delivery that stood unread at its first sight of the call. The waking pass
 So a result that stood unread in a source when the worker claimed the task was lost: the wait was cancelled, a later take-in
 stored the result against the cancelled wait, and the run could make the call again.
 
-An outside measurement of 24 December read that loss in runs with no fault, on the default branch at `e1aab2901b0c` with the
-kernel change of entry 492 laid on it. The record that reached this entry gives neither its stores nor its count of runs.
+An outside measurement of 24 December 2026 read that loss in runs with no fault. It ran a scratch case of the deterministic
+simulation on its in-memory ports, on the default branch at `e1aab2901b0c` with the kernel change of entry 492 laid as a diff:
+one run a seed over seeds 0 to 65,535, at a page of 1. Pages of 2, 4 and 8 were not run. 6,388 of the 65,536 runs lose a
+delivered result. 8,652 of the runs hold no fault word, and 1,152 of those lose a delivered result, each by the waking pass's
+cancel alone. The count of jobs and of sources in a run is not recorded.
 
 The *waking pass* is `Worker::prepare` in `crates/tod-kernel/src/worker/mod.rs`. A *gone call* is an open tool call whose job a
 probe reads `Gone`. Its cancel is *in question* where `serve_call` in `crates/tod-kernel/src/tools/mod.rs` calls its cancel
@@ -75,16 +78,20 @@ The form weighed first kept a note at the wake, as the walk does at its first go
 ## What the rule costs
 
 Each row of this section and the next is read from the code, and no figure stands behind it, unless the row says that it is
-measured. A measured row is an outside read of a scratch form of the rule on 24 December, on the default branch with the kernel
-change of entry 492. It is no read of the code that this entry lands with. The record that reached this entry gives no stores, no
-host and no count of jobs or trials for these rows, so each shows what its own runs read and bounds nothing.
+measured. A measured row is an outside measurement of 24 December 2026. It names its tree and its setting, it shows what its own
+runs read, and it bounds nothing beyond them.
 
 - *The calls.* An ask calls `Intake::last` once for each source with an entry in `reached`. A failed call also reads the store's
   clock and stores its failure on the source's cursor where no newer check or failure stands there. No waking pass wrote that
   row before. `intake_health`, and the kernel's `status` through it, read the failure until the source's next good check, as
   limit (b) of entry 480 has it.
-- *Measured, on the default branch at `98e5ea07f21d` with that change laid on it:* with no result, the cancel moves from the
-  waking pass to the walk at 0.99 port calls more a job in the mean. The record does not say which ports or passes were counted.
+- *Measured, on a scratch form of the rule:* with no result, the cancel moves from the waking pass to the walk at 0.99 port
+  calls more a job in the mean. The runs are the deterministic simulation on its in-memory ports, on the default branch at
+  `98e5ea07f21d` with the kernel change of entry 492 laid as a diff, without and with the scratch form: one run a seed over
+  seeds 0 to 65,535, at a page of 1. The scene is a gone call with no result. The figure is the mean difference of the
+  simulation's count of port calls over the whole run, all ports together, a job, over the 63,954 runs that pass on both trees
+  with an equal count of dropped jobs (154,090 jobs). Beside it stand 0.05 passes more a job. A split by port and the count of
+  sources are not recorded.
 - *A held call's second reads.* `serve_gone` answers `true`, so `prepare` reads the task's jobs again, as before this entry. The
   wait of a held call is still `Open`, so that read loads the call's note again and, where the note matches the wait, probes the
   sandbox for the call once more. The run's checkpoint then reads the wait and the note again. A cancelled call was in neither
@@ -96,10 +103,24 @@ host and no count of jobs or trials for these rows, so each shows what its own r
   period later where the service's loop rests. This bounds the take-in whose page lists the call. The cancel comes there where
   the worker is clear, and else at a later take-in. For such a call the walk reads the task, the note, the wait, the instances and
   the stored completions, probes the sandbox and asks `last`. The walk listed no call that a wake had cancelled.
-- *Measured, through the service's entry:* the cancel came one period of the walk behind the wake. A result that arrived ahead of
-  that lap ended the wait `Completed`. The rows under a pause of the store showed no difference. The record names no commit for
-  these rows. For those under a pause it says neither what they were compared with nor whether the pause stood ahead of the
-  claim. The limit "The store's pause" below is read from the code, for a task claimed ahead of the pause.
+- *Measured, through the service's entry* with a child-process runner and both stores on disk. The trees are the default branch
+  at `7ca134c7b9d6`, the base, and the same commit with this entry's production change as it stood at `7328ccc0`. The production
+  statements that land with this entry equal that change. The rows ran on one host beside other load, so no figure is a time.
+  - *The result unread at the task's wake:* five trials a tree. The base cancels the call in 5 of 5, and the change ends it
+    `Completed` in 5 of 5.
+  - *No result:* two trials at one host wait and one at the service's own period. The change cancels the call one period of the
+    walk behind the wake, 30.0 s of store time, about 59 minutes ahead of the wait's deadline.
+  - *A sweep:* 18 rows over 10,400 seeds read equal lines on both trees, with 0 failing seeds.
+  - *A pause told between the claim and the waking pass:* three trials a tree with the result unread. The base cancels the call
+    under the pause in 3 of 3. The change leaves it `Open`, and the run behind the resume reads it `Completed`, in 3 of 3. With
+    no result, two trials: the change cancels at the walk's lap. The row as it reached this entry does not say on which side of
+    the resume that lap stood. The limit "The store's pause" below is read from the code: the walk visits no call under a pause.
+  - *A pause that stands before the task is claimed,* on a scratch form of the rule in place of this entry's change: three
+    trials a tree, and nothing differs. No waking pass runs, and the call ends `Completed` on both.
+  - *A result that arrives behind the wake,* on a scratch form of the rule: at 3.5 s behind the wake, three trials a tree,
+    `Cancelled` on the base and `Completed` on the scratch form in 3 of 3. At 35.5 s, behind the walk's lap of 30 s of store
+    time, two trials a tree, `Cancelled` on both.
+  - *Unmeasured:* a pause told inside the waking pass, and a feed that keeps deliveries unread at the walk's lap.
 
 ## The limits
 
