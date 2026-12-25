@@ -3529,6 +3529,16 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
             "the record store ahead of the work, with its shared blocks of 4,096 bytes: {}",
             shared()
         ));
+        let calls = std::env::var("TOD_PLAIN_LAY_STRACE").ok().map(|file| {
+            let (_, main) = ctl(&["show", "-p", "MainPID", "--value", &unit.name]);
+            let mut command = Command::new("strace");
+            command.args(["-f", "-y", "-e"]);
+            command.arg("trace=write,pwrite64,writev,pwritev,fsync,fdatasync");
+            command.args(["-o", &file, "-p", main.trim()]);
+            let traced = command.stdin(Stdio::null()).stderr(Stdio::null()).spawn();
+            std::thread::sleep(Duration::from_millis(500));
+            traced.expect("strace runs")
+        });
         for nth in 0..work {
             let from = Instant::now();
             let prefix = format!("unit-laying-work-{nth}");
@@ -3551,6 +3561,25 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         }
         let rest = rested(&side, Duration::from_secs(120));
         worked.push(format!("at rest {rest:?}"));
+        if let Some(mut traced) = calls {
+            let drained = comes_inside(Duration::from_secs(120), || {
+                let whole = side.call(&get("/v1/health")).map_or_else(
+                    |error| error,
+                    |(_, body)| String::from_utf8_lossy(&body).into_owned(),
+                );
+                ["\"unread\":0", "\"pending\":0", "\"state\":\"quiet\""]
+                    .iter()
+                    .all(|member| whole.contains(member))
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            let ended = support::signal(traced.id(), support::SIGTERM);
+            let status = traced.wait().expect("strace is reaped");
+            worked.push(format!(
+                "the document read unread 0, pending 0 and quiet ahead of strace's end: {drained}; strace \
+                 ended by TERM sent={ended}: {status:?}; the document then: {}",
+                document_line(&side)
+            ));
+        }
         worked.push(format!(
             "the record store behind the rest, with its shared blocks of 4,096 bytes: {}",
             shared()
