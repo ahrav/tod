@@ -9795,6 +9795,145 @@ mod acceptance {
                 }
             }
 
+            fn abandoned_call() -> (Fixture, Arc<CountedReads>, CorrelationId) {
+                abandoned_call_over(&[])
+            }
+
+            fn abandoned_call_over(extra: &[&str]) -> (Fixture, Arc<CountedReads>, CorrelationId) {
+                let (mut fx, intake) = counted_over(extra);
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("call");
+                let request = ToolRequest::new(vec![COMMAND_V1, 7]);
+                let job = fx.rig.kernel.run_tool(&lease, request).unwrap();
+                let compute = fx.rig.ports.compute();
+                compute.reap(fx.rig.wait(job).deadline);
+                assert_eq!(compute.live(), [], "the call's instance ended");
+                fx.at(lease.expires_at.as_millis() + 1 - START);
+                push(&fx, "seen", tod_core::ports::intake::COMMIT_BOUND);
+                (fx, intake, job)
+            }
+
+            fn waking_pass(
+                fx: &mut Fixture,
+                intake: &CountedReads,
+                job: CorrelationId,
+            ) -> (PassKind, WaitState, usize) {
+                let asked = intake.lasts.load(Ordering::SeqCst);
+                let did = fx.did();
+                let asked = intake.lasts.load(Ordering::SeqCst) - asked;
+                (did, fx.rig.wait(job).state, asked)
+            }
+
+            #[test]
+            fn a_waking_pass_leaves_a_gone_call_s_wait_open_for_its_answer_behind_one_chunk() {
+                use WaitState::{Completed, Open};
+                for past in [None, Some(0), Some(1)] {
+                    let (mut fx, intake, job) = abandoned_call();
+                    super::arrive(&fx, "answer", job);
+                    if let Some(past) = past {
+                        fx.at(fx.rig.wait(job).deadline.as_millis() + past - START);
+                    }
+                    assert_eq!(fx.did(), PassKind::Claimed);
+                    let read = waking_pass(&mut fx, &intake, job);
+                    let what = "ms past the wait's deadline";
+                    assert_eq!(read, (PassKind::Started, Open, 1), "{what}: {past:?}");
+                    assert_eq!(answer(&fx), None, "the wake leaves the answer unread");
+                    assert_eq!(taken(&mut fx, [job], 1), [[Completed]], "{what}: {past:?}");
+                }
+            }
+
+            #[test]
+            fn a_failed_last_at_the_wake_holds_the_cancel_and_is_told_by_the_source_s_health() {
+                let (mut fx, intake, job) = abandoned_call();
+                assert_eq!(fx.did(), PassKind::Claimed);
+                intake.fail_lasts.store(1, Ordering::SeqCst);
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Open, 1));
+                let left = intake.fail_lasts.load(Ordering::SeqCst);
+                let health = fx.rig.kernel.intake_health(&fx.rig.source).unwrap();
+                assert_eq!((left, health.state), (0, HealthState::Unreadable));
+            }
+
+            #[test]
+            fn a_clear_wake_cancels_without_a_second_check_of_the_source() {
+                let (mut fx, intake, job) = abandoned_call();
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let armed = Arc::clone(&intake);
+                *locked(&intake.at_last) = Some(Box::new(move || {
+                    armed.fail_lasts.store(1, Ordering::SeqCst);
+                }));
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Cancelled, 1));
+                assert_eq!(intake.fail_lasts.load(Ordering::SeqCst), 1);
+            }
+
+            #[test]
+            fn a_waking_pass_whose_one_source_is_not_yet_read_holds_the_cancel() {
+                let (mut fx, intake, job) = abandoned_call();
+                fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Open, 0));
+            }
+
+            #[test]
+            fn a_stored_completion_ends_the_wake_s_judgment_with_no_call_of_last() {
+                let (mut fx, intake, job) = abandoned_call();
+                assert_eq!(fx.did(), PassKind::Claimed);
+                fx.rig.take_in(arrival("answer").with_correlation_id(job));
+                let read = waking_pass(&mut fx, &intake, job);
+                assert_eq!(read, (PassKind::Started, WaitState::Open, 0));
+            }
+
+            #[test]
+            fn a_held_call_leaves_the_second_gone_call_to_its_repeat() {
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("call");
+                let request = |byte| ToolRequest::new(vec![COMMAND_V1, byte]);
+                let held = fx.rig.kernel.run_tool(&lease, request(7)).unwrap();
+                fx.rig.ports.compute().reap(fx.rig.wait(held).deadline);
+                fx.at(1);
+                fx.rig.ports.clock().set(Timestamp::from_millis(START + 1));
+                let sandbox = fx.rig.ports.sandbox();
+                sandbox.fail_next_submit(PortErrorKind::OutcomeUnknown);
+                let repeated = fx.rig.kernel.run_tool(&lease, request(8)).unwrap();
+                assert!(held < repeated);
+                fx.at(lease.expires_at.as_millis() + 1 - START);
+                push(&fx, "seen", 30);
+                super::arrive(&fx, "answer", held);
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let read = waking_pass(&mut fx, &intake, held);
+                let submits = fx.rig.ports.sandbox().submitted();
+                let submits = submits.iter().filter(|s| s.correlation == repeated).count();
+                let puts = locked(&fx.blobs.puts).clone();
+                let text = puts.iter().rev().find_map(|put| {
+                    let text = String::from_utf8(put.clone()).ok()?;
+                    text.contains("\njob ").then_some(text)
+                });
+                let text = text.expect("a checkpoint");
+                let jobs: Vec<_> = text.lines().filter(|l| l.starts_with("job ")).collect();
+                let expected = [format!("job {held} Gone"), format!("job {repeated} Live")];
+                assert_eq!(
+                    (read, submits),
+                    ((PassKind::Started, WaitState::Open, 1), 2)
+                );
+                assert_eq!(jobs, expected);
+            }
+
+            #[test]
+            fn a_waking_pass_beside_a_second_source_not_yet_read_holds_the_cancel() {
+                let (mut fx, intake, job) = abandoned_call_over(&["side"]);
+                let side = SourceId::new("side").unwrap();
+                let done = arrival("answer").with_correlation_id(job);
+                fx.rig.ports.intake().push(&side, done);
+                fx.rig.ports.intake().fail_next_reads(&side, 1);
+                assert_eq!(fx.did(), PassKind::Claimed);
+                let (did, state, _) = waking_pass(&mut fx, &intake, job);
+                assert_eq!((did, state), (PassKind::Started, WaitState::Open));
+                assert_eq!(taken(&mut fx, [job], 1), [[WaitState::Completed]]);
+            }
+
             #[test]
             fn a_wait_first_due_beside_its_unread_source_is_held_once_that_source_reads() {
                 let (mut fx, _) = counted();

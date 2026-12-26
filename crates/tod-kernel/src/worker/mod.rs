@@ -12,7 +12,7 @@ use tod_core::records::{
     CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
     Timestamp, Wait, WorkerId,
 };
-use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
+use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
 use crate::intake::Taking;
 use crate::leases::resting;
@@ -111,6 +111,7 @@ pub enum RequestKind {
     ModelCall,
     JobRead,
     RowKeys,
+    ProviderCall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +136,7 @@ pub enum EndCause {
     LeaseLost,
     /// A model call faulted with the recovery `Stop`, and the request had no answer.
     ModelStop,
-    /// A model call's answer was refused: the run had that answer, then ended.
+    /// The run ended after an answer with stop reason `StopReason::Refused`.
     ModelRefused,
 }
 
@@ -199,7 +200,7 @@ pub struct Worker {
     taken_at: Timestamp,
     lost: Vec<Key>,
     limits: RunLimits,
-    model: Option<Arc<relay::Policy>>,
+    policy: Option<Arc<relay::Policy>>,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
 }
@@ -258,7 +259,7 @@ impl Worker {
             taken_at: Timestamp::from_millis(0),
             lost: Vec::new(),
             limits,
-            model: None,
+            policy: None,
             phase: Phase::Seeking,
             held: Cell::new(None),
         })
@@ -268,7 +269,20 @@ impl Worker {
     /// already prepared keeps the pair it started with.
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
-        self.model = Some(Arc::new((policy, wait_budget)));
+        self.policy = Some(Arc::new(relay::Policy::Model {
+            policy,
+            wait_budget,
+        }));
+        self
+    }
+
+    /// `with_provider` replaces any policy already set on the worker.
+    #[must_use]
+    pub fn with_provider(mut self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
+        self.policy = Some(Arc::new(relay::Policy::Provider {
+            policy,
+            wait_budget,
+        }));
         self
     }
 
@@ -541,19 +555,20 @@ impl Worker {
     }
 
     /// Submission retries reuse the submit's id and the rule that `prepare` makes with the run's id and the
-    /// worker's model policy and wait budget.
+    /// worker's policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
         let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
-        if self.kernel.serve_gone(lease, &owner, &jobs)? {
+        let is_clear = || self.is_clear(&self.last_positions());
+        if self.kernel.serve_gone(lease, &owner, &jobs, is_clear)? {
             jobs = self.kernel.jobs(lease.task)?;
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
-        Ok((run, relay::Rule::new(run_id, self.model.clone())))
+        Ok((run, relay::Rule::new(run_id, self.policy.clone())))
     }
 
     fn repeated<T>(

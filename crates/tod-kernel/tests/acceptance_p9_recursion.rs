@@ -349,6 +349,17 @@ impl ModelAccess for Flagging {
         locked(&self.asked).push((request.prompt.len() as u64, refused));
         answer
     }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &tod_core::ports::model_access::ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let answer = self.stand_in.forward(correlation, request);
+        let refused = answer.as_ref().err().map(ModelError::fault);
+        locked(&self.asked).push((request.body.len() as u64, refused));
+        answer
+    }
 }
 
 fn data<'a>(request: &ModelRequest<'a>) -> &'a [u8] {
