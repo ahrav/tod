@@ -7,7 +7,8 @@ This entry narrows one sentence of `288-a-stored-tool-call-whose-job-is-gone-is-
 "So a cancel cannot race a first submit that a stalled earlier holder still has under way: that submit names the
 lost instance and is refused."
 
-Every other sentence of that entry stands. The code is cited as it reads at `4a701fc1`.
+Every other sentence of that entry stands. The code is cited as it reads at `9094d492`; the measured row keeps its
+own revision, `4a701fc1`.
 
 **The narrowing.** `submit` in `crates/tod-sandbox-unit/src/lib.rs` reads the instance, then the accepted ids, and
 then puts the job in place, in steps and under no lock. Where the instance ends behind the first read, the submit
