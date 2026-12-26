@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::compute::{Instance, LiveInstance};
+use tod_core::ports::compute::Instance;
 use tod_core::records::{CorrelationId, TaskId, Timestamp};
 
 use crate::UnitDirectory;
@@ -203,7 +203,7 @@ impl UnitDirectory {
         }
     }
 
-    pub(crate) fn live(&self) -> Result<Vec<(TaskId, LiveInstance)>, PortError> {
+    pub(crate) fn live(&self) -> Result<Vec<(u64, TaskId, Timestamp)>, PortError> {
         let mut live = Vec::new();
         for number in self.instances()? {
             if self.is_live(number)? {
@@ -212,8 +212,7 @@ impl UnitDirectory {
                     .map_err(|error| {
                         unavailable(format_args!("read the record of instance {number}"), &error)
                     })?;
-                let instance = Instance::new(number);
-                live.push((owner, LiveInstance { instance, until }));
+                live.push((number, owner, until));
             }
         }
         Ok(live)

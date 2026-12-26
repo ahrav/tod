@@ -28,7 +28,7 @@ alone, so this result changes no cancelled wait.
 - `run_tool` in `crates/tod-kernel/src/tools/mod.rs` opens a tool call's wait with the instance's `until` as its
   deadline.
 - No line under `crates/tod-kernel/src/` or `crates/tod/src/` calls `Compute::release`. Its callers are the port's
-  suite, test code and the adapter's own pass.
+  suite and test code.
 
 So the sentence is given up only for a first submit that straddles its own wait's deadline, as the time handed to
 `sweep` reads it. No crate calls `sweep` yet; by
