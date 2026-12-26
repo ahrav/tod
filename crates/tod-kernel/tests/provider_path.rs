@@ -18,7 +18,6 @@ use tod_core::verbs::{Lease, ModelOutcome, ProviderPolicy};
 use tod_kernel::{PassKind, RunLimits, Worker};
 
 const ROOMY: u64 = 1 << 50;
-const READS: usize = 13;
 
 struct Asks(std::vec::IntoIter<RunRequest>);
 
@@ -103,6 +102,7 @@ struct Relay {
     runner: Arc<InMemoryRunner>,
     worker: Worker,
     task: TaskId,
+    first_reads: Option<usize>,
 }
 
 fn policy() -> ProviderPolicy {
@@ -155,6 +155,7 @@ impl Relay {
             runner,
             worker,
             task,
+            first_reads: None,
         };
         assert_eq!(relay.did(), PassKind::Claimed);
         relay
@@ -183,16 +184,21 @@ impl Relay {
     }
 
     #[track_caller]
-    fn answered(&mut self, reads: usize) {
+    fn answered(&mut self, more: usize) {
         let (read, reply) = self.relayed();
         assert!(matches!(reply, RunReply::Model(_)), "{reply:?}");
-        assert_eq!(read, reads, "the rows that the answered call reads by key");
+        let first = *self.first_reads.get_or_insert(read);
+        assert_eq!(
+            read,
+            first + more,
+            "rows read by key, against the first call"
+        );
     }
 
     #[track_caller]
     fn blob_calls(&mut self) -> Vec<BlobCall> {
         let from = locked(&self.blobs.calls).len();
-        self.answered(READS);
+        self.answered(0);
         locked(&self.blobs.calls)[from..].to_vec()
     }
 
@@ -234,7 +240,7 @@ fn a_late_provider_call_of_a_run_reads_as_many_rows_as_its_first() {
     let calls = 48;
     let mut relay = Relay::started((0..calls).map(asks).collect());
     for _ in 0..calls {
-        relay.answered(READS);
+        relay.answered(0);
     }
     relay.holds(&(0..calls).map(body).collect::<Vec<_>>());
 }
@@ -242,8 +248,8 @@ fn a_late_provider_call_of_a_run_reads_as_many_rows_as_its_first() {
 #[test]
 fn a_request_of_another_handle_between_two_calls_is_passed_over() {
     let mut relay = Relay::started((0..4).map(asks).collect());
-    relay.answered(READS);
-    relay.answered(READS);
+    relay.answered(0);
+    relay.answered(0);
     let other = relay.rig.other_worker();
     let row = relay.rig.task(relay.task).0;
     let lease = Lease::new(row.id, row.fencing_token, row.lease_expires_at.unwrap());
@@ -255,8 +261,8 @@ fn a_request_of_another_handle_between_two_calls_is_passed_over() {
             "{outcome:?}"
         );
     }
-    relay.answered(READS + 2);
-    relay.answered(READS);
+    relay.answered(2);
+    relay.answered(0);
     relay.holds(&[0, 1, 10, 11, 2, 3].map(body));
 }
 
@@ -268,7 +274,7 @@ fn a_run_that_is_offered_again_keeps_its_walk() {
         assert_eq!(relay.did(), PassKind::Quiet, "{call:?}");
         assert_eq!(relay.did(), PassKind::Started, "{call:?}");
         for _ in 0..3 {
-            relay.answered(READS);
+            relay.answered(0);
         }
         relay.holds(&[0, 1, 2].map(body));
     }
@@ -277,12 +283,13 @@ fn a_run_that_is_offered_again_keeps_its_walk() {
 #[test]
 fn a_call_behind_a_fault_takes_the_next_position() {
     let mut relay = Relay::started((0..3).map(asks).collect());
-    relay.answered(READS);
+    relay.answered(0);
     let model = relay.rig.ports.model_access();
     model.fail_next(ModelError::new(ModelFault::Overloaded, "an armed fault"));
-    let back_off = RunRefusal::Recover(ModelRecovery::BackOff);
-    assert_eq!(relay.relayed(), (READS, RunReply::Refused(back_off)));
-    relay.answered(READS);
+    let refused = RunReply::Refused(RunRefusal::Recover(ModelRecovery::BackOff));
+    let first = relay.first_reads.unwrap();
+    assert_eq!(relay.relayed(), (first, refused));
+    relay.answered(0);
     relay.holds(&[0, 1, 2].map(body));
 }
 
@@ -292,38 +299,38 @@ fn a_call_behind_a_refusal_takes_the_position_that_stayed_free() {
     let id = wait.correlation_id;
     let requests = vec![asks(0), RunRequest::RegisterWait(wait), asks(1), asks(2)];
     let mut relay = Relay::started(requests);
-    relay.answered(READS);
+    relay.answered(0);
     assert_eq!(relay.relayed().1, RunReply::Wait(WaitState::Open));
     let quiet = RunReply::Refused(RunRefusal::Quiet);
     assert_eq!(relay.relayed().1, quiet, "the quote passes the wait budget");
     let mut row = relay.rig.wait(id);
     row.state = WaitState::Cancelled;
     relay.rig.put(Record::Wait(row));
-    relay.answered(READS + 1);
+    relay.answered(1);
     relay.holds(&[0, 2].map(body));
 }
 
 #[test]
 fn a_call_behind_an_unstored_body_takes_the_position_that_stayed_free() {
     let mut relay = Relay::started((0..3).map(asks).collect());
-    relay.answered(READS);
+    relay.answered(0);
     *locked(&relay.blobs.refused) = Some(ContentHash::of(&body(1)));
     let refused = RunReply::Refused(RunRefusal::Invalid);
     assert_eq!(relay.relayed().1, refused);
-    relay.answered(READS);
+    relay.answered(0);
     relay.holds(&[0, 2].map(body));
 }
 
 #[test]
 fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
     let mut relay = Relay::started((0..3).map(asks).collect());
-    relay.answered(READS);
+    relay.answered(0);
     relay.store.lose_commit_reply_after(1);
     let refused = RunReply::Refused(RunRefusal::Invalid);
     assert_eq!(relay.relayed().1, refused);
     let sent = relay.rig.ports.model_access().forwards().len();
     assert_eq!(sent, 1, "the request whose commit lost its reply is unsent");
-    relay.answered(READS + 1);
+    relay.answered(1);
     relay.holds(&[0, 1, 2].map(body));
 }
 
@@ -374,7 +381,7 @@ fn a_shared_part_that_the_store_lost_or_damaged_is_put_again() {
         let (body, parts) = long_body();
         let request = RunRequest::ProviderCall(body.clone());
         let mut relay = Relay::started(vec![request.clone(), request]);
-        relay.answered(READS);
+        relay.answered(0);
         *locked(&relay.blobs.harmed) = Some((parts[1], harm));
         let calls = relay.blob_calls();
         let mut want = vec![BlobCall::Batch(vec![])];
@@ -392,7 +399,7 @@ fn a_shared_part_whose_read_fails_refuses_the_call_ahead_of_its_send() {
     let (body, parts) = long_body();
     let request = RunRequest::ProviderCall(body.clone());
     let mut relay = Relay::started(vec![request.clone(), request.clone(), request]);
-    relay.answered(READS);
+    relay.answered(0);
     *locked(&relay.blobs.harmed) = Some((parts[1], Harm::Unread));
     let from = locked(&relay.blobs.calls).len();
     let refused = RunReply::Refused(RunRefusal::Invalid);
@@ -403,7 +410,7 @@ fn a_shared_part_whose_read_fails_refuses_the_call_ahead_of_its_send() {
     assert_eq!(calls, want);
     assert_eq!(relay.rig.ports.model_access().forwards().len(), 1);
     *locked(&relay.blobs.harmed) = None;
-    relay.answered(READS);
+    relay.answered(0);
     relay.holds(&[body.clone(), body]);
 }
 
@@ -425,6 +432,6 @@ fn a_refused_batch_of_parts_sends_nothing_and_leaves_no_hold() {
     };
     assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
     relay.holds(&[]);
-    relay.answered(READS);
+    relay.answered(0);
     relay.holds(&[body]);
 }

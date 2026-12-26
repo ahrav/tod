@@ -163,7 +163,7 @@ impl Kernel {
         }
     }
 
-    fn read_within(
+    pub(crate) fn read_within(
         &self,
         compartment: CompartmentId,
         hash: &ContentHash,

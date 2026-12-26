@@ -1,4 +1,5 @@
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
 use tod_core::ports::record_store::Transaction;
 use tod_core::records::{ContentHash, CorrelationId, Cost, EvidenceRef, RunId, Task};
@@ -170,11 +171,16 @@ impl Turn<'_> {
         let blobs = &kernel.ports.blob_store;
         let put = blobs.put_batch(home, &fresh);
         put.map_err(|error| kind_only(error.into()))?;
-        let read = kernel.part_lens(home);
-        let mended = |index: usize, part: &EvidenceRef, bound: u64| match read(index, part, bound) {
+        let read = |index: usize, bound| match kernel.read_within(home, &hashes[index], bound)? {
+            BoundedBlob::Absent => Err(TraceError::MissingPart(index)),
+            BoundedBlob::Within(bytes) if bytes == parts[index] => Ok(bytes.len() as u64),
+            BoundedBlob::Within(_) => Err(TraceError::PartMismatch(index)),
+            BoundedBlob::Longer(len) => Ok(len),
+        };
+        let mended = |index: usize, _: &EvidenceRef, bound| match read(index, bound) {
             Err(error) if listed(index) && is_unstored(&error) => {
                 blobs.put(home, parts[index])?;
-                read(index, part, bound)
+                read(index, bound)
             }
             answer => answer,
         };
