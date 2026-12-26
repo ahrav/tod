@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 
 use crate::port_error::PortError;
 use crate::ports::intake::Arrival;
+use crate::records::{ContentHasher, SubjectId, Timestamp};
 use crate::records::{DeliveryKey, EventKind, Locator, TextError};
 
 /// The event kind of every bundle's arrival, for every form version: the version tag stands in the payload.
@@ -227,6 +228,44 @@ impl FailureBundle {
         let kind = EventKind::new(FAILURE_BUNDLE_KIND).expect("the bundle kind is a valid label");
         Ok(Arrival::new(key, kind, Vec::new(), self.encode()?))
     }
+}
+
+/// The version byte that opens the bytes `finding` hashes. A change of the derivation takes a new version.
+const FINDING_ENCODING: u8 = 1;
+
+/// The build, seed and invariant alone determine the finding's `SubjectId`.
+///
+/// The id is `SubjectId::mint(t, draw)`, where `t` is the time 0 and `draw` the first 16 bytes, as a big-endian
+/// number, of the BLAKE3 digest that `ContentHasher::default()` computes over these bytes in order: the byte
+/// `FINDING_ENCODING`; the build's length in bytes as 8 little-endian bytes; the build's UTF-8 bytes; the seed
+/// as 8 little-endian bytes; the invariant's length in bytes as 8 little-endian bytes; the invariant's UTF-8
+/// bytes. The mint keeps the draw's low 80 bits: the id's 16 bytes are six zero bytes and then the digest's
+/// bytes 6 to 15.
+///
+/// `finding` checks `build` before `invariant` and returns `Malformed` for an empty text and `TooLong` for one
+/// past its bound, `MAX_BUILD_LEN` or `MAX_INVARIANT_LEN`.
+///
+/// From the first deployed store on, `finding` keeps accepting a build and an invariant of 1 to 256 bytes:
+/// `docs/decisions/521-a-bundle-s-finding-is-an-id-of-its-build-seed-and-invariant.md`.
+///
+/// # Panics
+///
+/// Never: the time 0 lies inside the time range of an id.
+pub fn finding(build: &str, seed: u64, invariant: &str) -> Result<SubjectId, BundleError> {
+    check_len(build.len() as u64, MAX_BUILD_LEN)?;
+    check_len(invariant.len() as u64, MAX_INVARIANT_LEN)?;
+    let mut hasher = ContentHasher::default();
+    hasher.update(&[FINDING_ENCODING]);
+    hasher.update(&(build.len() as u64).to_le_bytes());
+    hasher.update(build.as_bytes());
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(&(invariant.len() as u64).to_le_bytes());
+    hasher.update(invariant.as_bytes());
+    let mut head = [0; 16];
+    head.copy_from_slice(&hasher.finish().as_bytes()[..16]);
+    let id = SubjectId::mint(Timestamp::from_millis(0), u128::from_be_bytes(head))
+        .expect("the time 0 lies inside the time range of an id");
+    Ok(id)
 }
 
 pub trait FailureBundles: Send + Sync {
@@ -689,5 +728,127 @@ mod tests {
         // The error is `Copy` and an `std::error::Error`, as the core's other error types are.
         fn value<E: Copy + std::error::Error>(_: E) {}
         value(BundleError::TooLong);
+    }
+}
+
+#[cfg(test)]
+mod finding_tests {
+    use super::{BundleError, BundleKey, FailureBundle, MAX_BUILD_LEN, MAX_INVARIANT_LEN, finding};
+
+    #[test]
+    fn two_known_answers_fix_the_derivation() {
+        let rows = [
+            (("b", 1, "i"), "00000000000054f99d4d7da291ef1360"),
+            (("build-7", 300, "i2"), "000000000000be7d2180a04044e4c087"),
+        ];
+        for ((build, seed, invariant), id) in rows {
+            let found = finding(build, seed, invariant).unwrap();
+            assert_eq!(found.to_string(), id, "{build} {seed} {invariant}");
+        }
+    }
+
+    #[test]
+    fn each_field_changed_alone_gives_another_finding() {
+        let base = finding("build-7", 300, "i2").unwrap();
+        let rows = [
+            ("build-8", 300, "i2"),
+            ("build-7", 301, "i2"),
+            ("build-7", 300 | (1 << 32), "i2"),
+            ("build-7", 300 | (1 << 63), "i2"),
+            ("build-7", 300, "i3"),
+        ];
+        for (build, seed, invariant) in rows {
+            let other = finding(build, seed, invariant).unwrap();
+            assert_ne!(other, base, "{build} {seed} {invariant}");
+        }
+    }
+
+    #[test]
+    fn the_texts_are_hashed_as_given() {
+        let text = " E\u{301} ";
+        let found = finding(text, 300, text).unwrap();
+        assert_eq!(found.to_string(), "000000000000ae68bdb49d583696a062");
+    }
+
+    #[test]
+    fn each_byte_of_the_seed_has_its_place() {
+        let found = finding("build-7", 0x0807_0605_0403_0201, "i2").unwrap();
+        assert_eq!(found.to_string(), "00000000000075f6373749e7fc345f0f");
+    }
+
+    #[test]
+    fn two_splits_of_one_text_are_two_findings() {
+        let all_b = 7_089_336_938_131_513_954;
+        let (one, two) = (finding("ab", all_b, "c"), finding("a", all_b, "bc"));
+        assert_ne!(one.unwrap(), two.unwrap());
+    }
+
+    #[test]
+    fn a_text_outside_its_bound_gives_the_error_of_encode() {
+        let encoded = |build: &str, invariant: &str| {
+            let (build, invariant) = (build.to_owned(), invariant.to_owned());
+            FailureBundle::new(BundleKey::new("k"), build, 1, invariant, vec![]).encode()
+        };
+        let long_build = "b".repeat(MAX_BUILD_LEN + 1);
+        let long_invariant = "i".repeat(MAX_INVARIANT_LEN + 1);
+        let rows = [
+            ("", "i", BundleError::Malformed),
+            (&long_build, "i", BundleError::TooLong),
+            ("b", "", BundleError::Malformed),
+            ("b", &long_invariant, BundleError::TooLong),
+        ];
+        for (build, invariant, error) in rows {
+            let lengths = (build.len(), invariant.len());
+            assert_eq!(finding(build, 1, invariant), Err(error), "{lengths:?}");
+            assert_eq!(encoded(build, invariant), Err(error), "{lengths:?}");
+        }
+        assert!(finding(&long_build[1..], 1, "i").is_ok());
+        assert!(finding("b", 1, &long_invariant[1..]).is_ok());
+    }
+
+    // Each expected id starts with twelve zeros followed by hex digits 13 through 32 of the b3sum digest.
+    #[test]
+    fn a_text_of_its_greatest_length_and_a_composed_letter_keep_their_ids() {
+        let (build, invariant) = ("b".repeat(MAX_BUILD_LEN), "i".repeat(MAX_INVARIANT_LEN));
+        let rows = [
+            ((&*build, &*invariant), "000000000000fb11c1872a81a8af969c"),
+            (("\u{c9}", "\u{e9}"), "0000000000007f4dbb5a3894ddaad592"),
+        ];
+        for ((build, invariant), id) in rows {
+            let found = finding(build, 1, invariant).unwrap();
+            assert_eq!(found.to_string(), id, "{build} {invariant}");
+        }
+    }
+
+    #[test]
+    fn a_bound_counts_bytes_and_the_build_is_judged_first() {
+        let encoded = |build: &str, invariant: &str| {
+            let (build, invariant) = (build.to_owned(), invariant.to_owned());
+            FailureBundle::new(BundleKey::new("k"), build, 1, invariant, vec![]).encode()
+        };
+        let wide_build = "\u{e9}".repeat(MAX_BUILD_LEN / 2 + 1);
+        let wide_invariant = "\u{e9}".repeat(MAX_INVARIANT_LEN / 2 + 1);
+        let long_build = "b".repeat(MAX_BUILD_LEN + 1);
+        let long_invariant = "i".repeat(MAX_INVARIANT_LEN + 1);
+        let rows = [
+            (&*wide_build, "i", BundleError::TooLong),
+            ("b", &*wide_invariant, BundleError::TooLong),
+            ("", &*long_invariant, BundleError::Malformed),
+            (&*long_build, "", BundleError::TooLong),
+        ];
+        for (build, invariant, error) in rows {
+            let lengths = (build.len(), invariant.len());
+            assert_eq!(finding(build, 1, invariant), Err(error), "{lengths:?}");
+            assert_eq!(encoded(build, invariant), Err(error), "{lengths:?}");
+        }
+        assert!(finding(&wide_build[2..], 1, &wide_invariant[2..]).is_ok());
+    }
+
+    #[test]
+    fn a_build_whose_last_bytes_read_as_a_seed_is_another_finding() {
+        let all_b = 7_089_336_938_131_513_954;
+        let one = finding("xbbbbbbbb", 9, "c");
+        let two = finding("x", all_b, "\u{1}\0\0\0\0\0\0\0c");
+        assert_ne!(one.unwrap(), two.unwrap());
     }
 }

@@ -1,0 +1,153 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tod::triage::route::{Routed, Source};
+use tod_core::ports::intake::Arrival;
+use tod_core::ports::record_store::{
+    Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
+};
+use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
+use tod_core::records::{
+    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event,
+    InstructionVersion, ModelVersion, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId,
+    Timestamp, WorkerId,
+};
+use tod_core::run::RunReply;
+use tod_core::verbs::ProviderPolicy;
+use tod_kernel::{Kernel, PassKind, RunLimits, Worker};
+
+const START: Timestamp = Timestamp::from_millis(1_000_000);
+const STALE_AFTER_MS: u64 = 10_000;
+const CAP: Cost = Cost::from_billionths(1 << 50);
+const PAGE: PageLimit = PageLimit::new(64).expect("64 lies inside the page bound");
+const LIMITS: RunLimits = RunLimits::new(200, 600_000, PAGE);
+const PASS_BOUND: usize = 1_000;
+
+pub struct Home {
+    pub source: SourceId,
+    pub compartment: CompartmentId,
+}
+
+pub struct World {
+    pub triage: Home,
+    pub held: Home,
+    ports: InMemoryPorts,
+    kernel: Kernel,
+    worker: Worker,
+    run_tasks: Arc<Mutex<Vec<TaskId>>>,
+}
+
+struct Exits;
+
+impl ScriptedPeer for Exits {
+    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+        PeerMove::Exit
+    }
+}
+
+pub fn private_destination() -> DestinationId {
+    DestinationId::new("triage-reports").unwrap()
+}
+
+impl World {
+    pub fn new(seed: u64) -> Self {
+        let ports = InMemoryPorts::new(seed);
+        ports.record_store().set(START);
+        ports.clock().set(START);
+        let publish = Authority::empty().with_publish(private_destination());
+        let triage = home(&ports, "triage", publish);
+        let held = home(&ports, "held", Authority::empty());
+        let run_tasks = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(InMemoryRunner::default());
+        let submitted = run_tasks.clone();
+        runner.on_submit(Box::new(move |task| {
+            let mut tasks = submitted.lock().unwrap_or_else(PoisonError::into_inner);
+            tasks.push(task);
+            Box::new(Exits)
+        }));
+        let worker = worker(ports.ports(), runner, &triage.source);
+        let own = ports.worker().ports();
+        let id = WorkerId::mint(START, own.entropy.next_u128()).unwrap();
+        Self {
+            triage,
+            held,
+            kernel: Kernel::new(own, id),
+            ports,
+            worker,
+            run_tasks,
+        }
+    }
+
+    pub fn push(&self, routed: Routed) {
+        let home = match routed.source {
+            Source::Triage => &self.triage,
+            Source::Held => &self.held,
+        };
+        self.push_to(home, routed.arrival);
+    }
+
+    pub fn push_to(&self, home: &Home, arrival: Arrival) {
+        self.ports.intake().push(&home.source, arrival);
+    }
+
+    pub fn take_in_held(&self) {
+        let taken = self.kernel.intake(&self.held.source, PAGE.get());
+        taken.expect("the held source is registered");
+    }
+
+    pub fn step_to_idle(&mut self) {
+        let idle = (0..PASS_BOUND).any(|_| self.worker.pass().did == PassKind::Idle);
+        assert!(idle, "the worker is idle within {PASS_BOUND} passes");
+    }
+
+    pub fn event(&self, home: &Home, key: &DeliveryKey) -> Option<Event> {
+        let delivery = DeliveryId::new(home.source.clone(), key.clone());
+        let row = self.ports.record_store().event_by_delivery(&delivery);
+        row.unwrap().map(|row| match row.into_record() {
+            Record::Event(event) => event,
+            other => panic!("{other:?} under a delivery"),
+        })
+    }
+
+    pub fn tasks(&self) -> Vec<Task> {
+        let rows = self.ports.record_store().scan(RecordKind::Task).unwrap();
+        let tasks = rows.into_iter().map(|row| match row.into_record() {
+            Record::Task(task) => task,
+            other => panic!("{other:?} under a task key"),
+        });
+        tasks.collect()
+    }
+
+    pub fn run_tasks(&self) -> Vec<TaskId> {
+        let tasks = self.run_tasks.lock();
+        tasks.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+fn worker(ports: Ports, runner: Arc<InMemoryRunner>, source: &SourceId) -> Worker {
+    let policy = ProviderPolicy::new(
+        ModelVersion::new("model-1").unwrap(),
+        InstructionVersion::new("triage-1").unwrap(),
+        64,
+    );
+    Worker::new(ports, runner, vec![source.clone()], LIMITS)
+        .unwrap()
+        .with_provider(policy, Cost::from_billionths(0))
+}
+
+fn home(ports: &InMemoryPorts, name: &str, authority: Authority) -> Home {
+    let scope = ScopeId::mint(START, ports.ports().entropy.next_u128()).unwrap();
+    let compartment = CompartmentId::of(scope);
+    let source = SourceId::new(name).unwrap();
+    let authority = authority.with_read(compartment);
+    let row = Scope::new(scope, authority, Budget::capped_at(CAP), compartment, START);
+    let cursor = SourceCursor::new(source.clone(), STALE_AFTER_MS, scope, compartment, START);
+    let transaction = Transaction::new()
+        .put(Record::Scope(row), Expect::Absent)
+        .put(Record::SourceCursor(cursor), Expect::Absent);
+    ports.record_store().commit(transaction).unwrap();
+    Home {
+        source,
+        compartment,
+    }
+}
