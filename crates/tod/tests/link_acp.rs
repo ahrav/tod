@@ -95,6 +95,10 @@ fn a_notification_in_each_phase_and_a_response_under_another_id_are_dropped() {
     let update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk"}}}"#;
     let status = r#"{"jsonrpc":"2.0","method":"auth/status_update","params":{}}"#;
     let other = r#"{"jsonrpc":"2.0","id":99,"result":{"stopReason":"max_tokens"}}"#;
+    let texted = r#"{"jsonrpc":"2.0","id":"2","result":{"stopReason":"max_tokens"}}"#;
+    let nulled = r#"{"jsonrpc":"2.0","id":null,"method":"session/update"}"#;
+    let unversioned = r#"{"method":"session/update"}"#;
+    let nested = nested(126);
     for (name, lines) in [
         (
             "inside the prompt",
@@ -111,8 +115,39 @@ fn a_notification_in_each_phase_and_a_response_under_another_id_are_dropped() {
             "an id answered already",
             &[INITIALIZED, OPENED, INITIALIZED, ENDED],
         ),
+        (
+            "a text of the open id's digits",
+            &[INITIALIZED, OPENED, texted, ENDED],
+        ),
+        ("a null id", &[INITIALIZED, OPENED, nulled, ENDED]),
+        ("no jsonrpc", &[INITIALIZED, OPENED, unversioned, ENDED]),
+        ("127 containers", &[INITIALIZED, OPENED, &nested, ENDED]),
     ] {
         assert_eq!(played(lines), (TurnEnd::EndTurn, requests()), "{name}");
+    }
+}
+
+fn nested(arrays: usize) -> String {
+    let (open, close) = ("[".repeat(arrays), "]".repeat(arrays));
+    format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{open}{close}}}"#)
+}
+
+#[test]
+fn a_line_with_a_method_and_a_result_under_the_open_id_is_answered_as_a_request() {
+    let both =
+        r#"{"jsonrpc":"2.0","id":2,"method":"later/method","result":{"stopReason":"max_tokens"}}"#;
+    let answer = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}"#;
+    let expected = format!("{}{answer}\n", requests());
+    let played = played(&[INITIALIZED, OPENED, both, ENDED]);
+    assert_eq!(played, (TurnEnd::EndTurn, expected));
+}
+
+#[test]
+fn a_request_id_that_is_no_text_and_no_signed_64_bit_integer_fails_the_turn() {
+    for id in ["9223372036854775808", "true", "[]", "{}"] {
+        let asked = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"later/method"}}"#);
+        let played = played(&[INITIALIZED, OPENED, &asked, ENDED]);
+        assert_eq!(played, (TurnEnd::Failed, requests()), "{id}");
     }
 }
 
@@ -302,6 +337,14 @@ fn a_line_that_is_no_message_a_failing_response_and_the_streams_end_fail_the_tur
     let resultless = r#"{"jsonrpc":"2.0","id":2}"#;
     let session = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
     let reason = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    let nulled = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"},"error":null}"#;
+    let idless = r#"{"jsonrpc":"2.0","id":null,"result":{"stopReason":"end_turn"}}"#;
+    let numbered = r#"{"jsonrpc":"2.0","id":2,"method":7,"result":{"stopReason":"end_turn"}}"#;
+    let textless = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":1}}"#;
+    let texted = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"1"}}"#;
+    let surrogate = r#"{"jsonrpc":"2.0","method":"session/update","params":"\ud83d"}"#;
+    let huge = r#"{"jsonrpc":"2.0","method":"session/update","params":1e999}"#;
+    let nested = nested(127);
     for (name, lines, written) in [
         ("an array", [INITIALIZED, OPENED, "[]", ENDED].as_slice(), 3),
         ("an array first", &["[]", INITIALIZED, OPENED, ENDED], 1),
@@ -313,6 +356,14 @@ fn a_line_that_is_no_message_a_failing_response_and_the_streams_end_fail_the_tur
         ("no version", &[unversioned, INITIALIZED, OPENED, ENDED], 1),
         ("no session id", &[INITIALIZED, session, OPENED, ENDED], 2),
         ("no stop reason", &[INITIALIZED, OPENED, reason, ENDED], 3),
+        ("a null error", &[INITIALIZED, OPENED, nulled, ENDED], 3),
+        ("a null id", &[INITIALIZED, OPENED, idless, ENDED], 3),
+        ("method 7", &[INITIALIZED, OPENED, numbered, ENDED], 3),
+        ("session id 1", &[INITIALIZED, textless, OPENED, ENDED], 2),
+        ("version text", &[texted, INITIALIZED, OPENED, ENDED], 1),
+        ("a surrogate", &[INITIALIZED, OPENED, surrogate, ENDED], 3),
+        ("1e999", &[INITIALIZED, OPENED, huge, ENDED], 3),
+        ("128 containers", &[INITIALIZED, OPENED, &nested, ENDED], 3),
         ("the stream's end", &[INITIALIZED, OPENED], 3),
     ] {
         let (end, wrote) = played(lines);
