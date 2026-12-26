@@ -112,6 +112,29 @@ fn a_standing_result_past_its_bound_fails_the_pass_and_names_its_job() {
 }
 
 #[test]
+fn a_result_or_a_job_that_does_not_read_fails_the_pass() {
+    let (case, unit, instance) = provisioned("unread");
+    for draw in [1, 2] {
+        assert_eq!(unit.submit(instance, job(draw), V1), Ok(Submitted::New));
+    }
+    let fails = |rule: &str| {
+        let swept = kind_of(unit.sweep(EARLY)).map(drop);
+        assert_eq!(swept, Err(PortErrorKind::Unavailable), "{rule}");
+    };
+    let result = case.job_file(job(1), "result");
+    fs::create_dir(&result).expect("put a directory in the place of a result");
+    fails("a result that is a directory");
+    fs::remove_dir(&result).expect("remove the directory");
+    let named = case.root().join("jobs").join(job(3).to_string());
+    fs::write(&named, b"").expect("put a file in the place of a job");
+    fails("a job that is a file");
+    fs::remove_file(&named).expect("remove the file");
+    let closed = [1, 2].map(|draw| in_memory_arrival(job(draw), CLOSED));
+    assert_eq!(unit.sweep(EARLY), Ok(closed.to_vec()));
+    case.finish();
+}
+
+#[test]
 fn a_stop_ahead_of_sent_repeats_the_arrival_and_one_behind_it_repeats_none() {
     let (case, unit, instance) = provisioned("stops");
     for draw in [1, 2] {

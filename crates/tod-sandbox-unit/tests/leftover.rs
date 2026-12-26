@@ -54,3 +54,33 @@ fn a_name_left_in_scratch_is_no_instance_and_no_job() {
     assert_eq!(case.left_in_scratch(), left.len());
     case.finish();
 }
+
+#[test]
+fn a_put_takes_no_file_from_a_name_left_in_scratch() {
+    let case = Case::new("left-files");
+    let unit = case.open();
+    for count in 0..64 {
+        let name = format!("{}-{count}", std::process::id());
+        let left = case.root().join("scratch").join(name);
+        fs::create_dir(&left).expect("leave a name");
+        for file in ["ended", "log", "result", "sent"] {
+            fs::write(left.join(file), b"left").expect("leave a file");
+        }
+    }
+    let names = |dir: std::path::PathBuf| {
+        let entries = fs::read_dir(dir).expect("list a name put in place");
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.expect("read an entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let instance = unit.provision(task(1), UNTIL).expect("provision answers");
+    assert_eq!(instance, Instance::new(1));
+    assert_eq!(names(case.root().join("instances/1")), ["record"]);
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    let recorded = case.root().join("jobs").join(job(1).to_string());
+    assert_eq!(names(recorded), ["job"]);
+    assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Live);
+    case.finish();
+}

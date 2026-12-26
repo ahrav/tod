@@ -156,6 +156,26 @@ fn a_rename_over_a_standing_name_is_a_lost_race_on_either_file_system() {
 }
 
 #[test]
+fn overlapping_submits_of_one_id_record_the_command_of_the_one_that_reads_new() {
+    let (case, first, instance) = provisioned("winner");
+    let values = [first, case.open()];
+    let commands: Vec<_> = (0..THREADS)
+        .map(|place| [1, u8::try_from(place).expect("a count below 256")])
+        .collect();
+    for round in 0..32 {
+        let submitted =
+            race(|place| values[place % 2].submit(instance, job(round), &commands[place]));
+        let new = |place: &usize| submitted[*place] == Ok(Submitted::New);
+        let winners: Vec<_> = (0..THREADS).filter(new).collect();
+        assert_eq!(winners.len(), 1, "{submitted:?}");
+        let recorded = fs::read(case.job_file(job(round), "job")).expect("read the job");
+        let accepted = [&1_u64.to_be_bytes()[..], &commands[winners[0]]].concat();
+        assert_eq!(recorded, accepted, "round {round}: {submitted:?}");
+    }
+    case.finish();
+}
+
+#[test]
 fn a_released_number_is_issued_to_no_later_instance() {
     let (case, unit, first) = provisioned("released");
     assert_eq!(first, Instance::new(1));
@@ -168,6 +188,19 @@ fn a_released_number_is_issued_to_no_later_instance() {
         assert_eq!(restarted.release(ended_or_never_issued), Ok(()));
     }
     assert_eq!(restarted.held(task(1)), Ok(vec![live(3, UNTIL)]));
+    case.finish();
+}
+
+#[test]
+fn provision_takes_the_least_number_above_every_name_present() {
+    let (case, unit, first) = provisioned("above");
+    assert_eq!(first, Instance::new(1));
+    let made = case.root().join("instances/7");
+    fs::create_dir(&made).expect("make an instance");
+    fs::write(made.join("record"), format!("{} 60000\n", task(2))).expect("write its record");
+    assert_eq!(unit.provision(task(1), UNTIL), Ok(Instance::new(8)));
+    assert_eq!(case.open().provision(task(1), UNTIL), Ok(Instance::new(9)));
+    assert_eq!(unit.held(task(2)), Ok(vec![live(7, UNTIL)]));
     case.finish();
 }
 
@@ -231,6 +264,52 @@ fn a_record_that_does_not_read_fails_held_and_the_pass() {
 }
 
 #[test]
+fn a_record_with_bytes_behind_its_line_end_fails_held_and_the_pass() {
+    let (case, unit, _) = provisioned("behind");
+    assert_eq!(unit.provision(task(2), UNTIL), Ok(Instance::new(2)));
+    let record = case.root().join("instances/2/record");
+    let whole = fs::read_to_string(&record).expect("read the record");
+    for behind in ["x", "\n", " ", whole.as_str()] {
+        fs::write(&record, format!("{whole}{behind}")).expect("write the record");
+        let answers = [
+            kind_of(unit.held(task(1))).map(drop),
+            kind_of(unit.sweep(UNTIL)).map(drop),
+        ];
+        assert_eq!(answers, [Err(PortErrorKind::Unavailable); 2], "{behind:?}");
+    }
+    fs::write(&record, &whole).expect("write the record");
+    assert_eq!(unit.held(task(2)), Ok(vec![live(2, UNTIL)]));
+    case.finish();
+}
+
+#[test]
+fn a_name_under_jobs_that_is_no_id_fails_each_call_that_reads_the_jobs() {
+    let (case, unit, instance) = provisioned("stray");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    let upper = job(2).to_string().to_uppercase();
+    assert_ne!(upper, job(2).to_string(), "the id holds a letter");
+    for name in [upper.as_str(), &upper[1..], "x"] {
+        let stray = case.root().join("jobs").join(name);
+        fs::create_dir(&stray).expect("make a stray name");
+        fs::write(stray.join("job"), 1_u64.to_be_bytes()).expect("write a job");
+        let answers = [
+            kind_of(unit.submit(instance, job(2), V1)).map(drop),
+            kind_of(unit.submit(instance, job(1), V1)).map(drop),
+            kind_of(unit.log(job(1), 0, 1)).map(drop),
+            kind_of(unit.sent(job(1))),
+            kind_of(unit.sweep(EARLY)).map(drop),
+        ];
+        assert_eq!(answers, [Err(PortErrorKind::Unavailable); 5], "{name}");
+        let probed = unit.probe(ResourceHandle::Job(job(1)));
+        assert_eq!(probed, Presence::Unknown, "{name}");
+        fs::remove_dir_all(stray).expect("remove the stray name");
+    }
+    let free = unit.submit(instance, job(2), V1);
+    assert_eq!(free, Ok(Submitted::New), "the id stayed free");
+    case.finish();
+}
+
+#[test]
 fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
     let (case, unit, instance) = provisioned("reach");
     assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
@@ -271,6 +350,23 @@ fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
     }
     case.reach(true);
     assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
+    case.finish();
+}
+
+#[test]
+fn a_log_that_stands_and_does_not_read_is_unavailable() {
+    let (case, unit, instance) = provisioned("log");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    let read = || kind_of(unit.log(job(1), 0, 1)).map(|read| read.bytes);
+    let log = case.job_file(job(1), "log");
+    symlink(case.job_file(job(1), "absent"), &log).expect("link the log to no file");
+    assert_eq!(read(), Err(PortErrorKind::Unavailable), "a link to no file");
+    fs::remove_file(&log).expect("remove the link");
+    fs::create_dir(&log).expect("put a directory in the place of the log");
+    File::create(log.join("entry")).expect("fill the directory");
+    assert_eq!(read(), Err(PortErrorKind::Unavailable), "a directory");
+    fs::remove_dir_all(&log).expect("remove the directory");
+    assert_eq!(read(), Ok(Vec::new()));
     case.finish();
 }
 
