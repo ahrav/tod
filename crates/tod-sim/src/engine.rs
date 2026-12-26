@@ -26,25 +26,27 @@ use tod_core::records::{
     CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
     SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, LEASE_TERM_MS, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_core::verbs::{
+    IntakeHealth, LEASE_TERM_MS, Lease, REST_CEILING_TERMS, RESTART_BOUND, StepEnd, rest_ms,
+};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
-use crate::liveness::{PASS_CREDIT, PER_SEEK, PER_WAKE};
+use crate::liveness::{PASS_CREDIT, PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Leased, Method, OperationPut, Outcome,
     PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
-use crate::roles::{Did, Role, classify};
+use crate::roles::{Did, Role, classify, passed_unknowns};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, pass_fence, registration, watched, woke,
+    found, grounds, opens, pass_fence, registration, rests, watched, woke,
 };
 use crate::world::World;
 
@@ -201,14 +203,26 @@ struct WorkerHistory {
     unbound: BTreeMap<EventId, Sweep>,
     holds_run: bool,
     reference: Option<Timestamp>,
+    claim: Option<SeenClaim>,
     /// `held` retains the task ID and fencing token of the last lease `minted` detects between the slot's pass marks.
     held: Option<Leased>,
+}
+
+#[derive(Debug)]
+struct SeenClaim {
+    task: TaskId,
+    /// `admitted` caches the `admits_claim` result per claim.
+    admitted: Option<bool>,
+    /// The first start of an admitted claim sets `start_paid` for the rest of that claim.
+    start_paid: bool,
 }
 
 #[derive(Debug, Default)]
 struct CurrentPass {
     faulted: bool,
     read_intake: bool,
+    seek_credited: bool,
+    claimed: Option<TaskId>,
     reading: Option<Timestamp>,
     lease: Option<Leased>,
     /// At the start mark, `least` records `after(at, LEASE_TERM_MS)` when `due` is true.
@@ -231,6 +245,20 @@ const fn after(at: Timestamp, ms: u64) -> Timestamp {
     Timestamp::from_millis(at.as_millis().saturating_add(ms))
 }
 
+/// `most_claims` counts claim starts from time zero through the end of the claim window, inclusive. The claim
+/// window spans one lease term followed by the maximum rest of `REST_CEILING_TERMS` lease terms.
+fn most_claims() -> u32 {
+    let (mut claims, mut at) = (0, 0);
+    while at <= (REST_CEILING_TERMS + 1) * LEASE_TERM_MS {
+        claims += 1;
+        at += LEASE_TERM_MS;
+        if claims >= RESTART_BOUND {
+            at += rest_ms(claims);
+        }
+    }
+    claims
+}
+
 struct Seat {
     ctx: SlotContext,
     roles: Roles,
@@ -247,8 +275,11 @@ struct Core {
     passes: BTreeMap<SlotId, Passes>,
     /// Port calls per phase that `Run::fail_at_bound` adds to `RUN_BOUND`.
     credit: [u32; 2],
-    /// `clipped[phase]` stays true once `credited` computes a sum above `PASS_CREDIT` for that phase.
-    clipped: [bool; 2],
+    /// `landed_credit[phase]` sums `credited`'s calls less those that `credited_outside` moves to `passed_credit`.
+    landed_credit: [u32; 2],
+    passed_credit: [u32; 2],
+    passed_claims: [BTreeMap<TaskId, u32>; 2],
+    guarded: [Option<TaskId>; 2],
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
     /// Per phase, the port calls, and the role steps that acted with no port call.
@@ -341,9 +372,35 @@ impl Core {
 
     fn credited(&mut self, calls: u32) {
         let phase = self.phase_index();
-        let credit = self.credit[phase].saturating_add(calls);
-        self.credit[phase] = credit.min(PASS_CREDIT);
-        self.clipped[phase] |= credit > PASS_CREDIT;
+        self.landed_credit[phase] = self.landed_credit[phase].saturating_add(calls);
+        self.sum_credit(phase);
+    }
+
+    fn credited_outside(&mut self, landed: u32, term: u32) {
+        let phase = self.phase_index();
+        self.landed_credit[phase] = self.landed_credit[phase]
+            .checked_sub(landed)
+            .expect("a pass credited what it moves out of the landed sum");
+        let moved = landed.saturating_add(term);
+        self.passed_credit[phase] = self.passed_credit[phase].saturating_add(moved);
+        self.sum_credit(phase);
+    }
+
+    fn sum_credit(&mut self, phase: usize) {
+        let landed = self.landed_credit[phase].min(PASS_CREDIT);
+        self.credit[phase] = landed.saturating_add(self.passed_credit[phase]);
+    }
+
+    fn admits_claim(&mut self, task: TaskId) -> bool {
+        let phase = self.phase_index();
+        let claims = self.passed_claims[phase].entry(task).or_insert(0);
+        *claims = claims.saturating_add(1);
+        let admitted = *claims <= most_claims();
+        if !admitted {
+            self.guarded[phase].get_or_insert(task);
+            self.count(witness::GUARD_OVER);
+        }
+        admitted
     }
 
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
@@ -566,7 +623,10 @@ fn launch(
         intake_cost: crate::liveness::IntakeCost::default(),
         passes: BTreeMap::new(),
         credit: [0; 2],
-        clipped: [false; 2],
+        landed_credit: [0; 2],
+        passed_credit: [0; 2],
+        passed_claims: Default::default(),
+        guarded: [None; 2],
         calls: vec![0; n],
         spent: [0; 2],
         silent: [0; 2],
@@ -709,7 +769,8 @@ impl Run {
         }
         let [fault, liveness] = core.credit;
         let cap = RUN_BOUND.saturating_add(fault).saturating_add(liveness);
-        let mut clipped = core.clipped;
+        let mut clipped = core.landed_credit.map(|landed| landed > PASS_CREDIT);
+        let mut guarded = core.guarded;
         let mut detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
             format!("the run reached its cap of {cap} port calls across both phases")
         } else if core.phase == Phase::Liveness
@@ -719,6 +780,7 @@ impl Run {
             let planned = self.planned_bound;
             let adds_intake = !self.expected.tasks.is_empty() && intake > 0;
             clipped[0] = false;
+            guarded[0] = None;
             let terms = match (adds_intake, liveness) {
                 (false, 0) => String::new(),
                 (true, 0) => {
@@ -744,10 +806,18 @@ impl Run {
             return false;
         };
         drop(core);
-        for (phase, clipped) in ["fault", "liveness"].into_iter().zip(clipped) {
+        let stops = clipped.into_iter().zip(guarded);
+        for (phase, (clipped, guarded)) in ["fault", "liveness"].into_iter().zip(stops) {
             if clipped {
                 detail += &format!(
                     "; the pass credit of the {phase} phase stopped at its ceiling of {PASS_CREDIT} port calls"
+                );
+            }
+            if let Some(task) = guarded {
+                let most = most_claims();
+                let claim = most.saturating_add(1);
+                detail += &format!(
+                    "; the credit outside the ceiling of the {phase} phase stopped at claim {claim} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest"
                 );
             }
         }
@@ -1286,6 +1356,7 @@ impl Run {
             && passes.passing == Passing::Due
         {
             passes.passing = Passing::Spent;
+            passes.current.seek_credited = true;
             core.credited(PER_SEEK);
         }
         match (grant, call.method) {
@@ -1365,6 +1436,7 @@ impl Run {
         }
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
+            tally = tally.join(rests(before, &after));
             if let Some((slot, guards)) = &rules.pass {
                 let mut core = self.core();
                 if let Some(passes) = core.passes.get_mut(slot) {
@@ -1692,6 +1764,7 @@ impl Engine for Run {
                 if started {
                     self.core().credited(PER_WAKE);
                 }
+                self.credit_passed(&mut passes, started, ended);
             }
         }
         self.core().passes.insert(slot, passes);
@@ -1929,6 +2002,15 @@ impl Engine for Run {
         } else {
             (0, false)
         };
+        let put = ahead.lone_put().filter(|_| passing && applied);
+        let claimed = put.and_then(|(id, token)| {
+            let task = self.world.task(id)?;
+            let hired = task
+                .lease_holder
+                .is_some_and(|holder| Some(holder) != worker);
+            let granted = task.state == TaskState::Running && task.fencing_token > token;
+            (granted && hired).then_some(id)
+        });
         let intake_host = self.world.host().intake();
         let facts: Vec<_> = ahead
             .positions()
@@ -1971,6 +2053,7 @@ impl Engine for Run {
                 core.changed();
                 if let Some(passes) = core.passes.get_mut(&slot).filter(|_| passing) {
                     passes.own = passes.own.wrapping_add(1);
+                    passes.current.claimed = claimed.or(passes.current.claimed);
                 }
                 if core.stack.len() > 1 {
                     core.plan.land(Word::Reorder);
@@ -2305,6 +2388,43 @@ impl Engine for Run {
 }
 
 impl Run {
+    fn credit_passed(&self, passes: &mut Passes, started: bool, ended: bool) {
+        let current = &passes.current;
+        let claims = current.claimed.is_some();
+        let seen = &mut passes.worker.claim;
+        if let Some(task) = current.claimed {
+            *seen = Some(SeenClaim {
+                task,
+                admitted: None,
+                start_paid: false,
+            });
+        }
+        if (claims || started || ended)
+            && let Some(claim) = seen
+            && let Some(unknowns) = passed_unknowns(&self.world, claim.task, &self.expected)
+        {
+            let mut core = self.core();
+            let task = claim.task;
+            let admitted = *claim
+                .admitted
+                .get_or_insert_with(|| core.admits_claim(task));
+            if claims && admitted {
+                let landed = u32::from(current.seek_credited) * PER_SEEK;
+                core.credited_outside(landed, PER_GRANT);
+            }
+            if started && admitted && !claim.start_paid {
+                claim.start_paid = true;
+                core.credited_outside(PER_WAKE, unknowns.saturating_mul(PER_UNKNOWN));
+            }
+            if ended && admitted && !started {
+                core.credited_outside(0, PER_END);
+            }
+        }
+        if ended {
+            *seen = None;
+        }
+    }
+
     fn stands(&self, (task, token): Leased, state: TaskState) -> Option<Timestamp> {
         let held = self.world.task(task)?;
         let stands = held.state == state && held.fencing_token == token;

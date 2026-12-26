@@ -38,6 +38,11 @@ use tod_listener_https::{Handler, Serving};
 
 use support::{Case, LINE, PRINCIPAL, START, StoreClock, declared, post};
 
+#[path = "endpoints/facts.rs"]
+mod facts;
+#[path = "endpoints/repair.rs"]
+mod repair;
+
 const CHILD: &str = "child";
 
 fn get(path: &str) -> Vec<u8> {
@@ -54,6 +59,7 @@ fn event(feed: &str, id: &str, body: &str) -> Vec<u8> {
 
 const ACCEPTED: &[u8] =
     b"HTTP/1.1 202 Accepted\r\nContent-Length: 7\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"v\":1}";
+const NULLS: &str = r#"{"key":null,"at_ms":null,"cost_billionths":null}"#;
 const REFUSED: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
@@ -88,8 +94,20 @@ fn sent(body: &[u8]) -> Arrival {
 struct Calls {
     count: Arc<AtomicUsize>,
     now: Arc<std::sync::atomic::AtomicBool>,
+    scan: Arc<AtomicBool>,
     refuse_commit: Arc<Mutex<Option<CommitStop>>>,
     key: Arc<Mutex<Option<Key>>>,
+    entered: Hook,
+    scanned: Hook,
+}
+
+type Hook = Arc<Mutex<Option<CommitStop>>>;
+
+fn run(hook: &Hook) {
+    let armed = hook.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(armed) = armed {
+        armed();
+    }
 }
 
 impl Calls {
@@ -103,6 +121,10 @@ impl Calls {
 
     fn fail_now(&self) {
         self.now.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_scan(&self) {
+        self.scan.store(true, Ordering::SeqCst);
     }
 
     fn fail_get(&self, key: Key) {
@@ -154,7 +176,12 @@ impl RecordStore for Counted<dyn RecordStore> {
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
         self.calls.one();
-        self.inner.scan(kind)
+        if self.calls.scan.swap(false, Ordering::SeqCst) {
+            return Err(Calls::planted());
+        }
+        let rows = self.inner.scan(kind);
+        run(&self.calls.scanned);
+        rows
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
@@ -345,7 +372,9 @@ impl Served {
         let script: Script = Arc::default();
         let (upload, uploads) = mpsc::channel();
         let (given, upload) = (Arc::clone(&script), Mutex::new(upload));
+        let entered = Arc::clone(&calls.entered);
         let handler: Handler = Box::new(move |admission, body| {
+            let _disarms = facts::Disarms;
             let gate = held.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(gate) = gate {
                 gate.recv_timeout(support::DEADLINE)
@@ -363,6 +392,7 @@ impl Served {
                 return answer;
             }
             let mut counted = Body { body, read: 0 };
+            run(&entered);
             let answer = inner(admission, &mut counted);
             let reading = read.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = reading.send((admission.length(), counted.read));
@@ -1547,8 +1577,26 @@ mod ep_13_reports_complete_lines {
 
     fn reports(served: &Served) -> serde_json::Value {
         let document = support::document(&served.exchange(&get("/v1/reports")));
-        assert_eq!(members(&document), ["reports", "v"]);
+        assert_eq!(members(&document), ["facts", "reports", "v"]);
         document
+    }
+
+    pub(super) fn listed(lines: &[&[u8]], facts: &[&str]) -> Vec<u8> {
+        let lines = lines.join(&b","[..]);
+        let facts = facts.join(",");
+        [
+            &br#"{"v":1,"reports":["#[..],
+            &lines,
+            br#"],"facts":["#,
+            facts.as_bytes(),
+            b"]}",
+        ]
+        .concat()
+    }
+
+    pub(super) fn unheld(operation: &tod_core::records::Operation) -> String {
+        let key = support::hex(operation.id.as_bytes());
+        format!(r#"{{"key":"{key}","at_ms":null,"cost_billionths":null}}"#)
     }
 
     #[test]
@@ -1567,21 +1615,9 @@ mod ep_13_reports_complete_lines {
     }
 
     pub(super) fn report() -> (tod_core::records::Operation, Vec<u8>) {
-        use tod_core::records::{
-            DestinationId, EffectKind, Operation, OperationId, OperationState, ScopeId, Serves,
-        };
-        let at = Timestamp::from_millis(START);
-        let scope = ScopeId::mint(at, 1).expect("an id");
-        let compartment = CompartmentId::of(scope);
-        let task = TaskId::mint(at, 2).expect("an id");
-        let kind = EffectKind::new("report").expect("a label");
-        let to = DestinationId::new("private").expect("a name");
-        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
-        let payload = b"a report".to_vec();
-        let hash = ContentHash::of(&payload);
-        let mut operation = Operation::new(id, task, hash, to, scope, compartment, at);
-        operation.state = OperationState::Dispatched;
-        (operation, payload)
+        let mut operation = facts::operation("report", facts::task(2), START);
+        operation.state = tod_core::records::OperationState::Dispatched;
+        (operation, facts::REPORT.to_vec())
     }
 
     #[test]
@@ -1617,12 +1653,8 @@ mod ep_13_reports_complete_lines {
         let line = std::fs::read(&sink).expect("the sink");
         let answer = served.exchange(&get("/v1/reports"));
         let body = support::parts(&answer).2;
-        let expected = [
-            &br#"{"v":1,"reports":["#[..],
-            &line[..line.len() - 1],
-            b"]}",
-        ]
-        .concat();
+        let (first, unheld) = (&line[..line.len() - 1], unheld(&operation));
+        let expected = listed(&[first], &[&unheld]);
         assert_eq!(body, expected, "the line byte for byte");
         let entry: serde_json::Value = serde_json::from_slice(&line).expect("the line's object");
         assert_eq!(reports(&served)["reports"], serde_json::json!([entry]));
@@ -1646,7 +1678,7 @@ mod ep_13_reports_complete_lines {
         torn.write_all(written)
             .and_then(|()| torn.write_all(b"\n"))
             .expect("a second line");
-        let expected = [&expected[..expected.len() - 2], b",", written, b"]}"].concat();
+        let expected = listed(&[first, written], &[&unheld, NULLS]);
         let answer = served.exchange(&get("/v1/reports"));
         assert_eq!(
             support::parts(&answer).2,
@@ -2192,7 +2224,7 @@ mod the_posts_wait_for_the_settled_write {
         let listed = support::exchange(address, &client, &get("/v1/reports"));
         assert_eq!(
             support::document(&listed),
-            serde_json::json!({"v": 1, "reports": []})
+            serde_json::json!({"v": 1, "reports": [], "facts": []})
         );
         child.feed(b"pass\n");
         let line = line_of(&mut child, tod::serve::STARTED);
@@ -2426,7 +2458,8 @@ mod ep_14_no_clear_payload {
         up.idle();
         answers.push(up.exchange(&client, &get("/v1/health")));
         let reports = up.exchange(&client, &get("/v1/reports"));
-        assert_eq!(support::parts(&reports).2, br#"{"v":1,"reports":[]}"#);
+        let empty = super::ep_13_reports_complete_lines::listed(&[], &[]);
+        assert_eq!(support::parts(&reports).2, empty);
         answers.push(reports);
         let sink = layout.data().join(SINK);
         let file = tod_destination_file::FileDestination::open(&sink).expect("the sink");
@@ -2436,12 +2469,9 @@ mod ep_14_no_clear_payload {
         drop(file);
         let line = std::fs::read(&sink).expect("the sink");
         let reports = up.exchange(&client, &get("/v1/reports"));
-        let expected = [
-            &br#"{"v":1,"reports":["#[..],
-            &line[..line.len() - 1],
-            b"]}",
-        ]
-        .concat();
+        let unheld = super::ep_13_reports_complete_lines::unheld(&operation);
+        let expected =
+            super::ep_13_reports_complete_lines::listed(&[&line[..line.len() - 1]], &[&unheld]);
         assert_eq!(
             support::parts(&reports).2,
             expected,

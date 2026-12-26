@@ -221,6 +221,28 @@ mod versions {
             }
         }
     }
+
+    pub struct WrongOnAlder(pub &'static str, pub Vec<u32>);
+
+    impl Version for WrongOnAlder {
+        fn design(&self) -> Design {
+            Design {
+                rule: Some(self.0.to_owned()),
+                ..Design::default()
+            }
+        }
+
+        fn attempt(&self, pinned: &Pinned, memory: &Condition) -> Option<Verdict> {
+            let said = Scripted::MatchKnown.attempt(pinned, memory)?;
+            let mut findings = self.1.iter().map(|at| format!("alder finding {at:02}"));
+            let wrong = findings.any(|finding| pinned.inputs()[0] == finding.as_bytes());
+            Some(match said {
+                Verdict::New if wrong => Verdict::Repeat,
+                Verdict::Repeat if wrong => Verdict::New,
+                said => said,
+            })
+        }
+    }
 }
 
 mod hand {
@@ -1705,6 +1727,127 @@ mod acceptance {
                     );
                     assert_eq!(holdouts(cases), line, "{set}");
                 }
+            }
+        }
+
+        mod fields {
+            use tod_sim::eval::case::{CaseSet, Label, Split};
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::report::report;
+            use tod_sim::eval::version::Design;
+
+            use crate::fixture::{
+                Spec, as_the_candidate_said, built, case, inputs, kept, recorded, set, specs,
+            };
+            use crate::t9::starting;
+            use crate::versions::Designed;
+
+            #[track_caller]
+            fn unnamed(set: &CaseSet, current: Design, candidate: Design) -> String {
+                let made = report(set, 0, [None; 3], &Designed(current), &Designed(candidate));
+                let made = made.expect("a report");
+                let forms = [text(&made), format!("{made:?}")];
+                let reserved = set.cases().iter().filter(|case| case.split() != Split::Dev);
+                for id in reserved.map(|case| case.id().as_str()) {
+                    assert!(forms.iter().all(|form| !form.contains(id)), "{id}");
+                }
+                let [rendered, _] = forms;
+                rendered
+            }
+
+            #[test]
+            fn two_prompts_that_hold_holdout_ids_are_withheld_and_stay_one_change() {
+                let design = |prompt: &str| Design {
+                    prompt: Some(prompt.to_owned()),
+                    rule: Some("match-known".to_owned()),
+                    model: None,
+                };
+                let (current, candidate) =
+                    (design("shots-of-birch-07"), design("shots-of-birch-08"));
+                let rendered = unnamed(&recorded(), current, candidate);
+                let first = "report valid=yes usable=yes change=controlled";
+                assert_eq!(rendered.lines().next(), Some(first));
+                let versions = [
+                    "version arm=current prompt=[withheld] rule=match-known model=",
+                    "version arm=candidate prompt=[withheld] rule=match-known model=",
+                ];
+                assert_eq!(starting(&rendered, "version "), versions);
+                let change = "change field=prompt from=[withheld] to=[withheld]";
+                assert_eq!(starting(&rendered, "change "), [change]);
+                let paired = "paired split=dev wins=0 losses=0 pairs=20";
+                assert_eq!(starting(&rendered, "paired split=dev"), [paired]);
+            }
+
+            #[test]
+            fn an_unchanged_model_that_is_a_probe_id_is_withheld_where_a_split_is_marked() {
+                let spec = Spec {
+                    id: "quince-01".to_owned(),
+                    split: Split::Probe,
+                    label: Label::Distinct,
+                    project: "birch",
+                };
+                let mut cases = built(as_the_candidate_said, kept);
+                let said = as_the_candidate_said(&spec);
+                cases.push(case(&spec, inputs(&spec, &specs()), said));
+                let design = Design {
+                    prompt: None,
+                    rule: Some("match-known".to_owned()),
+                    model: Some("quince-01".to_owned()),
+                };
+                let rendered = unnamed(&set(cases), design.clone(), design);
+                let first = "report valid=yes usable=no change=none";
+                assert_eq!(rendered.lines().next(), Some(first));
+                let versions = [
+                    "version arm=current prompt= rule=match-known model=[withheld]",
+                    "version arm=candidate prompt= rule=match-known model=[withheld]",
+                ];
+                assert_eq!(starting(&rendered, "version "), versions);
+            }
+        }
+
+        mod touching {
+            use tod_sim::eval::render::text;
+            use tod_sim::eval::report::report;
+
+            use crate::fixture::recorded;
+            use crate::t9::starting;
+            use crate::versions::WrongOnAlder;
+
+            #[test]
+            fn two_dev_intervals_that_share_one_end_read_not_different_at_seed_0() {
+                let current = WrongOnAlder("wrong-on-four", vec![3, 10, 11, 16]);
+                let candidate = WrongOnAlder("wrong-on-fourteen", (1..=14).collect());
+                let made = report(&recorded(), 0, [None; 3], &current, &candidate);
+                let rendered = text(&made.expect("a report"));
+                let split = "split name=dev cases=20 unreplayable=0 reading=not-different";
+                assert_eq!(starting(&rendered, "split name=dev "), [split]);
+                let versions = [
+                    "row split=dev arm=current passes=16/20 interval=0.550000..0.950000",
+                    "row split=dev arm=candidate passes=6/20 interval=0.100000..0.550000",
+                ];
+                assert_eq!(starting(&rendered, "row split=dev arm=c"), versions);
+            }
+        }
+
+        mod thresholds {
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+
+            use tod_sim::eval::report::report;
+
+            use crate::fixture::recorded;
+            use crate::versions::Counting;
+
+            #[test]
+            fn a_holdout_threshold_above_one_million_parts_panics_ahead_of_both_versions() {
+                let (current, candidate) = (Counting::default(), Counting::default());
+                let thresholds = [None, Some(1_000_001), None];
+                let run = catch_unwind(AssertUnwindSafe(|| {
+                    report(&recorded(), 0, thresholds, &current, &candidate)
+                }));
+                let payload = run.expect_err("a panic of the report");
+                let message = payload.downcast_ref::<String>().map(String::as_str);
+                assert_eq!(message, Some("the threshold of holdout is 1000001 parts"));
+                assert_eq!((current.calls(), candidate.calls()), (0, 0));
             }
         }
     }

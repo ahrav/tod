@@ -26,6 +26,10 @@ name = "drill"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
+name = "link"
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
+
+[[test]]
 name = "start"
 required-features = ["runner-child"]
 
