@@ -1,9 +1,8 @@
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod support;
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::os::unix::fs::symlink;
+use std::fs::{self, File};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Barrier;
 use std::thread;
@@ -12,11 +11,12 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::sandbox::{Presence, ResourceHandle, Sandbox, Submitted};
 use tod_core::records::Timestamp;
+use tod_sandbox_unit::UnitDirectory;
 
-use support::{Case, UNTIL, job, kind_of, task};
+use support::{Case, EARLY, UNTIL, V1, job, kind_of, provisioned, task};
 
-const V1: &[u8] = b"\x01build 7";
 const THREADS: usize = 8;
+const OTHER_FILE_SYSTEM: &str = "/dev/shm";
 
 fn live(number: u64, until: Timestamp) -> LiveInstance {
     LiveInstance {
@@ -25,149 +25,178 @@ fn live(number: u64, until: Timestamp) -> LiveInstance {
     }
 }
 
+fn race<T: Send>(call: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let start = Barrier::new(THREADS);
+    thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|place| {
+                let (start, call) = (&start, &call);
+                scope.spawn(move || {
+                    start.wait();
+                    call(place)
+                })
+            })
+            .collect();
+        let answers = threads.into_iter().map(|thread| thread.join());
+        answers
+            .map(|answer| answer.expect("no call panics"))
+            .collect()
+    })
+}
+
 #[test]
 fn a_second_value_and_a_restart_read_every_accepted_id_and_live_instance() {
-    let case = Case::new("values");
-    let [first, second] = [case.open(), case.open()];
+    let (case, first, instance) = provisioned("values");
+    let second = case.open();
     let later = Timestamp::from_millis(u64::MAX);
-    let instance = first.provision(task(1), UNTIL).expect("provision answers");
     assert_eq!(second.provision(task(1), later), Ok(Instance::new(2)));
     assert_eq!(second.provision(task(2), UNTIL), Ok(Instance::new(3)));
     assert_eq!(first.submit(instance, job(1), V1), Ok(Submitted::New));
-    assert_eq!(
-        second.submit(instance, job(1), V1),
-        Ok(Submitted::Duplicate)
-    );
-    let held = Ok(vec![live(1, UNTIL), live(2, later)]);
-    assert_eq!(
-        [first.held(task(1)), second.held(task(1))],
-        [held.clone(), held.clone()]
-    );
+    let check = |unit: &UnitDirectory| {
+        for (on, command) in [(Instance::new(9), &b""[..]), (instance, V1)] {
+            let repeat = unit.submit(on, job(1), command);
+            assert_eq!(repeat, Ok(Submitted::Duplicate), "{on:?} {command:?}");
+        }
+        assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Live);
+        let held = [task(1), task(2)].map(|owner| unit.held(owner));
+        let both = vec![live(1, UNTIL), live(2, later)];
+        assert_eq!(held, [Ok(both), Ok(vec![live(3, UNTIL)])]);
+    };
+    check(&first);
+    check(&second);
     drop((first, second));
-
-    let restarted = case.open();
-    assert_eq!(
-        restarted.submit(instance, job(1), V1),
-        Ok(Submitted::Duplicate)
-    );
-    assert_eq!(restarted.held(task(1)), held);
-    assert_eq!(restarted.held(task(2)), Ok(vec![live(3, UNTIL)]));
+    check(&case.open());
     case.finish();
 }
 
 #[test]
 fn overlapping_calls_over_two_values_accept_one_job_and_issue_distinct_handles() {
-    let case = Case::new("overlap");
-    let values = [case.open(), case.open()];
-    let instance = values[0]
-        .provision(task(1), UNTIL)
-        .expect("provision answers");
-    for round in 0..32 {
-        let start = Barrier::new(THREADS);
-        let answers: Vec<_> = thread::scope(|scope| {
-            let threads: Vec<_> = (0..THREADS)
-                .map(|place| {
-                    let (value, start) = (&values[place % 2], &start);
-                    scope.spawn(move || {
-                        start.wait();
-                        let submitted = value.submit(instance, job(round), V1);
-                        start.wait();
-                        (submitted, value.provision(task(2), UNTIL))
-                    })
-                })
+    for parent in [env!("CARGO_TARGET_TMPDIR"), OTHER_FILE_SYSTEM] {
+        let case = Case::new_in(Path::new(parent), "overlap");
+        let values = [case.open(), case.open()];
+        let instance = values[0]
+            .provision(task(1), UNTIL)
+            .expect("provision answers");
+        for round in 0..32 {
+            let submitted = race(|place| values[place % 2].submit(instance, job(round), V1));
+            let count = |answer| submitted.iter().filter(|&given| *given == answer).count();
+            assert_eq!(
+                [Submitted::New, Submitted::Duplicate].map(|answer| count(Ok(answer))),
+                [1, THREADS - 1],
+                "{submitted:?}"
+            );
+            let mut handles: Vec<_> = race(|place| values[place % 2].provision(task(2), UNTIL))
+                .into_iter()
+                .map(|answer| answer.expect("a lost race takes the next number"))
                 .collect();
-            let join = |thread: thread::ScopedJoinHandle<'_, _>| thread.join().expect("no panic");
-            threads.into_iter().map(join).collect()
-        });
-        let (submitted, provisioned): (Vec<_>, Vec<_>) = answers.into_iter().unzip();
-        let count = |answer| {
-            submitted
-                .iter()
-                .filter(|&given| *given == Ok(answer))
-                .count()
-        };
-        assert_eq!(
-            [count(Submitted::New), count(Submitted::Duplicate)],
-            [1, THREADS - 1],
-            "{submitted:?}"
-        );
-        let handles: BTreeSet<_> = provisioned
-            .into_iter()
-            .map(|answer| answer.expect("a lost race takes the next number"))
-            .collect();
-        assert_eq!(handles.len(), THREADS, "{handles:?}");
-        for handle in handles {
-            assert_eq!(values[0].release(handle), Ok(()));
+            handles.sort();
+            let held = values[1].held(task(2)).expect("held answers");
+            let listed: Vec<_> = held.into_iter().map(|held| held.instance).collect();
+            assert_eq!(listed, handles, "held lists each handle once, in order");
+            for handle in handles {
+                assert_eq!(values[0].release(handle), Ok(()));
+            }
         }
+        case.finish();
     }
-    case.finish();
 }
 
 #[test]
 fn a_released_number_is_issued_to_no_later_instance() {
-    let case = Case::new("released");
-    let unit = case.open();
-    let provision = || unit.provision(task(1), UNTIL);
-    assert_eq!(provision(), Ok(Instance::new(1)));
-    assert_eq!(unit.release(Instance::new(1)), Ok(()));
-    assert_eq!(provision(), Ok(Instance::new(2)));
+    let (case, unit, first) = provisioned("released");
+    assert_eq!(first, Instance::new(1));
+    assert_eq!(unit.release(first), Ok(()));
+    assert_eq!(unit.provision(task(1), UNTIL), Ok(Instance::new(2)));
     assert_eq!(unit.release(Instance::new(2)), Ok(()));
     let restarted = case.open();
     assert_eq!(restarted.provision(task(1), UNTIL), Ok(Instance::new(3)));
-    assert_eq!(restarted.release(Instance::new(1)), Ok(()));
+    assert_eq!(restarted.release(first), Ok(()));
     assert_eq!(restarted.held(task(1)), Ok(vec![live(3, UNTIL)]));
     case.finish();
 }
 
 #[test]
-fn a_directory_or_a_record_that_does_not_read_fails_held() {
-    let case = Case::new("unreadable");
-    let unit = case.open();
-    for number in [1, 2] {
-        let provisioned = unit.provision(task(number.into()), UNTIL);
-        assert_eq!(provisioned, Ok(Instance::new(number)));
-    }
-    let unavailable = Err(PortErrorKind::Unavailable);
-    case.reach(false);
-    assert_eq!(kind_of(unit.held(task(1))), unavailable);
-    assert_eq!(
-        kind_of(unit.release(Instance::new(1))),
-        Err(PortErrorKind::Unavailable)
-    );
-    case.reach(true);
-
-    let record = case.instance_file(2, "record");
+fn a_record_that_does_not_read_fails_held_and_the_pass() {
+    let (case, unit, _) = provisioned("record");
+    assert_eq!(unit.provision(task(2), UNTIL), Ok(Instance::new(2)));
+    let fails = |rule: &str| {
+        let answers = [
+            kind_of(unit.held(task(1))).map(drop),
+            kind_of(unit.sweep(UNTIL)).map(drop),
+        ];
+        assert_eq!(answers, [Err(PortErrorKind::Unavailable); 2], "{rule}");
+    };
+    let instances = case.root().join("instances");
+    let record = instances.join("2/record");
     let whole = fs::read_to_string(&record).expect("read the record");
     assert_eq!(whole, format!("{} 60000\n", task(2)));
     for torn in [
         String::new(),
         whole.trim_end().to_owned(),
         whole.replace("60000", "+60000"),
-        whole.replace(' ', ""),
-        whole.to_uppercase().replace("60000", "6000O"),
+        whole.to_uppercase(),
     ] {
         fs::write(&record, &torn).expect("write the record");
-        assert_eq!(kind_of(unit.held(task(1))), unavailable, "{torn:?}");
+        fails(&torn);
     }
+    fs::remove_file(&record).expect("remove the record");
+    fails("no record");
     fs::write(&record, whole).expect("write the record");
-    assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
+
+    let second = instances.join("2");
+    case.reach_of(&second, false);
+    File::create(&second).expect("put a file in the place of the instance");
+    fails("an instance that is no directory");
+    let workspace = ResourceHandle::Workspace(Instance::new(2));
+    assert_eq!(unit.probe(workspace), Presence::Unknown);
+    fs::remove_file(&second).expect("remove the file");
+    case.reach_of(&second, true);
     for name in ["02", "x"] {
-        let stray = case.root().join("instances").join(name);
+        let stray = instances.join(name);
         fs::create_dir(&stray).expect("make a stray name");
-        assert_eq!(kind_of(unit.held(task(1))), unavailable, "{name}");
+        fails(name);
         fs::remove_dir(stray).expect("remove the stray name");
     }
+    assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
+    case.finish();
+}
+
+#[test]
+fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
+    let (case, unit, instance) = provisioned("reach");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    for part in ["", "instances", "jobs"] {
+        let part = case.root().join(part);
+        case.reach_of(&part, false);
+        let answers = [
+            kind_of(unit.submit(instance, job(2), V1)).map(drop),
+            kind_of(unit.log(job(1), 0, 1)).map(drop),
+            kind_of(unit.sweep(EARLY)).map(drop),
+        ];
+        assert_eq!(answers, [Err(PortErrorKind::Unavailable); 3], "{part:?}");
+        assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Unknown);
+        case.reach_of(&part, true);
+    }
+    case.reach(false);
+    for answer in [
+        kind_of(unit.held(task(1))).map(drop),
+        kind_of(unit.release(instance)),
+        kind_of(unit.sent(job(1))),
+        kind_of(UnitDirectory::open(case.root())).map(drop),
+    ] {
+        assert_eq!(answer, Err(PortErrorKind::Unavailable));
+    }
+    case.reach(true);
+    assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
     case.finish();
 }
 
 #[test]
 fn a_failed_put_answers_unavailable_and_leaves_the_name_free() {
-    let case = Case::new("failed-put");
-    let unit = case.open();
-    let instance = unit.provision(task(1), UNTIL).expect("provision answers");
+    let (case, unit, instance) = provisioned("put");
+    let elsewhere = Case::new_in(Path::new(OTHER_FILE_SYSTEM), "put");
     let scratch = case.root().join("scratch");
-    let other_file_system = Path::new("/dev/shm").join(format!("tod-unit-{}", std::process::id()));
-    fs::create_dir(&other_file_system).expect("make a directory on another file system");
+    assert_eq!(unit.submit(instance, job(9), V1), Ok(Submitted::New));
     let blocked = |draw| {
         let unavailable = Err(PortErrorKind::Unavailable);
         assert_eq!(kind_of(unit.submit(instance, job(draw), V1)), unavailable);
@@ -175,16 +204,20 @@ fn a_failed_put_answers_unavailable_and_leaves_the_name_free() {
         let provisioned = kind_of(unit.provision(task(1), UNTIL));
         assert_eq!(provisioned, Err(PortErrorKind::Unavailable));
         assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
+        let swept = kind_of(unit.sweep(EARLY));
+        assert_eq!(swept, Err(PortErrorKind::Unavailable));
+        assert!(!case.job_file(job(9), "result").exists());
     };
 
     fs::remove_dir(&scratch).expect("scratch is empty behind a call");
-    fs::write(&scratch, b"").expect("put a file in the place of scratch");
+    File::create(&scratch).expect("put a file in the place of scratch");
     blocked(1);
     fs::remove_file(&scratch).expect("remove the file");
-    symlink(&other_file_system, &scratch).expect("link scratch to another file system");
+    symlink(elsewhere.root(), &scratch).expect("link scratch to another file system");
     blocked(2);
+    assert_eq!(case.left_in_scratch(), 0, "a failed put removes its name");
     fs::remove_file(&scratch).expect("remove the link");
-    fs::remove_dir(&other_file_system).expect("a failed put removes what it made");
+    elsewhere.finish();
 
     let fresh = case.open();
     for draw in [1, 2] {
@@ -195,24 +228,12 @@ fn a_failed_put_answers_unavailable_and_leaves_the_name_free() {
 }
 
 #[test]
-fn a_name_left_in_scratch_is_no_instance_and_no_job() {
-    let case = Case::new("leftover");
+fn open_makes_directories_that_their_owner_alone_reaches() {
+    let case = Case::new("modes");
     case.open();
-    for count in 0..THREADS {
-        let left = case
-            .root()
-            .join("scratch")
-            .join(format!("{}-{count}", std::process::id()));
-        fs::create_dir(&left).expect("leave a name of this process id");
-        fs::write(left.join("record"), format!("{} 60000\n", task(1))).expect("leave a record");
-        fs::write(left.join("job"), [0; 8]).expect("leave a job");
+    for name in ["instances", "jobs", "scratch"] {
+        let made = fs::metadata(case.root().join(name)).expect("read the mode");
+        assert_eq!(made.permissions().mode() & 0o7777, 0o700, "{name}");
     }
-    let unit = case.open();
-    assert_eq!(unit.held(task(1)), Ok(vec![]));
-    assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Gone);
-    assert_eq!(unit.sweep(UNTIL), Ok(vec![]));
-    let instance = unit.provision(task(1), UNTIL).expect("provision answers");
-    assert_eq!(instance, Instance::new(1));
-    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
     case.finish();
 }

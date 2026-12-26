@@ -1,11 +1,12 @@
 use std::fs;
 
 use tod_core::port_error::PortError;
+use tod_core::ports::compute::Compute;
 use tod_core::ports::intake::Arrival;
 use tod_core::records::{CorrelationId, DeliveryKey, EventKind, Timestamp};
 
 use crate::UnitDirectory;
-use crate::store::{RESULT, SENT, names, refused, unavailable};
+use crate::store::{RESULT, SENT, has, mark, refused, unavailable};
 
 const NOT_STARTED: &[u8] = b"not started: no command";
 const TOOL_RESULT: &str = "tool-result";
@@ -13,18 +14,18 @@ const TOOL_RESULT: &str = "tool-result";
 impl UnitDirectory {
     /// Each successful `sweep` returns an arrival for each job that [`sent`](Self::sent) has yet to mark.
     pub fn sweep(&self, now: Timestamp) -> Result<Vec<Arrival>, PortError> {
-        for live in self.store.live()? {
+        for (_, live) in self.live()? {
             if live.until <= now {
-                self.store.end(live.number)?;
+                self.release(live.instance)?;
             }
         }
         let mut arrivals = Vec::new();
-        for job in self.store.jobs()? {
-            let dir = self.store.job(job);
-            if names::<String>(&dir)?.contains(SENT) {
+        for job in self.jobs()? {
+            let dir = self.job(job);
+            if has(&dir, SENT)? {
                 continue;
             }
-            self.store.put_result(job, NOT_STARTED)?;
+            self.put_result(job, NOT_STARTED)?;
             let line =
                 fs::read(dir.join(RESULT)).map_err(|error| unavailable("read a result", &error))?;
             arrivals.push(arrival(job, line));
@@ -33,12 +34,11 @@ impl UnitDirectory {
     }
 
     pub fn sent(&self, job: CorrelationId) -> Result<(), PortError> {
-        if !self.store.jobs()?.contains(&job)
-            || !names::<String>(&self.store.job(job))?.contains(RESULT)
-        {
+        let dir = self.job(job);
+        if !self.jobs()?.contains(&job) || !has(&dir, RESULT)? {
             return Err(refused("the job has no result"));
         }
-        self.store.mark_sent(job)
+        mark(&dir, SENT)
     }
 }
 

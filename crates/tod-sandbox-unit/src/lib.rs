@@ -7,7 +7,7 @@
 //! jobs/<id>/log          the job's output; `log` reads an absent file as empty
 //! jobs/<id>/result       one ASCII line with no line end
 //! jobs/<id>/sent         an empty file: the caller stored the result's arrival
-//! scratch/<pid>-<count>  a directory whose content `rename` or `hard_link` puts in place
+//! scratch/<pid>-<count>  a directory that `rename` puts in place, or whose `result` `hard_link` puts in place
 //! ```
 
 #![forbid(unsafe_code)]
@@ -26,39 +26,27 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{CorrelationId, TaskId, Timestamp};
 
-use store::{LOG, Store, names, refused, unavailable};
+use store::{ENDED, LOG, has, mark, refused, unavailable};
 
 #[derive(Debug)]
 pub struct UnitDirectory {
-    store: Store,
-}
-
-impl UnitDirectory {
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self, PortError> {
-        let store = Store::open(root.into())?;
-        Ok(Self { store })
-    }
+    root: PathBuf,
 }
 
 impl Compute for UnitDirectory {
     fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
-        self.store.put_instance(owner, until).map(Instance::new)
+        self.put_instance(owner, until).map(Instance::new)
     }
 
     fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
-        let live = self.store.live()?.into_iter();
-        Ok(live
-            .filter(|live| live.owner == owner)
-            .map(|live| LiveInstance {
-                instance: Instance::new(live.number),
-                until: live.until,
-            })
-            .collect())
+        let mut live = self.live()?;
+        live.retain(|&(holder, _)| holder == owner);
+        Ok(live.into_iter().map(|(_, held)| held).collect())
     }
 
     fn release(&self, instance: Instance) -> Result<(), PortError> {
-        match self.store.number(instance)? {
-            Some(number) => self.store.end(number),
+        match self.live_number(instance)? {
+            Some(number) => mark(&self.instance(number), ENDED),
             None => Ok(()),
         }
     }
@@ -71,17 +59,16 @@ impl Sandbox for UnitDirectory {
         correlation: CorrelationId,
         command: &[u8],
     ) -> Result<Submitted, PortError> {
-        if self.store.jobs()?.contains(&correlation) {
+        // An id accepted before `sandbox` ended stands in `jobs` once `live_number` reads the end.
+        let live = self.live_number(sandbox)?;
+        if self.jobs()?.contains(&correlation) {
             return Ok(Submitted::Duplicate);
         }
-        let number = self
-            .store
-            .live_number(sandbox)?
-            .ok_or_else(|| refused("the instance is not live"))?;
+        let number = live.ok_or_else(|| refused("the instance is not live"))?;
         if command.first() != Some(&COMMAND_V1) {
             return Err(refused("the command is not of version 1"));
         }
-        let landed = self.store.put_job(correlation, number, command)?;
+        let landed = self.put_job(correlation, number, command)?;
         Ok(if landed {
             Submitted::New
         } else {
@@ -90,27 +77,29 @@ impl Sandbox for UnitDirectory {
     }
 
     fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
-        if !self.store.holds(job)? {
+        if !self.holds(job)? {
             return Err(refused("the sandbox holds no such job"));
         }
-        let dir = self.store.job(job);
-        let read = || -> io::Result<Option<Vec<u8>>> {
+        let dir = self.job(job);
+        let read = || -> io::Result<(u64, Vec<u8>)> {
             let mut log = File::open(dir.join(LOG))?;
-            if from > log.metadata()?.len() {
-                return Ok(None);
-            }
-            log.seek(SeekFrom::Start(from))?;
+            let end = log.metadata()?.len();
             let mut bytes = Vec::new();
-            log.take(u64::try_from(max).unwrap_or(u64::MAX))
-                .read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
+            if from < end {
+                log.seek(SeekFrom::Start(from))?;
+                log.take(u64::try_from(max).unwrap_or(u64::MAX))
+                    .read_to_end(&mut bytes)?;
+            }
+            Ok((end, bytes))
         };
-        let bytes = if names::<String>(&dir)?.contains(LOG) {
+        let (end, bytes) = if has(&dir, LOG)? {
             read().map_err(|error| unavailable("read a log", &error))?
         } else {
-            (from == 0).then(Vec::new)
+            (0, Vec::new())
         };
-        let bytes = bytes.ok_or_else(|| refused("the offset is past the log's end"))?;
+        if from > end {
+            return Err(refused("the offset is past the log's end"));
+        }
         let next = from + u64::try_from(bytes.len()).expect("a log's length fits in u64");
         Ok(JobLog { bytes, next })
     }
@@ -133,13 +122,15 @@ impl Sandbox for UnitDirectory {
     )]
     fn probe(&self, handle: ResourceHandle) -> Presence {
         let live = match handle {
-            ResourceHandle::Job(id) => self.store.holds(id),
+            ResourceHandle::Job(id) => self.holds(id),
             ResourceHandle::Workspace(instance) | ResourceHandle::Cache(instance) => {
-                self.store.live_number(instance).map(|live| live.is_some())
+                self.live_number(instance).map(|number| number.is_some())
             }
         };
-        live.map_or(Presence::Unknown, |live| {
-            if live { Presence::Live } else { Presence::Gone }
-        })
+        match live {
+            Ok(true) => Presence::Live,
+            Ok(false) => Presence::Gone,
+            Err(_) => Presence::Unknown,
+        }
     }
 }

@@ -3,23 +3,33 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::compute::{Compute, Instance};
 use tod_core::records::{CorrelationId, TaskId, Timestamp};
 use tod_sandbox_unit::UnitDirectory;
 
+pub const EARLY: Timestamp = Timestamp::from_millis(0);
 pub const UNTIL: Timestamp = Timestamp::from_millis(60_000);
+pub const V1: &[u8] = b"\x01build 7";
+const LETTERS: u128 = 0xabcdef << 40;
 
 pub fn task(draw: u128) -> TaskId {
-    TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+    TaskId::mint(Timestamp::from_millis(5), LETTERS | draw).expect("a time inside the id range")
 }
 
 pub fn job(draw: u128) -> CorrelationId {
-    let letters = 0xabcdef << 40;
-    CorrelationId::mint(Timestamp::from_millis(7), letters | draw)
+    CorrelationId::mint(Timestamp::from_millis(7), LETTERS | draw)
         .expect("a time inside the id range")
 }
 
 pub fn kind_of<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
     answer.map_err(|error| error.kind())
+}
+
+pub fn provisioned(name: &str) -> (Case, UnitDirectory, Instance) {
+    let case = Case::new(name);
+    let unit = case.open();
+    let instance = unit.provision(task(1), UNTIL).expect("provision answers");
+    (case, unit, instance)
 }
 
 pub struct Case {
@@ -28,7 +38,10 @@ pub struct Case {
 
 impl Case {
     pub fn new(name: &str) -> Self {
-        let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        Self::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), name)
+    }
+
+    pub fn new_in(parent: &Path, name: &str) -> Self {
         let dir = (0..16)
             .map(|count| parent.join(format!("unit-{name}-{}-{count}", std::process::id())))
             .find(|dir| match fs::create_dir(dir) {
@@ -51,14 +64,17 @@ impl Case {
     }
 
     pub fn reach(&self, reached: bool) {
-        let [root, away] = [self.root(), self.dir.join("away")];
-        let (from, to) = if reached { (away, root) } else { (root, away) };
-        fs::rename(from, to).expect("move the directory");
+        self.reach_of(&self.root(), reached);
     }
 
-    pub fn instance_file(&self, number: u64, name: &str) -> PathBuf {
-        let instances = self.root().join("instances");
-        instances.join(number.to_string()).join(name)
+    pub fn reach_of(&self, path: &Path, reached: bool) {
+        let away = self.dir.join("away");
+        let (from, to) = if reached {
+            (away.as_path(), path)
+        } else {
+            (path, away.as_path())
+        };
+        fs::rename(from, to).expect("move the directory");
     }
 
     pub fn job_file(&self, id: CorrelationId, name: &str) -> PathBuf {
