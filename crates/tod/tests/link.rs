@@ -177,6 +177,22 @@ fn a_body_at_the_bound_is_framed_and_one_byte_more_reads_413_on_its_head_alone()
 }
 
 #[test]
+fn a_client_that_left_loses_its_answer_and_the_next_two_each_read_their_own() {
+    within(|| {
+        let mut listening = Listening::new();
+        let address = ("127.0.0.1", listening.port);
+        let mut left = TcpStream::connect(address).expect("a connection");
+        let request = [post(5).as_bytes(), b"first"].concat();
+        left.write_all(&request).expect("the request");
+        listening.call(b"first");
+        drop(left);
+        write_answer(&mut listening.answers, b"one").expect("the answer frame");
+        listening.served(b"second", b"two");
+        listening.served(b"third", b"three");
+    });
+}
+
+#[test]
 fn a_stated_length_past_32_bits_and_the_greatest_one_read_413_with_no_frame() {
     within(|| {
         let mut listening = Listening::new();
