@@ -580,8 +580,8 @@ mod tests {
         let sink = data.join(SINK);
         let found = fs::metadata(&sink).expect("the sink");
         let lease = stores::lock(&data).expect("the root's lease");
-        let (uid, clock) = (found.uid(), load::host_clock());
-        let judged = judge_with(&data, uid, &clock, lease, HostFns::system(), |given| {
+        let (uid, clock, fns) = (found.uid(), load::host_clock(), HostFns::system());
+        let judged = judge_with(&data, uid, &clock, lease, fns, stores::open_on, |given| {
             let found = fs::metadata(given).map_err(OpenError::Io)?;
             let mut matching = 0;
             for entry in fs::read_dir("/proc/self/fd").expect("the descriptor table") {
