@@ -431,3 +431,302 @@ fn a_call_with_a_part_outside_utf_8_sends_nothing_and_spends_its_id() {
     }
     assert_eq!(client.sent(), []);
 }
+
+#[test]
+fn an_error_object_out_of_its_form_or_with_a_longer_code_reads_server() {
+    let object = r#"{"Code":"ThrottlingException","Message":"m"}"#;
+    let failed = |error: &str| {
+        let exchange = Exchange {
+            ending: Ending::Exited(254),
+            output: Vec::new(),
+            error: error.as_bytes().to_vec(),
+        };
+        forwarded(exchange).expect_err(error).fault()
+    };
+    assert_eq!(failed(object), ModelFault::Throttled, "the control");
+    for error in [
+        object.replace("Exception", "ExceptionV2"),
+        object.replace("Throttling", " Throttling"),
+        object.replace("Exception", "Exception\\n"),
+        object.replace("Code", "code").replace("Message", "message"),
+        object.replace(r#""m""#, "7"),
+        format!("a line ahead\n{object}"),
+    ] {
+        assert_eq!(failed(&error), ModelFault::Server, "{error}");
+    }
+}
+
+#[test]
+fn an_id_stays_spent_behind_a_fault_of_each_class() {
+    let coded = |code: &str| format!(r#"{{"Code":"{code}","Message":"m"}}"#).into_bytes();
+    for (ending, error, fault) in [
+        (Ending::Killed, Vec::new(), ModelFault::Unknown),
+        (Ending::Exited(254), Vec::new(), ModelFault::Server),
+        (
+            Ending::Exited(254),
+            coded("ThrottlingException"),
+            ModelFault::Throttled,
+        ),
+        (
+            Ending::Exited(254),
+            coded("ServiceUnavailableException"),
+            ModelFault::Overloaded,
+        ),
+        (Ending::Exited(253), Vec::new(), ModelFault::Unauthorized),
+        (Ending::NotStarted, Vec::new(), ModelFault::Invalid),
+    ] {
+        let client = Scripted::new();
+        let adapter = adapter(&client, &REGIONS);
+        client.ends(Exchange {
+            ending,
+            output: Vec::new(),
+            error,
+        });
+        let shown = format!("{ending:?}, {fault:?}");
+        let first = forward(&adapter, 1, NEEDED.as_bytes()).expect_err(&shown);
+        let second = called(&adapter, 2, b"data", &[]).expect_err(&shown);
+        assert_eq!((first.fault(), second.fault()), (fault, fault), "{shown}");
+        client.ends(answered(ANSWER));
+        for draw in [1, 2] {
+            for repeat in [
+                forward(&adapter, draw, NEEDED.as_bytes()),
+                called(&adapter, draw, b"data", &[]),
+            ] {
+                let error = repeat.expect_err(&shown);
+                assert_eq!(
+                    (error.fault(), error.detail()),
+                    (ModelFault::Invalid, "the correlation id is spent"),
+                    "{shown}"
+                );
+            }
+        }
+        assert_eq!(client.sent().len(), 2, "{shown}");
+        assert!(forward(&adapter, 3, NEEDED.as_bytes()).is_ok(), "{shown}");
+    }
+}
+
+#[test]
+fn an_id_is_spent_while_the_exchange_of_its_call_runs() {
+    use std::sync::{Arc, Mutex};
+    let client = Scripted::new();
+    let adapter = Arc::new(adapter(&client, &REGIONS));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (inner, kept) = (Arc::downgrade(&adapter), seen.clone());
+    client.during_next(Box::new(move || {
+        let adapter = inner.upgrade().expect("the adapter stands");
+        let repeats = [
+            called(&adapter, 1, b"data", &[]),
+            forward(&adapter, 1, NEEDED.as_bytes()),
+        ];
+        let faults = repeats.map(|repeat| repeat.err().map(|error| error.fault()));
+        *kept.lock().unwrap() = faults.to_vec();
+    }));
+    assert!(called(&adapter, 1, b"data", &[]).is_ok());
+    assert_eq!(*seen.lock().unwrap(), [Some(ModelFault::Invalid); 2]);
+    assert_eq!(client.sent().len(), 1);
+}
+
+#[test]
+fn each_count_stays_as_given_where_the_cost_is_held_and_no_sum_or_price_wraps() {
+    let quote = 15_000 * (NEEDED.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
+    let below = forwarded(answer(
+        "end_turn",
+        "",
+        r#""input_tokens":1,"output_tokens":1"#,
+    ));
+    let below = below.expect("an answer").cost.billionths();
+    assert_eq!(below, 90_000, "the control costs less than its quote");
+    for (input, read, written, output, summed) in [
+        (1_000, 2_000, 3_000, 4_000, 6_000),
+        (u64::MAX, 1, 0, 1, u64::MAX),
+        (u64::MAX, 0, 1, 1, u64::MAX),
+        (1 << 61, 0, 0, 1, 1 << 61),
+        (1, 0, 0, 1 << 61, 1),
+        (u64::MAX / 15_000, 0, 0, 1, u64::MAX / 15_000),
+    ] {
+        let counts = format!(
+            r#""input_tokens":{input},"cache_read_input_tokens":{read},"cache_creation_input_tokens":{written},"output_tokens":{output}"#
+        );
+        let got = forwarded(answer("end_turn", "", &counts)).expect(&counts);
+        let usage = Usage {
+            input: summed,
+            cached: read,
+            output,
+        };
+        assert_eq!(
+            (got.usage, got.cost.billionths()),
+            (usage, quote),
+            "{counts}"
+        );
+    }
+}
+
+#[test]
+fn a_count_or_a_stop_word_written_another_way_is_no_answer() {
+    let counts = r#""input_tokens":1,"output_tokens":1"#;
+    assert!(
+        forwarded(answer("end_turn", "", counts)).is_ok(),
+        "the control"
+    );
+    for (stop, counts) in [
+        ("End_Turn", counts),
+        (" end_turn", counts),
+        ("end_turn ", counts),
+        ("end_turn", r#""input_tokens":"1","output_tokens":1"#),
+        ("end_turn", r#""input_tokens":1,"output_tokens":"1""#),
+        ("end_turn", r#""input_tokens":true,"output_tokens":1"#),
+    ] {
+        let error = forwarded(answer(stop, "", counts)).expect_err(counts);
+        assert_eq!(error.fault(), ModelFault::Unknown, "{stop:?} {counts}");
+    }
+}
+
+#[test]
+fn a_call_with_no_region_sends_nothing_and_spends_its_id() {
+    let client = Scripted::new();
+    let unplaced = adapter(&client, &[]);
+    for detail in ["no region is given", "the correlation id is spent"] {
+        let error = called(&unplaced, 1, b"data", &[]).expect_err(detail);
+        assert_eq!(
+            (error.fault(), error.detail()),
+            (ModelFault::Invalid, detail)
+        );
+    }
+    assert_eq!(client.sent(), []);
+    let placed = adapter(&client, &REGIONS);
+    assert!(called(&placed, 1, b"data", &[]).is_ok(), "the control");
+    assert_eq!(client.sent().len(), 1);
+}
+
+fn refused_bodies(bodies: impl IntoIterator<Item = String>) {
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    for (draw, body) in (1..).zip(bodies) {
+        for (body, detail) in [
+            (body.as_str(), "the body is outside the form"),
+            (NEEDED, "the correlation id is spent"),
+        ] {
+            let error = forward(&adapter, draw, body.as_bytes()).expect_err(body);
+            let read = (error.fault(), error.detail());
+            assert_eq!(read, (ModelFault::Invalid, detail), "{body:?}");
+        }
+        assert_eq!(client.sent(), [], "{body:?}");
+    }
+    assert!(forward(&adapter, 0, NEEDED.as_bytes()).is_ok());
+    assert_eq!(client.sent().len(), 1, "the control is sent");
+}
+
+fn with_block(block: &str) -> String {
+    NEEDED.replace(r#""hi""#, &format!("[{block}]"))
+}
+
+#[test]
+fn a_further_block_kind_source_and_tool_type_outside_the_table_is_refused() {
+    let blocks = [
+        r#"{"type":"server_tool_use","id":"u","name":"n","input":{}}"#,
+        r#"{"type":"web_search_tool_result","tool_use_id":"u","content":[]}"#,
+        r#"{"type":"search_result","source":"s","title":"t","content":[]}"#,
+        r#"{"type":"container_upload","file_id":"f"}"#,
+        r#"{"type":"image","source":{"type":"file","file_id":"f"}}"#,
+        r#"{"type":"document","source":{"type":"url","url":"https://example.invalid/a"}}"#,
+        r#"{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":""}}"#,
+        r#"{"type":"document","source":{"type":"text","media_type":"text/plain","data":"d"}}"#,
+        r#"{"type":"Text","text":"t"}"#,
+        r#"{"type":"text ","text":"t"}"#,
+    ];
+    let kinds = [
+        "text_editor_20250124",
+        "computer_20250124",
+        "web_search_20250305",
+        "code_execution_20250522",
+        "Custom",
+        "custom ",
+    ];
+    let entry = |kind: &&str| {
+        let open = NEEDED.strip_suffix('}').expect("an object");
+        format!(r#"{open},"tools":[{{"name":"n","input_schema":{{}},"type":"{kind}"}}]}}"#)
+    };
+    let custom = entry(&"custom");
+    let text = with_block(r#"{"type":"text","text":"t"}"#);
+    let client = Scripted::new();
+    for (draw, body) in (1..).zip([&custom, &text]) {
+        assert!(forward(&adapter(&client, &REGIONS), draw, body.as_bytes()).is_ok());
+    }
+    assert_eq!(client.sent().len(), 2, "the two controls are sent");
+    let blocks = blocks.iter().map(|block| with_block(block));
+    refused_bodies(blocks.chain(kinds.iter().map(entry)));
+}
+
+#[test]
+fn a_free_part_of_any_shape_is_sent_as_received() {
+    let form = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,
+ "system":[{"type":"text","text":@,"cache_control":@,"citations":@}],
+ "messages":[{"role":@,"content":[
+  {"type":"tool_use","id":@,"name":@,"input":@,"cache_control":@},
+  {"type":"tool_result","tool_use_id":@,"is_error":@,"cache_control":@},
+  {"type":"thinking","thinking":@,"signature":@},
+  {"type":"redacted_thinking","data":@}]}],
+ "tools":[{"name":@,"input_schema":@,"description":@,"cache_control":@}],
+ "tool_choice":@,"stop_sequences":@,"temperature":@,"top_p":@,"top_k":@,"thinking":@}"#;
+    let client = Scripted::new();
+    let shapes = [
+        r#"{"a":1,"a":2}"#,
+        r#"[{"type":"image","type":"image"}]"#,
+        r#""t""#,
+        "-0.5e1",
+        "true",
+        "null",
+    ];
+    for (draw, shape) in (1..).zip(shapes) {
+        let body = form.replace('@', shape);
+        assert!(forward(&adapter(&client, &REGIONS), draw, body.as_bytes()).is_ok());
+        let last = client.sent().pop().expect("an exchange");
+        assert_eq!(last.body, body.as_bytes(), "{shape}");
+    }
+    assert_eq!(client.sent().len(), shapes.len());
+}
+
+#[test]
+fn a_byte_that_is_no_json_white_space_around_the_object_is_refused() {
+    let client = Scripted::new();
+    let spaced = format!(" \t\r\n{NEEDED} \t\r\n");
+    assert!(forward(&adapter(&client, &REGIONS), 1, spaced.as_bytes()).is_ok());
+    assert_eq!(client.sent()[0].body, spaced.as_bytes(), "the control");
+    let around = [
+        "\u{b}", "\u{c}", "\0", "\u{85}", "\u{a0}", "\u{2028}", "\u{3000}", "\u{feff}", "//", "#",
+    ];
+    let bodies = around.iter().flat_map(|byte| {
+        [
+            format!("{byte}{NEEDED}"),
+            format!("{NEEDED}{byte}"),
+            format!(" {byte} {NEEDED}"),
+            format!("{NEEDED} {byte} "),
+        ]
+    });
+    refused_bodies(bodies);
+}
+
+#[test]
+fn a_limit_or_a_version_written_another_way_is_refused() {
+    let limits = [
+        "016", "00", "+16", "-0", "16.0", "1.6e1", "16e0", "16E0", "0x10", "[16]", "null", "true",
+    ];
+    let limits = limits
+        .iter()
+        .map(|limit| NEEDED.replace(r#""max_tokens":16"#, &format!(r#""max_tokens":{limit}"#)));
+    let versions = [
+        r#""BEDROCK-2023-05-31""#,
+        r#""Bedrock-2023-05-31""#,
+        r#"" bedrock-2023-05-31""#,
+        r#""bedrock-2023-05-31 ""#,
+        r#""bedrock-2023-05-31\u0000""#,
+        r#""bedrock-2023-05""#,
+        r#""""#,
+        r#"["bedrock-2023-05-31"]"#,
+        "20230531",
+    ];
+    let versions = versions
+        .iter()
+        .map(|version| NEEDED.replace(r#""bedrock-2023-05-31""#, version));
+    refused_bodies(limits.chain(versions));
+}
