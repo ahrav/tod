@@ -37,10 +37,13 @@ impl Kernel {
         body: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (outcome, _) = self.charged_provider_call(lease, run, policy, body, Some(limit));
+        let (outcome, _) =
+            self.charged_provider_call(lease, run, policy, body, Some(limit), &mut 0);
         outcome.map(|(outcome, _)| outcome)
     }
 
+    /// The caller guarantees that each position of `run` below `next` holds a `TraceLabel::Request` entry.
+    /// `charged_provider_call` preserves this invariant whenever it advances `next`.
     pub(crate) fn charged_provider_call(
         &self,
         lease: &Lease,
@@ -48,9 +51,11 @@ impl Kernel {
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
+        next: &mut u64,
     ) -> (Result<Classed, KernelError>, Cost) {
         let mut charged = NOTHING;
-        let outcome = self.provider_turn(lease, run, policy, body, limit, &mut charged);
+        let told = (&mut charged, next);
+        let outcome = self.provider_turn(lease, run, policy, body, limit, told);
         (outcome, charged)
     }
 
@@ -61,10 +66,11 @@ impl Kernel {
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-        charged: &mut Cost,
+        (charged, next): (&mut Cost, &mut u64),
     ) -> Result<Classed, KernelError> {
         let (task, mut admission, _) = self.begun(lease, run)?;
-        let position = self.request_position(&task, run)?;
+        let position = self.request_position(&task, run, *next)?;
+        *next = position;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
         if limit.is_none_or(|limit| hold > limit) {
@@ -90,6 +96,7 @@ impl Kernel {
             hold,
         };
         let sent = turn.record_body(&mut admission, body).map(|()| {
+            *next = position.saturating_add(1);
             let request = ProviderRequest {
                 body,
                 model: &policy.model,
@@ -104,12 +111,16 @@ impl Kernel {
         Ok((turn.close(sent, &admission, charged)?, class))
     }
 
-    fn request_position(&self, task: &Task, run: RunId) -> Result<u64, KernelError> {
+    fn request_position(
+        &self,
+        task: &Task,
+        run: RunId,
+        mut position: u64,
+    ) -> Result<u64, KernelError> {
         let stands = |label, position| {
             self.run_entry(run_entry_id(run, label, position), task, run, label)
                 .map(|entry| entry.is_some())
         };
-        let mut position = 0;
         while stands(TraceLabel::Request, position)? {
             position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }

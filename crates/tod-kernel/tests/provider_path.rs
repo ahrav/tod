@@ -1,0 +1,270 @@
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use support::{Hooked, Rig, START, arrival, locked, wait_on};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
+use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
+use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
+use tod_core::records::{
+    Budget, CompartmentId, ContentHash, Cost, InstructionVersion, Key, ModelVersion, PayloadRef,
+    RunId, TaskId, WaitState,
+};
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::trace::{Manifest, TraceLabel, run_entry_id};
+use tod_core::verbs::{Lease, ModelOutcome, ProviderPolicy};
+use tod_kernel::{PassKind, RunLimits, Worker};
+
+const ROOMY: u64 = 1 << 50;
+const READS: usize = 13;
+
+struct Asks(std::vec::IntoIter<RunRequest>);
+
+impl ScriptedPeer for Asks {
+    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+        self.0.next().map_or(PeerMove::Hang, PeerMove::Ask)
+    }
+}
+
+struct Blobs {
+    inner: Arc<dyn BlobStore>,
+    refused: Mutex<Option<ContentHash>>,
+}
+
+impl BlobStore for Blobs {
+    fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        let hash = ContentHash::of(bytes);
+        match locked(&self.refused).take_if(|chosen| *chosen == hash) {
+            Some(_) => Err(PortError::new(PortErrorKind::Refused, "an armed refusal")),
+            None => self.inner.put(home, bytes),
+        }
+    }
+
+    fn get(&self, home: CompartmentId, hash: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(home, hash)
+    }
+}
+
+struct Relay {
+    rig: Rig,
+    store: Arc<Hooked>,
+    blobs: Arc<Blobs>,
+    runner: Arc<InMemoryRunner>,
+    worker: Worker,
+    task: TaskId,
+}
+
+fn policy() -> ProviderPolicy {
+    let model = ModelVersion::new("model-1").unwrap();
+    ProviderPolicy::new(model, InstructionVersion::new("rules-1").unwrap(), 64)
+}
+
+fn body(call: usize) -> Vec<u8> {
+    format!("the provider body of call {call}").into_bytes()
+}
+
+fn asks(call: usize) -> RunRequest {
+    RunRequest::ProviderCall(body(call))
+}
+
+impl Relay {
+    fn new(requests: Vec<RunRequest>) -> Self {
+        let rig = Rig::new();
+        let Record::Scope(mut scope) = rig.row(&Key::Scope(rig.scope)).into_record() else {
+            panic!("a scope row")
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+        rig.put(Record::Scope(scope));
+        let event = rig.take_in(arrival("goal"));
+        let task = rig.kernel.bind(event).unwrap().unwrap();
+        let store = Hooked::over(rig.worker_store());
+        let host = rig.ports.worker();
+        host.clock().set(rig.at());
+        let mut ports = host.ports();
+        let blobs = Arc::new(Blobs {
+            inner: ports.blob_store.clone(),
+            refused: Mutex::new(None),
+        });
+        ports.record_store = store.clone();
+        ports.blob_store = blobs.clone();
+        let runner = Arc::new(InMemoryRunner::default());
+        runner.on_submit(Box::new(move |_| {
+            Box::new(Asks(requests.clone().into_iter()))
+        }));
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(4).unwrap());
+        let worker = Worker::new(ports, runner.clone(), vec![], limits)
+            .unwrap()
+            .with_provider(policy(), Cost::from_billionths(0));
+        let mut relay = Self {
+            rig,
+            store,
+            blobs,
+            runner,
+            worker,
+            task,
+        };
+        assert_eq!(relay.did(), PassKind::Claimed);
+        relay
+    }
+
+    fn started(requests: Vec<RunRequest>) -> Self {
+        let mut relay = Self::new(requests);
+        assert_eq!(relay.did(), PassKind::Started);
+        relay
+    }
+
+    fn did(&mut self) -> PassKind {
+        self.worker.pass().did
+    }
+
+    #[track_caller]
+    fn relayed(&mut self) -> (usize, RunReply) {
+        let from = self.store.gets().len();
+        let did = self.did();
+        assert!(matches!(did, PassKind::Relayed(_)), "{did:?}");
+        let log = self.runner.log(self.runner.runs()[0]);
+        let Some(RunEvent::Answered(_, reply)) = log.last() else {
+            panic!("{log:?}")
+        };
+        (self.store.gets().len() - from, reply.clone())
+    }
+
+    #[track_caller]
+    fn answered(&mut self, reads: usize) {
+        let (read, reply) = self.relayed();
+        assert!(matches!(reply, RunReply::Model(_)), "{reply:?}");
+        assert_eq!(read, reads, "the rows that the answered call reads by key");
+    }
+
+    fn run(&self) -> RunId {
+        let entries = self.rig.trace_entries();
+        let begun = |label: TraceLabel| entries.iter().find(|entry| entry.kind == label.kind());
+        begun(TraceLabel::Checkpoint).expect("a begun run").run
+    }
+
+    fn requests(&self) -> Vec<ContentHash> {
+        let blobs = self.rig.ports.ports().blob_store;
+        let entry = |position| {
+            let id = run_entry_id(self.run(), TraceLabel::Request, position);
+            let row = self.rig.observer().get(&Key::TraceEntry(id)).unwrap()?;
+            let Record::TraceEntry(entry) = row.into_record() else {
+                panic!("a trace entry")
+            };
+            let PayloadRef::Stored(hash) = entry.payload_ref else {
+                panic!("a stored manifest")
+            };
+            let bytes = blobs.get(entry.compartment, &hash).unwrap().unwrap();
+            Some(Manifest::from_blob(&bytes, &hash).unwrap().prompt_hash())
+        };
+        (0..).map_while(entry).collect()
+    }
+
+    #[track_caller]
+    fn holds(&self, bodies: &[Vec<u8>]) {
+        let want: Vec<_> = bodies.iter().map(|body| ContentHash::of(body)).collect();
+        assert_eq!(self.requests(), want, "the run's requests in their order");
+        let requests = self.rig.trace_entries().into_iter();
+        let stored = requests.filter(|entry| entry.kind == TraceLabel::Request.kind());
+        assert_eq!(stored.count(), want.len(), "no request stands past a gap");
+    }
+}
+
+#[test]
+fn a_late_provider_call_of_a_run_reads_as_many_rows_as_its_first() {
+    let calls = 48;
+    let mut relay = Relay::started((0..calls).map(asks).collect());
+    for _ in 0..calls {
+        relay.answered(READS);
+    }
+    relay.holds(&(0..calls).map(body).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_request_of_another_handle_between_two_calls_is_passed_over() {
+    let mut relay = Relay::started((0..4).map(asks).collect());
+    relay.answered(READS);
+    relay.answered(READS);
+    let other = relay.rig.other_worker();
+    let row = relay.rig.task(relay.task).0;
+    let lease = Lease::new(row.id, row.fencing_token, row.lease_expires_at.unwrap());
+    let limit = Cost::from_billionths(u64::MAX);
+    for call in [10, 11] {
+        let outcome = other.provider_call(&lease, relay.run(), &policy(), &body(call), limit);
+        assert!(
+            matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+            "{outcome:?}"
+        );
+    }
+    relay.answered(READS + 2);
+    relay.answered(READS);
+    relay.holds(&[0, 1, 10, 11, 2, 3].map(body));
+}
+
+#[test]
+fn a_run_that_is_offered_again_keeps_its_walk() {
+    for call in [FailedCall::SubmitDropped, FailedCall::SubmitApplied] {
+        let mut relay = Relay::new((0..3).map(asks).collect());
+        relay.runner.fail_next(call, PortErrorKind::OutcomeUnknown);
+        assert_eq!(relay.did(), PassKind::Quiet, "{call:?}");
+        assert_eq!(relay.did(), PassKind::Started, "{call:?}");
+        for _ in 0..3 {
+            relay.answered(READS);
+        }
+        relay.holds(&[0, 1, 2].map(body));
+    }
+}
+
+#[test]
+fn a_call_behind_a_fault_takes_the_next_position() {
+    let mut relay = Relay::started((0..3).map(asks).collect());
+    relay.answered(READS);
+    let model = relay.rig.ports.model_access();
+    model.fail_next(ModelError::new(ModelFault::Overloaded, "an armed fault"));
+    let back_off = RunRefusal::Recover(ModelRecovery::BackOff);
+    assert_eq!(relay.relayed(), (READS, RunReply::Refused(back_off)));
+    relay.answered(READS);
+    relay.holds(&[0, 1, 2].map(body));
+}
+
+#[test]
+fn a_call_behind_a_refusal_takes_the_position_that_stayed_free() {
+    let wait = wait_on(Rig::new().correlation(), START + 600_000);
+    let id = wait.correlation_id;
+    let requests = vec![asks(0), RunRequest::RegisterWait(wait), asks(1), asks(2)];
+    let mut relay = Relay::started(requests);
+    relay.answered(READS);
+    assert_eq!(relay.relayed().1, RunReply::Wait(WaitState::Open));
+    let quiet = RunReply::Refused(RunRefusal::Quiet);
+    assert_eq!(relay.relayed().1, quiet, "the quote passes the wait budget");
+    let mut row = relay.rig.wait(id);
+    row.state = WaitState::Cancelled;
+    relay.rig.put(Record::Wait(row));
+    relay.answered(READS + 1);
+    relay.holds(&[0, 2].map(body));
+}
+
+#[test]
+fn a_call_behind_an_unstored_body_takes_the_position_that_stayed_free() {
+    let mut relay = Relay::started((0..3).map(asks).collect());
+    relay.answered(READS);
+    *locked(&relay.blobs.refused) = Some(ContentHash::of(&body(1)));
+    let refused = RunReply::Refused(RunRefusal::Invalid);
+    assert_eq!(relay.relayed().1, refused);
+    relay.answered(READS);
+    relay.holds(&[0, 2].map(body));
+}
+
+#[test]
+fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
+    let mut relay = Relay::started((0..3).map(asks).collect());
+    relay.answered(READS);
+    relay.store.lose_commit_reply_after(1);
+    let refused = RunReply::Refused(RunRefusal::Invalid);
+    assert_eq!(relay.relayed().1, refused);
+    let sent = relay.rig.ports.model_access().forwards().len();
+    assert_eq!(sent, 1, "the request whose commit lost its reply is unsent");
+    relay.answered(READS + 1);
+    relay.holds(&[0, 1, 2].map(body));
+}

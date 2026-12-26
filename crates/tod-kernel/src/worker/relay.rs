@@ -58,6 +58,7 @@ pub(super) struct Rule {
     index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
     budgeted: bool,
+    next_request: u64,
 }
 
 /// A wait of the run's set. `settled` turns true once a load found it settled or stored with another task, so
@@ -84,6 +85,7 @@ impl Rule {
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
             budgeted: false,
+            next_request: 0,
         }
     }
 
@@ -360,15 +362,18 @@ fn provider(
     else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
-    let mut class = None;
+    let (mut class, mut next) = (None, rule.next_request);
     let outcome = rule.call(kernel, lease.task, *wait_budget, |run, limit| {
-        let (classed, charge) = kernel.charged_provider_call(lease, run, policy, body, limit);
+        let (classed, charge) =
+            kernel.charged_provider_call(lease, run, policy, body, limit, &mut next);
         let outcome = classed.map(|(outcome, fault)| {
             class = fault;
             outcome
         });
         (outcome, charge)
-    })?;
+    });
+    rule.next_request = next;
+    let outcome = outcome?;
     let Some(class) = class else {
         return handed(outcome, then);
     };
