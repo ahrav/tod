@@ -17,7 +17,7 @@ use tod_runner_child::Launch;
 use crate::PART;
 use crate::agent::{self, Act, Report};
 use crate::peer::identity::Identity;
-use crate::peer::{self, GRACE, Part, guarded};
+use crate::peer::{self, GRACE, Part};
 use crate::peer_loop::{NO_FIFO, QUIET, Sessions, VARIABLE};
 use crate::world::{Wired, World};
 
@@ -262,35 +262,34 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
 
 #[test]
 fn the_programs_shell_starts_with_three_streams_and_no_descriptor_of_the_session_beside_them() {
-    guarded("the session", || {
-        let held = tod::descriptors::inherited().expect("the descriptor table");
-        let listed = |sessions: &Sessions, task: TaskId| {
-            let mut settings = sessions.settings.clone();
-            let line = format!("/bin/ls -l /proc/$$/fd >table; {}", settings.program[2]);
-            settings.program[2] = line;
-            let words = tod::session::launch(&settings, task, b"p").expect("a launch");
-            let launch = Launch::new(env!("CARGO_BIN_EXE_tod")).env(VARIABLE, "1");
-            words.into_iter().fold(launch, Launch::arg)
+    let held = tod::descriptors::inherited().expect("the descriptor table");
+    let listed = |sessions: &Sessions, task: TaskId| {
+        let mut settings = sessions.settings.clone();
+        let line = format!("/bin/ls -l /proc/$$/fd >table; {}", settings.program[2]);
+        settings.program[2] = line;
+        let words = tod::session::launch(&settings, task, b"p").expect("a launch");
+        let launch = Launch::new(env!("CARGO_BIN_EXE_tod")).env(VARIABLE, "1");
+        words.into_iter().fold(launch, Launch::arg)
+    };
+    let mut case = Case::new("wired-table", listed);
+    assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
+    let table = place(&case.sessions, case.task).join("table");
+    let table = std::fs::read_to_string(table).expect("the shell's descriptor table");
+    let mut streams = Vec::new();
+    for (entry, target) in table.lines().filter_map(|line| line.split_once(" -> ")) {
+        let number = entry.rsplit(' ').next().expect("a descriptor's name");
+        let number: u32 = number.parse().expect("a descriptor's number");
+        let own = std::fs::read_link(format!("/proc/self/fd/{number}"));
+        let expected = match number {
+            0 | 1 => target.starts_with("pipe:"),
+            2 => target == "/dev/null",
+            _ => held.contains(&number) && own.is_ok_and(|own| own == Path::new(target)),
         };
-        let mut case = Case::new("wired-table", listed);
-        assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
-        let table = place(&case.sessions, case.task).join("table");
-        let table = std::fs::read_to_string(table).expect("the shell's descriptor table");
-        let mut streams = Vec::new();
-        for (entry, target) in table.lines().filter_map(|line| line.split_once(" -> ")) {
-            let number = entry.rsplit(' ').next().expect("a descriptor's name");
-            let number: u32 = number.parse().expect("a descriptor's number");
-            let own = std::fs::read_link(format!("/proc/self/fd/{number}"));
-            let expected = match number {
-                0 | 1 => target.starts_with("pipe:"),
-                2 => target == "/dev/null",
-                _ => held.contains(&number) && own.is_ok_and(|own| own == Path::new(target)),
-            };
-            assert!(expected, "descriptor {number} of the shell is {target}");
-            streams.push(number);
-        }
-        streams.truncate(3);
-        assert_eq!(streams, [0, 1, 2], "{table}");
-        case.finish();
-    });
+        assert!(expected, "descriptor {number} of the shell is {target}");
+        streams.push(number);
+    }
+    streams.sort_unstable();
+    streams.truncate(3);
+    assert_eq!(streams, [0, 1, 2], "{table}");
+    case.finish();
 }

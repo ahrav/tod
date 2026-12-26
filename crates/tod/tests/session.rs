@@ -272,7 +272,13 @@ fn no_source_file_names_the_module_of_the_launch_by_a_path() {
     assert_eq!(naming, Vec::<PathBuf>::new());
 }
 
-#[cfg(not(feature = "runner-child"))]
+#[cfg(all(
+    not(feature = "runner-child"),
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file",
+    feature = "listener-https"
+))]
 #[test]
 fn a_build_with_no_runner_refuses_the_word_peer_by_its_fixed_line() {
     use std::process::{Command, Stdio};
