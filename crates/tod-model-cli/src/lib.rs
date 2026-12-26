@@ -107,11 +107,13 @@ impl ModelCli {
         fresh.ok_or_else(|| unsent("the correlation id is spent"))
     }
 
-    fn admit(&self, quote: Cost, len: u64, max_output: u32) -> Result<(&str, Cost), ModelError> {
+    fn admit(&self, model: &ModelVersion, len: u64, max_output: u32) -> Result<&str, ModelError> {
+        if model.as_str().contains("://") {
+            return Err(unsent("the model reference has the form of an address"));
+        }
         let input = len.saturating_add(self.values.framing);
         let units = input.saturating_add(u64::from(max_output));
-        let region = self.budget.admit(&self.values, units)?;
-        Ok((region, quote))
+        self.budget.admit(&self.values, units)
     }
 
     fn exchange<C: DeserializeOwned>(
@@ -179,7 +181,7 @@ impl ModelAccess for ModelCli {
         let body = prompt_body(prompt, breakpoints, max_output)
             .ok_or_else(|| unsent("a part of the prompt is no UTF-8 text"))?;
         let quote = self.quote(model, prompt.len() as u64, max_output);
-        let quote = self.admit(quote, prompt.len() as u64, max_output)?;
+        let quote = (self.admit(model, prompt.len() as u64, max_output)?, quote);
         let (mut answer, parts) = self.exchange(model, &body, quote)?;
         answer.output.clear();
         for part in parts {
@@ -205,7 +207,7 @@ impl ModelAccess for ModelCli {
             return Err(unsent("the body is outside the form"));
         }
         let quote = self.quote(model, body.len() as u64, max_output);
-        let quote = self.admit(quote, body.len() as u64, max_output)?;
+        let quote = (self.admit(model, body.len() as u64, max_output)?, quote);
         let (answer, _) = self.exchange::<IgnoredAny>(model, body, quote)?;
         Ok(answer)
     }

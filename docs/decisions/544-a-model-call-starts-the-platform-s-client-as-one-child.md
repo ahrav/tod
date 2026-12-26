@@ -29,6 +29,16 @@ application/json --accept application/json --output off --no-cli-pager --cli-err
   answer. The client keeps its own connect timeout, 60 seconds by default.
 - The command's priced options, `--service-tier` and `--performance-config-latency` among them, are never passed.
 
+**A model or a region in the form of an address is refused.** The client reads a value that opens with `file://` or
+`fileb://` as the content of the file it names. On loopback it sent a file's content as the `--model-id`. So `forward`
+and `call` answer `Invalid` where the request's `model` holds `://`, and where the region that the budget picks holds
+it. The model is checked ahead of the budget, and the region behind the pick and ahead of the record. The correlation id
+stays spent, the budget records nothing and no child starts. A name with dots, colons, slashes and hyphens, such as an
+inference profile's or a resource's, holds no `://` and passes. A given region that holds `://` takes no record, so it
+keeps the most room and each call that picks it is refused. The refusal does not cover a value that the client reads
+otherwise, or a caller that hands `ChildClient` its values without the adapter. It also does not cover the body, whose
+word `fileb:///dev/stdin` is the adapter's own literal.
+
 **The child's environment** is cleared and then holds eight pairs. Seven are those of
 `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md` for the same client: `AWS_CONFIG_FILE`,
 `AWS_SHARED_CREDENTIALS_FILE` and `BOTO_CONFIG` at `/dev/null`, `AWS_METADATA_SERVICE_NUM_ATTEMPTS`,
@@ -119,6 +129,4 @@ comes back with a third crate that starts the client or a change of the environm
   late by the length of the step. The ticket that constructs the adapter chooses the clock's source.
 - The home is judged by nobody here, where entry 218's start judges its home ahead of each child. The client reads
   command aliases and service models under its home. A relative home is taken as given.
-- The client reads an argument that opens with `file://` or `fileb://` as the content of the file it names. On loopback
-  it did so for `--model-id`. The model is the host policy's, so the policy is trusted with that.
 - No case starts the platform's client. Each case over a child runs a script in its place.

@@ -1,15 +1,16 @@
 use std::fs;
+use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tod_core::ports::clock::Clock;
-use tod_core::ports::model_access::ModelFault;
-use tod_core::records::Timestamp;
-use tod_model_cli::{ChildClient, Client, Ending};
+use tod_core::ports::clock::{Clock, InMemoryClock};
+use tod_core::ports::model_access::{ModelAccess, ModelFault, ModelRequest, ProviderRequest};
+use tod_core::records::{InstructionVersion, ModelVersion, Timestamp};
+use tod_model_cli::{ChildClient, Client, Ending, ModelCli, Values};
 
 use crate::home::{Home, LONG, Stepped, over, started};
-use crate::support::{ANSWER, NEEDED, forward, model};
+use crate::support::{ANSWER, LIMIT, NEEDED, forward, id, model, values};
 
 fn fault(client: ChildClient) -> ModelFault {
     let adapter = over(client);
@@ -70,6 +71,73 @@ fn a_path_with_no_file_or_a_path_that_is_not_absolute_starts_nothing() {
         assert_eq!(fault(client), ModelFault::Invalid, "{shown}");
     }
     assert_eq!(home.starts(), 0);
+}
+
+#[test]
+fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child() {
+    const PLATFORMS: &str = "arn:aws:bedrock:region-a::inference-profile/global.model-1:0";
+    let instructions = InstructionVersion::new("instructions-1").expect("a valid label");
+    let home = Home::new("addresses");
+    let one_call = |regions: &[&str]| {
+        let (client, _) = home.client("/bin/cat answer", LONG);
+        let values = values(regions);
+        let values = Values {
+            budget: NEEDED.len() as u64 + values.framing + u64::from(LIMIT),
+            window: NonZeroU64::MAX,
+            ..values
+        };
+        let clock = InMemoryClock::ticking(Timestamp::from_millis(1));
+        ModelCli::new(values, Box::new(client), Arc::new(clock))
+    };
+    let both = |adapter: &ModelCli, draw: u128, model: &str| {
+        let model = &ModelVersion::new(model).expect("a valid label");
+        let forwarded = ProviderRequest {
+            body: NEEDED.as_bytes(),
+            model,
+            max_output: LIMIT,
+        };
+        let called = ModelRequest {
+            prompt: NEEDED.as_bytes(),
+            breakpoints: &[],
+            model,
+            instructions: &instructions,
+            max_output: LIMIT,
+        };
+        let outcomes = [
+            adapter.forward(id(draw), &forwarded),
+            adapter.call(id(draw + 1), &called),
+        ];
+        outcomes.map(|outcome| {
+            outcome.map(drop).map_err(|error| {
+                let detail = error.detail().to_owned();
+                (error.fault(), detail)
+            })
+        })
+    };
+    let invalid = |detail: &str| Err((ModelFault::Invalid, detail.to_owned()));
+
+    let region = invalid("the region has the form of an address");
+    let adapter = one_call(&["file:///dev/null", "region-a"]);
+    assert_eq!(both(&adapter, 1, PLATFORMS), [region.clone(), region]);
+    assert_eq!(home.starts(), 0);
+
+    let reference = invalid("the model reference has the form of an address");
+    let adapter = one_call(&["region-a"]);
+    for (draw, model) in [
+        (1, "file:///dev/null"),
+        (3, "fileb:///dev/null"),
+        (5, "global.model-1://0"),
+    ] {
+        let outcomes = both(&adapter, draw, model);
+        assert_eq!(outcomes, [reference.clone(), reference.clone()], "{model}");
+    }
+    assert_eq!(home.starts(), 0);
+    let spent = invalid("the correlation id is spent");
+    assert_eq!(both(&adapter, 1, PLATFORMS), [spent.clone(), spent]);
+    let full = "no region has room for the call".to_owned();
+    let whole = [Ok(()), Err((ModelFault::Overloaded, full))];
+    assert_eq!(both(&adapter, 7, PLATFORMS), whole);
+    assert_eq!(home.starts(), 1);
 }
 
 #[test]
