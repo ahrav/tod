@@ -1969,6 +1969,41 @@ mod tests {
             .expect("the case's names are removed");
     }
 
+    thread_local! {
+        static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn an_index_of_three_bytes_without_a_write_bit_is_left_and_the_step_ends_whole() {
+        let case = scratch("unwritable-index");
+        let main = case.path().join("a.db");
+        let [log, index] = ["-wal", "-shm"].map(|end| super::beside(&main, end));
+        fs::write(&main, "").expect("a main file");
+        fs::write(&log, "x").expect("a log of one byte");
+        fs::write(&index, [7; 3]).expect("an index of three bytes");
+        fs::set_permissions(&index, Permissions::from_mode(0o400)).expect("no write bit");
+        let bound = File::options().write(true).open(&index).is_err();
+        let answer = super::drop_logs(
+            std::slice::from_ref(&main),
+            |path| File::open(path).map(Some),
+            |_| Ok(true),
+            |_| Ok(true),
+            |_, _, _| {
+                READS.set(READS.get() + 1);
+                (READS.get() == 2).then_some("index")
+            },
+        );
+        assert_eq!(READS.get(), 2, "one read ahead of the advices, one behind");
+        if bound {
+            assert_eq!(answer, Ok(()), "the step opens no index of three bytes");
+        } else {
+            eprintln!("passed over: this process writes a file of mode 0400");
+        }
+        assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
+        case.remove(&[log, index, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
     #[test]
     fn main_files_judges_ahead_of_its_listing_and_answers_the_compartments_by_name() {
         let case = scratch("mains-order");
