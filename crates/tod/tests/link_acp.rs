@@ -125,6 +125,11 @@ fn a_notification_in_each_phase_and_a_response_under_another_id_are_dropped() {
     ] {
         assert_eq!(played(lines), (TurnEnd::EndTurn, requests()), "{name}");
     }
+    let refused = ENDED.replace("end_turn", "refusal");
+    assert_eq!(
+        played(&[INITIALIZED, OPENED, update, &refused]),
+        (TurnEnd::Refusal, requests())
+    );
 }
 
 fn nested(arrays: usize) -> String {

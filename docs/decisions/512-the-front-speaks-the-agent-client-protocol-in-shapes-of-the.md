@@ -50,9 +50,9 @@ run is never made. Every update is dropped unread, so what the crate's parse of 
 
 **The sentences this decision meets.**
 
-- A ruling of 15 December 2026, which stands in no landed file, says that the front "uses the schema's types alone, with
-  the line loop written in the workspace under a stated bound, and no runtime enters". This file is its first record in
-  the repository, and it changes the first clause: the types are the workspace's too. The line loop, its bound
+- A ruling of 15 December 2026, which stands in no landed file, says of the front: "it uses the schema's types alone,
+  with the line loop written in the workspace under a stated bound, and no runtime enters". This file records the ruling
+  in the repository and changes the first clause: the types are the workspace's too. The line loop, its bound
   (`LINE_MAX`, 1,048,576 bytes with the line feed excluded) and the absent runtime stand as ruled.
 - `83-the-protocol-crate-for-an-existing-agent-stays-deferred.md` ends with "A front for the crate arrives with a real
   agent, behind its own check of the crate at that time." That entry keeps its sense: the program of this increment is
@@ -85,11 +85,7 @@ The first ticket that reads an update by its kind, or a second front, brings the
 - The line reader takes at most `LINE_MAX` + 1 bytes of a line from the buffered reader it is given, so it holds the
   bound and one byte for a moment ahead of a refusal.
 - The parsed value of a line is bounded by `LINE_MAX` and the parser's depth, by which a line of 128 nested containers
-  fails (point 4). It can take many times the line's bytes, and it stands while the line's answer is written. One
-  observation: a line of 1,048,369 bytes, whose params list 1,672 chains of 125 nested objects with one empty-named
-  member each, took 132,154,181 bytes, 126 times its own. Counted are the bytes that the parser asked of the allocator
-  for the value alone, on aarch64 with `serde_json` 1.0.157 and its feature `alloc`. It is the greatest of seven
-  shapes compared, and no bound.
+  fails (point 4). It can take many times the line's bytes, and it stands while the line's answer is written.
 - The parser reads the integer `-0` as a float, and gives `-0.0` the same value. The front therefore writes a bare `-0`
   outside a string as ` 0` ahead of the parse. An id written `-0` is the whole number 0: a request under it is answered
   under the id `0`, and a response under it answers `initialize`. An id written `-0.0` or `-0e0` stays no whole number.
