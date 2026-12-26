@@ -12,7 +12,9 @@ The reason. The gateway hands each admitted request to a function, so the functi
 caller, and it writes the line by which the host knows the caller. Its source stood outside the repository, where no
 case and no review of the repository read it. The crate starts from that measured source and keeps its behavior but for
 the bounds and the rule on an answer's end in `548-the-bounds-of-the-front-s-function.md`, its own decoder of an encoded
-body, and the refusals and fault texts below, and the workspace's checks now read it at every head.
+body, the refusals and fault texts below, and the life of the process: an event over the bound ended the measured source
+and gives a 502 here, and the status of an answer's post, which that source did not read, is judged here. The workspace's
+checks now read it at every head.
 
 The form has one limit: a party that may call the function directly, or change it, can name any caller to the host.
 Who may do either is the deployment's to grant.
@@ -36,7 +38,9 @@ holds no line, since only a fault writes one.
 and `TOD_FRONT_KEY` each hold the name of a parameter, whose value is the PEM text. `TOD_FRONT_HOST` holds the host's
 address with its port, and `TOD_FRONT_HOST_NAME` the name that the host's certificate is verified for. The platform
 sets `AWS_LAMBDA_RUNTIME_API`, the address of its runtime interface, and `AWS_SESSION_TOKEN`, the token for its
-parameter reader.
+parameter reader. The reader's own address comes from no variable: it is `localhost` at port 2773, the reader's default,
+so a deployment that moves the reader to another port gives every caller a 502. The function connects to the loopback
+addresses of that name alone, and a name that gives none is a fault of the variable ahead of any byte sent.
 
 The host has a variable `TOD_FRONT_CERT` of its own, and the two values have different forms. The host's value is a set
 of pinned leaves in any order. The function's value is one ordered chain: its first certificate belongs to the key of
@@ -48,13 +52,27 @@ fault `TOD_FRONT_KEY is no sealed parameter`, as the host's own reader refuses t
 rule, because it alone of the three is a secret: whoever holds it can present the certificate under which the host takes
 any caller's name. A root and a certificate chain are public, so each is read under any type, as the host reads its own
 chain and anchor. The rule reads the type that the store reports at the time of the read. It does not show that the key
-was never held in clear.
+was never held in clear. The host's reader is the stricter one on the form of an answer: it refuses one that repeats
+`Parameter`, `Type` or `Value`, or that states no `Type`. The function takes the last of a repeated member, and asks for a
+`Type` of the key alone.
+
+**What a deployment checks before this crate takes the measured source's place.** That source went on in each case below,
+and the function refuses it. The first three give every caller a 502 until the value is corrected.
+
+- The parameter of `TOD_FRONT_KEY` under another type than `SecureString`. Read its type from the store's metadata, which
+  shows no byte of the key, and create it again as a `SecureString` where it has another.
+- A value of `TOD_FRONT_ROOT` with one certificate twice, with three or more, or with a block of another label.
+- A value of `TOD_FRONT_ROOT` or `TOD_FRONT_CERT` with a damaged certificate beside a whole one, or with a block that
+  opens inside another.
+- A parameter reader that is silent for longer than 5 seconds. The event reads a 502, and the next one asks again.
+- An event whose body is no text, or whose flag `isBase64Encoded` is neither a boolean nor null.
 
 **What the function trusts.** The TLS client's root store starts empty and takes the certificates of the value that
 `TOD_FRONT_ROOT` names. The host's certificate has to verify under them for the name in `TOD_FRONT_HOST_NAME`.
 Session resumption is off, so each connection runs each of these checks. The values come from the platform's
-parameter reader on loopback, which takes the function's own session token in a header. The token goes to that reader
-alone. The function reads the three values until they make a client and then keeps that client, so a replaced root,
+parameter reader on loopback, which takes the function's own session token in a header. The token goes to the program that
+answers at that loopback address and to no other host, and the function does not verify which program that is. The
+function reads the three values until they make a client and then keeps that client, so a replaced root,
 certificate or key takes effect only where a new copy of the function starts. To end the trust in a root, the
 deployment also ends each running copy. The function's copies of the key's text are released unzeroed, since the client
 that it keeps holds the signing key for as long as the process runs.
@@ -66,10 +84,17 @@ A replacement therefore has an order:
   old root alone gives 502 to every caller once the host presents a certificate under the new one.
 - The certificate with its key. The function and the host need separate parameters for this time. Add the new leaf to
   the host's set beside the old leaf and start the host again, since the host reads its set at a start alone. Then write
-  the function's chain and its key, and end each running copy. Then take the old leaf out of the host's set and start
-  the host again. The old leaf stays in the set, and inside its validity, until each copy that holds it has ended.
+  the function's new chain and its new key under new parameter names, the key as a `SecureString`, and change
+  `TOD_FRONT_CERT` and `TOD_FRONT_KEY` to those names in one change of the function's configuration. End each running
+  copy. Then take the old leaf out of the host's set and start the host again. The old leaf stays in the set, and inside
+  its validity, and the old parameters stay in the store, until each copy that holds or names them has ended.
 - A first value that has the right form and is the wrong value. The function keeps the client of such a value too, so
-  correct the value and end each running copy.
+  correct the value and end each running copy. Correct a chain and its key by new names, as above.
+
+The chain and the key are two parameters, and the function reads them by two requests. Where both are written in place, a
+copy that starts between the two writes reads a key and a chain that do not belong together. It answers 502 with the fault
+`TOD_FRONT_KEY holds no value of its form`, though the key itself is well formed. It keeps no client of such a pair, and a
+later event reads the values again. The reader can answer that event from its own cache.
 
 The values of the root and of the certificate pass the listener's rule on PEM text ahead of the TLS library's reader: a
 text in which a `-----BEGIN ` line stands inside an open block is refused with the fault of its variable. From such a
@@ -98,17 +123,27 @@ deployment meant. A value left with no certificate is refused. The listener also
 does not parse. The function parses its first certificate alone, and the host's verifier judges the rest.
 
 **What a fault says.** A fault behind the read of an event's id gives the caller status 502 with no body and the log
-one line, `front: <id>: <fault>`. An event whose body is over its bound is such a fault. A fault of the runtime
-interface itself ends the process, with the fault on standard error: a poll that gives no event with an id, a connection
-to that interface that breaks off, or a status of 500 or above for an answer's post. Any other status for that post but
-202 gives the log the line `front: <id>: the runtime interface answers <status>`, and the function goes on to the next
-event.
+one line, `front: <id>: <fault>`. An event whose body is over its bound is such a fault, and so is a connection to the
+runtime interface that breaks off inside that body. A fault of the runtime interface itself ends the process, with the
+fault on standard error: a poll that gives no event with an id, a connection to that interface that breaks off ahead of
+an event's whole head or at an answer's post, or a status of 500 or above for an answer's post. Any other status for that
+post but 202 gives the log the line `front: <id>: the runtime interface answers <status>`, and the function goes on to the
+next event. Where the platform's own time limit ends a copy ahead of its answer, the function writes neither the 502 nor
+the line.
+
+A 502 of the function leaves open whether the host ran the request. The caller reads the same empty 502 for a fault ahead
+of the send, such as a host that cannot be reached or proven, and for one behind it: an answer that is late, cut, over
+`ANSWER_BYTES`, in a framing that is not read, or no UTF-8 text. Behind the second kind an append or a command can already
+stand, and the log line alone tells the two apart. The sender's rule of
+`219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` holds for both: the event stays with its sender,
+which sends it again under the same `id` to the same deployment. The caller of a command reads the present state with the
+operator's `status`. That is no receipt for the command, and through the front its answer can pass `ANSWER_BYTES` too.
 
 A refusal of the host's gate, for any of its causes, can read as this 502 where the function is still writing the body:
 the host closes with the body unread, and the write then meets the reset that
 `217-the-working-figures-of-the-listener.md` records.
 
-No fault's text holds a byte of a key, a certificate, the session token or a body. Five texts follow from that rule, or
+No fault's text holds a byte of a key, a certificate, the session token or a body. Six texts follow from that rule, or
 from the operator who reads them:
 
 - A host's certificate that the TLS library refuses is logged by the kind of the refusal alone, such as
@@ -123,6 +158,9 @@ from the operator who reads them:
   Neither that text nor `TOD_FRONT_KEY is no sealed parameter` holds a byte of the answer.
 - A value of `TOD_FRONT_CERT` whose first `CERTIFICATE` section holds no certificate is named by that variable. A key
   that belongs to another certificate reads as the fault of `TOD_FRONT_KEY`.
+- A read or a write that passes its limit reads `a read or a write passed its limit of 28 seconds`, or of 5 seconds
+  behind the variable's name where it went to the parameter reader. It says neither which step waited nor how long the
+  event took. The same text on standard error, where the process ends, is that of an answer's post.
 - A value of `TOD_FRONT_HOST_NAME` that is no name, and one of `TOD_FRONT_HOST` that gives no address, are named by
   their variables. The second also gives the system's reason.
 

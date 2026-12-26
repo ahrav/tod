@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,7 @@ const ROOTS: usize = 2;
 const CONNECT: Duration = Duration::from_secs(5);
 const READER: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(28);
+const KEY: &str = "TOD_FRONT_KEY";
 
 type Fault = Box<dyn std::error::Error>;
 
@@ -129,52 +130,94 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
     whole(stream, answer)
 }
 
-fn dialed(address: &str, wait: Option<Duration>) -> Result<TcpStream, Fault> {
-    let socket = TcpStream::connect(address)?;
-    socket.set_read_timeout(wait)?;
-    socket.set_write_timeout(wait)?;
-    Ok(socket)
+/// `call` runs its operation again on `Interrupted`. On the first `WouldBlock`, `call` returns `TimedOut` for
+/// the triggering call and every later call on the same `Limited` instance.
+struct Limited<S> {
+    stream: S,
+    wait: Duration,
+    passed: bool,
+}
+
+impl<S> Limited<S> {
+    fn call<T>(&mut self, mut run: impl FnMut(&mut S) -> io::Result<T>) -> io::Result<T> {
+        while !self.passed {
+            match run(&mut self.stream) {
+                Err(fault) if fault.kind() == ErrorKind::Interrupted => {}
+                Err(fault) if fault.kind() == ErrorKind::WouldBlock => self.passed = true,
+                done => return done,
+            }
+        }
+        let limit = self.wait.as_secs();
+        let says = format!("a read or a write passed its limit of {limit} seconds");
+        Err(io::Error::new(ErrorKind::TimedOut, says))
+    }
+}
+
+impl<S: Read> Read for Limited<S> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.call(|stream| stream.read(into))
+    }
+}
+
+impl<S: Write> Write for Limited<S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.call(|stream| stream.write(bytes))
+    }
+
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.call(|stream| stream.write_vectored(parts))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.call(S::flush)
+    }
+}
+
+fn limited(stream: TcpStream, wait: Option<Duration>) -> Result<Limited<TcpStream>, Fault> {
+    stream.set_read_timeout(wait)?;
+    stream.set_write_timeout(wait)?;
+    Ok(Limited {
+        stream,
+        wait: wait.unwrap_or_default(),
+        passed: false,
+    })
+}
+
+fn dialed(
+    address: impl ToSocketAddrs,
+    wait: Option<Duration>,
+) -> Result<Limited<TcpStream>, Fault> {
+    limited(TcpStream::connect(address)?, wait)
+}
+
+fn loopback(all: impl Iterator<Item = SocketAddr>) -> Result<Vec<SocketAddr>, Fault> {
+    let all: Vec<_> = all.filter(|address| address.ip().is_loopback()).collect();
+    if all.is_empty() {
+        return Err("localhost has no loopback address".into());
+    }
+    Ok(all)
 }
 
 /// A value of the parameter store, by the platform's own reader that runs beside this program.
 fn parameter(variable: &str) -> Result<Vec<u8>, Fault> {
     let (name, token) = (setting(variable)?, setting("AWS_SESSION_TOKEN")?);
-    let mut reader = dialed("localhost:2773", Some(READER))
+    let mut reader = "localhost:2773"
+        .to_socket_addrs()
+        .map_err(Fault::from)
+        .and_then(loopback)
+        .and_then(|all| dialed(&all[..], Some(READER)))
         .map_err(|fault| format!("{variable} does not read: {fault}"))?;
     held(&mut reader, variable, &name, &token)
 }
 
+/// `held` returns the UTF-8 bytes of `Parameter.Value`. When `variable == KEY`, `held` requires that
+/// `Parameter.Type` equals `SecureString`.
 fn held(
     reader: &mut (impl Read + Write),
     variable: &str,
     name: &str,
     token: &str,
 ) -> Result<Vec<u8>, Fault> {
-    if variable != "TOD_FRONT_KEY" {
-        return stored(reader, variable, name, token);
-    }
-    let (sealed, value) = typed(reader, variable, name, token)?;
-    if !sealed {
-        return Err(format!("{variable} is no sealed parameter").into());
-    }
-    Ok(value)
-}
-
-fn stored(
-    reader: &mut (impl Read + Write),
-    variable: &str,
-    name: &str,
-    token: &str,
-) -> Result<Vec<u8>, Fault> {
-    typed(reader, variable, name, token).map(|(_, value)| value)
-}
-
-fn typed(
-    reader: &mut (impl Read + Write),
-    variable: &str,
-    name: &str,
-    token: &str,
-) -> Result<(bool, Vec<u8>), Fault> {
     let head = format!(
         "GET /systemsmanager/parameters/get?withDecryption=true&name={} HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: {token}\r\n\r\n",
         name.replace('/', "%2F"),
@@ -184,14 +227,15 @@ fn typed(
     if answer.status != 200 {
         return Err(format!("{variable} does not read: {}", answer.status).into());
     }
-    serde_json::from_slice(&answer.body)
-        .ok()
-        .and_then(|value: Value| {
-            let parameter = &value["Parameter"];
-            let sealed = parameter["Type"] == "SecureString";
-            Some((sealed, parameter["Value"].as_str()?.into()))
-        })
-        .ok_or_else(|| format!("{variable} reads as no value").into())
+    let answer: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+    let parameter = &answer["Parameter"];
+    let value = parameter["Value"]
+        .as_str()
+        .ok_or_else(|| format!("{variable} reads as no value"))?;
+    if variable == KEY && parameter["Type"] != "SecureString" {
+        return Err(format!("{variable} is no sealed parameter").into());
+    }
+    Ok(value.into())
 }
 
 #[expect(deprecated, reason = "the provider is ring, as in the host's listener")]
@@ -203,6 +247,10 @@ fn bad(name: &str) -> Fault {
     format!("{name} holds no value of its form").into()
 }
 
+/// `nested` returns `true` for a PEM text in which a `-----BEGIN ` line stands inside an open block. Lines end
+/// at `\n` and at `\r`. A `-----BEGIN ` line opens a block under its label, the text up to the first `-` of the
+/// line's closing run of `-` and spaces. A line that starts with `-----END `, that label and `-----` closes the
+/// block. The body of `nested` equals the body of `nested` in `crates/tod-listener-https/src/gate.rs`.
 fn nested(text: &str) -> bool {
     let mut open = None;
     for line in text.split(['\n', '\r']) {
@@ -210,8 +258,8 @@ fn nested(text: &str) -> bool {
             if open.is_some() {
                 return true;
             }
-            let label = rest.trim_end_matches(['-', ' ']).len();
-            open = Some(&rest[..label + rest[label..].find('-').unwrap_or(0)]);
+            let body = rest.trim_end_matches(['-', ' ']).len();
+            open = Some(&rest[..body + rest[body..].find('-').unwrap_or(0)]);
         } else if open.is_some_and(|label| line.starts_with(&format!("-----END {label}-----"))) {
             open = None;
         }
@@ -219,6 +267,9 @@ fn nested(text: &str) -> bool {
     false
 }
 
+/// `marked` returns `true` when `text` contains exactly `read` occurrences of `-----BEGIN ` followed by `label`,
+/// and exactly `read` of `-----END ` followed by `label`, at any position. An empty `label` counts the marks of
+/// every label.
 fn marked(text: &[u8], label: &str, read: usize) -> bool {
     ["-----BEGIN ", "-----END "].iter().all(|mark| {
         let mark = format!("{mark}{label}");
@@ -256,15 +307,14 @@ fn roots(text: &[u8]) -> Result<RootCertStore, Fault> {
 
 fn way(value: impl Fn(&str) -> Result<Vec<u8>, Fault>) -> Result<Arc<ClientConfig>, Fault> {
     let roots = roots(&value("TOD_FRONT_ROOT")?)?;
-    let key = PrivateKeyDer::from_pem_slice(&value("TOD_FRONT_KEY")?)
-        .map_err(|_| bad("TOD_FRONT_KEY"))?;
+    let key = PrivateKeyDer::from_pem_slice(&value(KEY)?).map_err(|_| bad(KEY))?;
     let chain = certificates("TOD_FRONT_CERT", &value("TOD_FRONT_CERT")?)?;
     let mut way = client()
         .with_root_certificates(roots)
         .with_client_auth_cert(chain, key)
         .map_err(|error| match error {
             rustls::Error::InvalidCertificate(_) => bad("TOD_FRONT_CERT"),
-            _ => bad("TOD_FRONT_KEY"),
+            _ => bad(KEY),
         })?;
     way.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(way))
@@ -305,8 +355,8 @@ fn decoded(text: &str) -> Result<Vec<u8>, Fault> {
 /// For certificate refusals, `logged` reports only the `CertificateError` variant name.
 fn logged(fault: Fault) -> Fault {
     let refused = fault
-        .downcast_ref::<std::io::Error>()
-        .and_then(std::io::Error::get_ref)
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::get_ref)
         .and_then(|error| error.downcast_ref());
     let Some(rustls::Error::InvalidCertificate(error)) = refused else {
         return fault;
@@ -327,42 +377,64 @@ fn target(name: &str, address: &str) -> Result<(ServerName<'static>, SocketAddr)
     Ok((name, address))
 }
 
-/// Sends the request of `event` to the host and returns the host's answer in the gateway's form.
-fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
-    let asked = |value: &Value| {
-        value
-            .as_str()
-            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
-            .map(str::to_string)
-    };
-    let principal = asked(&event["requestContext"]["identity"]["userArn"])
-        .ok_or("the gateway names no caller")?;
-    let path =
-        asked(&event["requestContext"]["resourcePath"]).ok_or("the gateway names no path")?;
-    let method = asked(&event["httpMethod"]).ok_or("the gateway names no method")?;
-    let body: Cow<[u8]> = match (&event["body"], &event["isBase64Encoded"]) {
+struct Request<'a> {
+    principal: &'a str,
+    path: &'a str,
+    method: &'a str,
+    body: Cow<'a, [u8]>,
+}
+
+fn request(event: &Value) -> Result<Request<'_>, Fault> {
+    let visible = |text: &&str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic());
+    let context = &event["requestContext"];
+    let principal = context["identity"]["userArn"].as_str().filter(visible);
+    let principal = principal.ok_or("the gateway names no caller")?;
+    let path = context["resourcePath"].as_str().filter(visible);
+    let path = path.ok_or("the gateway names no path")?;
+    let method = event["httpMethod"].as_str().filter(visible);
+    let method = method.ok_or("the gateway names no method")?;
+    let body = match (&event["body"], &event["isBase64Encoded"]) {
         (Value::Null, Value::Null | Value::Bool(_)) => Cow::default(),
         (Value::String(text), Value::Null | Value::Bool(false)) => text.as_bytes().into(),
         (Value::String(text), Value::Bool(true)) => decoded(text)?.into(),
         _ => return Err("the gateway gives the body in no known form".into()),
     };
-    let name = setting("TOD_FRONT_HOST_NAME")?;
-    let (verified, address) = target(&name, &setting("TOD_FRONT_HOST")?)?;
-    let socket = TcpStream::connect_timeout(&address, CONNECT)?;
-    socket.set_read_timeout(Some(WAIT))?;
-    socket.set_write_timeout(Some(WAIT))?;
+    Ok(Request {
+        principal,
+        path,
+        method,
+        body,
+    })
+}
+
+fn relayed(host: &mut (impl Read + Write), name: &str, request: &Request) -> Result<Value, Fault> {
+    let Request {
+        principal,
+        path,
+        method,
+        body,
+    } = request;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {name}\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let session = ClientConnection::new(way.clone(), verified)?;
-    let answer = exchange(&mut StreamOwned::new(session, socket), &head, &body)?;
+    let answer = exchange(host, &head, body)?;
     let kind = answer
         .header("content-type")
         .map_or(json!({}), |kind| json!({ "Content-Type": kind }));
     Ok(
         json!({ "statusCode": answer.status, "headers": kind, "body": String::from_utf8(answer.body)? }),
     )
+}
+
+/// Sends the request of `event` to the host and returns the host's answer in the gateway's form.
+fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
+    let request = request(event)?;
+    let name = setting("TOD_FRONT_HOST_NAME")?;
+    let (verified, address) = target(&name, &setting("TOD_FRONT_HOST")?)?;
+    let socket = limited(TcpStream::connect_timeout(&address, CONNECT)?, Some(WAIT))?;
+    let session = ClientConnection::new(way.clone(), verified)?;
+    relayed(&mut StreamOwned::new(session, socket), &name, &request)
 }
 
 /// On an event fault, `turn` sends an empty 502 response and writes one line to `log`.
@@ -410,14 +482,16 @@ fn turn<S: Read + Write>(
 fn served(
     ready: &mut Option<Arc<ClientConfig>>,
     value: impl Fn(&str) -> Result<Vec<u8>, Fault>,
+    send: impl Fn(&Arc<ClientConfig>, &Value) -> Result<Value, Fault>,
     event: &[u8],
 ) -> Result<Value, Fault> {
-    // The values are read at the first request, since their reader answers from then on.
+    // `served` waits until the first request to read parameters because `parameter` can answer from that point on.
+    // If `way` fails, the next `served` call retries initialization.
     let way = match ready {
         Some(way) => way,
         None => ready.insert(way(value)?),
     };
-    forward(way, &serde_json::from_slice(event)?)
+    send(way, &serde_json::from_slice(event)?)
 }
 
 fn main() -> Result<(), Fault> {
@@ -425,7 +499,7 @@ fn main() -> Result<(), Fault> {
     let mut ready = None;
     loop {
         let dial = |wait| dialed(&runtime, wait);
-        let serve = |event: &[u8]| served(&mut ready, parameter, event);
+        let serve = |event: &[u8]| served(&mut ready, parameter, forward, event);
         turn(&runtime, dial, serve, |line| println!("{line}"))?;
     }
 }
@@ -585,6 +659,7 @@ mod tests {
             ),
             (100, "", unread),
             (101, "Content-Length: 5\r\n", unread),
+            (199, "Content-Length: 5\r\n", unread),
             (200, "Content-Length: 5\r\ncontent-length: 9\r\n", lengths),
             (200, "Content-Length: 5\r\nContent-Length: 5\r\n", lengths),
             (200, "Content-Length: +5\r\n", lengths),
@@ -650,16 +725,18 @@ mod tests {
     #[test]
     fn a_parameter_is_read_by_its_name_and_a_fault_names_its_variable_alone() {
         let ask = |mut peer: Peer| {
-            let read = stored(&mut peer, "TOD_FRONT_KEY", "/tod/key", "a-token");
+            let read = held(&mut peer, KEY, "/tod/key", "a-token");
             let sent = "GET /systemsmanager/parameters/get?withDecryption=true&name=%2Ftod%2Fkey HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: a-token\r\n\r\n";
             assert_eq!(String::from_utf8(peer.2).unwrap(), sent);
             read.map_err(|fault| fault.to_string())
         };
-        let held = r#"{"Parameter":{"Name":"other","Value":"the value"}}"#;
+        let held = r#"{"Parameter":{"Name":"other","Type":"SecureString","Value":"the value"}}"#;
         assert_eq!(ask(answered("200 OK", "", held)), Ok(b"the value".to_vec()));
         for (status, body, says) in [
             ("400 Bad Request", "a-secret", "does not read: 400"),
             ("400 Bad Request", held, "does not read: 400"),
+            ("201 Created", held, "does not read: 201"),
+            ("500 Error", held, "does not read: 500"),
             ("200 OK", "a-secret", "reads as no value"),
             (
                 "200 OK",
@@ -788,6 +865,9 @@ mod tests {
         let line = |status| format!("front: an-id: the runtime interface answers {status}");
         assert_eq!(posted("413 Too Large"), (Ok(()), vec![line(413)]));
         assert_eq!(posted("500 Error"), (Err(line(500)), vec![]));
+        assert_eq!(posted("200 OK"), (Ok(()), vec![line(200)]));
+        assert_eq!(posted("499 Closed"), (Ok(()), vec![line(499)]));
+        assert_eq!(posted("503 Unavailable"), (Err(line(503)), vec![]));
         let next = answered("200 OK", ID, "{}");
         let taken = answered("202 Accepted", "Transfer-Encoding: chunked\r\n", "");
         let (done, log, _) = turned(next, taken, served);
@@ -797,6 +877,14 @@ mod tests {
             (
                 answered("500 Error", "", "a-secret"),
                 "the runtime interface answers 500",
+            ),
+            (
+                answered("403 Forbidden", ID, "{}"),
+                "the runtime interface answers 403",
+            ),
+            (
+                answered("201 Created", ID, "{}"),
+                "the runtime interface answers 201",
             ),
             (answered("200 OK", "", "{}"), "an invocation with no id"),
         ] {
@@ -843,6 +931,152 @@ mod tests {
         assert!(ask("HTTP/1.1 200 OK\r\n\r\npart").is_err());
         let whole = ask("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole");
         assert_eq!(whole.unwrap(), b"whole");
+    }
+
+    /// Each call takes the next step of `.0`. The bytes written stand in `.1`, and `.2` counts the calls.
+    struct Script(Vec<Result<&'static [u8], ErrorKind>>, Vec<u8>, usize);
+
+    impl Script {
+        fn step(&mut self) -> io::Result<&'static [u8]> {
+            self.2 += 1;
+            self.0.remove(0).map_err(io::Error::from)
+        }
+    }
+
+    impl Read for Script {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            self.step()?.read(into)
+        }
+    }
+
+    impl Write for Script {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.step()?;
+            self.1.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.step().map(|_| ())
+        }
+    }
+
+    fn scripted(steps: &[Result<&'static [u8], ErrorKind>]) -> Limited<Script> {
+        Limited {
+            stream: Script(steps.to_vec(), Vec::new(), 0),
+            wait: WAIT,
+            passed: false,
+        }
+    }
+
+    #[test]
+    fn an_interrupted_call_is_made_again_and_the_request_is_sent_once() {
+        let interrupted = Err(ErrorKind::Interrupted);
+        let (head, rest) = (b"HTTP/1.1 200 OK\r\nContent-", b"Length: 5\r\n\r\nhello");
+        let ask = |fault| {
+            let mut host = scripted(&[
+                interrupted,
+                Ok(b""),
+                Ok(b""),
+                interrupted,
+                Ok(b""),
+                Ok(head),
+                Err(fault),
+                Ok(rest),
+            ]);
+            let read = exchange(&mut host, "a head, ", b"a body").map(|answer| answer.body);
+            assert_eq!(host.stream.1, b"a head, a body");
+            read.map_err(|fault| fault.downcast::<io::Error>().unwrap().kind())
+        };
+        assert_eq!(ask(ErrorKind::Interrupted), Ok(b"hello".to_vec()));
+        let reset = ErrorKind::ConnectionReset;
+        assert_eq!(ask(reset), Err(reset));
+        assert_eq!(ask(ErrorKind::WouldBlock), Err(ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn a_passed_limit_is_named_and_ends_each_later_call() {
+        type Call = fn(&mut Limited<Script>) -> io::Result<usize>;
+        let calls: [Call; 4] = [
+            |host| host.read(&mut [0; 4]),
+            |host| host.write(b"more"),
+            |host| host.write_vectored(&[IoSlice::new(b"more")]),
+            |host| host.flush().map(|()| 0),
+        ];
+        for first in calls {
+            let mut host = scripted(&[Ok(b"part"), Err(ErrorKind::WouldBlock), Ok(b"late")]);
+            assert_eq!(host.read(&mut [0; 4]).unwrap(), 4);
+            for call in [first].iter().chain(&calls) {
+                let fault = call(&mut host).unwrap_err();
+                assert_eq!(fault.kind(), ErrorKind::TimedOut);
+                let says = "a read or a write passed its limit of 28 seconds";
+                assert_eq!(logged(fault.into()).to_string(), says);
+            }
+            assert_eq!(host.stream.2, 2, "the stream is called no more");
+        }
+    }
+
+    #[test]
+    fn the_reader_is_asked_at_a_loopback_address_alone() {
+        let kept = |all: &[&str]| {
+            let all: Vec<SocketAddr> = all.iter().map(|one| one.parse().unwrap()).collect();
+            let kept = loopback(all.into_iter()).map_err(|fault| fault.to_string())?;
+            Ok(kept.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        let (six, four) = ("[::1]:2773", "127.0.0.1:2773");
+        let others = ["192.0.2.1:2773", "[2001:db8::1]:2773", "0.0.0.0:2773"];
+        let both = Ok(vec![six.to_owned(), four.to_owned()]);
+        assert_eq!(kept(&[others[0], six, others[1], four, others[2]]), both);
+        let none = Err("localhost has no loopback address".to_owned());
+        assert_eq!(kept(&others), none);
+        assert_eq!(kept(&[]), none);
+    }
+
+    #[test]
+    fn the_host_reads_the_event_s_caller_alone_and_its_answer_goes_back_in_the_gateway_s_form() {
+        let ask = |body: Value, encoded: bool, mut host: Peer| {
+            let event = json!({
+                "httpMethod": "POST", "body": body, "isBase64Encoded": encoded, "path": "/other",
+                "headers": { "x-tod-principal": "arn:b", "x": "y" },
+                "multiValueHeaders": { "x-tod-principal": ["arn:b"], "x": ["y"] },
+                "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+            });
+            let answer = relayed(&mut host, "host.example", &request(&event).unwrap());
+            let sent = String::from_utf8(host.2).unwrap();
+            (sent, answer.map_err(|fault| fault.to_string()))
+        };
+        let sent = |length: usize, body: &str| {
+            format!(
+                "POST /v1/intake HTTP/1.1\r\nHost: host.example\r\nx-tod-principal: arn:a\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+        };
+        let kind = "X: y\r\nContent-Type: application/json\r\n";
+        let host = answered("202 Accepted", kind, "{\"a\":1}");
+        let form = json!({ "statusCode": 202, "headers": { "Content-Type": "application/json" }, "body": "{\"a\":1}" });
+        assert_eq!(ask(json!("é"), false, host), (sent(2, "é"), Ok(form)));
+        let form = json!({ "statusCode": 403, "headers": {}, "body": "" });
+        for (body, length, text) in [(json!("Zm8="), 2, "fo"), (Value::Null, 0, "")] {
+            let host = answered("403 Forbidden", "", "");
+            let read = ask(body, true, host);
+            assert_eq!(read, (sent(length, text), Ok(form.clone())));
+        }
+        let other = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff".to_vec();
+        let (_, answer) = ask(Value::Null, false, Peer(other, 0, Vec::new(), 1000));
+        assert!(answer.unwrap_err().starts_with("invalid utf-8 sequence"));
+    }
+
+    #[test]
+    fn each_visible_character_stands_in_a_text_of_the_request_head() {
+        let every: String = ('!'..='~').collect();
+        let event = json!({
+            "httpMethod": every,
+            "requestContext": { "resourcePath": every, "identity": { "userArn": every } },
+        });
+        let read = request(&event).unwrap();
+        assert_eq!(
+            [read.principal, read.path, read.method],
+            [every.as_str(); 3]
+        );
     }
 
     #[test]
@@ -973,6 +1207,14 @@ mod tests {
             assert_eq!(decoded(text).unwrap(), body.as_bytes(), "{text}");
         }
         assert_eq!(decoded("+/+/").unwrap(), [0xfb, 0xff, 0xbf]);
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = [
+            0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b, 0x30, 0xd3, 0x8f, 0x41, 0x14,
+            0x93, 0x51, 0x55, 0x97, 0x61, 0x96, 0x9b, 0x71, 0xd7, 0x9f, 0x82, 0x18, 0xa3, 0x92,
+            0x59, 0xa7, 0xa2, 0x9a, 0xab, 0xb2, 0xdb, 0xaf, 0xc3, 0x1c, 0xb3, 0xd3, 0x5d, 0xb7,
+            0xe3, 0x9e, 0xbb, 0xf3, 0xdf, 0xbf,
+        ];
+        assert_eq!(decoded(alphabet).unwrap(), bytes);
         let refused = "the body is no base64 text";
         for text in [
             "Zg",
@@ -983,6 +1225,9 @@ mod tests {
             "====",
             "Zm9-",
             "Zm9_",
+            "Zm9[",
+            "Zm9{",
+            "Zm9:",
             "Zm9v\r\n\r\n",
             "Zh==",
             "Zm9=",
@@ -1045,14 +1290,15 @@ mod tests {
         ] {
             assert_eq!(says(&event(body, flag)), refused);
         }
-        for (body, flag) in [
-            (Value::Null, json!(false)),
-            (Value::Null, json!(true)),
-            (json!("Zg"), json!(false)),
-            (json!("Zg"), Value::Null),
-            (json!("Zg=="), json!(true)),
+        for (body, flag, sent) in [
+            (Value::Null, json!(false), ""),
+            (Value::Null, json!(true), ""),
+            (json!("Zg"), json!(false), "Zg"),
+            (json!("Zg"), Value::Null, "Zg"),
+            (json!("Zg=="), json!(true), "f"),
         ] {
-            assert_eq!(says(&event(body, flag)), "TOD_FRONT_HOST_NAME is not set");
+            let event = event(body, flag);
+            assert_eq!(*request(&event).unwrap().body, *sent.as_bytes(), "{event}");
         }
     }
 
@@ -1082,13 +1328,34 @@ mod tests {
     #[test]
     fn one_root_or_two_are_trusted() {
         let value = |count: usize| (0..count).map(|_| identity().0).collect::<String>();
-        for count in [1, 2] {
-            assert_eq!(roots(value(count).as_bytes()).unwrap().len(), count);
-        }
+        let anchor = |text: &str| {
+            let mut store = RootCertStore::empty();
+            let one = CertificateDer::from_pem_slice(text.as_bytes()).unwrap();
+            store.add(one).unwrap();
+            store.roots.remove(0)
+        };
+        let (first, second) = (identity().0, identity().0);
+        let (one, other) = (anchor(&first), anchor(&second));
+        assert_ne!(one, other);
+        let trusted = |text: &str| roots(text.as_bytes()).unwrap().roots;
+        assert_eq!(trusted(&first), std::slice::from_ref(&one));
+        assert_eq!(trusted(&format!("{first}{second}")), [one, other]);
         for count in [0, 3] {
             let fault = roots(value(count).as_bytes()).unwrap_err().to_string();
             let says = "TOD_FRONT_ROOT holds no value of its form";
             assert_eq!(fault, says, "{count}");
+        }
+    }
+
+    #[test]
+    fn a_chain_is_presented_whole_and_in_its_order() {
+        let ((leaf, key), (next, _)) = (identity(), identity());
+        for text in [leaf.clone(), format!("{leaf}{next}")] {
+            let made = way_of(&next, &key, &text, "").unwrap();
+            let held = made.client_auth_cert_resolver.resolve(&[], &[]).unwrap();
+            let chain: Result<Vec<_>, _> =
+                CertificateDer::pem_slice_iter(text.as_bytes()).collect();
+            assert_eq!(held.cert, chain.unwrap());
         }
     }
 
@@ -1304,7 +1571,11 @@ mod tests {
         })
         .to_string();
         let large = "a".repeat(usize::try_from(ANSWER_BYTES).unwrap() + 1);
-        let sent = "TOD_FRONT_HOST_NAME is not set";
+        let sent = "the send";
+        let send = |_: &Arc<ClientConfig>, event: &Value| match request(event) {
+            Ok(_) => Err(sent.into()),
+            Err(fault) => Err(fault),
+        };
         let over = "the answer states 4194305 bytes";
         let mut ready = None;
         for (event, says, read) in [
@@ -1316,7 +1587,7 @@ mod tests {
             (event.as_str(), sent, 4),
         ] {
             let next = answered("200 OK", ID, event);
-            let serve = |event: &[u8]| served(&mut ready, value, event);
+            let serve = |event: &[u8]| served(&mut ready, value, send, event);
             let (done, log, _) = turned(next, answered("202 Accepted", "", ""), serve);
             assert_eq!((done, log), (Ok(()), vec![format!("front: an-id: {says}")]));
             assert_eq!((reads.get(), ready.is_some()), (read, read == 4), "{says}");
