@@ -1,0 +1,435 @@
+use std::mem;
+
+use tod_core::ports::record_store::Record;
+use tod_core::records::{
+    DestinationId, EventId, Key, Operation, OperationId, OperationState, TaskId,
+};
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::verbs::{EffectRequest, WakeContext};
+
+use super::inputs::{Bundle, Delivered, Inputs};
+use super::judgment::{Delivery, FORM, Ground, Judgment, Repeats, report, verdict};
+use crate::peer::document::{Act, Refusal, check};
+use crate::peer::{Course, Event, Move, finish};
+
+/// An unexpected pair of state and event makes `next` enter `State::Over` and return `Move::Exit`.
+pub struct Triage {
+    destination: DestinationId,
+    state: State,
+}
+
+enum State {
+    Waking(Inputs),
+    Reading(Case, Bundle),
+    InSession(Case, Bundle),
+    Judging(EventId),
+    Over,
+}
+
+struct Case {
+    task: TaskId,
+    delivery: Delivery,
+}
+
+impl Triage {
+    #[must_use]
+    pub const fn new(destination: DestinationId, inputs: Inputs) -> Self {
+        Self {
+            destination,
+            state: State::Waking(inputs),
+        }
+    }
+
+    fn wake(&self, context: WakeContext, inputs: Inputs) -> (State, Move) {
+        let task = context.task;
+        let own @ [report_id, _] = [report(), verdict(task.id)].map(|kind| {
+            let (home, serves) = (task.compartment, task.serves);
+            OperationId::derive(home, task.id, serves, &kind, &self.destination)
+        });
+        let own_confirmed =
+            |row: &Operation| own.contains(&row.id) && row.state == OperationState::Confirmed;
+        if !context.operations.iter().all(own_confirmed) {
+            return (State::Over, Move::Exit);
+        }
+        let pending = context.pending_events;
+        if !context.operations.is_empty() {
+            return (State::Over, finish(pending));
+        }
+        let agreed = inputs.filter(|inputs| pending == [inputs.delivery.event]);
+        let Some(Delivered { delivery, bundle }) = agreed else {
+            return (State::Over, Move::Exit);
+        };
+        let task = task.id;
+        let case = Case { task, delivery };
+        let Some(bundle) = bundle else {
+            return self.quiet(case, Ground::Empty);
+        };
+        let read = RunRequest::Read(Key::Operation(report_id));
+        (State::Reading(case, bundle), Move::Ask(read))
+    }
+
+    fn held(&self, case: Case, bundle: Bundle, reply: RunReply) -> (State, Move) {
+        let finding = bundle.finding;
+        match reply {
+            RunReply::Record(Record::Operation(row)) if row.state == OperationState::Confirmed => {
+                let operation = row.id;
+                self.judge(case, |delivery| Judgment::Repeat {
+                    v: FORM,
+                    delivery,
+                    ground: Ground::SameKey,
+                    finding,
+                    repeats: Repeats { finding, operation },
+                })
+            }
+            RunReply::Refused(RunRefusal::Denied) => {
+                (State::InSession(case, bundle), Move::Session)
+            }
+            _ => (State::Over, Move::Exit),
+        }
+    }
+
+    fn judged(&self, case: Case, bundle: Bundle, act: Result<Act, Refusal>) -> (State, Move) {
+        match act {
+            Ok(Act::New(suspected_cause)) => self.judge(case, |delivery| Judgment::New {
+                v: FORM,
+                delivery,
+                finding: bundle.finding,
+                observed: bundle.observed,
+                reproduction: None,
+                suspected_cause,
+            }),
+            Ok(Act::Quiet) => self.quiet(case, Ground::Judged),
+            Err(_) => (State::Over, Move::Exit),
+        }
+    }
+
+    fn quiet(&self, case: Case, ground: Ground) -> (State, Move) {
+        self.judge(case, |delivery| Judgment::Quiet {
+            v: FORM,
+            delivery,
+            ground,
+        })
+    }
+
+    fn judge(&self, case: Case, judgment: impl FnOnce(Delivery) -> Judgment) -> (State, Move) {
+        let event = case.delivery.event;
+        let judgment = judgment(case.delivery);
+        let (kind, payload) = (judgment.kind(case.task), judgment.payload());
+        let effect = EffectRequest::new(kind, self.destination.clone(), payload);
+        let request = RunRequest::RequestEffect(effect);
+        (State::Judging(event), Move::Ask(request))
+    }
+}
+
+impl Course for Triage {
+    fn next(&mut self, event: Event) -> Move {
+        let (state, step) = match (mem::replace(&mut self.state, State::Over), event) {
+            (State::Waking(inputs), Event::Context(context)) => self.wake(context, inputs),
+            (State::Reading(case, bundle), Event::Reply(reply)) => self.held(case, bundle, reply),
+            (State::InSession(case, bundle), Event::Ended(end, document)) => {
+                self.judged(case, bundle, check(end, &document))
+            }
+            (
+                State::Judging(event),
+                Event::Reply(RunReply::Effect(_, OperationState::Confirmed)),
+            ) => (State::Over, finish(vec![event])),
+            _ => (State::Over, Move::Exit),
+        };
+        self.state = state;
+        step
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{
+        CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventId, Key,
+        Operation, OperationId, OperationState, ScopeId, Serves, Statement, SubjectId, Task,
+        TaskId, Timestamp,
+    };
+    use tod_core::run::{RunRefusal, RunReply, RunRequest};
+    use tod_core::verbs::{EffectRequest, Step, StepEnd, WakeContext};
+
+    use super::Triage;
+    use crate::link::TurnEnd;
+    use crate::peer::{Course, Event, Move, Plain};
+    use crate::triage::inputs::{Bundle, Delivered, Inputs};
+    use crate::triage::judgment::{Delivery, FORM, Ground, Judgment, Observed, Repeats};
+
+    const AT: Timestamp = Timestamp::from_millis(5);
+
+    fn event(draw: u128) -> EventId {
+        EventId::mint(AT, draw).unwrap()
+    }
+
+    fn task_id(draw: u128) -> TaskId {
+        TaskId::mint(AT, draw).unwrap()
+    }
+
+    fn finding() -> SubjectId {
+        SubjectId::mint(AT, 0xf1).unwrap()
+    }
+
+    fn destination() -> DestinationId {
+        DestinationId::new("reports").unwrap()
+    }
+
+    fn task(serves: Serves) -> Task {
+        let scope = ScopeId::mint(AT, 1).unwrap();
+        Task::new(task_id(7), serves, scope, CompartmentId::of(scope), AT)
+    }
+
+    fn row(kind: &str, by: TaskId, state: OperationState) -> Operation {
+        let task = task(Serves::Finding(finding()));
+        let kind = EffectKind::new(kind).unwrap();
+        let home = task.compartment;
+        let id = OperationId::derive(home, by, task.serves, &kind, &destination());
+        let hash = ContentHash::of(b"");
+        let mut row = Operation::new(id, by, hash, destination(), task.scope, home, AT);
+        row.state = state;
+        row
+    }
+
+    fn verdict() -> String {
+        format!("verdict.{}", task_id(7))
+    }
+
+    fn delivery() -> Delivery {
+        Delivery {
+            key: DeliveryKey::new("atlas-41-7").unwrap(),
+            event: event(1),
+            payload: ContentHash::of(b"envelope"),
+        }
+    }
+
+    fn observed() -> Observed {
+        Observed {
+            build: "atlas-41".into(),
+            seed: 7,
+            invariant: "login_times_out".into(),
+        }
+    }
+
+    fn bundle() -> Inputs {
+        Some(Delivered {
+            delivery: delivery(),
+            bundle: Some(Bundle {
+                finding: finding(),
+                observed: observed(),
+            }),
+        })
+    }
+
+    fn empty() -> Inputs {
+        Some(Delivered {
+            delivery: delivery(),
+            bundle: None,
+        })
+    }
+
+    fn context(serves: Serves, rows: &[Operation], pending: &[EventId]) -> Event {
+        let (rows, pending) = (rows.to_vec(), pending.to_vec());
+        Event::Context(WakeContext::new(
+            task(serves),
+            vec![],
+            rows,
+            vec![],
+            pending,
+        ))
+    }
+
+    fn woken(inputs: Inputs, rows: &[Operation], pending: &[EventId]) -> Move {
+        let serves = Serves::Finding(finding());
+        Triage::new(destination(), inputs).next(context(serves, rows, pending))
+    }
+
+    fn finish(pending: &[EventId]) -> Move {
+        let step = Step::new(pending.to_vec(), vec![], vec![], StepEnd::Finish);
+        Move::Ask(RunRequest::CommitStep(step))
+    }
+
+    fn requests(kind: &str, judgment: &Judgment) -> Move {
+        let kind = EffectKind::new(kind).unwrap();
+        let effect = EffectRequest::new(kind, destination(), judgment.payload());
+        Move::Ask(RunRequest::RequestEffect(effect))
+    }
+
+    fn quiet(ground: Ground) -> Move {
+        let judgment = Judgment::Quiet {
+            v: FORM,
+            delivery: delivery(),
+            ground,
+        };
+        requests(&verdict(), &judgment)
+    }
+
+    fn read() -> Move {
+        let report = row("report", task_id(99), OperationState::Confirmed);
+        Move::Ask(RunRequest::Read(Key::Operation(report.id)))
+    }
+
+    #[test]
+    fn a_confirmed_judgment_of_the_task_is_finished_with_every_pending_event() {
+        for kind in ["report", &verdict()] {
+            let own = row(kind, task_id(7), OperationState::Confirmed);
+            let pending = [event(1), event(2)];
+            assert_eq!(
+                woken(bundle(), &[own], &pending[..1]),
+                finish(&pending[..1])
+            );
+            let own = row(kind, task_id(7), OperationState::Confirmed);
+            assert_eq!(woken(None, &[own], &pending), finish(&pending));
+        }
+    }
+
+    #[test]
+    fn an_operation_the_course_cannot_finish_ends_the_run() {
+        let own = |state| row(&verdict(), task_id(7), state);
+        let foreign = row("note", task_id(7), OperationState::Confirmed);
+        for rows in [
+            vec![own(OperationState::Failed)],
+            vec![own(OperationState::Intended)],
+            vec![own(OperationState::Confirmed), foreign],
+        ] {
+            assert_eq!(woken(bundle(), &rows, &[event(1)]), Move::Exit, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn inputs_that_disagree_with_the_pending_events_end_the_run() {
+        for (inputs, pending) in [
+            (bundle(), vec![]),
+            (bundle(), vec![event(1), event(2)]),
+            (bundle(), vec![event(2)]),
+            (empty(), vec![event(2)]),
+            (None, vec![event(1)]),
+        ] {
+            assert_eq!(woken(inputs, &[], &pending), Move::Exit, "{pending:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_delivery_is_judged_quiet_with_no_session() {
+        let mut course = Triage::new(destination(), empty());
+        let step = course.next(context(Serves::Goal, &[], &[event(1)]));
+        assert_eq!(step, quiet(Ground::Empty));
+    }
+
+    fn reading() -> Triage {
+        let mut course = Triage::new(destination(), bundle());
+        let wake = context(Serves::Finding(finding()), &[], &[event(1)]);
+        assert_eq!(course.next(wake), read());
+        course
+    }
+
+    fn reply(reply: RunReply) -> Event {
+        Event::Reply(reply)
+    }
+
+    fn refused(refusal: RunRefusal) -> Event {
+        reply(RunReply::Refused(refusal))
+    }
+
+    #[test]
+    fn a_confirmed_report_ends_repeat_and_an_absent_one_asks_a_session() {
+        let held = |state| row("report", task_id(99), state);
+        let record = |row| reply(RunReply::Record(Record::Operation(row)));
+        let confirmed = held(OperationState::Confirmed);
+        let repeat = Judgment::Repeat {
+            v: FORM,
+            delivery: delivery(),
+            ground: Ground::SameKey,
+            finding: finding(),
+            repeats: Repeats {
+                finding: finding(),
+                operation: confirmed.id,
+            },
+        };
+        let step = reading().next(record(confirmed));
+        assert_eq!(step, requests(&verdict(), &repeat));
+        assert_eq!(reading().next(refused(RunRefusal::Denied)), Move::Session);
+        let dispatched = record(held(OperationState::Dispatched));
+        assert_eq!(reading().next(dispatched), Move::Exit);
+        assert_eq!(reading().next(refused(RunRefusal::Busy)), Move::Exit);
+    }
+
+    fn behind_a_session(event: Event) -> (Triage, Move) {
+        let mut course = reading();
+        assert_eq!(course.next(refused(RunRefusal::Denied)), Move::Session);
+        let step = course.next(event);
+        (course, step)
+    }
+
+    fn ended(document: &str) -> Event {
+        Event::Ended(TurnEnd::EndTurn, document.into())
+    }
+
+    #[test]
+    fn a_checked_act_requests_its_judgment_from_host_values() {
+        let new = |cause: Option<&str>| {
+            let judgment = Judgment::New {
+                v: FORM,
+                delivery: delivery(),
+                finding: finding(),
+                observed: observed(),
+                reproduction: None,
+                suspected_cause: cause.map(|cause| Statement::new(cause).unwrap()),
+            };
+            requests("report", &judgment)
+        };
+        let caused = r#"{"act":"new","cause":"a timer"}"#;
+        assert_eq!(behind_a_session(ended(caused)).1, new(Some("a timer")));
+        assert_eq!(behind_a_session(ended(r#"{"act":"new"}"#)).1, new(None));
+        let judged = behind_a_session(ended(r#"{"act":"quiet"}"#)).1;
+        assert_eq!(judged, quiet(Ground::Judged));
+    }
+
+    #[test]
+    fn a_refused_document_and_a_refused_call_end_the_run() {
+        for event in [
+            ended(r#"{"act":"post"}"#),
+            Event::Ended(TurnEnd::Failed, vec![]),
+            Event::Refused(RunRefusal::Denied),
+        ] {
+            assert_eq!(behind_a_session(event.clone()).1, Move::Exit, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_judgment_is_finished_behind_confirmed_alone() {
+        let judged = || behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
+        let id = row("report", task_id(7), OperationState::Confirmed).id;
+        let mut course = judged();
+        let confirmed = reply(RunReply::Effect(id, OperationState::Confirmed));
+        assert_eq!(course.next(confirmed), finish(&[event(1)]));
+        assert_eq!(course.next(reply(RunReply::Stepped)), Move::Exit);
+        let unknown = reply(RunReply::Effect(id, OperationState::Unknown));
+        assert_eq!(judged().next(unknown), Move::Exit);
+        assert_eq!(judged().next(refused(RunRefusal::Busy)), Move::Exit);
+    }
+
+    #[test]
+    fn plain_hosts_a_session_finishes_on_quiet_and_exits_on_new() {
+        let begun = || {
+            let mut plain = Plain::default();
+            let wake = context(Serves::Goal, &[], &[event(1), event(2)]);
+            assert_eq!(plain.next(wake), Move::Session);
+            plain
+        };
+        let finished = begun().next(ended(r#"{"act":"quiet"}"#));
+        assert_eq!(finished, finish(&[event(1), event(2)]));
+        assert_eq!(begun().next(ended(r#"{"act":"new"}"#)), Move::Exit);
+    }
+
+    #[test]
+    fn plain_sends_its_finishing_step_once_more_behind_busy() {
+        let mut plain = Plain::default();
+        plain.next(context(Serves::Goal, &[], &[event(1)]));
+        plain.next(ended(r#"{"act":"quiet"}"#));
+        let repeated = plain.next(refused(RunRefusal::Busy));
+        assert_eq!(repeated, finish(&[event(1)]));
+        assert_eq!(plain.next(refused(RunRefusal::Busy)), Move::Exit);
+        assert_eq!(plain.next(reply(RunReply::Stepped)), Move::Exit);
+    }
+}

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::triage::route::{Routed, Source};
+use tod_core::ports::destination::Write;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
@@ -9,12 +10,15 @@ use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event,
-    InstructionVersion, ModelVersion, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId,
-    Timestamp, WorkerId,
+    InstructionVersion, ModelVersion, Operation, Scope, ScopeId, SourceCursor, SourceId, Task,
+    TaskId, Timestamp, WorkerId,
 };
 use tod_core::run::RunReply;
 use tod_core::verbs::ProviderPolicy;
 use tod_kernel::{Kernel, PassKind, RunLimits, Worker};
+
+use crate::hosting::Script;
+use crate::peer::{Looped, Sessions};
 
 const START: Timestamp = Timestamp::from_millis(1_000_000);
 const STALE_AFTER_MS: u64 = 10_000;
@@ -34,7 +38,9 @@ pub struct World {
     ports: InMemoryPorts,
     kernel: Kernel,
     worker: Worker,
+    runner: Arc<InMemoryRunner>,
     run_tasks: Arc<Mutex<Vec<TaskId>>>,
+    sessions: Arc<Sessions>,
 }
 
 struct Exits;
@@ -65,7 +71,7 @@ impl World {
             tasks.push(task);
             Box::new(Exits)
         }));
-        let worker = worker(ports.ports(), runner, &triage.source);
+        let worker = worker(ports.ports(), runner.clone(), &triage.source);
         let own = ports.worker().ports();
         let id = WorkerId::mint(START, own.entropy.next_u128()).unwrap();
         Self {
@@ -74,8 +80,46 @@ impl World {
             kernel: Kernel::new(own, id),
             ports,
             worker,
+            runner,
             run_tasks,
+            sessions: Arc::new(Sessions::new()),
         }
+    }
+
+    pub fn host(&self, script: Option<Script>) {
+        let (ports, sessions) = (self.ports(), self.sessions.clone());
+        let submitted = self.run_tasks.clone();
+        self.runner.on_submit(Box::new(move |task| {
+            let mut tasks = submitted.lock().unwrap_or_else(PoisonError::into_inner);
+            tasks.push(task);
+            let to = private_destination();
+            Box::new(Looped::new(&sessions, &ports, to, task, script.clone()))
+        }));
+    }
+
+    pub fn ports(&self) -> Ports {
+        self.ports.worker().ports()
+    }
+
+    pub fn operations(&self) -> Vec<Operation> {
+        let rows = self.ports.record_store().scan(RecordKind::Operation);
+        let rows = rows
+            .unwrap()
+            .into_iter()
+            .map(|row| match row.into_record() {
+                Record::Operation(operation) => operation,
+                other => panic!("{other:?} under an operation key"),
+            });
+        rows.collect()
+    }
+
+    pub fn writes(&self) -> Vec<Write> {
+        self.ports.destination().writes(&private_destination())
+    }
+
+    pub fn posted(&self) -> Vec<Vec<u8>> {
+        let forwards = self.ports.model_access().forwards();
+        forwards.into_iter().map(|sent| sent.body).collect()
     }
 
     pub fn push(&self, routed: Routed) {

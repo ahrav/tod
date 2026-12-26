@@ -736,3 +736,79 @@ fn the_built_peer_exits_0_behind_stepped_and_failed_where_its_input_ends_in_plac
         });
     }
 }
+
+#[test]
+fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_sessions_end() {
+    use tod::triage::course::Triage;
+    use tod::triage::inputs::{Bundle, Delivered};
+    use tod::triage::judgment::{Delivery, Observed};
+    use tod_core::records::{
+        ContentHash, DeliveryKey, DestinationId, EffectKind, Key, OperationId, OperationState,
+        SubjectId,
+    };
+    use tod_core::verbs::EffectRequest;
+
+    let at = Timestamp::from_millis(5);
+    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
+    let finding = SubjectId::mint(at, 2).expect("a time inside the id range");
+    let (home, serves) = (CompartmentId::of(scope), Serves::Finding(finding));
+    let pending = vec![events()[0]];
+    let row = Task::new(task(), serves, scope, home, at);
+    let context = WakeContext::new(row, vec![], vec![], vec![], pending.clone());
+    let to = DestinationId::new("reports").expect("a text");
+    let kind = |kind: &str| EffectKind::new(kind).expect("a label");
+    let derived = |kind| OperationId::derive(home, task(), serves, &kind, &to);
+    let verdict = format!("verdict.{}", task());
+    let payload = format!(
+        r#"{{"verdict":"quiet","v":1,"delivery":{{"key":"k","event":"{}","payload":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}},"ground":"judged"}}"#,
+        pending[0]
+    );
+    let effect = EffectRequest::new(kind(&verdict), to.clone(), payload.into_bytes());
+    let step = Step::new(pending.clone(), vec![], vec![], StepEnd::Finish);
+    let expected = vec![
+        Entry::Sent(RunRequest::WakeContext),
+        Entry::Context,
+        Entry::Sent(RunRequest::Read(Key::Operation(derived(kind("report"))))),
+        Entry::Started,
+        asked(b"one"),
+        answered(b"1"),
+        Entry::Ended,
+        Entry::Sent(RunRequest::RequestEffect(effect)),
+        Entry::Sent(RunRequest::CommitStep(step)),
+    ];
+    let inputs = Delivered {
+        delivery: Delivery {
+            key: DeliveryKey::new("k").expect("a text"),
+            event: pending[0],
+            payload: ContentHash::of(b""),
+        },
+        bundle: Some(Bundle {
+            finding,
+            observed: Observed {
+                build: "b".into(),
+                seed: 7,
+                invariant: "i".into(),
+            },
+        }),
+    };
+    let replies = [
+        RunReply::WakeContext(context),
+        refused(RunRefusal::Denied),
+        model(b"1"),
+        RunReply::Effect(derived(kind(&verdict)), OperationState::Confirmed),
+        RunReply::Stepped,
+    ];
+    let log = Log::default();
+    let host = faulty(&log, None, &replies);
+    let link = ScriptedLink {
+        log: log.clone(),
+        written: [call(b"one"), end(TurnEnd::EndTurn)].concat(),
+        behind: Behind::OutputClosed,
+    };
+    let mut course = Triage::new(to.clone(), Some(inputs));
+    let ended = guarded("the peer's loop", move || {
+        tod::peer::run_course(host, Some(link), &mut course)
+    });
+    let found = log.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!((ended, found), (Ended::Stepped, expected));
+}
