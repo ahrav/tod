@@ -4,7 +4,7 @@ Area: Invariant tests
 The recovery tests distinguish a refused settlement from an applied settlement whose reply is lost. Both end the
 pass. The tests check the spend row after the interruption and after the next worker starts.
 
-**The cases the stage added.** Both stand in the module `dead_holds_plants` of
+**The cases the stage added.** Two stand in the module `dead_holds_plants` of
 `crates/tod-kernel/tests/acceptance_p5_takeover.rs`, over one run that leaves two dead holds. Each fails under one
 planted build that passed every case of `tod-kernel` before it.
 
@@ -17,7 +17,15 @@ planted build that passed every case of `tod-kernel` before it.
   takes a failed commit of a settle as no settle and goes on to the next hold. Row H6 refuses the last hold's commit,
   and the case of the failed reads fails a read.
 
-The module stands outside every judged prefix.
+A third case stands in the module `dead_holds` of the same file:
+
+- `a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id`: a row written past the kernel holds a
+  second hold under the id of a returning call's own hold, behind it. One leg writes it ahead of the settlement's read
+  and one between that read and its commit. `settle_applied` settles the hold of `Settlement::Reserved`, and the second
+  hold stays reserved. The planted build refuses a `Settlement::Reserved` hold whose id a second hold shares, as
+  `settle_applied` refuses a `Settlement::Dead` hold.
+
+Both modules stand outside every judged prefix.
 `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md` gives the ruling and the command that runs its cases at a seed.
 
 **Two planted builds read as equal.** Each passes every case of `tod-kernel`, and the configuration takes no entry

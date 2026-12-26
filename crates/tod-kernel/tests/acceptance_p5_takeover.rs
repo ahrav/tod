@@ -2521,6 +2521,41 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id() {
+        use tod_core::ports::record_store::Expect;
+        use tod_core::records::Hold;
+        let name = "a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id";
+        let mut draws = Stream::new(tod_seed(), name);
+        for commit in [3, 4] {
+            let policy = provider_policy(&mut draws);
+            let bodies = [drawn_bytes(&mut draws, 1, 400)];
+            let small = draws.between(1, 900);
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + small);
+            world.task("shared id");
+            let mut first = started(&world, &policy, &bodies);
+            let store = world.rig.worker_store();
+            let key = Key::Spend(world.rig.scope);
+            before_commit_number(&first, commit, move || {
+                let held = store.get(&key).unwrap().expect("a spend row");
+                let expect = Expect::Version(held.version());
+                let Record::Spend(mut row) = held.into_record() else {
+                    unreachable!()
+                };
+                let (id, at) = (row.holds[0].correlation, row.holds[0].reserved_at);
+                row.holds
+                    .push(Hold::new(id, Cost::from_billionths(small), at));
+                let put = Transaction::new().put(Record::Spend(row), expect);
+                assert_eq!(store.commit(put), Ok(()));
+            });
+            assert_eq!(turn(first.did(), RequestKind::ProviderCall).refused, None);
+            assert_eq!(first.store.ran().before_commit, commit);
+            let stands = vec![(small, START, None)];
+            assert_eq!(spent(&world), (price(&bodies[0]), stands), "{commit}");
+        }
+    }
+
+    #[test]
     fn a_live_hold_placed_again_under_a_judged_hold_s_id_stands() {
         let name = "a_live_hold_placed_again_under_a_judged_hold_s_id_stands";
         let mut draws = Stream::new(tod_seed(), name);
