@@ -708,6 +708,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-model-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tod-core",
+]
+
+[[package]]
 name = "tod-reference-reader"
 version = "0.1.0"
 dependencies = [
