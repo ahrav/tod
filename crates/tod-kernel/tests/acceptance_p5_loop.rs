@@ -6805,6 +6805,56 @@ mod acceptance {
             }
         }
 
+        #[test]
+        fn a_kept_walk_ends_at_a_claim_that_a_pause_refuses_at_its_last_conflict() {
+            let seed = tod_seed();
+            let name = "a_kept_walk_ends_at_a_claim_that_a_pause_refuses_at_its_last_conflict";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(4, 8);
+            let step = stream.between(50, 500);
+            let store_row = Key::Scope(ScopeId::STORE);
+
+            let (mut fx, kept, wait) = parked(seed, page, step);
+            arrive(&fx, "done", wait);
+            assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
+            let second = fx.task("second");
+            assert!(fx.listed(second), "a second claimable task");
+            let rows = |fx: &Fixture| [kept, second].map(|task| fx.rig.task(task).0);
+            let before = rows(&fx);
+            assert_eq!(before[0].state, TaskState::Pending, "the kept task");
+            let mut paused = Scope::store(fx.rig.at());
+            paused.paused_at = Some(fx.rig.at());
+            let (store, pause) = (fx.store.clone(), peer_put(&fx.rig, Record::Scope(paused)));
+            let bumps = [(); 7].map(|()| bump_row(fx.rig.worker_store(), Key::Task(kept)));
+            fx.store.before_get(Key::Task(kept), move || {
+                store.before_commit(pause);
+                for bump in bumps {
+                    store.before_commit(bump);
+                }
+            });
+            let attempts = fx.store.commit_attempts().len();
+            let (row_reads, page_reads) = (fx.store.reads(&store_row), claimable_pages(&fx));
+            let did = stepped(&mut fx, step);
+            assert_eq!(
+                (
+                    did,
+                    fx.store.reads(&store_row) - row_reads,
+                    claimable_pages(&fx) - page_reads
+                ),
+                (PassKind::Idle, 9, 0),
+                "the pass ends at the kept task's claim, which reads the store's row once a plan and once more, and reads no page"
+            );
+            let mut refused = fx.store.commit_attempts().split_off(attempts);
+            refused.retain(Result::is_err);
+            let mut conflicts = vec![Err(CommitError::Conflict(Key::Task(kept))); 7];
+            conflicts.push(Err(CommitError::Conflict(store_row)));
+            assert_eq!(
+                refused, conflicts,
+                "the kept task's claim meets the pause at its eighth commit"
+            );
+            assert_eq!(rows(&fx), before, "nothing granted");
+        }
+
         fn pending_pages(fx: &Fixture) -> usize {
             let entry = IndexEntry::PendingSource(fx.rig.source.clone());
             let pages = fx.store.page_reads();
