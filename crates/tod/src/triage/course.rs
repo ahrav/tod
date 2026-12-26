@@ -114,7 +114,9 @@ impl Triage {
         let case = Case { task, delivery };
         match (bundle, serves) {
             (None, Serves::Goal) => self.quiet(case, Ground::Empty),
-            (Some(bundle), Serves::Finding(finding)) if bundle.finding == finding => {
+            (Some(bundle), Serves::Finding(finding))
+                if bundle.finding == finding && bundle.is_derived() =>
+            {
                 match Standing::at(&bundle.observed, &context.waits, inputs.replay) {
                     Some(standing) => {
                         let read = RunRequest::Read(Key::Operation(own[0]));
@@ -293,7 +295,7 @@ mod tests {
     }
 
     fn finding() -> SubjectId {
-        SubjectId::mint(AT, 0xf1).unwrap()
+        tod_core::ports::failure_bundles::finding("atlas-41", 7, "login_times_out").unwrap()
     }
 
     fn destination() -> DestinationId {
@@ -935,19 +937,6 @@ mod tests {
 
     #[test]
     fn a_replay_is_refused_and_a_report_states_no_reproduction_where_none_is_allowed_or_done() {
-        let mut unnamed = bundle().unwrap();
-        unnamed.bundle.as_mut().unwrap().observed.build = "a build".into();
-        let named = Judgment::New {
-            v: FORM,
-            delivery: delivery(),
-            finding: finding(),
-            observed: unnamed.bundle.clone().unwrap().observed,
-            reproduction: None,
-            suspected_cause: None,
-        };
-        let unnamed: Snapshot = Some(unnamed).into();
-        assert_eq!(said(unnamed.clone(), &[], REPLAY).1, Move::Exit);
-        assert_eq!(said(unnamed, &[], NEW).1, requests("report", &named));
         let done = wait(1, WaitState::Completed);
         for (replay, waits) in [
             (exited(0), vec![done.clone()]),
@@ -961,6 +950,47 @@ mod tests {
             assert_eq!(said(inputs, &waits, NEW).1, reported(None), "{waits:?}");
         }
         assert_eq!(said(bundle(), &[], NEW).1, reported(None));
+    }
+
+    #[test]
+    fn a_build_outside_the_grammar_is_judged_with_no_replay() {
+        let mut inputs = bundle().unwrap();
+        let bundle = inputs.bundle.as_mut().unwrap();
+        bundle.observed.build = "an atlas".into();
+        let observed = bundle.observed.clone();
+        let (build, seed, invariant) = (&observed.build, observed.seed, &observed.invariant);
+        let found = tod_core::ports::failure_bundles::finding(build, seed, invariant).unwrap();
+        bundle.finding = found;
+        let report = Judgment::New {
+            v: FORM,
+            delivery: delivery(),
+            finding: found,
+            observed,
+            reproduction: None,
+            suspected_cause: None,
+        };
+        for (document, expected) in [(REPLAY, Move::Exit), (NEW, requests("report", &report))] {
+            let mut course = Triage::new(destination(), Some(inputs.clone()));
+            let step = course.next(context(Serves::Finding(found), &[], &[event(1)]));
+            assert!(matches!(step, Move::Ask(RunRequest::Read(_))), "{step:?}");
+            assert_eq!(course.next(refused(RunRefusal::Denied)), Move::Session);
+            assert_eq!(course.next(ended(document)), expected, "{document}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_whose_finding_is_not_the_one_of_its_fields_ends_the_run() {
+        let changes: [fn(&mut Observed); 3] = [
+            |observed| observed.build = "atlas-42".into(),
+            |observed| observed.seed = 8,
+            |observed| observed.invariant = "login_hangs".into(),
+        ];
+        for change in changes {
+            let mut inputs = bundle().unwrap();
+            change(&mut inputs.bundle.as_mut().unwrap().observed);
+            let step = woken(Some(inputs.clone()), &[], &[event(1)]);
+            assert_eq!(step, Move::Exit, "{inputs:?}");
+        }
     }
 
     #[test]

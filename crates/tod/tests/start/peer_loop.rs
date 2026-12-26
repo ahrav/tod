@@ -844,6 +844,7 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
     use tod::triage::course::Triage;
     use tod::triage::inputs::{Bundle, Delivered};
     use tod::triage::judgment::{Delivery, Observed};
+    use tod_core::ports::failure_bundles::finding;
     use tod_core::records::{
         ContentHash, DeliveryKey, DestinationId, EffectKind, Key, OperationId, OperationState,
         SubjectId,
@@ -852,7 +853,7 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
 
     let at = Timestamp::from_millis(5);
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
-    let finding = SubjectId::mint(at, 2).expect("a time inside the id range");
+    let finding: SubjectId = finding("b", 7, "i").expect("a bundle inside its bounds");
     let (home, serves) = (CompartmentId::of(scope), Serves::Finding(finding));
     let pending = vec![events()[0]];
     let row = Task::new(task(), serves, scope, home, at);

@@ -31,6 +31,13 @@ pub struct Bundle {
     pub observed: Observed,
 }
 
+impl Bundle {
+    pub(super) fn is_derived(&self) -> bool {
+        let observed = &self.observed;
+        finding(&observed.build, observed.seed, &observed.invariant) == Ok(self.finding)
+    }
+}
+
 pub type Inputs = Option<Delivered>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

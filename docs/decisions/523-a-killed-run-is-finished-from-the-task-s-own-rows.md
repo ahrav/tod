@@ -57,6 +57,12 @@ where `None` is a delivery that the course cannot use. The next ticket joins two
 that take it then keep their lines." The first sentence stands. The second ends: a type of its own holds the joined reads,
 so the unit rows that build an `Inputs` keep their lines.
 
+**The course derives a bundle's finding again.** At a wake it compares the bundle's `finding` with the finding that the
+build, the seed and the invariant give, beside the compare with the finding that the task serves, and ends the run where
+either differs. `typed` compares the same where host code reads the delivery. The fields of `Bundle` are public, so a
+caller of `Triage::new` could else report one failure under the finding of another. The campaign's lead ruled this row on
+26 December 2026.
+
 **The kill sweep's fault.** The case `a_kill_at_each_commit_ends_in_the_unkilled_runs_records` stops the worker's store
 handle behind each commit of the unkilled run and keeps every other port. That is a crash at a commit boundary. It is no
 power loss, no torn write and no failed read, and it stops no port call behind a landed commit. The sweep never places a
@@ -69,3 +75,5 @@ such a row. A second leg stops the handle inside the sandbox's submit, ahead of 
 - The row W5: "an operation outside the task's two derived ids, or one that is not `Confirmed`", with the move `Exit`. It
   stands for an operation outside the two ids, and for `Failed` and `Unknown`.
 - "An operation of the task that is not `Confirmed` ends each run with no step." It stands for `Failed` and `Unknown`.
+- "It compares the bundle's `finding` alone. That the build, the seed and the invariant derive that finding is checked
+  where host code types the delivery, in `typed`, and not again here." The course now checks both.
