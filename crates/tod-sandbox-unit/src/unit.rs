@@ -6,6 +6,8 @@ pub const MEMORY_MAX: u64 = 4 << 30;
 pub const TASKS_MAX: u32 = 256;
 pub const PLACE_MAX: u64 = 1 << 30;
 
+const COVERED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
+
 /// One transient service of the calling user's service manager.
 #[derive(Debug)]
 pub struct Unit<'a> {
@@ -22,6 +24,8 @@ pub struct Unit<'a> {
 impl Unit<'_> {
     #[must_use]
     pub fn words(&self) -> Option<Vec<OsString>> {
+        let name = self.name;
+        // `env -i` reads a leading `NAME=VALUE` as a pair.
         let first = self.wrap.first()?.to_str()?;
         if !first.starts_with('/') || first.contains('=') {
             return None;
@@ -31,7 +35,8 @@ impl Unit<'_> {
         let mut words = vec![
             "--user".into(),
             "--quiet".into(),
-            format!("--unit={}", self.name).into(),
+            format!("--unit={name}").into(),
+            format!("--description={name}").into(),
             "--wait".into(),
             "--pipe".into(),
             "--collect".into(),
@@ -39,21 +44,29 @@ impl Unit<'_> {
         let mut property = |text: &str| words.extend(["--property".into(), text.into()]);
         property("NoNewPrivileges=yes");
         property("ProtectControlGroups=yes");
+        property("ReadOnlyPaths=/sys/fs/cgroup");
         property("PrivateUsers=yes");
         property("PrivateNetwork=yes");
+        property("PrivateIPC=yes");
         property("ProtectSystem=strict");
         property("ProtectHome=tmpfs");
         property(&format!("InaccessiblePaths={hidden}"));
         property(&format!("TemporaryFileSystem={cover}:ro"));
         for path in self.seen {
-            property(&format!("BindReadOnlyPaths={}", plain(path)?));
+            let path = plain(path)?;
+            // Of two mounts at one path the manager keeps the bind.
+            if COVERED.contains(&path) || [hidden, cover, place].contains(&path) {
+                return None;
+            }
+            property(&format!("BindReadOnlyPaths={path}"));
         }
-        for path in ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"] {
+        for path in COVERED {
             property(&format!("TemporaryFileSystem={path}:ro"));
         }
         property(&format!("TemporaryFileSystem={place}:size={PLACE_MAX}"));
         property(&format!("WorkingDirectory={place}"));
         property(&format!("RuntimeMaxSec={}ms", self.run_max_ms));
+        property("KillSignal=SIGKILL");
         property(&format!("MemoryMax={MEMORY_MAX}"));
         property(&format!("TasksMax={TASKS_MAX}"));
         words.extend(["--", "/usr/bin/env", "-i"].map(OsString::from));
@@ -65,9 +78,11 @@ impl Unit<'_> {
     }
 }
 
-/// The manager splits a property's value at white space and `:`, and expands `%` in it.
+/// The manager splits a property's value at white space and `:`, reads quotes and backslashes in it and expands `%`.
 fn plain(path: &Path) -> Option<&str> {
     let text = path.to_str()?;
-    let own = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
-    (path.is_absolute() && text.bytes().all(own)).then_some(text)
+    let mut parts = text.strip_prefix('/')?.split('/');
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
+    let normal = parts.all(|part| !matches!(part, "" | "." | ".."));
+    (normal && text.bytes().all(allowed)).then_some(text)
 }

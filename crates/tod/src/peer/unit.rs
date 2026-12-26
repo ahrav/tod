@@ -20,19 +20,17 @@ pub const LINK_PORT: u16 = 8470;
 pub struct SessionUnit {
     pub client: PathBuf,
     pub user: fn() -> io::Result<u32>,
-    pub names: fn() -> io::Result<Vec<u8>>,
     pub image: PathBuf,
     pub words: Vec<OsString>,
-    pub settings: cli::Unit,
+    pub settings: cli::UnitSettings,
 }
 
 impl SessionUnit {
     #[must_use]
-    pub fn new(image: PathBuf, words: Vec<OsString>, settings: cli::Unit) -> Self {
+    pub fn new(image: PathBuf, words: Vec<OsString>, settings: cli::UnitSettings) -> Self {
         Self {
             client: unit::CLIENT.into(),
             user: || fs::metadata("/proc/self").map(|found| found.uid()),
-            names: names::own,
             image,
             words,
             settings,
@@ -45,6 +43,10 @@ impl SessionUnit {
         };
         let image = self.image.canonicalize()?;
         let (session, place) = (Path::new(session), Path::new(place));
+        let cover = &self.settings.cover;
+        if !session.starts_with(cover) || !place.starts_with(cover) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let task = session.file_name().and_then(OsStr::to_str);
         let task = task.and_then(|name| name.parse::<TaskId>().ok());
         let task = task.ok_or(ErrorKind::InvalidInput)?;
@@ -58,7 +60,7 @@ impl SessionUnit {
             name: &format!("tod-session-{task}"),
             run_max_ms: LIMITS.deadline_ms,
             hidden: &self.settings.hide,
-            cover: &self.settings.cover,
+            cover,
             seen: &seen,
             place,
             wrap: &self.settings.wrap,
@@ -74,7 +76,7 @@ impl Hosting for SessionUnit {
     type Child = Child;
 
     fn own_names(&self) -> Option<io::Result<Vec<u8>>> {
-        Some((self.names)())
+        Some(names::own())
     }
 
     fn start(self) -> io::Result<(ChildStdin, ChildStdout, Child)> {

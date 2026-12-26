@@ -5,7 +5,7 @@ use super::TurnEnd;
 
 pub const BODY_MAX: usize = tod_core::run::MAX_FRAME_BODY_LEN - 4;
 pub const DOCUMENT_MAX: usize = 65_536;
-pub const NAMES_MAX: usize = 256;
+const NAMES_MAX: usize = 256;
 
 const CALL: u8 = 1;
 const END: u8 = 2;

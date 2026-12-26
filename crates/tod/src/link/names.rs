@@ -1,17 +1,16 @@
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, Write};
 
 const KINDS: [&str; 4] = ["user", "mnt", "net", "pid"];
 
 /// The calling process's own four namespace names, one a line, in the form of `/proc/self/ns`.
 pub fn own() -> io::Result<Vec<u8>> {
-    let mut names = String::new();
+    let mut names = Vec::new();
     for kind in KINDS {
-        let name = fs::read_link(format!("/proc/self/ns/{kind}"))?.into_os_string();
-        names.push_str(&name.into_string().map_err(|_| ErrorKind::InvalidData)?);
-        names.push('\n');
+        let name = fs::read_link(format!("/proc/self/ns/{kind}"))?;
+        writeln!(names, "{}", name.display())?;
     }
-    Ok(names.into_bytes())
+    Ok(names)
 }
 
 /// `all_differ` returns `true` where both texts hold the four names in their form and the two names of each kind
@@ -28,9 +27,10 @@ fn numbers(names: &[u8]) -> Option<[u64; 4]> {
     for (kind, number) in KINDS.iter().zip(&mut numbers) {
         let line = lines.next()?;
         let digits = line.strip_prefix(kind)?.strip_prefix(":[")?;
-        *number = digits.strip_suffix("]\n")?.parse().ok()?;
+        let digits = digits.strip_suffix("]\n")?;
+        *number = digits.parse().ok()?;
         // `parse` also reads `+1` and `01` as 1.
-        if line != format!("{kind}:[{number}]\n") {
+        if digits != number.to_string() {
             return None;
         }
     }

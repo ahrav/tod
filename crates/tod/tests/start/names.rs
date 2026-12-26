@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{self, Cursor, ErrorKind, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::link::{TurnEnd, write_answer, write_call, write_end, write_names};
@@ -8,11 +10,12 @@ use tod_core::records::{CompartmentId, ScopeId, Serves, Task, Timestamp};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WakeContext};
 
-use crate::peer::task;
-use crate::peer_loop::QUIET;
+use crate::agent::Act;
+use crate::peer::{guarded, task};
+use crate::peer_loop::{QUIET, Sessions};
 
-const OWN: &str = "user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\n";
-const LINK: &str = "user:[5]\nmnt:[6]\nnet:[7]\npid:[8]\n";
+const OWN: &str = "user:[4026531837]\nmnt:[4026531841]\nnet:[4026531840]\npid:[4026531836]\n";
+const LINK: &str = "user:[4026532705]\nmnt:[4026532706]\nnet:[4026532709]\npid:[4026532711]\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
@@ -157,7 +160,6 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     };
     let mut refused: Vec<String> = (0..4).map(|at| with(at, own[at])).collect();
     refused.extend([
-        OWN.to_owned(),
         with(1, "\n"),
         [lines[1], lines[0], lines[2], lines[3]].concat(),
         [LINK, "uts:[9]\n"].concat(),
@@ -165,11 +167,11 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
         lines[..3].concat(),
         LINK.trim_end().to_owned(),
         with(0, "user:[]\n"),
-        with(0, "user:[01]\n"),
-        with(0, "user:[+5]\n"),
-        with(0, "user:5\n"),
-        with(0, " user:[5]\n"),
-        with(0, "cgroup:[5]\n"),
+        with(0, "user:[04026531837]\n"),
+        with(0, "user:[+4026532705]\n"),
+        with(0, "user:4026532705\n"),
+        with(0, " user:[4026532705]\n"),
+        with(0, "cgroup:[4026532705]\n"),
     ]);
     let ended = (Ended::NoStep, opened(&[Entry::Ended]));
     for link in refused {
@@ -179,6 +181,60 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     for own in [None, Some(""), Some("user:[1]\nmnt:[2]\nnet:[3]\n")] {
         let frames = [names(LINK), session()].concat();
         assert_eq!(hosted(own, Some(frames)), ended, "the peer's own: {own:?}");
+    }
+}
+
+struct LiveLink {
+    words: Vec<OsString>,
+    own: Vec<u8>,
+}
+
+impl Hosting for LiveLink {
+    type Input = ChildStdin;
+    type Output = ChildStdout;
+    type Child = Child;
+
+    fn own_names(&self) -> Option<io::Result<Vec<u8>>> {
+        Some(Ok(self.own.clone()))
+    }
+
+    fn start(self) -> io::Result<(ChildStdin, ChildStdout, Child)> {
+        let mut link = Command::new(env!("CARGO_BIN_EXE_tod"))
+            .arg("link")
+            .args(self.words)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input = link.stdin.take().expect("a piped input");
+        let output = link.stdout.take().expect("a piped output");
+        Ok((input, output, link))
+    }
+
+    fn end(mut link: Child) -> io::Result<()> {
+        link.wait().map(drop)
+    }
+}
+
+#[test]
+fn the_built_link_runs_its_session_only_under_a_peer_with_four_other_names() {
+    let shared = tod::link::names::own().expect("the names of this process");
+    for (own, ended) in [
+        (
+            b"user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\n".to_vec(),
+            Ended::Stepped,
+        ),
+        (shared, Ended::NoStep),
+    ] {
+        let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+        let sessions = Sessions::new("names-live", &acts);
+        let words = sessions.words(task()).split_off(1);
+        let link = LiveLink { words, own };
+        let host = Host(Log::default(), [context(), RunReply::Stepped].into());
+        let found = guarded("the peer's loop", move || run(host, Some(link)));
+        assert_eq!(found, ended);
+        sessions.finish();
     }
 }
 

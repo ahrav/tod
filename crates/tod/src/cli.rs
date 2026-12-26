@@ -17,7 +17,7 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
-    PeerInUnit(Vec<OsString>, Unit),
+    PeerWithUnit(Vec<OsString>, UnitSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub struct Link {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unit {
+pub struct UnitSettings {
     pub wrap: Vec<OsString>,
     pub hide: PathBuf,
     pub cover: PathBuf,
@@ -96,7 +96,7 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [--wrap <word>... --hide <directory> --cover <directory> [--show <path>]...] [<name>=<value>]... -- <program> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [<name>=<value>]... -- <program> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -160,25 +160,31 @@ fn peer(args: &[OsString]) -> Option<Line> {
             Some("--hide") if hide.is_none() => hide = Some(value.into()),
             Some("--cover") if cover.is_none() => cover = Some(value.into()),
             Some("--show") => show.push(value.into()),
+            Some("--hide" | "--cover") => return None,
             _ => break,
         }
         rest = behind;
     }
     let words = [places, rest].concat();
     link(&words).filter(|link| link.port.is_none())?;
-    match (hide, cover) {
-        (None, None) if wrap.is_empty() && show.is_empty() => Some(Line::Peer(words)),
-        (Some(hide), Some(cover)) if !wrap.is_empty() => {
-            let unit = Unit {
-                wrap,
-                hide,
-                cover,
-                show,
-            };
-            Some(Line::PeerInUnit(words, unit))
-        }
-        _ => None,
+    if words.len() == args.len() {
+        return Some(Line::Peer(words));
     }
+    let (hide, cover) = (hide?, cover?);
+    let switched = |word: &OsString| {
+        let word = word.to_str();
+        word.is_none_or(|word| word.contains("TOD_SESSION_TEST_NO_UNIT"))
+    };
+    if wrap.is_empty() || wrap.iter().any(switched) {
+        return None;
+    }
+    let unit = UnitSettings {
+        wrap,
+        hide,
+        cover,
+        show,
+    };
+    Some(Line::PeerWithUnit(words, unit))
 }
 
 /// `line` expects the arguments after the program name.
@@ -420,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_word_peer_takes_a_units_settings_whole_and_hands_the_link_none_of_them() {
-        use super::{Line, PEER_USAGE, Unit, line};
+        use super::{Line, PEER_USAGE, UnitSettings, line};
 
         let behind = ["A=1", "--", "/bin/p", "--wrap", "x"];
         let words = |settings: &[&str]| args(&[&["peer", "s", "w"], settings, &behind].concat());
@@ -428,19 +434,30 @@ mod tests {
             "--cover", "c", "--wrap", "/w", "--show", "p", "--wrap", "--", "--hide", "h", "--show",
             "q",
         ];
-        let unit = Unit {
+        let unit = UnitSettings {
             wrap: args(&["/w", "--"]),
             hide: PathBuf::from("h"),
             cover: PathBuf::from("c"),
             show: ["p", "q"].map(PathBuf::from).into(),
         };
         let link = args(&[&["s", "w"], &behind[..]].concat());
-        assert_eq!(line(words(&whole)), Ok(Line::PeerInUnit(link, unit)));
+        assert_eq!(line(words(&whole)), Ok(Line::PeerWithUnit(link, unit)));
         for refused in [
             &["--hide", "h", "--cover", "c"][..],
             &["--wrap", "/w", "--cover", "c"],
             &["--wrap", "/w", "--hide", "h"],
             &["--show", "p"],
+            &["--wrap", "/w"],
+            &[
+                "--wrap",
+                "/w",
+                "--wrap",
+                "TOD_SESSION_TEST_NO_UNIT=1",
+                "--hide",
+                "h",
+                "--cover",
+                "c",
+            ],
             &["--wrap", "/w", "--hide", "h", "--cover", "c", "--hide", "x"],
             &[
                 "--wrap", "/w", "--hide", "h", "--cover", "c", "--cover", "x",

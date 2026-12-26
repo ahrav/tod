@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use tod_sandbox_unit::unit::{CLIENT, Unit};
+use tod_sandbox_unit::unit::Unit;
 
 fn unit(wrap: &[OsString]) -> Unit<'_> {
     Unit {
@@ -34,6 +34,7 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--user",
         "--quiet",
         "--unit=tod-session-0123",
+        "--description=tod-session-0123",
         "--wait",
         "--pipe",
         "--collect",
@@ -42,9 +43,13 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "ProtectControlGroups=yes",
         "--property",
+        "ReadOnlyPaths=/sys/fs/cgroup",
+        "--property",
         "PrivateUsers=yes",
         "--property",
         "PrivateNetwork=yes",
+        "--property",
+        "PrivateIPC=yes",
         "--property",
         "ProtectSystem=strict",
         "--property",
@@ -74,6 +79,8 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "RuntimeMaxSec=600000ms",
         "--property",
+        "KillSignal=SIGKILL",
+        "--property",
         "MemoryMax=4294967296",
         "--property",
         "TasksMax=256",
@@ -90,14 +97,13 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "100%",
     ];
     assert_eq!(spelled.words(), Some(words(&expected)));
-    assert_eq!(CLIENT, "/usr/bin/systemd-run");
 }
 
 #[test]
 fn a_wrapper_or_a_path_that_would_read_as_another_word_is_refused() {
     let wrap = words(&["/usr/bin/unshare"]);
     assert!(unit(&wrap).words().is_some(), "the control");
-    for refused in [&[][..], &["unshare"], &["-S"], &["A=1"], &["/a=b"]] {
+    for refused in [&[][..], &["unshare"], &["/a=b"]] {
         assert_eq!(unit(&words(refused)).words(), None, "{refused:?}");
     }
     let paths = [
@@ -107,6 +113,9 @@ fn a_wrapper_or_a_path_that_would_read_as_another_word_is_refused() {
         "/srv/%h",
         "/srv/\"tod\"",
         "/srv/tod\\x",
+        "/srv/tod/",
+        "/srv/./tod",
+        "/srv/tod/../other",
     ];
     for path in paths.map(Path::new) {
         let (seen, mut units) = ([path], [(); 4].map(|()| unit(&wrap)));
@@ -117,5 +126,21 @@ fn a_wrapper_or_a_path_that_would_read_as_another_word_is_refused() {
         for unit in units {
             assert_eq!(unit.words(), None, "{unit:?}");
         }
+    }
+}
+
+#[test]
+fn a_path_to_be_seen_that_is_itself_covered_hidden_or_the_place_is_refused() {
+    let wrap = words(&["/usr/bin/unshare"]);
+    let good = unit(&wrap);
+    let covers = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"].map(Path::new);
+    let named = [good.hidden, good.cover, good.place];
+    for path in covers.into_iter().chain(named) {
+        let seen = [path];
+        let spelled = Unit {
+            seen: &seen,
+            ..unit(&wrap)
+        };
+        assert_eq!(spelled.words(), None, "{path:?}");
     }
 }

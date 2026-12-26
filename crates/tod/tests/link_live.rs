@@ -6,9 +6,11 @@ mod agent;
 #[path = "service/support.rs"]
 mod support;
 
-use std::fs::{self, File};
+use std::ffi::OsString;
+use std::fs;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
@@ -44,14 +46,12 @@ struct Live {
 }
 
 impl Live {
-    fn new(name: &str, port: Option<u16>, acts: &[Act]) -> Self {
+    fn new(name: &str, port: Option<u16>, program: Vec<OsString>) -> Self {
         let case = Case::new(name);
-        let [session, place, fifo] = ["session", "place", "fifo"].map(|at| case.root().join(at));
+        let [session, place] = ["session", "place"].map(|at| case.root().join(at));
         fs::create_dir(&session).expect("the session directory");
         fs::create_dir(&place).expect("the working place");
         fs::write(session.join("prompt.md"), "Say what failed.").expect("the prompt");
-        let made = Command::new("mkfifo").arg(&fifo).status();
-        assert!(made.expect("mkfifo runs").success(), "a named pipe");
         let (given, answers) = io::pipe().expect("a pipe");
         let (frames, taken) = io::pipe().expect("a pipe");
         let (errors, written) = io::pipe().expect("a pipe");
@@ -60,8 +60,7 @@ impl Live {
         if let Some(port) = port {
             link.args(["--port", &port.to_string()]);
         }
-        link.args(agent::pairs()).arg("--");
-        link.args(agent::words("agent", &fifo, acts));
+        link.args(agent::pairs()).arg("--").args(program);
         link.env_remove(VARIABLE);
         link.stdin(given).stdout(taken).stderr(written);
         Self {
@@ -81,8 +80,11 @@ impl Live {
         assert_eq!(errors, format!("{line}\n"));
         assert_eq!(self.frames.read(&mut [0]).expect("the output's end"), 0);
         assert_eq!(self.child.ended().status.code(), Some(1), "{line}");
-        let report = self.case.root().join("place").join(agent::REPORT);
-        assert!(!report.exists(), "no program ran");
+        let place = self.case.root().join("place");
+        let processes = fs::read_dir("/proc").expect("the process table");
+        let mut dirs = processes.map(|process| process.expect("an entry").path().join("cwd"));
+        let program = dirs.any(|dir| fs::read_link(dir).is_ok_and(|dir| dir == place));
+        assert!(!program, "no program runs behind the link's exit");
         self.case.finish();
     }
 
@@ -94,6 +96,13 @@ impl Live {
         });
         assert_eq!(String::from_utf8(names), Ok(own.concat()));
     }
+}
+
+fn staying() -> Vec<OsString> {
+    vec![
+        "/usr/bin/sleep".into(),
+        agent::HANG.as_secs().to_string().into(),
+    ]
 }
 
 fn free_port() -> u16 {
@@ -112,10 +121,10 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
             };
             let end = Act::End("end_turn".into());
             let acts = [post, Act::Result(QUIET.into()), end];
-            let mut live = Live::new("live-session", port, &acts);
+            let program = agent::words("agent", Path::new("/dev/null"), &acts);
+            let mut live = Live::new("live-session", port, program);
             live.reported();
             write_answer(&mut live.answers, b"").expect("the peer's answer");
-            let fifo = File::open(live.case.root().join("fifo")).expect("the program starts");
             let call = read_link(&mut live.frames);
             assert_eq!(call, Ok(LinkFrame::Call(b"one".to_vec())));
             let report = agent::read_report(&live.case.root().join("place"));
@@ -126,8 +135,8 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
             write_answer(&mut live.answers, b"1").expect("the call's answer");
             let end = LinkFrame::End(TurnEnd::EndTurn, QUIET.into());
             assert_eq!(read_link(&mut live.frames), Ok(end));
+            assert_eq!(live.frames.read(&mut [0]).expect("the output's end"), 0);
             assert_eq!(live.child.ended().status.code(), Some(0));
-            drop(fifo);
             live.case.finish();
         }
     });
@@ -145,13 +154,13 @@ fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_
             b"\x04\x00\x00\x00\x00",
         ];
         for answer in answers {
-            let mut live = Live::new("live-unadmitted", Some(port), &[Act::Hang]);
+            let mut live = Live::new("live-unadmitted", Some(port), staying());
             live.reported();
             let written = live.answers.write_all(answer);
             written.expect("the peer's bytes");
             live.refused("tod link: the peer admitted no session");
         }
-        let mut live = Live::new("live-taken", Some(port), &[Act::Hang]);
+        let mut live = Live::new("live-taken", Some(port), staying());
         live.reported();
         write_answer(&mut live.answers, b"").expect("the peer's answer");
         live.refused("tod link: the listener did not bind");

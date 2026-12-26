@@ -10,18 +10,22 @@ function or a word of the description. The package `tod` calls it for the sessio
 crate starts no program: `tod` starts the client.
 
 - The function answers `None` for a description it cannot spell. The manager splits a property's value at white space
-  and `:`, reads quotes and backslashes in it and expands `%`. So each path is absolute and made of ASCII letters,
-  digits and `/._-+@`, or no unit starts.
+  and `:`, reads quotes and backslashes in it and expands `%`. So each path is absolute, is made of ASCII letters,
+  digits and `/._-+@`, and holds no empty part, no `.` and no `..`, or no unit starts.
+- A path to be seen that is itself a covered path, the hidden path or the working place is refused. Of two mounts at one
+  path the manager keeps the bind, so such a path would cancel the cover.
 - `/usr/bin/env -i` reads a leading `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first
   wrapper word is an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
 - The manager expands `$NAME` in a command's words from the unit's environment, and reads `$$` as one `$`. So each `$`
   behind `--` is doubled, and the link reads its words as they were configured.
+- The unit's description is its name. With no `--description` the client joins the command's words into one, which
+  reaches the manager's log and its unit file, a line end in a word included.
 
 **The client's process.** Its environment is `XDG_RUNTIME_DIR=/run/user/<id>` alone, where `<id>` is the owner of
 `/proc/self`. The package reads no further name of its environment. Its standard error is the null device, which
 `--pipe` hands on to the unit. The image is resolved ahead of the start, since `/proc/self/exe` would name another
-program inside the unit. The user's id, the peer's names and the client's path are members of `SessionUnit`, which a
-case replaces by a value.
+program inside the unit. The user's id and the client's path are members of `SessionUnit`, which a case replaces by a
+value. The peer's own names come from `Hosting::own_names`, which a case's hosting answers with a value.
 
 **The fourth frame.** One row joins the table of `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`,
 and one row gains a second use.
@@ -38,16 +42,30 @@ So `user:[01]` is out of the form, and no spelling makes an equal number read as
 `read_names` is a reader of its own. The reader of the link's other frames keeps refusing kind 4, so a second `names`
 frame, or one behind a call, ends the session as any other frame out of its order does.
 
-**The seam in the peer's loop.** `Hosting` gains `own_names`, whose default is `None`: a hosting under the test variable
+**The rows of the peer's loop.** `Hosting` gains `own_names`, whose default is `None`: a hosting under the test variable
 expects no `names` frame. A live hosting that kept the default would end each session at its first frame, since that
-frame is of kind 4.
+frame is of kind 4. The table of `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md` gains one state.
 
-**The sentences this decision narrows.** The file keeps its bytes.
+| State | Event | What the peer does | Next |
+|---|---|---|---|
+| `AwaitContext` | the context, a hosting that answers `own_names` | keeps the pending events, reads its own names, starts the link | `AwaitNames` |
+| `AwaitNames` | a `names` frame, both texts in their form, all four differ | writes one answer frame of 0 bytes | `Serving` |
+| `AwaitNames` | every other event, a failed read of its own names and a failed write of that answer included | ends the link, plain | the exit, no step |
+
+The wait in `AwaitNames` covers the start of the unit. It has no bound of its own, as the loop's other waits: the run's
+end from outside ends it.
+
+**The sentences this decision narrows.** Each file keeps its bytes.
 
 - `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`, its title: "The link and its parent speak three
   kinds of frame with no version". They speak four.
 - The same file: "The frames are private to the package `tod`, and `tod::link` holds a writer and a bounded reader of
   each direction (section 2.3 of the companion of #509)." The direction from the link has two readers, by kind.
+- `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`, row 2: "keeps the pending events, starts the
+  link", next `Serving`. A live hosting goes to `AwaitNames`.
+- The same file: "In `Serving`, `InCall` and `EndTaken` it ends the link, plain, and exits." So it does in `AwaitNames`.
+- The same file: "The peer does not read its host in `Serving` and `EndTaken`, so it does not see its input's end while
+  it waits on a silent link." Nor does it in `AwaitNames`.
 
 **The feature.** `sandbox-unit` of the package `tod` names the adapter's crate, and `runner-child` names `sandbox-unit`.
 It also names `intake-spool` and `destination-file`, since the unit's run limit is the service's constant and the

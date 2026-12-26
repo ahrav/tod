@@ -49,7 +49,7 @@ fn unit(session: &str, settings: &[&str]) -> SessionUnit {
     let places = ["peer", session, "/srv/tod/agent/work/0123"];
     let program = ["A=1", "B={port}", "--", "/opt/program", "word"];
     let line = cli::line(words(&[&places[..], settings, &program].concat()));
-    let Ok(Line::PeerInUnit(words, unit)) = line else {
+    let Ok(Line::PeerWithUnit(words, unit)) = line else {
         panic!("the words of a peer with a unit's settings: {line:?}");
     };
     SessionUnit::new(kill::image(), words, unit)
@@ -108,8 +108,10 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let properties = [
         "NoNewPrivileges=yes",
         "ProtectControlGroups=yes",
+        "ReadOnlyPaths=/sys/fs/cgroup",
         "PrivateUsers=yes",
         "PrivateNetwork=yes",
+        "PrivateIPC=yes",
         "ProtectSystem=strict",
         "ProtectHome=tmpfs",
         "InaccessiblePaths=/srv/tod/data",
@@ -126,6 +128,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
         "WorkingDirectory=/srv/tod/agent/work/0123",
         "RuntimeMaxSec=600000ms",
+        "KillSignal=SIGKILL",
         "MemoryMax=4294967296",
         "TasksMax=256",
     ]
@@ -144,7 +147,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "word",
     ];
     let expected = format!(
-        "--user\n--quiet\n--unit={name}\n--wait\n--pipe\n--collect\n{}--\n/usr/bin/env\n-i\n/usr/bin/unshare\n--pid\n{}\n",
+        "--user\n--quiet\n--unit={name}\n--description={name}\n--wait\n--pipe\n--collect\n{}--\n/usr/bin/env\n-i\n/usr/bin/unshare\n--pid\n{}\n",
         properties.concat(),
         command.join("\n"),
     );
@@ -172,13 +175,16 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
 }
 
 #[test]
-fn a_unit_with_no_task_in_its_name_or_no_whole_wrapper_starts_no_client() {
+fn a_unit_out_of_its_form_starts_no_client() {
     let scripted = Scripted::new("unit-refused");
     let session = format!("/srv/tod/agent/sessions/{NAME}");
     let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
+    let narrow = |cover| [&SETTINGS[..7], &[cover], &SETTINGS[8..]].concat();
     for refused in [
         unit("/srv/tod/agent/sessions/other", &SETTINGS),
         unit(&session, &relative),
+        unit(&session, &narrow("/srv/tod/agent/sessions")),
+        unit(&session, &narrow("/srv/tod/agent/work")),
     ] {
         let found = scripted.start(refused).map_err(|error| error.kind());
         assert_eq!(found, Err(ErrorKind::InvalidInput));
@@ -217,8 +223,8 @@ fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_
             let sessions = Sessions::new("peer-unit", &acts);
             let mut line = sessions.words(task());
             let place = PathBuf::from(&line[2]);
-            let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
-            line.splice(3..3, words(&relative));
+            let refused = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
+            line.splice(3..3, words(&refused));
             let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
                 .args(line)
                 .env_clear()

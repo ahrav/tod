@@ -12,22 +12,35 @@ policy says "Every endpoint of Tod authenticates its caller.", and the link's li
 link's listener, in the sense of the policy's rules `anonymous-refused` and `gate-fail-closed`.
 
 - *What it verifies.* The listener binds `127.0.0.1` inside the unit's own network namespace. A connection to a loopback
-  address stays in the namespace it starts in, so its caller is a process of that namespace. The unit's processes are
-  the wrapper, the link, the program and what the program starts: the callers the listener is for.
+  address stays in the namespace of its socket, so the caller's socket was made in that namespace. The unit's processes
+  are the wrapper, the link, the program and what the program starts: the callers the listener is for.
 - *Whose mechanism it is.* The kernel's, asked of the manager by `PrivateNetwork=yes` with `PrivateUsers=yes`. The policy
   asks for "the platform's mechanisms", and Tod mints no secret here. A secret handed to the program would name the same
   processes, since each of them can read it.
-- *What fails closed.* The manager's word is not enough: it can accept a property that has no effect. So the link binds
-  nothing until the peer has read the link's four namespace names, compared each with its own and answered. An equal
-  name, a name out of its form on either side, a failed read, another first frame or a unit that did not start ends the
-  link with no listener bound. The peer stands outside the unit, and no byte of the program reaches the compare, since
-  the program starts behind it.
+- *What fails closed.* The manager's word is not enough: it can accept a property that has no effect. So a live link
+  binds nothing until the peer has read the link's four namespace names, compared each with its own and answered. An
+  equal name, a name out of its form on either side, a failed read, another first frame or a unit that did not start
+  ends the link with no listener bound. The peer stands outside the unit, and the program starts behind the compare,
+  so no byte of the program reaches it.
+
+**Where the two rules ask for more than a namespace gives.** The panel rules with these three points open.
+
+- `gate-fail-closed` says "A gate verifies a credential." No credential is verified here. What is verified is the place
+  a caller's socket was made in, by the kernel.
+- `anonymous-refused` says that "an anonymous client fetches it and gets the gate's own denial". A client outside the
+  unit gets no answer of this listener: its connection goes to its own loopback, where nothing of Tod answers. DH-3 of
+  #533 reads that on a host.
+- The check rests on what the wrapper words and the peer's words say. A wrapper that itself starts the link with the
+  test variable set would switch the check off inside the unit. The peer refuses a wrapper word that holds the
+  variable's name. It cannot judge what a wrapper program does, so the wrapper is as trusted as the rest of the
+  deployment's configuration.
 
 **What it does not verify.** The compare shows that the link's network namespace is not the peer's. It does not show
 that no third process stands in it. A process with authority over the user's processes can enter a namespace, and it can
-also read and signal the link and the peer themselves. The compare rests on the service's process standing in the four
-namespaces of the user's manager, which only a host shows (DH-6 of #533). DH-3 of #533 reads the listener's half: a
-connection from a process outside the unit fails.
+also read and signal the link and the peer themselves. A program inside can hand a socket of its own to a process
+outside over a socket file that it can reach, or pass bytes on for it; that lends the program's own access and no
+other. The compare rests on the service's process standing in the four namespaces of the user's manager, which only a
+host shows (DH-6 of #533).
 
 **Under the test variable** nothing changes. No unit stands, the listener has no caller check, and the test bypass of
 `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md` is its one ground. No production path sets the

@@ -19,7 +19,7 @@ pub mod names;
 pub mod run;
 
 pub use frame::{
-    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, NAMES_MAX, read_answer, read_link, read_names,
+    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, read_names,
     write_answer, write_call, write_end, write_names,
 };
 
