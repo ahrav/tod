@@ -49,13 +49,14 @@ Five limits stand:
   `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md`: "So a cancel cannot race a first submit that a
   stalled earlier holder still has under way: that submit names the lost instance and is refused." Over this
   adapter such a submit can still be accepted. Its job starts nothing and a pass closes it, and the late result
-  changes no cancelled wait. The first form of the adapter that starts a program takes a lock over both steps.
-- `held` lists the numbers and then reads each instance, so an instance provisioned behind the listing is absent
-  from that answer. The kernel provisions a wait's instance before it commits the wait, so a read made for a
-  stored wait lists that wait's instance.
+  changes no cancelled wait. The first form of the adapter that starts a program takes one lock in `submit`, in
+  `release` and in the pass's end of an instance.
+- `held` lists the numbers and then reads each instance, so an instance provisioned or ended behind the listing
+  is absent from that answer. The kernel provisions a wait's instance before it commits the wait, so a read made
+  for a stored wait lists that wait's instance while it is live.
 - A pass puts each unsent job's result in place again and keeps the standing line, so one path serves both cases.
   A `scratch/` that cannot be written therefore fails the pass also where every result stands.
 - A result's delivery key is its job's id, in the source where a sender's keys also stand. A sender's delivery
   under that key ahead of the result makes the intake drop the result, and the wait times out or is cancelled. An
   id holds 80 random bits; beyond that, the limit rests on host code that keeps the id from a sender until the
-  result stands.
+  result's arrival is appended.

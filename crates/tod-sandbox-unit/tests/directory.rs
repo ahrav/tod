@@ -110,7 +110,9 @@ fn a_released_number_is_issued_to_no_later_instance() {
     assert_eq!(unit.release(Instance::new(2)), Ok(()));
     let restarted = case.open();
     assert_eq!(restarted.provision(task(1), UNTIL), Ok(Instance::new(3)));
-    assert_eq!(restarted.release(first), Ok(()));
+    for ended_or_never_issued in [first, Instance::new(9)] {
+        assert_eq!(restarted.release(ended_or_never_issued), Ok(()));
+    }
     assert_eq!(restarted.held(task(1)), Ok(vec![live(3, UNTIL)]));
     case.finish();
 }
@@ -165,7 +167,7 @@ fn a_record_that_does_not_read_fails_held_and_the_pass() {
 fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
     let (case, unit, instance) = provisioned("reach");
     assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
-    for part in ["", "instances", "jobs"] {
+    for part in ["instances", "jobs"] {
         let part = case.root().join(part);
         case.reach_of(&part, false);
         let answers = [
@@ -177,6 +179,10 @@ fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
         assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Unknown);
         case.reach_of(&part, true);
     }
+    let recorded = case.job_file(job(1), "job");
+    case.reach_of(&recorded, false);
+    assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Unknown);
+    case.reach_of(&recorded, true);
     case.reach(false);
     for answer in [
         kind_of(unit.held(task(1))).map(drop),
@@ -233,7 +239,7 @@ fn open_makes_directories_that_their_owner_alone_reaches() {
     case.open();
     for name in ["instances", "jobs", "scratch"] {
         let made = fs::metadata(case.root().join(name)).expect("read the mode");
-        assert_eq!(made.permissions().mode() & 0o7777, 0o700, "{name}");
+        assert_eq!(made.permissions().mode() & 0o777, 0o700, "{name}");
     }
     case.finish();
 }

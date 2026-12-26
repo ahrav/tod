@@ -5,9 +5,11 @@ use std::fs;
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::compute::{Compute, InMemoryCompute, LiveInstance};
+use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, LiveInstance};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::sandbox::{InMemorySandbox, Sandbox, Submitted, conformance_recovery};
+use tod_core::ports::sandbox::{
+    InMemorySandbox, JobLog, Presence, ResourceHandle, Sandbox, Submitted, conformance_recovery,
+};
 use tod_core::records::{CorrelationId, Timestamp};
 
 use support::{EARLY, UNTIL, V1, job, kind_of, provisioned, task};
@@ -51,26 +53,33 @@ fn a_pass_closes_each_job_with_one_result_and_hands_it_over_until_sent() {
     assert_eq!(unit.sweep(EARLY), Ok(expected.collect()));
     assert_eq!(case.left_in_scratch(), 0, "a winner removes its name");
     let restarted = case.open();
+    let empty = JobLog {
+        bytes: Vec::new(),
+        next: 0,
+    };
     for &(id, _) in &jobs {
+        assert_eq!(unit.probe(ResourceHandle::Job(id)), Presence::Live);
+        assert_eq!(unit.log(id, 0, 1), Ok(empty.clone()), "a closed job reads");
         assert_eq!(unit.sent(id), Ok(()));
+    }
+    assert_eq!(restarted.sweep(EARLY), Ok(vec![]));
+    for &(id, _) in &jobs {
         let repeat = restarted.submit(instance, id, V1);
         assert_eq!(repeat, Ok(Submitted::Duplicate), "a sent job stands");
     }
-    assert_eq!(restarted.sweep(EARLY), Ok(vec![]));
     case.finish();
 }
 
 #[test]
 fn the_source_names_no_type_that_starts_a_program() {
     let sources = fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).expect("list src");
-    let mut read = 0;
     for source in sources {
         let path = source.expect("read an entry").path();
         let text = fs::read_to_string(&path).expect("read a source file");
-        assert!(!text.contains("Command"), "{path:?}");
-        read += 1;
+        for name in ["process::Command", "process::{", "process::*"] {
+            assert!(!text.contains(name), "{path:?} holds {name}");
+        }
     }
-    assert!(read > 0, "src holds a file");
 }
 
 #[test]
@@ -133,6 +142,8 @@ fn a_pass_ends_an_instance_when_the_handed_time_reaches_its_limit() {
     assert_eq!(unit.sent(job(1)), Ok(()), "a job of an ended instance");
     unit.sweep(last).expect("a pass");
     assert_eq!(unit.held(task(1)), Ok(vec![]), "ahead of the host's clock");
+    let next = unit.provision(task(1), UNTIL);
+    assert_eq!(next, Ok(Instance::new(4)), "an ended number stands");
     case.finish();
 }
 

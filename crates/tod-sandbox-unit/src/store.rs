@@ -175,7 +175,8 @@ impl UnitDirectory {
     }
 
     /// `fs::rename` replaces an empty target directory and fails over one that holds a file, so `made` holds
-    /// `file` before `place` runs.
+    /// `file` before `place` runs. After a successful `rename` another process can create a directory named
+    /// `made`, so `put` removes `made` only when a step fails.
     fn put(
         &self,
         file: &str,
