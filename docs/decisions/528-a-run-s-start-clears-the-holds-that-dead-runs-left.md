@@ -72,7 +72,9 @@ reading of the clock.
    The kernel writes no row in which another hold under the same id stands ahead of the call's own: the holds of a row
    come from `Spend::admit`, which refuses an id that the row holds, and `Spend::settle`, which removes one hold. Such a
    row takes a write past the kernel. In that order the call's own hold is skipped and stands until a run's start judges
-   it, and a start settles it only once the other hold has left the row (limit 9). No case holds that order for a returning
+   it, and a start settles it only once the other hold has left the row (limit 9). In that order the returning call
+   settles nothing, a call at its final settlement reports the whole of its own hold as its charge, and both holds count
+   against the scope's cap for as long as both stand. No case holds that order for a returning
    call; `a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id` holds the order with its own hold first.
    The decision panel bound when the missing leg is owed: ahead of the ready mark of the first change that touches
    `settle_applied` or `Spend::settle`, or that adds a production put of a spend row whose holds came from neither
