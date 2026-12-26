@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn a_judgment_is_finished_behind_confirmed_alone() {
         let judged = || behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
-        let id = row("report", task_id(7), OperationState::Confirmed).id;
+        let id = row(&verdict(), task_id(7), OperationState::Confirmed).id;
         let mut course = judged();
         let confirmed = reply(RunReply::Effect(id, OperationState::Confirmed));
         assert_eq!(course.next(confirmed), finish(&[event(1)]));
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_finish_that_busy_refuses_is_not_sent_again() {
-        let own = row("report", task_id(7), OperationState::Confirmed);
+        let own = row(&verdict(), task_id(7), OperationState::Confirmed);
         let confirmed = reply(RunReply::Effect(own.id, OperationState::Confirmed));
         let judged = behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
         let wake = context(Serves::Finding(finding()), &[own], &[event(1)]);
