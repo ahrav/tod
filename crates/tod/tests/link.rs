@@ -2,6 +2,8 @@
 
 #[path = "link/agent.rs"]
 mod agent;
+#[path = "link/placed.rs"]
+mod placed_program;
 #[path = "service/support.rs"]
 mod support;
 #[path = "link/terminal_order.rs"]

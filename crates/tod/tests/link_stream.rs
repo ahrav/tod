@@ -1,0 +1,201 @@
+use serde_json::{Map, Value, json};
+use tod::link::stream::events;
+
+const ANSWER: &str = r#"{
+  "id": "m1",
+  "content": [
+    {"type": "text", "text": "a \"b\"\né"},
+    {"type": "tool_use", "id": "t1", "name": "run", "input": {"command": "echo \"a\"\nls",
+      "at": 12345678901234567890123}},
+    {"type": "thinking", "thinking": "so", "signature": "x=="}
+  ],
+  "stop_reason": "tool_use", "stop_sequence": null,
+  "usage": {"input_tokens": 9,
+    "output_tokens": 41}
+}"#;
+
+const STREAM: &str = r#"event: message_start
+data: {"type":"message_start","message":{   "id": "m1",   "content": [],   "stop_reason": null, "stop_sequence": null,   "usage": {"input_tokens": 9,     "output_tokens": 1} }}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type": "text", "text": ""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a \"b\"\né"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type": "tool_use", "id": "t1", "name": "run", "input": {}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\": \"echo \\\"a\\\"\\nls\",\n      \"at\": 12345678901234567890123}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type": "thinking", "thinking": "so", "signature": "x=="}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":41}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+#[test]
+fn an_answer_with_the_three_kinds_of_block_gives_the_stream_byte_for_byte() {
+    let stream = events(ANSWER.as_bytes()).expect("a message");
+    assert_eq!(stream, STREAM);
+}
+
+#[test]
+fn an_answer_that_is_no_message_gives_no_stream() {
+    let usage = r#""usage":{"output_tokens":1}"#;
+    for answer in [
+        "[]".to_owned(),
+        r#"{"type":"error","error":{"type":"overloaded_error"}}"#.to_owned(),
+        format!(r#"{{"content":{{}},{usage}}}"#),
+        format!(r#"{{"content":["text"],{usage}}}"#),
+        format!(r#"{{"content":[{{"text":"a"}}],{usage}}}"#),
+        format!(r#"{{"content":[{{"type":1}}],{usage}}}"#),
+        r#"{"content":[]}"#.to_owned(),
+        r#"{"content":[],"usage":{"input_tokens":1}}"#.to_owned(),
+    ] {
+        assert_eq!(events(answer.as_bytes()), None, "{answer}");
+    }
+}
+
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % bound
+    }
+
+    fn text(&mut self) -> String {
+        const PARTS: [&str; 12] = [
+            "a", " ", "\"", "\\", "\n", "\r\n", "\n\n", "data: ", "\u{0}", "é", "\u{2028}", "}],",
+        ];
+        let count = self.below(9);
+        let parts = (0..count).map(|_| PARTS[self.below(PARTS.len() as u64) as usize]);
+        parts.collect()
+    }
+
+    fn value(&mut self, depth: u64) -> Value {
+        match self.below(4 + 2 * depth.min(1)) {
+            0 => Value::Null,
+            1 => json!(self.below(2) == 0),
+            2 => json!(self.below(1 << 60)),
+            3 => json!(self.text()),
+            4 => (0..self.below(4)).map(|_| self.value(depth - 1)).collect(),
+            _ => self.object(depth - 1),
+        }
+    }
+
+    fn object(&mut self, depth: u64) -> Value {
+        let count = self.below(4);
+        let members = (0..count).map(|_| (self.text(), self.value(depth)));
+        Value::Object(members.collect())
+    }
+
+    fn block(&mut self) -> Value {
+        match self.below(4) {
+            0 => json!({"type": "text", "text": self.text(), "citations": self.value(1)}),
+            1 => json!({"type": "tool_use", "id": self.text(), "input": self.object(3)}),
+            2 => json!({"type": "thinking", "thinking": self.text(), "signature": self.text()}),
+            _ => json!({"type": self.text(), "text": self.value(1), "input": self.value(1)}),
+        }
+    }
+
+    fn answer(&mut self) -> Value {
+        let content: Vec<Value> = (0..self.below(5)).map(|_| self.block()).collect();
+        let sequence = (self.below(2) == 0).then(|| self.text());
+        json!({
+            "id": self.text(),
+            "content": content,
+            "stop_reason": self.text(),
+            "stop_sequence": sequence,
+            "usage": {"output_tokens": self.below(5000), "input_tokens": self.value(2)},
+        })
+    }
+}
+
+fn data(event: &str) -> Value {
+    let lines: Vec<&str> = event.split('\n').collect();
+    let [name, data] = lines[..] else {
+        panic!("an event of two lines: {event:?}");
+    };
+    let data = data.strip_prefix("data: ").expect("a line of data");
+    let data: Value = serde_json::from_str(data).expect("the data is JSON");
+    let kind = data["type"].as_str().expect("the event's type");
+    assert_eq!(name, format!("event: {kind}"));
+    data
+}
+
+fn object(value: &mut Value) -> &mut Map<String, Value> {
+    value.as_object_mut().expect("an object")
+}
+
+fn folded(stream: &str) -> Value {
+    let stream = stream.strip_suffix("\n\n").expect("the last event's end");
+    let (mut message, mut input) = (Value::Null, String::new());
+    for event in stream.split("\n\n").map(data) {
+        let at = event["index"].as_u64().unwrap_or(0) as usize;
+        match event["type"].as_str().expect("a type") {
+            "message_start" => message = event["message"].clone(),
+            "content_block_start" => {
+                let content = message["content"].as_array_mut().expect("a list");
+                assert_eq!(content.len(), at, "the block's place");
+                content.push(event["content_block"].clone());
+                input.clear();
+            }
+            "content_block_delta" => {
+                let (block, delta) = (&mut message["content"][at], &event["delta"]);
+                if delta["type"] == "text_delta" {
+                    let text = [&block["text"], &delta["text"]].map(|text| text.as_str());
+                    block["text"] = json!(text.map(|text| text.expect("a text")).concat());
+                } else {
+                    input += delta["partial_json"].as_str().expect("a text");
+                    block["input"] = serde_json::from_str(&input).expect("the input is JSON");
+                }
+            }
+            "content_block_stop" => {
+                assert_eq!(message["content"].as_array().map(Vec::len), Some(at + 1))
+            }
+            "message_delta" => {
+                object(&mut message).extend(event["delta"].as_object().expect("a delta").clone());
+                let usage = event["usage"].as_object().expect("a usage").clone();
+                object(&mut message["usage"]).extend(usage);
+            }
+            other => assert_eq!(other, "message_stop"),
+        }
+    }
+    message
+}
+
+#[test]
+fn folding_a_stream_gives_the_answer() {
+    let seed = std::env::var("TOD_SEED").map_or(0, |text| text.parse().expect("a decimal seed"));
+    let mut draws = Draws(seed);
+    for round in 0..512 {
+        let answer = draws.answer();
+        let text = if draws.below(2) == 0 {
+            answer.to_string()
+        } else {
+            format!("{answer:#}")
+        };
+        let stream = events(text.as_bytes()).expect("a message");
+        assert_eq!(folded(&stream), answer, "TOD_SEED={seed}, round {round}");
+    }
+}

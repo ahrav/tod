@@ -16,6 +16,8 @@ pub mod http;
     feature = "listener-https"
 ))]
 pub mod run;
+pub mod shape;
+pub mod stream;
 
 pub use frame::{
     BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, write_answer,

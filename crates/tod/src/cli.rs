@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
@@ -29,6 +30,7 @@ pub struct Hold {
 pub struct Link {
     pub session: PathBuf,
     pub place: PathBuf,
+    pub limit: Option<NonZeroU32>,
     pub pairs: Vec<(String, String)>,
     pub program: String,
     pub words: Vec<String>,
@@ -92,6 +94,8 @@ pub const DRILL_USAGE: &str =
 
 pub const HOLDER: &str = "drill-holder";
 
+const LIMIT: &str = "=output-limit=";
+
 fn hold(words: &[OsString]) -> Option<Hold> {
     let [dir, at, seed] = words else {
         return None;
@@ -110,6 +114,11 @@ fn hold(words: &[OsString]) -> Option<Hold> {
     })
 }
 
+fn limit(text: &str) -> Option<NonZeroU32> {
+    let limit: NonZeroU32 = text.parse().ok()?;
+    (limit.to_string() == text).then_some(limit)
+}
+
 pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     let [session, place, rest @ ..] = args else {
         return None;
@@ -119,15 +128,22 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
         .map(|word| word.to_str().map(str::to_owned))
         .collect::<Option<_>>()?;
     let at = rest.iter().position(|word| word == "--")?;
+    let (limit, pairs) = match rest[..at].split_first() {
+        Some((word, pairs)) if word.starts_with(LIMIT) => {
+            (Some(limit(&word[LIMIT.len()..])?), pairs)
+        }
+        _ => (None, &rest[..at]),
+    };
     let pair = |word: &String| {
         let (name, value) = word.split_once('=')?;
         (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
     };
-    let pairs = rest[..at].iter().map(pair).collect::<Option<_>>()?;
+    let pairs = pairs.iter().map(pair).collect::<Option<_>>()?;
     let (program, words) = rest[at + 1..].split_first()?;
     Path::new(program).is_absolute().then(|| Link {
         session: session.into(),
         place: place.into(),
+        limit,
         pairs,
         program: program.clone(),
         words: words.to_vec(),
@@ -315,6 +331,7 @@ mod tests {
         let link = Link {
             session: PathBuf::from("s"),
             place: PathBuf::from("w"),
+            limit: None,
             pairs: pairs
                 .map(|(name, value)| (name.into(), value.into()))
                 .into(),
