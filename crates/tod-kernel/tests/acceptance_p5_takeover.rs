@@ -8767,18 +8767,24 @@ mod acceptance {
             assert_eq!(world.submitted().len(), 1, "the served call submits once");
         }
 
+        fn once_behind_the_send(world: &World, edit: impl FnOnce() + Send + 'static) {
+            let edit = Mutex::new(Some(edit));
+            let hook = move || {
+                let edit = locked(&edit).take().expect("one send");
+                edit();
+            };
+            world.rig.ports.model_access().on_call(Box::new(hook));
+        }
+
         fn contend_behind_the_send(world: &World, store: &Arc<Hooked>, task: TaskId) {
             let leased = world.rig.task(task).0;
             let mut raised = leased.clone();
             raised.fencing_token = raised.fencing_token.successor().unwrap();
             let puts = [&leased, &raised, &leased];
-            let puts = puts.map(|row| peer_put(&world.rig, Record::Task(row.clone())));
-            let (puts, store) = (Mutex::new(Some(puts)), Arc::downgrade(store));
-            let stand_in = world.rig.ports.model_access();
-            stand_in.on_call(Box::new(move || {
-                let Some([rewrite, raise, lower]) = locked(&puts).take() else {
-                    return;
-                };
+            let [rewrite, raise, lower] =
+                puts.map(|row| peer_put(&world.rig, Record::Task(row.clone())));
+            let store = Arc::downgrade(store);
+            once_behind_the_send(world, move || {
                 rewrite();
                 let again = store.clone();
                 let at_the_lease_read = move || {
@@ -8787,13 +8793,7 @@ mod acceptance {
                 };
                 let store = store.upgrade().unwrap();
                 store.before_get(Key::Task(task), at_the_lease_read);
-            }));
-        }
-
-        fn once_behind_the_send(world: &World, edit: impl FnOnce() + Send + 'static) {
-            let edit = Mutex::new(Some(edit));
-            let hook = move || locked(&edit).take().expect("one send")();
-            world.rig.ports.model_access().on_call(Box::new(hook));
+            });
         }
 
         fn cancel_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
@@ -8815,6 +8815,17 @@ mod acceptance {
             once_behind_the_send(world, peer_put(&world.rig, Record::Task(parked)));
         }
 
+        fn public_run(world: &World) -> (Arc<Hooked>, Kernel, Lease, RunId) {
+            world.set_cap(ROOMY);
+            let task = world.task("public");
+            let store = Hooked::over(world.rig.worker_store());
+            let kernel = kernel_on(&world.rig, store.clone());
+            let lease = kernel.claim(task).unwrap();
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            kernel.begin_run(&lease, run, &[]).unwrap();
+            (store, kernel, lease, run)
+        }
+
         #[test]
         fn contention_alone_reads_outcome_unknown_behind_a_provider_send() {
             type Edit = fn(&World, &Arc<Hooked>, TaskId);
@@ -8829,20 +8840,35 @@ mod acceptance {
             ];
             for (edit, want) in edits {
                 let world = World::new();
-                world.set_cap(ROOMY);
-                let task = world.task("public");
-                let store = Hooked::over(world.rig.worker_store());
-                let kernel = kernel_on(&world.rig, store.clone());
-                let lease = kernel.claim(task).unwrap();
-                let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
-                kernel.begin_run(&lease, run, &[]).unwrap();
-                edit(&world, &store, task);
+                let (store, kernel, lease, run) = public_run(&world);
+                edit(&world, &store, lease.task);
                 let limit = Cost::from_billionths(u64::MAX);
                 let answer = kernel.provider_call(&lease, run, &policy, &body, limit);
                 assert_eq!(answer.map(|_| ()), Err(want));
                 forwarded(&world, &policy, std::slice::from_ref(&body));
                 settled(&world, 228_000);
             }
+        }
+
+        #[test]
+        fn a_lease_read_that_contends_behind_a_model_send_reads_contended() {
+            let name = "a_lease_read_that_contends_behind_a_model_send_reads_contended";
+            let mut draws = Stream::new(tod_seed(), name);
+            let (policy, text) = (policy(&mut draws), drawn_bytes(&mut draws, 1, 64));
+            let world = World::new();
+            let (store, kernel, lease, run) = public_run(&world);
+            contend_behind_the_send(&world, &store, lease.task);
+            let limit = Cost::from_billionths(u64::MAX);
+            let answer = kernel.model_call(&lease, run, &policy, &text, limit);
+            assert_eq!(answer.map(|_| ()), Err(KernelError::Contended));
+            let moved = Err(CommitError::Conflict(Key::Task(lease.task)));
+            let last = [moved.clone(), moved];
+            let rule = "the release check and the lease read conflict";
+            assert!(store.commit_attempts().ends_with(&last), "{rule}");
+            let sent = world.rig.ports.model_access().calls().len();
+            assert_eq!(sent, 1, "one send");
+            let output = one_entry(&world, lease.task, TraceLabel::Output);
+            settled(&world, output.cost.billionths());
         }
 
         #[track_caller]
@@ -8869,6 +8895,7 @@ mod acceptance {
             assert_eq!(world.rig.task(task).0, leased, "the lease's token is back");
             let sent = world.rig.ports.model_access().forwards().len();
             assert_eq!(sent, 1, "one send");
+            world.rig.ports.model_access().on_call(Box::new(|| ()));
             one_entry(world, task, TraceLabel::Request);
             let output = one_entry(world, task, TraceLabel::Output);
             assert_eq!(output.cost.billionths(), charge);

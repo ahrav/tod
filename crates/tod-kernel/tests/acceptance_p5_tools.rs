@@ -3772,9 +3772,13 @@ mod acceptance {
             world: &World,
             lease: &Lease,
             handoff: &Handoff,
-            last: Key,
+            last: CommitError,
             (gets, want): (usize, KernelError),
         ) {
+            for _ in 0..7 {
+                let conflict = rewrite(&world.rig, lease.task, |_| {});
+                world.store.before_commit(conflict);
+            }
             let (tried, before) = (world.store.commit_attempts().len(), store_gets(world));
             let request = world.input(8);
             assert_refused_after_hook(
@@ -3786,7 +3790,7 @@ mod acceptance {
                 || world.kernel.run_tool(lease, request),
             );
             let mut attempts = vec![Err(CommitError::Conflict(Key::Task(lease.task))); 7];
-            attempts.push(Err(CommitError::Conflict(last)));
+            attempts.push(Err(last));
             assert_eq!(world.store.commit_attempts()[tried..], attempts);
             assert_eq!(store_gets(world), before + gets, "gets of the store's row");
             assert_eq!(world.submitted(), []);
@@ -3797,8 +3801,8 @@ mod acceptance {
             let label = "eight_conflicts_on_the_task_s_row_read_the_store_s_row_once_a_plan";
             let world = World::new(label);
             let lease = world.leased();
-            let handoff = contend(&world, lease.task, 7, Writer::Conflict);
-            let last = Key::Task(lease.task);
+            let handoff = contend(&world, lease.task, 0, Writer::Conflict);
+            let last = CommitError::Conflict(Key::Task(lease.task));
             let want = (8, KernelError::Contended);
             refused_at_the_last_commit(&world, &lease, &handoff, last, want);
         }
@@ -3814,11 +3818,7 @@ mod acceptance {
                 pause();
                 leave();
             });
-            for _ in 0..7 {
-                let conflict = rewrite(&world.rig, lease.task, |_| {});
-                world.store.before_commit(conflict);
-            }
-            let last = Key::Scope(ScopeId::STORE);
+            let last = CommitError::Conflict(Key::Scope(ScopeId::STORE));
             let want = (9, KernelError::Paused);
             refused_at_the_last_commit(&world, &lease, &handoff, last, want);
             world.rig.resume();
@@ -3826,6 +3826,24 @@ mod acceptance {
             world.refused(KernelError::NotLeased, || {
                 world.kernel.run_tool(&lease, request)
             });
+        }
+
+        #[test]
+        fn a_token_that_rose_answers_lease_lost_ahead_of_a_pause_at_the_last_commit() {
+            let label = "a_token_that_rose_answers_lease_lost_ahead_of_a_pause_at_the_last_commit";
+            let world = World::new(label);
+            let lease = world.leased();
+            let (handoff, pause) = (Handoff::new(), world.rig.pause_hook());
+            let take = peer_write(&world.rig, lease.task, Writer::Takeover);
+            let (handed, observer) = (handoff.clone(), world.rig.worker_store());
+            world.store.before_commit(move || {
+                take();
+                pause();
+                handed.hand(&observer);
+            });
+            let last = CommitError::Fenced(lease.task);
+            let want = (8, KernelError::LeaseLost);
+            refused_at_the_last_commit(&world, &lease, &handoff, last, want);
         }
     }
 }

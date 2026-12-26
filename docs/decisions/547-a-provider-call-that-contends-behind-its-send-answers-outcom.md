@@ -58,6 +58,8 @@ calls, already answers `OutcomeUnknown` there, since the turn's `input` entry st
 - `contention_alone_reads_outcome_unknown_behind_a_provider_send` calls the public verb. The schedule reads
   `OutcomeUnknown`, a cancel inside the send `TaskCancelled`, a holder cleared there under its token `NotLeased`, and a
   task that waits there under its token `IllegalTransition`.
+- `a_lease_read_that_contends_behind_a_model_send_reads_contended` calls the public `model_call` under the schedule. It
+  reads `Contended`, one send and the output's cost settled, so a conversion in `Turn::admit_reply` fails it.
 
 The landed cases of `crates/tod-kernel/tests/acceptance_p5_model.rs` hold the other side: `Contended` ahead of a send.
 
