@@ -46,6 +46,12 @@ copy taken ahead of the raise takes the earlier binary back: a copy of the whole
 stopped and every connection to the store closed. Everything committed behind the copy is lost with the rollback. A copy of
 the record store alone is not enough, since a start compares the stored cursor with the spool.
 
+## The ruling
+
+The campaign's decision panel ruled on the form as built on 26 December 2026, both seats passing. A commit that changes the
+stored form, a class's charge, a rule, the cap, the conduct of a failed pass or the bound brings the change back to the
+panel.
+
 ## The golden constants after this change
 
 The frozen reader's table `LEVEL_1_GOLDENS` holds six bodies: the four of `Event` and `TraceEntry`, and the two of `Spend`
@@ -74,6 +80,12 @@ In `190-each-record-kind-has-its-own-stored-form-level.md`:
 - "A tag below the level selects a private frozen copy of that level's shape, `EventLevel1` or `TraceEntryLevel1`". A spend
   body's tag 1 selects `SpendLevel1`, and its tag 2 selects none.
 - "A new SQLite store's `meta` row holds form level 2".
+- "Three clauses hold until the first store that outlives a test run; the change that first makes a binary open a store for
+  work adds the decision entry that ends them. (a) The reader and the writer of a raise land in one change." The reader and
+  the writer of this raise land in one change on the ground that "The class of the change" above states, whether or not the
+  end event is recorded. "What ends" above holds what this file changes of clause (b).
+- "Readers come first, which one change that holds both the reader and the writer meets until the end event." This raise
+  meets it on that same ground.
 - "optional field `j` of a kind is set where bit `j` of the seed is 1". The seeded cases draw the call of each hold on its
   own, from the seed's stream.
 - "The frozen reader's table holds four", and of its list of constants that may change until the end event, the two of

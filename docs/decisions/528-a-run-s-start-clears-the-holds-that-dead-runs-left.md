@@ -131,6 +131,14 @@ failure at each read of the pass, one for the cap of limit 4, one for limit 8 an
 limit 2. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case holds the second half
 of limit 2, and none holds that a hold of the run that starts stands, since that run has made no call when the pass runs.
 
+The module `dead_holds` of the same file holds six more cases, from the ticket's probe:
+`a_hold_s_age_runs_from_its_reservation_on_a_row_made_earlier` ages a hold from its own `reserved_at`,
+`a_hold_reserved_ahead_of_the_store_s_clock_has_no_age` keeps a hold whose `reserved_at` is later than the clock,
+`a_dead_call_of_a_pending_task_stands_at_the_call_bound` keeps the hold of a `Pending` task past the bound,
+`a_dead_call_behind_an_answered_one_that_was_never_sent_is_settled_at_nothing` classes a second call by its own position,
+`a_pass_makes_no_commit_behind_its_first_refused_one` ends a pass at its first refused commit, and
+`a_dead_hold_that_stands_refuses_another_run_of_its_scope` counts a standing dead hold against the cap.
+
 ## Rustdoc that this entry holds
 
 The builders' comment check refused three wordings of two doc comments, so this entry holds what they leave out. The doc of
