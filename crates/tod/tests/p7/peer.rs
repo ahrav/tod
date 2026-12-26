@@ -1,14 +1,17 @@
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io::{self, Cursor, ErrorKind, Sink};
 use std::mem;
+use std::os::unix::fs::DirBuilderExt;
 use std::panic::resume_unwind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod::peer::{Ended, HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
-use tod::stores::Scratch;
 use tod::triage::course::Triage;
 use tod::triage::inputs::Inputs;
 use tod::triage::session::{Unlaunched, launch};
@@ -21,27 +24,32 @@ use crate::hosting::Script;
 
 pub const RELATIVE_ROOT: Unlaunched = Unlaunched::Session(session::Unlaunched::WorkingRoot);
 
+static MADE: AtomicU64 = AtomicU64::new(0);
+
 pub struct Sessions {
-    scratch: Scratch,
+    root: PathBuf,
     settings: Settings,
 }
 
 impl Sessions {
     pub fn new() -> Self {
-        let scratch = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "p7");
-        let scratch = scratch.expect("a scratch directory");
-        let root = |name: &str| {
-            let root = scratch.path().join(name);
-            fs::create_dir(&root).expect("a root");
-            root
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let nanos = since.expect("a time after the epoch").as_nanos();
+        let count = MADE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("p7-{}-{nanos}-{count}", process::id());
+        let made = |dir: PathBuf| {
+            let made = DirBuilder::new().mode(0o700).create(&dir);
+            made.expect("a new directory");
+            dir
         };
+        let root = made(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
         let settings = Settings {
-            sessions: root("sessions"),
-            working: root("working"),
+            sessions: made(root.join("sessions")),
+            working: made(root.join("working")),
             pairs: Vec::new(),
             program: vec!["/unstarted".into()],
         };
-        Self { scratch, settings }
+        Self { root, settings }
     }
 
     pub fn launch(&self, ports: &Ports, task: TaskId) -> Inputs {
@@ -76,11 +84,17 @@ impl Sessions {
         let (records, blobs) = (&*ports.record_store, &*ports.blob_store);
         launch(&self.settings, records, blobs, task).err()
     }
+
+    pub fn made_no_directory(&self) -> bool {
+        [&self.settings.sessions, &self.settings.working]
+            .into_iter()
+            .all(|root| fs::read_dir(root).expect("a root").next().is_none())
+    }
 }
 
 impl Drop for Sessions {
     fn drop(&mut self) {
-        let removed = fs::remove_dir_all(self.scratch.path());
+        let removed = fs::remove_dir_all(&self.root);
         assert!(removed.is_ok() || thread::panicking(), "{removed:?}");
     }
 }

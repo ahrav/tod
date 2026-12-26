@@ -167,11 +167,26 @@ mod tests {
             (r#"{"act":"new","cause":null}"#, Refusal::Form),
             ("{\"act\":\"new\",\"cause\":\"a\nb\"}", Refusal::Form),
             (r#"{"act":"quiet","cause":null}"#, Refusal::Form),
+            (r#"{"act":"post","v":1}"#, Refusal::Form),
             (r#"{"act":"post","cause":"c"}"#, Refusal::Act),
             (r#"{"act":"quiet","cause":"c"}"#, Refusal::Parts),
             (r#"{"act":"quiet","cause":""}"#, Refusal::Parts),
         ] {
             reads(document, Err(refusal));
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_turn_is_judged_ahead_of_every_rule_of_the_document() {
+        for (document, later) in [
+            ("", Refusal::Form),
+            (r#"{"act":"post"}"#, Refusal::Act),
+            (r#"{"act":"quiet","cause":"c"}"#, Refusal::Parts),
+            (r#"{"act":"new","cause":""}"#, Refusal::Text),
+        ] {
+            reads(document, Err(later));
+            let checked = check(TurnEnd::Failed, document.as_bytes());
+            assert_eq!(checked, Err(Refusal::Turn), "{document:?}");
         }
     }
 }

@@ -34,13 +34,19 @@ decides at a wake:
 |---|---|---|
 | W5 | an operation outside the task's two derived ids, or one that is not `Confirmed` | `Exit` |
 | W2 | at least one operation, each one `Confirmed` | the finish, which lists the context's pending events |
-| W6 | the pending events are not exactly the one event that the inputs typed | `Exit` |
-| W7 | an empty delivery | the suppression `quiet`, ground `empty` |
+| W6 | the pending events are not exactly the one event that the inputs typed, or the inputs are not of what the task serves | `Exit` |
+| W7 | an empty delivery, for a task that serves the goal | the suppression `quiet`, ground `empty` |
 | W8 | no inputs | `Exit` |
-| W9 | a bundle | `Read` of the report's operation id |
+| W9 | a bundle, for a task that serves the bundle's finding | `Read` of the report's operation id |
 
 W6 and W8 are one condition in the code, since both give `Exit`. Behind W6 the pending events are the one event of the
 inputs, so the finish behind a judgment lists that event.
+
+**The second half of W6** is an addition to the specification's rule G. The operation ids come from the task's row, and a
+report's finding comes from the inputs, which any caller of the public `Triage::new` can build. So the course compares
+the two and ends the run where they differ: a bundle for a task that serves the goal, a bundle of another finding, and an
+empty delivery for a task that serves a finding. It compares the bundle's `finding` alone. That the build, the seed and
+the invariant derive that finding is checked where host code types the delivery, in `typed`, and not again here.
 
 **The triage course repeats no request.** A `Busy` to its read, its judgment or its finish ends the run with no step, and
 the next wake takes the rows as they stand. A `Busy` at a judgment behind a session therefore pays one more session. The
@@ -52,6 +58,14 @@ would need a world. As a machine each arm is one unit row, and a kill is one row
 
 **What this ticket leaves open.** The course reads no wait, makes no tool call and holds no call cap. A session that never
 ends its turn ends by the run's turn cap where it keeps calling, and by the run's deadline where it is silent.
+
+**No clock in the judged cases' adapter.** The specification asks for "one guard that fails a hung case after 60 s" in the
+adapter of the cases under `acceptance::p7::`. A ruling for this ticket admits no wall-clock bound in a new test, so that
+adapter, `Turns` in `crates/tod/tests/p7/peer.rs`, counts the one reply that each request earns. A request ahead of a
+reply, and a reply read with no request, fail the case at once, where a clock would fail it a minute later. The count
+judges the order of the turns and gives no guarantee of progress: a loop that stays alive and never calls its host hangs
+the case, and no setting of `.config/nextest.toml` ends it. The ruling is for this adapter. The case of the triage course
+in `crates/tod/tests/start/peer_loop.rs` runs under the 20 s guard that #513's rig holds.
 
 An operation of the task that is not `Confirmed` ends each run with no step. Where it is the report, each later task of
 its finding ends the same way.
@@ -80,3 +94,10 @@ kernel's restart bound paces such a task and raises its alert.
   Behind a refused call the loop hands `Course` the refusal, which answers with the exit here. The triage agent's course
   takes that unit's place later." The unit's reads and writes are now `Shell`, its decisions are `Plain`, and `Course` is
   the trait. The triage course stands beside `Plain` and does not replace it.
+- The states of that file's table moved with the unit. `Finishing` is now `AwaitReply`, the state behind every `Ask` of a
+  course, and it holds no request: `Plain` keeps what it needs to repeat its step. `AwaitContext` holds no hosting, which
+  `Shell` keeps until `Session`. The new state `Broken` stands behind a session that ended out of its form, and hands over
+  `Ended` with `TurnEnd::Failed` and no bytes. A refused provider call is handed over as `Refused` and passes no `Broken`.
+- The same file says that "a session finishes only where its calls and its `Busy` repeats are at most the cap less two."
+  The two are `WakeContext` and `CommitStep`, so the figure is that of a run under `Plain`. A triage run with a session
+  also sends `Read` and `RequestEffect`, and its figure is the cap less four.

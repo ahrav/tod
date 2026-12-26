@@ -1,9 +1,3 @@
-#![cfg(all(
-    feature = "store-sqlite",
-    feature = "blob-fs",
-    feature = "listener-https"
-))]
-
 #[path = "p7/draws.rs"]
 mod draws;
 #[path = "p7/hosting.rs"]
@@ -359,13 +353,18 @@ mod acceptance {
 mod launched {
     use std::sync::Arc;
 
-    use tod::triage::inputs::ENVELOPE_MAX;
     use tod::triage::session::Unlaunched;
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+        Transaction, Versioned,
+    };
     use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::records::{CompartmentId, ContentHash, TaskId, Timestamp};
-    use tod_listener_https::Action;
+    use tod_core::records::{
+        CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId,
+        Timestamp,
+    };
 
     use crate::peer::{RELATIVE_ROOT, Sessions};
     use crate::route;
@@ -404,6 +403,102 @@ mod launched {
         PortError::new(PortErrorKind::Unavailable, "the store is away")
     }
 
+    struct Down {
+        inner: Arc<dyn RecordStore>,
+        task_row: bool,
+    }
+
+    fn unasked() -> ! {
+        panic!("the launch reads a task's row and its pending events alone")
+    }
+
+    impl RecordStore for Down {
+        fn max_version(&self) -> u64 {
+            unasked()
+        }
+
+        fn now(&self) -> Result<Timestamp, PortError> {
+            unasked()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            if self.task_row {
+                return Err(away());
+            }
+            self.inner.get(key)
+        }
+
+        fn scan(&self, _: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            unasked()
+        }
+
+        fn event_by_delivery(&self, _: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            unasked()
+        }
+
+        fn pending_event_summary(&self, _: &SourceId) -> Result<PendingSummary, PortError> {
+            unasked()
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            _: CorrelationId,
+            _: Option<EventId>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unasked()
+        }
+
+        fn open_waits_of_task(
+            &self,
+            _: TaskId,
+            _: Option<CorrelationId>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unasked()
+        }
+
+        fn records_with(
+            &self,
+            _: &IndexEntry,
+            _: Option<&Key>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            Err(away())
+        }
+
+        fn records_due(
+            &self,
+            _: DueIndex,
+            _: Timestamp,
+            _: Option<&(Timestamp, Key)>,
+            _: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            unasked()
+        }
+
+        fn commit(&self, _: Transaction) -> Result<(), CommitError> {
+            unasked()
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_record_store_is_the_launchs_error_ahead_of_any_directory() {
+        let mut world = World::new(0);
+        let empty = br#"{"v":1,"feed":"dst","id":"run-7","body":null}"#;
+        world.push(route(empty).expect("a route"));
+        world.step_to_idle();
+        for task_row in [true, false] {
+            let mut ports = world.ports();
+            let inner = ports.record_store;
+            ports.record_store = Arc::new(Down { inner, task_row });
+            let sessions = Sessions::new();
+            let refused = sessions.refused(&ports, world.run_tasks()[0]);
+            assert_eq!(refused, Some(Unlaunched::Read(away())), "{task_row}");
+            assert!(sessions.made_no_directory(), "{task_row}");
+        }
+    }
+
     #[test]
     fn a_failed_read_of_a_store_is_the_launchs_error() {
         let mut world = World::new(0);
@@ -416,8 +511,12 @@ mod launched {
         assert_eq!(refused, Some(Unlaunched::Read(away())));
     }
 
+    #[cfg(feature = "listener-https")]
     #[test]
     fn a_stored_envelope_is_read_up_to_the_bound_of_the_gate() {
+        use tod::triage::inputs::ENVELOPE_MAX;
+        use tod_listener_https::Action;
+
         assert_eq!(ENVELOPE_MAX, Action::Intake.bound());
     }
 }

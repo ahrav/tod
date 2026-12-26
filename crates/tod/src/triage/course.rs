@@ -2,7 +2,7 @@ use std::mem;
 
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    DestinationId, EventId, Key, Operation, OperationId, OperationState, TaskId,
+    DestinationId, EventId, Key, Operation, OperationId, OperationState, Serves, TaskId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, WakeContext};
@@ -59,13 +59,16 @@ impl Triage {
         let Some(Delivered { delivery, bundle }) = agreed else {
             return (State::Over, Move::Exit);
         };
-        let task = task.id;
+        let (serves, task) = (task.serves, task.id);
         let case = Case { task, delivery };
-        let Some(bundle) = bundle else {
-            return self.quiet(case, Ground::Empty);
-        };
-        let read = RunRequest::Read(Key::Operation(report_id));
-        (State::Reading(case, bundle), Move::Ask(read))
+        match (bundle, serves) {
+            (None, Serves::Goal) => self.quiet(case, Ground::Empty),
+            (Some(bundle), Serves::Finding(finding)) if bundle.finding == finding => {
+                let read = RunRequest::Read(Key::Operation(report_id));
+                (State::Reading(case, bundle), Move::Ask(read))
+            }
+            _ => (State::Over, Move::Exit),
+        }
     }
 
     fn held(&self, case: Case, bundle: Bundle, reply: RunReply) -> (State, Move) {
@@ -181,7 +184,11 @@ mod tests {
     }
 
     fn row(kind: &str, by: TaskId, state: OperationState) -> Operation {
-        let task = task(Serves::Finding(finding()));
+        row_for(Serves::Finding(finding()), kind, by, state)
+    }
+
+    fn row_for(serves: Serves, kind: &str, by: TaskId, state: OperationState) -> Operation {
+        let task = task(serves);
         let kind = EffectKind::new(kind).unwrap();
         let home = task.compartment;
         let id = OperationId::derive(home, by, task.serves, &kind, &destination());
@@ -314,6 +321,33 @@ mod tests {
     }
 
     #[test]
+    fn inputs_of_another_subject_than_the_tasks_end_the_run() {
+        let other = SubjectId::mint(AT, 0xf2).unwrap();
+        for (inputs, serves) in [
+            (bundle(), Serves::Goal),
+            (bundle(), Serves::Finding(other)),
+            (empty(), Serves::Finding(finding())),
+        ] {
+            let mut course = Triage::new(destination(), inputs);
+            let step = course.next(context(serves, &[], &[event(1)]));
+            assert_eq!(step, Move::Exit, "{serves:?}");
+        }
+    }
+
+    #[test]
+    fn a_stored_judgment_decides_ahead_of_an_empty_delivery() {
+        for (state, expected) in [
+            (OperationState::Confirmed, finish(&[event(1)])),
+            (OperationState::Failed, Move::Exit),
+        ] {
+            let own = row_for(Serves::Goal, &verdict(), task_id(7), state);
+            let mut course = Triage::new(destination(), empty());
+            let step = course.next(context(Serves::Goal, &[own], &[event(1)]));
+            assert_eq!(step, expected, "{state:?}");
+        }
+    }
+
+    #[test]
     fn an_empty_delivery_is_judged_quiet_with_no_session() {
         let mut course = Triage::new(destination(), empty());
         let step = course.next(context(Serves::Goal, &[], &[event(1)]));
@@ -394,6 +428,7 @@ mod tests {
         for event in [
             ended(r#"{"act":"post"}"#),
             Event::Ended(TurnEnd::Failed, vec![]),
+            Event::Ended(TurnEnd::MaxTokens, br#"{"act":"new"}"#.to_vec()),
             Event::Refused(RunRefusal::Denied),
         ] {
             assert_eq!(behind_a_session(event.clone()).1, Move::Exit, "{event:?}");
@@ -411,6 +446,19 @@ mod tests {
         let unknown = reply(RunReply::Effect(id, OperationState::Unknown));
         assert_eq!(judged().next(unknown), Move::Exit);
         assert_eq!(judged().next(refused(RunRefusal::Busy)), Move::Exit);
+    }
+
+    #[test]
+    fn a_finish_that_busy_refuses_is_not_sent_again() {
+        let own = row("report", task_id(7), OperationState::Confirmed);
+        let confirmed = reply(RunReply::Effect(own.id, OperationState::Confirmed));
+        let judged = behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
+        let wake = context(Serves::Finding(finding()), &[own], &[event(1)]);
+        let woken = Triage::new(destination(), bundle());
+        for (mut course, ahead) in [(judged, confirmed), (woken, wake)] {
+            assert_eq!(course.next(ahead), finish(&[event(1)]));
+            assert_eq!(course.next(refused(RunRefusal::Busy)), Move::Exit);
+        }
     }
 
     #[test]

@@ -84,7 +84,8 @@ fn owns(task: &Task, holder: Option<TaskId>, compartment: CompartmentId) -> bool
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
+    use tod_core::port_error::PortError;
+    use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
     use tod_core::ports::failure_bundles::finding;
     use tod_core::ports::record_store::{
         Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
@@ -112,6 +113,28 @@ mod tests {
 
     fn found() -> Serves {
         Serves::Finding(finding("b", 7, "i").unwrap())
+    }
+
+    struct Bounded<'a>(Option<&'a InMemoryBlobStore>);
+
+    impl BlobStore for Bounded<'_> {
+        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
+            panic!("a read puts a blob")
+        }
+
+        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+            panic!("a blob is read with no bound")
+        }
+
+        fn get_within(
+            &self,
+            home: CompartmentId,
+            hash: &ContentHash,
+            bound: u64,
+        ) -> Result<BoundedBlob, PortError> {
+            let blobs = self.0.expect("no blob is read");
+            blobs.get_within(home, hash, bound)
+        }
     }
 
     struct Stores {
@@ -225,6 +248,8 @@ mod tests {
         stores.pend(stores.event(1, BUNDLE.as_bytes()));
         stores.pend(stores.event(2, BUNDLE.as_bytes()));
         stores.reads(None);
+        let read = delivered(&stores.records, &Bounded(None), stores.task.id);
+        assert_eq!(read, Ok(None));
     }
 
     #[test]
@@ -236,8 +261,8 @@ mod tests {
             payload.resize(length, b' ');
             let event = stores.event(1, &payload);
             stores.pend(event);
-            let records = &stores.records;
-            let found = delivered(records, &stores.blobs, stores.task.id).unwrap();
+            let blobs = Bounded(Some(&stores.blobs));
+            let found = delivered(&stores.records, &blobs, stores.task.id).unwrap();
             assert_eq!(found.is_some(), read, "{length}");
         }
     }
@@ -248,8 +273,10 @@ mod tests {
         let mut foreign = stores.event(1, BUNDLE.as_bytes());
         foreign.task = TaskId::mint(AT, 8);
         assert_eq!(typed(&stores.blobs, &stores.task, &foreign), Ok(None));
+        assert_eq!(typed(&Bounded(None), &stores.task, &foreign), Ok(None));
         let mut away = stores.event(1, BUNDLE.as_bytes());
         away.compartment = CompartmentId::of(scope(2));
+        assert_eq!(typed(&Bounded(None), &stores.task, &away), Ok(None));
         stores
             .blobs
             .put(away.compartment, BUNDLE.as_bytes())

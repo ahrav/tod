@@ -310,13 +310,23 @@ impl Hosting for LinkProcess {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::cell::Cell;
+    use std::io::{self, Cursor, ErrorKind, Read, Sink};
+    use std::rc::Rc;
 
     use tod_core::records::{CompartmentId, ScopeId, Serves, Task, TaskId, Timestamp};
-    use tod_core::run::{RunReply, RunRequest};
+    use tod_core::run::{RunRefusal, RunReply, RunRequest};
     use tod_core::verbs::WakeContext;
 
-    use super::{Course, Ended, Event, HostSide, LinkProcess, Move, run_course};
+    use super::{Course, Ended, Event, HostSide, Hosting, LinkProcess, Move, run_course};
+    use crate::link::{TurnEnd, write_call, write_end};
+
+    fn context() -> WakeContext {
+        let at = Timestamp::from_millis(5);
+        let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).unwrap());
+        let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
+        WakeContext::new(row, vec![], vec![], vec![], vec![])
+    }
 
     struct Answers(Vec<RunReply>);
 
@@ -340,19 +350,96 @@ mod tests {
 
     #[test]
     fn a_run_reads_stepped_only_where_the_course_exits_behind_that_reply() {
-        let at = Timestamp::from_millis(5);
-        let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).unwrap());
-        let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
-        let context = WakeContext::new(row, vec![], vec![], vec![], vec![]);
         let asked = [Move::Ask(RunRequest::WakeContext)];
         let ended = |replies: &[RunReply], moves: &[Move]| {
-            let replies = [replies, &[RunReply::WakeContext(context.clone())]].concat();
+            let replies = [replies, &[RunReply::WakeContext(context())]].concat();
             let none: Option<LinkProcess> = None;
             run_course(Answers(replies), none, &mut Moves(moves.to_vec()))
         };
         assert_eq!(ended(&[], &[]), Ended::NoStep);
         assert_eq!(ended(&[RunReply::Model(vec![])], &asked), Ended::NoStep);
         assert_eq!(ended(&[RunReply::Stepped], &asked), Ended::Stepped);
+        let (twice, last) = ([asked.clone(), asked].concat(), RunReply::Model(vec![]));
+        assert_eq!(ended(&[last, RunReply::Stepped], &twice), Ended::NoStep);
         assert_eq!(ended(&[], &[Move::Session]), Ended::OutsideTest);
+    }
+
+    struct Frames {
+        written: Vec<u8>,
+        behind: Option<ErrorKind>,
+        waited: Option<ErrorKind>,
+        ended: Rc<Cell<bool>>,
+    }
+
+    struct Output(Cursor<Vec<u8>>, Option<ErrorKind>);
+
+    impl Read for Output {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            match (self.0.read(into)?, self.1) {
+                (0, Some(kind)) => Err(kind.into()),
+                (read, _) => Ok(read),
+            }
+        }
+    }
+
+    impl Hosting for Frames {
+        type Input = Sink;
+        type Output = Output;
+        type Child = (Option<ErrorKind>, Rc<Cell<bool>>);
+
+        fn start(self) -> io::Result<(Sink, Output, Self::Child)> {
+            let output = Output(Cursor::new(self.written), self.behind);
+            Ok((io::sink(), output, (self.waited, self.ended)))
+        }
+
+        fn end((waited, ended): Self::Child) -> io::Result<()> {
+            ended.set(true);
+            waited.map_or(Ok(()), |kind| Err(kind.into()))
+        }
+    }
+
+    struct Seen(Rc<Cell<bool>>, Vec<Event>);
+
+    impl Course for Seen {
+        fn next(&mut self, event: Event) -> Move {
+            let first = matches!(event, Event::Context(_));
+            assert_ne!(first, self.0.get(), "{event:?}");
+            self.1.push(event);
+            if first { Move::Session } else { Move::Exit }
+        }
+    }
+
+    #[test]
+    fn every_end_of_a_session_reaches_the_course_behind_the_wait_for_the_child() {
+        let seen = |written: &[u8], behind, waited, reply: Option<RunReply>| {
+            let ended = Rc::new(Cell::new(false));
+            let frames = Frames {
+                written: written.to_vec(),
+                behind,
+                waited,
+                ended: ended.clone(),
+            };
+            let mut replies: Vec<_> = reply.into_iter().collect();
+            replies.push(RunReply::WakeContext(context()));
+            let mut course = Seen(ended, vec![]);
+            let run = run_course(Answers(replies), Some(frames), &mut course);
+            assert_eq!(run, Ended::NoStep);
+            course.1.split_off(1)
+        };
+        let (mut end, mut call) = (vec![], vec![]);
+        write_end(&mut end, TurnEnd::EndTurn, b"{}").unwrap();
+        write_call(&mut call, b"x").unwrap();
+        let (longer, broken) = ([&*end, b"x"].concat(), Some(ErrorKind::ConnectionReset));
+        let framed = [Event::Ended(TurnEnd::EndTurn, b"{}".to_vec())];
+        let failed = [Event::Ended(TurnEnd::Failed, vec![])];
+        let refused = [Event::Refused(RunRefusal::Denied)];
+        let denied = Some(RunReply::Refused(RunRefusal::Denied));
+        assert_eq!(seen(&end, None, None, None), framed);
+        assert_eq!(seen(&[], None, None, None), failed);
+        assert_eq!(seen(&longer, None, None, None), failed);
+        assert_eq!(seen(&end, broken, None, None), failed);
+        assert_eq!(seen(&end, None, broken, None), failed);
+        assert_eq!(seen(&call, None, None, None), failed);
+        assert_eq!(seen(&call, None, None, denied), refused);
     }
 }

@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::triage::route::{Routed, Source};
@@ -10,8 +11,8 @@ use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event,
-    InstructionVersion, ModelVersion, Operation, Scope, ScopeId, SourceCursor, SourceId, Task,
-    TaskId, Timestamp, WorkerId,
+    InstructionVersion, ModelVersion, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId,
+    Timestamp, WorkerId,
 };
 use tod_core::run::RunReply;
 use tod_core::verbs::ProviderPolicy;
@@ -40,7 +41,7 @@ pub struct World {
     worker: Worker,
     runner: Arc<InMemoryRunner>,
     run_tasks: Arc<Mutex<Vec<TaskId>>>,
-    sessions: Arc<Sessions>,
+    sessions: OnceLock<Arc<Sessions>>,
 }
 
 struct Exits;
@@ -71,7 +72,8 @@ impl World {
             tasks.push(task);
             Box::new(Exits)
         }));
-        let worker = worker(ports.ports(), runner.clone(), &triage.source);
+        let hosts = runner.clone();
+        let worker = worker(ports.ports(), runner, &triage.source);
         let own = ports.worker().ports();
         let id = WorkerId::mint(START, own.entropy.next_u128()).unwrap();
         Self {
@@ -80,14 +82,15 @@ impl World {
             kernel: Kernel::new(own, id),
             ports,
             worker,
-            runner,
+            runner: hosts,
             run_tasks,
-            sessions: Arc::new(Sessions::new()),
+            sessions: OnceLock::new(),
         }
     }
 
     pub fn host(&self, script: Option<Script>) {
-        let (ports, sessions) = (self.ports(), self.sessions.clone());
+        let sessions = self.sessions.get_or_init(|| Arc::new(Sessions::new()));
+        let (ports, sessions) = (self.ports(), sessions.clone());
         let submitted = self.run_tasks.clone();
         self.runner.on_submit(Box::new(move |task| {
             let mut tasks = submitted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -101,7 +104,7 @@ impl World {
         self.ports.worker().ports()
     }
 
-    pub fn operations(&self) -> Vec<Operation> {
+    pub fn operations(&self) -> Vec<tod_core::records::Operation> {
         let rows = self.ports.record_store().scan(RecordKind::Operation);
         let rows = rows
             .unwrap()

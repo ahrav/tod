@@ -14,7 +14,11 @@ task's delivery through the record store and the blob store ahead of the run. `d
 It gives none where the task has no row, where it has no pending event or more than one, where `owns` does not hold, and
 where the blob is absent or passes the bound. It also gives none for a bundle
 whose finding is not the one the task serves, for an empty delivery of a task that does not serve the goal, and for a
-held body. A failed read of a store is an error of the launch.
+held body. A failed read of a store is an error of the launch. The specification names the cases that give none and is
+silent on a store that fails: an error keeps the cause for the caller, and the run costs one grant either way.
+
+`Inputs` is an alias of `Option<Delivered>`, where `None` is a delivery that the course cannot use. The next ticket joins
+two more reads to it, and the two signatures that take it then keep their lines.
 
 **One shared check.** `owns` stands ahead of every blob access. The two later host reads of the specification, of a
 stored judgment's payload and of a replay's result, call the same function.
@@ -61,5 +65,10 @@ by its relative name. A review holds this rule.
 - `513-a-session-is-launched-by-its-task-into-two-directories-made.md`: "**One caller, a case.** A case hands the launch to
   the runner with the landed `ChildRunner::set_launch`, ahead of the pass that submits the run. No command of the binary
   calls `launch`." The last sentence stands. The triage launch is a second caller, and its own callers are cases.
+- One case of #513 changes with that sentence, by a ruling for this ticket:
+  `no_source_file_names_the_module_of_the_launch_by_a_path` in `crates/tod/tests/session.rs`. It lists the source files
+  that name the module `session` by a path. It expected none, and now expects `src/triage/session.rs` alone, so a second
+  such file still fails it. Its name is the one of #513. It counts files and no calls. No other line of #513's cases
+  changes.
 - #509's companion says of this increment that it "binds the prompt to the events the step handles." The prompt holds no
   byte of an event. Rule G ties the inputs to the one event that the finish lists.
