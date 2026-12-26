@@ -67,8 +67,14 @@ fn facts(sink: &[u8], store: &dyn RecordStore) -> Option<Vec<u8>> {
     if lines > 0 {
         for row in store.scan(RecordKind::TraceEntry).ok()? {
             if let Record::TraceEntry(entry) = row.into_record() {
-                costs.try_reserve(1).ok()?;
-                let sum = costs.entry(entry.task).or_insert(0_u64);
+                let sum = if costs.len() == costs.capacity()
+                    && let Some(sum) = costs.get_mut(&entry.task)
+                {
+                    sum
+                } else {
+                    costs.try_reserve(1).ok()?;
+                    costs.entry(entry.task).or_insert(0_u64)
+                };
                 *sum = sum.saturating_add(entry.cost.billionths());
             }
         }

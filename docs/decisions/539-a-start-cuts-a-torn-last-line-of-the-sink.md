@@ -43,19 +43,20 @@ empty sink.
 - **A cut whose sync failed** refuses its start. The next start finds complete lines and syncs nothing, so the contract's
   clause that every sync has succeeded does not hold behind such a failure. One receipt can rest on that clause: that of
   a whole line whose appender stopped ahead of its sync, which a later call finds and syncs (entry 62, "the found-line
-  sync shows nothing for data whose own sync failed"). Such a line is lost once the kernel drops its cached pages, as
-  memory pressure, a reboot or a power cut can.
+  sync shows nothing for data whose own sync failed"). The failed sync leaves the line's durability unknown. Bytes
+  that reached stable storage survive eviction; bytes held only in cache can be lost.
 - **The repair compares no stored receipt with the sink and reports no cut.** A sink that something outside Tod cut
   inside a confirmed line loses the rest of that line at the next start. The contract leaves that state out.
 - **What no case observes.** The unit cases hand `repair_synced`, the body of `repair`, a lock call or a sync of their
   own. They show one sync, at the cut length and under the lock, the failed sync as the named answer, a second repair of
   the same file that syncs nothing, and a line that its writer finished right ahead of the lock, which keeps its bytes. A
-  unit case of the set-up shows that the repair is handed the path of the admitted descriptor; it shows nothing of a sink
-  whose name is swapped during a start. The kill case writes the second line's key alone under the sink's exclusive lock
-  and is killed as that lock's holder. That is a short write on a running kernel: it interrupts no write call of the
-  adapter and shows nothing for a power cut. These are checked by reading the code: that `repair` syncs the file's data,
+  unit case of the set-up checks that the pin is the only descriptor for the sink when repair receives its path; it
+  shows nothing of a sink whose name is swapped during a start. The kill case uses Linux `prlimit` to leave room for
+  only the second line's key prefix. The file adapter writes that prefix. Its attempt to write the rest raises
+  `SIGXFSZ`, whose default action ends the child inside `deliver`. This case shows nothing for a power cut.
+  These are checked by reading the code: that `repair` syncs the file's data,
   a lock that fails for another reason than a holder, a killed holder's lock that outlives its exit, a failed read or
-  cut, a failed release, a kill inside the repair, and that the repair stands ahead of the adapter's `open`.
+  cut, a failed release, and a kill inside the repair.
 
 ## The sentence this narrows
 

@@ -548,6 +548,15 @@ mod tests {
         let (uid, clock) = (found.uid(), load::host_clock());
         let judged = judge_with(&data, uid, &clock, lease, HostFns::system(), |given| {
             let found = fs::metadata(given).map_err(OpenError::Io)?;
+            let mut matching = 0;
+            for entry in fs::read_dir("/proc/self/fd").expect("the descriptor table") {
+                let path = entry.expect("a descriptor entry").path();
+                let target = fs::metadata(path).expect("the descriptor's target");
+                if (target.dev(), target.ino()) == (found.dev(), found.ino()) {
+                    matching += 1;
+                }
+            }
+            assert_eq!(matching, 1, "only the pin may hold the sink during repair");
             let given = format!("{} {} {}", given.display(), found.dev(), found.ino());
             Err(OpenError::Unrepaired(std::io::Error::other(given)))
         });

@@ -34,14 +34,20 @@ struct StopsInsideTheAppend {
 }
 
 impl Destination for StopsInsideTheAppend {
-    fn deliver(&self, operation: &Operation, _: &[u8]) -> Result<Receipt, PortError> {
-        let sink = std::fs::OpenOptions::new().append(true).open(&self.sink);
-        let mut sink = sink.expect("the sink");
-        sink.lock().expect("the append's lock");
-        let part = opening(operation);
-        sink.write_all(part.as_bytes())
-            .expect("the line's first part");
-        park(TORN)
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        // The file-size limit leaves room for the key prefix; writing the remainder raises SIGXFSZ.
+        let size = std::fs::metadata(&self.sink).expect("the sink").len();
+        let limit = size + opening(operation).len() as u64;
+        let status = std::process::Command::new("prlimit")
+            .args(["--pid", &std::process::id().to_string(), "--core=0"])
+            .arg(format!("--fsize={limit}"))
+            .status()
+            .expect("prlimit runs");
+        assert!(status.success(), "prlimit: {status}");
+        let answer = self.file.deliver(operation, payload);
+        // Bypass store teardown: a later write to another file could raise the same signal.
+        eprintln!("the limited append returned: {answer:?}");
+        std::process::abort()
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
@@ -101,21 +107,13 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     let layout = case.layout();
     let sink = layout.data().join(SINK);
     let bytes = || std::fs::read(&sink).expect("the sink");
-    let mut command = support::rerun("repair::child", TORN, case.root(), &[]);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut killed = support::Child::start(command, TORN);
-    line_of(&mut killed, "@at torn");
-    let probe = std::fs::File::open(&sink).expect("a second open of the sink");
-    let held = matches!(
-        probe.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
+    let command = support::rerun("repair::child", TORN, case.root(), &[]);
+    let killed = support::ran_with(command, TORN, "");
+    assert_eq!(
+        killed.status.signal(),
+        Some(25),
+        "expected SIGXFSZ: {killed:?}"
     );
-    assert!(held, "the child holds the sink's lock at the kill");
-    drop(probe);
-    assert_eq!(killed.kill().status.signal(), Some(9));
 
     let torn = bytes();
     let ends: Vec<usize> = (0..torn.len()).filter(|at| torn[*at] == b'\n').collect();

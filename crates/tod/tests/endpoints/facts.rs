@@ -21,6 +21,7 @@ thread_local! {
 enum Refuses {
     Bytes(usize),
     Next,
+    Second,
 }
 
 pub(super) struct Disarms;
@@ -38,6 +39,10 @@ impl RefusesOne {
         let refuses = match REFUSES.get() {
             None => false,
             Some(Refuses::Next) => true,
+            Some(Refuses::Second) => {
+                REFUSES.set(Some(Refuses::Next));
+                false
+            }
             Some(Refuses::Bytes(asked)) => (block.size(), block.align()) == (asked, 1),
         };
         if refuses {
@@ -213,6 +218,12 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     put(&**records, [entry(10, task(2), 20, "output", 9)]);
     let sums = refused("the sums by task", scanned, Refuses::Next);
     assert!(sums != 0 && sums != body, "{sums} bytes ahead of the body");
+    let capacity = std::collections::HashMap::<TaskId, u64>::with_capacity(1).capacity() as u128;
+    let fill = (1..capacity).map(|i| entry(10 + i, task(2 + i), 20, "output", 1));
+    let duplicate = entry(10 + capacity, task(2), 20, "output", 1);
+    put(&**records, fill.chain([duplicate]));
+    let next = refused("a repeated task in a full table", scanned, Refuses::Second);
+    assert_eq!(next, body, "updating a sum leaves the body allocation next");
     served.close();
     case.finish();
 }
