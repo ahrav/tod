@@ -524,12 +524,13 @@ fn stop_holds_the_whole_grace(host: &Host) {
     );
 }
 
-/// The end sequence closes the peer's input and sends no kill while the grace runs: under the cases' grace,
+/// The end sequence closes the peer's input and kills the peer only if it still runs after `REFUSAL_GRACE`:
 /// `stop` returns once the peer exited at its input's end, and the helper that only a living peer ends is gone.
 /// An end sequence that leaves the input open kills the peer at the grace's end and leaves the helper, as a kill
 /// inside the grace does.
 fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
-    host.0.set_launch(peer::launch(CASE, "tidy", 0, GRACE));
+    host.0
+        .set_launch(peer::launch(CASE, "tidy", 0, REFUSAL_GRACE));
     let run = run_id(6);
     let report = host.started(run);
     let helper = helper_of(host.awaited(run));
