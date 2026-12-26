@@ -86,7 +86,7 @@ pub fn values(regions: &[&str]) -> Values {
         framing: 64,
         regions: regions.iter().map(|&region| region.to_owned()).collect(),
         budget: u64::MAX,
-        window: NonZeroU64::MIN,
+        window_ms: NonZeroU64::MIN,
     }
 }
 

@@ -67,9 +67,9 @@ pub struct ChildClient {
     pub path: PathBuf,
     /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
     pub home: PathBuf,
-    /// `ChildClient::attempt` ends an unfinished attempt with `Ending::Killed` once `clock` reads at least `deadline`
+    /// `ChildClient::attempt` ends an unfinished attempt with `Ending::Killed` once `clock` reads at least `deadline_ms`
     /// milliseconds past its reading before the child's start.
-    pub deadline: u64,
+    pub deadline_ms: u64,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -135,7 +135,7 @@ impl ChildClient {
                 });
             }
             let now = self.clock.now().as_millis();
-            if now.saturating_sub(begun.as_millis()) >= self.deadline {
+            if now.saturating_sub(begun.as_millis()) >= self.deadline_ms {
                 return None;
             }
             thread::sleep(POLL);

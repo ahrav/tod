@@ -82,12 +82,12 @@ pub struct Values {
     /// The first entry in `regions` selects the request region. An empty `regions` list causes `exchange` to return
     /// `unsent("no region is given")` before attempting the request.
     pub regions: Vec<String>,
-    /// Each region admits up to `budget` units per `window`. A call's units are the bytes of its prompt (`call`) or its
-    /// body (`forward`), plus `framing` and its output limit.
+    /// Each region admits up to `budget` units per `window_ms`. A call's units are the bytes of its prompt (`call`) or
+    /// its body (`forward`), plus `framing` and its output limit.
     pub budget: u64,
     /// A call's units count against its region's `budget` until the clock passed to `ModelCli::new` reads at least
-    /// `window` milliseconds past admission.
-    pub window: NonZeroU64,
+    /// `window_ms` milliseconds past admission.
+    pub window_ms: NonZeroU64,
 }
 
 pub struct ModelCli {

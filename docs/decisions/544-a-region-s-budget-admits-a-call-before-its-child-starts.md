@@ -27,7 +27,7 @@ exchange. A call that fits no region starts no child.
 region inside the window that ends at that instant sum to at most the budget. A call counts as started at the reading
 that records it. The child starts a moment later, on the same thread.
 
-**The given values.** `Values` gains `budget`, the units that one region admits inside one window, and `window`, in
+**The given values.** `Values` gains `budget`, the units that one region admits inside one window, and `window_ms`, in
 milliseconds. The window is a `NonZeroU64`, since a window of 0 drops each record at once and bounds nothing. A budget
 of 0 admits no body that `forward` can send. `ModelCli::new` takes the clock. No source file holds a figure for either
 value.

@@ -27,7 +27,7 @@ impl Home {
         Self(path)
     }
 
-    pub fn client(&self, script: &str, deadline: u64) -> (ChildClient, Arc<Stepped>) {
+    pub fn client(&self, script: &str, deadline_ms: u64) -> (ChildClient, Arc<Stepped>) {
         let path = self.0.join("client");
         let drain = "trap '/bin/cat > /dev/null 2>&1' EXIT";
         let script = format!("#!/bin/sh\n{drain}\necho $$ > pid\necho >> starts\n{script}\n");
@@ -42,13 +42,13 @@ impl Home {
         let clock = Arc::new(Stepped {
             clock: InMemoryClock::ticking(START),
             pid: self.0.join("pid"),
-            end: START.as_millis() + 2 * deadline,
+            end: START.as_millis() + 2 * deadline_ms,
             state: Mutex::new((START, None)),
         });
         let client = ChildClient {
             path,
             home: self.0.clone(),
-            deadline,
+            deadline_ms,
             clock: clock.clone(),
         };
         (client, clock)

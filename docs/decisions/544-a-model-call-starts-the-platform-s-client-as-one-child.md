@@ -10,7 +10,7 @@ rest of that sentence stands. `543-an-answer-costs-at-most-its-quote-and-each-en
 every ending of a started client that gave no exit status". An attempt whose output pipe outlives its deadline, or whose
 body was not written whole, now also ends `Killed`, where the client's status may have been read.
 
-**Four given values.** `path` is the client's file, `home` the client's home, `deadline` the milliseconds of one
+**Four given values.** `path` is the client's file, `home` the client's home, `deadline_ms` the milliseconds of one
 attempt and `clock` a `Clock` of the core. The adapter reads the path from no environment variable, no configuration
 file and no search path. A relative path or a relative home starts nothing and ends `NotStarted`. The caller hands a
 constant path, and it makes the home and judges it.

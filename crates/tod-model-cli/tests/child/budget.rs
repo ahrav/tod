@@ -24,7 +24,7 @@ pub fn limited(
     let values = Values {
         framing: FRAMING,
         budget,
-        window: NonZeroU64::new(WINDOW).expect("a window"),
+        window_ms: NonZeroU64::new(WINDOW).expect("a window"),
         ..values(regions)
     };
     let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(5)));
@@ -262,7 +262,7 @@ fn units_and_room_do_not_wrap_at_the_greatest_count() {
         let values = Values {
             framing,
             budget,
-            window: NonZeroU64::new(WINDOW).expect("a window"),
+            window_ms: NonZeroU64::new(WINDOW).expect("a window"),
             ..values(&["region-a"])
         };
         let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(5)));

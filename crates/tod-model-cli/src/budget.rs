@@ -27,7 +27,7 @@ impl Budget {
     pub(crate) fn admit<'a>(&self, values: &'a Values, units: u64) -> Result<&'a str, ModelError> {
         let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
         let now = self.clock.now().as_millis();
-        starts.retain(|start| now.saturating_sub(start.at) < values.window.get());
+        starts.retain(|start| now.saturating_sub(start.at) < values.window_ms.get());
         let held = |region: &str| -> u64 {
             let held = starts.iter().filter(|start| start.region == region);
             held.map(|start| start.units).sum()
@@ -84,7 +84,7 @@ mod tests {
             framing: 0,
             regions: vec!["region-a".to_owned()],
             budget: 1,
-            window: NonZeroU64::MIN,
+            window_ms: NonZeroU64::MIN,
         };
         assert_eq!(budget.admit(&values, 1), Ok("region-a"));
         let starts = budget.starts.lock().expect("the lock is free again");
