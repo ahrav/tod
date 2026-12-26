@@ -1037,7 +1037,7 @@ mod tests {
             (asked, read)
         };
         let (six, four) = ("[::1]:2773", "127.0.0.1:2773");
-        let others = ["192.0.2.1:2773", "[2001:db8::1]:2773", "0.0.0.0:2773"];
+        let others = ["192.0.2.1:2773", "[2001:db8::1]:2773", "198.51.100.7:2773"];
         let all = [others[0], six, others[1], four, others[2]];
         let both = vec![six.to_owned(), four.to_owned()];
         assert_eq!(ask(&all, six), (both[..1].to_vec(), Ok(six.to_owned())));
