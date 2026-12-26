@@ -112,11 +112,10 @@ one in `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`. Bo
 standard streams and what the host's own process passed on. That the host passes on none is the precondition of
 `84-the-child-process-runner-is-built-behind-a-descriptor-check.md` ("the host holds no descriptor above 2 with
 close-on-exec clear"), which the ticket that wires the runner into the service holds through
-`descriptors::child_runner`. The scripted program of the cases takes its protocol's stream at descriptor 9: the
-listener has the number 3 in the link, and a shell redirection onto 3 would replace a listener that reached the
-program before the program lists its descriptors. The redirection onto 9 hides a leak at 9 in the same way. The
-listener and the output's copy take the first two free numbers above 2, so on a host that passes on descriptors 3 to 7,
-or 3 to 8, the case does not see that one of them reached the program.
+`descriptors::child_runner`. The test shell lists its open descriptor numbers before it copies standard output to
+descriptor 9 for the protocol and redirects standard output to standard error. The case checks that the list contains
+0, 1 and 2 and that every other number, including 9 if present, was inherited by the test. It separately checks the
+scripted program's descriptor targets after redirection.
 
 **Three preconditions of the cases.** They bind the host of a test run and not the link. The cases of a refused kill
 set `PR_SET_NO_NEW_PRIVS` and install a seccomp filter that answers EPERM to the system call `kill`, so they need a

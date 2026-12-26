@@ -13,7 +13,12 @@ use serde_json::{Value, json};
 pub const ROLE: &str = "TOD_LINK_ROLE";
 pub const ADDRESS: &str = "TOD_LINK_ADDRESS";
 pub const REPORT: &str = "report";
-const LINE: &str = "exec \"$0\" \"$@\" 9>&1 1>&2";
+// The glob can include the descriptor used to list the directory. Test each link after expansion.
+const LINE: &str = r#"fds=
+for fd in /proc/$$/fd/*; do
+    if [ -L "$fd" ]; then fds="$fds ${fd##*/}"; fi
+done
+exec "$0" "$@" "$fds" 9>&1 1>&2"#;
 const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
 pub const HANG: Duration = Duration::from_secs(600);
 pub const GATE: &str = "gate";
@@ -22,6 +27,28 @@ pub const ENDED: &str = "ended";
 pub const ZOMBIE: &str = "zombie";
 const BEHIND: &str = "behind";
 const TRACER: &str = "tracer";
+
+#[test]
+fn inventory_observes_fd_nine_before_protocol_redirection() {
+    for (setup, present) in [
+        ("exec 9</dev/null; exec \"$@\"", true),
+        ("exec 9<&-; exec \"$@\"", false),
+    ] {
+        let output = Command::new("/bin/sh")
+            .args(["-c", setup, "fixture"])
+            .args(["/bin/sh", "-c", LINE, "/bin/sh", "-c"])
+            .args(["printf '%s\\n' \"$1\" >&9", "report"])
+            .output()
+            .expect("the inventory fixture runs");
+        assert!(output.status.success());
+        let inventory = String::from_utf8(output.stdout).expect("descriptor numbers");
+        assert_eq!(
+            inventory.split_whitespace().any(|number| number == "9"),
+            present,
+            "incoming inventory {inventory:?}"
+        );
+    }
+}
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
@@ -71,6 +98,7 @@ pub struct Report {
     pub dir: String,
     pub cwd: String,
     pub prompt: String,
+    pub incoming: Vec<u32>,
     pub descriptors: BTreeMap<u32, String>,
 }
 
@@ -95,12 +123,17 @@ pub fn play() {
     let Some(role) = std::env::var_os(ROLE) else {
         return;
     };
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
     match (role.to_str(), &args[..]) {
         (Some(BEHIND), [.., pid, line]) => behind(pid, line),
         (Some(TRACER), [.., pid, fifo]) => trace(pid, fifo),
         _ => {}
     }
+    let incoming = args.pop().expect("the shell's descriptor inventory");
+    let incoming = incoming
+        .split_ascii_whitespace()
+        .map(|word| word.parse().expect("a descriptor number"))
+        .collect();
     let [.., fifo_path, acts, _] = &args[..] else {
         panic!("the script's words: {args:?}");
     };
@@ -125,6 +158,7 @@ pub fn play() {
         dir: shown(&std::env::current_dir().expect("the working directory")),
         cwd: text(&session["params"]["cwd"]),
         prompt: text(&asked["params"]["prompt"][0]["text"]),
+        incoming,
         descriptors,
     };
     let report = serde_json::to_vec(&report).expect("the report encodes");
@@ -308,6 +342,13 @@ pub fn read_report(place: &Path) -> Report {
 }
 
 pub fn judge_descriptors(report: &Report, held: &[u32], fifo: &Path) {
+    for number in &report.incoming {
+        assert!(
+            *number <= 2 || held.contains(number),
+            "unexpected incoming descriptor {number}"
+        );
+    }
+    assert!([0, 1, 2].iter().all(|n| report.incoming.contains(n)));
     let (listing, fifo) = (format!("/proc/{}/fd", report.pid), shown(fifo));
     for (number, target) in &report.descriptors {
         let expected = match number {
