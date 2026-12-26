@@ -394,7 +394,15 @@ fn open(
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(refused(Reason::Stores, tod.display()))?;
     let (data, uid) = (layout.data(), layout.user());
-    judge_with(data, uid, store_clock, lease, fns, FileDestination::repair)
+    judge_with(
+        data,
+        uid,
+        store_clock,
+        lease,
+        fns,
+        stores::open_on,
+        FileDestination::repair,
+    )
 }
 
 /// `every_main_file` includes the spool's main file when its directory exists, after the compartment and record files.
@@ -418,6 +426,7 @@ pub fn reason(main: &Path) -> Reason {
     }
 }
 
+/// `judge` raises the record store's form level if it is below this binary's level.
 pub fn judge(
     data: &Path,
     uid: u32,
@@ -425,7 +434,32 @@ pub fn judge(
     lease: Lock,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
-    judge_with(data, uid, store_clock, lease, fns, |_| Ok(()))
+    judge_with(data, uid, store_clock, lease, fns, stores::open_on, |_| {
+        Ok(())
+    })
+}
+
+/// `judge_as_found` preserves the record store's form level.
+///
+/// # Errors
+///
+/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_as_found_on` returns an error.
+pub fn judge_as_found(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+) -> Result<Opened, Refusal> {
+    judge_with(
+        data,
+        uid,
+        store_clock,
+        lease,
+        fns,
+        stores::open_as_found_on,
+        |_| Ok(()),
+    )
 }
 
 /// `judge_with` passes the pinned descriptor path to `repair` and opens the destination on that path only if
@@ -436,6 +470,7 @@ fn judge_with(
     store_clock: &HostClock,
     lease: Lock,
     fns: HostFns,
+    open_stores: fn(&Path, HostClock) -> Result<Stores, stores::Error>,
     repair: fn(&Path) -> Result<(), OpenError>,
 ) -> Result<Opened, Refusal> {
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
@@ -483,8 +518,8 @@ fn judge_with(
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));
     }
-    let opened = stores::open_on(data, store_clock.clone())
-        .map_err(refused(Reason::Stores, data.display()))?;
+    let opened =
+        open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));

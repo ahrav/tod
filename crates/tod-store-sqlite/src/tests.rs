@@ -1863,6 +1863,91 @@ mod adapter {
     }
 
     #[test]
+    fn a_put_above_an_as_found_handle_s_level_runs_no_statement_beside_a_held_write_lock() {
+        let (dir, made) = store_with("put-above-the-level", subject(1));
+        drop(made);
+        sql(&dir, "UPDATE meta SET form_level = 1 WHERE id = 1");
+        let store = SqliteStore::open_as_found(&dir, clock()).expect("the lowered store opens");
+        assert_eq!((store.form_level(), store.fault()), (1, None));
+        let seen = {
+            let mut inner = store.raw();
+            inner.bound = 0;
+            traced(inner.connection.as_mut().expect("a live connection"))
+        };
+        let ran = || std::mem::take(&mut *seen.lock().expect("the trace"));
+        let peer = connect(&dir);
+        peer.execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the write lock");
+        let above = || put(Record::Event(event(2, "above")));
+        let answer = store.commit(above());
+        assert_eq!((answer, store.fault()), (Err(CommitError::Invalid), None));
+        assert_eq!(ran(), Vec::<String>::new(), "the refused put's statements");
+        peer.execute_batch("ROLLBACK")
+            .expect("release the write lock");
+        let held = store.get(&subject(1).key()).expect("a get");
+        assert!(held.is_some(), "the control read");
+        assert_eq!(ran().len(), 1, "the control read's statement");
+
+        let failed = std::io::Error::from_raw_os_error(5);
+        store.raw().fault = Some(crate::Fault::directory_sync(&failed));
+        let answer = store.commit(above());
+        assert_eq!(answer, Err(CommitError::Unavailable), "a fault comes first");
+        drop((peer, store));
+        remove(&dir);
+    }
+
+    #[test]
+    fn an_as_found_open_of_a_short_store_beside_a_log_reads_no_migration_budget() {
+        use rusqlite::config::DbConfig;
+
+        use crate::{Older, OpenError, PENDING_STEPS, layout as steps};
+
+        for found in [2, 3] {
+            let dir = layout_subjects("as-found-budget", found, 1, "");
+            let kept = || {
+                let connection = connect(&dir);
+                let held = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+                connection
+                    .set_db_config(held, true)
+                    .expect("keep the log at close");
+                connection
+            };
+            let marked = kept().execute("UPDATE meta SET clock_mark = 1", []);
+            assert_eq!(marked.expect("a commit in the log"), 1);
+            assert!(log_bytes(&dir) > 32, "{found}: a log with frames");
+            let budgets = |seen: &std::sync::Mutex<Vec<String>>| {
+                let seen = seen.lock().expect("the trace");
+                let budget = |sql: &&String| sql.contains("pragma_page_count()");
+                seen.iter().filter(budget).count()
+            };
+            let mut connection = kept();
+            let seen = traced(&mut connection);
+            let (main, sync) = (dir.join(FILE_NAME), std::fs::File::sync_all);
+            let answer = crate::validate(
+                &mut connection,
+                steps::STEPS,
+                Older::AsFound,
+                &main,
+                true,
+                &sync,
+                None,
+            );
+            let short = OpenError::setting(PENDING_STEPS);
+            assert_eq!(answer.map(drop), Err(short), "{found}");
+            assert_eq!(budgets(&seen), 0, "{found}: the as-found open's budgets");
+            drop(connection);
+
+            assert!(log_bytes(&dir) > 32, "{found}: the log behind the refusal");
+            let mut connection = kept();
+            let seen = traced(&mut connection);
+            let raised = SqliteStore::from_connection(connection, clock());
+            assert_eq!(raised.map(drop), Ok(()), "{found}: the control");
+            assert!(budgets(&seen) > 0, "{found}: the control's budgets");
+            remove(&dir);
+        }
+    }
+
+    #[test]
     fn the_fourth_step_refuses_a_log_with_no_room_for_a_commit() {
         for call in ["open", "from_connection"] {
             let dir = layout_subjects("fourth-no-room", 3, 1, "");
@@ -5090,6 +5175,51 @@ mod directory_sync {
             "the log's empty entry, then that handle, still open, is synced beside the log"
         );
         assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
+    fn an_as_found_open_syncs_the_handle_it_opened_before_the_log() {
+        let dir = closed_store("open-handle-as-found");
+        let (opens, syncs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let canonical = fs::canonicalize(path)?;
+            opens
+                .borrow_mut()
+                .push((canonical, log(&dir).exists(), handle.as_raw_fd()));
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            let found = handle.metadata()?;
+            let on_log = fs::metadata(log(&dir))
+                .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()));
+            let at = (handle.as_raw_fd(), log(&dir).exists(), locked(&dir), on_log);
+            syncs.borrow_mut().push(at);
+            handle.sync_all()
+        };
+        let as_found = crate::Older::AsFound;
+        let store = SqliteStore::enter_by(&dir, clock(), as_found, &open, &sync);
+        let store = store.expect("the store opens");
+        let opens = opens.into_inner();
+        let canonical = fs::canonicalize(&dir).expect("the directory's canonical path");
+        let fd = opens.first().map_or(-1, |entry| entry.2);
+        assert_eq!(
+            opens,
+            [(canonical, false, fd)],
+            "the handle opens before the log"
+        );
+        let synced = syncs.into_inner();
+        let entry = synced.first().map_or(-1, |at| at.0);
+        assert_eq!(
+            synced,
+            [(entry, true, true, true), (fd, true, true, false)],
+            "the log's empty entry, then that handle, still open, is synced beside the log"
+        );
+        let own = layout::FORM_LEVEL.cast_unsigned();
+        assert_eq!((store.form_level(), store.fault()), (own, None));
         assert!(store.get(&subject(1).key()).expect("get").is_some());
         drop(store);
         remove(&dir);
