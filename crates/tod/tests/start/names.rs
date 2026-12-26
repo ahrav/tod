@@ -295,3 +295,49 @@ fn another_first_frame_a_second_names_frame_and_a_unit_that_does_not_start_send_
     assert_eq!(hosted(Some(OWN), Some(twice)), (Ended::NoStep, ended));
     assert_eq!(hosted(Some(OWN), None), (Ended::NoStep, opened(&[])));
 }
+
+#[test]
+fn a_byte_behind_a_names_bracket_and_a_number_out_of_its_form_end_the_link_on_each_line() {
+    let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
+    let own: Vec<&str> = OWN.split_inclusive('\n').collect();
+    let ended = (Ended::NoStep, opened(&[Entry::Ended]));
+    let forms = |line: &str| {
+        let whole = line.trim_end();
+        let (kind, number) = whole.split_once(":[").expect("a name of the literal");
+        let number = number.trim_end_matches(']');
+        [
+            format!("{whole} \n"),
+            format!("{whole}x\n"),
+            format!("{whole}]\n"),
+            format!("{whole}\r\n"),
+            format!("{whole}\0\n"),
+            format!("{kind}:[0{number}]\n"),
+            format!("{kind}:[+{number}]\n"),
+            format!("{kind}:[{number} ]\n"),
+            format!("{kind}:[ {number}]\n"),
+            format!("{kind}:[]\n"),
+            format!("{kind}:[{number}\n"),
+            format!("{kind}:{number}\n"),
+            format!(" {whole}\n"),
+            "\n".to_owned(),
+        ]
+    };
+    let placed = |lines: &[&str], at: usize, form: &str| {
+        let mut lines = lines.to_vec();
+        lines[at] = form;
+        lines.concat()
+    };
+    for at in 0..4 {
+        for form in forms(lines[at]) {
+            let link = placed(&lines, at, &form);
+            let frames = [names(&link), session()].concat();
+            assert_eq!(hosted(Some(OWN), Some(frames)), ended, "{link:?}");
+        }
+        for form in forms(own[at]) {
+            let own = placed(&own, at, &form);
+            let frames = [names(LINK), session()].concat();
+            let found = hosted(Some(own.clone().leak()), Some(frames));
+            assert_eq!(found, ended, "the peer's own: {own:?}");
+        }
+    }
+}

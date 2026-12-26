@@ -280,3 +280,47 @@ fn a_word_or_a_path_outside_utf_8_is_refused() {
     spelled.image = Some(Path::new(&path));
     assert_eq!(spelled.words(), None, "a path");
 }
+
+#[test]
+fn a_path_admits_ascii_letters_digits_and_six_marks_alone_and_no_word_out_of_utf8_is_spelled() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let wrap = words(&["/usr/bin/unshare"]);
+    let spelled = |path: &Path, field: usize| {
+        let (seen, mut unit) = ([path], unit(&wrap));
+        match field {
+            0 => unit.hidden = path,
+            1 => unit.cover = path,
+            2 => unit.seen = &seen,
+            _ => unit.place = path,
+        }
+        unit.words().is_some()
+    };
+    for byte in 0..=u8::MAX {
+        let text = [&b"/srv/tod/a"[..], &[byte], b"z"].concat();
+        let path = Path::new(OsStr::from_bytes(&text));
+        let admitted = byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
+        for field in 0..4 {
+            assert_eq!(spelled(path, field), admitted, "byte {byte}, field {field}");
+        }
+    }
+    for letter in ["\u{e9}", "\u{df}", "\u{4e2d}"] {
+        let path = format!("/srv/tod/{letter}");
+        for field in 0..4 {
+            assert!(!spelled(Path::new(&path), field), "{letter}, field {field}");
+        }
+    }
+    let odd = OsString::from_vec(b"/usr/bin/\xff".to_vec());
+    let plain = OsString::from("/usr/bin/unshare");
+    let first = [odd.clone(), plain.clone()];
+    let later = [plain.clone(), odd.clone()];
+    assert_eq!(unit(&first).words(), None, "the first wrapper word");
+    assert_eq!(unit(&later).words(), None, "a later wrapper word");
+    let command = [plain, odd];
+    let spelled = Unit {
+        command: &command,
+        ..unit(&wrap)
+    };
+    assert_eq!(spelled.words(), None, "a word of the command");
+}

@@ -165,3 +165,58 @@ fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_
         live.refused("tod link: the listener did not bind");
     });
 }
+
+#[test]
+fn a_live_link_takes_no_empty_frame_of_another_kind_as_its_answer() {
+    within(|| {
+        let held = TcpListener::bind(("127.0.0.1", 0)).expect("a port of the case");
+        let port = held.local_addr().expect("the port").port();
+        for kind in [0, 1, 2, 5, 255] {
+            let mut live = Live::new("live-other-kind", Some(port), staying());
+            live.reported();
+            let written = live.answers.write_all(&[kind, 0, 0, 0, 0]);
+            written.expect("the peer's bytes");
+            live.refused("tod link: the peer admitted no session");
+        }
+    });
+}
+
+fn live_under(value: &str, port: u16) -> Live {
+    let case = Case::new("live-value");
+    let [session, place] = ["session", "place"].map(|at| case.root().join(at));
+    fs::create_dir(&session).expect("the session directory");
+    fs::create_dir(&place).expect("the working place");
+    fs::write(session.join("prompt.md"), "Say what failed.").expect("the prompt");
+    let (given, answers) = io::pipe().expect("a pipe");
+    let (frames, taken) = io::pipe().expect("a pipe");
+    let (errors, written) = io::pipe().expect("a pipe");
+    let mut link = Command::new(env!("CARGO_BIN_EXE_tod"));
+    link.arg("link").args([session, place]);
+    link.args(["--port", &port.to_string()]);
+    link.args(agent::pairs()).arg("--").args(staying());
+    link.env(VARIABLE, value);
+    link.stdin(given).stdout(taken).stderr(written);
+    Live {
+        child: Child::grouped(link, "link"),
+        case,
+        answers,
+        frames,
+        errors,
+    }
+}
+
+#[test]
+fn a_link_under_a_value_that_only_resembles_1_reports_its_names_and_binds_nothing() {
+    within(|| {
+        let held = TcpListener::bind(("127.0.0.1", 0)).expect("a port of the case");
+        let port = held.local_addr().expect("the port").port();
+        let values = [
+            " 1", "1 ", "1\n", "\t1", "+1", "1.0", "1x", "yes", "on", "y", "t", "TRUE", "True", "2",
+        ];
+        for value in values {
+            let mut live = live_under(value, port);
+            live.reported();
+            live.refused("tod link: the peer admitted no session");
+        }
+    });
+}
