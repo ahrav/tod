@@ -552,4 +552,52 @@ mod tests {
         let step = Triage::new(destination(), bundle()).next(Event::Context(wake));
         assert_eq!(step, Move::Ask(RunRequest::Read(Key::Operation(id))));
     }
+
+    #[test]
+    fn a_finding_apart_from_the_tasks_in_one_field_alone_ends_the_run() {
+        let of = |build: &str, seed, invariant: &str| {
+            tod_core::ports::failure_bundles::finding(build, seed, invariant).unwrap()
+        };
+        let Observed {
+            build,
+            seed,
+            invariant,
+        } = observed();
+        let woken = |served| {
+            let finding = of(&build, seed, &invariant);
+            let observed = observed();
+            let bundle = Some(Bundle { finding, observed });
+            let delivery = delivery();
+            let inputs = Some(Delivered { delivery, bundle });
+            let wake = context(Serves::Finding(served), &[], &[event(1)]);
+            Triage::new(destination(), inputs).next(wake)
+        };
+        let read = woken(of(&build, seed, &invariant));
+        assert!(matches!(read, Move::Ask(RunRequest::Read(_))), "{read:?}");
+        for served in [
+            of("atlas-42", seed, &invariant),
+            of(&build, seed + 1, &invariant),
+            of(&build, seed, "login_hangs"),
+        ] {
+            assert_eq!(woken(served), Move::Exit, "{served}");
+        }
+    }
+
+    #[test]
+    fn a_course_that_ended_at_inputs_of_another_subject_exits_at_every_later_event() {
+        let other = SubjectId::mint(AT, 0xf2).unwrap();
+        let id = row(&verdict(), task_id(7), OperationState::Confirmed).id;
+        for serves in [Serves::Goal, Serves::Finding(other)] {
+            for later in [
+                refused(RunRefusal::Denied),
+                ended(r#"{"act":"new"}"#),
+                reply(RunReply::Effect(id, OperationState::Confirmed)),
+            ] {
+                let mut course = Triage::new(destination(), bundle());
+                let wake = context(serves, &[], &[event(1)]);
+                assert_eq!(course.next(wake), Move::Exit, "{serves:?}");
+                assert_eq!(course.next(later.clone()), Move::Exit, "{later:?}");
+            }
+        }
+    }
 }
