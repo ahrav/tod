@@ -251,14 +251,20 @@ fn folded(stream: &str) -> Value {
             "message_start" => {
                 message = event["message"].clone();
                 for name in STOPS {
-                    assert_eq!(message.get(name), Some(&Value::Null), "{name} at the start");
+                    assert!(
+                        message.get(name).is_none_or(Value::is_null),
+                        "{name} at the start"
+                    );
                 }
             }
             "content_block_start" => {
                 let content = message["content"].as_array_mut().expect("a list");
                 assert_eq!(content.len(), at, "the block's place");
                 let block = event["content_block"].clone();
-                if block["type"] == "thinking" {
+                if block["type"] == "thinking"
+                    && block["thinking"].is_string()
+                    && block["signature"].is_string()
+                {
                     let start = [&block["thinking"], &block["signature"]];
                     assert_eq!(start, ["", ""], "a thinking block's start");
                 }
@@ -296,16 +302,13 @@ fn folding_a_stream_gives_the_answer() {
     let seed = std::env::var("TOD_SEED").map_or(0, |text| text.parse().expect("a decimal seed"));
     let draws = Draws(InMemoryEntropy::new(seed));
     for round in 0..512 {
-        let mut answer = draws.answer();
+        let answer = draws.answer();
         let text = match draws.below(3) {
             0 => answer.to_string(),
             1 => format!("{answer:#}"),
             _ => format!("{answer:#}").replace('\n', "\r\n"),
         };
         let stream = events(text.as_bytes()).expect("a message");
-        for name in STOPS {
-            object(&mut answer).entry(name).or_insert(Value::Null);
-        }
         assert_eq!(folded(&stream), answer, "TOD_SEED={seed}, round {round}");
     }
 }
@@ -364,6 +367,10 @@ fn a_thinking_block_short_of_a_text_and_a_redacted_one_go_out_whole_with_no_delt
         let start = format!("event: content_block_start\ndata: {start}");
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
         assert_eq!(parts[1..3], [&*start, stop], "{block}");
+        assert_eq!(
+            folded(&stream)["content"][0],
+            serde_json::from_str::<Value>(block).unwrap()
+        );
     }
 }
 

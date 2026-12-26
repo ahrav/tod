@@ -47,7 +47,7 @@ stream and the program's stay at the null device.
 
 **The sentences this decision narrows.** Each keeps its bytes where it stands.
 
-- The companion of #509, section 2.14: "An ending with no step leaves no record of its cause, and a host that dies
+- The companion of #509 (`docs/properties/wrapped-program-child-path.md` at `6e92a8f0`), section 2.14: "An ending with no step leaves no record of its cause, and a host that dies
   leaves the session standing until the program's next frame". The first half is ended for an ending of the peer's own
   behind the wake context. It stands for a run that the worker ends. The second half stands.
 - `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`: "Behind a `CommitStep` that was sent, the
@@ -55,9 +55,24 @@ stream and the program's stay at the null device.
   peer read no `Stepped` and does not say that no step stands." Now `Ended::NoResult` with the word `host` says it, and
   `Ended::NoStep` is an exit ahead of the wake context, where no step was sent. So the line's words "no result" say
   that the peer read no `Stepped`: behind the word `host` a step can stand.
+- The companion of #533 (`docs/properties/triage-agent-deployment.md` at `6619c4b3`), section 2.9: "An ending with no
+  step leaves no record of its cause: the landed runner starts a run's child with its standard error at the null device,
+  and the fixed lines that #513's draft has the peer write go there." The peer writes the cause for its own ending behind
+  the wake context; making the service a reader belongs to B-PR9b.
+- Section 2.9, `frame` and `link`: "a frame out of its form, its bound or its order, or bytes behind an end frame; a
+  live launch's first frame is `unit`'s"; "the link ended with no end frame". A cut or a failed read is `link`;
+  observed bytes behind an end frame are `frame`. Section 2.9, `host`: "the peer's own input ended, or a request to
+  the host failed". This includes a refused step or a reply of the wrong kind.
+- Section 4.3, case 7.6: "`tod peer` as a child of the case, over a scripted link, once for each word of section 2.9".
+  #546 acceptance 6 splits that check: the loop returns each ending it owns; the built peer's standard error is checked
+  for one ending. The `cut` word belongs to the triage launch.
 - EX-C18 of the companion of #533: "No line and no document of the link or the peer holds a byte of the program, and
-  the program's error stream is dropped." It stands. Its check, "each is one of the fixed texts", is narrowed: the peer
-  gains one line that is fixed but for the task's id and the word.
+  the program's error stream is dropped." It stands. The check reads: "`always`: each is one of the fixed texts (four
+  lines of `Unstarted`, two of `Ended`, the usage texts, two documents)." The peer gains one line that is fixed but for
+  the task's id and the word.
+- The companion also names EX-V12 beside EX-C18: "Check (always): the health file is not rewritten; no record names
+  the cause; no claim of that task is granted while the store's clock stands at or under its lease's expiry." The peer's
+  line names its cause on standard error. The service's health file and the store's lease rules stay as stated.
 
 **The cases of the drafts that change here,** each by its ending's word, all in `crates/tod/tests/start/peer_loop.rs`
 and none under a judged prefix:

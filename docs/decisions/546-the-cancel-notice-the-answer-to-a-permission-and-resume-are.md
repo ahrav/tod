@@ -1,10 +1,19 @@
 # The cancel notice, the answer to a permission and resume are stated and not built
 Area: Sessions
 
-The build plan's row on the link and the peer for a placed program names seven parts: "the body's shaping, the stream
-from a whole answer, the cancel notice, the peer's answer to a permission, resume, what a session with no result leaves,
-the measurement of consecutive bodies". Four are built by #546. Three are stated here and not built, which narrows that
-row (OQ5, OQ11 and OQ-B8 of #533).
+The build plan's B-PR7 row, quoted in section 1.1 of #533's companion (`docs/properties/triage-agent-deployment.md`
+at `6619c4b3`), reads: "The link and the peer for a placed program: the body's shaping, the stream from a whole answer,
+the cancel notice, the peer's answer to a permission, resume, what a session with no result leaves, the measurement of
+consecutive bodies". #546 builds the shaping, the stream, the diagnostic line and the measurement.
+
+#509, Out of Scope: "The sandbox adapter with the controls of W8; the link and the peer for a placed program (the body's
+shaping, the stream, the cancel notice, the peer's answer to a permission, resume); the service's wiring; the deployment
+ticket: the deployment's increment." Its companion (`docs/properties/wrapped-program-child-path.md` at `6e92a8f0`),
+section 2.14, assigns: "The body's shaping, the maker of an event stream from a whole answer, the cancel notice, the
+peer's answer to a permission, resume." The last three wait under #533, Out of Scope: "Stated and not built for a
+placed program (section 2.20): the protocol's cancel notice, the peer's answer to a permission request, resume, an
+update read by its kind, a stream passed through piece by piece, and an error document for a host refusal." The rows
+below keep section 2.20's conditions for reopening the three parts (OQ5, OQ11 and OQ-B8).
 
 | Part | What holds until then | What brings it back |
 |---|---|---|

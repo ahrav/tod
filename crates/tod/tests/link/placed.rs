@@ -16,7 +16,7 @@ const SHAPED: &str =
     r#"{"max_tokens":2000,"messages":[],"anthropic_version":"bedrock-2023-05-31"}"#;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"é"}],"usage":{"output_tokens":3}}"#;
 const STREAM: &str = r#"event: message_start
-data: {"type":"message_start","message":{"content":[],"usage":{"output_tokens":1},"stop_reason":null,"stop_sequence":null}}
+data: {"type":"message_start","message":{"content":[],"usage":{"output_tokens":1}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -28,7 +28,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"output_tokens":3}}
+data: {"type":"message_delta","delta":{},"usage":{"output_tokens":3}}
 
 event: message_stop
 data: {"type":"message_stop"}

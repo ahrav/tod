@@ -15,18 +15,20 @@ pub fn events(answer: &[u8]) -> Option<String> {
     let tokens = value(&usage, "output_tokens")?;
     let blocks = elements(value(&message, "content")?)?;
     let blocks: Vec<_> = blocks.into_iter().map(block).collect::<Option<_>>()?;
-    let answered = |name| value(&message, name).unwrap_or("null");
-    let (reason, sequence) = (answered("stop_reason"), answered("stop_sequence"));
     let usage = object(&usage, &[("output_tokens", "1")]);
-    let start = object(
-        &message,
-        &[
-            ("content", "[]"),
-            ("stop_reason", "null"),
-            ("stop_sequence", "null"),
-            ("usage", &usage),
-        ],
-    );
+    let mut fields = Vec::with_capacity(REBUILT.len());
+    fields.extend([("content", "[]"), ("usage", usage.as_str())]);
+    let mut delta = String::new();
+    for name in ["stop_reason", "stop_sequence"] {
+        if let Some(answered) = value(&message, name) {
+            if !delta.is_empty() {
+                delta.push(',');
+            }
+            delta.extend(["\"", name, "\":", answered]);
+            fields.push((name, "null"));
+        }
+    }
+    let start = object(&message, &fields);
     let mut stream = event("message_start", &format!(r#","message":{start}"#));
     for (at, (start, deltas)) in blocks.iter().enumerate() {
         let start = format!(r#","index":{at},"content_block":{start}"#);
@@ -37,8 +39,7 @@ pub fn events(answer: &[u8]) -> Option<String> {
         }
         stream += &event("content_block_stop", &format!(r#","index":{at}"#));
     }
-    let delta = format!(r#"{{"stop_reason":{reason},"stop_sequence":{sequence}}}"#);
-    let end = format!(r#","delta":{delta},"usage":{{"output_tokens":{tokens}}}"#);
+    let end = format!(r#","delta":{{{delta}}},"usage":{{"output_tokens":{tokens}}}"#);
     stream += &event("message_delta", &end);
     stream += &event("message_stop", "");
     Some(stream)
