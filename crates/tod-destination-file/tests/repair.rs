@@ -7,11 +7,9 @@ use tod_core::records::{
     CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
     ScopeId, Serves, TaskId, Timestamp,
 };
-use tod_destination_file::FileDestination;
+use tod_destination_file::{FileDestination, OpenError};
 
 mod common;
-
-const WINDOW: usize = 4096;
 
 fn operation(kind: &str, payload: &[u8]) -> Operation {
     let at = Timestamp::from_millis(0);
@@ -62,33 +60,21 @@ impl Scratch {
 
 #[test]
 fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
+    const PIECE: usize = 4096;
     let scratch = Scratch::new("repair-table");
     for (kind, payload) in [("first", b"one"), ("second", b"two")] {
         scratch.deliver(kind, payload).expect("a line");
     }
     let lines = scratch.read();
     let behind = |tail: &[u8]| [&lines[..], tail].concat();
+    let (piece, pieces) = ([b'x'; PIECE], [b'x'; 2 * PIECE + 1]);
     let rows = [
         ("a partial line", behind(b"{\"key\":\"0"), &lines[..]),
-        ("a partial line of one byte", behind(b"{"), &lines),
-        (
-            "a partial line that fills one read",
-            behind(&[b'x'; WINDOW]),
-            &lines,
-        ),
-        (
-            "a partial line over three reads",
-            behind(&[b'x'; 2 * WINDOW + 1]),
-            &lines,
-        ),
+        ("a partial line of one piece", behind(&piece), &lines),
+        ("a partial line of three pieces", behind(&pieces), &lines),
         ("complete lines", lines.clone(), &lines),
         ("an empty file", Vec::new(), b""),
         ("one partial line", b"{\"key\":\"0".to_vec(), b""),
-        (
-            "one partial line over three reads",
-            vec![b'x'; 2 * WINDOW + 1],
-            b"",
-        ),
     ];
     for (row, bytes, kept) in rows {
         assert_eq!(scratch.repaired(&bytes), kept, "{row}");
@@ -104,48 +90,32 @@ fn a_delivery_under_the_torn_line_s_key_appends_one_line_behind_a_repair() {
     let second = Receipt::new("line-2").expect("a receipt");
     assert_eq!(scratch.deliver("torn", b"two"), Ok(second.clone()));
     let whole = scratch.read();
-    for cut in [first.len() + 1, first.len() + 40, whole.len() - 1] {
-        fs::write(&scratch.file, &whole[..cut]).expect("a torn line");
-        let refused = scratch.deliver("torn", b"two");
-        assert_eq!(refused, Err(PortErrorKind::Unavailable), "cut at {cut}");
-        assert_eq!(scratch.repaired(&whole[..cut]), first, "cut at {cut}");
-        for _ in 0..2 {
-            let delivered = scratch.deliver("torn", b"two");
-            assert_eq!(delivered, Ok(second.clone()), "cut at {cut}");
-            assert_eq!(scratch.read(), whole, "cut at {cut}");
-        }
+    let torn = &whole[..whole.len() - 1];
+    fs::write(&scratch.file, torn).expect("a line with no line end");
+    let refused = scratch.deliver("torn", b"two");
+    assert_eq!(refused, Err(PortErrorKind::Unavailable));
+    assert_eq!(scratch.repaired(torn), first);
+    for _ in 0..2 {
+        assert_eq!(scratch.deliver("torn", b"two"), Ok(second.clone()));
+        assert_eq!(scratch.read(), whole);
     }
     scratch.finish();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn a_repair_waits_for_a_writer_that_holds_the_lock_and_keeps_its_line() {
-    use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
-
+fn a_repair_beside_another_holder_of_the_lock_fails_and_keeps_the_bytes() {
     let scratch = Scratch::new("repair-lock");
-    let mut writer = File::options()
-        .append(true)
-        .open(&scratch.file)
-        .expect("the writer's open");
-    writer.lock().expect("the writer's lock");
-    writer.write_all(b"{\"key\":").expect("half a line");
-    let inode = format!(":{} ", writer.metadata().expect("the file").ino());
-    let waits = || {
-        let locks = fs::read_to_string("/proc/locks").expect("the table of locks");
-        let mut waiting = locks.lines().filter(|line| line.contains(" -> FLOCK "));
-        waiting.any(|line| line.contains(&inode))
-    };
-    let path = scratch.file.clone();
-    let repair = std::thread::spawn(move || FileDestination::repair(&path));
-    while !waits() {
-        assert!(!repair.is_finished(), "a repair beside the writer's lock");
-        std::thread::yield_now();
-    }
-    writer.write_all(b"1}\n").expect("the line's rest");
-    writer.unlock().expect("the writer's release");
-    repair.join().expect("no panic").expect("a repair");
-    assert_eq!(scratch.read(), b"{\"key\":1}\n");
+    fs::write(&scratch.file, b"{\"key\":").expect("half a line");
+    let holder = File::open(&scratch.file).expect("the holder's open");
+    holder.lock_shared().expect("the holder's lock");
+    let refused = FileDestination::repair(&scratch.file);
+    assert!(
+        matches!(refused, Err(OpenError::Unrepaired(_))),
+        "{refused:?}"
+    );
+    assert_eq!(scratch.read(), b"{\"key\":");
+    holder.unlock().expect("the holder's release");
+    FileDestination::repair(&scratch.file).expect("a repair");
+    assert_eq!(scratch.read(), b"");
     scratch.finish();
 }

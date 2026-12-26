@@ -69,8 +69,8 @@ use tod_core::records::{Operation, Receipt};
 /// unknown. The adapter detects none of these.
 ///
 /// The contract covers an empty file and a file of complete lines of the form above whose last byte is a line
-/// end; a file whose last byte is no line end is outside it, and the adapter then answers as follows and repairs
-/// nothing. A key on a complete line keeps its receipt from both verbs. Every other `deliver` answers
+/// end. If the file ends in a partial line, `deliver` and `lookup` answer as follows and leave the file's bytes,
+/// and `repair` cuts that line. A key on a complete line keeps its receipt from both verbs. Every other `deliver` answers
 /// `Unavailable` and leaves the file's bytes. A `lookup` of a key whose field the partial line opens with, or
 /// stops inside, answers `Unavailable`, since the torn write can be that key's, and it does so on every call
 /// until the file is repaired; a `lookup` of any other key answers `None`.
@@ -142,8 +142,9 @@ impl FileDestination {
 
     pub fn repair(path: &Path) -> Result<(), OpenError> {
         let file = Self::opened(path)?;
-        file.lock().map_err(OpenError::Unrepaired)?;
-        let cut = cut_partial_line(&file);
+        file.try_lock()
+            .map_err(|error| OpenError::Unrepaired(error.into()))?;
+        let cut = cut_partial_line(&file, File::sync_data);
         let released = file.unlock();
         cut.and(released).map_err(OpenError::Unrepaired)
     }
@@ -154,7 +155,7 @@ impl FileDestination {
     }
 }
 
-fn cut_partial_line(file: &File) -> io::Result<()> {
+fn cut_partial_line(file: &File, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
     let length = file.metadata()?.len();
     let mut chunk = [0; 4096];
     let mut end = length;
@@ -170,7 +171,7 @@ fn cut_partial_line(file: &File) -> io::Result<()> {
     }
     if end < length {
         file.set_len(end)?;
-        file.sync_data()?;
+        sync(file)?;
     }
     Ok(())
 }
@@ -604,8 +605,8 @@ mod tests {
     };
 
     use super::{
-        Delivery, FileDestination, Found, append_all, append_once, append_synced, find, key_prefix,
-        receipt, settle,
+        Delivery, FileDestination, Found, append_all, append_once, append_synced, cut_partial_line,
+        find, key_prefix, receipt, settle,
     };
 
     /// A writer that answers each call with the next scripted answer: a count of accepted bytes or an error.
@@ -726,6 +727,24 @@ mod tests {
         let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file);
         let hash = ContentHash::of(payload);
         Operation::new(id, task, hash, file, scope, compartment, at)
+    }
+
+    #[test]
+    fn a_cut_is_synced_once_at_its_length_and_a_failed_sync_is_the_answer() {
+        let scratch = Scratch::new("cut-sync");
+        let file = File::options().read(true).write(true).open(&scratch.file);
+        let file = file.expect("open the file");
+        for (bytes, synced) in [("{}\n{", Some(3)), ("{}\n", None), ("", None)] {
+            fs::write(&scratch.file, bytes).expect("write the row");
+            let mut at = None;
+            let cut = cut_partial_line(&file, |file| {
+                at = Some(file.metadata()?.len());
+                Err(io::Error::from(ErrorKind::Other))
+            });
+            assert_eq!(at, synced, "{bytes:?}");
+            assert_eq!(cut.is_err(), synced.is_some(), "{bytes:?}");
+        }
+        scratch.finish();
     }
 
     fn failed_release() -> io::Result<()> {

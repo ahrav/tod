@@ -5,9 +5,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tod_core::port_error::PortError;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::{Key, Operation};
+use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::records::Key;
 use tod_listener_https::{Answer, Code};
 
 use super::unavailable;
@@ -39,7 +38,7 @@ fn private(found: &Metadata, uid: u32) -> bool {
 #[must_use]
 pub(crate) fn answer(sink: &Sink, store: &dyn RecordStore) -> Answer {
     let body = sink_bytes(sink).and_then(|bytes| {
-        let facts = serde_json::to_vec(&facts(&bytes, store).ok()?).ok()?;
+        let facts = serde_json::to_vec(&facts(&bytes, store)?).ok()?;
         listed(&bytes, &facts)
     });
     let Some(body) = body else {
@@ -51,41 +50,42 @@ pub(crate) fn answer(sink: &Sink, store: &dyn RecordStore) -> Answer {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Fact<'a> {
     key: Option<&'a str>,
     at_ms: Option<u64>,
     cost_billionths: Option<u64>,
 }
 
-fn facts<'a>(sink: &'a [u8], store: &dyn RecordStore) -> Result<Vec<Fact<'a>>, PortError> {
-    let ended = sink.split_inclusive(|byte| *byte == b'\n');
-    let mut lines = Vec::new();
-    let mut costs = BTreeMap::new();
-    for line in ended.filter_map(|line| line.strip_suffix(b"\n")) {
-        let read = key(line);
-        let operation = match &read {
-            Some((_, key)) => operation(store, key)?,
-            None => None,
-        };
-        if let Some(operation) = &operation {
-            costs.insert(operation.task, 0_u64);
-        }
-        lines.push((read.map(|(text, _)| text), operation));
+fn complete(sink: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let lines = sink.split_inclusive(|byte| *byte == b'\n');
+    lines.filter_map(|line| line.strip_suffix(b"\n"))
+}
+
+fn facts<'a>(sink: &'a [u8], store: &dyn RecordStore) -> Option<Vec<Fact<'a>>> {
+    if complete(sink).next().is_none() {
+        return Some(Vec::new());
     }
-    for row in store.scan(RecordKind::TraceEntry)? {
-        if let Record::TraceEntry(entry) = row.into_record()
-            && let Some(sum) = costs.get_mut(&entry.task)
-        {
+    let mut costs = BTreeMap::new();
+    for row in store.scan(RecordKind::TraceEntry).ok()? {
+        if let Record::TraceEntry(entry) = row.into_record() {
+            let sum = costs.entry(entry.task).or_insert(0_u64);
             *sum = sum.saturating_add(entry.cost.billionths());
         }
     }
-    let fact = |(key, operation): (Option<&'a str>, Option<Operation>)| Fact {
-        key,
-        at_ms: operation.as_ref().map(|row| row.created_at.as_millis()),
-        cost_billionths: operation.and_then(|row| costs.get(&row.task).copied()),
+    let fact = |line| {
+        let mut fact = Fact::default();
+        if let Some((key, id)) = key(line) {
+            fact.key = Some(key);
+            let row = store.get(&id).ok()?.map(Versioned::into_record);
+            if let Some(Record::Operation(row)) = row {
+                fact.at_ms = Some(row.created_at.as_millis());
+                fact.cost_billionths = Some(costs.get(&row.task).copied().unwrap_or(0));
+            }
+        }
+        Some(fact)
     };
-    Ok(lines.into_iter().map(fact).collect())
+    complete(sink).map(fact).collect()
 }
 
 fn key(line: &[u8]) -> Option<(&str, Key)> {
@@ -103,14 +103,6 @@ fn key(line: &[u8]) -> Option<(&str, Key)> {
     }
     let key = Key::from_bytes(RecordKind::Operation, &id).ok()?;
     Some((text, key))
-}
-
-fn operation(store: &dyn RecordStore, key: &Key) -> Result<Option<Operation>, PortError> {
-    let row = store.get(key)?;
-    Ok(row.and_then(|row| match row.into_record() {
-        Record::Operation(operation) => Some(operation),
-        _ => None,
-    }))
 }
 
 /// `sink_bytes` reads only when the path at lookup and the descriptor after open identify the admitted file.
@@ -139,19 +131,15 @@ fn sink_bytes(sink: &Sink) -> Option<Vec<u8>> {
 /// `listed` includes only newline-terminated lines, and returns `None` where its body cannot be reserved.
 #[must_use]
 pub(crate) fn listed(sink: &[u8], facts: &[u8]) -> Option<Vec<u8>> {
-    let end = sink.iter().rposition(|byte| *byte == b'\n');
-    let complete = end.map_or(&sink[..0], |end| &sink[..end]);
+    let end = sink.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
     let mut body = Vec::new();
-    body.try_reserve_exact(complete.len() + facts.len() + 29)
-        .ok()?;
+    body.try_reserve_exact(end + facts.len() + 29).ok()?;
     body.extend_from_slice(br#"{"v":1,"reports":["#);
-    if end.is_some() {
-        for (at, line) in complete.split(|byte| *byte == b'\n').enumerate() {
-            if at > 0 {
-                body.push(b',');
-            }
-            body.extend_from_slice(line);
+    for (at, line) in complete(sink).enumerate() {
+        if at > 0 {
+            body.push(b',');
         }
+        body.extend_from_slice(line);
     }
     body.extend_from_slice(br#"],"facts":"#);
     body.extend_from_slice(facts);

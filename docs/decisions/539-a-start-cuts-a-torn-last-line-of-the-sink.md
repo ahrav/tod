@@ -7,10 +7,14 @@ A kill inside the sink's append can leave a last line with no line end. The file
 - **The function.** `FileDestination::repair` opens the file as `open` does and takes the file's exclusive lock. Where
   the last byte is no line end, it cuts the file back to the end of its last complete line and syncs the data. It holds
   the lock across the read, the cut and the sync. An empty file and a file of complete lines keep every byte, and a file
-  of one partial line becomes empty. It reads back from the end in pieces of 4,096 bytes, so a sound file costs one read.
+  of one partial line becomes empty. It reads back from the end in pieces of 4,096 bytes, so a sound file costs one read
+  whatever its length. Its failures are the errors of `open` and the new variant `OpenError::Unrepaired`.
 - **The one call.** The set-up that a start runs calls it, behind the admission of the sink and ahead of
   `FileDestination::open`, on the path of the admitted descriptor. A sink that the set-up refuses keeps its bytes. A
   repair that fails ends the start `unhealthy` with the reason `sink`.
+- **A held lock is a failure.** `repair` asks for the lock once and does not wait. The root's lock and the data
+  directory's lease leave no rightful holder of the sink at a start, and a start that waited would stand at `starting`
+  with no line that names the sink.
 - **The status word cuts nothing.** `tod status` judges a stopped root through the same checks and opens the sink with no
   repair. `open`, `deliver` and `lookup` keep their behavior.
 
@@ -18,10 +22,20 @@ The cut is safe by the sink's own order. A receipt returns only behind the sync 
 confirmed on a torn line. An operation whose row stands `Dispatched` is looked up and sent again under its id at its
 next dispatch, and one line a key holds.
 
-A tail torn in a running process, by a write that a full volume cut, waits for the next start. Until then every other
-`deliver` answers `Unavailable`. The operation of that write is stored `Unknown`, which the ledger never sends again.
+The commands `load concurrent` and `drill` run the same set-up over roots that they make new, so the repair finds an
+empty sink.
 
-The commands `load` and `drill` run the same set-up over roots that they make new, so the repair finds an empty sink.
+## The limits
+
+- **A tail torn in a running process,** by a write that a full volume cut, waits for the next start. Until then every
+  other `deliver` answers `Unavailable`. The operation of that write is stored `Unknown`, which the ledger never sends
+  again. Where the commit of that outcome fails too, the row stays `Dispatched` and is sent again behind the next start.
+- **The repair judges the last byte alone.** A power cut can leave a damaged line that ends in a line end, and the repair
+  keeps it. The service claims nothing for a power cut (`216-the-limits-of-the-service-and-its-loop.md`).
+- **An earlier build on a torn root** starts, lists the complete lines and refuses each new line, as before this change.
+- **What no case observes.** The unit case of the cut hands it a sync of its own and shows one call at the cut length.
+  That `repair` hands it the file's data sync, a failed read or cut, and a failed release are checked by reading the
+  code.
 
 ## The sentence this narrows
 
@@ -33,12 +47,15 @@ leaves the file's length unchanged; the filesystem's data sync reaches stable st
 open files; and every sync of the file has succeeded, since a sync that succeeds after a failed one leaves the failed
 data's durability unknown."
 
-"Untruncated while it serves as the store" now binds a running process. A start may cut a partial last line ahead of its
-first handle of the adapter. The rest of the sentence stands.
+The words "untruncated and unrewritten while it serves as the store" now bind a running process. A start may cut a
+partial last line ahead of its first handle of the adapter. The rest of the sentence stands. The same rule stands in
+`62-the-file-destination-holds-one-line-for-each-key.md` ("which stays in place, untruncated and unrewritten while it
+serves as the store") and is narrowed there too.
 
-Issue 533 says that a start calls the repair "while the process holds no handle of the sink". The set-up admits the sink
-through a read handle first and gives the adapter that handle's path, so the words are read as: while no handle of the
-adapter stands on the file.
+The specification of this change (section 2.15 of `docs/properties/triage-agent-deployment.md` at commit
+`6619c4b349060d1135be9d1c14e6a611c45ed811`) has a start call the repair "while the process holds no handle of the sink".
+The set-up admits the sink through a read handle first and gives the adapter that handle's path, so the words are read
+as: while no handle of the adapter stands on the file.
 
 ## The texts this ends
 
@@ -46,5 +63,17 @@ Each quoted text keeps its bytes where it stands.
 
 - `216-the-file-destination-is-the-service-s-sink.md`: "every start opens it with `FileDestination::open`, with no repair
   and no new constructor". A start now repairs ahead of that open. No constructor is added.
-- `62-the-file-destination-holds-one-line-for-each-key.md`: "A torn-tail repair and the refusal of a foreign line wait
-  for the first process kill at a destination." The repair stands from this change, and the refusal still waits.
+- `62-the-file-destination-holds-one-line-for-each-key.md`: "the adapter then answers as follows and repairs nothing"
+  holds for `deliver` and `lookup`, and "A torn-tail repair and the refusal of a foreign line wait for the first process
+  kill at a destination" now holds for the refusal alone. Its list of the variants of `OpenError` gains `Unrepaired`.
+- `222-what-kill-after-accept-claims-and-what-it-leaves-to-the-seal.md`: "a kill that leaves a partial last line, which
+  the sink does not repair, is not played." A start now repairs that line. The drill still does not play the kill.
+- `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "The body of the set-up's open of a built root is
+  the public function `setup::judge`". That body is now the private `judge_with`, which `judge` calls with no repair and
+  the set-up's open with the repair. "The word leaves out three steps that a start takes beside the judgment": the repair
+  is a fourth, so a repair that fails refuses a start that the status word passes.
+- Three texts describe the sink's open in the set-up: `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`
+  ("the sink with the file destination's `open` as it stands"),
+  `222-the-file-destination-s-hooked-form-what-it-records-and-where.md` ("`serve::setup::set_up` opens the sink with
+  `FileDestination::open`") and `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` ("the sink's pin and
+  its open"). The repair, with an open of its own, now stands ahead of that open.

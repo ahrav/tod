@@ -71,6 +71,7 @@ fn event(feed: &str, id: &str, body: &str) -> Vec<u8> {
 
 const ACCEPTED: &[u8] =
     b"HTTP/1.1 202 Accepted\r\nContent-Length: 7\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"v\":1}";
+const NULLS: &str = r#"{"key":null,"at_ms":null,"cost_billionths":null}"#;
 const REFUSED: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
@@ -1685,8 +1686,7 @@ mod ep_13_reports_complete_lines {
         torn.write_all(written)
             .and_then(|()| torn.write_all(b"\n"))
             .expect("a second line");
-        let nulls = r#"{"key":null,"at_ms":null,"cost_billionths":null}"#;
-        let expected = listed(&[first, written], &[&unheld, nulls]);
+        let expected = listed(&[first, written], &[&unheld, NULLS]);
         let answer = served.exchange(&get("/v1/reports"));
         assert_eq!(
             support::parts(&answer).2,

@@ -3,7 +3,7 @@ Area: Service
 
 `GET /v1/reports` answers `{"v":1,"reports":[...],"facts":[...]}`. The list `reports` keeps its bytes: each complete
 line of the sink verbatim, in file order. The list `facts` is new. It holds one entry a line, in the lines' order:
-`{"key":"<64 hex>","at_ms":<number>,"cost_billionths":<number>}`.
+`{"key":<string or null>,"at_ms":<number or null>,"cost_billionths":<number or null>}`.
 
 - **`key`** is the line's operation id, where the line opens as the file destination writes it: `{"key":"`, 64
   lowercase hex digits, `",`.
@@ -19,18 +19,36 @@ not be read from a service. The handler finds both figures in the record store a
 - **A complete line whose operation id does not read** gives an entry of three nulls in its place, so the list keeps one
   entry a line and the lines' order. The service writes no such line; another writer of the file can. A dropped entry
   would shift every later entry against its line, and an answer of 503 would let one foreign line end the read.
-- **A failed read of the store** answers 503 with 0 bytes, as an unreadable sink does, and never a cost of 0.
+- **A failed read of the store** answers 503 with 0 bytes, and never a cost of 0. A sink with no complete line has no
+  fact to find, so that answer reads no row and scans nothing.
 
 ## What a reader must know
 
 - **The cost is the sum at the read.** A line can stand ahead of its operation's confirmation, and its task can be paid
   again behind the line. So the figure never falls and it can rise, and a reader that wants the last figure reads again.
-- **An answer's facts are of no single state of the store.** The handler reads the sink, then one operation row a line,
-  then the trace entries by one scan. No lock holds the three together.
+- **The cost is the task's, and not the line's.** Two lines of one task each hold that task's whole cost, so a sum over
+  the lines counts it twice.
+- **An answer's facts are of no single state of the store.** The handler reads the sink, then the trace entries by one
+  scan, then one operation row a line. No lock holds the three together.
+- **A reader joins a fact to its report by `key`.** Position serves for the lines that the file destination writes. A
+  foreign line of the text `{},{}` puts two elements into `reports` and one entry into `facts`.
+- **An answer with no `facts` is an earlier build's,** and says that the figures are unknown. `v` is 1 in both.
+- **A figure above 2^53 - 1 needs a reader of 64-bit integers.** As a cost that is about nine million dollars.
+
+## What the read costs the service
+
 - **One read scans every trace entry of the store.** An entry's row holds a reference to its bytes, so no body is read.
   An index of trace entries by task waits for a deployment whose reports read passes a stated time.
-- **`v` stays 1.** Entry `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` lets the service add a
-  member under `v` 1, and a reader ignores a member it does not know. The health document gains no member.
+- **The read uses the loop's record store handle.** The loop's calls wait for the scan, and a fault that the read meets
+  on the handle ends the host as the loop's own fault does. Damage in an old trace entry is such a fault: a start does
+  not read it, and each reports read over a sink with a line does. Entry
+  `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` says this of the operator's runner, and it now
+  holds for the reports read too.
+- **The facts are built ahead of the answer's reservation.** The 503 for an answer that cannot be reserved covers the
+  sink's bytes and the final body.
+
+`v` stays 1. The same entry lets the service add a member under `v` 1, and a reader ignores a member it does not know.
+The health document gains no member.
 
 ## The texts this narrows
 
@@ -41,6 +59,10 @@ Each quoted text keeps its bytes where it stands, in `219-the-four-endpoints-wha
   one as its prefix." From this change the answer holds `facts` too. The last clause holds for the list `reports`.
 - "A sink that does not read so, a target whose flag values the package does not know, or a sink whose bytes or answer
   cannot be reserved answers 503 with 0 bytes." From this change a failed read of the record store does too.
+- "The operator's runner shares the loop's record store and blob store handles, so a command waits behind a call of the
+  loop on the same handle and the loop waits behind a command's call, one store call at a time, and a fault that a
+  command meets on a handle ends the host as the loop's own fault does." The reports read shares the record store's
+  handle in the same way.
 
 ## The landed cases this changes
 
@@ -52,3 +74,4 @@ Each keeps what it asserts of `reports`. None stands under a judged prefix.
   `a_marker_in_a_payload_a_refused_body_and_each_header_stands_in_no_answer_output_or_text_file`.
 - In `crates/tod/src/serve/endpoints/reports.rs`: `the_list_holds_the_complete_lines_alone` and
   `the_body_reserves_the_complete_lines_and_its_frame_alone`, whose function takes the rendered facts.
+- In `crates/tod/src/serve/endpoints/mod.rs`: the one call line of the handler, which hands it the record store.

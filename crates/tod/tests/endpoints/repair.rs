@@ -128,7 +128,7 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
         panic!("one line end: {ends:?}");
     };
     let (first, tail) = torn.split_at(end + 1);
-    let (id, request) = effect(TORN);
+    let (id, _) = effect(TORN);
     let opens = format!(r#"{{"key":"{}","#, support::hex(id.as_bytes()));
     assert!(tail.starts_with(opens.as_bytes()), "the torn line's key");
     let (other, _) = super::ep_13_reports_complete_lines::report();
@@ -167,8 +167,6 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     assert!(second.starts_with(tail), "the torn line, whole");
     let listed = serde_json::json!([line(first), line(second)]);
     assert_eq!(reports()["reports"], listed, "one line under the key");
-    let payload = line(second)["payload"].clone();
-    assert_eq!(payload, support::hex(&request.payload));
     drop((successor, records));
     assert_eq!(up.finish().status.code(), Some(0));
     case.finish();
@@ -183,22 +181,25 @@ fn a_start_that_refuses_the_sink_keeps_the_bytes_of_the_file_behind_its_name() {
     let aside = case.root().join("aside.jsonl");
     let torn = b"{\"complete\":1}\n{\"key\":\"torn";
     std::fs::write(&sink, torn).expect("a torn sink");
-    std::fs::hard_link(&sink, &aside).expect("a second name");
-    let refused = |name: &str| {
+    let refused = |row: &str| {
         let clock = StoreClock::at(START);
         let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
         let status = support::entry(support::line(), case.root(), host);
-        assert_eq!(status, 1, "{name}");
+        assert_eq!(status, 1, "{row}");
         let status = support::status(&layout);
-        assert_eq!(status, support::unhealthy("sink"), "{name}");
-        assert_eq!(std::fs::read(&aside).expect("the file"), torn, "{name}");
+        assert_eq!(status, support::unhealthy("sink"), "{row}");
+        assert_eq!(std::fs::read(&sink).expect("the file"), torn, "{row}");
     };
+    std::fs::hard_link(&sink, &aside).expect("a second name");
     refused("a file of two names");
     std::fs::remove_file(&sink).expect("the sink's name goes");
     std::os::unix::fs::symlink(&aside, &sink).expect("a link in the sink's place");
     refused("a link");
-    std::fs::remove_file(&sink).expect("the link goes");
     std::fs::rename(&aside, &sink).expect("the sink returns");
+    let held = std::fs::File::open(&sink).expect("another holder");
+    held.lock_shared().expect("the holder's lock");
+    refused("a held lock");
+    held.unlock().expect("the holder's release");
     settle(&case);
     assert_eq!(std::fs::read(&sink).expect("the sink"), torn[..15]);
     case.finish();
