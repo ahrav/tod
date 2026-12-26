@@ -52,12 +52,13 @@ fn inventory_observes_fd_nine_before_protocol_redirection() {
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
-    fn ptrace(request: i32, ...) -> isize;
+    fn ptrace(request: i32, ...) -> std::ffi::c_long;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Act {
     Post { body: String, answer: String },
+    PostBytes { body: String, answer: Vec<u8> },
     Ask(usize),
     Withhold,
     Cut,
@@ -100,6 +101,8 @@ pub struct Report {
     pub prompt: String,
     pub incoming: Vec<u32>,
     pub descriptors: BTreeMap<u32, String>,
+    pub parent: (u32, u64),
+    pub grandparent: (u32, u64),
 }
 
 pub fn pairs() -> [String; 2] {
@@ -151,6 +154,9 @@ pub fn play() {
     front.respond("initialize", json!({"protocolVersion": 1}));
     let session = front.respond("session/new", json!({"sessionId": "s1"}));
     let asked = front.request("session/prompt");
+    let (link, _) = process(std::process::id());
+    let (peer, link_started) = process(link);
+    let (_, peer_started) = process(peer);
     let report = Report {
         pid: std::process::id(),
         env: std::env::vars().collect(),
@@ -160,6 +166,8 @@ pub fn play() {
         prompt: text(&asked["params"]["prompt"][0]["text"]),
         incoming,
         descriptors,
+        parent: (link, link_started),
+        grandparent: (peer, peer_started),
     };
     let report = serde_json::to_vec(&report).expect("the report encodes");
     fs::write(REPORT, report).expect("the report");
@@ -167,7 +175,8 @@ pub fn play() {
     let mut helpers = Vec::new();
     for act in acts {
         match act {
-            Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
+            Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
+            Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
             Act::Withhold => {
                 let mut stream = connected();
@@ -316,12 +325,25 @@ fn asked_of(body: &str) -> TcpStream {
     stream
 }
 
-fn answered(mut stream: TcpStream) -> String {
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("the answer");
-    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer's head");
+fn answered(mut stream: TcpStream) -> Vec<u8> {
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).expect("the answer");
+    let end = answer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("an answer's head");
+    let head = std::str::from_utf8(&answer[..end + 2]).expect("HTTP headers");
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    body.to_owned()
+    answer.split_off(end + 4)
+}
+
+/// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.
+fn process(pid: u32) -> (u32, u64) {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("a process");
+    let (_, fields) = stat.rsplit_once(')').expect("a command in parentheses");
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let field = |at: usize| fields[at].parse::<u64>().expect("a number");
+    (u32::try_from(field(1)).expect("a process id"), field(19))
 }
 
 fn descriptors() -> BTreeMap<u32, String> {

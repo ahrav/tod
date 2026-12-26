@@ -33,8 +33,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
-- `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
-  descriptor check, whose feature no default build of `tod` holds
+- `cargo nextest run -p tod --features runner-child --test start`, the cases behind the feature `runner-child`, which
+  no default build of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer` and the wired
+  cases of a session
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`
