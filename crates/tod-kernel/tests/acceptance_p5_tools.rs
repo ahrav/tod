@@ -3577,5 +3577,194 @@ mod acceptance {
             assert!(world.live().is_empty(), "no instance is provisioned");
             assert!(world.submitted().is_empty(), "nothing is submitted");
         }
+
+        fn store_row(world: &World) -> Record {
+            world.rig.row(&Key::Scope(ScopeId::STORE)).into_record()
+        }
+
+        fn store_gets(world: &World) -> usize {
+            world.store.reads(&Key::Scope(ScopeId::STORE))
+        }
+
+        #[track_caller]
+        fn submitted_once(world: &World, lease: &Lease, request: &ToolRequest, gets: usize) {
+            let before = store_gets(world);
+            let job = world.call(lease, request);
+            let rule = "one get of the store's row for each plan of the commit";
+            assert_eq!(store_gets(world), before + gets, "{rule}");
+            assert_eq!(world.answers_of(job), [Ok(Submitted::New)]);
+            assert_eq!(world.submitted().len(), 1, "one submit in the world");
+            assert_eq!(world.live().len(), 1, "one instance");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+        }
+
+        #[test]
+        fn a_paused_store_refuses_a_tool_call_ahead_of_its_provision() {
+            let world = World::new("a_paused_store_refuses_a_tool_call_ahead_of_its_provision");
+            let lease = world.leased();
+            let request = world.input(8);
+            let refused = |want: KernelError| {
+                let (clock, gets) = (world.store.clock_reads(), store_gets(&world));
+                world.refused(want, || world.kernel.run_tool(&lease, request.clone()));
+                assert_eq!(store_gets(&world), gets + 1, "one get of the store's row");
+                assert_eq!(world.store.clock_reads(), clock, "ahead of the clock read");
+                assert_eq!(world.live(), [], "nothing is provisioned");
+            };
+            world.rig.pause();
+            refused(KernelError::Paused);
+            for paused_at in [Some(world.rig.at()), None] {
+                world.rig.put(world.rig.bent_store_scope(paused_at));
+                refused(KernelError::Unavailable);
+            }
+            world.rig.resume();
+            assert_eq!(store_row(&world), world.rig.store_scope(None));
+            submitted_once(&world, &lease, &request, 1);
+        }
+
+        #[test]
+        fn a_pause_on_the_task_s_own_scope_refuses_no_tool_call() {
+            let world = World::new("a_pause_on_the_task_s_own_scope_refuses_no_tool_call");
+            let lease = world.leased();
+            let (rig, own) = (&world.rig, world.rig.scope);
+            let mut scope = rig.scope_record(own, None, &[own]);
+            scope.paused_at = Some(rig.at());
+            rig.put(Record::Scope(scope.clone()));
+            let stored = rig.row(&Key::Scope(own)).into_record();
+            assert_eq!(stored, Record::Scope(scope), "the task's scope is paused");
+            let store = world.observer().get(&Key::Scope(ScopeId::STORE));
+            assert_eq!(store, Ok(None), "the store is not");
+            submitted_once(&world, &lease, &world.input(8), 1);
+        }
+
+        #[test]
+        fn a_pause_behind_a_tool_call_s_first_read_fails_the_wait_s_commit() {
+            let label = "a_pause_behind_a_tool_call_s_first_read_fails_the_wait_s_commit";
+            let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
+            for (task_conflicts, paused, gets, want) in [
+                (0, Some(true), 2, KernelError::Paused),
+                (0, None, 2, KernelError::Unavailable),
+                (7, Some(true), 9, KernelError::Paused),
+                (7, None, 9, KernelError::Unavailable),
+                (7, Some(false), 9, KernelError::Contended),
+            ] {
+                let row = format!("{want:?} behind {task_conflicts} task conflicts");
+                let world = World::new(label);
+                let lease = world.leased();
+                let request = world.input(8);
+                let stored = match paused {
+                    Some(true) => world.rig.store_scope(Some(world.rig.at())),
+                    Some(false) => world.rig.store_scope(None),
+                    None => world.rig.bent_store_scope(None),
+                };
+                let (handoff, write) = (Handoff::new(), peer_put(&world.rig, stored));
+                let (handed, peer) = (handoff.clone(), world.rig.worker_store());
+                world.store.before_commit(move || {
+                    write();
+                    handed.hand(&peer);
+                });
+                for _ in 0..task_conflicts {
+                    let conflict = rewrite(&world.rig, lease.task, |_| {});
+                    world.store.before_commit(conflict);
+                }
+                let (tried, before) = (world.store.commit_attempts().len(), store_gets(&world));
+                assert_refused_after_hook(
+                    world.observer(),
+                    world.caller(),
+                    &world.rig.destination,
+                    &handoff,
+                    want,
+                    || world.kernel.run_tool(&lease, request.clone()),
+                );
+                assert_eq!(store_gets(&world), before + gets, "{row}");
+                let ran = world.store.ran().before_commit;
+                assert_eq!(ran, task_conflicts + 1, "{row}: each hook ran once");
+                let moved = Err(CommitError::Conflict(Key::Task(lease.task)));
+                let mut attempts = vec![moved; task_conflicts];
+                attempts.push(conflict.clone());
+                assert_eq!(world.store.commit_attempts()[tried..], attempts, "{row}");
+                assert_eq!(world.submitted(), [], "{row}");
+                let live = world.live();
+                world.rig.resume();
+                submitted_once(&world, &lease, &request, 1);
+                assert_eq!(world.live(), live, "{row}: the next call uses the instance");
+            }
+
+            let world = World::new(label);
+            let lease = world.leased();
+            let pause = world.rig.pause_hook();
+            let resume = peer_put(&world.rig, world.rig.store_scope(None));
+            world.store.before_commit(move || {
+                pause();
+                resume();
+            });
+            let tried = world.store.commit_attempts().len();
+            submitted_once(&world, &lease, &world.input(8), 2);
+            assert_eq!(world.store.ran().before_commit, 1, "the hook ran once");
+            assert_eq!(
+                world.store.commit_attempts()[tried..],
+                [conflict, Ok(())],
+                "a pause and its resume plan the commit again at the row's new version"
+            );
+        }
+
+        #[test]
+        fn a_tool_call_committed_before_a_pause_is_submitted() {
+            let world = World::new("a_tool_call_committed_before_a_pause_is_submitted");
+            let lease = world.leased();
+            let mut pause = Some(world.rig.pause_hook());
+            world.store.record_commits(move |_| {
+                pause.take().expect("the call commits once")();
+            });
+            submitted_once(&world, &lease, &world.input(8), 1);
+            assert_eq!(world.store.ran().recorded, 1, "behind the wait's commit");
+            let paused = world.rig.store_scope(Some(world.rig.at()));
+            assert_eq!(
+                store_row(&world),
+                paused,
+                "the store is paused at the return"
+            );
+        }
+
+        #[test]
+        fn a_lease_the_check_refuses_answers_a_tool_call_under_the_store_s_pause() {
+            let label = "a_lease_the_check_refuses_answers_a_tool_call_under_the_store_s_pause";
+            let world = World::new(label);
+            let refusals = world.lease_refusals();
+            world.rig.pause();
+            assert_eq!(
+                store_row(&world),
+                world.rig.store_scope(Some(world.rig.at()))
+            );
+            for (lease, want) in refusals {
+                let (row, gets) = (format!("{want:?}"), store_gets(&world));
+                let request = world.input(8);
+                world.refused(want, || world.kernel.run_tool(&lease, request));
+                assert_eq!(store_gets(&world), gets, "{row}: no get of the store's row");
+            }
+        }
+
+        #[test]
+        fn a_malformed_command_under_the_store_s_pause_is_refused_by_its_form() {
+            let label = "a_malformed_command_under_the_store_s_pause_is_refused_by_its_form";
+            let world = World::new(label);
+            let lease = world.leased();
+            world.rig.pause();
+            let mut long = world.input(8).input;
+            long.resize(MAX_FRAME_BODY_LEN + 1, 0);
+            for input in [vec![], vec![0, 1], vec![COMMAND_V1 + 1, 1], long] {
+                let (row, gets) = (format!("{} bytes", input.len()), store_gets(&world));
+                let request = ToolRequest::new(input);
+                world.refused(KernelError::Refused, || {
+                    world.kernel.run_tool(&lease, request)
+                });
+                assert_eq!(store_gets(&world), gets, "{row}: no get of the store's row");
+            }
+            let (gets, request) = (store_gets(&world), world.input(8));
+            world.refused(KernelError::Paused, || {
+                world.kernel.run_tool(&lease, request)
+            });
+            let rule = "a command of the form reads the pause";
+            assert_eq!(store_gets(&world), gets + 1, "{rule}");
+        }
     }
 }

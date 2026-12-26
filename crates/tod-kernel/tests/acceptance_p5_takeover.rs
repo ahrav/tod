@@ -8619,5 +8619,152 @@ mod acceptance {
             assert_eq!(destination.sends(&tracker()), [id], "dispatched once");
             assert_eq!(destination.writes(&tracker()).len(), 1);
         }
+
+        #[test]
+        fn a_model_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let seed = tod_seed();
+            let name = "a_model_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let world = World::new();
+            world.set_cap(ROOMY);
+            world.task("paused");
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            hand.play(seed, |_| {
+                Role::once(vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec())); 2])
+            });
+            hand.start();
+            world.rig.pause();
+            let spend = world.spend();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::ModelCall).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            let stand_in = world.rig.ports.model_access();
+            let sent = || (stand_in.calls().len(), stand_in.forwards().len());
+            assert_eq!(sent(), (0, 0), "the paused call sends nothing");
+            assert_eq!(world.spend(), spend, "the paused call holds nothing");
+            assert_eq!(snapshot(world.rig.observer()), before);
+            world.rig.resume();
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            assert!(matches!(hand.answered(2), RunReply::Model(_)));
+            assert_eq!(sent(), (1, 0), "the run's next call is served");
+        }
+
+        fn paused_behind_the_input(name: &str, resumed: bool) {
+            let seed = tod_seed();
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let world = World::new();
+            let (mut hand, task) = model_hand(&world, seed, &policy);
+            let resume = resumed.then(|| peer_put(&world.rig, world.rig.store_scope(None)));
+            let mut moves = Some((world.rig.pause_hook(), resume));
+            hand.store.record_commits(move |tx| {
+                let mut puts = tx.puts().iter().map(|put| put.record());
+                let input = TraceLabel::Input.kind();
+                if puts.any(|put| matches!(put, Record::TraceEntry(entry) if entry.kind == input)) {
+                    let (pause, resume) = moves.take().expect("one input commit");
+                    pause();
+                    if let Some(resume) = resume {
+                        resume();
+                    }
+                }
+            });
+            let tried = hand.store.commit_attempts().len();
+            let refused = turn(hand.did(), RequestKind::ModelCall).refused;
+            assert_eq!(refused, Some(KernelError::OutcomeUnknown));
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(1), unknown);
+            let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
+            assert_eq!(
+                hand.store.commit_attempts()[tried..],
+                [Ok(()), Ok(()), conflict, Ok(())],
+                "the hold, the input, the refused request and the settle"
+            );
+            assert_eq!(payloads(&world, task, TraceLabel::Input), [b"turn"]);
+            assert!(payloads(&world, task, TraceLabel::Request).is_empty());
+            let spend = world.spend().unwrap();
+            assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
+            let stand_in = world.rig.ports.model_access();
+            assert_eq!((stand_in.calls().len(), stand_in.forwards().len()), (0, 0));
+            let store = world.rig.row(&Key::Scope(ScopeId::STORE));
+            let paused =
+                matches!(store.record(), Record::Scope(scope) if scope.paused_at.is_some());
+            let moved = if resumed { (false, 2) } else { (true, 1) };
+            assert_eq!((paused, store.version()), moved, "the store's row");
+        }
+
+        #[test]
+        fn a_pause_behind_a_model_turn_s_input_reads_outcome_unknown_and_the_input_stands() {
+            let name =
+                "a_pause_behind_a_model_turn_s_input_reads_outcome_unknown_and_the_input_stands";
+            paused_behind_the_input(name, false);
+        }
+
+        #[test]
+        fn a_pause_and_its_resume_behind_a_model_turn_s_input_read_outcome_unknown() {
+            let name = "a_pause_and_its_resume_behind_a_model_turn_s_input_read_outcome_unknown";
+            paused_behind_the_input(name, true);
+        }
+
+        #[test]
+        fn a_provider_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let name = "a_provider_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = [provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let task = world.task("paused");
+            let run = bodies.iter().map(|body| asks(body)).collect();
+            let mut hand = provider_hand(&world, &policy, vec![run]);
+            hand.start();
+            world.rig.pause();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            forwarded(&world, &policy, &[]);
+            let after = snapshot(world.rig.observer());
+            assert_eq!(after, before, "no entry and no hold stands");
+            world.rig.resume();
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = hand.answered(2);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            forwarded(&world, &policy, &bodies[1..]);
+            one_entry(&world, task, TraceLabel::Request);
+            settled(&world, 228_000);
+        }
+
+        #[test]
+        fn a_tool_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let seed = tod_seed();
+            let name = "a_tool_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let world = World::new();
+            let task = world.task("paused");
+            let mut hand = world.plain(64);
+            hand.play(seed, move |_| {
+                Role::once(vec![Step::Ask(RunRequest::RunTool(input.clone())); 2])
+            });
+            hand.start();
+            world.rig.pause();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::RunTool).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            assert_eq!(snapshot(world.rig.observer()), before, "no wait is stored");
+            assert_eq!((world.live(), world.submitted()), (vec![], vec![]));
+            world.rig.resume();
+            let gets = hand.store.gets().len();
+            assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+            let gets = hand.store.gets().split_off(gets);
+            let waits = gets.iter().filter(|key| matches!(key, Key::Wait(_)));
+            assert_eq!(waits.count(), 0, "the relay reloads no wait: {gets:?}");
+            let waits = world.waits_of(task);
+            let [wait] = &waits[..] else {
+                panic!("one wait of the served call: {waits:?}");
+            };
+            assert_eq!(wait.state, WaitState::Open);
+            assert_eq!(hand.answered(2), RunReply::Correlation(wait.correlation_id));
+            assert_eq!(world.submitted().len(), 1, "the served call submits once");
+        }
     }
 }

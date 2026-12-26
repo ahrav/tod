@@ -347,6 +347,16 @@ impl Kernel {
         Ok(loaded)
     }
 
+    /// After a successful store scope read, `unpaused_store` returns `KernelError::Paused` if the row has `paused_at`
+    /// set. Otherwise `unpaused_store` returns `Ok(expect_of(Some(version)))` for an existing row or
+    /// `Ok(expect_of(None))` for a missing row.
+    pub(crate) fn unpaused_store(&self) -> Result<Expect, KernelError> {
+        match self.load_store_scope()? {
+            Some((scope, _)) if scope.paused_at.is_some() => Err(KernelError::Paused),
+            store => Ok(expect_of(store.map(|(_, version)| version))),
+        }
+    }
+
     /// Judges the pause of `scope`'s chain from `store`, the store's scope as the caller read it, and the chain
     /// walk that follows that read. `rows` gains the store's scope and then each scope the walk loaded, each with
     /// its version or as absent, so the caller guards every row the judgment rests on. For a chain the walk
