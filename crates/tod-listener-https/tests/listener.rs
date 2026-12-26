@@ -1757,8 +1757,8 @@ mod ls_1_one_bind_site {
         assert_eq!(
             binds,
             [
-                "pub fn link_listener() -> io::Result<(TcpListener, u16)> {",
-                "let (listener, port) = http::link_listener().map_err(|_| Unstarted::Listener)?;",
+                "pub fn link_listener(port: Option<NonZeroU16>) -> io::Result<(TcpListener, u16)> {",
+                "let (listener, port) = http::link_listener(link.port).map_err(|_| Unstarted::Listener)?;",
             ],
             "the link's one bind is its own function, called on one line of the word's run"
         );

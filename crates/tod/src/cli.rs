@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
@@ -30,6 +31,7 @@ pub struct Hold {
 pub struct Link {
     pub session: PathBuf,
     pub place: PathBuf,
+    pub port: Option<NonZeroU16>,
     pub pairs: Vec<(String, String)>,
     pub program: String,
     pub words: Vec<String>,
@@ -92,7 +94,7 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
-pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]...";
+pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [--wrap <word>... --hide <directory> --cover <directory> [--show <path>]...] [<name>=<value>]... -- <program> [<word>]...";
 
@@ -123,6 +125,10 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     let [session, place, rest @ ..] = args else {
         return None;
     };
+    let (port, rest) = match rest {
+        [name, port, rest @ ..] if name == "--port" => (Some(port.to_str()?.parse().ok()?), rest),
+        _ => (None, rest),
+    };
     let rest: Vec<String> = rest
         .iter()
         .map(|word| word.to_str().map(str::to_owned))
@@ -137,6 +143,7 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     Path::new(program).is_absolute().then(|| Link {
         session: session.into(),
         place: place.into(),
+        port,
         pairs,
         program: program.clone(),
         words: words.to_vec(),
@@ -158,7 +165,7 @@ fn peer(args: &[OsString]) -> Option<Line> {
         rest = behind;
     }
     let words = [places, rest].concat();
-    link(&words)?;
+    link(&words).filter(|link| link.port.is_none())?;
     match (hide, cover) {
         (None, None) if wrap.is_empty() && show.is_empty() => Some(Line::Peer(words)),
         (Some(hide), Some(cover)) if !wrap.is_empty() => {
@@ -257,6 +264,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Usage>
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::num::NonZeroU16;
     use std::path::PathBuf;
 
     use tod_core::records::{TaskId, Timestamp};
@@ -341,6 +349,8 @@ mod tests {
             "link",
             "s",
             "w",
+            "--port",
+            "8470",
             "A=1",
             "B=x={port}",
             "--",
@@ -353,6 +363,7 @@ mod tests {
         let link = Link {
             session: PathBuf::from("s"),
             place: PathBuf::from("w"),
+            port: NonZeroU16::new(8470),
             pairs: pairs
                 .map(|(name, value)| (name.into(), value.into()))
                 .into(),
@@ -368,6 +379,10 @@ mod tests {
             args(&["link", "s", "w", "=1", "--", "/bin/p"]),
             args(&["link", "s", "w", "--", "bin/p"]),
             args(&["link", "s", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--port", "0", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--port", "65536", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--port", "--", "/bin/p"]),
+            args(&["link", "s", "w", "A=1", "--port", "1", "--", "/bin/p"]),
             args(&["link", "s"]),
             args(&["link"]),
         ] {
@@ -375,7 +390,7 @@ mod tests {
         }
         assert_eq!(
             LINK_USAGE,
-            "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]..."
+            "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]..."
         );
     }
 

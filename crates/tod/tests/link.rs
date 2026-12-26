@@ -78,7 +78,7 @@ struct Listening {
 
 impl Listening {
     fn new() -> Self {
-        let (listener, port) = http::link_listener().expect("the listener binds");
+        let (listener, port) = http::link_listener(None).expect("the listener binds");
         let (input, answers) = io::pipe().expect("a pipe");
         let (frames, output) = io::pipe().expect("a pipe");
         let (sender, ended) = mpsc::channel();
@@ -327,7 +327,7 @@ impl Read for Watched {
 #[test]
 fn an_answer_ahead_of_the_call_frames_flush_finds_the_call_marked() {
     within(|| {
-        let (listener, port) = http::link_listener().expect("the listener binds");
+        let (listener, port) = http::link_listener(None).expect("the listener binds");
         let (given, mut answers) = io::pipe().expect("a pipe");
         let (mut frames, output) = io::pipe().expect("a pipe");
         let (release, held) = mpsc::channel();
@@ -359,8 +359,8 @@ fn an_answer_ahead_of_the_call_frames_flush_finds_the_call_marked() {
 
 #[test]
 fn two_listeners_stand_at_once_each_on_a_port_of_its_own() {
-    let first = http::link_listener().expect("a listener");
-    let second = http::link_listener().expect("a second listener");
+    let first = http::link_listener(None).expect("a listener");
+    let second = http::link_listener(None).expect("a second listener");
     assert_ne!(first.1, second.1);
 }
 
@@ -374,8 +374,8 @@ fn the_links_listener_names_its_socket_type_on_four_lines() {
         naming.collect::<Vec<_>>(),
         [
             "use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};",
-            "pub fn link_listener() -> io::Result<(TcpListener, u16)> {",
-            "let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;",
+            "pub fn link_listener(port: Option<NonZeroU16>) -> io::Result<(TcpListener, u16)> {",
+            "let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.map_or(0, NonZeroU16::get)))?;",
             "listener: &TcpListener,",
         ]
     );

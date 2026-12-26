@@ -39,7 +39,7 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     }
     let prompt = fs::read_to_string(link.session.join("prompt.md"));
     let prompt = prompt.map_err(|_| Unstarted::Prompt)?;
-    let (listener, port) = http::link_listener().map_err(|_| Unstarted::Listener)?;
+    let (listener, port) = http::link_listener(link.port).map_err(|_| Unstarted::Listener)?;
     let output = io::stdout().as_fd().try_clone_to_owned();
     let output = output.map_err(|_| Unstarted::Program)?;
     let mut program = started(&link, port).map_err(|_| Unstarted::Program)?;

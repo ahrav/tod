@@ -135,6 +135,8 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "link",
         &session,
         place,
+        "--port",
+        "8470",
         "A=1",
         "B={port}",
         "--",

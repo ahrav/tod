@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,8 +21,8 @@ const TOO_LARGE: (&str, &str) = (
     r#"{"type":"error","error":{"type":"request_too_large","message":"The request is too large."}}"#,
 );
 
-pub fn link_listener() -> io::Result<(TcpListener, u16)> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+pub fn link_listener(port: Option<NonZeroU16>) -> io::Result<(TcpListener, u16)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.map_or(0, NonZeroU16::get)))?;
     let port = listener.local_addr()?.port();
     Ok((listener, port))
 }

@@ -13,6 +13,8 @@ use crate::cli;
 use crate::link::names;
 use crate::serve::run::LIMITS;
 
+pub const LINK_PORT: u16 = 8470;
+
 /// `SessionUnit` hosts `tod link` in a unit of its own.
 #[derive(Debug)]
 pub struct SessionUnit {
@@ -46,8 +48,9 @@ impl SessionUnit {
         let task = session.file_name().and_then(OsStr::to_str);
         let task = task.and_then(|name| name.parse::<TaskId>().ok());
         let task = task.ok_or(ErrorKind::InvalidInput)?;
+        let port = LINK_PORT.to_string();
         let mut command: Vec<OsString> = vec![(&image).into(), "link".into()];
-        command.extend([session.into(), place.into()]);
+        command.extend([session.into(), place.into(), "--port".into(), port.into()]);
         command.extend_from_slice(rest);
         let mut seen = vec![session, &image];
         seen.extend(self.settings.show.iter().map(PathBuf::as_path));
