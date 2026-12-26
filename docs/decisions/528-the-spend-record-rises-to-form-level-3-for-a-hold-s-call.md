@@ -3,8 +3,8 @@ Area: Stored form
 
 This is the second raise under `190-each-record-kind-has-its-own-stored-form-level.md`, by that entry's rules. A hold of
 the spend row gains its call as a last field, for the pass of
-`528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`. A deployed store holds level 1 spend rows, so the shape does
-not change in place.
+`528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`. A store that a binary of form level 2 made can hold level 1 spend
+rows, so the shape does not change in place.
 
 ## The rules of this raise
 
@@ -24,8 +24,8 @@ not change in place.
 - **The store.** A new SQLite store's `meta` row holds form level 3, and `open` and `from_connection` raise a store at
   level 1 or 2 to 3, as `190-the-store-s-form-level-is-raised-at-open.md` states.
 - **What ends.** Clause (b) of entry 190 lets the shape of a kind change in place until the first store that outlives a test
-  run. No entry has recorded that event yet, and a store of a deployment already holds level 1 spend rows. So for `Spend`
-  that leave ends here, for both shapes. Its level 1 shape, its two level 1 golden constants and what a level 1 body fills to
+  run. No entry has recorded that event yet. For `Spend` that leave ends here, for both shapes, so that no store's spend rows
+  depend on when the event is recorded. Its level 1 shape, its two level 1 golden constants and what a level 1 body fills to
   are frozen. Its level 3 shape and its two level 3 golden constants are frozen from the landing of this change: a later
   change to a hold or to the row takes the next level. The leave of every other kind stands as entry 190 has it.
 - **One limit.** A level 1 row of `h` holds is `h` bytes longer at level 3. A level 1 row within `h` bytes of `MAX_BODY_LEN`
@@ -74,6 +74,8 @@ In `190-each-record-kind-has-its-own-stored-form-level.md`:
 - "A tag below the level selects a private frozen copy of that level's shape, `EventLevel1` or `TraceEntryLevel1`". A spend
   body's tag 1 selects `SpendLevel1`, and its tag 2 selects none.
 - "A new SQLite store's `meta` row holds form level 2".
+- "optional field `j` of a kind is set where bit `j` of the seed is 1". The seeded cases draw the call of each hold on its
+  own, from the seed's stream.
 - "The frozen reader's table holds four", and of its list of constants that may change until the end event, the two of
   `Spend`.
 
@@ -85,8 +87,10 @@ In the other files:
   writes level 3.
 - `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`: "A `Hold` holds `correlation: CorrelationId`, `amount: Cost` and
   `reserved_at: Timestamp`", and "The stored form stays at level 1".
-- `34-the-rules-that-keep-stored-bytes-stable.md`: "a field added later stands after `schema_version`". The later field of
-  `Spend` stands at the end of each hold, inside the list, and `schema_version` stays the row's last field.
+- `34-the-rules-that-keep-stored-bytes-stable.md`: "A record gains a field only at its end, after every existing field", and "a
+  field added later stands after `schema_version`". The later field of `Spend` stands at the end of each hold, inside the
+  list, and `schema_version` stays the row's last field. The same file: "raises the level by one". By entry 190's one rising
+  sequence, this raise goes from 1 to 3.
 
 ## Rustdoc that this entry holds
 

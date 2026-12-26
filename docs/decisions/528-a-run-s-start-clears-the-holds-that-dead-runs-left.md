@@ -71,6 +71,9 @@ reading of the clock.
 In `241-a-dead-run-s-hold-is-left-standing.md`, whose table of what each kill leaves stands:
 
 - The title, "A dead run's hold is left standing". The hold stands until a later start of its scope clears it.
+- "A successor asks again under a new run id and a new reservation, and is answered where the cap holds the dead hold and the
+  new quote." A successor that the worker starts is answered where the cap holds the new quote and what the pass left: the
+  charges, and the holds that stand.
 - "At a cap of 356,000, one quote, the successor of a call killed between its hold and its `request` entry is answered
   `Denied(Budget)`, and nothing was sent." This still holds of a host that calls `Kernel::begin_run` and
   `Kernel::provider_call` itself, since neither verb clears a hold. A successor that the worker starts is answered.
@@ -106,7 +109,8 @@ states it". A provider call's hold stays until a start clears it.
 In `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`: "`liveness::PER_WAKE`, 26" and "26 is a pass
 that starts a run: its clock read and the 25 calls of the worker's preparation of the run". The figure is 28: the pass
 reads the task and the spend row, so the preparation makes 27 calls. Each dead hold adds the reads of its class and its
-settle, and no run of the simulation makes a provider call.
+settle, and no run of the simulation makes a provider call. The largest credits that the file reports for one phase, 750
+and 516, were read with the term at 26.
 
 ## Weighed and not built
 
@@ -121,10 +125,11 @@ settle, and no run of the simulation makes a provider call.
 
 ## The cases
 
-Nine cases of `acceptance::p5` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` drive the pass through workers: one
-for each class, one for rule 2 with each class, one for the fence and the row's version, one for a failed pass, one for the
-cap of limit 4, one for limit 8 and one for the first half of limit 2. A kill is the store's refusal at a commit boundary,
-and the clock is the fixture's.
+Ten cases of `acceptance::p5` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` drive the pass through workers: one
+for each class, one for rule 2 with each class, one for the fence and the row's version, one for a failed pass, one for a
+failure at each read of the pass, one for the cap of limit 4, one for limit 8 and one for the first half of
+limit 2. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case holds the second half
+of limit 2, and none holds that a hold of the run that starts stands, since that run has made no call when the pass runs.
 
 ## Rustdoc that this entry holds
 

@@ -8676,10 +8676,11 @@ mod acceptance {
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
         }
 
-        /// The first hook runs ahead of the next commit but one of `hand`.
-        fn before_the_second_commit(hand: &Hand, hook: impl FnOnce() + Send + 'static) {
+        fn before_commit_number(hand: &Hand, n: usize, hook: impl FnOnce() + Send + 'static) {
             hand.store.before_commit(hook);
-            hand.store.before_commit(|| {});
+            for _ in 1..n {
+                hand.store.before_commit(|| {});
+            }
         }
 
         #[test]
@@ -8889,10 +8890,10 @@ mod acceptance {
                 assert_eq!(second.did(), PassKind::Claimed);
                 assert_eq!(held(&world, task).2, 2, "the second worker's claim");
                 if claimed {
-                    before_the_second_commit(&second, handoff(&world, task));
+                    before_commit_number(&second, 2, handoff(&world, task));
                 } else {
                     let id = world.rig.correlation();
-                    before_the_second_commit(&second, move || {
+                    before_commit_number(&second, 2, move || {
                         let amount = Cost::from_billionths(amount);
                         peer.reserve_spend(&beside, id, amount).unwrap();
                     });
@@ -8921,38 +8922,21 @@ mod acceptance {
             let world = World::new();
             world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
             let task = world.task("twice");
-            let fails_at = |key: Key, bodies: &[Vec<u8>]| {
-                past_the_lease(&world, task);
-                let before = spent(&world);
-                let mut hand = caller(&world, &policy, bodies);
-                hand.store
-                    .fail_get_of(key.clone(), PortErrorKind::Unavailable);
-                hand.start();
-                assert_eq!(
-                    hand.store.ran().read_faults,
-                    1,
-                    "the read of {key:?} failed"
-                );
-                assert_eq!(spent(&world), before, "the pass ends at {key:?}");
-                hand
-            };
             let mut first = started(&world, &policy, &bodies[..1]);
             dies_in_its_call(&mut first, 4);
             let (_, holds) = spent(&world);
             assert_eq!(holds.len(), 1);
-            let run = one_entry(&world, task, TraceLabel::Checkpoint).run;
 
-            let mut second = fails_at(Key::Spend(world.rig.scope), &bodies[1..]);
+            past_the_lease(&world, task);
+            let mut second = caller(&world, &policy, &bodies[1..]);
+            let row = Key::Spend(world.rig.scope);
+            second.store.fail_get_of(row, PortErrorKind::Unavailable);
+            second.start();
+            assert_eq!(second.store.ran().read_faults, 1, "the pass's read failed");
+            assert_eq!(spent(&world), (0, holds.clone()));
             dies_in_its_call(&mut second, 4);
             let (_, both) = spent(&world);
             assert_eq!((both.len(), both[0]), (2, holds[0]));
-            for label in [
-                TraceLabel::Checkpoint,
-                TraceLabel::Request,
-                TraceLabel::Output,
-            ] {
-                fails_at(Key::TraceEntry(run_entry_id(run, label, 0)), &[]);
-            }
 
             past_the_lease(&world, task);
             let mut third = caller(&world, &policy, &[]);
@@ -8966,6 +8950,71 @@ mod acceptance {
             past_the_lease(&world, task);
             let _fourth = started(&world, &policy, &[]);
             settled(&world, price(&bodies[0]) + price(&bodies[1]));
+        }
+
+        #[test]
+        fn a_pass_ends_at_its_first_failed_read_with_every_hold_standing() {
+            let name = "a_pass_ends_at_its_first_failed_read_with_every_hold_standing";
+            let mut draws = Stream::new(tod_seed(), name);
+            for leg in [
+                "row",
+                "clock",
+                "checkpoint",
+                "task",
+                "request",
+                "output",
+                "settle",
+            ] {
+                let policy = provider_policy(&mut draws);
+                let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+                let world = World::new();
+                let quotes = quote(&bodies[0]) + quote(&bodies[1]);
+                world.set_cap(quotes + draws.between(0, 1 << 20));
+                let task = world.task("unread");
+                let row = Key::Spend(world.rig.scope);
+                let mut first = started(&world, &policy, &bodies);
+                let (store, key) = (first.store.clone(), row.clone());
+                before_commit_number(&first, 3, move || {
+                    store.fail_get_of(key, PortErrorKind::Unavailable);
+                });
+                answers(&mut first, 1);
+                dies_in_its_call(&mut first, 4);
+                let run = one_entry(&world, task, TraceLabel::Checkpoint).run;
+                let dead = [0, 1].map(|at| (quote(&bodies[at]), START, Some((run, at as u64))));
+                assert_eq!(spent(&world), (0, dead.to_vec()));
+
+                past_the_lease(&world, task);
+                let mut second = caller(&world, &policy, &[]);
+                let store = second.store.clone();
+                let entry = |label| Key::TraceEntry(run_entry_id(run, label, 0));
+                let fail = |key| store.fail_get_of(key, PortErrorKind::Unavailable);
+                let behind = |read: Key, key: Key| {
+                    let store = store.clone();
+                    let hook = move || store.fail_get_of(key, PortErrorKind::Unavailable);
+                    second.store.after_get(read, hook);
+                };
+                match leg {
+                    "row" => fail(row),
+                    "checkpoint" => fail(entry(TraceLabel::Checkpoint)),
+                    "request" => fail(entry(TraceLabel::Request)),
+                    "output" => fail(entry(TraceLabel::Output)),
+                    "task" => behind(entry(TraceLabel::Checkpoint), Key::Task(task)),
+                    "settle" => behind(row.clone(), row),
+                    _ => {
+                        let store = store.clone();
+                        let hook = move || store.fail_next_clock(PortErrorKind::Unavailable);
+                        second.store.after_get(row, hook);
+                    }
+                }
+                second.start();
+                let ran = second.store.ran();
+                assert_eq!(ran.read_faults + ran.clock_faults, 1, "{leg}");
+                assert_eq!(spent(&world), (0, dead.to_vec()), "{leg}");
+
+                past_the_lease(&world, task);
+                let _third = started(&world, &policy, &[]);
+                settled(&world, price(&bodies[0]) + price(&bodies[1]));
+            }
         }
 
         #[test]
@@ -9011,7 +9060,7 @@ mod acceptance {
             let scope = world.rig.row(&Key::Scope(world.rig.scope)).into_record();
             let (moves, store) = (peer_put(&world.rig, scope), hand.store.clone());
             let row = Key::Spend(world.rig.scope);
-            before_the_second_commit(&hand, move || {
+            before_commit_number(&hand, 2, move || {
                 moves();
                 store.fail_get_of(row, PortErrorKind::Unavailable);
             });
