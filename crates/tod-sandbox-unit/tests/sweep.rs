@@ -58,14 +58,14 @@ fn a_pass_closes_each_job_with_one_result_and_hands_it_over_until_sent() {
         next: 0,
     };
     for &(id, _) in &jobs {
-        assert_eq!(unit.probe(ResourceHandle::Job(id)), Presence::Live);
-        assert_eq!(unit.log(id, 0, 1), Ok(empty.clone()), "a closed job reads");
         assert_eq!(unit.sent(id), Ok(()));
     }
     assert_eq!(restarted.sweep(EARLY), Ok(vec![]));
     for &(id, _) in &jobs {
         let repeat = restarted.submit(instance, id, V1);
         assert_eq!(repeat, Ok(Submitted::Duplicate), "a sent job stands");
+        assert_eq!(unit.probe(ResourceHandle::Job(id)), Presence::Live);
+        assert_eq!(unit.log(id, 0, 1), Ok(empty.clone()), "a sent job reads");
     }
     case.finish();
 }
@@ -76,9 +76,7 @@ fn the_source_names_no_type_that_starts_a_program() {
     for source in sources {
         let path = source.expect("read an entry").path();
         let text = fs::read_to_string(&path).expect("read a source file");
-        for name in ["process::Command", "process::{", "process::*"] {
-            assert!(!text.contains(name), "{path:?} holds {name}");
-        }
+        assert!(!text.contains("Command"), "{path:?} names a program's type");
     }
 }
 

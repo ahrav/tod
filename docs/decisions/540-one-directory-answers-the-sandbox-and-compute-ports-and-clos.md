@@ -51,9 +51,9 @@ Five limits stand:
   adapter such a submit can still be accepted. Its job starts nothing and a pass closes it, and the late result
   changes no cancelled wait. The first form of the adapter that starts a program takes one lock in `submit`, in
   `release` and in the pass's end of an instance.
-- `held` lists the numbers and then reads each instance, so an instance provisioned or ended behind the listing
-  is absent from that answer. The kernel provisions a wait's instance before it commits the wait, so a read made
-  for a stored wait lists that wait's instance while it is live.
+- `held` lists the numbers and then reads each instance, so an instance provisioned behind the listing, or ended
+  ahead of its own read, is absent from that answer. The kernel provisions a wait's instance before it commits the
+  wait, so a read made for a stored wait lists that wait's instance while it is live.
 - A pass puts each unsent job's result in place again and keeps the standing line, so one path serves both cases.
   A `scratch/` that cannot be written therefore fails the pass also where every result stands.
 - A result's delivery key is its job's id, in the source where a sender's keys also stand. A sender's delivery
