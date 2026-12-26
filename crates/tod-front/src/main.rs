@@ -567,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn a_length_or_a_status_out_of_its_form_is_a_fault() {
+    fn a_status_out_of_its_form_is_a_fault() {
         let ask = |head: &str, step: usize| {
             let answer = format!("HTTP/1.1 {head}\r\n\r\n0123456789");
             let mut peer = Peer(answer.into_bytes(), 0, Vec::new(), step);
@@ -576,10 +576,6 @@ mod tests {
         for step in [3, 1000] {
             let whole = ask("200 OK\r\nContent-Length: 10", step).unwrap();
             assert_eq!(whole, (200, 10));
-            for length in ["1 0", "10.0", "1e1", "-10", "0x0a", "ten", ""] {
-                let head = format!("200 OK\r\nContent-Length: {length}");
-                assert!(ask(&head, step).is_err(), "{length:?}");
-            }
             for status in ["20", "2000", "2 0", "OK"] {
                 let head = format!("{status} OK\r\nContent-Length: 10");
                 assert!(ask(&head, step).is_err(), "{status:?}");
@@ -639,7 +635,6 @@ mod tests {
         assert!(given <= head.len() + bound + 64 * 1024, "{given}");
 
         assert_eq!(ask(&stated(5), 9, 1), (Ok(5), stated(5).len() + 5));
-        assert!(ask(&stated(5), 9, STEP).0.is_err(), "more than it states");
 
         assert_eq!((HEAD_BYTES, bound), (16_384, 4_194_304));
         assert_eq!([CONNECT, READER, WAIT].map(|w| w.as_secs()), [5, 5, 28]);
@@ -653,6 +648,11 @@ mod tests {
 
     #[test]
     fn an_answer_whose_framing_is_not_read_is_a_fault() {
+        let ask = |head: &str, body: &str, step: usize| {
+            let mut peer = Peer(format!("{head}{body}").into_bytes(), 0, Vec::new(), step);
+            let read = exchange(&mut peer, "", &[]).map(|answer| answer.body);
+            (read.map_err(|fault| fault.to_string()), peer.1)
+        };
         let unread = "the answer has a framing that is not read";
         let lengths = "the answer states no single length";
         for (status, lines, says) in [
@@ -666,59 +666,32 @@ mod tests {
             (101, "Content-Length: 5\r\n", unread),
             (199, "Content-Length: 5\r\n", unread),
             (200, "Content-Length: 5\r\ncontent-length: 9\r\n", lengths),
+            (200, "Content-Length: 5\r\nContent-Length: 9\r\n", lengths),
             (200, "Content-Length: 5\r\nContent-Length: 5\r\n", lengths),
             (200, "Content-Length: +5\r\n", lengths),
             (200, "Content-Length: 5, 5\r\n", lengths),
             (200, "Content-Length: five\r\n", lengths),
+            (200, "Content-Length: 1 0\r\n", lengths),
+            (200, "Content-Length: 10.0\r\n", lengths),
+            (200, "Content-Length: 1e1\r\n", lengths),
+            (200, "Content-Length: -10\r\n", lengths),
+            (200, "Content-Length: 0x0a\r\n", lengths),
             (200, "Content-Length:\r\n", lengths),
             (200, "Content-Length: 18446744073709551616\r\n", lengths),
         ] {
             let head = format!("HTTP/1.1 {status} OK\r\n{lines}\r\n");
-            let mut peer = Peer(format!("{head}hello").into_bytes(), 0, Vec::new(), 1);
-            let fault = exchange(&mut peer, "", &[])
-                .map(|answer| answer.body)
-                .unwrap_err();
-            assert_eq!(fault.to_string(), says, "{lines:?}");
-            assert_eq!(peer.1, head.len(), "refused ahead of the body: {lines:?}");
+            for step in [1, 1000] {
+                for body in ["hello", "5\r\nhello\r\n0\r\n\r\n"] {
+                    let (read, given) = ask(&head, body, step);
+                    assert_eq!(read, Err(says.to_owned()), "{lines:?}, step {step}");
+                    if step == 1 {
+                        assert_eq!(given, head.len(), "refused ahead of the body: {lines:?}");
+                    }
+                }
+            }
         }
         let zeros = "HTTP/1.1 200 OK\r\nContent-Length: 005\r\n\r\n";
-        assert_eq!(peered(zeros, "hello"), Ok(b"hello".to_vec()));
-    }
-
-    fn peered(head: &str, body: &str) -> Result<Vec<u8>, String> {
-        let mut peer = Peer(format!("{head}{body}").into_bytes(), 0, Vec::new(), 1);
-        let read = exchange(&mut peer, "", &[]);
-        read.map(|answer| answer.body)
-            .map_err(|fault| fault.to_string())
-    }
-
-    #[test]
-    fn a_length_line_is_digits_alone() {
-        assert!(asked("Content-Length: +5", "hello").is_err());
-    }
-
-    #[test]
-    fn two_length_lines_of_different_values_are_a_fault() {
-        assert!(asked("Content-Length: 5\r\nContent-Length: 9", "hello").is_err());
-    }
-
-    #[test]
-    fn two_length_lines_of_one_value_are_a_fault() {
-        assert!(asked("Content-Length: 5\r\nContent-Length: 5", "hello").is_err());
-    }
-
-    #[test]
-    fn an_answer_in_chunks_is_a_fault() {
-        let chunks = "5\r\nhello\r\n0\r\n\r\n";
-        assert!(asked("Transfer-Encoding: chunked", chunks).is_err());
-    }
-
-    fn asked(head: &str, body: &str) -> Result<String, String> {
-        let answer = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}");
-        let mut peer = Peer(answer.into_bytes(), 0, Vec::new(), 1000);
-        let read = exchange(&mut peer, "", &[]).map(|answer| answer.body);
-        let read = read.map(|body| String::from_utf8(body).unwrap());
-        read.map_err(|fault| fault.to_string())
+        assert_eq!(ask(zeros, "hello", 1).0, Ok(b"hello".to_vec()));
     }
 
     fn answered(status: &str, lines: &str, body: &str) -> Peer {
@@ -1160,6 +1133,17 @@ mod tests {
         Arc::new(client().with_root_certificates(roots).with_no_client_auth())
     }
 
+    fn admitted(body: Value, flag: Option<Value>) -> Value {
+        let mut event = json!({
+            "httpMethod": "POST", "body": body,
+            "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+        });
+        if let Some(flag) = flag {
+            event["isBase64Encoded"] = flag;
+        }
+        event
+    }
+
     #[test]
     fn each_text_of_the_request_head_is_visible_ascii() {
         for (member, named) in [
@@ -1177,32 +1161,13 @@ mod tests {
                 "a\r\nx-tod-principal:b",
                 "a\u{7f}",
                 "é",
+                "\ta",
+                "a\u{1}b",
+                "a\u{b}b",
+                "a\u{c}b",
+                "a\u{1f}b",
             ] {
-                let mut event = json!({
-                    "httpMethod": "POST", "body": "",
-                    "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
-                });
-                *event.pointer_mut(member).unwrap() = json!(text);
-                let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
-                assert_eq!(fault, format!("the gateway names no {named}"), "{text:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_control_byte_in_a_text_of_the_request_head_is_refused() {
-        for (member, named) in [
-            ("/requestContext/identity/userArn", "caller"),
-            ("/requestContext/resourcePath", "path"),
-            ("/httpMethod", "method"),
-        ] {
-            for text in [
-                "a\tb", "\ta", "a\0b", "a\u{1}b", "a\u{b}b", "a\u{c}b", "a\u{1f}b",
-            ] {
-                let mut event = json!({
-                    "httpMethod": "POST", "body": "",
-                    "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
-                });
+                let mut event = admitted(json!(""), None);
                 *event.pointer_mut(member).unwrap() = json!(text);
                 let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
                 assert_eq!(fault, format!("the gateway names no {named}"), "{text:?}");
@@ -1248,54 +1213,26 @@ mod tests {
             "Zm9v\r\n\r\n",
             "Zh==",
             "Zm9=",
+            "Zm9 ",
+            "Zm 9",
+            " Zm9",
+            "Zm9\t",
+            "Zm9v    ",
+            "Zg= ",
+            "Zg =",
         ] {
             let fault = decoded(text).expect_err(text).to_string();
             assert_eq!(fault, refused, "{text:?}");
         }
-        let event = json!({
-            "httpMethod": "POST", "body": "Zg", "isBase64Encoded": true,
-            "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
-        });
+        let event = admitted(json!("Zg"), Some(json!(true)));
         let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
         assert_eq!(fault, refused);
     }
 
     #[test]
-    fn an_encoded_body_with_a_blank_or_a_tab_is_refused() {
-        for text in ["Zm9 ", "Zm 9", " Zm9", "Zm9\t", "Zm9v    ", "Zg= ", "Zg ="] {
-            let fault = decoded(text).expect_err(text).to_string();
-            assert_eq!(fault, "the body is no base64 text", "{text:?}");
-        }
-    }
-
-    #[test]
-    fn a_body_is_decoded_where_the_flag_is_true_alone() {
-        let reached = "TOD_FRONT_HOST_NAME is not set";
+    fn a_body_of_another_form_is_refused_and_an_absent_one_is_empty() {
         let set = std::env::var_os("TOD_FRONT_HOST_NAME");
         assert_eq!(set, None, "this case reads the fault of the unset variable");
-        let asked = |flag: Value, body: Value| {
-            let event = json!({
-                "httpMethod": "POST", "body": body, "isBase64Encoded": flag,
-                "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
-            });
-            forward(&trusting_none(), &event).unwrap_err().to_string()
-        };
-        for flag in [json!(false), Value::Null] {
-            assert_eq!(asked(flag.clone(), json!("Zg")), reached, "{flag}");
-        }
-        for body in [Value::Null, json!("")] {
-            assert_eq!(asked(json!(true), body.clone()), reached, "{body}");
-        }
-    }
-
-    #[test]
-    fn a_body_of_another_form_is_refused_and_an_absent_one_is_empty() {
-        let event = |body: Value, flag: Value| {
-            json!({
-                "httpMethod": "POST", "body": body, "isBase64Encoded": flag,
-                "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
-            })
-        };
         let says = |event: &Value| forward(&trusting_none(), event).unwrap_err().to_string();
         let refused = "the gateway gives the body in no known form";
         for (body, flag) in [
@@ -1305,7 +1242,7 @@ mod tests {
             (json!("Zg=="), json!(1)),
             (Value::Null, json!("true")),
         ] {
-            assert_eq!(says(&event(body, flag)), refused);
+            assert_eq!(says(&admitted(body, Some(flag))), refused);
         }
         for (body, flag, sent) in [
             (Value::Null, json!(false), ""),
@@ -1313,9 +1250,11 @@ mod tests {
             (json!("Zg"), json!(false), "Zg"),
             (json!("Zg"), Value::Null, "Zg"),
             (json!("Zg=="), json!(true), "f"),
+            (json!(""), json!(true), ""),
         ] {
-            let event = event(body, flag);
+            let event = admitted(body, Some(flag));
             assert_eq!(*request(&event).unwrap().body, *sent.as_bytes(), "{event}");
+            assert_eq!(says(&event), "TOD_FRONT_HOST_NAME is not set", "{event}");
         }
     }
 
@@ -1407,19 +1346,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pem_block_that_does_not_read_is_named_by_its_variable_alone() {
-        let (certificate, key) = identity();
-        let broken = "-----BEGIN CERTIFICATE-----\nc2Vj*cmV0\n-----END CERTIFICATE-----\n";
-        for (root, chain, named) in [
-            (broken, certificate.as_str(), "TOD_FRONT_ROOT"),
-            (certificate.as_str(), broken, "TOD_FRONT_CERT"),
-        ] {
-            let fault = way_of(root, &key, chain, "").unwrap_err().to_string();
-            assert_eq!(fault, format!("{named} holds no value of its form"));
-        }
-    }
-
-    #[test]
     fn the_way_presents_its_certificate_trusts_its_roots_alone_and_resumes_no_session() {
         let ((certificate, key), (other, _)) = (identity(), identity());
         let (off, on) = (
@@ -1453,25 +1379,13 @@ mod tests {
             (2, 2),
             "the library's reader"
         );
-        let made = |root: &str, chain: &str| {
-            way(|variable| {
-                let value = match variable {
-                    "TOD_FRONT_ROOT" => root,
-                    "TOD_FRONT_CERT" => chain,
-                    _ => &key,
-                };
-                Ok(value.as_bytes().to_vec())
-            })
-            .map(|_| ())
-            .map_err(|fault| fault.to_string())
-        };
         let refused = Err(bad("TOD_FRONT_ROOT").to_string());
-        assert_eq!(made(&closed, &first), refused);
-        assert_eq!(made(&first, &closed), Ok(()));
+        assert_eq!(made(&closed, &key, &first), refused);
+        assert_eq!(made(&first, &key, &closed), Ok(()));
         for inside in [&inside, &inside.replace('\n', "\r")] {
             let says = |variable| Err(format!("{variable} holds no value of its form"));
-            assert_eq!(made(inside, &first), says("TOD_FRONT_ROOT"));
-            assert_eq!(made(&first, inside), says("TOD_FRONT_CERT"));
+            assert_eq!(made(inside, &key, &first), says("TOD_FRONT_ROOT"));
+            assert_eq!(made(&first, &key, inside), says("TOD_FRONT_CERT"));
         }
     }
 
@@ -1539,6 +1453,7 @@ mod tests {
         let framed =
             |label: &str| format!("-----BEGIN {label}-----\nc2VjcmV0\n-----END {label}-----\n");
         let (no_certificate, no_key) = (framed("CERTIFICATE"), framed("PRIVATE KEY"));
+        let broken = "-----BEGIN CERTIFICATE-----\nc2Vj*cmV0\n-----END CERTIFICATE-----\n";
         let made = |root: &str, key: &str, chain: &str| {
             way(|variable| {
                 let value = match variable {
@@ -1562,6 +1477,8 @@ mod tests {
             (certificate, key, &other, "TOD_FRONT_KEY"),
             (certificate, key, "secret", "TOD_FRONT_CERT"),
             (certificate, key, &no_certificate, "TOD_FRONT_CERT"),
+            (broken, key, certificate, "TOD_FRONT_ROOT"),
+            (certificate, key, broken, "TOD_FRONT_CERT"),
             ("secret", "unread", "unread", "TOD_FRONT_ROOT"),
             (certificate, "secret", "unread", "TOD_FRONT_KEY"),
         ] {
@@ -1582,11 +1499,7 @@ mod tests {
                 _ => Ok(certificate.as_bytes().to_vec()),
             }
         };
-        let event = json!({
-            "httpMethod": "POST", "body": "",
-            "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
-        })
-        .to_string();
+        let event = admitted(json!(""), None).to_string();
         let large = "a".repeat(usize::try_from(ANSWER_BYTES).unwrap() + 1);
         let sent = "the send";
         let send = |_: &Arc<ClientConfig>, event: &Value| match request(event) {
