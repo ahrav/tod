@@ -36,7 +36,11 @@ fn a_link_in_the_place_of_a_name_is_followed_by_no_read() {
     };
     type Call<'a> = &'a dyn Fn() -> Result<(), PortErrorKind>;
     let numbered = case.root().join("instances/1");
-    let rows: [(_, &[Call]); 6] = [
+    let rows: [(_, &[Call]); 7] = [
+        (
+            case.root().join("instances"),
+            &[&held, &swept, &logged, &probed],
+        ),
         (numbered.clone(), &[&held, &swept, &logged, &probed]),
         (numbered.join("record"), &[&held, &swept]),
         (

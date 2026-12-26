@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::PathBuf;
 use std::process;
 
-use super::{ENDED, PARTS, READ_FLAGS, RESULT, SENT, line, mark, open_parts, regular};
+use super::{ENDED, PARTS, RESULT, SENT, line, mark, open_parts, regular};
 
 const NONBLOCK: u32 = 0o4000;
 
@@ -72,7 +72,7 @@ fn open_makes_no_part_on_a_target_whose_open_flags_are_unknown() {
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     let made = || fs::read_dir(&root).expect("list the root").count();
     assert_eq!(made(), 0, "a refused open makes no part");
-    open_parts(&root, READ_FLAGS).expect("this target has the flags");
+    open_parts(&root, Some(0)).expect("available flags permit setup");
     assert_eq!(made(), PARTS.len());
     fs::remove_dir_all(root).expect("remove the case's directory");
 }

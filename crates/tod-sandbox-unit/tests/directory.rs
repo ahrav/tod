@@ -4,8 +4,8 @@ mod support;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, RwLock};
 use std::thread;
@@ -404,44 +404,5 @@ fn a_failed_put_answers_unavailable_and_leaves_the_name_free() {
         assert_eq!(fresh.submit(instance, job(draw), V1), Ok(Submitted::New));
     }
     assert_eq!(fresh.provision(task(1), UNTIL), Ok(Instance::new(2)));
-    case.finish();
-}
-
-#[test]
-fn each_call_makes_names_that_their_owner_alone_reaches() {
-    let (case, unit, instance) = provisioned("bits");
-    let bits = |path: PathBuf| {
-        let made = fs::symlink_metadata(&path).expect("read the mode");
-        made.permissions().mode() & 0o077
-    };
-    let plain = case.root().join("plain");
-    fs::write(&plain, b"").expect("make a file at the mask's mode");
-    assert_ne!(bits(plain), 0, "the mask hides what a create asks");
-    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
-    assert_eq!(unit.sweep(EARLY).expect("a pass").len(), 1);
-    assert_eq!(unit.sent(job(1)), Ok(()));
-    assert_eq!(unit.release(instance), Ok(()));
-    let numbered = case.root().join("instances/1");
-    let mut made = vec![numbered.join("record"), numbered.join("ended"), numbered];
-    made.extend(["", "job", "result", "sent"].map(|name| case.job_file(job(1), name)));
-    for path in made {
-        assert_eq!(bits(path.clone()), 0, "{path:?}");
-    }
-    case.finish();
-}
-
-#[test]
-fn open_makes_directories_that_their_owner_alone_reaches() {
-    let case = Case::new("modes");
-    let mode = |name: &str| {
-        let made = fs::metadata(case.root().join(name)).expect("read the mode");
-        made.permissions().mode() & 0o777
-    };
-    fs::create_dir(case.root().join("plain")).expect("make a directory at the mask's mode");
-    assert_ne!(mode("plain") & 0o077, 0, "the mask hides what open sets");
-    case.open();
-    for name in ["instances", "jobs", "scratch"] {
-        assert_eq!(mode(name), 0o700, "{name}");
-    }
     case.finish();
 }

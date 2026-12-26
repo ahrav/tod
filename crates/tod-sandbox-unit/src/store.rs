@@ -78,13 +78,19 @@ fn names<T: FromStr + Display + Ord>(
         }
     };
     let listed = dir.file_name().unwrap_or_default();
-    let list = || {
-        if !fs::symlink_metadata(dir)?.is_dir() {
-            return Err(out_of_form(listed));
-        }
+    let list = || -> io::Result<_> {
+        check_dir(dir)?;
         fs::read_dir(dir)?.map(name).collect()
     };
     list().map_err(|error| unavailable(format_args!("list {}", listed.display()), &error))
+}
+
+fn check_dir(dir: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(out_of_form(dir.file_name().unwrap_or_default()))
+    }
 }
 
 pub(crate) fn has(dir: &Path, name: &str) -> Result<bool, PortError> {
@@ -197,7 +203,8 @@ fn parse_record(line: &[u8]) -> Option<(TaskId, Timestamp)> {
 
 impl UnitDirectory {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PortError> {
-        let given = root.into();
+        let given = std::path::absolute(root.into())
+            .map_err(|error| unavailable("resolve the root", &error))?;
         let root: PathBuf = given.components().collect();
         open_parts(&root, READ_FLAGS).map_err(|error| unavailable("open the directory", &error))?;
         Ok(Self { root })
@@ -254,6 +261,7 @@ impl UnitDirectory {
         regular(&self.job(id).join(JOB))
             .and_then(|mut job| job.read_exact(&mut number))
             .map_err(|error| unavailable(format_args!("read the instance of job {id}"), &error))?;
+        check_dir(&self.root.join(INSTANCES)).map_err(|error| unavailable(INSTANCES, &error))?;
         self.is_live(u64::from_be_bytes(number))
     }
 
