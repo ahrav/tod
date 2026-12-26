@@ -99,8 +99,9 @@ The first ticket that reads an update by its kind, or a second front, brings the
 **What is exercised of the build plan's sentence on this protocol.** The sentence asks a sandboxed local runner to
 "Exercise streamed updates, permission requests, cancellation and capability-checked resume." Two of the four are
 exercised, against a scripted program: updates, parsed whole, sorted by `method` and `id` and dropped, and permission
-requests, with one case each of a selected option, the outcome `cancelled` and the error `-32602`. Cancellation and resume wait for a placed program. The front sends `session/new` whatever a program
-advertises and writes no cancel notice.
+requests, with one case each of a selected option, the outcome `cancelled` and the error `-32602`. Cancellation and
+resume wait for a placed program. The front sends `session/new` whatever a program advertises and writes no cancel
+notice.
 
 **The rule on the binary's commands.** `220-load-concurrent-is-the-binary-s-first-command-that-steps-a-w.md` states it:
 "No command of the binary calls `descriptors::child_runner` or builds a `ChildRunner`, which holds #72's rule S12 for
