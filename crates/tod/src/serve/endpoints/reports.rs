@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::fs::{self, Metadata, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
-use serde::Serialize;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
 use tod_core::records::Key;
 use tod_listener_https::{Answer, Code};
@@ -47,14 +46,7 @@ pub(crate) fn answer(sink: &Sink, store: &dyn RecordStore) -> Answer {
     }
 }
 
-#[derive(Default, Serialize)]
-struct Fact<'a> {
-    key: Option<&'a str>,
-    at_ms: Option<u64>,
-    cost_billionths: Option<u64>,
-}
-
-/// `ENTRY` bounds the byte length of a serialized `Fact` plus a comma: `key` contributes up to 64 digits; `at_ms`
+/// `ENTRY` bounds the byte length of an entry that `render` writes for a `key` of 64 digits, plus a comma: `at_ms`
 /// and `cost_billionths` contribute up to 20 decimal digits each.
 const ENTRY: usize = r#"{"key":"","at_ms":,"cost_billionths":},"#.len() + 64 + 20 + 20;
 
@@ -82,22 +74,36 @@ fn facts(sink: &[u8], store: &dyn RecordStore) -> Option<Vec<u8>> {
         }
     }
     for (at, line) in complete(sink).enumerate() {
-        let mut fact = Fact::default();
-        if let Some((key, id)) = key(line) {
-            fact.key = Some(key);
-            let row = store.get(&id).ok()?.map(Versioned::into_record);
-            if let Some(Record::Operation(row)) = row {
-                fact.at_ms = Some(row.created_at.as_millis());
-                fact.cost_billionths = Some(costs.get(&row.task).copied().unwrap_or(0));
-            }
-        }
         if at > 0 {
             list.push(b',');
         }
-        list.extend_from_slice(&serde_json::to_vec(&fact).ok()?);
+        let found = key(line);
+        let mut figures = None;
+        if let Some((_, id)) = &found {
+            let row = store.get(id).ok()?.map(Versioned::into_record);
+            if let Some(Record::Operation(row)) = row {
+                let cost = costs.get(&row.task).copied().unwrap_or(0);
+                figures = Some((row.created_at.as_millis(), cost));
+            }
+        }
+        render(&mut list, found.map(|(key, _)| key), figures).ok()?;
     }
     list.push(b']');
     Some(list)
+}
+
+fn render(list: &mut Vec<u8>, key: Option<&str>, figures: Option<(u64, u64)>) -> io::Result<()> {
+    match (key, figures) {
+        (Some(key), Some((at_ms, cost))) => write!(
+            list,
+            r#"{{"key":"{key}","at_ms":{at_ms},"cost_billionths":{cost}}}"#
+        ),
+        (Some(key), None) => write!(
+            list,
+            r#"{{"key":"{key}","at_ms":null,"cost_billionths":null}}"#
+        ),
+        (None, _) => list.write_all(br#"{"key":null,"at_ms":null,"cost_billionths":null}"#),
+    }
 }
 
 fn key(line: &[u8]) -> Option<(&str, Key)> {
@@ -164,7 +170,7 @@ pub(crate) fn listed(sink: &[u8], facts: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTRY, Fact, listed};
+    use super::{ENTRY, listed, render};
 
     #[test]
     fn the_list_holds_the_complete_lines_alone() {
@@ -200,12 +206,8 @@ mod tests {
     #[test]
     fn the_longest_fact_fills_its_share_of_the_reservation() {
         let digits = "f".repeat(64);
-        let fact = Fact {
-            key: Some(&digits),
-            at_ms: Some(u64::MAX),
-            cost_billionths: Some(u64::MAX),
-        };
-        let text = serde_json::to_vec(&fact).expect("the text");
+        let mut text = Vec::new();
+        render(&mut text, Some(&digits), Some((u64::MAX, u64::MAX))).expect("the text");
         assert_eq!(text.len() + b",".len(), ENTRY);
     }
 }

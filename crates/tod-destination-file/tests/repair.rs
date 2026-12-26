@@ -1,11 +1,12 @@
 use std::error::Error;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use fixture::{Scratch, operation};
 use tod_core::ports::destination::Destination;
 use tod_core::records::Receipt;
-use tod_destination_file::FileDestination;
+use tod_destination_file::{FileDestination, OpenError};
 
 mod common;
 #[path = "common/fixture.rs"]
@@ -100,16 +101,25 @@ fn a_delivery_under_the_torn_line_s_key_appends_one_line_behind_a_repair() {
 #[test]
 fn a_repair_beside_another_holder_of_the_lock_fails_and_keeps_the_bytes() {
     let scratch = Scratch::new("repair-lock");
-    fs::write(&scratch.file, b"{\"key\":").expect("half a line");
     let holder = File::open(&scratch.file).expect("the holder's open");
     holder.lock_shared().expect("the holder's lock");
-    let refused = FileDestination::repair(&scratch.file);
-    let refused = refused.expect_err("a refusal");
-    let text = "the destination file could not be repaired";
-    assert_eq!(refused.to_string(), text);
-    let cause = refused.source().map(ToString::to_string);
-    let held = "another process holds the file's lock";
-    assert_eq!(cause.as_deref(), Some(held));
-    assert_eq!(scratch.read(), b"{\"key\":");
+    for (row, bytes) in [
+        ("half a line", &b"{\"key\":"[..]),
+        ("complete lines", b"{}\n{}\n"),
+        ("an empty file", b""),
+    ] {
+        fs::write(&scratch.file, bytes).expect(row);
+        let refused = FileDestination::repair(&scratch.file).expect_err(row);
+        let text = "the destination file could not be repaired";
+        assert_eq!(refused.to_string(), text, "{row}");
+        let cause = refused.source().map(ToString::to_string);
+        let held = "another open of the file holds its lock";
+        assert_eq!(cause.as_deref(), Some(held), "{row}");
+        let OpenError::Unrepaired(cause) = refused else {
+            panic!("{row}: {refused:?}");
+        };
+        assert_eq!(cause.kind(), ErrorKind::WouldBlock, "{row}");
+        assert_eq!(scratch.read(), bytes, "{row}");
+    }
     scratch.finish();
 }

@@ -142,18 +142,19 @@ impl FileDestination {
     }
 
     pub fn repair(path: &Path) -> Result<(), OpenError> {
-        Self::repair_synced(path, File::sync_data)
+        Self::repair_synced(path, File::try_lock, File::sync_data)
     }
 
     fn repair_synced(
         path: &Path,
+        lock: impl FnOnce(&File) -> Result<(), TryLockError>,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<(), OpenError> {
         let file = Self::opened(path)?;
-        let locked = file.try_lock().map_err(|error| match error {
+        let locked = lock(&file).map_err(|error| match error {
             TryLockError::Error(error) => named("the lock call failed")(error),
             TryLockError::WouldBlock => {
-                let held = "another process holds the file's lock";
+                let held = "another open of the file holds its lock";
                 io::Error::new(io::ErrorKind::WouldBlock, held)
             }
         });
@@ -757,7 +758,7 @@ mod tests {
             ("the next repair of the same file", None, None),
         ] {
             let mut found = None;
-            let repaired = FileDestination::repair_synced(&scratch.file, |file| {
+            let repaired = FileDestination::repair_synced(&scratch.file, File::try_lock, |file| {
                 found = Some((file.metadata()?.len(), lock_is_free(&scratch.file)));
                 Err(io::Error::other("the planted sync"))
             });
@@ -773,6 +774,26 @@ mod tests {
             let bytes = fs::read(&scratch.file).expect("read the file");
             assert_eq!(bytes, b"{}\n", "{row}");
         }
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_line_finished_right_ahead_of_the_lock_keeps_its_bytes_and_is_not_synced() {
+        let scratch = Scratch::new("cut-late-line");
+        fs::write(&scratch.file, "{}\n{}").expect("write a torn file");
+        let writer = File::options().append(true).open(&scratch.file);
+        let mut writer = writer.expect("the writer's open");
+        writer.try_lock().expect("the writer's lock");
+        let finished = |file: &File| {
+            writer.write_all(b"\n").expect("the writer's line end");
+            writer.sync_data().expect("the writer's sync");
+            writer.unlock().expect("the writer's release");
+            file.try_lock()
+        };
+        let unsynced = |_: &File| panic!("a sync with no cut");
+        FileDestination::repair_synced(&scratch.file, finished, unsynced).expect("a repair");
+        let bytes = fs::read(&scratch.file).expect("read the file");
+        assert_eq!(bytes, b"{}\n{}\n");
         scratch.finish();
     }
 

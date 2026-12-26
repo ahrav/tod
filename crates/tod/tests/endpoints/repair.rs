@@ -212,7 +212,23 @@ fn a_refused_start_keeps_the_bytes_of_a_torn_sink() {
     std::fs::rename(&second, &sink).expect("the sink returns");
     let held = std::fs::File::open(&sink).expect("another holder of the lock");
     held.lock_shared().expect("the holder's lock");
-    refused("a held lock", "sink", |_| None);
+    let stand_in = support::StandIn::serving(&support::keys());
+    let cause =
+        "the destination file could not be repaired: another open of the file holds its lock";
+    let said = format!("tod serve: sink: {}: {cause}\n", sink.display());
+    for (row, bytes) in [
+        ("a held lock over complete lines", &kept[..]),
+        ("a held lock over an empty sink", b""),
+        ("a held lock over a torn sink", torn),
+    ] {
+        std::fs::write(&sink, bytes).expect(row);
+        let ran = spawned(case.root(), "up", &stand_in).ended();
+        assert_eq!(ran.status.code(), Some(1), "{row}");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), said, "{row}");
+        let status = support::status(&layout);
+        assert_eq!(status, support::unhealthy("sink"), "{row}");
+        assert_eq!(std::fs::read(&sink).expect("the file"), bytes, "{row}");
+    }
     held.unlock().expect("the holder's release");
     settle(&case);
     assert_eq!(std::fs::read(&sink).expect("the sink"), kept);

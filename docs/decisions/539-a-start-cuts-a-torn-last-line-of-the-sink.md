@@ -17,9 +17,10 @@ cuts that partial line.
   repair that fails ends the start `unhealthy` with the reason `sink`.
 - **A held lock is a failure.** `repair` asks for the lock once and does not wait. The root's lock and the data
   directory's lease keep every other process of Tod off the sink at a start, and a start that waited would stand at
-  `starting` with no line that names the sink. The refusal ends with "another process holds the file's lock". A killed
-  holder's last reference to a descriptor can outlive its exit for a moment. Such a start is refused with the sink's
-  bytes kept, and the next one goes on.
+  `starting` with no line that names the sink. The refusal ends with "another open of the file holds its lock", and its
+  kind is `WouldBlock`. A failed step keeps the kind of its own error, so the kind alone does not prove a held lock. A
+  killed holder's last reference to a descriptor can outlive its exit for a moment. Such a start is refused with the
+  sink's bytes kept, and the next one goes on.
 - **The status word cuts nothing.** `tod status` judges a stopped root through the same checks and opens the sink with no
   repair. `open`, `deliver` and `lookup` keep their behavior.
 
@@ -46,14 +47,15 @@ empty sink.
   memory pressure, a reboot or a power cut can.
 - **The repair compares no stored receipt with the sink and reports no cut.** A sink that something outside Tod cut
   inside a confirmed line loses the rest of that line at the next start. The contract leaves that state out.
-- **What no case observes.** The unit case hands `repair_synced`, the body of `repair`, a sync of its own. It shows one
-  call, at the cut length and under the lock, the failed sync as the named answer, and a second repair of the same file
-  that syncs nothing. The kill case writes the second line's key alone under the sink's exclusive lock and is killed as
-  that lock's holder. That is a short write on a running kernel: it interrupts no write call of the adapter and shows
-  nothing for a power cut. These are checked by reading the code: that `repair` syncs the file's data, that the length is
-  read behind the lock, a lock that fails for another reason than a holder, a killed holder's lock that outlives its
-  exit, a failed read or cut, a failed release, a kill inside the repair, that the set-up hands the repair the
-  descriptor's path and not the sink's name, and that the repair stands ahead of the adapter's `open`.
+- **What no case observes.** The unit cases hand `repair_synced`, the body of `repair`, a lock call or a sync of their
+  own. They show one sync, at the cut length and under the lock, the failed sync as the named answer, a second repair of
+  the same file that syncs nothing, and a line that its writer finished right ahead of the lock, which keeps its bytes. A
+  unit case of the set-up shows that the repair is handed the path of the admitted descriptor; it shows nothing of a sink
+  whose name is swapped during a start. The kill case writes the second line's key alone under the sink's exclusive lock
+  and is killed as that lock's holder. That is a short write on a running kernel: it interrupts no write call of the
+  adapter and shows nothing for a power cut. These are checked by reading the code: that `repair` syncs the file's data,
+  a lock that fails for another reason than a holder, a killed holder's lock that outlives its exit, a failed read or
+  cut, a failed release, a kill inside the repair, and that the repair stands ahead of the adapter's `open`.
 
 ## The sentence this narrows
 

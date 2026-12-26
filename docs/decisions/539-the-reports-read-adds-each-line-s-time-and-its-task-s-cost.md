@@ -27,7 +27,11 @@ not be read from a service. The handler finds both figures in the record store a
 - **The cost is the sum at the read.** A line can stand ahead of its operation's confirmation, and its task can be paid
   again behind the line. So the figure never falls and it can rise, and a reader that wants the last figure reads again.
 - **The cost is the task's, and not the line's.** Two lines of one task each hold that task's whole cost, so a sum over
-  the lines counts it twice.
+  the lines counts it twice, and the answer names no task, so a reader cannot tell from it which lines share one. The
+  deployment's measure is such a sum, and the spend of the tasks with no line is its difference to the sum over every
+  trace entry (sections 2.15 and 2.16 of the specification's companion). Both figures hold only where no task holds two
+  counted lines. The triage flow keeps that for a finished task under one worker a store (V2 of #517), and the reports
+  read checks nothing of it. The difference is exact only where no trace entry is added between the two readings.
 - **An answer's facts are of no single state of the store.** The handler reads the sink, then the trace entries by one
   scan, then one operation row a line. No lock holds the three together.
 - **A reader joins a fact to its report by `key`.** Position serves where the file destination wrote every line of the
@@ -48,13 +52,20 @@ not be read from a service. The handler finds both figures in the record store a
 - **Up to eight reads at a time contend with the loop for the handle,** one for each worker of the listener, and the
   handle's lock keeps no order among them. While eight reads run, no other request is served. The listener's 40 s for an
   answer run from the accept and bound its write alone. A scan that passes them keeps the handle to its end.
-- **The read wakes no loop.** The loop finds a fault behind its wait of at most 5,000 ms and then the handle's lock.
-  Damage in an old trace entry is such a fault: a start does not read it, and each reports read over a sink with a line
-  does.
+- **The read wakes no loop.** A poll of the reports drives no pass. The loop finds a fault behind its wait of at most
+  5,000 ms and then the handle's lock, and until then the health document keeps its last words. Damage in an old trace
+  entry is such a fault: a start does not read it, and each reports read over a sink with a line does. A service that
+  starts again over such damage ends again behind its next such read, until the row is repaired.
+- **The read does not wait for the settled write of a start.** Over a sink with a line it reads the store while the
+  health document still says `starting`. The start's own store calls ahead of its start line wait for that scan.
 - **An answer whose buffers cannot be reserved gives 503,** and the service goes on. That covers the sink's bytes, the
-  sums by task, the rendered facts and the final body. The list that the scan returns, a row's decode, the text of one
-  fact and the listener's copy of the answer are plain allocations, and one that the allocator refuses ends the process.
-  A case refuses the reservation of the facts. That of the sums is checked by reading the code.
+  sums by task, the rendered facts and the final body. Each fact is written straight into the reserved list. The list
+  that the scan returns, a row's decode and the listener's copy of the answer are plain allocations, and one that the
+  allocator refuses ends the process. A case refuses the reservations of the facts, of the final body and of the sums,
+  each by its place in the read. That of the sink's bytes is checked by reading the code. The refusals come from a
+  global allocator in `crates/tod/tests/endpoints/facts.rs`, which is unsafe test code: it stands in every process of the
+  test target `endpoints`, hands each call to the system's allocator, and refuses one request of the thread that a case
+  arms. The service's binary holds none of it.
 
 `v` stays 1. The same entry lets the service add a member under `v` 1, and a reader ignores a member it does not know.
 The health document gains no member.

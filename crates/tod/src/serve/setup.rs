@@ -529,6 +529,41 @@ mod tests {
     use super::{compartments, private, restoring, stated, unmade};
     use crate::stores::{self, Scratch};
 
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn the_repair_is_handed_the_admitted_descriptor_s_path() {
+        use super::{HostFns, OpenError, SINK, judge_with};
+        use crate::load;
+
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-repair").expect("a new scratch directory");
+        let (run, opened) = load::open_on_host(case.path()).expect("a built root");
+        let cursor = load::cursor(&*opened.records).expect("the cursor");
+        drop(opened);
+        let data = run.path().join("var/tod/data");
+        let sink = data.join(SINK);
+        let found = fs::metadata(&sink).expect("the sink");
+        let lease = stores::lock(&data).expect("the root's lease");
+        let (uid, clock) = (found.uid(), load::host_clock());
+        let judged = judge_with(&data, uid, &clock, lease, HostFns::system(), |given| {
+            let found = fs::metadata(given).map_err(OpenError::Io)?;
+            let given = format!("{} {} {}", given.display(), found.dev(), found.ino());
+            Err(OpenError::Unrepaired(std::io::Error::other(given)))
+        });
+        let refused = judged.map(drop).expect_err("the repair's own error");
+        let refused = refused.to_string();
+        let text = "the destination file could not be repaired";
+        let opens = format!("sink: {}: {text}: /proc/self/fd/", sink.display());
+        let given = refused.strip_prefix(&opens).unwrap_or(&refused);
+        let (descriptor, file) = given.split_once(' ').unwrap_or_default();
+        assert!(descriptor.parse::<u32>().is_ok(), "{refused}");
+        assert_eq!(file, format!("{} {}", found.dev(), found.ino()));
+        load::removed(&run, cursor.compartment).expect("the root's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
     #[test]
     fn an_unmade_directory_s_read_error_equal_to_its_making_s_error_is_named_once() {
         let binary = std::env::current_exe().expect("the test binary");

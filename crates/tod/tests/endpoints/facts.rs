@@ -1,6 +1,7 @@
 use super::ep_13_reports_complete_lines::{listed, unheld};
 use super::*;
 use std::alloc::{GlobalAlloc, Layout as Block, System};
+use std::cell::Cell;
 use tod_core::ports::destination::Destination;
 use tod_core::records::{
     Cost, DestinationId, EffectKind, Operation, OperationId, PayloadRef, RunId, ScopeId, Serves,
@@ -12,15 +13,46 @@ pub(super) const REPORT: &[u8] = b"a report";
 
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static REFUSES: Cell<Option<Refuses>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum Refuses {
+    Bytes(usize),
+    Next,
+}
+
+pub(super) struct Disarms;
+
+impl Drop for Disarms {
+    fn drop(&mut self) {
+        REFUSES.set(None);
+    }
+}
+
 struct RefusesOne;
+
+impl RefusesOne {
+    fn refuses(block: Block) -> bool {
+        let refuses = match REFUSES.get() {
+            None => false,
+            Some(Refuses::Next) => true,
+            Some(Refuses::Bytes(asked)) => (block.size(), block.align()) == (asked, 1),
+        };
+        if refuses {
+            REFUSES.set(None);
+            REFUSED.store(block.size(), Ordering::SeqCst);
+        }
+        refuses
+    }
+}
 
 // SAFETY: each method forwards its caller's arguments to `System`, or `alloc` returns null, which its contract
 // allows as a refusal.
 unsafe impl GlobalAlloc for RefusesOne {
     unsafe fn alloc(&self, block: Block) -> *mut u8 {
-        let asked = block.size();
-        let refused = REFUSED.compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst);
-        if refused.is_ok() {
+        if Self::refuses(block) {
             return std::ptr::null_mut();
         }
         // SAFETY: the caller upholds `alloc`'s contract for `block`.
@@ -155,7 +187,7 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_the_read()
 }
 
 #[test]
-fn a_refused_reservation_of_the_facts_gives_503_and_the_next_read_serves() {
+fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     const LINES: usize = 101;
     const LONGEST: usize = 143;
     let case = Case::new("ep-13-facts-refused");
@@ -163,12 +195,24 @@ fn a_refused_reservation_of_the_facts_gives_503_and_the_next_read_serves() {
     let read = || served.exchange(&get("/v1/reports"));
     let sink = served.layout.data().join(SINK);
     std::fs::write(sink, "{}\n".repeat(LINES)).expect("the sink, in place");
-    REFUSED.store(LINES * LONGEST + 2, Ordering::SeqCst);
-    let answer = read();
-    assert_eq!(REFUSED.swap(0, Ordering::SeqCst), 0, "one refusal");
-    assert_eq!(answer, support::UNAVAILABLE);
     let expected = listed(&[&b"{}"[..]; LINES], &[NULLS; LINES]);
-    assert_eq!(support::parts(&read()).2, expected, "the next read");
+    let refused = |row: &str, hook: &Hook, refuses: Refuses| {
+        let arms: CommitStop = Box::new(move || REFUSES.set(Some(refuses)));
+        *hook.lock().expect("the hook") = Some(arms);
+        assert_eq!(read(), support::UNAVAILABLE, "{row}");
+        assert_eq!(support::parts(&read()).2, expected, "the read behind {row}");
+        REFUSED.swap(0, Ordering::SeqCst)
+    };
+    let (entered, scanned) = (&served.calls.entered, &served.calls.scanned);
+    let facts = LINES * LONGEST + 2;
+    let list = refused("the facts", entered, Refuses::Bytes(facts));
+    assert_eq!(list, facts);
+    let body = refused("the body", scanned, Refuses::Next);
+    assert_eq!(body, expected.len(), "no fact allocates ahead of the body");
+    let records = &served.opened.as_ref().expect("the stores").records;
+    put(&**records, [entry(10, task(2), 20, "output", 9)]);
+    let sums = refused("the sums by task", scanned, Refuses::Next);
+    assert!(sums != 0 && sums != body, "{sums} bytes ahead of the body");
     served.close();
     case.finish();
 }
@@ -268,9 +312,13 @@ fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_give
     facts.extend([unheld(&absent), fact(&free, 0)]);
     let facts: Vec<&str> = facts.iter().map(String::as_str).collect();
     let expected = listed(&lines(&sink), &facts);
-    let calls = served.calls.count();
-    assert_eq!(support::parts(&read()).2, expected);
-    assert_eq!(served.calls.count(), calls + 5, "four rows and one scan");
+    for (row, settled) in [("ahead of the settled write", false), ("behind it", true)] {
+        served.settled.store(settled, Ordering::SeqCst);
+        let calls = served.calls.count();
+        assert_eq!(support::parts(&read()).2, expected, "{row}");
+        let made = served.calls.count() - calls;
+        assert_eq!(made, 5, "{row}: four rows and one scan");
+    }
     served.calls.fail_scan();
     assert_eq!(read(), support::UNAVAILABLE, "a failed scan");
     served.calls.fail_get(Key::Operation(paid.id));

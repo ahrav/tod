@@ -109,6 +109,17 @@ struct Calls {
     scan: Arc<AtomicBool>,
     refuse_commit: Arc<Mutex<Option<CommitStop>>>,
     key: Arc<Mutex<Option<Key>>>,
+    entered: Hook,
+    scanned: Hook,
+}
+
+type Hook = Arc<Mutex<Option<CommitStop>>>;
+
+fn run(hook: &Hook) {
+    let armed = hook.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(armed) = armed {
+        armed();
+    }
 }
 
 impl Calls {
@@ -180,7 +191,9 @@ impl RecordStore for Counted<dyn RecordStore> {
         if self.calls.scan.swap(false, Ordering::SeqCst) {
             return Err(Calls::planted());
         }
-        self.inner.scan(kind)
+        let rows = self.inner.scan(kind);
+        run(&self.calls.scanned);
+        rows
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
@@ -371,7 +384,9 @@ impl Served {
         let script: Script = Arc::default();
         let (upload, uploads) = mpsc::channel();
         let (given, upload) = (Arc::clone(&script), Mutex::new(upload));
+        let entered = Arc::clone(&calls.entered);
         let handler: Handler = Box::new(move |admission, body| {
+            let _disarms = facts::Disarms;
             let gate = held.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(gate) = gate {
                 gate.recv_timeout(support::DEADLINE)
@@ -389,6 +404,7 @@ impl Served {
                 return answer;
             }
             let mut counted = Body { body, read: 0 };
+            run(&entered);
             let answer = inner(admission, &mut counted);
             let reading = read.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = reading.send((admission.length(), counted.read));
