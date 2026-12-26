@@ -330,7 +330,7 @@ it refused the start and no such start came: go on by the statuses of the acts.
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0. The word compares each main file with its log (`judge_as_found` and `judge_by`,
+Good end: status 0. The word compares each main file with its log (`judge_as_found` and `judge_with`,
 `crates/tod/src/serve/setup.rs`), and a close
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
 run check 1 of step 5, to its good end. Where the word ends at the line of step 5 that names the pending layout steps, the
