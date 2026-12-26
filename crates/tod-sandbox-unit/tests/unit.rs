@@ -238,6 +238,28 @@ fn a_place_and_a_session_stand_below_the_cover_and_an_image_outside_the_hidden_d
 }
 
 #[test]
+fn a_wrapper_program_that_the_units_own_covers_hide_is_refused() {
+    let spelled = |wrapper: &str| {
+        let wrap = words(&[wrapper]);
+        let seen = [Path::new("/home/svc/program")];
+        let spelled = Unit {
+            seen: &seen,
+            ..unit(&wrap)
+        };
+        spelled.words().is_some()
+    };
+    let mut covers = FIXED.to_vec();
+    covers.extend(HOMES);
+    covers.extend(["/srv/tod/agent", "/srv/tod/data", "/home/svc"]);
+    for at in covers {
+        assert!(!spelled(&format!("{at}/wrap")), "{at:?}");
+    }
+    for wrapper in ["/usr/bin/wrap", "/home2/wrap", "/home/svc/program/wrap"] {
+        assert!(spelled(wrapper), "{wrapper:?}");
+    }
+}
+
+#[test]
 fn a_word_or_a_path_outside_utf_8_is_refused() {
     let raw = |text: &[u8]| OsStr::from_bytes(text).to_owned();
     let good = words(&["/usr/bin/unshare", "--pid"]);

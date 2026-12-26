@@ -77,6 +77,7 @@ The fixed covers are `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`; t
 | `--hide` | it stands outside the covered directory, the fixed covers and the homes, and the covered directory stands outside it |
 | `--show` | it is neither at, below nor above the covered directory, the hidden one or a fixed cover, and it is no home itself |
 | Tod's binary, by its resolved path | it stands outside the hidden directory |
+| the wrapper program, by the text of the first wrapper word | it stands outside the covered directory, the hidden one and the fixed covers, and outside the homes where no shown path holds it |
 
 The reasons were read in the source of the manager's release 252 (`src/core/namespace.c`). No unit was started for them.
 
@@ -168,8 +169,9 @@ another.
 - Each path of `--show` is the deployment's word, and one below a home opens what it names.
 - The peer reads each path once, ahead of the start. A link that takes a path's place between that read and the
   manager's mounts is not seen, and neither is a bind mount that shows a covered directory at another path.
-- A path with a link in it, or a hidden directory under a cover, ends the session with no step and no line of its own.
-  So does a wrapper program that stands under one of the unit's own covers and under no shown path.
+- A path with a link in it, a hidden directory under a cover or a wrapper program under one ends the session with no
+  step and no line of its own. A wrapper program that is itself a link into a covered directory is not seen as one, and
+  the unit's command then fails.
 - `ProtectSystem=strict` leaves `/dev`, `/proc` and `/sys` out. A device node that the service's user may write stays
   writable, such as that user's own terminal.
 - In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. The

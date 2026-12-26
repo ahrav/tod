@@ -51,6 +51,11 @@ impl Unit<'_> {
         if image.iter().any(|path| within(path, hidden)) || seen.iter().any(crossed) {
             return None;
         }
+        let shown = seen.iter().any(|path| within(first, path));
+        let at_home = HOMES.iter().any(|at| within(first, at));
+        if masks().any(|at| within(first, at)) || (at_home && !shown) {
+            return None;
+        }
         let binds = [session, image, seen].concat();
         let mounts = [&binds[..], &[cover, place]].concat();
         let twice = binds.contains(&cover) || binds.contains(&place);

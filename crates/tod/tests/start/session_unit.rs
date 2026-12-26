@@ -272,6 +272,13 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
         },
         ..unit(sessions, work, "agent", "/usr")
     };
+    let shown = SessionUnit {
+        resolve: |path| {
+            let shown = path == Path::new("/usr");
+            Ok(if shown { "/data".into() } else { path.into() })
+        },
+        ..unit(sessions, work, "agent", "/usr")
+    };
     for (refused, kind) in [
         (unit(linked, work, "agent", "/usr"), ErrorKind::InvalidInput),
         (
@@ -287,6 +294,7 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
             ErrorKind::InvalidInput,
         ),
         (hidden, ErrorKind::InvalidInput),
+        (shown, ErrorKind::InvalidInput),
         (
             unit(sessions, work, "agent", &at("absent")),
             ErrorKind::NotFound,
