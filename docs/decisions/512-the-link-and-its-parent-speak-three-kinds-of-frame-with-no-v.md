@@ -22,8 +22,9 @@ A frame is one kind byte and four length bytes, least significant first, ahead o
 | 4 | `refusal` |
 | 5 | `cancelled` |
 
-`BODY_MAX` is `tod_core::run::MAX_FRAME_BODY_LEN - 4`: the four bytes are the tag byte and the three length bytes
-of a `ModelCall` or a `Model` on the runner's wire. `DOCUMENT_MAX` is 65,536.
+`BODY_MAX` is `tod_core::run::MAX_FRAME_BODY_LEN - 4`: the four bytes are the tag byte of a `ModelCall` or a `Model` on
+the runner's wire and the three length bytes that a body of this length takes there. A shorter body can take fewer.
+`DOCUMENT_MAX` is 65,536.
 
 **The reader** takes the kinds of its direction alone. It judges the stated length against the kind's bound ahead of any
 buffer, so a header whose length is out of its bound is refused with no body byte read. It refuses an unknown kind, a

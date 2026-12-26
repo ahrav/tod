@@ -82,7 +82,7 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
-pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -326,7 +326,10 @@ mod tests {
         ] {
             assert_eq!(line(words.clone()), Err(LINK_USAGE), "{words:?}");
         }
-        assert!(LINK_USAGE.starts_with("usage: tod link <session directory> "));
+        assert_eq!(
+            LINK_USAGE,
+            "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]..."
+        );
     }
 
     #[test]

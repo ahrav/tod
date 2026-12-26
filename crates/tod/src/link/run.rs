@@ -47,7 +47,7 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     let lines = program.stdout.take().expect("a piped output");
     let session = Arc::new(Session {
         output: Mutex::new(File::from(output)),
-        program: Mutex::new(program),
+        program: Mutex::new(Some(program)),
         place: link.place,
     });
     let (serving, reading) = (Arc::clone(&session), Arc::clone(&session));
@@ -67,6 +67,8 @@ fn started(link: &Link, port: u16) -> io::Result<Child> {
     let port = port.to_string();
     let ported = |text: &String| text.replace("{port}", &port);
     let pairs = link.pairs.iter();
+    // With the default action an exited program keeps its process id until `wait`, so `kill` reaches it alone.
+    tod_host_os::sigchld::restore_default()?;
     Command::new(&link.program)
         .args(link.words.iter().map(ported))
         .env_clear()
@@ -81,7 +83,7 @@ fn started(link: &Link, port: u16) -> io::Result<Child> {
 /// `output` bypasses Rust's stdout buffer.
 struct Session {
     output: Mutex<File>,
-    program: Mutex<Child>,
+    program: Mutex<Option<Child>>,
     place: PathBuf,
 }
 
@@ -90,17 +92,16 @@ impl Session {
         // The guard lives until `process::exit`, so the end frame is the last frame.
         let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         drop(input);
-        let mut program = self.program.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.program.lock().unwrap_or_else(PoisonError::into_inner);
         // If `kill` fails and the child keeps running, `wait` would block until the child exits.
-        let refused = program.kill().is_err() && matches!(program.try_wait(), Ok(None));
-        let end = if refused {
-            TurnEnd::Failed
-        } else {
+        let ended = held
+            .take_if(|program| program.kill().is_ok() || !matches!(program.try_wait(), Ok(None)));
+        // `end_from_outside` takes this lock while `wait` or `write_end` can block.
+        drop(held);
+        let end = ended.map_or(TurnEnd::Failed, |mut program| {
             let _ = program.wait();
             end
-        };
-        // `end_from_outside` takes this lock while `write_end` can block on a full pipe.
-        drop(program);
+        });
         let document = match end {
             TurnEnd::Failed => None,
             _ => result(&self.place),
@@ -112,8 +113,8 @@ impl Session {
     /// If `end_from_outside` acquires `self.program` first, it holds the lock until `process::exit`, preventing
     /// `end_by_turn` from reaching `write_end`.
     fn end_from_outside(&self) -> ! {
-        let mut program = self.program.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = program.kill();
+        let mut held = self.program.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = held.as_mut().map(Child::kill);
         process::exit(Exit::Failed as i32)
     }
 }

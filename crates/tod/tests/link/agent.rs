@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,16 @@ const LINE: &str = "exec \"$0\" \"$@\" 9>&1 1>&2";
 const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
 pub const HANG: Duration = Duration::from_secs(600);
 pub const GATE: &str = "gate";
+pub const TRACED: &str = "traced";
+pub const ENDED: &str = "ended";
+pub const ZOMBIE: &str = "zombie";
+const BEHIND: &str = "behind";
+const TRACER: &str = "tracer";
+
+unsafe extern "C" {
+    fn prctl(option: i32, ...) -> i32;
+    fn ptrace(request: i32, ...) -> isize;
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Act {
@@ -28,6 +38,7 @@ pub enum Act {
     Say(String),
     Hang,
     Wait,
+    Traced,
     End(String),
     Last(String),
 }
@@ -35,6 +46,10 @@ pub enum Act {
 struct Fifo(File);
 
 impl Fifo {
+    fn new(path: &str) -> Self {
+        Self(File::options().write(true).open(path).expect("the FIFO"))
+    }
+
     fn mark(&mut self) {
         self.0.write_all(b"x").expect("the FIFO takes a byte");
     }
@@ -77,14 +92,20 @@ pub fn words(case: &str, fifo: &Path, acts: &[Act]) -> Vec<OsString> {
 }
 
 pub fn play() {
-    if std::env::var_os(ROLE).is_none() {
+    let Some(role) = std::env::var_os(ROLE) else {
         return;
-    }
+    };
     let args: Vec<String> = std::env::args().collect();
-    let [.., fifo, acts, _] = &args[..] else {
+    match (role.to_str(), &args[..]) {
+        (Some(BEHIND), [.., pid, line]) => behind(pid, line),
+        (Some(TRACER), [.., pid, fifo]) => trace(pid, fifo),
+        _ => {}
+    }
+    let [.., fifo_path, acts, _] = &args[..] else {
         panic!("the script's words: {args:?}");
     };
-    let mut fifo = Fifo(File::options().write(true).open(fifo).expect("the FIFO"));
+    let mut fifo = Fifo::new(fifo_path);
+    let fifo_path = fifo_path.clone();
     let descriptors = descriptors();
     let acts: Vec<Act> = serde_json::from_str(acts).expect("the script decodes");
     let mut front = Front {
@@ -109,6 +130,7 @@ pub fn play() {
     let report = serde_json::to_vec(&report).expect("the report encodes");
     fs::write(REPORT, report).expect("the report");
     let mut held = Vec::new();
+    let mut helpers = Vec::new();
     for act in acts {
         match act {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
@@ -131,24 +153,77 @@ pub fn play() {
             Act::Say(line) => front.say(&line),
             Act::Hang => std::thread::sleep(HANG),
             Act::Wait => {
-                std::thread::spawn(|| {
-                    std::thread::sleep(HANG);
-                    std::process::exit(1);
-                });
+                bounded();
                 drop(File::open(GATE).expect("the gate opens"));
+            }
+            Act::Traced => {
+                const SET_PTRACER: i32 = 0x5961_6d61;
+                // SAFETY: `SET_PTRACER` takes an integer argument; `usize::MAX` selects Yama's `PR_SET_PTRACER_ANY`.
+                unsafe { prctl(SET_PTRACER, usize::MAX) };
+                helpers.push(helper(TRACER, &fifo_path));
             }
             Act::End(reason) => front.result(&asked, json!({"stopReason": reason})),
             Act::Last(reason) => {
-                let line = response(&asked, json!({"stopReason": reason}));
-                let script = "read -r _; printf '%s\\n' \"$0\" >&9";
-                let mut behind = Command::new("/bin/sh");
-                behind.args(["-c", script, &line]).stdin(Stdio::piped());
-                let _behind = behind.spawn().expect("the last line's writer");
+                let _behind = helper(BEHIND, &response(&asked, json!({"stopReason": reason})));
                 std::process::exit(0);
             }
         }
     }
     let _ = io::copy(&mut front.input, &mut io::sink());
+    std::process::exit(0);
+}
+
+fn bounded() {
+    std::thread::spawn(|| {
+        std::thread::sleep(HANG);
+        std::process::exit(1);
+    });
+}
+
+fn helper(role: &str, word: &str) -> std::process::Child {
+    let case = std::env::args().nth(1).expect("the role's case");
+    let mut helper = Command::new(std::env::current_exe().expect("the test binary's path"));
+    helper.arg(case).args(FLAGS);
+    helper.args([&std::process::id().to_string(), word]);
+    helper.env(ROLE, role).spawn().expect("the helper starts")
+}
+
+fn behind(pid: &str, line: &str) -> ! {
+    bounded();
+    let ended = loop {
+        if let Some(ended) = ended(pid) {
+            break ended;
+        }
+        std::thread::yield_now();
+    };
+    fs::write(ENDED, ended).expect("the program's last state");
+    let output = File::options().write(true).open("/proc/self/fd/9");
+    let mut output = output.expect("the protocol's stream");
+    let line = format!("{line}\n");
+    output.write_all(line.as_bytes()).expect("the last line");
+    std::process::exit(0);
+}
+
+fn ended(pid: &str) -> Option<&'static str> {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return Some("gone");
+    };
+    let zombie = status.lines().any(|line| line.starts_with("State:\tZ"));
+    let alone = status.lines().any(|line| line == "Threads:\t1");
+    (zombie && alone).then_some(ZOMBIE)
+}
+
+fn trace(pid: &str, fifo: &str) -> ! {
+    const SEIZE: i32 = 0x4206;
+    bounded();
+    let mut fifo = Fifo::new(fifo);
+    let pid: i32 = pid.parse().expect("a process id");
+    // SAFETY: `PTRACE_SEIZE` takes a process id and two pointers, and Linux accepts null for both.
+    let seized = unsafe { ptrace(SEIZE, pid, 0_usize, 0_usize) };
+    assert_eq!(seized, 0, "{}", io::Error::last_os_error());
+    fifo.mark();
+    drop(fifo);
+    drop(File::open(TRACED).expect("the tracer's gate opens"));
     std::process::exit(0);
 }
 
@@ -211,7 +286,7 @@ fn answered(mut stream: TcpStream) -> String {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).expect("the answer");
     let (head, body) = answer.split_once("\r\n\r\n").expect("an answer's head");
-    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     body.to_owned()
 }
 
