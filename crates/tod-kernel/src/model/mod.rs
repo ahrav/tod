@@ -20,6 +20,8 @@ use crate::{ATTEMPTS, DenialKind, Kernel, KernelError, commit_error};
 
 mod provider;
 
+pub(crate) use provider::Kept;
+
 const NOTHING: Cost = Cost::from_billionths(0);
 
 /// `provider_call` checks `answer.output` against `MAX_ANSWER_LEN` before settlement.

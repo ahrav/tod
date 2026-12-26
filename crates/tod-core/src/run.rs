@@ -78,7 +78,7 @@ pub enum RunRequest {
     AskPerson(Question),
     /// The bytes the peer appends to its conversation. The host builds the full prompt from the run's earlier
     /// context, its policy and these bytes, and returns the model output's bytes in `RunReply::Model`.
-    ModelCall(Vec<u8>),
+    ModelCall(#[serde(with = "body_form")] Vec<u8>),
     /// The host replies with `RunReply::JobLog`: the tool result of at most `max` stored bytes of the log of `job`
     /// from offset `from`, with `max` cut to `MAX_RESULT_STORED_LEN`. `from` and `max` count stored bytes.
     /// Where `max` is 0 the host replies with `RunReply::Presence`, the job's probe.
@@ -93,7 +93,7 @@ pub enum RunRequest {
     RowKeys { after: Option<Key> },
     /// The payload contains the body of one provider request. The host returns the provider's answer in
     /// `RunReply::Model`.
-    ProviderCall(Vec<u8>),
+    ProviderCall(#[serde(with = "body_form")] Vec<u8>),
 }
 
 /// The relay pairs a reply's kind with its request; the port carries any reply for any request.
@@ -107,12 +107,13 @@ pub enum RunReply {
     /// The operation's stored state may be `Unknown`.
     Effect(OperationId, OperationState),
     Correlation(CorrelationId),
-    Model(Vec<u8>),
+    Model(#[serde(with = "body_form")] Vec<u8>),
     /// `bytes` contains the output of `render_tool_result` for this read, so it always holds the tool result's
     /// header and footer, and one stored byte renders to up to four bytes. `next` is the stored offset where the
     /// following read starts. A run detects new output when `next` exceeds the read's `from`. A running job can
     /// append output after a read returns `next == from`.
     JobLog {
+        #[serde(with = "body_form")]
         bytes: Vec<u8>,
         next: u64,
     },
@@ -193,6 +194,22 @@ fn kind_of(code: u8) -> Option<RecordKind> {
     RecordKind::ALL.into_iter().find(|kind| kind.code() == code)
 }
 
+/// On decode, `body_form` copies the borrowed slice once into the result. `postcard` preserves the `Vec<u8>` wire
+/// format: a varint length followed by the body bytes.
+mod body_form {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(body)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        <&[u8]>::deserialize(deserializer).map(<[u8]>::to_vec)
+    }
+}
+
 /// The wire format pairs the record's kind code with its stored body. Deserialization rejects unknown kind
 /// codes and bodies that `records::decode` rejects. Serialization fails if `records::encode` fails.
 mod record_form {
@@ -200,22 +217,25 @@ mod record_form {
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::kind_of;
+    use super::{body_form, kind_of};
     use crate::ports::record_store::Record;
     use crate::records;
+
+    #[derive(Serialize, Deserialize)]
+    struct Stored(u8, #[serde(with = "body_form")] Vec<u8>);
 
     pub(super) fn serialize<S: Serializer>(
         record: &Record,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let body = records::encode(record).map_err(S::Error::custom)?;
-        (record.kind().code(), body).serialize(serializer)
+        Stored(record.kind().code(), body).serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Record, D::Error> {
-        let (code, body) = <(u8, Vec<u8>)>::deserialize(deserializer)?;
+        let Stored(code, body) = Stored::deserialize(deserializer)?;
         let kind = kind_of(code).ok_or_else(|| D::Error::custom("no record kind has this code"))?;
         records::decode(kind, &body).map_err(D::Error::custom)
     }
@@ -607,6 +627,80 @@ mod tests {
         };
         pinned(&log, &[7, 2, b'a', b'b', 0xAC, 0x02]);
         pinned(&RunReply::Refused(RunRefusal::Invalid), &[8, 6]);
+    }
+
+    /// These cases cover both sides of each varint width transition below the frame limit. The largest body leaves
+    /// four bytes for the tag and length prefix.
+    const BODY_LENGTHS: [(usize, &[u8]); 7] = [
+        (0, &[0x00]),
+        (1, &[0x01]),
+        (127, &[0x7F]),
+        (128, &[0x80, 0x01]),
+        (16_383, &[0xFF, 0x7F]),
+        (16_384, &[0x80, 0x80, 0x01]),
+        (MAX_FRAME_BODY_LEN - 4, &[0x81, 0x80, 0x40]),
+    ];
+
+    #[test]
+    fn a_body_crosses_as_its_length_and_its_bytes() {
+        for (len, varint) in BODY_LENGTHS {
+            let body: Vec<u8> = (0..=250).cycle().take(len).collect();
+            let wire = |tag: u8| [&[tag], varint, &body[..]].concat();
+            pinned(&RunRequest::ModelCall(body.clone()), &wire(7));
+            pinned(&RunRequest::ProviderCall(body.clone()), &wire(10));
+            pinned(&RunReply::Model(body.clone()), &wire(6));
+            let log = RunReply::JobLog {
+                bytes: body.clone(),
+                next: 300,
+            };
+            pinned(&log, &[&wire(7)[..], &[0xAC, 0x02]].concat());
+            for tag in [7, 10] {
+                let cut = wire(tag);
+                assert_eq!(
+                    postcard::from_bytes::<RunRequest>(&cut[..cut.len() - 1]),
+                    Err(postcard::Error::DeserializeUnexpectedEnd),
+                    "request {tag} of {len} bytes without its last byte"
+                );
+            }
+        }
+    }
+
+    struct Writes(Vec<usize>);
+
+    impl Flavor for Writes {
+        type Output = Vec<usize>;
+
+        fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+            self.try_extend(&[byte])
+        }
+
+        fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+            self.0.push(bytes.len());
+            Ok(())
+        }
+
+        fn finalize(self) -> postcard::Result<Vec<usize>> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_body_past_the_frame_bound_is_refused_as_one_write() {
+        let over = MAX_FRAME_BODY_LEN - 3;
+        for request in [RunRequest::ModelCall, RunRequest::ProviderCall] {
+            let request = request(vec![0; over]);
+            let writes = postcard::serialize_with_flavor(&request, Writes(vec![]));
+            assert_eq!(
+                writes.expect("the request encodes").last(),
+                Some(&over),
+                "the encoder hands the whole body to one write"
+            );
+            assert_eq!(
+                postcard::serialize_with_flavor(&request, FrameRoom(MAX_FRAME_BODY_LEN)),
+                Err(postcard::Error::SerializeBufferFull)
+            );
+        }
+        assert!(!RunReply::Model(vec![0; over]).fits_one_frame());
     }
 
     /// The bytes of a `RunReply::Record`: the variant's number 1, then the pair of `code` and `body`.

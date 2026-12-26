@@ -20,7 +20,7 @@ use tod_core::verbs::{
 };
 
 use super::{EndCause, RequestKind, Turn};
-use crate::model::MAX_ANSWER_LEN;
+use crate::model::{Kept, MAX_ANSWER_LEN};
 use crate::{Kernel, KernelError};
 
 pub(super) struct Answer {
@@ -58,6 +58,7 @@ pub(super) struct Rule {
     index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
     budgeted: bool,
+    kept: Kept,
 }
 
 /// A wait of the run's set. `settled` turns true once a load found it settled or stored with another task, so
@@ -84,6 +85,7 @@ impl Rule {
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
             budgeted: false,
+            kept: Kept::new(),
         }
     }
 
@@ -361,14 +363,18 @@ fn provider(
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let mut class = None;
+    let mut kept = std::mem::replace(&mut rule.kept, Kept::new());
     let outcome = rule.call(kernel, lease.task, *wait_budget, |run, limit| {
-        let (classed, charge) = kernel.charged_provider_call(lease, run, policy, body, limit);
+        let (classed, charge) =
+            kernel.charged_provider_call(lease, run, policy, body, limit, &mut kept);
         let outcome = classed.map(|(outcome, fault)| {
             class = fault;
             outcome
         });
         (outcome, charge)
-    })?;
+    });
+    rule.kept = kept;
+    let outcome = outcome?;
     let Some(class) = class else {
         return handed(outcome, then);
     };
