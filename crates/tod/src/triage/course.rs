@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_state_short_of_confirmed_ends_the_run_wherever_the_course_reads_one() {
-        let id = row("report", task_id(7), OperationState::Confirmed).id;
+        let id = row(&verdict(), task_id(7), OperationState::Confirmed).id;
         for state in [
             OperationState::Intended,
             OperationState::Dispatched,
