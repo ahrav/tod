@@ -295,6 +295,36 @@ fn units_and_room_do_not_wrap_at_the_greatest_count() {
 }
 
 #[test]
+fn an_overflow_in_either_addition_is_invalid_and_takes_no_room() {
+    let client = Scripted::new();
+    let values = Values {
+        framing: u64::MAX - LEN as u64 - u64::from(LIMIT),
+        budget: u64::MAX,
+        window_ms: NonZeroU64::new(WINDOW).expect("a window"),
+        ..values(&["region-a"])
+    };
+    let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(5)));
+    let adapter = ModelCli::new(values, Box::new(client.clone()), clock);
+    let above = "the call is above a region's whole budget".to_owned();
+    let above = (ModelFault::Invalid, above);
+    let no_output = ModelRequest {
+        prompt: &[b'p'; LEN + 17],
+        breakpoints: &[],
+        model: &model(),
+        instructions: &InstructionVersion::new("instructions-1").expect("a valid label"),
+        max_output: 0,
+    };
+    let first = adapter.call(id(1), &no_output).map(drop);
+    assert_eq!(refused(first), above, "the length and the framing");
+    let second = sized(&adapter, 2, LEN + 1);
+    assert_eq!(refused(second), above, "their sum and the output limit");
+    assert_eq!(client.sent(), []);
+    assert_eq!(forwarded(&adapter, 3), Ok(()), "the whole budget is free");
+    assert_eq!(refused(forwarded(&adapter, 4)), full());
+    assert_eq!(client.sent().len(), 1);
+}
+
+#[test]
 fn a_call_whose_second_pass_fails_keeps_its_quotes_units_until_the_window_has_passed() {
     let textless = ANSWER.replace(r#", "text": "ok""#, "");
     assert_ne!(textless, ANSWER);

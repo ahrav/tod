@@ -175,6 +175,30 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
 }
 
 #[test]
+fn a_nul_at_either_end_of_a_model_is_invalid_and_takes_no_room() {
+    let home = Home::new("nul");
+    let (client, _) = home.client("/bin/cat answer", LONG);
+    let units = NEEDED.len() as u64 + FRAMING + u64::from(LIMIT);
+    let (adapter, _) = limited(&["region-a"], units, Box::new(client));
+    let reference = "the model reference is outside its form".to_owned();
+    for (draw, model) in [(1, "\0model-1"), (2, "model-1\0"), (3, "\0")] {
+        let named = ModelVersion::new(model).expect("a valid label");
+        let request = ProviderRequest {
+            body: NEEDED.as_bytes(),
+            model: &named,
+            max_output: LIMIT,
+        };
+        let outcome = adapter.forward(id(draw), &request).map(drop);
+        let invalid = (ModelFault::Invalid, reference.clone());
+        assert_eq!(refused(outcome), invalid, "{model:?}");
+    }
+    assert_eq!(home.starts(), 0);
+    let whole = forward(&adapter, 4, NEEDED.as_bytes()).map(drop);
+    assert_eq!(whole, Ok(()), "the refused calls took no room");
+    assert_eq!(home.starts(), 1);
+}
+
+#[test]
 fn a_direct_attempt_outside_a_form_or_with_a_relative_home_starts_nothing() {
     let home = Home::new("direct");
     let (client, _) = home.client("/bin/cat answer", LONG);
@@ -238,6 +262,80 @@ fn a_deadline_beyond_the_clock_range_ends_at_its_last_reading() {
         ..client
     };
     assert_eq!(fault(client), ModelFault::Unknown);
+}
+
+#[test]
+fn a_limit_past_the_clocks_range_leaves_a_child_until_it_ends() {
+    use std::io::Write;
+    use std::sync::Mutex;
+    struct Freeing(Mutex<(u32, fs::File)>);
+    impl Clock for Freeing {
+        fn now(&self) -> Timestamp {
+            let mut state = self.0.lock().unwrap();
+            state.0 += 1;
+            if state.0 == 2 {
+                state.1.write_all(b"\n").expect("the hold takes a line");
+            }
+            Timestamp::from_millis(2)
+        }
+    }
+    let home = Home::new("far");
+    let (client, _) = home.client("read -r line < hold\n/bin/cat answer", LONG);
+    let client = ChildClient {
+        deadline_ms: u64::MAX - 1,
+        clock: Arc::new(Freeing(Mutex::new((0, home.hold())))),
+        ..client
+    };
+    let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
+    assert_eq!(exchange.ending, Ending::Exited(0));
+    assert_eq!(exchange.output, ANSWER.as_bytes());
+}
+
+#[test]
+fn a_deadline_counts_from_the_reading_ahead_of_the_start() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Jumping(AtomicUsize);
+    impl Clock for Jumping {
+        fn now(&self) -> Timestamp {
+            let read = self.0.fetch_add(1, Ordering::Relaxed);
+            assert!(read <= 1, "the attempt went on at its deadline");
+            Timestamp::from_millis(if read == 0 { 1_000 } else { 1_050 })
+        }
+    }
+    let home = Home::new("counted");
+    let _hold = home.hold();
+    let (client, _) = home.client("read -r line < hold", 50);
+    let client = ChildClient {
+        clock: Arc::new(Jumping(AtomicUsize::new(0))),
+        ..client
+    };
+    assert_eq!(fault(client), ModelFault::Unknown);
+}
+
+#[test]
+fn a_file_put_in_place_at_the_first_reading_is_started() {
+    use std::sync::Mutex;
+    struct Placing(Mutex<Option<[PathBuf; 2]>>);
+    impl Clock for Placing {
+        fn now(&self) -> Timestamp {
+            if let Some([aside, place]) = self.0.lock().unwrap().take() {
+                fs::rename(aside, place).expect("the client's file moves into its place");
+            }
+            Timestamp::from_millis(1)
+        }
+    }
+    let home = Home::new("ahead");
+    let (client, _) = home.client("/bin/cat answer", LONG);
+    let aside = home.0.join("aside");
+    fs::rename(&client.path, &aside).expect("the client's file moves aside");
+    let places = [aside, client.path.clone()];
+    let client = ChildClient {
+        clock: Arc::new(Placing(Mutex::new(Some(places)))),
+        ..client
+    };
+    let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
+    assert_eq!(exchange.ending, Ending::Exited(0));
+    assert_eq!(home.starts(), 1);
 }
 
 struct Broken(Arc<Stepped>);
