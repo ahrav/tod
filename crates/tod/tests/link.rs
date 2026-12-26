@@ -4,6 +4,8 @@
 mod agent;
 #[path = "service/support.rs"]
 mod support;
+#[path = "link/terminal_order.rs"]
+mod terminal_order;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -26,12 +28,24 @@ use tod::link::{
 const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
 const CANARY: &str = "TOD_LINK_CANARY";
 const DOCUMENT: &str = r#"{"act":"quiet"}"#;
+const RESULT_FLAGS_KNOWN: bool = cfg!(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+));
 const PROMPT: &str = "Read the bundle and say what failed.";
 const REFUSED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The request is refused."}}"#;
 const TOO_LARGE: &str = r#"{"type":"error","error":{"type":"request_too_large","message":"The request is too large."}}"#;
 const OUTSIDE: &str = "tod link: no session runs outside a test";
 
 const _: () = assert!(agent::HANG.as_secs() >= 8 * DEADLINE.as_secs());
+
+fn expected_end(end: TurnEnd, document: &str) -> LinkFrame {
+    let document = if RESULT_FLAGS_KNOWN { document } else { "" };
+    LinkFrame::End(end, document.into())
+}
 
 fn started<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (sender, receiver) = mpsc::channel();
@@ -176,20 +190,79 @@ fn a_body_at_the_bound_is_framed_and_one_byte_more_reads_413_on_its_head_alone()
     });
 }
 
-#[test]
-fn a_client_that_left_loses_its_answer_and_the_next_two_each_read_their_own() {
-    within(|| {
+fn queued_second(disconnect_first: bool) {
+    within(move || {
         let mut listening = Listening::new();
         let address = ("127.0.0.1", listening.port);
-        let mut left = TcpStream::connect(address).expect("a connection");
-        let request = [post(5).as_bytes(), b"first"].concat();
-        left.write_all(&request).expect("the request");
+        let mut first = TcpStream::connect(address).expect("the first connection");
+        let peer = first.local_addr().expect("the first client's address");
+        let mut second = TcpStream::connect(address).expect("the second connection");
+        // The second POST is complete before the listener can frame the first.
+        second
+            .write_all(&[post(6).as_bytes(), b"second"].concat())
+            .expect("the second POST");
+        first
+            .write_all(&[post(5).as_bytes(), b"first"].concat())
+            .expect("the first POST");
         listening.call(b"first");
-        drop(left);
+        let first = (!disconnect_first).then_some(first);
+
+        let endpoint = |port| format!("{:08X}:{port:04X}", u32::from_ne_bytes([127, 0, 0, 1]));
+        let local = endpoint(listening.port);
+        let remote = endpoint(peer.port());
+        loop {
+            let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+            let mut queue = None;
+            let mut state = None;
+            for row in table.lines().skip(1) {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                match fields.as_slice() {
+                    [_, addr, _, "0A", queues, ..] if *addr == local => {
+                        queue = queues.split_once(':').map(|(_, rx)| rx);
+                    }
+                    [_, addr, peer, found, ..] if *addr == remote && *peer == local => {
+                        state = Some(*found);
+                    }
+                    _ => (),
+                }
+            }
+            // For a Linux LISTEN socket, rx_queue counts connections waiting for accept.
+            assert_eq!(queue, Some("00000001"), "queued POST");
+            // In FIN_WAIT1 or CLOSING the client's FIN still awaits acknowledgment.
+            if disconnect_first && matches!(state, Some("04" | "0B")) {
+                thread::yield_now();
+                continue;
+            }
+            if disconnect_first {
+                assert!(
+                    matches!(state, Some("05" | "06") | None),
+                    "the client's FIN is acknowledged or the socket is gone: {state:?}"
+                );
+            } else {
+                assert_eq!(state, Some("01"));
+            }
+            break;
+        }
+
         write_answer(&mut listening.answers, b"one").expect("the answer frame");
-        listening.served(b"second", b"two");
+        if let Some(first) = first {
+            assert_answer(&first, "200 OK", b"one");
+        }
+        listening.call(b"second");
+        write_answer(&mut listening.answers, b"two").expect("the second answer frame");
+        assert_answer(&second, "200 OK", b"two");
         listening.served(b"third", b"three");
     });
+}
+
+#[test]
+fn a_second_post_stays_queued_while_the_first_client_waits_for_its_answer() {
+    queued_second(false);
+}
+
+#[test]
+fn a_client_that_left_loses_its_answer_and_the_next_two_each_read_their_own() {
+    queued_second(true);
 }
 
 #[test]
@@ -470,7 +543,7 @@ fn the_link_runs_one_prompt_with_a_program_that_holds_its_pairs_and_pipes_alone(
         }
         write_answer(&mut linked.input, answer.as_bytes()).expect("the answer frame");
     }
-    let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
+    let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
     assert_eq!(linked.frame(), end);
     closed(&linked.frames);
     Linked::gone(fifo);
@@ -518,7 +591,10 @@ fn the_result_file_is_a_regular_file_inside_its_bound() {
         let (place, file) = row("bound");
         let document = vec![b'd'; DOCUMENT_MAX];
         fs::write(file, &document).expect("a file at the bound");
-        assert!(result(&place) == Some(document), "the bound");
+        assert!(
+            result(&place) == RESULT_FLAGS_KNOWN.then_some(document),
+            "the bound"
+        );
         let (place, file) = row("over");
         fs::write(file, vec![b'd'; DOCUMENT_MAX + 1]).expect("a file past the bound");
         assert_eq!(result(&place), None, "one byte over");
@@ -574,7 +650,7 @@ fn each_stop_reason_hands_the_document_or_none_where_no_file_stands() {
         }
         let linked = Linked::new("link-reason", &acts);
         let fifo = guarded("the program's start", &linked.fifo);
-        let end = LinkFrame::End(end, document.into());
+        let end = expected_end(end, document);
         assert_eq!(linked.frame(), end, "{reason}");
         closed(&linked.frames);
         Linked::gone(fifo);
@@ -637,7 +713,7 @@ fn a_stop_reason_ends_the_session_while_a_connection_is_held_open() {
             fifo = marked(fifo);
         }
         released(&linked.case);
-        let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
+        let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
         assert_eq!(linked.frame(), end, "{name}");
         closed(&linked.frames);
         Linked::gone(fifo);
@@ -717,32 +793,77 @@ fn rest(mut output: PipeReader) -> usize {
     guarded("the output's rest", &rest).expect("the output reads")
 }
 
-#[test]
-fn the_inputs_end_ends_the_link_while_its_end_frame_waits_on_a_full_output() {
+fn one_page(output: &PipeReader) -> usize {
     unsafe extern "C" {
         fn fcntl(descriptor: i32, command: i32, ...) -> i32;
     }
     const SET_PIPE_SIZE: i32 = 1031;
-    let case = Case::new("link-outside-end");
-    let acts = [
-        Act::Wait,
-        Act::Result("d".repeat(DOCUMENT_MAX)),
-        Act::End("end_turn".to_owned()),
-    ];
-    let launched = launched(&case, session(&case, &acts));
-    let fifo = guarded("the program's start", &launched.fifo);
-    // SAFETY: `F_SETPIPE_SZ` takes an integer, and `launched.output` keeps the descriptor open for the call.
-    let size = unsafe { fcntl(launched.output.as_raw_fd(), SET_PIPE_SIZE, 4096) };
-    let size = usize::try_from(size).expect("the pipe takes a size");
-    assert!(size <= DOCUMENT_MAX, "the output holds the whole document");
-    released(&case);
-    let (kind, length, output) = begun(launched.output);
-    assert_eq!((kind, length), (2, DOCUMENT_MAX + 1));
-    drop(launched.input);
-    Linked::gone(fifo);
-    assert_eq!(launched.child.ended().status.code(), Some(1));
-    assert!(rest(output) < length, "the output held the whole frame");
-    case.finish();
+    // SAFETY: `F_SETPIPE_SZ` takes an integer, and `output` keeps the descriptor open for the call.
+    let size = unsafe { fcntl(output.as_raw_fd(), SET_PIPE_SIZE, 4096) };
+    usize::try_from(size).expect("the pipe takes a size")
+}
+
+fn wait_for_queued_bytes(output: &PipeReader, needed: usize) {
+    unsafe extern "C" {
+        safe fn tee(input: i32, output: i32, len: usize, flags: u32) -> isize;
+    }
+    let deadline = std::time::Instant::now() + DEADLINE;
+    loop {
+        let (_reader, writer) = io::pipe().expect("an empty observation pipe");
+        // Linux `tee` leaves the source bytes queued, so the final byte stays blocked when the pipe is full.
+        let count = tee(output.as_raw_fd(), writer.as_raw_fd(), needed, 0);
+        let count = usize::try_from(count).expect("the prefilled pipe can be observed");
+        if count == needed {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {count}/{needed} bytes queued"
+        );
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn the_inputs_end_ends_the_link_while_its_end_frame_waits_on_a_full_output() {
+    for long_document in [false, true] {
+        let case = Case::new("link-outside-end");
+        let mut acts = vec![Act::Wait];
+        if long_document {
+            acts.push(Act::Result("d".repeat(DOCUMENT_MAX)));
+        }
+        acts.push(Act::End("end_turn".to_owned()));
+        let launched = launched(&case, session(&case, &acts));
+        let fifo = guarded("the program's start", &launched.fifo);
+        let size = one_page(&launched.output);
+        let length = if long_document && RESULT_FLAGS_KNOWN {
+            DOCUMENT_MAX + 1
+        } else {
+            1
+        };
+        // The header fits, while the complete frame needs at least one byte more than the remaining space.
+        let padding = size.saturating_sub(5 + length - 1).max(1);
+        let path = format!("/proc/self/fd/{}", launched.output.as_raw_fd());
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .write_all(&vec![0; padding])
+            .unwrap();
+        released(&case);
+        let mut output = launched.output;
+        wait_for_queued_bytes(&output, padding + 5);
+        drop(launched.input);
+        Linked::gone(fifo);
+        assert_eq!(launched.child.ended().status.code(), Some(1));
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        let frame = &bytes[padding..];
+        assert_eq!(frame[0], 2);
+        assert_eq!(&frame[1..5], &u32::try_from(length).unwrap().to_le_bytes());
+        assert!(frame.len() < 5 + length, "the output held the whole frame");
+        case.finish();
+    }
 }
 
 #[test]
@@ -867,7 +988,7 @@ fn a_refused_kill_keeps_an_ended_programs_reason_and_holds_no_end_from_outside()
     ];
     let linked = unkilled("link-unkilled-ended", &acts);
     let fifo = guarded("the program's start", &linked.fifo);
-    let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
+    let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
     assert_eq!(linked.frame(), end);
     closed(&linked.frames);
     Linked::gone(fifo);
@@ -960,7 +1081,7 @@ fn a_stop_reason_hands_the_document_where_the_link_inherits_an_ignored_sigchld()
         ignore_sigchld(&mut link);
         let linked = Linked::of(case, link);
         let fifo = guarded("the program's start", &linked.fifo);
-        let end = LinkFrame::End(TurnEnd::EndTurn, DOCUMENT.into());
+        let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
         assert_eq!(linked.frame(), end, "{name}");
         closed(&linked.frames);
         Linked::gone(fifo);

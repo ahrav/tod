@@ -8,8 +8,9 @@ the whole decision. The read is built here; the check is built with `tod peer`, 
 **The read, inside.** Behind the prompt's response the link kills the program and waits for it. It then reads the file
 with `tod::link::run::result` where the end that it is to write is a stop reason. It reads because it has the
 program's authority, and the parent opens no path under the working place. Behind a failed turn it reads nothing. Where
-the kill returns an error and the program's status still reads as running, the end is failed whatever the program
-answered: the link neither waits nor reads. The decision on the peer and the program states that end.
+the kill fails, only a status check that returns the child's exit status permits the stop reason to stand. A failed
+status check or wait makes the turn failed and the link reads no document. The decision on the peer and the program
+states that end.
 
 - The file is opened read-only with the package's no-follow and no-block open flags, `SINK_FLAGS` of the service's
   set-up module, which this change makes visible to the crate. A symbolic link does not open, and a FIFO with no

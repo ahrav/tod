@@ -62,27 +62,30 @@ connection.
 **The two ends.** Each ends the process and joins no thread.
 
 - *By the turn (F).* It takes the output's lock and holds it to the exit, closes the program's input, kills the program,
-  waits for it behind the handle's lock, reads the result file behind a stop reason alone, writes the end frame and
+  releases the handle's lock before waiting, reads the result file behind a confirmed stop reason alone, writes the end frame and
   exits. No call frame follows
   the end frame. An error that `http::serve` returns ends the link in the same steps on A, as a failed turn; the
   program's input is F's there and closes with the process. Among these are a failed accept, a failed write of a call
   frame, a read of an admitted body that fails or ends short of the stated length, or a start of S that fails. A head
   that does not read is a 400, and a failed write of an answer to the program is passed over; the listener goes on
   behind both. A start of A that fails ends the link in the same steps on F. No case forces a failed start of A or S.
-- *By the turn, where the program may not be killed.* Where the kill is refused and the program's status still reads as
-  running, the turn's end is failed: the link does not wait, reads no result file, writes the end frame and exits, and
-  the program runs on. A refused kill of a program that has ended is no such case: its stop reason and its document
-  stand. The link ends the program itself and none of its descendants.
+- *By the turn, where the program may not be killed.* A refused kill preserves the stop reason only when the status
+  check returns the child's exit status. A running child or an error from that check makes the turn failed without a
+  blocking wait. A failed wait after a successful kill also makes the turn failed. In each failure case the link reads
+  no result file. The link signals the program itself and none of its descendants.
 - *From outside (S).* The input's end, a frame out of its form, or an answer with no call outstanding tries to kill the
   program and exits, with no wait for the program and no frame. It does not judge the kill: where the system refuses
   it, the status and the output are the same, and the program can run on. Where F has taken the handle out, its kill
-  was sent, and S exits at once. S keeps the handle's lock to the exit. A kill ends F's read too, and F then waits at
+  succeeded or the status check confirmed exit. S keeps the handle's lock to the exit. A kill ends F's read too, and F then waits at
   that lock, so no end frame "failed" follows an end from outside.
 
 **The exit status.** 0 where the link wrote an end frame, the failed status 1 at every other end of its run, and the
 usage status 2 for a line that does not parse. The status decides nothing: the peer waits for the exit and reads none.
-Where the peer closes the link's input behind the end frame, S can reach its exit in the moment between F's write and
-F's exit, and the status is then 1. A failure ahead of the turn writes one fixed line (the prompt did not read, the
+The peer supplies a pipe of fixed capacity, with the link as its only writer. F writes the end frame except for its
+last byte and waits for write space without the handle's lock. S can still terminate the process during that wait.
+Once the pipe has space, F takes the handle's lock, writes the last byte and holds both locks through exit. A peer
+that closes input after receiving the complete frame therefore sees status 0. Output redirected to a non-pipe uses
+the ordinary frame writer and does not provide this ordering. A failure ahead of the turn writes one fixed line (the prompt did not read, the
 listener did not bind, the program did not start) and no frame. The last line also stands for a failed copy of the
 link's output descriptor, which the link makes just ahead of that start.
 

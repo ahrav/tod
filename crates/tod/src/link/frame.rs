@@ -38,7 +38,40 @@ pub fn write_call(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
 }
 
 pub fn write_end(output: &mut impl Write, end: TurnEnd, document: &[u8]) -> io::Result<()> {
-    write(output, END, &[&[end as u8][..], document].concat())
+    output.write_all(&end_header(end, document)?)?;
+    output.write_all(document)?;
+    output.flush()
+}
+
+fn end_header(end: TurnEnd, document: &[u8]) -> io::Result<[u8; 6]> {
+    let length = u32::try_from(document.len())
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let [kind, a, b, c, d] = header(END, length);
+    Ok([kind, a, b, c, d, end as u8])
+}
+
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file",
+    feature = "listener-https"
+))]
+pub(super) fn write_end_prefix(
+    output: &mut impl Write,
+    end: TurnEnd,
+    document: &[u8],
+) -> io::Result<u8> {
+    let head = end_header(end, document)?;
+    if let Some((&last, prefix)) = document.split_last() {
+        output.write_all(&head)?;
+        output.write_all(prefix)?;
+        Ok(last)
+    } else {
+        output.write_all(&head[..5])?;
+        Ok(end as u8)
+    }
 }
 
 pub fn write_answer(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
