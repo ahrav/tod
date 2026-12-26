@@ -1,0 +1,196 @@
+#![forbid(unsafe_code)]
+
+mod ended;
+mod form;
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
+use std::sync::{Mutex, PoisonError};
+
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde_json::json;
+use tod_core::port_error::PortError;
+use tod_core::ports::model_access::{
+    ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest, ProviderRequest, Submitted,
+    Usage,
+};
+use tod_core::records::{CorrelationId, Cost, ModelVersion};
+
+pub use ended::MAX_ANSWER_LEN;
+use ended::{Object, Part};
+
+/// The user turn's text where a prompt holds no data byte.
+const EMPTY_TURN: &str = "(no data)";
+
+pub trait Client: Send + Sync {
+    /// An implementation must send `body` unchanged, at most once, and must return `Ending::NotStarted` only where
+    /// it sent nothing.
+    fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange;
+}
+
+#[derive(Clone)]
+pub struct Exchange {
+    pub ending: Ending,
+    /// A client that stops reading early must keep at least `MAX_ANSWER_LEN + 1` bytes, so `ended::answer`
+    /// refuses the cut output.
+    pub output: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    Exited(i32),
+    /// The client started and its exit status is unknown.
+    Killed,
+    NotStarted,
+}
+
+/// Prices are in billionths of a dollar a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Values {
+    /// At least every rate the service bills for an input token, cache writes among them.
+    pub price_in: NonZeroU64,
+    /// At least every rate the service bills for an output token.
+    pub price_out: NonZeroU64,
+    /// The most input tokens the service counts beyond a body's bytes.
+    pub framing: u64,
+    pub regions: Vec<String>,
+}
+
+pub struct ModelCli {
+    values: Values,
+    client: Box<dyn Client>,
+    spent: Mutex<BTreeSet<CorrelationId>>,
+    submitted: Mutex<BTreeSet<CorrelationId>>,
+}
+
+fn unsent(detail: &str) -> ModelError {
+    ModelError::new(ModelFault::Invalid, detail)
+}
+
+fn insert(ids: &Mutex<BTreeSet<CorrelationId>>, id: CorrelationId) -> bool {
+    ids.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id)
+}
+
+impl ModelCli {
+    #[must_use]
+    pub fn new(values: Values, client: Box<dyn Client>) -> Self {
+        Self {
+            values,
+            client,
+            spent: Mutex::default(),
+            submitted: Mutex::default(),
+        }
+    }
+
+    fn price(&self, input: u64, output: u64) -> Cost {
+        let input = self.values.price_in.get().saturating_mul(input);
+        let output = self.values.price_out.get().saturating_mul(output);
+        Cost::from_billionths(input.saturating_add(output))
+    }
+
+    fn spend(&self, id: CorrelationId) -> Result<(), ModelError> {
+        let fresh = insert(&self.spent, id).then_some(());
+        fresh.ok_or_else(|| unsent("the correlation id is spent"))
+    }
+
+    fn exchange<C: DeserializeOwned>(
+        &self,
+        model: &ModelVersion,
+        body: &[u8],
+        quote: Cost,
+    ) -> Result<(ModelAnswer, Vec<C>), ModelError> {
+        let regions = &self.values.regions;
+        let region = regions
+            .first()
+            .ok_or_else(|| unsent("no region is given"))?;
+        let exchange = self.client.attempt(region, model, body);
+        let cost = |usage: Usage| self.price(usage.input, usage.output).min(quote);
+        match exchange.ending {
+            Ending::Exited(0) => ended::answer(exchange.output, model, cost),
+            _ => None,
+        }
+        .ok_or_else(|| ended::fault(exchange.ending, &exchange.error))
+    }
+}
+
+fn prompt_body(prompt: &[u8], breakpoints: &[u64], max_output: u32) -> Option<Vec<u8>> {
+    let within = |last: &u64| *last <= prompt.len() as u64;
+    let in_shape = breakpoints.is_sorted() && breakpoints.last().is_some_and(within);
+    let cut = if in_shape { breakpoints[0] as usize } else { 0 };
+    let (system, data) = prompt.split_at(cut);
+    let system = std::str::from_utf8(system).ok()?;
+    let data = std::str::from_utf8(data).ok()?;
+    let turn = if data.is_empty() { EMPTY_TURN } else { data };
+    let mut body = json!({
+        "anthropic_version": form::VERSION,
+        "max_tokens": max_output,
+        "messages": [{"role": "user", "content": turn}],
+    });
+    if !system.is_empty() {
+        body["system"] = system.into();
+    }
+    Some(body.to_string().into_bytes())
+}
+
+impl ModelAccess for ModelCli {
+    fn submit(&self, correlation: CorrelationId, _request: &[u8]) -> Result<Submitted, PortError> {
+        Ok(if insert(&self.submitted, correlation) {
+            Submitted::New
+        } else {
+            Submitted::Duplicate
+        })
+    }
+
+    fn quote(&self, _model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        let input = prompt_len.saturating_add(self.values.framing);
+        self.price(input, u64::from(max_output))
+    }
+
+    fn call(
+        &self,
+        correlation: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let ModelRequest {
+            prompt,
+            breakpoints,
+            model,
+            instructions: _,
+            max_output,
+        } = *request;
+        self.spend(correlation)?;
+        let body = prompt_body(prompt, breakpoints, max_output)
+            .ok_or_else(|| unsent("a part of the prompt is no UTF-8 text"))?;
+        let quote = self.quote(model, prompt.len() as u64, max_output);
+        let (mut answer, parts) = self.exchange(model, &body, quote)?;
+        answer.output.clear();
+        for part in parts {
+            if let Object(Part::Text { text }) = part {
+                answer.output.extend_from_slice(text.as_bytes());
+            }
+        }
+        Ok(answer)
+    }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let ProviderRequest {
+            body,
+            model,
+            max_output,
+        } = *request;
+        self.spend(correlation)?;
+        if !form::fits(body, max_output) {
+            return Err(unsent("the body is outside the form"));
+        }
+        let quote = self.quote(model, body.len() as u64, max_output);
+        let (answer, _) = self.exchange::<IgnoredAny>(model, body, quote)?;
+        Ok(answer)
+    }
+}
