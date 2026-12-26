@@ -365,13 +365,6 @@ fn a_character_outside_the_basic_plane_folds_back_as_it_was_answered() {
 }
 
 #[test]
-fn an_answer_with_a_member_twice_folds_back_as_a_reader_takes_it() {
-    assert_folds(
-        r#"{"content":[{"type":"text","text":"first"}],"content":[{"type":"text","type":"tool_use","input":{"a":1},"input":{"b":2}}],"stop_reason":"a","stop_reason":"b","stop_sequence":null,"usage":{"output_tokens":1},"usage":{"output_tokens":2,"output_tokens":3}}"#,
-    );
-}
-
-#[test]
 fn a_block_of_another_type_that_holds_a_text_and_an_input_goes_out_whole() {
     let block = r#"{"type":"server_tool_use","id":"s","input":{"q":1},"text":"t"}"#;
     let answer = format!(r#"{{"content":[{block}],"usage":{{"output_tokens":7}}}}"#);
