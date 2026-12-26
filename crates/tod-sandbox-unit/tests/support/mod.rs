@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -75,6 +76,13 @@ impl Case {
             (path, away.as_path())
         };
         fs::rename(from, to).expect("move the directory");
+    }
+
+    pub fn move_behind_a_link(&self, path: &Path) -> PathBuf {
+        let target = self.dir.join("target");
+        fs::rename(path, &target).expect("move the name");
+        symlink(&target, path).expect("link the name to where it went");
+        target
     }
 
     pub fn job_file(&self, id: CorrelationId, name: &str) -> PathBuf {

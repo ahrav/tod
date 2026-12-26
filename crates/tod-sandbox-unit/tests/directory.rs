@@ -1,7 +1,9 @@
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod support;
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Barrier;
@@ -17,6 +19,7 @@ use support::{Case, EARLY, UNTIL, V1, job, kind_of, provisioned, task};
 
 const THREADS: usize = 8;
 const OTHER_FILE_SYSTEM: &str = "/dev/shm";
+const OTHER_VERSION: &str = "the command is not of version 1";
 
 fn live(number: u64, until: Timestamp) -> LiveInstance {
     LiveInstance {
@@ -102,6 +105,57 @@ fn overlapping_calls_over_two_values_accept_one_job_and_issue_distinct_handles()
 }
 
 #[test]
+fn an_id_accepted_ahead_of_its_instance_s_end_answers_duplicate_to_an_overlapping_submit() {
+    let (case, unit, _) = provisioned("order");
+    let instances = case.root().join("instances");
+    for number in 1_000..3_000 {
+        fs::create_dir(instances.join(number.to_string())).expect("lengthen the listing");
+    }
+    for (number, id) in (3_000..3_004_u64).zip((1..).map(job)) {
+        let instance = unit.provision(task(1), UNTIL).expect("provision answers");
+        assert_eq!(instance, Instance::new(number));
+        let answers = race(|place| {
+            if place == 0 {
+                let staged = case.root().join("scratch/staged");
+                fs::create_dir(&staged).expect("stage a job");
+                fs::write(staged.join("job"), number.to_be_bytes()).expect("write the job");
+                let accepted = case.root().join("jobs").join(id.to_string());
+                fs::rename(staged, accepted).expect("accept the id");
+                let ended = instances.join(number.to_string()).join("ended");
+                fs::write(ended, b"").expect("end the instance");
+            }
+            loop {
+                match unit.submit(instance, id, b"") {
+                    Err(error) if error.detail() == OTHER_VERSION => {}
+                    answer => return answer,
+                }
+            }
+        });
+        for answer in answers {
+            assert_eq!(answer, Ok(Submitted::Duplicate));
+        }
+    }
+    case.finish();
+}
+
+#[test]
+fn a_rename_over_a_standing_name_is_a_lost_race_on_either_file_system() {
+    for parent in [env!("CARGO_TARGET_TMPDIR"), OTHER_FILE_SYSTEM] {
+        let case = Case::new_in(Path::new(parent), "lost");
+        let unit = case.open();
+        let last = case.root().join("instances").join(u64::MAX.to_string());
+        fs::create_dir(&last).expect("make the last number");
+        fs::write(last.join("record"), b"stands").expect("write its record");
+        let provisioned = kind_of(unit.provision(task(1), UNTIL));
+        assert_eq!(provisioned, Err(PortErrorKind::Refused), "{parent}");
+        let stands = fs::read(last.join("record")).expect("read its record");
+        assert_eq!(stands, b"stands");
+        assert_eq!(case.left_in_scratch(), 0, "a loser removes its name");
+        case.finish();
+    }
+}
+
+#[test]
 fn a_released_number_is_issued_to_no_later_instance() {
     let (case, unit, first) = provisioned("released");
     assert_eq!(first, Instance::new(1));
@@ -153,13 +207,26 @@ fn a_record_that_does_not_read_fails_held_and_the_pass() {
     assert_eq!(unit.probe(workspace), Presence::Unknown);
     fs::remove_file(&second).expect("remove the file");
     case.reach_of(&second, true);
-    for name in ["02", "x"] {
+    for name in [&b"02"[..], b"x", b"\xff"].map(OsStr::from_bytes) {
         let stray = instances.join(name);
         fs::create_dir(&stray).expect("make a stray name");
-        fails(name);
+        fails("a stray name");
+        let error = unit.held(task(1)).expect_err("a stray name fails held");
+        for named in ["instances", &format!("{name:?}")] {
+            assert!(error.detail().contains(named), "{error:?} names {named}");
+        }
         fs::remove_dir(stray).expect("remove the stray name");
     }
-    assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
+
+    fs::write(&record, b"").expect("empty the record");
+    fails("an empty record ahead of its repair");
+    let error = unit.held(task(1)).expect_err("an empty record fails held");
+    assert!(error.detail().contains("instance 2"), "{error:?}");
+    fs::write(second.join("ended"), b"").expect("end the instance by hand");
+    let held = [task(1), task(2)].map(|owner| unit.held(owner));
+    assert_eq!(held, [Ok(vec![live(1, UNTIL)]), Ok(vec![])]);
+    assert_eq!(unit.sweep(EARLY), Ok(vec![]));
+    assert_eq!(unit.probe(workspace), Presence::Gone);
     case.finish();
 }
 
@@ -172,10 +239,11 @@ fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
         case.reach_of(&part, false);
         let answers = [
             kind_of(unit.submit(instance, job(2), V1)).map(drop),
+            kind_of(unit.submit(instance, job(1), V1)).map(drop),
             kind_of(unit.log(job(1), 0, 1)).map(drop),
             kind_of(unit.sweep(EARLY)).map(drop),
         ];
-        assert_eq!(answers, [Err(PortErrorKind::Unavailable); 3], "{part:?}");
+        assert_eq!(answers, [Err(PortErrorKind::Unavailable); 4], "{part:?}");
         assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Unknown);
         case.reach_of(&part, true);
     }
@@ -183,6 +251,15 @@ fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
     case.reach_of(&recorded, false);
     assert_eq!(unit.probe(ResourceHandle::Job(job(1))), Presence::Unknown);
     case.reach_of(&recorded, true);
+    let log = case.job_file(job(1), "log");
+    fs::create_dir(&log).expect("put a directory in the place of the log");
+    let answers = [
+        kind_of(unit.log(job(1), 0, 1)).map(drop),
+        kind_of(unit.sweep(EARLY)).map(drop),
+        kind_of(unit.sent(job(1))),
+    ];
+    assert_eq!(answers, [Err(PortErrorKind::Unavailable); 3], "{log:?}");
+    fs::remove_dir(log).expect("remove the directory");
     case.reach(false);
     for answer in [
         kind_of(unit.held(task(1))).map(drop),
@@ -236,10 +313,15 @@ fn a_failed_put_answers_unavailable_and_leaves_the_name_free() {
 #[test]
 fn open_makes_directories_that_their_owner_alone_reaches() {
     let case = Case::new("modes");
+    let mode = |name: &str| {
+        let made = fs::metadata(case.root().join(name)).expect("read the mode");
+        made.permissions().mode() & 0o777
+    };
+    fs::create_dir(case.root().join("plain")).expect("make a directory at the mask's mode");
+    assert_ne!(mode("plain") & 0o077, 0, "the mask hides what open sets");
     case.open();
     for name in ["instances", "jobs", "scratch"] {
-        let made = fs::metadata(case.root().join(name)).expect("read the mode");
-        assert_eq!(made.permissions().mode() & 0o777, 0o700, "{name}");
+        assert_eq!(mode(name), 0o700, "{name}");
     }
     case.finish();
 }

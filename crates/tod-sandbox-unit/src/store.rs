@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt::Display;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, FileType};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::str::FromStr;
@@ -17,12 +19,29 @@ use crate::UnitDirectory;
 const INSTANCES: &str = "instances";
 const JOBS: &str = "jobs";
 const SCRATCH: &str = "scratch";
+const PARTS: [&str; 3] = [INSTANCES, JOBS, SCRATCH];
 const RECORD: &str = "record";
 pub(crate) const ENDED: &str = "ended";
 const JOB: &str = "job";
 pub(crate) const LOG: &str = "log";
 pub(crate) const RESULT: &str = "result";
 pub(crate) const SENT: &str = "sent";
+const LINE_MAX: u8 = 64;
+
+/// `O_NONBLOCK | O_NOFOLLOW` of the target.
+const READ_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
+    None
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    Some(0o4000 | 0o100000)
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    Some(0o4000 | 0o400000)
+} else {
+    None
+};
 
 pub(crate) fn refused(detail: &str) -> PortError {
     PortError::new(PortErrorKind::Refused, detail)
@@ -32,42 +51,117 @@ pub(crate) fn unavailable(step: impl Display, error: &io::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, &format!("{step}: {error}"))
 }
 
-fn out_of_form() -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, "out of its form")
+fn out_of_form(name: impl AsRef<OsStr>) -> io::Error {
+    let name = name.as_ref();
+    io::Error::new(
+        ErrorKind::InvalidData,
+        format!("{name:?} is out of its form"),
+    )
 }
 
 /// `names` returns `Unavailable` when `dir` is missing, so callers can infer a name's absence only from a
 /// successful listing.
-fn names<T: FromStr + Display + Ord>(dir: &Path) -> Result<BTreeSet<T>, PortError> {
+fn names<T: FromStr + Display + Ord>(
+    dir: &Path,
+    kind: fn(&FileType) -> bool,
+) -> Result<BTreeSet<T>, PortError> {
     let name = |entry: io::Result<fs::DirEntry>| {
-        let text = entry?.file_name();
+        let entry = entry?;
+        let text = entry.file_name();
         let name = text.to_str().and_then(|text| {
             let name = text.parse::<T>().ok()?;
             (name.to_string() == text).then_some(name)
         });
-        name.ok_or_else(out_of_form)
+        match name {
+            Some(name) if kind(&entry.file_type()?) => Ok(name),
+            _ => Err(out_of_form(text)),
+        }
     };
-    fs::read_dir(dir)
-        .and_then(|entries| entries.map(name).collect())
-        .map_err(|error| {
-            let listed = dir.file_name().unwrap_or_default().display();
-            unavailable(format_args!("list {listed}"), &error)
-        })
+    let listed = dir.file_name().unwrap_or_default();
+    let list = || {
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Err(out_of_form(listed));
+        }
+        fs::read_dir(dir)?.map(name).collect()
+    };
+    list().map_err(|error| unavailable(format_args!("list {}", listed.display()), &error))
 }
 
 pub(crate) fn has(dir: &Path, name: &str) -> Result<bool, PortError> {
-    Ok(names::<String>(dir)?.contains(name))
+    Ok(names::<String>(dir, FileType::is_file)?.contains(name))
 }
 
+/// `regular` rejects a final symlink. A nonblocking open lets `regular` reject a FIFO even when its writer has
+/// yet to connect.
+pub(crate) fn regular(path: &Path) -> io::Result<File> {
+    let flags = READ_FLAGS.ok_or(ErrorKind::Unsupported)?;
+    let file = File::options().read(true).custom_flags(flags).open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(out_of_form(path.file_name().unwrap_or_default()))
+    }
+}
+
+pub(crate) fn line(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut file = regular(path)?.take(u64::from(LINE_MAX) + 1);
+    if file.read_to_end(&mut bytes)? > usize::from(LINE_MAX) {
+        return Err(out_of_form(path.file_name().unwrap_or_default()));
+    }
+    Ok(bytes)
+}
+
+/// `File::create_new` returns `AlreadyExists` if the entry named by `name` is a symlink.
 pub(crate) fn mark(dir: &Path, name: &str) -> Result<(), PortError> {
-    fs::write(dir.join(name), b"").map_err(|error| unavailable("write a mark", &error))
+    let path = dir.join(name);
+    let made = match File::create_new(&path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => regular(&path),
+        made => made,
+    };
+    made.map(drop).map_err(|error| {
+        let marked = dir.file_name().unwrap_or_default().display();
+        unavailable(format_args!("mark {marked} as {name}"), &error)
+    })
+}
+
+fn run_user() -> io::Result<u32> {
+    let (read, _) = io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+fn open_parts(root: &Path) -> io::Result<()> {
+    let mut later = None;
+    for name in PARTS.into_iter().rev() {
+        let stands = root.join(name).try_exists()?;
+        if let (Some(later), false) = (later, stands) {
+            let lost = format!("{name} is absent beside {later}");
+            return Err(io::Error::new(ErrorKind::NotFound, lost));
+        }
+        later = stands.then_some(name);
+    }
+    let user = run_user()?;
+    for name in PARTS {
+        let part = root.join(name);
+        match DirBuilder::new().mode(0o700).create(&part) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        let found = fs::symlink_metadata(&part)?;
+        if !found.is_dir() || found.uid() != user || found.mode() & 0o077 != 0 {
+            let open = format!("{name} is no directory that this user alone reaches");
+            return Err(io::Error::new(ErrorKind::PermissionDenied, open));
+        }
+    }
+    Ok(())
 }
 
 fn record_text(owner: TaskId, until: Timestamp) -> String {
     format!("{owner} {}\n", until.as_millis())
 }
 
-fn parse_record(text: &str) -> Option<(TaskId, Timestamp)> {
+fn parse_record(line: &[u8]) -> Option<(TaskId, Timestamp)> {
+    let text = str::from_utf8(line).ok()?;
     let (owner, until) = text.trim_end().split_once(' ')?;
     let owner = owner.parse().ok()?;
     let until = Timestamp::from_millis(until.parse().ok()?);
@@ -77,14 +171,7 @@ fn parse_record(text: &str) -> Option<(TaskId, Timestamp)> {
 impl UnitDirectory {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PortError> {
         let root = root.into();
-        for name in [INSTANCES, JOBS, SCRATCH] {
-            match DirBuilder::new().mode(0o700).create(root.join(name)) {
-                Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-                    return Err(unavailable("open the directory", &error));
-                }
-                _ => {}
-            }
-        }
+        open_parts(&root).map_err(|error| unavailable("open the directory", &error))?;
         Ok(Self { root })
     }
 
@@ -97,11 +184,11 @@ impl UnitDirectory {
     }
 
     fn instances(&self) -> Result<BTreeSet<u64>, PortError> {
-        names(&self.root.join(INSTANCES))
+        names(&self.root.join(INSTANCES), FileType::is_dir)
     }
 
     pub(crate) fn jobs(&self) -> Result<BTreeSet<CorrelationId>, PortError> {
-        names(&self.root.join(JOBS))
+        names(&self.root.join(JOBS), FileType::is_dir)
     }
 
     fn is_live(&self, number: u64) -> Result<bool, PortError> {
@@ -120,8 +207,8 @@ impl UnitDirectory {
         let mut live = Vec::new();
         for number in self.instances()? {
             if self.is_live(number)? {
-                let (owner, until) = fs::read_to_string(self.instance(number).join(RECORD))
-                    .and_then(|text| parse_record(&text).ok_or_else(out_of_form))
+                let (owner, until) = line(&self.instance(number).join(RECORD))
+                    .and_then(|text| parse_record(&text).ok_or_else(|| out_of_form(RECORD)))
                     .map_err(|error| {
                         unavailable(format_args!("read the record of instance {number}"), &error)
                     })?;
@@ -137,9 +224,9 @@ impl UnitDirectory {
             return Ok(false);
         }
         let mut number = [0; size_of::<u64>()];
-        File::open(self.job(id).join(JOB))
+        regular(&self.job(id).join(JOB))
             .and_then(|mut job| job.read_exact(&mut number))
-            .map_err(|error| unavailable("read a job's instance", &error))?;
+            .map_err(|error| unavailable(format_args!("read the instance of job {id}"), &error))?;
         self.is_live(u64::from_be_bytes(number))
     }
 
@@ -183,20 +270,20 @@ impl UnitDirectory {
         bytes: &[u8],
         place: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<bool, PortError> {
-        let landed = self.scratch().and_then(|made| {
-            fs::write(made.join(file), bytes)
-                .and_then(|()| place(&made))
-                .inspect_err(|_| {
-                    let _inert = fs::remove_dir_all(&made);
-                })
-        });
-        match landed {
+        let failed = |error| unavailable("put a name in place", &error);
+        let made = self.scratch().map_err(failed)?;
+        let written = fs::write(made.join(file), bytes).map_err(failed);
+        let landed = written.and_then(|()| match place(&made) {
             Ok(()) => Ok(true),
             Err(error) => match error.kind() {
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => Ok(false),
-                _ => Err(unavailable("put a name in place", &error)),
+                _ => Err(failed(error)),
             },
+        });
+        if landed != Ok(true) {
+            let _inert = fs::remove_dir_all(&made);
         }
+        landed
     }
 
     /// A killed process leaves its `scratch` directories, and a later process can take the same process id, so

@@ -1,12 +1,10 @@
-use std::fs;
-
 use tod_core::port_error::PortError;
 use tod_core::ports::compute::Compute;
 use tod_core::ports::intake::Arrival;
 use tod_core::records::{CorrelationId, DeliveryKey, EventKind, Timestamp};
 
 use crate::UnitDirectory;
-use crate::store::{RESULT, SENT, has, mark, refused, unavailable};
+use crate::store::{RESULT, SENT, has, line, mark, refused, unavailable};
 
 const NOT_STARTED: &[u8] = b"not started: no command";
 const TOOL_RESULT: &str = "tool-result";
@@ -26,9 +24,10 @@ impl UnitDirectory {
                 continue;
             }
             self.put_result(job, NOT_STARTED)?;
-            let line =
-                fs::read(dir.join(RESULT)).map_err(|error| unavailable("read a result", &error))?;
-            arrivals.push(arrival(job, line));
+            let result = line(&dir.join(RESULT)).map_err(|error| {
+                unavailable(format_args!("read the result of job {job}"), &error)
+            })?;
+            arrivals.push(arrival(job, result));
         }
         Ok(arrivals)
     }

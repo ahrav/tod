@@ -15,7 +15,6 @@
 mod store;
 mod sweep;
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
@@ -26,7 +25,7 @@ use tod_core::ports::sandbox::{
 };
 use tod_core::records::{CorrelationId, TaskId, Timestamp};
 
-use store::{ENDED, LOG, has, mark, refused, unavailable};
+use store::{ENDED, LOG, has, mark, refused, regular, unavailable};
 
 #[derive(Debug)]
 pub struct UnitDirectory {
@@ -82,7 +81,7 @@ impl Sandbox for UnitDirectory {
         }
         let dir = self.job(job);
         let read = || -> io::Result<(u64, Vec<u8>)> {
-            let mut log = File::open(dir.join(LOG))?;
+            let mut log = regular(&dir.join(LOG))?;
             let end = log.metadata()?.len();
             let mut bytes = Vec::new();
             if from < end {
@@ -93,7 +92,8 @@ impl Sandbox for UnitDirectory {
             Ok((end, bytes))
         };
         let (end, bytes) = if has(&dir, LOG)? {
-            read().map_err(|error| unavailable("read a log", &error))?
+            read()
+                .map_err(|error| unavailable(format_args!("read the log of job {job}"), &error))?
         } else {
             (0, Vec::new())
         };

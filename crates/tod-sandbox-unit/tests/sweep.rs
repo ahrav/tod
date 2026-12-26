@@ -58,6 +58,8 @@ fn a_pass_closes_each_job_with_one_result_and_hands_it_over_until_sent() {
         next: 0,
     };
     for &(id, _) in &jobs {
+        assert_eq!(unit.probe(ResourceHandle::Job(id)), Presence::Live);
+        assert_eq!(unit.log(id, 0, 1), Ok(empty.clone()), "a closed job reads");
         assert_eq!(unit.sent(id), Ok(()));
     }
     assert_eq!(restarted.sweep(EARLY), Ok(vec![]));
@@ -91,6 +93,21 @@ fn a_standing_result_keeps_its_line_through_a_later_pass() {
         [arrivals.clone(), arrivals]
     );
     assert_eq!(case.left_in_scratch(), 0, "a loser removes its name");
+    case.finish();
+}
+
+#[test]
+fn a_standing_result_past_its_bound_fails_the_pass_and_names_its_job() {
+    let (case, unit, instance) = provisioned("bound");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    let result = case.job_file(job(1), "result");
+    fs::write(&result, [b'a'; 64]).expect("write a result");
+    let whole = in_memory_arrival(job(1), &[b'a'; 64]);
+    assert_eq!(unit.sweep(EARLY), Ok(vec![whole]));
+    fs::write(&result, [b'a'; 65]).expect("write a longer result");
+    let error = unit.sweep(EARLY).expect_err("a longer result fails");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert!(error.detail().contains(&job(1).to_string()), "{error:?}");
     case.finish();
 }
 
