@@ -26,7 +26,7 @@ use tod_core::records::{
     Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::verbs::RESTART_BOUND;
-use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
+use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, Phase, SqliteStore};
 
 use crate::scratch::Scratch;
 
@@ -1400,6 +1400,71 @@ fn memory_at(rows: &[(Record, u64)]) -> InMemoryRecordStore {
         }
     }
     memory
+}
+
+#[test]
+fn l2_an_as_found_open_refuses_a_store_one_layout_step_short_and_keeps_its_bytes() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-as-found");
+    let task = Mint::new().task(None, TaskState::Pending, at(AT));
+    let own = FORM_LEVEL.get().cast_signed();
+    let level = |dir: &Path| -> i64 {
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+        let read = connection.query_row("SELECT form_level FROM meta", [], |row| row.get(0));
+        read.expect("read the meta row")
+    };
+    for (name, logged, found, locked) in [
+        ("closed", false, own, false),
+        ("beside-a-log", true, own, false),
+        ("below-the-level", false, 1, false),
+        ("under-a-held-write-lock", false, own, true),
+    ] {
+        let dir = case.store(name);
+        older_layout(&dir, 3, &[(Record::Task(task.clone()), 1)]);
+        let (main, log) = (dir.join(FILE_NAME), dir.join("store.db-wal"));
+        if logged {
+            let writer = Connection::open(&main).expect("open a writer");
+            let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+            writer.set_db_config(held, true).expect("hold the close");
+            let raised = writer.execute("UPDATE meta SET clock_mark = 1", []);
+            assert_eq!(raised.expect("a commit in the log"), 1);
+        }
+        if found != own {
+            let writer = Connection::open(&main).expect("open a writer");
+            let lowered = writer.execute("UPDATE meta SET form_level = ?1", [found]);
+            assert_eq!(lowered.expect("lower the level"), 1);
+        }
+        let peer = locked.then(|| {
+            let peer = Connection::open(&main).expect("open a peer");
+            let begun = peer.execute_batch("BEGIN IMMEDIATE");
+            begun.expect("hold the write lock");
+            peer
+        });
+        let files = || [&main, &log].map(|path| std::fs::read(path).ok());
+        let before = files();
+        let frames = before[1].as_ref().is_some_and(|log| log.len() > 32);
+        assert_eq!(frames, logged, "{name}: a log with frames");
+        let refused = SqliteStore::open_as_found(&dir, fixed(AT)).expect_err("a pending step");
+        let short = OpenError::Failed {
+            step: "run the pending layout steps",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        assert_eq!(refused, short, "{name}");
+        assert_eq!(files(), before, "{name}: the main file and its log");
+        drop(peer);
+        assert_eq!(
+            (layout_number(&dir), level(&dir)),
+            ((3, 3), found),
+            "{name}"
+        );
+
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open runs the fourth step");
+        assert_eq!((layout_number(&dir), level(&dir)), ((4, 4), own), "{name}");
+        assert_eq!(store.form_level(), FORM_LEVEL.get(), "{name}");
+        let read = store.get(&Key::Task(task.id)).expect("a get");
+        assert_eq!(read, Some(Versioned::new(Record::Task(task.clone()), 1)));
+    }
+    case.remove();
 }
 
 #[test]
