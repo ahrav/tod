@@ -20,8 +20,9 @@ The list also holds `NoNewPrivileges=yes`, `WorkingDirectory=` at the working pl
 The 4 GiB of memory, 256 tasks and 1 GiB of capped place are the constants `MEMORY_MAX`, `TASKS_MAX` and `PLACE_MAX`:
 working figures with no measurement behind them, which the first deployment's reading replaces.
 
-**Three properties the companion's table does not list.** Each closes a gap that a review of this ticket found by
-reading the manager's manual and the kernel's.
+**Four words the companion's table does not list.** Each closes a gap that a review of this ticket found by reading the
+manager's manual and the kernel's. None was tried on a manager. A property that a manager refuses keeps the unit from
+starting, and the session then ends with no step.
 
 - `PrivateIPC=yes`. A cover over `/dev/mqueue` hides a mount point, and a message queue or a System V segment needs no
   path. Without the property a program could leave memory on the host behind its unit's end, past the capped place, and
@@ -32,6 +33,8 @@ reading the manager's manual and the kernel's.
   raise its own limits. The manual lists `ReadOnlyPaths=` for a user's manager with `PrivateUsers=`.
 - `KillSignal=SIGKILL`. At the run limit the manager sends SIGTERM and waits, 90 s by its default, before SIGKILL. A
   program that ignores SIGTERM would run on for that time.
+- `--description=<the unit's name>`. Without it the client gives the unit its command's words as a description, and the
+  manager writes them to its log, the configured pairs among them.
 
 **No property was probed for this decision.** No unit was started while it was built, and no case of the repository
 starts one. The spelling was read against the manual alone. The host-run lines DH-2 to DH-5 of #533 show each control,
@@ -100,7 +103,9 @@ another.
   the program did not start) and no frame." A live link has written its `names` frame by then.
 - The same file: "No sandbox unit stands. The program runs as the host's user, reads that user's files and reaches any
   network address." Narrowed to a session under the test variable. In a unit the program still runs as that user and
-  reads that user's files outside control 3, and it reaches no network address.
+  reads that user's files outside control 3, and the list is to leave it no network address but its unit's own loopback.
+- `512-the-front-speaks-the-agent-client-protocol-in-shapes-of-the.md`: "`tod link` itself binds nothing and starts
+  nothing without the test variable." A live link does both, behind the peer's empty answer.
 - `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`, in its table on #239's words: "both words refuse
   a live launch; the unit and its check are the sandbox adapter's" and "the link stands beside the program under the
   test variable, with no sandbox". Both words now run one, and the link stands beside the program in the unit. The
@@ -121,8 +126,8 @@ another.
 
 - A session can read each file that the service's user can read outside the paths of control 3, and connect to a
   socket file there.
-- Each path of `--show` is the deployment's word, judged by its text. One below `/run` or a home opens what it names,
-  and a symbolic link to a covered path is not seen as one.
+- Each path of `--show` is the deployment's word, judged by its text. One below a home, `/run` or another fixed cover
+  opens what it names, and a symbolic link to a covered path is not seen as one.
 - `ProtectSystem=strict` leaves `/dev`, `/proc` and `/sys` out. A device node that the service's user may write stays
   writable, such as that user's own terminal.
 - In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. The

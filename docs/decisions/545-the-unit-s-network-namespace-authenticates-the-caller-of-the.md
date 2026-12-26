@@ -28,7 +28,7 @@ link's listener, in the sense of the policy's rules `anonymous-refused` and `gat
 - `gate-fail-closed` says "A gate verifies a credential." No credential is verified here. What is verified is the place
   a caller's socket was made in, by the kernel.
 - `anonymous-refused` says that "an anonymous client fetches it and gets the gate's own denial". A client outside the
-  unit gets no answer of this listener: its connection goes to its own loopback, where Tod serves nothing at that port.
+  unit gets no answer of this listener: its connection goes to its own loopback, where this listener does not stand.
   DH-3 of #533 reads that on a host.
 - The check rests on what the wrapper words and the peer's words say. A wrapper that itself starts the link with the
   test variable set would switch the check off inside the unit. The peer refuses a wrapper word that holds the

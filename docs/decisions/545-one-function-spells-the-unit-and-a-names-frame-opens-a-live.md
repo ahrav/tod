@@ -62,9 +62,10 @@ end from outside ends it.
   kinds of frame with no version". They speak four.
 - The same file: "The frames are private to the package `tod`, and `tod::link` holds a writer and a bounded reader of
   each direction (section 2.3 of the companion of #509)." The direction from the link has two readers, by kind.
-- The same file: "`tod peer` is to start the link from its own image, so one build writes and reads every frame." A live
-  link starts from the path that the peer's image resolves to. A file replaced between that read and the manager's
-  start would be another build.
+- The same file: "`tod peer` is to start the link from its own image, so one build writes and reads every frame. A second
+  build on either end brings a version byte." A live link starts from the path that the peer's image resolves to. A file
+  replaced between that read and the manager's start would be another build. No version byte is added for it: the
+  window is one start of a unit, and a frame that the other build reads otherwise ends the session with no step.
 - `513-the-word-peer-stands-behind-the-feature-runner-child-in-one.md`: "`main` is that caller in the binary, and builds
   one only where `in_test` holds." `main` now hands a `LinkProcess` and what `in_test` read to `peer::host::run`, which
   starts it only where that is `true`.
