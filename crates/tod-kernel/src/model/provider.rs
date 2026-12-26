@@ -25,6 +25,7 @@ type Classed = (ModelOutcome, Option<ModelFault>);
 
 pub(crate) struct Kept {
     next_request: u64,
+    body: Vec<u8>,
     stored_parts: Vec<ContentHash>,
     hashed_parts: Option<(usize, ContentHasher)>,
 }
@@ -33,6 +34,7 @@ impl Kept {
     pub(crate) const fn new() -> Self {
         Self {
             next_request: 0,
+            body: Vec::new(),
             stored_parts: Vec::new(),
             hashed_parts: None,
         }
@@ -167,9 +169,14 @@ impl Turn<'_> {
         let (kernel, home) = (self.kernel, self.task.compartment);
         manifest_fits(body.len()).map_err(malformed)?;
         let parts: Vec<&[u8]> = body.chunks(PART_LEN).collect();
-        let hashes: Vec<_> = parts.iter().map(|part| ContentHash::of(part)).collect();
+        let hashes = parts
+            .iter()
+            .zip(kept.body.chunks(PART_LEN).zip(&kept.stored_parts));
+        let same = hashes.take_while(|(part, (last, _))| *part == last);
+        let mut hashes: Vec<_> = same.map(|(_, (_, hash))| *hash).collect();
+        let shared = hashes.len();
+        hashes.extend(parts[shared..].iter().map(|part| ContentHash::of(part)));
         let listed = |index: usize| kept.stored_parts.get(index) == Some(&hashes[index]);
-        let shared = (0..parts.len()).take_while(|&index| listed(index)).count();
         let hashed = kept.hashed_parts.as_ref();
         let hashed = hashed.filter(|(count, _)| *count <= shared).cloned();
         let (count, mut hasher) = hashed.unwrap_or_default();
@@ -204,6 +211,8 @@ impl Turn<'_> {
         };
         check_parts(&manifest, mended).map_err(kind_only)?;
         (kept.stored_parts, kept.hashed_parts) = (hashes, Some(hashed));
+        kept.body.clear();
+        kept.body.extend_from_slice(body);
         let expected = ContentHash::of(&listing);
         if stored.last() != Some(&expected) {
             return Err(KernelError::Contended);
