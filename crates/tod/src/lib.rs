@@ -28,6 +28,7 @@ mod render;
 pub mod serve;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
+pub mod triage;
 
 /// Each bench target shares its measure's name.
 pub const BUDGETS: [(&str, f64); 1] = [("cost_per_accepted_report", 15.54)];

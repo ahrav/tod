@@ -1,0 +1,308 @@
+//! `decode` types the bytes of a stored delivery in the feed's envelope,
+//! `{"v":1,"feed":"<word>","id":"<key>","body":...}`.
+
+use std::fmt;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
+use tod_core::records::Locator;
+
+/// The feed word of failure bundles.
+const FEED: &str = "dst";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    Bundle {
+        build: String,
+        seed: u64,
+        invariant: String,
+        artifacts: Vec<Locator>,
+    },
+    /// Zero bytes, or a `dst` envelope whose `body` is `null`.
+    Empty,
+    Neither,
+}
+
+/// `decode` ignores unknown members, `id` among them, and returns `Typed::Neither` where a member it reads is
+/// absent or stands twice.
+#[must_use]
+pub fn decode(payload: &[u8]) -> Typed {
+    if payload.is_empty() {
+        return Typed::Empty;
+    }
+    match object::<Envelope>(payload) {
+        Some(Envelope { v: 1, feed, body }) if feed == FEED => match body {
+            None => Typed::Empty,
+            Some(body) => body.typed().unwrap_or(Typed::Neither),
+        },
+        _ => Typed::Neither,
+    }
+}
+
+pub(super) fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    v: u64,
+    feed: String,
+    #[serde(deserialize_with = "null_or_object")]
+    body: Option<Body>,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    build: String,
+    seed: Seed,
+    invariant: String,
+    artifacts: Vec<Locator>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Seed {
+    Token(u64),
+    Text(String),
+}
+
+impl Seed {
+    fn value(&self) -> Option<u64> {
+        match self {
+            Self::Token(seed) => Some(*seed),
+            Self::Text(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+impl Body {
+    fn typed(self) -> Option<Typed> {
+        let within = (1..=MAX_BUILD_LEN).contains(&self.build.len())
+            && (1..=MAX_INVARIANT_LEN).contains(&self.invariant.len())
+            && self.artifacts.len() <= MAX_ARTIFACTS;
+        let seed = self.seed.value().filter(|_| within)?;
+        Some(Typed::Bundle {
+            build: self.build,
+            seed,
+            invariant: self.invariant,
+            artifacts: self.artifacts,
+        })
+    }
+}
+
+/// `NullOrObject` accepts only `null` or an object because the derived `Body` deserializer also accepts arrays by
+/// field position.
+fn null_or_object<'de, D: Deserializer<'de>>(body: D) -> Result<Option<Body>, D::Error> {
+    struct NullOrObject;
+
+    impl<'de> Visitor<'de> for NullOrObject {
+        type Value = Option<Body>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("null or an object")
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            Body::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+
+    body.deserialize_any(NullOrObject)
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
+    use tod_core::records::Locator;
+
+    use super::{Typed, decode};
+
+    const SEED: u64 = 9_007_199_254_740_993;
+    const FIELDS: [(&str, &str); 4] = [
+        ("build", r#""build-7""#),
+        ("seed", "9007199254740993"),
+        ("invariant", r#""no reply is lost""#),
+        ("artifacts", r#"["runs/7/log","runs/7/trace"]"#),
+    ];
+
+    fn object(members: &[(&str, &str)]) -> String {
+        let members: Vec<_> = members
+            .iter()
+            .map(|(name, value)| format!(r#""{name}":{value}"#))
+            .collect();
+        format!("{{{}}}", members.join(","))
+    }
+
+    fn envelope(feed: &str, body: &str) -> String {
+        object(&[
+            ("v", "1"),
+            ("feed", &format!(r#""{feed}""#)),
+            ("id", r#""run-7/1""#),
+            ("body", body),
+        ])
+    }
+
+    fn with(name: &str, value: &str) -> String {
+        let fields = FIELDS.map(|(field, held)| (field, if field == name { value } else { held }));
+        envelope("dst", &object(&fields))
+    }
+
+    fn locator(text: &str) -> Locator {
+        Locator::new(text).unwrap()
+    }
+
+    fn bundle(build: &str, seed: u64, invariant: &str, artifacts: Vec<Locator>) -> Typed {
+        Typed::Bundle {
+            build: build.to_owned(),
+            seed,
+            invariant: invariant.to_owned(),
+            artifacts,
+        }
+    }
+
+    fn invented(seed: u64) -> Typed {
+        let artifacts = vec![locator("runs/7/log"), locator("runs/7/trace")];
+        bundle("build-7", seed, "no reply is lost", artifacts)
+    }
+
+    #[track_caller]
+    fn types(payload: &str, typed: &Typed) {
+        assert_eq!(&decode(payload.as_bytes()), typed, "{payload}");
+    }
+
+    #[test]
+    fn a_bundle_gives_the_four_fields_it_holds() {
+        types(&envelope("dst", &object(&FIELDS)), &invented(SEED));
+    }
+
+    #[test]
+    fn a_seed_is_a_u64_as_a_token_or_as_digits() {
+        for seed in ["18446744073709551615", r#""18446744073709551615""#] {
+            types(&with("seed", seed), &invented(u64::MAX));
+        }
+        let refused = [
+            "18446744073709551616",
+            r#""18446744073709551616""#,
+            "-1",
+            "300.0",
+            "3e2",
+            r#"" 300""#,
+        ];
+        for seed in refused {
+            types(&with("seed", seed), &Typed::Neither);
+        }
+    }
+
+    #[test]
+    fn a_text_past_its_bound_is_neither() {
+        let text = |len: usize| format!(r#""{}""#, "x".repeat(len));
+        let artifacts = || vec![locator("runs/7/log"), locator("runs/7/trace")];
+        let build = "x".repeat(MAX_BUILD_LEN);
+        types(
+            &with("build", &text(MAX_BUILD_LEN)),
+            &bundle(&build, SEED, "no reply is lost", artifacts()),
+        );
+        let invariant = "x".repeat(MAX_INVARIANT_LEN);
+        types(
+            &with("invariant", &text(MAX_INVARIANT_LEN)),
+            &bundle("build-7", SEED, &invariant, artifacts()),
+        );
+        for (name, bound) in [("build", MAX_BUILD_LEN), ("invariant", MAX_INVARIANT_LEN)] {
+            types(&with(name, &text(bound + 1)), &Typed::Neither);
+        }
+    }
+
+    #[test]
+    fn an_artifact_past_a_bound_makes_the_whole_payload_neither() {
+        let list = |len: usize, text: &str| {
+            let artifacts = vec![format!(r#""{text}""#); len];
+            with("artifacts", &format!("[{}]", artifacts.join(",")))
+        };
+        let given = |artifacts| bundle("build-7", SEED, "no reply is lost", artifacts);
+        types(
+            &list(MAX_ARTIFACTS, "a"),
+            &given(vec![locator("a"); MAX_ARTIFACTS]),
+        );
+        types(&list(MAX_ARTIFACTS + 1, "a"), &Typed::Neither);
+        let longest = "a".repeat(Locator::MAX_LEN);
+        types(&list(1, &longest), &given(vec![locator(&longest)]));
+        types(&list(1, &format!("{longest}a")), &Typed::Neither);
+    }
+
+    #[test]
+    fn a_known_member_stands_exactly_once() {
+        let body = object(&FIELDS);
+        let members = [("v", "1"), ("feed", r#""dst""#), ("body", &*body)];
+        types(&object(&members), &invented(SEED));
+        for (nth, member) in members.iter().enumerate() {
+            let mut absent = members.to_vec();
+            absent.remove(nth);
+            types(&object(&absent), &Typed::Neither);
+            types(
+                &object(&[&members[..], &[*member]].concat()),
+                &Typed::Neither,
+            );
+        }
+        for (nth, member) in FIELDS.iter().enumerate() {
+            let mut absent = FIELDS.to_vec();
+            absent.remove(nth);
+            types(&envelope("dst", &object(&absent)), &Typed::Neither);
+            let twice = [&FIELDS[..], &[*member]].concat();
+            types(&envelope("dst", &object(&twice)), &Typed::Neither);
+        }
+    }
+
+    #[test]
+    fn an_unknown_member_is_ignored() {
+        let body = object(&[&FIELDS[..], &[("host", r#"{"build":0}"#)]].concat());
+        types(&envelope("dst", &body), &invented(SEED));
+        let body = object(&FIELDS);
+        let members = [
+            ("sent", "[1,2]"),
+            ("v", "1"),
+            ("feed", r#""dst""#),
+            ("body", &body),
+        ];
+        types(&object(&members), &invented(SEED));
+    }
+
+    #[test]
+    fn another_feed_types_as_neither() {
+        for feed in ["issue", "pull", "ticket", "alarm", "review", "oncall"] {
+            types(&envelope(feed, "null"), &Typed::Neither);
+        }
+        for feed in ["dst2", "dst-notes", "DST"] {
+            types(&envelope(feed, &object(&FIELDS)), &Typed::Neither);
+        }
+    }
+
+    #[test]
+    fn a_payload_outside_the_form_is_neither() {
+        let whole = envelope("dst", &object(&FIELDS));
+        types(&whole.replacen(r#""v":1"#, r#""v":2"#, 1), &Typed::Neither);
+        let values = FIELDS.map(|(_, value)| value).join(",");
+        types(&envelope("dst", &format!("[{values}]")), &Typed::Neither);
+        types(&format!("{whole}x"), &Typed::Neither);
+        let mut bytes = whole.into_bytes();
+        let at = bytes.windows(7).position(|text| text == b"build-7");
+        bytes[at.unwrap()] = 0xff;
+        assert_eq!(decode(&bytes), Typed::Neither);
+    }
+
+    #[test]
+    fn zero_bytes_and_a_null_body_are_an_empty_delivery() {
+        types("", &Typed::Empty);
+        types(&envelope("dst", "null"), &Typed::Empty);
+    }
+}
