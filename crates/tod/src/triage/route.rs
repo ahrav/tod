@@ -134,4 +134,19 @@ mod tests {
         }
         assert_eq!(sort(b""), Sorted::Empty);
     }
+
+    #[test]
+    fn a_member_of_the_door_that_stands_twice_has_no_route() {
+        let whole = envelope("dst", "run-7/1", BUNDLE);
+        routes(&whole, Source::Triage, "run-7/1", "feed.dst", &[found()]);
+        let twice = [
+            (r#""v":1,"#, r#""v":1,"v":1,"#),
+            (r#""feed":"dst","#, r#""feed":"issue","feed":"dst","#),
+            (r#""id":"run-7/1","#, r#""id":"run-7/2","id":"run-7/1","#),
+        ];
+        for (once, twice) in twice {
+            let body = whole.replacen(once, twice, 1);
+            assert_eq!(route(body.as_bytes()), None, "{body}");
+        }
+    }
 }

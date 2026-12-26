@@ -796,4 +796,50 @@ mod finding_tests {
         assert!(finding(&long_build[1..], 1, "i").is_ok());
         assert!(finding("b", 1, &long_invariant[1..]).is_ok());
     }
+
+    // Each expected id starts with twelve zeros followed by hex digits 13 through 32 of the b3sum digest.
+    #[test]
+    fn a_text_of_its_greatest_length_and_a_composed_letter_keep_their_ids() {
+        let (build, invariant) = ("b".repeat(MAX_BUILD_LEN), "i".repeat(MAX_INVARIANT_LEN));
+        let rows = [
+            ((&*build, &*invariant), "000000000000fb11c1872a81a8af969c"),
+            (("\u{c9}", "\u{e9}"), "0000000000007f4dbb5a3894ddaad592"),
+        ];
+        for ((build, invariant), id) in rows {
+            let found = finding(build, 1, invariant).unwrap();
+            assert_eq!(found.to_string(), id, "{build} {invariant}");
+        }
+    }
+
+    #[test]
+    fn a_bound_counts_bytes_and_the_build_is_judged_first() {
+        let encoded = |build: &str, invariant: &str| {
+            let (build, invariant) = (build.to_owned(), invariant.to_owned());
+            FailureBundle::new(BundleKey::new("k"), build, 1, invariant, vec![]).encode()
+        };
+        let wide_build = "\u{e9}".repeat(MAX_BUILD_LEN / 2 + 1);
+        let wide_invariant = "\u{e9}".repeat(MAX_INVARIANT_LEN / 2 + 1);
+        let long_build = "b".repeat(MAX_BUILD_LEN + 1);
+        let long_invariant = "i".repeat(MAX_INVARIANT_LEN + 1);
+        let rows = [
+            (&*wide_build, "i", BundleError::TooLong),
+            ("b", &*wide_invariant, BundleError::TooLong),
+            ("", &*long_invariant, BundleError::Malformed),
+            (&*long_build, "", BundleError::TooLong),
+        ];
+        for (build, invariant, error) in rows {
+            let lengths = (build.len(), invariant.len());
+            assert_eq!(finding(build, 1, invariant), Err(error), "{lengths:?}");
+            assert_eq!(encoded(build, invariant), Err(error), "{lengths:?}");
+        }
+        assert!(finding(&wide_build[2..], 1, &wide_invariant[2..]).is_ok());
+    }
+
+    #[test]
+    fn a_build_whose_last_bytes_read_as_a_seed_is_another_finding() {
+        let all_b = 7_089_336_938_131_513_954;
+        let one = finding("xbbbbbbbb", 9, "c");
+        let two = finding("x", all_b, "\u{1}\0\0\0\0\0\0\0c");
+        assert_ne!(one.unwrap(), two.unwrap());
+    }
 }

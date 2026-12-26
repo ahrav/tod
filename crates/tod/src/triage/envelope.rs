@@ -331,4 +331,42 @@ mod tests {
         types("", &Typed::Empty);
         types(&envelope("dst", "null"), &Typed::Empty);
     }
+
+    #[test]
+    fn a_seed_that_is_a_list_or_an_object_is_neither() {
+        let nested = [
+            "[300]",
+            r#"["300"]"#,
+            "[300,300]",
+            "[]",
+            r#"{"seed":300}"#,
+            "{}",
+            "null",
+            "true",
+        ];
+        for seed in nested {
+            types(&with("seed", seed), &Typed::Neither);
+        }
+    }
+
+    #[test]
+    fn a_null_body_of_another_version_is_neither() {
+        let empty = envelope("dst", "null");
+        types(&empty, &Typed::Empty);
+        types(&empty.replacen(r#""v":1"#, r#""v":2"#, 1), &Typed::Neither);
+    }
+
+    #[test]
+    fn white_space_alone_is_neither() {
+        for payload in [" ", "\n", "\t \r\n"] {
+            types(payload, &Typed::Neither);
+        }
+    }
+
+    #[test]
+    fn a_seed_text_of_digits_with_leading_zeros_is_taken() {
+        for seed in [r#""0300""#, r#""00000000000000000000300""#] {
+            types(&with("seed", seed), &invented(300));
+        }
+    }
 }
