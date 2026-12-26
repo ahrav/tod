@@ -203,8 +203,9 @@ impl<H: Hosting> Session<H> {
         drop(self.output);
         let ended = H::end(self.child).map_err(|_| Cause::Link);
         match rest {
+            Ok(()) => Err(Cause::Frame),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => ended,
-            _ => Err(Cause::Frame),
+            Err(_) => Err(Cause::Link),
         }
     }
 }

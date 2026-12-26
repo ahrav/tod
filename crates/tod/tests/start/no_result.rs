@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Sink, Write};
+use std::io::{self, Chain, Cursor, Read, Sink, Write};
 use std::process::{Command, Stdio};
 
 use tod::link::TurnEnd;
@@ -8,8 +8,8 @@ use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_runner_child::wire;
 
 use super::{
-    Behind, BrokenLink, Log, QUIET, Sessions, VARIABLE, call, context, end_with, faulty, looped,
-    played, refused,
+    Behind, BrokenLink, Entry, Log, QUIET, Sessions, VARIABLE, call, context, end_with, faulty,
+    looped, played, refused,
 };
 use crate::agent::Act;
 use crate::peer::{guarded, task};
@@ -88,6 +88,42 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
     assert_eq!(unstarted.line(), Some(expected("unit")));
     let unwaited = hosted(|_| Unwaited(behind));
     assert_eq!(unwaited.line(), Some(expected("frame")), "both faults");
+}
+
+struct Unread;
+
+impl Read for Unread {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Other.into())
+    }
+}
+
+struct UnreadBehindTheEnd(Log);
+
+impl Hosting for UnreadBehindTheEnd {
+    type Input = Sink;
+    type Output = Chain<Cursor<Vec<u8>>, Unread>;
+    type Child = Log;
+
+    fn start(self) -> io::Result<(Sink, Self::Output, Log)> {
+        self.0.push(Entry::Started);
+        let frame = Cursor::new(end_with(TurnEnd::EndTurn, QUIET));
+        Ok((io::sink(), frame.chain(Unread), self.0))
+    }
+
+    fn end(log: Log) -> io::Result<()> {
+        log.push(Entry::Ended);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_read_that_fails_behind_the_end_frame_reads_link_and_commits_no_step() {
+    let log = Log::default();
+    let host = faulty(&log, None, &[context(), RunReply::Stepped]);
+    let (ended, entries) = looped(&log, host, UnreadBehindTheEnd(log.clone()));
+    assert_eq!(ended.line(), Some(expected("link")));
+    assert_eq!(entries, super::hosted(&[Entry::Ended]));
 }
 
 #[test]

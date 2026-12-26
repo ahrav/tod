@@ -15,16 +15,18 @@ closed set, and no byte that a program, a bundle or a provider wrote.
 | `failed`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled` | the end frame's turn end, where it is not `end_turn` |
 | `document` | the turn ended `end_turn` and the check refused the document |
 | `frame` | a frame of an unknown kind, out of its bound or with an unknown end byte, or bytes behind an end frame |
-| `link` | the link's output ended with no whole end frame, or the wait for the link's end failed |
+| `link` | the link's output ended with no whole end frame, a read of that output failed ahead of the end frame or behind it, or the wait for the link's end failed |
 | `call-busy`, `call-invalid`, `call-denied`, `call-quiet`, `call-unknown`, `call-wrong-task`, `call-too-large`, `call-recover` | a refused provider call, by the refusal's tag; `call-busy` is the second `Busy` of one call, and `call-recover` covers every recovery |
 | `unit` | the hosting did not start |
 | `host` | the peer's input ended, a request to the host failed, a reply did not read, or the host answered a request with another kind of reply |
 
-**Four readings that the form left open.**
+**Five readings that the form left open.**
 
 - A frame that is cut reads `link`: the reader gives one fault for a cut frame and for an output that ended, and both
   say that the link left ahead of its end frame.
 - Where bytes stand behind an end frame and the wait for the link fails too, the word is `frame`.
+- A read of the output that fails behind the end frame reads `link`, as one that fails ahead of it does. The peer read
+  no byte there, and it did not see the output end, so it commits no step.
 - A refused `CommitStep` reads `host`. The words `call-*` name a refused provider call alone.
 - `Cause::Turn` with the end `end_turn` is the refused document, since the check refuses such an end for its document
   alone. The set has no word `end_turn`.
