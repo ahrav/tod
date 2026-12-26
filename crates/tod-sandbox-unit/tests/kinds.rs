@@ -1,0 +1,143 @@
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod support;
+
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+use tod_core::port_error::PortErrorKind;
+use tod_core::ports::compute::{Compute, Instance};
+use tod_core::ports::sandbox::{Presence, ResourceHandle, Sandbox, Submitted};
+use tod_sandbox_unit::UnitDirectory;
+
+use support::{Case, EARLY, UNTIL, V1, job, kind_of, provisioned, task};
+
+const PARTS: [&str; 3] = ["instances", "jobs", "scratch"];
+const UNAVAILABLE: Result<(), PortErrorKind> = Err(PortErrorKind::Unavailable);
+
+fn opened(case: &Case) -> Result<(), PortErrorKind> {
+    kind_of(UnitDirectory::open(case.root())).map(drop)
+}
+
+#[test]
+fn a_link_in_the_place_of_a_name_is_followed_by_no_read() {
+    let (case, unit, instance) = provisioned("links");
+    let id = job(1);
+    assert_eq!(unit.submit(instance, id, V1), Ok(Submitted::New));
+    case.append_log(id, b"output");
+    assert_eq!(unit.sweep(EARLY).expect("a pass").len(), 1);
+
+    let held = || kind_of(unit.held(task(1))).map(drop);
+    let swept = || kind_of(unit.sweep(EARLY)).map(drop);
+    let sent = || kind_of(unit.sent(id));
+    let logged = || kind_of(unit.log(id, 0, 16)).map(drop);
+    let probed = || match unit.probe(ResourceHandle::Job(id)) {
+        Presence::Unknown => UNAVAILABLE,
+        Presence::Live | Presence::Gone => Ok(()),
+    };
+    type Call<'a> = &'a dyn Fn() -> Result<(), PortErrorKind>;
+    let numbered = case.root().join("instances/1");
+    let rows: [(_, &[Call]); 6] = [
+        (numbered.clone(), &[&held, &swept, &logged, &probed]),
+        (numbered.join("record"), &[&held, &swept]),
+        (
+            case.root().join("jobs").join(id.to_string()),
+            &[&swept, &sent, &logged, &probed],
+        ),
+        (case.job_file(id, "job"), &[&logged, &probed]),
+        (case.job_file(id, "log"), &[&logged]),
+        (case.job_file(id, "result"), &[&swept, &sent]),
+    ];
+    for (path, calls) in rows {
+        let target = case.move_behind_a_link(&path);
+        for (place, call) in calls.iter().enumerate() {
+            assert_eq!(call(), UNAVAILABLE, "{path:?}, call {place}");
+        }
+        fs::remove_file(&path).expect("remove the link");
+        fs::rename(target, &path).expect("move the name back");
+    }
+    assert!(!case.job_file(id, "sent").exists());
+    assert_eq!([held(), swept(), logged(), probed()], [Ok(()); 4]);
+    assert_eq!(sent(), Ok(()));
+    case.finish();
+}
+
+#[test]
+fn a_mark_of_another_kind_is_no_mark_and_a_link_there_keeps_its_target() {
+    let (case, unit, instance) = provisioned("marks");
+    let id = job(1);
+    assert_eq!(unit.submit(instance, id, V1), Ok(Submitted::New));
+    assert_eq!(unit.sweep(EARLY).expect("a pass").len(), 1);
+    let outside = case.root().join("outside");
+    let sent = case.job_file(id, "sent");
+    symlink(&outside, &sent).expect("link the mark");
+    let refused = || {
+        assert_eq!(kind_of(unit.sent(id)), UNAVAILABLE);
+        assert_eq!(kind_of(unit.sweep(EARLY)).map(drop), UNAVAILABLE);
+    };
+    refused();
+    assert!(!outside.exists(), "sent makes no target");
+    fs::write(&outside, b"kept").expect("write the target");
+    refused();
+    assert_eq!(fs::read(&outside).expect("read the target"), b"kept");
+    fs::remove_file(&sent).expect("remove the link");
+    assert_eq!([unit.sent(id), unit.sent(id)], [Ok(()), Ok(())]);
+
+    let ended = case.root().join("instances/1/ended");
+    fs::create_dir(&ended).expect("put a directory in the place of the mark");
+    assert_eq!(kind_of(unit.held(task(1))).map(drop), UNAVAILABLE);
+    assert_eq!(kind_of(unit.release(instance)), UNAVAILABLE);
+    case.finish();
+}
+
+#[test]
+fn open_refuses_a_standing_part_that_is_no_private_directory() {
+    let case = Case::new("standing");
+    case.open();
+    for name in PARTS {
+        let part = case.root().join(name);
+        for mode in [0o710, 0o701] {
+            fs::set_permissions(&part, Permissions::from_mode(mode)).expect("loosen the part");
+            assert_eq!(opened(&case), UNAVAILABLE, "{name} {mode:o}");
+        }
+        fs::set_permissions(&part, Permissions::from_mode(0o700)).expect("close the part");
+        let target = case.move_behind_a_link(&part);
+        assert_eq!(opened(&case), UNAVAILABLE, "{name} as a link");
+        fs::remove_file(&part).expect("remove the link");
+        File::create(&part).expect("put a file in the place of the part");
+        fs::set_permissions(&part, Permissions::from_mode(0o600)).expect("close the file");
+        assert_eq!(opened(&case), UNAVAILABLE, "{name} as a file");
+        fs::remove_file(&part).expect("remove the file");
+        fs::rename(target, &part).expect("move the part back");
+        assert_eq!(opened(&case), Ok(()), "{name} as it was made");
+    }
+    case.finish();
+}
+
+#[test]
+fn open_makes_no_lost_part_again_and_completes_a_root_that_a_kill_left() {
+    let (case, unit, instance) = provisioned("lost");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    for name in ["instances", "jobs"] {
+        let part = case.root().join(name);
+        case.reach_of(&part, false);
+        assert_eq!(opened(&case), UNAVAILABLE, "{name} is lost");
+        assert!(!part.exists(), "open makes no second {name}");
+        case.reach_of(&part, true);
+    }
+    let fresh = case.open();
+    assert_eq!(fresh.submit(instance, job(1), V1), Ok(Submitted::Duplicate));
+    assert_eq!(fresh.provision(task(1), UNTIL), Ok(Instance::new(2)));
+    case.finish();
+
+    for made in 0..PARTS.len() {
+        let case = Case::new("partly");
+        for name in &PARTS[..made] {
+            let mut private = DirBuilder::new();
+            let part = private.mode(0o700).create(case.root().join(name));
+            part.expect("make a part");
+        }
+        let unit = case.open();
+        assert_eq!(unit.provision(task(1), UNTIL), Ok(Instance::new(1)));
+        case.finish();
+    }
+}
