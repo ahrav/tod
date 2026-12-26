@@ -56,6 +56,8 @@ impl KeptRun {
         self.run
     }
 
+    /// `shared` counts the leading parts of `body` whose bytes equal the parts of `self.body` at the same index. `keep`
+    /// leaves those bytes in place. `stored_parts` and `hashed_parts` describe `body`.
     fn keep(
         &mut self,
         body: &[u8],
@@ -285,7 +287,7 @@ fn bounded(answer: ModelAnswer) -> Result<ModelAnswer, ModelError> {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::records::{ContentHash, EvidenceRef, RunId, Timestamp};
+    use tod_core::records::{ContentHash, ContentHasher, EvidenceRef, RunId, Timestamp};
     use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
 
     use super::{KeptRun, MOST_BODY_PARTS, PART_LEN, manifest_fits};
@@ -310,9 +312,15 @@ mod tests {
         let mut kept = KeptRun::of(run());
         for (body, shared) in bodies {
             let parts: Vec<_> = body.chunks(PART_LEN).map(ContentHash::of).collect();
-            kept.keep(body, shared, parts.clone(), None);
+            let prefix = &body[..body.len().min(shared * PART_LEN)];
+            let mut hasher = ContentHasher::default();
+            hasher.update(prefix);
+            kept.keep(body, shared, parts.clone(), Some((shared, hasher)));
             assert_eq!(kept.body, body, "{shared} shared parts");
             assert_eq!(kept.stored_parts, parts, "{shared} shared parts");
+            let hashed = kept.hashed_parts.as_ref();
+            let hashed = hashed.map(|(count, hasher)| (*count, hasher.finish()));
+            assert_eq!(hashed, Some((shared, ContentHash::of(prefix))));
         }
     }
 
@@ -320,7 +328,8 @@ mod tests {
     fn keep_holds_no_byte_of_a_body_for_one_call() {
         let mut kept = KeptRun::for_one_call(run());
         let body = [7; PART_LEN];
-        kept.keep(&body, 0, vec![ContentHash::of(&body)], None);
+        let hashed = Some((0, ContentHasher::default()));
+        kept.keep(&body, 0, vec![ContentHash::of(&body)], hashed);
         assert_eq!((kept.run(), kept.body.capacity()), (run(), 0));
         assert!(kept.stored_parts.is_empty() && kept.hashed_parts.is_none());
     }

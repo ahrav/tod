@@ -107,14 +107,11 @@ impl BlobStore for PutLog {
 }
 
 struct Played {
-    body: Vec<u8>,
+    bodies: [Vec<u8>; 2],
+    answers: Vec<ContentHash>,
     puts: Vec<Stored>,
     part_at_forwards: Vec<Result<BoundedBlob, PortError>>,
     manifests: Vec<(ContentHash, Vec<EvidenceRef>)>,
-}
-
-fn play(harm: &str) {
-    play_with(harm, |file, part| change(file, harm, part));
 }
 
 fn change(file: &Path, sql: &str, part: &ContentHash) {
@@ -123,7 +120,54 @@ fn change(file: &Path, sql: &str, part: &ContentHash) {
     assert_eq!(changed, 1, "{sql}");
 }
 
-fn play_with(harm: &str, plant: impl FnOnce(&Path, &ContentHash)) -> Played {
+fn puts_the_part_again_ahead_of_the_second_request(
+    harm: &str,
+    plant: impl Fn(&Path, &ContentHash),
+) {
+    for second_is_changed in [false, true] {
+        let leg = format!("{harm}, a changed first part {second_is_changed}");
+        let played = play(&leg, second_is_changed, &plant);
+        let [first, second] = played.bodies.each_ref().map(|body| {
+            let parts = body.chunks(PART).map(ContentHash::of);
+            parts.collect::<Vec<_>>()
+        });
+        let refs = |parts: &[ContentHash]| -> Vec<_> {
+            parts.iter().copied().map(EvidenceRef::Blob).collect()
+        };
+        let [one, two] = [played.manifests[0].0, played.manifests[1].0];
+        assert_eq!(
+            played.manifests,
+            [(one, refs(&first)), (two, refs(&second))],
+            "{leg}: both requests list the part's hash at the same index"
+        );
+        assert_eq!(one != two, second_is_changed, "{leg}");
+        let stored = |hashes: &[ContentHash], requests_committed| Stored {
+            hashes: hashes.to_vec(),
+            requests_committed,
+        };
+        let fresh = &second[..usize::from(second_is_changed)];
+        let answer = |call: usize| [played.answers[call]];
+        assert_eq!(
+            played.puts,
+            [
+                stored(&[&first[..], &[one]].concat(), 0),
+                stored(&answer(0), 1),
+                stored(&[fresh, &[two]].concat(), 1),
+                stored(&[first[1]], 1),
+                stored(&answer(1), 2),
+            ],
+            "{leg}: the part is put again ahead of the second request's commit"
+        );
+        let whole = BoundedBlob::Within(played.bodies[0][PART..2 * PART].to_vec());
+        assert_eq!(
+            played.part_at_forwards,
+            [Ok(whole.clone()), Ok(whole)],
+            "{leg}: the part's bytes stand ahead of each forward"
+        );
+    }
+}
+
+fn play(harm: &str, second_is_changed: bool, plant: impl Fn(&Path, &ContentHash)) -> Played {
     let dir = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "provider", None);
     let root = dir.made_dir(dir.join("root"));
     dir.made_file(root.join("LAYOUT"));
@@ -171,10 +215,13 @@ fn play_with(harm: &str, plant: impl FnOnce(&Path, &ContentHash)) -> Played {
         let read = reader.get_within(home, &part, PART as u64);
         found.lock().unwrap().push(read);
     }));
-    let request = RunRequest::ProviderCall(body.clone());
+    let mut second = body.clone();
+    second[0] ^= u8::from(second_is_changed);
+    let bodies = [body, second];
+    let requests = bodies.clone().map(RunRequest::ProviderCall).to_vec();
     let runner = Arc::new(InMemoryRunner::default());
     runner.on_submit(Box::new(move |_| {
-        Box::new(Asks(vec![request.clone(), request.clone()].into_iter()))
+        Box::new(Asks(requests.clone().into_iter()))
     }));
     let model = ModelVersion::new("model-1").unwrap();
     let policy = ProviderPolicy::new(model, InstructionVersion::new("rules-1").unwrap(), 64);
@@ -197,8 +244,8 @@ fn play_with(harm: &str, plant: impl FnOnce(&Path, &ContentHash)) -> Played {
     answered();
 
     let forwards = memory.model_access().forwards();
-    assert_eq!(forwards.len(), 2, "{harm}");
-    assert!(forwards.iter().all(|sent| sent.body == body), "{harm}");
+    let sent: Vec<_> = forwards.iter().map(|sent| &sent.body[..]).collect();
+    assert_eq!(sent, bodies.each_ref().map(|body| &body[..]), "{harm}");
     let entries = ports.record_store.scan(RecordKind::TraceEntry).unwrap();
     let run = entries
         .into_iter()
@@ -207,7 +254,7 @@ fn play_with(harm: &str, plant: impl FnOnce(&Path, &ContentHash)) -> Played {
             _ => None,
         })
         .unwrap();
-    for position in 0..2 {
+    for (position, body) in (0..).zip(&bodies) {
         let id = run_entry_id(run, TraceLabel::Request, position);
         let prompt = kernel.rebuild_prompt(id).unwrap();
         assert_eq!(prompt.bytes(), body, "{harm}, position {position}");
@@ -218,8 +265,14 @@ fn play_with(harm: &str, plant: impl FnOnce(&Path, &ContentHash)) -> Played {
         (hash, manifest.parts().to_vec())
     };
     let manifests = request_manifests(&*ports.record_store).into_iter();
+    let answer = |event: &RunEvent| match event {
+        RunEvent::Answered(_, RunReply::Model(answer)) => Some(ContentHash::of(answer)),
+        _ => None,
+    };
+    let log = runner.log(runner.runs()[0]);
     let played = Played {
-        body,
+        bodies,
+        answers: log.iter().filter_map(answer).collect(),
         puts: blobs.puts.lock().unwrap().clone(),
         part_at_forwards: part_at_forwards.lock().unwrap().clone(),
         manifests: manifests.map(parts).collect(),
@@ -263,43 +316,17 @@ fn a_shared_part_whose_stored_row_was_changed_is_put_again_over_the_file_store()
         "UPDATE blob SET data = x'00' WHERE hash = ?1",
         "UPDATE blob SET data = zeroblob(100000) WHERE hash = ?1",
     ] {
-        play(harm);
+        puts_the_part_again_ahead_of_the_second_request(harm, |file, part| {
+            change(file, harm, part);
+        });
     }
 }
 
 #[test]
 fn a_shared_part_whose_cell_became_another_type_is_put_again_over_the_file_store() {
     for (cell, kind) in [("NULL", "null"), ("'text'", "text")] {
-        let played = play_with(kind, |file, part| plant_cell(file, part, cell, kind));
-        let parts: Vec<_> = played.body.chunks(PART).map(ContentHash::of).collect();
-        let refs: Vec<_> = parts.iter().copied().map(EvidenceRef::Blob).collect();
-        let manifest = played.manifests[0].0;
-        assert_eq!(
-            played.manifests,
-            [(manifest, refs.clone()), (manifest, refs)],
-            "{kind}: both requests list the same hash at the same index"
-        );
-        let stored = |hashes: &[ContentHash], requests_committed| Stored {
-            hashes: hashes.to_vec(),
-            requests_committed,
-        };
-        let answer = played.puts[1].hashes[0];
-        assert_eq!(
-            played.puts,
-            [
-                stored(&[&parts[..], &[manifest]].concat(), 0),
-                stored(&[answer], 1),
-                stored(&[manifest], 1),
-                stored(&[parts[1]], 1),
-                stored(&[answer], 2),
-            ],
-            "{kind}: the part is put again ahead of the second request's commit"
-        );
-        let whole = BoundedBlob::Within(played.body[PART..2 * PART].to_vec());
-        assert_eq!(
-            played.part_at_forwards,
-            [Ok(whole.clone()), Ok(whole)],
-            "{kind}: the part's bytes stand ahead of each forward"
-        );
+        puts_the_part_again_ahead_of_the_second_request(kind, |file, part| {
+            plant_cell(file, part, cell, kind);
+        });
     }
 }

@@ -4,7 +4,11 @@ Area: Kernel verbs
 `241-provider-call-is-a-second-caller-of-the-model-access-port.md` says that a call with k `request` entries at the
 run's first positions reads those k rows. That sentence now holds for the public `Kernel::provider_call` alone. A call
 that comes through the relay starts its walk at a position that `Rule` of `crates/tod-kernel/src/worker/relay.rs` keeps
-for the run, so each call of a run reads as many rows as its first.
+for the run, so the walk reads no row of a request that an earlier call of this worker recorded with an `Ok` commit. It
+reads one row more for each `request` entry that stands from the kept position on without a gap: one behind a commit
+whose reply was lost, and one for each request that another handle wrote there. The next call alone reads those rows,
+since the walk moves the kept position to the free one that it finds. The relay also reads the run's unsettled waits by
+key, as before.
 
 - **What is kept.** `KeptRun::next_request` is a number in the worker's memory. It starts at 0 for a new run. A call sets
   it to the position it took, and to the one behind once its `request` commit answered `Ok`. A refused call, a call past

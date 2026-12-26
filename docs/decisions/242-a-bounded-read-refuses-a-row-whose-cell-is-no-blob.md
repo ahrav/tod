@@ -14,9 +14,11 @@ with the engine's byte count.
   answer for a key with no row, and for nothing else.
 - **Why.** Since ticket #242 the kernel's provider path reads the kind of that error. A relayed call leaves out of its
   batch the parts that the run's last body shares, and it puts a part again where its read-back is refused. `Unavailable`
-  says that a read failed over a row that may be sound, so there the path refuses the call and puts nothing. A put
-  repairs a row whose cell is no blob, and `get` already refused such a row. With `Unavailable` from the bounded read, one
-  such row refused each call of the run that shared the part, where a put of every part had repaired it and answered.
+  says that a read failed over a row that may be sound, so there the path refuses the call and makes no second put of the
+  part. The call's batch, with its manifest and any new part, was put ahead of the read and can stand as blobs that no
+  entry names. A put repairs a row whose cell is no blob, and `get` already refused such a row. With `Unavailable` from
+  the bounded read, one such row refused each call of the run that shared the part, where a put of every part had repaired
+  it and answered.
 - **How.** The adapter reads the byte count as an optional number and hands the hash check no data for such a cell. The
   check then gives the refusal that `get` gives.
 - **What was weighed.** The kernel could also have put a part again behind `Unavailable`. A busy or failed read would then
@@ -31,6 +33,9 @@ What this does not claim:
 
 1. Not every damaged database can be repaired by a put. Damage that the engine reports as corruption still returns
    `Unavailable` and quarantines the handle, and so does a put over a row that the hash index names wrongly.
-2. A failed read answers as before: a busy or failed read is `Unavailable`, and it says nothing on the row.
+2. A failed read answers as before. A busy read is `Unavailable`, and so is a payload read that the engine fails, except
+   by code 18, the engine's length limit. That one is `Refused`, as file 313 says, and a sound row can give it on a
+   connection with a lowered limit. The provider path then puts the part once and reads it again, where the call left that
+   part out of its batch.
 3. The case over the local store in `crates/tod/tests/provider_store.rs` plants a null and a text cell between two calls
    of one run. The integer cell, the real cell and the text with the key's bytes are planted in the adapter's case alone.

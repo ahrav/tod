@@ -394,9 +394,12 @@ fn a_call_behind_a_refusal_takes_the_position_that_stayed_free() {
 fn a_call_behind_an_unstored_body_takes_the_position_that_stayed_free() {
     let mut relay = Relay::started((0..3).map(asks).collect());
     relay.answered(0);
+    let spent = relay.spent();
     *locked(&relay.blobs.refused) = Some(ContentHash::of(&body(1)));
     let refused = RunReply::Refused(RunRefusal::Invalid);
     assert_eq!(relay.relayed().1, refused);
+    assert_eq!(relay.sent(), (0, 1));
+    assert_eq!((spent.0, relay.spent()), (0, spent));
     relay.answered(0);
     relay.holds(&[0, 2].map(body));
 }
@@ -405,6 +408,7 @@ fn a_call_behind_an_unstored_body_takes_the_position_that_stayed_free() {
 fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
     let mut relay = Relay::started((0..3).map(asks).collect());
     relay.answered(0);
+    let spent = relay.spent();
     relay.store.lose_commit_reply_after(1);
     let refused = RunReply::Refused(RunRefusal::Invalid);
     assert_eq!(relay.relayed().1, refused);
@@ -413,6 +417,7 @@ fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
         (0, 1),
         "the request whose commit lost its reply is unsent"
     );
+    assert_eq!((spent.0, relay.spent()), (0, spent));
     relay.answered(1);
     relay.holds(&[0, 1, 2].map(body));
 }
@@ -439,6 +444,13 @@ fn read_back(body: &[u8]) -> Vec<BlobCall> {
     let within =
         |(at, part)| BlobCall::Within(ContentHash::of(part), (body.len() - at * 8_192) as u64);
     parts.map(within).collect()
+}
+
+fn repeated_and_changed_in_its_first_part(first: &[u8]) -> [(Vec<u8>, Vec<ContentHash>); 2] {
+    let mut changed = first.to_vec();
+    changed[0] ^= 1;
+    let head = ContentHash::of(&changed[..8_192]);
+    [(first.to_vec(), vec![]), (changed, vec![head])]
 }
 
 #[track_caller]
@@ -477,24 +489,29 @@ fn a_body_puts_as_one_batch_the_parts_that_the_run_s_last_body_lacks() {
 
 #[test]
 fn a_shared_part_that_the_store_lost_or_damaged_is_put_again() {
-    for harm in [Harm::Lost, Harm::Damaged, Harm::Swapped, Harm::Grown] {
-        let (body, parts) = long_body();
-        let request = RunRequest::ProviderCall(body.clone());
-        let mut relay = Relay::started(vec![request.clone(), request]);
-        relay.answered(0);
-        *locked(&relay.blobs.harmed) = Some((parts[1], harm));
-        let calls = relay.blob_calls();
-        let want = [
-            batch(&[], &body),
-            BlobCall::Within(parts[0], 20_000),
-            BlobCall::Within(parts[1], 11_808),
-            BlobCall::Put(parts[1]),
-            BlobCall::Within(parts[1], 11_808),
-            BlobCall::Within(parts[2], 3_616),
-        ];
-        assert_eq!(calls[..want.len()], want, "{harm:?}");
-        puts_the_answer(&calls[want.len()..]);
-        relay.holds(&[body.clone(), body]);
+    let (first, parts) = long_body();
+    for (second, fresh) in repeated_and_changed_in_its_first_part(&first) {
+        for harm in [Harm::Lost, Harm::Damaged, Harm::Swapped, Harm::Grown] {
+            let bodies = [first.clone(), second.clone()];
+            let requests = bodies.clone().map(RunRequest::ProviderCall);
+            let mut relay = Relay::started(requests.to_vec());
+            relay.answered(0);
+            *locked(&relay.blobs.harmed) = Some((parts[1], harm));
+            let calls = relay.blob_calls();
+            let want = [
+                batch(&fresh, &second),
+                BlobCall::Within(ContentHash::of(&second[..8_192]), 20_000),
+                BlobCall::Within(parts[1], 11_808),
+                BlobCall::Put(parts[1]),
+                BlobCall::Within(parts[1], 11_808),
+                BlobCall::Within(parts[2], 3_616),
+            ];
+            assert_eq!(calls[..want.len()], want, "{harm:?}, {fresh:?}");
+            puts_the_answer(&calls[want.len()..]);
+            assert_eq!(relay.sent(), (0, 2), "{harm:?}, {fresh:?}");
+            relay.holds(&bodies);
+            relay.rebuilds(&bodies);
+        }
     }
 }
 
@@ -522,29 +539,33 @@ fn a_shared_part_that_its_second_put_leaves_unmended_refuses_the_call_ahead_of_i
         (Harm::Grown, false, KernelError::Trace(length)),
         (Harm::Lost, true, refused),
     ];
-    for (harm, put_refused, error) in legs {
-        let request = RunRequest::ProviderCall(body.clone());
-        let mut relay = Relay::started(vec![request.clone(), request.clone(), request]);
-        relay.answered(0);
-        let spent = relay.spent();
-        *locked(&relay.blobs.harmed) = Some((last, harm));
-        *locked(&relay.blobs.lasting) = true;
-        *locked(&relay.blobs.refused) = put_refused.then_some(last);
-        let (answer, calls) = relay.during(|relay| relay.refused());
-        assert_eq!(answer, error, "{harm:?}, a refused put {put_refused}");
-        let mut want = vec![batch(&[], &body)];
-        want.extend(read_back(&body));
-        want.push(BlobCall::Put(last));
-        if !put_refused {
-            want.push(BlobCall::Within(last, 3_616));
+    for (second, fresh) in repeated_and_changed_in_its_first_part(&body) {
+        for (harm, put_refused, error) in legs.clone() {
+            let leg = format!("{harm:?}, a refused put {put_refused}, {fresh:?}");
+            let bodies = [&body, &second, &second].map(Clone::clone);
+            let requests = bodies.map(RunRequest::ProviderCall);
+            let mut relay = Relay::started(requests.to_vec());
+            relay.answered(0);
+            let spent = relay.spent();
+            *locked(&relay.blobs.harmed) = Some((last, harm));
+            *locked(&relay.blobs.lasting) = true;
+            *locked(&relay.blobs.refused) = put_refused.then_some(last);
+            let (answer, calls) = relay.during(|relay| relay.refused());
+            assert_eq!(answer, error, "{leg}");
+            let mut want = vec![batch(&fresh, &second)];
+            want.extend(read_back(&second));
+            want.push(BlobCall::Put(last));
+            if !put_refused {
+                want.push(BlobCall::Within(last, 3_616));
+            }
+            assert_eq!(calls, want, "{leg}");
+            assert_eq!(relay.sent(), (0, 1), "{leg}");
+            assert_eq!((spent.0, relay.spent()), (0, spent), "{leg}");
+            relay.holds(std::slice::from_ref(&body));
+            *locked(&relay.blobs.harmed) = None;
+            relay.answered(0);
+            relay.holds(&[body.clone(), second.clone()]);
         }
-        assert_eq!(calls, want, "{harm:?}, a refused put {put_refused}");
-        assert_eq!(relay.sent(), (0, 1));
-        assert_eq!((spent.0, relay.spent()), (0, spent));
-        relay.holds(std::slice::from_ref(&body));
-        *locked(&relay.blobs.harmed) = None;
-        relay.answered(0);
-        relay.holds(&[body.clone(), body.clone()]);
     }
 }
 
@@ -573,6 +594,7 @@ fn a_shared_part_whose_read_fails_refuses_the_call_ahead_of_its_send() {
         let request = RunRequest::ProviderCall(body.clone());
         let mut relay = Relay::started(vec![request.clone(), request.clone(), request]);
         relay.answered(0);
+        let spent = relay.spent();
         *locked(&relay.blobs.harmed) = Some((parts[1], Harm::Unread(kind)));
         let refused = RunReply::Refused(RunRefusal::Invalid);
         let (answer, calls) = relay.during(|relay| relay.relayed().1);
@@ -581,6 +603,7 @@ fn a_shared_part_whose_read_fails_refuses_the_call_ahead_of_its_send() {
         want.extend_from_slice(&read_back(&body)[..2]);
         assert_eq!(calls, want, "{kind:?}");
         assert_eq!(relay.sent(), (0, 1), "{kind:?}");
+        assert_eq!((spent.0, relay.spent()), (0, spent), "{kind:?}");
         *locked(&relay.blobs.harmed) = None;
         relay.answered(0);
         relay.holds(&[body.clone(), body]);
