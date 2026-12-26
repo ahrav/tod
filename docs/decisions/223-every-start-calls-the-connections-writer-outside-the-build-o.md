@@ -58,9 +58,9 @@ and the sentence is a row of the documents list.
 **Its ground.**
 
 - The service's start refuses every store directory that is not on XFS. `on_xfs`, at line 225 of
-  `crates/tod/src/serve/setup.rs`, refuses a directory whose file system type reads as anything but `xfs`. `judge` calls
-  it at line 419 for the data directory, `records`, `blobs` and `spool`, and every start reaches `judge` through `open`
-  (lines 164 and 396). A first start also calls it at line 146 for `var/tod`, ahead of the build of `data`.
+  `crates/tod/src/serve/setup.rs`, refuses a directory whose file system type reads as anything but `xfs`. `judge_with`
+  calls it for the data directory, `records`, `blobs` and `spool`, and every start reaches `judge_with` through `open`.
+  A first start also calls it at line 146 for `var/tod`, ahead of the build of `data`.
 - Each start's first use of a compartment writes its log again, syncs it, copies every frame into the main file and syncs
   that file, so what a refused sync left in doubt is written and synced again by the restart. The step is `first_use` of
   `crates/tod-blob-fs/src/write.rs`. It writes and copies where the log holds bytes, and syncs an empty log alone.
