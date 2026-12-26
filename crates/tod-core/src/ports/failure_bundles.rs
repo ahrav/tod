@@ -746,9 +746,7 @@ mod finding_tests {
 
     #[test]
     fn each_field_changed_alone_gives_another_finding() {
-        let base = finding("build-7", 300, "i2");
-        assert!(base.is_ok());
-        assert_eq!(finding("build-7", 300, "i2"), base);
+        let base = finding("build-7", 300, "i2").unwrap();
         let rows = [
             ("build-8", 300, "i2"),
             ("build-7", 301, "i2"),
@@ -757,19 +755,22 @@ mod finding_tests {
             ("build-7", 300, "i3"),
         ];
         for (build, seed, invariant) in rows {
-            let other = finding(build, seed, invariant);
-            assert!(other.is_ok());
+            let other = finding(build, seed, invariant).unwrap();
             assert_ne!(other, base, "{build} {seed} {invariant}");
         }
     }
 
     #[test]
+    fn the_texts_are_hashed_as_given() {
+        let found = finding("Build-7 ", 300, "E\u{301}").unwrap();
+        assert_eq!(found.to_string(), "000000000000c5a99a188694ba3c9936");
+    }
+
+    #[test]
     fn two_splits_of_one_text_are_two_findings() {
-        let seed = 7_089_336_938_131_513_954;
-        assert_eq!(seed, u64::from_le_bytes([b'b'; 8]));
-        let (one, two) = (finding("ab", seed, "c"), finding("a", seed, "bc"));
-        assert!(one.is_ok() && two.is_ok());
-        assert_ne!(one, two);
+        let all_b = 7_089_336_938_131_513_954;
+        let (one, two) = (finding("ab", all_b, "c"), finding("a", all_b, "bc"));
+        assert_ne!(one.unwrap(), two.unwrap());
     }
 
     #[test]

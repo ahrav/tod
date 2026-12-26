@@ -28,9 +28,10 @@ ids that draw from a digest take it: `call_note_id` in `verbs.rs`, `Alert::id`, 
 `00000000000054f99d4d7da291ef1360`. The build `build-7`, the seed 300 and the invariant `i2` give
 `000000000000be7d2180a04044e4c087`.
 
-**A stored identity.** The id stands in three stored places: an event's subjects, a task's `serves`, and inside the
-digest of the id of every operation whose task serves a finding. The version byte is hashed first and cannot be read back
-from the id. Three rules hold from the first deployed store on:
+**A stored identity.** The id stands in four stored places: an arrival's subjects in the intake spool, an event's
+subjects, a task's `serves`, and inside the digest of the id of every operation whose task serves a finding. The version
+byte is hashed first and cannot be read back from the id. A new version gives a finding a second id. Three rules hold
+from the first deployed store on:
 
 1. The hashed bytes of version 1 and the two known answers are fixed values. They are never edited, and the derivation
    never changes without a new version byte.
@@ -39,13 +40,21 @@ from the id. Three rules hold from the first deployed store on:
    another triple for bytes that typed as a bundle before is a change of the finding.
 3. The accepted values never narrow: a build and an invariant of 1 to 256 bytes keep their ids.
 
-The first two follow the rule on a later encoding version in the operation id's entry, cited above, and the third
-follows `34-the-rules-that-keep-stored-bytes-stable.md`: "The values a stored identity accepts, the key identities and
-`DeliveryId` among them, never narrow".
+`66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` lets a lower figure bind `FailureBundle::encode` alone. Such
+a figure does not bind `finding` or the envelope's typing: both keep taking 256 bytes.
 
-**The width.** An id holds 80 digest bits. A sender that wants to suppress another sender's bundle needs a second bundle
-of the same id, about 2^80 digests. Two bundles of one id from one sender cost about 2^40 digests and suppress that
-sender's own bundle.
+`34-the-rules-that-keep-stored-bytes-stable.md` holds the ground of rules 1 and 3: "A golden constant is never edited."
+and "The values a stored identity accepts, the key identities and `DeliveryId` among them, never narrow". Rule 1 also
+rests on the version byte of the operation id's entry, cited above. The ticket that builds a second version states how one
+finding keeps one id across the two, as `3-admission-reuses-stored-operation-ids-across-encoding-versio.md` asks for an
+operation id. Rule 2 is this file's own.
+
+**The width.** An id holds 80 digest bits. A second triple with a given id costs about 2^80 digests, and two triples of
+one id cost about 2^40.
+
+**A finding holds no sender.** Two senders that post one triple have one finding, at no cost of search. A sender that
+posts a triple ahead of the true failure decides that finding's one report, once a later ticket of issue 517 writes
+reports. So which sender may use the feed word `dst` is a deployment's condition.
 
 **The port.** The file gains the function, the constant, one import and a second test module, and no line of it changes.
 `66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` added items the same way: "The provisional port gains items
@@ -59,3 +68,5 @@ where the port's bounds and its error stand.
 
 `finding_tests` in the port's file holds the two known answers, each field changed alone with bits 32 and 63 of the seed
 among them, the two splits at the seed 7089336938131513954, whose eight bytes are all `b`, and the bounds of both texts.
+A further pinned id holds rule 2: the build `Build-7 ` with its space at the end, the seed 300 and an invariant of `E`
+and the combining accent U+0301 give `000000000000c5a99a188694ba3c9936`.

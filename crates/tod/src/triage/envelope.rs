@@ -1,10 +1,9 @@
-//! `decode` types the bytes of a stored delivery in the feed's envelope,
-//! `{"v":1,"feed":"<word>","id":"<key>","body":...}`.
+//! `decode` types the bytes of a stored delivery by the members `v`, `feed` and `body` of the feed's envelope.
 
 use std::fmt;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, Error, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, Error, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 use tod_core::records::Locator;
@@ -60,26 +59,10 @@ struct Envelope {
 #[derive(Deserialize)]
 struct Body {
     build: String,
-    seed: Seed,
+    #[serde(deserialize_with = "seed")]
+    seed: u64,
     invariant: String,
     artifacts: Vec<Locator>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Seed {
-    Token(u64),
-    Text(String),
-}
-
-impl Seed {
-    fn value(&self) -> Option<u64> {
-        match self {
-            Self::Token(seed) => Some(*seed),
-            Self::Text(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
-            Self::Text(_) => None,
-        }
-    }
 }
 
 impl Body {
@@ -87,10 +70,9 @@ impl Body {
         let within = (1..=MAX_BUILD_LEN).contains(&self.build.len())
             && (1..=MAX_INVARIANT_LEN).contains(&self.invariant.len())
             && self.artifacts.len() <= MAX_ARTIFACTS;
-        let seed = self.seed.value().filter(|_| within)?;
-        Some(Typed::Bundle {
+        within.then_some(Typed::Bundle {
             build: self.build,
-            seed,
+            seed: self.seed,
             invariant: self.invariant,
             artifacts: self.artifacts,
         })
@@ -119,6 +101,30 @@ fn null_or_object<'de, D: Deserializer<'de>>(body: D) -> Result<Option<Body>, D:
     }
 
     body.deserialize_any(NullOrObject)
+}
+
+fn seed<'de, D: Deserializer<'de>>(seed: D) -> Result<u64, D::Error> {
+    struct Seed;
+
+    impl Visitor<'_> for Seed {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a u64 as a number or as ASCII digits")
+        }
+
+        fn visit_u64<E: Error>(self, seed: u64) -> Result<u64, E> {
+            Ok(seed)
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<u64, E> {
+            let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+            let seed = text.parse().ok().filter(|_| digits);
+            seed.ok_or_else(|| E::invalid_value(Unexpected::Str(text), &self))
+        }
+    }
+
+    seed.deserialize_any(Seed)
 }
 
 #[cfg(test)]
@@ -187,6 +193,16 @@ mod tests {
     }
 
     #[test]
+    fn a_text_is_given_as_it_was_sent() {
+        let (sent, held) = (r#"" \u0045\u0301 ""#, " E\u{301} ");
+        let artifacts = || vec![locator("runs/7/log"), locator("runs/7/trace")];
+        let build = bundle(held, SEED, "no reply is lost", artifacts());
+        types(&with("build", sent), &build);
+        let invariant = bundle("build-7", SEED, held, artifacts());
+        types(&with("invariant", sent), &invariant);
+    }
+
+    #[test]
     fn a_seed_is_a_u64_as_a_token_or_as_digits() {
         for seed in ["18446744073709551615", r#""18446744073709551615""#] {
             types(&with("seed", seed), &invented(u64::MAX));
@@ -198,6 +214,7 @@ mod tests {
             "300.0",
             "3e2",
             r#"" 300""#,
+            r#""+300""#,
         ];
         for seed in refused {
             types(&with("seed", seed), &Typed::Neither);
@@ -205,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_past_its_bound_is_neither() {
+    fn a_text_outside_its_bound_is_neither() {
         let text = |len: usize| format!(r#""{}""#, "x".repeat(len));
         let artifacts = || vec![locator("runs/7/log"), locator("runs/7/trace")];
         let build = "x".repeat(MAX_BUILD_LEN);
@@ -219,7 +236,11 @@ mod tests {
             &bundle("build-7", SEED, &invariant, artifacts()),
         );
         for (name, bound) in [("build", MAX_BUILD_LEN), ("invariant", MAX_INVARIANT_LEN)] {
-            types(&with(name, &text(bound + 1)), &Typed::Neither);
+            for len in [0, bound + 1] {
+                types(&with(name, &text(len)), &Typed::Neither);
+            }
+            let wide = "\u{e9}".repeat(bound / 2 + 1);
+            types(&with(name, &format!(r#""{wide}""#)), &Typed::Neither);
         }
     }
 
@@ -293,9 +314,13 @@ mod tests {
         types(&whole.replacen(r#""v":1"#, r#""v":2"#, 1), &Typed::Neither);
         let values = FIELDS.map(|(_, value)| value).join(",");
         types(&envelope("dst", &format!("[{values}]")), &Typed::Neither);
+        types(
+            &format!(r#"[1,"dst",{}]"#, object(&FIELDS)),
+            &Typed::Neither,
+        );
         types(&format!("{whole}x"), &Typed::Neither);
         let mut bytes = whole.into_bytes();
-        let at = bytes.windows(7).position(|text| text == b"build-7");
+        let at = bytes.windows(7).position(|text| text == b"run-7/1");
         bytes[at.unwrap()] = 0xff;
         assert_eq!(decode(&bytes), Typed::Neither);
     }

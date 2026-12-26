@@ -6,7 +6,7 @@ use tod_core::ports::record_store::{
     Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
 };
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event,
     InstructionVersion, ModelVersion, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId,
@@ -54,9 +54,9 @@ impl World {
         let ports = InMemoryPorts::new(seed);
         ports.record_store().set(START);
         ports.clock().set(START);
-        let publish = |authority: Authority| authority.with_publish(private_destination());
+        let publish = Authority::empty().with_publish(private_destination());
         let triage = home(&ports, "triage", publish);
-        let held = home(&ports, "held", |authority| authority);
+        let held = home(&ports, "held", Authority::empty());
         let run_tasks = Arc::new(Mutex::new(Vec::new()));
         let runner = Arc::new(InMemoryRunner::default());
         let submitted = run_tasks.clone();
@@ -65,14 +65,7 @@ impl World {
             tasks.push(task);
             Box::new(Exits)
         }));
-        let policy = ProviderPolicy::new(
-            ModelVersion::new("model-1").unwrap(),
-            InstructionVersion::new("triage-1").unwrap(),
-            64,
-        );
-        let worker = Worker::new(ports.ports(), runner, vec![triage.source.clone()], LIMITS)
-            .unwrap()
-            .with_provider(policy, Cost::from_billionths(0));
+        let worker = worker(ports.ports(), runner, &triage.source);
         let own = ports.worker().ports();
         let id = WorkerId::mint(START, own.entropy.next_u128()).unwrap();
         Self {
@@ -85,12 +78,12 @@ impl World {
         }
     }
 
-    pub fn push(&self, routed: &Routed) {
+    pub fn push(&self, routed: Routed) {
         let home = match routed.source {
             Source::Triage => &self.triage,
             Source::Held => &self.held,
         };
-        self.push_to(home, routed.arrival.clone());
+        self.push_to(home, routed.arrival);
     }
 
     pub fn push_to(&self, home: &Home, arrival: Arrival) {
@@ -131,11 +124,22 @@ impl World {
     }
 }
 
-fn home(ports: &InMemoryPorts, name: &str, publish: impl FnOnce(Authority) -> Authority) -> Home {
+fn worker(ports: Ports, runner: Arc<InMemoryRunner>, source: &SourceId) -> Worker {
+    let policy = ProviderPolicy::new(
+        ModelVersion::new("model-1").unwrap(),
+        InstructionVersion::new("triage-1").unwrap(),
+        64,
+    );
+    Worker::new(ports, runner, vec![source.clone()], LIMITS)
+        .unwrap()
+        .with_provider(policy, Cost::from_billionths(0))
+}
+
+fn home(ports: &InMemoryPorts, name: &str, authority: Authority) -> Home {
     let scope = ScopeId::mint(START, ports.ports().entropy.next_u128()).unwrap();
     let compartment = CompartmentId::of(scope);
     let source = SourceId::new(name).unwrap();
-    let authority = publish(Authority::empty().with_read(compartment));
+    let authority = authority.with_read(compartment);
     let row = Scope::new(scope, authority, Budget::capped_at(CAP), compartment, START);
     let cursor = SourceCursor::new(source.clone(), STALE_AFTER_MS, scope, compartment, START);
     let transaction = Transaction::new()
