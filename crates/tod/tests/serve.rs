@@ -9950,6 +9950,16 @@ mod the_status_judges_a_root_as_a_start_does {
 
     const FAILED: &str = "tod status: the stores did not open: ";
     const OWN: u64 = tod_core::records::FORM_LEVEL.get();
+    const INDEX: &str = "the main file and its log are not of one life (index): a page that the index counts as \
+                         copied does not stand in the main file as its frame in the log holds it; if no hand put \
+                         these files back and no earlier refusal said that this store's log does not stand on the \
+                         volume, the volume lost writes of the main file, and the log still holds each frame that \
+                         was compared: take this store's -shm file away and start again; else lay the whole \
+                         directory of one copy";
+    const TAIL: &str = "the main file and its log are not of one life (tail): the main file does not hold the \
+                        pages that the last whole pass of this log wrote, and events handled ahead of that pass \
+                        may be absent from this volume; the volume lost writes, or the files were put back from \
+                        copies of two ages; lay the whole directory of one copy";
 
     pub(super) fn word(word: &str, root: &Path, task: Option<&str>) -> Ran {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
@@ -10771,23 +10781,19 @@ mod the_status_judges_a_root_as_a_start_does {
                 .then_some("tail")
         };
         let rows = [
-            (of_records, "index", Reason::Stores, &records),
-            (of_spool, "tail", Reason::Spool, &spool),
+            (of_records, INDEX, Reason::Stores, &records),
+            (of_spool, TAIL, Reason::Spool, &spool),
         ];
         let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
-        for (read_pair, read, reason, main) in rows {
+        for (read_pair, found, reason, main) in rows {
             let fns = tod::serve::host::HostFns {
                 read_pair,
                 ..tod::serve::host::HostFns::system()
             };
             let lease = tod::stores::lock(&data).expect("the root's lease");
             let judged = tod::serve::setup::judge(&data, user(&case), &clock, lease, fns);
-            let found = format!(
-                "the main file and its log are not of one life ({read}); \
-                 lay the whole directory of one copy"
-            );
             let refusal = Refusal::new(reason, main.display(), found);
-            assert_eq!(judged.map(drop), Err(refusal), "{read}");
+            assert_eq!(judged.map(drop), Err(refusal), "{found}");
         }
         case.finish();
     }
@@ -10933,6 +10939,377 @@ mod the_status_judges_a_root_as_a_start_does {
             assert!(bytes_under(&data) == laid, "{name} changed a file");
         }
         case.finish();
+    }
+
+    mod a_volume_that_loses_writes {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        use std::fs::File;
+        use std::io;
+        use std::ops::Range;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        use std::path::PathBuf;
+        use tod::serve::host::HostFns;
+        use tod::serve::setup;
+        use tod_core::ports::intake::Intake;
+        use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind};
+        use tod_intake_spool::IntakeSpool;
+        use tod_store_sqlite::SqliteStore;
+
+        thread_local! {
+            static VOLUME: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+            static ADVICES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn beside(main: &Path, suffix: &str) -> PathBuf {
+            let mut path = main.as_os_str().to_owned();
+            path.push(suffix);
+            path.into()
+        }
+
+        /// The three files' bytes: the main file, the log and the index.
+        #[derive(Clone)]
+        struct Image([Vec<u8>; 3]);
+
+        impl Image {
+            fn of(main: &Path) -> Self {
+                let read = |end| fs::read(beside(main, end)).expect("a file of the store");
+                Self(["", "-wal", "-shm"].map(read))
+            }
+
+            fn lay(&self, main: &Path) {
+                for (end, bytes) in ["", "-wal", "-shm"].into_iter().zip(&self.0) {
+                    let path = beside(main, end);
+                    fs::write(&path, bytes).expect("a file of the image");
+                    mode(&path, 0o600);
+                }
+            }
+        }
+
+        fn holds(files: [(PathBuf, &Vec<u8>); 2]) {
+            VOLUME.set(files.map(|(path, bytes)| (path, bytes.clone())).to_vec());
+        }
+
+        fn from_the_volume(file: &File) -> io::Result<bool> {
+            ADVICES.set(ADVICES.get() + 1);
+            let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            let cached = usize::try_from(file.metadata()?.len()).expect("a length");
+            VOLUME.with_borrow(|volume| {
+                let Some((_, kept)) = volume.iter().find(|(name, _)| *name == path) else {
+                    return Ok(true);
+                };
+                assert!(kept.len() <= cached, "{path:?}: {cached} cached bytes");
+                let mut bytes = kept.clone();
+                bytes.resize(cached, 0);
+                file.write_all_at(&bytes, 0)?;
+                Ok(true)
+            })
+        }
+
+        fn fns() -> HostFns {
+            HostFns {
+                sole: |path| {
+                    let file = File::options().read(true).write(true).open(path);
+                    file.map(Some)
+                },
+                advise: from_the_volume,
+                leased: |_| Ok(true),
+                ..HostFns::system()
+            }
+        }
+
+        fn judged(case: &Case, fns: HostFns) -> Result<setup::Opened, Refusal> {
+            let data = case.layout().data().to_path_buf();
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let clock = StoreClock::at(START).host();
+            setup::judge(&data, user(case), &clock, lease, fns)
+        }
+
+        /// `pass` copies every frame of the log through a second connection beside the store's handle.
+        fn pass(main: &Path) {
+            let second = rusqlite::Connection::open(main).expect("a second connection");
+            let ran = second.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+                Ok([0, 1, 2].map(|at| row.get::<_, i64>(at).expect("a count")))
+            });
+            let [busy, frames, copied] = ran.expect("a pass");
+            assert_eq!((busy, frames), (0, copied), "each frame is copied");
+            assert!(frames > 0, "a pass over frames");
+        }
+
+        fn event_id(n: u64) -> EventId {
+            let at = Timestamp::from_millis(START);
+            EventId::mint(at, u128::from(n) + 1).expect("an event id")
+        }
+
+        struct Records {
+            case: Case,
+            main: PathBuf,
+            store: SqliteStore,
+            scope: ScopeId,
+        }
+
+        impl Records {
+            fn new(name: &str) -> Self {
+                let case = Case::new(name);
+                assert_eq!(start(&case), 0);
+                let records = support::open_records(&case.layout(), &StoreClock::at(START));
+                let scope = support::registered(&records);
+                drop(records);
+                let dir = case.layout().data().join("records");
+                let store = SqliteStore::open(&dir, StoreClock::at(START).host());
+                Self {
+                    main: dir.join(tod_store_sqlite::FILE_NAME),
+                    store: store.expect("the record store's handle"),
+                    case,
+                    scope,
+                }
+            }
+
+            fn commit(&self, events: Range<u64>) {
+                for n in events {
+                    let key = DeliveryKey::new(&format!("event-{n}")).expect("a key");
+                    let event = Event::new(
+                        event_id(n),
+                        DeliveryId::new(support::source(), key),
+                        EventKind::new("feed.mail").expect("a kind"),
+                        ContentHash::of(&n.to_be_bytes()),
+                        self.scope,
+                        CompartmentId::of(self.scope),
+                        Timestamp::from_millis(START),
+                    );
+                    let put = Transaction::new().put(Record::Event(event), Expect::Absent);
+                    self.store.commit(put).expect("one event a commit");
+                }
+            }
+
+            fn image(&self) -> Image {
+                Image::of(&self.main)
+            }
+
+            fn killed(self) -> (Case, PathBuf, Image) {
+                let cached = self.image();
+                drop(self.store);
+                cached.lay(&self.main);
+                (self.case, self.main, cached)
+            }
+        }
+
+        fn present(opened: &setup::Opened, events: Range<u64>) -> Vec<u64> {
+            let stands = |n: &u64| {
+                let row = opened.records.get(&Key::Event(event_id(*n)));
+                row.expect("a read by key").is_some()
+            };
+            events.filter(stands).collect()
+        }
+
+        fn refused_with(case: Case, main: &Path, index: &[u8], found: &str) {
+            let refusal = Refusal::new(Reason::Stores, main.display(), found);
+            assert_eq!(judged(&case, fns()).map(drop), Err(refusal));
+            let kept = fs::read(beside(main, "-shm")).expect("the index");
+            assert!(kept == index, "the refusal changed the index");
+            case.finish();
+        }
+
+        #[test]
+        fn s10_a_start_over_lost_last_writes_reads_each_event_ahead_of_the_loss() {
+            let records = Records::new("lost-writes-last");
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..15);
+            let moment = records.image();
+            records.commit(15..60);
+            pass(&records.main);
+            records.commit(60..63);
+            let (case, main, cached) = records.killed();
+            assert!(moment.0[1][..32] != cached.0[1][..32], "a log anew");
+            holds([
+                (main.clone(), &moment.0[0]),
+                (beside(&main, "-wal"), &moment.0[1]),
+            ]);
+            let opened = judged(&case, fns()).expect("the start comes up");
+            let ahead: Vec<u64> = (0..15).collect();
+            assert_eq!(present(&opened, 0..63), ahead);
+            drop(opened);
+            case.finish();
+        }
+
+        #[test]
+        fn s11_a_log_that_moved_behind_the_step_s_first_read_refuses_the_start() {
+            let records = Records::new("lost-writes-moved");
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..15);
+            let moment = records.image();
+            records.commit(15..27);
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            assert!(moment.0[1][..32] == cached.0[1][..32], "one log");
+            holds([
+                (main.clone(), &moment.0[0]),
+                (beside(&main, "-wal"), &moment.0[1]),
+            ]);
+            let found = format!(
+                "the log of {} does not stand on the volume as this start first read it; the volume lost \
+                 writes, and events handled behind them may be absent from this volume; lay the whole \
+                 directory of one copy",
+                main.display()
+            );
+            refused_with(case, &main, &cached.0[2], &found);
+        }
+
+        #[test]
+        fn s12_a_start_over_a_lost_pass_whose_log_held_reads_every_event() {
+            let records = Records::new("lost-writes-pass");
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..20);
+            let before = records.image();
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            holds([
+                (main.clone(), &before.0[0]),
+                (beside(&main, "-wal"), &cached.0[1]),
+            ]);
+            let opened = judged(&case, fns()).expect("the start comes up");
+            let every: Vec<u64> = (0..20).collect();
+            assert_eq!(present(&opened, 0..20), every);
+            drop(opened);
+            case.finish();
+        }
+
+        #[test]
+        fn s13_a_lost_pass_behind_a_log_that_started_anew_refuses_the_start() {
+            for more in [1, 3] {
+                let records = Records::new(&format!("lost-writes-anew-{more}"));
+                records.commit(0..12);
+                pass(&records.main);
+                records.commit(12..20);
+                let before = records.image();
+                pass(&records.main);
+                records.commit(20..20 + more);
+                let (case, main, cached) = records.killed();
+                assert!(before.0[1][..32] != cached.0[1][..32], "a log anew");
+                holds([
+                    (main.clone(), &before.0[0]),
+                    (beside(&main, "-wal"), &cached.0[1]),
+                ]);
+                refused_with(case, &main, &cached.0[2], TAIL);
+            }
+        }
+
+        const SPOOLED: [&str; 20] = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+            "r", "s", "t",
+        ];
+
+        /// `spooled` leaves the spool behind a second pass and `more` appends, and returns the image from ahead of
+        /// that pass with the image of the kill.
+        fn spooled(name: &str, more: &[&str]) -> (Case, PathBuf, Image, Image) {
+            let case = Case::new(name);
+            assert_eq!(start(&case), 0);
+            let dir = case.layout().data().join("spool");
+            let main = dir.join(tod_intake_spool::FILE_NAME);
+            let spool = IntakeSpool::open(&dir).expect("the spool's handle");
+            let append = |ids: &[&str]| {
+                for id in ids {
+                    let taken = spool.append(&support::source(), &support::arrival(id));
+                    taken.expect("one event a commit");
+                }
+            };
+            append(&SPOOLED[..12]);
+            pass(&main);
+            append(&SPOOLED[12..]);
+            let before = Image::of(&main);
+            pass(&main);
+            append(more);
+            let cached = Image::of(&main);
+            drop(spool);
+            cached.lay(&main);
+            (case, main, before, cached)
+        }
+
+        fn reads_every_spooled(opened: &setup::Opened) {
+            let batch = opened.spool.read(&support::source(), Position::START, 64);
+            let batch = batch.expect("a read of the spool");
+            let keys: Vec<&str> = batch
+                .arrivals()
+                .iter()
+                .map(|one| one.key().as_str())
+                .collect();
+            assert_eq!(keys, SPOOLED);
+        }
+
+        #[test]
+        fn s14_the_step_of_a_word_cuts_the_index_of_a_spool_that_the_word_does_not_open() {
+            let (case, main, before, cached) = spooled("lost-writes-spool", &[]);
+            holds([
+                (main.clone(), &before.0[0]),
+                (beside(&main, "-wal"), &cached.0[1]),
+            ]);
+            let mains = setup::every_main_file(case.layout().data()).expect("the word's list");
+            assert_eq!(fns().drop_logs(&mains), Ok(()));
+            assert_eq!(fns().read_pairs(&mains), None);
+            let index = fs::metadata(beside(&main, "-shm")).expect("the index");
+            assert_eq!(index.len(), 3, "the cut");
+            let opened = judged(&case, fns()).expect("the start comes up");
+            reads_every_spooled(&opened);
+            drop(opened);
+            case.finish();
+        }
+
+        #[test]
+        fn s15_pause_over_a_lost_pass_that_the_cache_no_longer_hides_names_what_the_volume_lacks() {
+            for (more, found) in [(&[][..], INDEX), (&["u", "v"][..], TAIL)] {
+                let name = format!("lost-writes-pause-{}", more.len());
+                let (case, main, before, _) = spooled(&name, more);
+                fs::write(&main, &before.0[0]).expect("the volume's main file");
+                let data = case.layout().data().to_path_buf();
+                let laid = bytes_under(&data);
+                let ran = word("pause", &data, None);
+                let line = format!(
+                    "tod pause: the stores did not open: spool: {}: {found}\n",
+                    main.display()
+                );
+                assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
+                assert!(ran.stdout.is_empty(), "{ran:?}");
+                assert!(bytes_under(&data) == laid, "the word changed a file");
+                case.finish();
+            }
+        }
+
+        #[test]
+        fn s16_the_step_cuts_no_index_beside_a_second_handle_and_cuts_it_behind_the_close() {
+            let (case, main, before, cached) = spooled("lost-writes-holder", &[]);
+            fs::write(&main, &before.0[0]).expect("the volume's main file");
+            let index = beside(&main, "-shm");
+            fs::write(&index, &before.0[2]).expect("the index from ahead of the pass");
+            VOLUME.set(vec![(index.clone(), cached.0[2].clone())]);
+            let fns = HostFns {
+                advise: |_| {
+                    ADVICES.set(ADVICES.get() + 1);
+                    VOLUME.with_borrow(|volume| {
+                        let (index, bytes) = &volume[0];
+                        fs::write(index, bytes)
+                    })?;
+                    Ok(true)
+                },
+                ..HostFns::system()
+            };
+            let data = case.layout().data().to_path_buf();
+            let mains = setup::every_main_file(&data).expect("the word's list");
+            let laid = bytes_under(&data);
+            let holder = File::open(&main).expect("a second handle");
+            let held = tod::stores::Error::Held(main.clone());
+            assert_eq!(fns.drop_logs(&mains), Err(held));
+            assert_eq!(ADVICES.get(), 0, "no advice beside the holder");
+            assert!(bytes_under(&data) == laid, "the step changed a file");
+            drop(holder);
+            assert_eq!(fns.drop_logs(&mains), Ok(()));
+            assert_eq!(ADVICES.get(), 2, "the main file and its log");
+            assert_eq!(fs::metadata(&index).expect("the index").len(), 3, "the cut");
+            case.finish();
+        }
     }
 }
 

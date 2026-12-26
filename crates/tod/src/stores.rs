@@ -13,9 +13,10 @@
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +28,8 @@ use tod_store_sqlite::{HostClock, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
+const PIECE: usize = 1 << 20;
+const CUT: u64 = 3;
 
 #[derive(Debug)]
 pub struct Stores {
@@ -50,8 +53,16 @@ pub enum Error {
     /// `drop_logs` returns `Held` with the main file when `sole` returns an error for the main file or its log,
     /// or when `leased` returns `Ok(false)` or `Err(_)` for either file.
     Held(PathBuf),
-    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on its log.
+    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on `main_lease` or
+    /// `log_lease`, or when `digest` fails on `log_lease`.
     Log(PathBuf, ErrorKind),
+    /// `Told` carries the main file's path and the word that `read` returned.
+    Told(PathBuf, &'static str),
+    /// `drop_logs` returns `Moved` with the main file when `read` answers `index` behind `advise` and `read_log`
+    /// returns another digest than `first`.
+    Moved(PathBuf),
+    /// `drop_logs` returns `Uncut` with the main file and the error's kind when `cut_index` fails.
+    Uncut(PathBuf, ErrorKind),
 }
 
 impl Error {
@@ -90,6 +101,20 @@ impl fmt::Display for Error {
             Self::Log(main, kind) => {
                 write!(f, "the advice on the log of {}: {kind}", main.display())
             }
+            Self::Told(_, read) => write!(
+                f,
+                "the main file and its log are not of one life ({read}){}",
+                act(read)
+            ),
+            Self::Moved(main) => write!(
+                f,
+                "the log of {} does not stand on the volume as this start first read it; the volume lost writes, \
+                 and events handled behind them may be absent from this volume; lay the whole directory of one copy",
+                main.display()
+            ),
+            Self::Uncut(main, kind) => {
+                write!(f, "the cut of the index of {}: {kind}", main.display())
+            }
         }
     }
 }
@@ -102,6 +127,24 @@ impl std::error::Error for Error {
             Self::Blobs(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+fn act(read: &str) -> &'static str {
+    match read {
+        "index" => {
+            ": a page that the index counts as copied does not stand in the main file as its frame in the log \
+             holds it; if no hand put these files back and no earlier refusal said that this store's log does \
+             not stand on the volume, the volume lost writes of the main file, and the log still holds each \
+             frame that was compared: take this store's -shm file away and start again; else lay the whole \
+             directory of one copy"
+        }
+        "tail" => {
+            ": the main file does not hold the pages that the last whole pass of this log wrote, and events \
+             handled ahead of that pass may be absent from this volume; the volume lost writes, or the files \
+             were put back from copies of two ages; lay the whole directory of one copy"
+        }
+        _ => "; lay the whole directory of one copy",
     }
 }
 
@@ -243,10 +286,11 @@ pub fn drop_logs(
     sole: fn(&Path) -> io::Result<Option<File>>,
     advise: fn(&File) -> io::Result<bool>,
     leased: fn(&File) -> io::Result<bool>,
+    read: fn(&File, &File, &Path) -> Option<&'static str>,
 ) -> Result<(), Error> {
     let mut held = Vec::new();
     for main in mains {
-        let log = log_of(main);
+        let log = beside(main, "-wal");
         match fs::symlink_metadata(&log) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Ok(found) if found.len() == 0 => continue,
@@ -260,21 +304,73 @@ pub fn drop_logs(
         };
         held.push((main, main_lease, log_lease));
     }
+    let failed = |main: &PathBuf, error: io::Error| Error::Log(main.clone(), error.kind());
+    let read_log = |main, log_lease| digest(log_lease).map_err(|error| failed(main, error));
+    let mut digests = Vec::new();
     for (main, _, log_lease) in &held {
-        advise(log_lease).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
+        digests.push(read_log(main, log_lease)?);
     }
     for (main, main_lease, log_lease) in &held {
-        if !(leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false)) {
-            return Err(Error::Held((*main).clone()));
+        if let Some(word) = read(main_lease, log_lease, main) {
+            return Err(Error::Told((*main).clone(), word));
         }
+    }
+    let stands = |main: &PathBuf, main_lease, log_lease| {
+        let held = leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false);
+        held.then_some(()).ok_or_else(|| Error::Held(main.clone()))
+    };
+    for ((main, main_lease, log_lease), first) in held.iter().zip(digests) {
+        for lease in [main_lease, log_lease] {
+            advise(lease).map_err(|error| failed(main, error))?;
+        }
+        if read(main_lease, log_lease, main) != Some("index") {
+            continue;
+        }
+        if read_log(main, log_lease)? != first {
+            return Err(Error::Moved((*main).clone()));
+        }
+        stands(main, main_lease, log_lease)?;
+        cut_index(main).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
+    }
+    for (main, main_lease, log_lease) in &held {
+        stands(main, main_lease, log_lease)?;
     }
     Ok(())
 }
 
-fn log_of(main: &Path) -> PathBuf {
-    let mut log = main.as_os_str().to_owned();
-    log.push("-wal");
-    PathBuf::from(log)
+fn digest(log: &File) -> io::Result<u64> {
+    let (length, mut state) = (log.metadata()?.len(), DefaultHasher::new());
+    let mut piece = vec![0; PIECE];
+    for at in (0..length).step_by(PIECE) {
+        piece.truncate(usize::try_from(length - at).unwrap_or(PIECE));
+        log.read_exact_at(&mut piece, at)?;
+        state.write(&piece);
+    }
+    Ok(state.finish())
+}
+
+/// `cut_index` truncates the `-shm` file beside `main` to `CUT` bytes. It returns `Ok(())` without truncating where the
+/// path is missing or the entry is non-regular, has multiple links, or is at most `CUT` bytes long.
+fn cut_index(main: &Path) -> io::Result<()> {
+    let index = beside(main, "-shm");
+    let named = match fs::symlink_metadata(&index) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        named => named?,
+    };
+    if !named.is_file() || named.nlink() > 1 || named.len() <= CUT {
+        return Ok(());
+    }
+    let file = File::options().write(true).open(&index)?;
+    if !Lock::matches_identity(&file.metadata()?, (named.dev(), named.ino())) {
+        return Err(ErrorKind::NotFound.into());
+    }
+    file.set_len(CUT)
+}
+
+fn beside(main: &Path, suffix: &str) -> PathBuf {
+    let mut path = main.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
 }
 
 fn root_error(error: io::Error) -> Error {
@@ -1509,6 +1605,7 @@ mod tests {
                 Ok(true)
             },
             |_| Ok(true),
+            |_, _, _| None,
         );
         assert_eq!(answer, Ok(()));
         assert_eq!(ADVISED.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -1522,57 +1619,258 @@ mod tests {
         CALLS.lock().expect("the list of calls").push(call);
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct Plan {
+        words: [Option<&'static str>; 2],
+        changed_at: Option<&'static str>,
+        failed_at: Option<&'static str>,
+        lost: bool,
+    }
+
+    thread_local! {
+        static PLAN: std::cell::Cell<Plan> = const { std::cell::Cell::new(Plan {
+            words: [None; 2],
+            changed_at: None,
+            failed_at: None,
+            lost: false,
+        }) };
+        static SHORT: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    }
+
+    fn planned(call: &str) {
+        called(call.to_owned());
+        if PLAN.get().changed_at == Some(call) {
+            let log = SHORT.with_borrow(|main| super::beside(main, "-wal"));
+            fs::write(log, "y").expect("another byte in the log");
+        }
+    }
+
+    fn part(file: &File) -> &'static str {
+        match file.metadata().expect("a held file").len() {
+            0 => "main",
+            _ => "log",
+        }
+    }
+
     #[test]
     fn a_log_of_one_byte_is_leased_and_a_store_whose_log_is_absent_or_empty_opens_no_file() {
         let case = scratch("short-logs");
-        let [absent, empty, short] = ["a.db", "b.db", "c.db"].map(|name| case.path().join(name));
-        let log = |main: &Path| PathBuf::from(format!("{}-wal", main.display()));
-        for main in [&absent, &empty, &short] {
+        let [absent, empty, short, next] =
+            ["a.db", "b.db", "c.db", "d.db"].map(|name| case.path().join(name));
+        let log = |main: &Path| super::beside(main, "-wal");
+        for main in [&absent, &empty, &short, &next] {
             fs::write(main, "").expect("a main file");
         }
         fs::write(log(&empty), "").expect("a log that holds no byte");
-        fs::write(log(&short), "x").expect("a log of one byte");
+        fs::write(log(&next), "x").expect("a log of one byte");
+        SHORT.set(short.clone());
+        let index = super::beside(&short, "-shm");
         let sole: fn(&Path) -> std::io::Result<Option<File>> = |path| {
             called(format!("sole {}", path.display()));
             File::open(path).map(Some)
         };
-        let leased: fn(&File) -> std::io::Result<bool> = |_| {
-            called("leased".to_owned());
-            Ok(true)
+        let leased: fn(&File) -> std::io::Result<bool> = |file| {
+            let index = SHORT.with_borrow(|main| super::beside(main, "-shm"));
+            let length = fs::metadata(index).map_or(0, |found| found.len());
+            called(format!("leased {} {length}", part(file)));
+            Ok(!PLAN.get().lost)
         };
-        let answer = super::drop_logs(
+        let advise: fn(&File) -> std::io::Result<bool> = |file| {
+            let call = format!("advise {}", part(file));
+            planned(&call);
+            match PLAN.get().failed_at == Some(&call) {
+                true => Err(ErrorKind::TimedOut.into()),
+                false => Ok(true),
+            }
+        };
+        let read: fn(&File, &File, &Path) -> Option<&'static str> = |main, log, path| {
+            assert_eq!([part(main), part(log)], ["main", "log"], "{path:?}");
+            let mut plan = PLAN.get();
+            if SHORT.with_borrow(|short| path == short) {
+                planned("read");
+                let [word, next] = plan.words;
+                plan.words = [next, None];
+                PLAN.set(plan);
+                return word;
+            }
+            called("read the next".to_owned());
+            None
+        };
+        let taken = || std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
+        let step = |mains: &[PathBuf], plan: Plan| {
+            fs::write(log(&short), "x").expect("a log of one byte");
+            PLAN.set(plan);
+            (super::drop_logs(mains, sole, advise, leased, read), taken())
+        };
+        let soles = |main: &Path| [main, &log(main)].map(|file| format!("sole {}", file.display()));
+        let behind = |calls: &[&str]| -> Vec<String> {
+            let calls = calls.iter().map(|call| (*call).to_owned());
+            soles(&short).into_iter().chain(calls).collect()
+        };
+        let read_twice = ["read", "advise main", "advise log", "read"];
+        let one = std::slice::from_ref(&short);
+
+        fs::write(&index, [7; 200]).expect("an index");
+        let (answer, calls) = step(
             &[absent.clone(), empty.clone(), short.clone()],
-            sole,
-            |_| {
-                called("advise".to_owned());
-                Ok(true)
-            },
-            leased,
+            Plan::default(),
         );
         assert_eq!(answer, Ok(()));
-        let expected = [
-            format!("sole {}", short.display()),
-            format!("sole {}", log(&short).display()),
-            "advise".to_owned(),
-            "leased".to_owned(),
-            "leased".to_owned(),
-        ];
-        let calls = std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
-        assert_eq!(calls, expected);
-        let refused = super::drop_logs(
-            std::slice::from_ref(&short),
-            sole,
-            |_| {
-                called("advise".to_owned());
-                Err(ErrorKind::TimedOut.into())
+        let backs = ["leased main 200", "leased log 200"];
+        assert_eq!(calls, behind(&[&read_twice[..], &backs].concat()));
+
+        let told = |word| Plan {
+            words: [None, Some(word)],
+            ..Plan::default()
+        };
+        for word in ["cover", "tail", "rows"] {
+            let (answer, calls) = step(one, told(word));
+            assert_eq!(answer, Ok(()), "{word} behind the advices");
+            assert_eq!(calls, behind(&[&read_twice[..], &backs].concat()), "{word}");
+        }
+        let kept = |leg: &str| {
+            let length = fs::metadata(&index).expect("the index").len();
+            assert_eq!(length, 200, "{leg}: the index keeps its bytes");
+        };
+        kept("another word than index");
+
+        for word in ["cover", "index", "tail", "rows"] {
+            let plan = Plan {
+                words: [Some(word), None],
+                ..Plan::default()
+            };
+            let (answer, calls) = step(&[next.clone(), short.clone()], plan);
+            assert_eq!(answer, Err(Error::Told(short.clone(), word)));
+            let soles = [soles(&next), soles(&short)].concat();
+            let reads = ["read the next", "read"].map(str::to_owned);
+            let every = [&soles[..], &reads[..]].concat();
+            assert_eq!(calls, every, "{word}: each store is read, none is advised");
+            kept(word);
+        }
+
+        for (call, count) in [("advise main", 2), ("advise log", 3)] {
+            let plan = Plan {
+                failed_at: Some(call),
+                ..told("index")
+            };
+            let (answer, calls) = step(one, plan);
+            let failed = Error::Log(short.clone(), ErrorKind::TimedOut);
+            assert_eq!(answer, Err(failed), "{call}");
+            assert_eq!(calls, behind(&read_twice[..count]), "no call behind it");
+            kept(call);
+        }
+
+        for changed_at in ["advise log", "read"] {
+            let plan = Plan {
+                changed_at: Some(changed_at),
+                ..told("index")
+            };
+            let (answer, calls) = step(one, plan);
+            assert_eq!(answer, Err(Error::Moved(short.clone())), "{changed_at}");
+            assert_eq!(calls, behind(&read_twice), "{changed_at}: no read back");
+            kept(changed_at);
+        }
+
+        let lost = Plan {
+            lost: true,
+            ..told("index")
+        };
+        let (answer, calls) = step(one, lost);
+        assert_eq!(answer, Err(Error::Held(short.clone())), "a lost lease");
+        assert_eq!(calls, behind(&[&read_twice[..], &backs[..1]].concat()));
+        kept("a lost lease");
+
+        fs::set_permissions(&index, Permissions::from_mode(0o400)).expect("no write bit");
+        let bound = File::options().write(true).open(&index).is_err();
+        let (answer, calls) = step(one, told("index"));
+        fs::set_permissions(&index, Permissions::from_mode(0o600)).expect("the write bit");
+        if bound {
+            let uncut = Error::Uncut(short.clone(), ErrorKind::PermissionDenied);
+            let text = format!(
+                "the cut of the index of {}: permission denied",
+                short.display()
+            );
+            assert_eq!(uncut.to_string(), text);
+            assert_eq!(answer, Err(uncut));
+            assert_eq!(calls, behind(&[&read_twice[..], &backs].concat()));
+            kept("a failed cut");
+        } else {
+            eprintln!("passed over: a failed cut: this process writes a file of mode 0400");
+            fs::write(&index, [7; 200]).expect("an index");
+        }
+
+        let (answer, calls) = step(one, told("index"));
+        assert_eq!(answer, Ok(()), "a lost pass over a log that held");
+        let cut = ["leased main 3", "leased log 3"];
+        assert_eq!(calls, behind(&[&read_twice[..], &backs, &cut].concat()));
+        assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
+
+        let other = case.path().join("other");
+        let left = |leg: &str, length: u64| {
+            let (answer, _) = step(one, told("index"));
+            assert_eq!(answer, Ok(()), "{leg}");
+            let found = fs::metadata(&index).map(|found| found.len()).ok();
+            assert_eq!(found, Some(length).filter(|length| *length > 0), "{leg}");
+        };
+        left("an index of three bytes", 3);
+        fs::write(&index, [7; 2]).expect("a short index");
+        left("an index of two bytes", 2);
+        fs::remove_file(&index).expect("the index is removed");
+        left("no index", 0);
+        fs::write(&other, [7; 200]).expect("another file");
+        symlink(&other, &index).expect("a link at the index's name");
+        left("a link", 200);
+        fs::remove_file(&index).expect("the link is removed");
+        fs::hard_link(&other, &index).expect("a second name");
+        left("an index of two links", 200);
+        fs::remove_file(&index).expect("the second name is removed");
+        fs::create_dir(&index).expect("a directory at the index's name");
+        let (answer, _) = step(one, told("index"));
+        assert_eq!(answer, Ok(()), "a directory");
+        fs::remove_dir(&index).expect("the directory is removed");
+
+        PLAN.set(told("index"));
+        let unread = File::options()
+            .write(true)
+            .open(log(&short))
+            .and_then(|mut log| std::io::Read::read(&mut log, &mut [0]));
+        let unread = unread.expect_err("a read through a descriptor for writing alone");
+        let answer = super::drop_logs(
+            one,
+            |path| {
+                called(format!("sole {}", path.display()));
+                File::options().write(true).open(path).map(Some)
             },
+            advise,
             leased,
+            read,
         );
-        assert_eq!(refused, Err(Error::Log(short.clone(), ErrorKind::TimedOut)));
-        let calls = std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
-        assert_eq!(calls, expected[..3], "no read back behind a failed advice");
-        let files = [log(&empty), log(&short), absent, empty, short];
+        assert_eq!(answer, Err(Error::Log(short.clone(), unread.kind())));
+        assert_eq!(taken(), behind(&[]), "no read of the pair and no advice");
+
+        let logs = [log(&empty), log(&short), log(&next)];
+        let files = [&logs[..], &[absent, empty, short, next, other]].concat();
         case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn a_digest_tells_a_change_of_either_end_of_a_log_of_two_pieces() {
+        let case = scratch("digest");
+        let log = case.path().join("a.db-wal");
+        let digest = |bytes: &[u8]| {
+            fs::write(&log, bytes).expect("a log");
+            super::digest(&File::open(&log).expect("the log opens")).expect("a digest")
+        };
+        let mut bytes = vec![7; super::PIECE + 5];
+        let first = digest(&bytes);
+        assert_eq!(digest(&bytes), first, "the same bytes");
+        for at in [0, super::PIECE, super::PIECE + 4] {
+            bytes[at] = 8;
+            assert_ne!(digest(&bytes), first, "byte {at}");
+            bytes[at] = 7;
+        }
+        case.remove(&[log], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
@@ -1654,8 +1952,14 @@ mod tests {
             "no sole lease stood on /root/records/store.db or its log"
         );
         assert_eq!(
-            Error::Log(main, ErrorKind::Other).to_string(),
+            Error::Log(main.clone(), ErrorKind::Other).to_string(),
             "the advice on the log of /root/records/store.db: other error"
+        );
+        assert_eq!(
+            Error::Moved(main).to_string(),
+            "the log of /root/records/store.db does not stand on the volume as this start first read it; \
+             the volume lost writes, and events handled behind them may be absent from this volume; \
+             lay the whole directory of one copy"
         );
     }
 

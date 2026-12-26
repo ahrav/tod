@@ -1411,8 +1411,18 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if logged.len() <= LOG_HEADER {
         return None;
     }
-    let indexed = regular(&index).ok()?;
-    let (main, log) = (same_file(main, &named)?, same_file(&log, &logged)?);
+    judge(same_file(main, &named)?, same_file(&log, &logged)?, &index)
+}
+
+/// `main` and `log` identify open files; `path` supplies the name for the `-shm` index.
+#[must_use]
+pub fn read_held(main: &File, log: &File, path: &Path) -> Option<&'static str> {
+    let index = sidecar(path, "-shm");
+    judge(main.try_clone().ok()?, log.try_clone().ok()?, &index)
+}
+
+fn judge(main: File, log: File, index: &Path) -> Option<&'static str> {
+    let indexed = regular(index).ok()?;
     let held = main.metadata().ok()?.len();
     let mut header = [0; 100];
     main.read_exact_at(&mut header, 0).ok()?;
@@ -1433,7 +1443,7 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if uncovered(size, pages, valid.last, &named) {
         return Some("cover");
     }
-    let count = copied(&index, indexed.as_ref(), salts)?;
+    let count = copied(index, indexed.as_ref(), salts)?;
     let (first, later) = valid.frames.split_at(count.min(valid.frames.len()));
     let pair = Pair {
         main,

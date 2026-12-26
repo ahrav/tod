@@ -53,7 +53,8 @@ impl HostFns {
     }
 
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
-        stores::drop_logs(mains, self.sole, self.advise, self.leased)
+        let read = tod_store_sqlite::read_held;
+        stores::drop_logs(mains, self.sole, self.advise, self.leased, read)
     }
 
     /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns
@@ -66,11 +67,8 @@ impl HostFns {
     pub fn read_pairs<'a>(&self, mains: &'a [PathBuf]) -> Option<(&'a PathBuf, String)> {
         mains.iter().find_map(|main| {
             let read = (self.read_pair)(main)?;
-            let found = format!(
-                "the main file and its log are not of one life ({read}); \
-                 lay the whole directory of one copy"
-            );
-            Some((main, found))
+            let told = stores::Error::Told(main.clone(), read);
+            Some((main, told.to_string()))
         })
     }
 }

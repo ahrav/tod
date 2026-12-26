@@ -15,8 +15,10 @@ A start's line stands in the unit's journal at the level of an information line,
 `journalctl -r -o cat -u <unit>` prints the newest line first. With `-o cat` a start's line opens with `tod serve: `,
 while each line of the plain form opens with the date, the host and the program's name (measured).
 
-With `cover`, `index` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take
-steps 1, 3, 6 and 7. Such a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
+With `cover` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take steps 1, 3,
+6 and 7. A refusal by `index`, whatever file it names, names its own act where no file was laid by hand, and those steps
+are for files put back from copies. Such a line can name a file of the blob store, or of the spool with `spool: ` for
+`stores: `.
 
 ## Set the names
 

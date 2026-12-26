@@ -11698,7 +11698,8 @@ mod directory_sync {
         use super::open_empties_the_log::{commit_frame, locks, put, write_image};
         use super::{closed_store, log};
         use crate::{
-            FILE_NAME, PIECE, SqliteStore, checksum, read_pair, same_file, uncovered, walk,
+            FILE_NAME, PIECE, SqliteStore, checksum, read_held, read_pair, same_file, uncovered,
+            walk,
         };
 
         const PAGE: usize = 4_096;
@@ -13641,6 +13642,51 @@ mod directory_sync {
                     within_a_pass > 0 && by_the_edge > 0,
                     "{within_a_pass} states of a pass in which a row reads odd, {by_the_edge} cuts that the edge silences"
                 );
+            }
+
+            #[test]
+            fn a22_the_read_over_held_descriptors_answers_as_the_read_of_the_two_names_does() {
+                let clock = rising();
+                let (dir, seeded, tree) = seed("rows-held", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                life(&dir, &clock, |store| commit(store, [row]));
+                fold(&dir, &clock);
+                let later = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                let (older, grown) = older_main();
+                let (first, passed) = lives(3, Second::Passes);
+                let (before, anew) = lives(4, Second::PassesAndCommits);
+                let laid = |main: &[u8], of: &Files| Files {
+                    main: main.to_vec(),
+                    ..of.clone()
+                };
+                let mut short = anew.clone();
+                short.log.truncate(32);
+                let rows = [
+                    (laid(&older, &grown), Some("cover")),
+                    (laid(&first.main, &passed), Some("index")),
+                    (laid(&before.main, &anew), Some("tail")),
+                    (laid(&seeded, &later), ROWS),
+                    (passed, None),
+                    (anew, None),
+                    (later, None),
+                    (short, None),
+                ];
+                for (at, (files, word)) in rows.into_iter().enumerate() {
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let main = dir.join(FILE_NAME);
+                    let log = super::log(&dir);
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), word, "row {at}: by the names");
+                    for path in [&main, &log] {
+                        fs::remove_file(path).expect("take the name away");
+                    }
+                    for turn in ["first", "second"] {
+                        let read = read_held(&held[0], &held[1], &main);
+                        assert_eq!(read, word, "row {at}: the {turn} read");
+                    }
+                    remove(&dir);
+                }
             }
         }
     }
