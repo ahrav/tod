@@ -30,10 +30,6 @@ name = "link"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
-name = "link_live"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
-
-[[test]]
 name = "start"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "runner-child"]
 

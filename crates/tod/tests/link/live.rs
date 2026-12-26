@@ -1,41 +1,11 @@
-#![cfg(target_os = "linux")]
-
-#[path = "link/agent.rs"]
-#[allow(dead_code, reason = "a live session takes a part of the script alone")]
-mod agent;
-#[path = "service/support.rs"]
-mod support;
-
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
-use std::process::Command;
-use std::sync::mpsc;
-use std::thread;
 
-use agent::Act;
-use support::{Case, Child, DEADLINE};
-use tod::link::{LinkFrame, TurnEnd, read_link, read_names, write_answer};
+use tod::link::read_names;
 
-const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
-const QUIET: &str = r#"{"act":"quiet"}"#;
+use super::*;
 
-#[test]
-fn agent() {
-    agent::play();
-}
-
-fn within(case: impl FnOnce() + Send + 'static) {
-    let (sender, ended) = mpsc::channel();
-    thread::spawn(move || {
-        case();
-        let _ = sender.send(());
-    });
-    let ended = ended.recv_timeout(DEADLINE);
-    ended.expect("the case under its guard");
-}
+const UNADMITTED: &str = "tod link: the peer admitted no session";
 
 struct Live {
     case: Case,
@@ -48,20 +18,19 @@ struct Live {
 impl Live {
     fn new(name: &str, port: Option<u16>, program: Vec<OsString>) -> Self {
         let case = Case::new(name);
-        let [session, place] = ["session", "place"].map(|at| case.root().join(at));
-        fs::create_dir(&session).expect("the session directory");
-        fs::create_dir(&place).expect("the working place");
-        fs::write(session.join("prompt.md"), "Say what failed.").expect("the prompt");
-        let (given, answers) = io::pipe().expect("a pipe");
-        let (frames, taken) = io::pipe().expect("a pipe");
-        let (errors, written) = io::pipe().expect("a pipe");
-        let mut link = Command::new(env!("CARGO_BIN_EXE_tod"));
-        link.arg("link").args([session, place]);
+        let mut link = placed(&case);
         if let Some(port) = port {
             link.args(["--port", &port.to_string()]);
         }
         link.args(agent::pairs()).arg("--").args(program);
         link.env_remove(VARIABLE);
+        Self::of(case, link)
+    }
+
+    fn of(case: Case, mut link: Command) -> Self {
+        let (given, answers) = io::pipe().expect("a pipe");
+        let (frames, taken) = io::pipe().expect("a pipe");
+        let (errors, written) = io::pipe().expect("a pipe");
         link.stdin(given).stdout(taken).stderr(written);
         Self {
             child: Child::grouped(link, "link"),
@@ -80,11 +49,9 @@ impl Live {
         assert_eq!(errors, format!("{line}\n"));
         assert_eq!(self.frames.read(&mut [0]).expect("the output's end"), 0);
         assert_eq!(self.child.ended().status.code(), Some(1), "{line}");
-        let place = self.case.root().join("place");
-        let processes = fs::read_dir("/proc").expect("the process table");
-        let mut dirs = processes.map(|process| process.expect("an entry").path().join("cwd"));
-        let program = dirs.any(|dir| fs::read_link(dir).is_ok_and(|dir| dir == place));
-        assert!(!program, "no program runs behind the link's exit");
+        let place = place(&self.case);
+        assert!(!runs_in(&place), "no program runs behind the link's exit");
+        assert!(!place.join(agent::REPORT).exists(), "no report");
         self.case.finish();
     }
 
@@ -95,7 +62,15 @@ impl Live {
             format!("{}\n", name.display())
         });
         assert_eq!(String::from_utf8(names), Ok(own.concat()));
+        let program = runs_in(&place(&self.case));
+        assert!(!program, "no program runs ahead of the answer");
     }
+}
+
+pub fn unadmitted(case: Case, link: Command) {
+    let mut live = Live::of(case, link);
+    live.reported();
+    live.refused(UNADMITTED);
 }
 
 fn staying() -> Vec<OsString> {
@@ -105,35 +80,59 @@ fn staying() -> Vec<OsString> {
     ]
 }
 
-fn free_port() -> u16 {
-    let first = 10_000 + u16::try_from(std::process::id() % 20_000).expect("a port");
-    let free = |port: &u16| TcpListener::bind(("127.0.0.1", *port)).is_ok();
-    (first..32_768).find(free).expect("a free port")
+fn held_port() -> TcpListener {
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range");
+    let range = range.expect("the range of ports that a bind at port 0 draws from");
+    let ends: Vec<u16> = range
+        .split_whitespace()
+        .map(|end| end.parse().expect("a port"))
+        .collect();
+    let [low, high] = ends[..] else {
+        panic!("the range's two ends: {range}");
+    };
+    let outside = (1024..=u16::MAX).filter(|port| !(low..=high).contains(port));
+    let mut outside: Vec<u16> = outside.collect();
+    assert!(
+        !outside.is_empty(),
+        "this case needs a port outside {low} to {high}"
+    );
+    let first = std::process::id() as usize % outside.len();
+    outside.rotate_left(first);
+    let mut bound = outside
+        .iter()
+        .map(|port| TcpListener::bind(("127.0.0.1", *port)));
+    let held = bound.find_map(Result::ok);
+    held.unwrap_or_else(|| panic!("this case needs a free port outside {low} to {high}"))
 }
 
 #[test]
 fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() {
     within(|| {
-        for port in [Some(free_port()), None] {
+        for held in [Some(held_port()), None] {
+            let port = held.as_ref().map(|held| {
+                let bound = held.local_addr().expect("the held port");
+                bound.port()
+            });
             let post = Act::Post {
                 body: "one".into(),
                 answer: "1".into(),
             };
             let end = Act::End("end_turn".into());
-            let acts = [post, Act::Result(QUIET.into()), end];
+            let acts = [post, Act::Result(DOCUMENT.into()), end];
             let program = agent::words("agent", Path::new("/dev/null"), &acts);
             let mut live = Live::new("live-session", port, program);
             live.reported();
+            drop(held);
             write_answer(&mut live.answers, b"").expect("the peer's answer");
             let call = read_link(&mut live.frames);
             assert_eq!(call, Ok(LinkFrame::Call(b"one".to_vec())));
-            let report = agent::read_report(&live.case.root().join("place"));
+            let report = agent::read_report(&place(&live.case));
             let bound = report.env[agent::ADDRESS].strip_prefix("127.0.0.1:");
             let bound = bound.expect("the loopback").parse::<u16>();
             let bound = bound.expect("a port in decimal digits");
             assert_eq!(bound, port.unwrap_or(bound), "the port of the link's words");
             write_answer(&mut live.answers, b"1").expect("the call's answer");
-            let end = LinkFrame::End(TurnEnd::EndTurn, QUIET.into());
+            let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
             assert_eq!(read_link(&mut live.frames), Ok(end));
             assert_eq!(live.frames.read(&mut [0]).expect("the output's end"), 0);
             assert_eq!(live.child.ended().status.code(), Some(0));
@@ -158,7 +157,7 @@ fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_
             live.reported();
             let written = live.answers.write_all(answer);
             written.expect("the peer's bytes");
-            live.refused("tod link: the peer admitted no session");
+            live.refused(UNADMITTED);
         }
         let mut live = Live::new("live-taken", Some(port), staying());
         live.reported();

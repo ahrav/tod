@@ -22,6 +22,7 @@ enum Entry {
     Sent(RunRequest),
     Started,
     Wrote(Vec<u8>),
+    WriteFailed,
     Ended,
 }
 
@@ -66,10 +67,30 @@ struct ScriptedUnit {
     log: Log,
     own: Option<&'static str>,
     frames: Option<Vec<u8>>,
+    reads: bool,
+}
+
+struct Answers {
+    log: Log,
+    read: bool,
+}
+
+impl Write for Answers {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.read {
+            return self.log.write(bytes);
+        }
+        self.log.push(Entry::WriteFailed);
+        Err(ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Hosting for ScriptedUnit {
-    type Input = Log;
+    type Input = Answers;
     type Output = Cursor<Vec<u8>>;
     type Child = Log;
 
@@ -78,10 +99,14 @@ impl Hosting for ScriptedUnit {
         Some(own.ok_or_else(|| ErrorKind::PermissionDenied.into()))
     }
 
-    fn start(self) -> io::Result<(Log, Cursor<Vec<u8>>, Log)> {
+    fn start(self) -> io::Result<(Answers, Cursor<Vec<u8>>, Log)> {
         self.log.push(Entry::Started);
         let frames = self.frames.ok_or(ErrorKind::NotFound)?;
-        Ok((self.log.clone(), Cursor::new(frames), self.log))
+        let answers = Answers {
+            log: self.log.clone(),
+            read: self.reads,
+        };
+        Ok((answers, Cursor::new(frames), self.log))
     }
 
     fn end(log: Log) -> io::Result<()> {
@@ -113,11 +138,20 @@ fn session() -> Vec<u8> {
 }
 
 fn hosted(own: Option<&'static str>, frames: Option<Vec<u8>>) -> (Ended, Vec<Entry>) {
+    hosted_by(true, own, frames)
+}
+
+fn hosted_by(
+    reads: bool,
+    own: Option<&'static str>,
+    frames: Option<Vec<u8>>,
+) -> (Ended, Vec<Entry>) {
     let log = Log::default();
     let unit = ScriptedUnit {
         log: log.clone(),
         own,
         frames,
+        reads,
     };
     let replies = [
         context(),
@@ -150,6 +184,14 @@ fn a_link_whose_four_names_differ_reads_one_empty_answer_and_then_its_session() 
 }
 
 #[test]
+fn a_link_that_reads_no_answer_ends_with_no_step_and_no_request_behind_its_names() {
+    let frames = [names(LINK), session()].concat();
+    let found = hosted_by(false, Some(OWN), Some(frames));
+    let expected = opened(&[Entry::WriteFailed, Entry::Ended]);
+    assert_eq!(found, (Ended::NoStep, expected));
+}
+
+#[test]
 fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
     let own: Vec<&str> = OWN.split_inclusive('\n').collect();
@@ -168,6 +210,7 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
         LINK.trim_end().to_owned(),
         with(0, "user:[]\n"),
         with(0, "user:[04026531837]\n"),
+        with(0, "user:[04026532705]\n"),
         with(0, "user:[+4026532705]\n"),
         with(0, "user:4026532705\n"),
         with(0, " user:[4026532705]\n"),

@@ -2,6 +2,8 @@
 
 #[path = "link/agent.rs"]
 mod agent;
+#[path = "link/live.rs"]
+mod live;
 #[path = "service/support.rs"]
 mod support;
 #[path = "link/terminal_order.rs"]
@@ -22,7 +24,7 @@ use agent::Act;
 use support::{Case, Child, DEADLINE};
 use tod::link::{
     BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, TurnEnd, http, read_link, run::result,
-    write_answer, write_call, write_names,
+    write_answer, write_call,
 };
 
 const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
@@ -38,7 +40,6 @@ const RESULT_FLAGS_KNOWN: bool = cfg!(any(
 const PROMPT: &str = "Read the bundle and say what failed.";
 const REFUSED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The request is refused."}}"#;
 const TOO_LARGE: &str = r#"{"type":"error","error":{"type":"request_too_large","message":"The request is too large."}}"#;
-const UNADMITTED: &str = "tod link: the peer admitted no session";
 
 const _: () = assert!(agent::HANG.as_secs() >= 8 * DEADLINE.as_secs());
 
@@ -1100,20 +1101,9 @@ fn runs_in(place: &Path) -> bool {
 }
 
 fn refused(case: Case, mut link: Command, line: &str) {
-    link.stdin(Stdio::piped());
-    refused_behind(b"", case, link, line);
-}
-
-fn unadmitted(case: Case, mut link: Command) {
-    let mut names = Vec::new();
-    let own = tod::link::names::own().expect("the names of this process");
-    write_names(&mut names, &own).expect("a names frame");
-    link.stdin(Stdio::null());
-    refused_behind(&names, case, link, UNADMITTED);
-}
-
-fn refused_behind(frames: &[u8], case: Case, mut link: Command, line: &str) {
-    link.stdout(Stdio::piped()).stderr(Stdio::piped());
+    link.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let ran = Child::grouped(link, "link").ended();
     let program = runs_in(&place(&case));
     if program {
@@ -1124,7 +1114,7 @@ fn refused_behind(frames: &[u8], case: Case, mut link: Command, line: &str) {
         ));
     }
     assert!(!program, "no program runs behind the link's exit");
-    assert_eq!(ran.stdout, frames, "the link's frames");
+    assert_eq!(ran.stdout, b"", "no frame");
     let found = String::from_utf8(ran.stderr).expect("a text");
     assert_eq!(found, format!("{line}\n"));
     assert_eq!(ran.status.code(), Some(1));
@@ -1152,7 +1142,7 @@ fn the_link_starts_nothing_where_the_test_variable_does_not_hold_1() {
         if let Some(value) = value {
             link.env(VARIABLE, value);
         }
-        unadmitted(case, link);
+        live::unadmitted(case, link);
     }
 }
 
@@ -1162,7 +1152,7 @@ fn a_refused_link_opens_no_prompt_that_would_block_it() {
     let link = session(&case, &ended());
     fs::remove_file(prompt(&case)).expect("the prompt is removed");
     mkfifo(&prompt(&case));
-    unadmitted(case, link);
+    live::unadmitted(case, link);
 }
 
 #[test]

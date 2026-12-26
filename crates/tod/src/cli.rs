@@ -172,8 +172,8 @@ fn peer(args: &[OsString]) -> Option<Line> {
     }
     let (hide, cover) = (hide?, cover?);
     let switched = |word: &OsString| {
-        let word = word.to_str();
-        word.is_some_and(|word| word.contains("TOD_SESSION_TEST_NO_UNIT"))
+        let word = word.to_string_lossy();
+        word.contains("TOD_SESSION_TEST_NO_UNIT")
     };
     if wrap.is_empty() || wrap.iter().any(switched) {
         return None;
@@ -467,6 +467,28 @@ mod tests {
             assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
         }
         assert_eq!(line(args(&["peer", "s"])), Err(PEER_USAGE));
+    }
+
+    #[test]
+    fn a_wrapper_word_outside_utf_8_is_refused_where_it_holds_the_variables_name() {
+        use std::os::unix::ffi::OsStringExt;
+
+        use super::{Line, PEER_USAGE, line};
+
+        let words = |word: &[u8]| {
+            let mut words = args(&[
+                "peer", "s", "w", "--wrap", "/w", "--wrap", "", "--hide", "h", "--cover", "c",
+                "--", "/bin/p",
+            ]);
+            words[6] = OsString::from_vec(word.to_vec());
+            words
+        };
+        let named = words(b"\xffTOD_SESSION_TEST_NO_UNIT=1");
+        assert_eq!(line(named), Err(PEER_USAGE));
+        let Ok(Line::PeerWithUnit(_, unit)) = line(words(b"\xffA=1")) else {
+            panic!("a raw word with no such name is kept");
+        };
+        assert_eq!(unit.wrap[1].as_encoded_bytes(), b"\xffA=1");
     }
 
     #[test]

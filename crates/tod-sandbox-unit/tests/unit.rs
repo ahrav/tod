@@ -1,4 +1,5 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use tod_sandbox_unit::unit::Unit;
@@ -9,6 +10,8 @@ fn unit(wrap: &[OsString]) -> Unit<'_> {
         run_max_ms: 600_000,
         hidden: Path::new("/srv/tod/data"),
         cover: Path::new("/srv/tod/agent"),
+        session: None,
+        image: None,
         seen: &[],
         place: Path::new("/srv/tod/agent/work/0123"),
         wrap,
@@ -22,10 +25,12 @@ fn words(words: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
-    let seen = ["/srv/tod/agent/sessions/0123", "/opt/tod/bin/tod"].map(Path::new);
+    let seen = [Path::new("/opt/program")];
     let wrap = words(&["/usr/bin/unshare", "--pid", "--kill-child"]);
     let command = words(&["/opt/tod/bin/tod", "link", "A=$HOME", "a b", "100%"]);
     let spelled = Unit {
+        session: Some(Path::new("/srv/tod/agent/sessions/0123")),
+        image: Some(Path::new("/opt/tod/bin/tod")),
         seen: &seen,
         command: &command,
         ..unit(&wrap)
@@ -62,6 +67,8 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "BindReadOnlyPaths=/srv/tod/agent/sessions/0123",
         "--property",
         "BindReadOnlyPaths=/opt/tod/bin/tod",
+        "--property",
+        "BindReadOnlyPaths=/opt/program",
         "--property",
         "TemporaryFileSystem=/run:ro",
         "--property",
@@ -118,30 +125,136 @@ fn a_wrapper_or_a_path_that_would_read_as_another_word_is_refused() {
         "/srv/tod/../other",
     ];
     for path in paths.map(Path::new) {
-        let (seen, mut units) = ([path], [(); 4].map(|()| unit(&wrap)));
+        let (seen, mut units) = ([path], [(); 6].map(|()| unit(&wrap)));
         units[0].hidden = path;
         units[1].cover = path;
         units[2].seen = &seen;
         units[3].place = path;
+        units[4].session = Some(path);
+        units[5].image = Some(path);
         for unit in units {
             assert_eq!(unit.words(), None, "{unit:?}");
         }
     }
 }
 
+const FIXED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
+const HOMES: [&str; 3] = ["/home", "/root", "/run/user"];
+
+fn at_and_below(paths: &[&str]) -> Vec<String> {
+    let both = |path: &&str| [(*path).to_owned(), format!("{path}/1000")];
+    paths.iter().flat_map(both).collect()
+}
+
 #[test]
-fn a_path_to_be_seen_that_is_itself_covered_hidden_or_the_place_is_refused() {
+fn a_path_to_be_seen_stands_clear_of_each_cover_and_of_the_hidden_directory() {
     let wrap = words(&["/usr/bin/unshare"]);
-    let good = unit(&wrap);
-    let covers = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"].map(Path::new);
-    let homes = ["/home", "/root", "/run/user"].map(Path::new);
-    let named = [good.hidden, good.cover, good.place];
-    for path in covers.into_iter().chain(homes).chain(named) {
-        let seen = [path];
+    let spelled = |path: &str| {
+        let seen = [Path::new(path)];
         let spelled = Unit {
             seen: &seen,
             ..unit(&wrap)
         };
-        assert_eq!(spelled.words(), None, "{path:?}");
+        spelled.words()
+    };
+    let mut refused = at_and_below(&FIXED);
+    refused.extend(at_and_below(&["/srv/tod/agent", "/srv/tod/data"]));
+    refused.extend(HOMES.map(str::to_owned));
+    refused.extend(["/srv", "/srv/tod", "/var", "/dev"].map(str::to_owned));
+    for path in refused {
+        assert_eq!(spelled(&path), None, "{path:?}");
     }
+    for path in [
+        "/opt/program",
+        "/home/svc/program",
+        "/run2/a",
+        "/srv/tod/agent2",
+    ] {
+        let bind = OsString::from(format!("BindReadOnlyPaths={path}"));
+        let words = spelled(path).unwrap_or_default();
+        assert!(words.contains(&bind), "{path:?}");
+    }
+}
+
+#[test]
+fn a_hidden_directory_under_a_cover_and_a_cover_under_the_hidden_directory_are_refused() {
+    let wrap = words(&["/usr/bin/unshare"]);
+    let spelled = |hidden: &str| {
+        let spelled = Unit {
+            hidden: Path::new(hidden),
+            ..unit(&wrap)
+        };
+        spelled.words()
+    };
+    let mut refused = at_and_below(&FIXED);
+    refused.extend(at_and_below(&HOMES));
+    refused.extend(at_and_below(&["/srv/tod/agent"]));
+    refused.push("/srv/tod".to_owned());
+    for path in refused {
+        assert_eq!(spelled(&path), None, "{path:?}");
+    }
+    let mandatory = OsString::from("InaccessiblePaths=/home2/data");
+    let words = spelled("/home2/data").unwrap_or_default();
+    assert!(words.contains(&mandatory), "the control");
+}
+
+#[test]
+fn a_place_and_a_session_stand_below_the_cover_and_an_image_outside_the_hidden_directory() {
+    let wrap = words(&["/usr/bin/unshare"]);
+    let good = unit(&wrap);
+    for path in ["/srv/tod/agent", "/srv/tod/agent2/a", "/srv/other", "/srv"] {
+        let path = Path::new(path);
+        let mut units = [(); 2].map(|()| unit(&wrap));
+        units[0].place = path;
+        units[1].session = Some(path);
+        for unit in units {
+            assert_eq!(unit.words(), None, "{unit:?}");
+        }
+    }
+    let mut same = unit(&wrap);
+    same.session = Some(good.place);
+    assert_eq!(same.words(), None, "the session's directory at the place");
+    let own = [good.hidden, good.cover, good.place];
+    let below = Path::new("/srv/tod/data/tod");
+    let fixed = FIXED.into_iter().chain(HOMES).map(Path::new);
+    for path in own.into_iter().chain([below]).chain(fixed) {
+        let mut unit = unit(&wrap);
+        unit.image = Some(path);
+        assert_eq!(unit.words(), None, "{unit:?}");
+    }
+    for path in ["/home/svc/bin/tod", "/tmp/target/tod"] {
+        let mut unit = unit(&wrap);
+        unit.image = Some(Path::new(path));
+        assert!(unit.words().is_some(), "{path:?}");
+    }
+    for (cover, place) in [("/tmp", "/tmp/0123"), ("/var", "/var/tmp")] {
+        let spelled = Unit {
+            cover: Path::new(cover),
+            place: Path::new(place),
+            ..unit(&wrap)
+        };
+        assert_eq!(spelled.words(), None, "{spelled:?}");
+    }
+}
+
+#[test]
+fn a_word_or_a_path_outside_utf_8_is_refused() {
+    let raw = |text: &[u8]| OsStr::from_bytes(text).to_owned();
+    let good = words(&["/usr/bin/unshare", "--pid"]);
+    assert!(unit(&good).words().is_some(), "the control");
+    let wraps = [
+        vec![raw(b"/usr/bin/\xff")],
+        vec![good[0].clone(), raw(b"--\xff")],
+    ];
+    for wrap in wraps {
+        assert_eq!(unit(&wrap).words(), None, "{wrap:?}");
+    }
+    let command = [raw(b"\xff")];
+    let mut spelled = unit(&good);
+    spelled.command = &command;
+    assert_eq!(spelled.words(), None, "a word of the command");
+    let path = raw(b"/opt/\xff");
+    let mut spelled = unit(&good);
+    spelled.image = Some(Path::new(&path));
+    assert_eq!(spelled.words(), None, "a path");
 }

@@ -19,7 +19,7 @@ privilege, and it stands below 32768, where Linux starts by default to hand out 
 The first two rows are read by
 `a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer`, the third by
 `a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_port`, both in
-`crates/tod/tests/link_live.rs`. The peer's unit hosting always names the port, so the second row has no caller in the
+`crates/tod/tests/link/live.rs`. The peer's unit hosting always names the port, so the second row has no caller in the
 package.
 
 **One bind call.** `link_listener` gains the parameter `port: Option<NonZeroU16>` and keeps the one call of
@@ -34,6 +34,9 @@ the system's choice, and no word widens the address.
 - `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`: "One call of `TcpListener::bind` on
   `Ipv4Addr::LOCALHOST` at port 0, in `crates/tod/src/link/http.rs`. The system chooses the port, and no setting widens
   the bind." The first two clauses hold for a link with no port word.
+- The same file: "The function `link_listener` holds the call, and the word's run calls it on one line behind the test
+  variable; the case `one_bind_call_stands_in_the_workspaces_sources` pins that line." A live link makes that call behind
+  the peer's empty answer. The case still pins the line.
 - The same file: "The binary opens the link's listener for the word `link` alone, on `127.0.0.1` alone, at a port the
   system chooses, under the test variable alone." The listener also stands at the word's port, in an admitted unit.
 

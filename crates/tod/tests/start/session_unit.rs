@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,6 +71,13 @@ impl Scripted {
     }
 
     fn start(&self, unit: SessionUnit) -> io::Result<()> {
+        self.start_resolved(SessionUnit {
+            resolve: |path| Ok(path.to_owned()),
+            ..unit
+        })
+    }
+
+    fn start_resolved(&self, unit: SessionUnit) -> io::Result<()> {
         let unit = SessionUnit {
             client: self.client.clone(),
             user: || Ok(4242),
@@ -98,10 +105,15 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let session = format!("/srv/tod/agent/sessions/{NAME}");
     let hosting = unit(&session, &SETTINGS);
     assert_eq!(hosting.client, Path::new("/usr/bin/systemd-run"));
-    let scripted = Scripted::new("unit-client");
-    scripted.start(hosting).expect("the client runs");
     let image = fs::read_link("/proc/self/exe").expect("the image's path");
     let image = image.to_str().expect("a UTF-8 path");
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
+    assert!(
+        image.bytes().all(allowed),
+        "this case needs a target directory whose path holds ASCII letters, digits and /._-+@ alone: {image}"
+    );
+    let scripted = Scripted::new("unit-client");
+    scripted.start(hosting).expect("the client runs");
     let name = format!("tod-session-{NAME}");
     let place = "/srv/tod/agent/work/0123";
     let properties = [
@@ -151,12 +163,14 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         command.join("\n"),
     );
     assert_eq!(scripted.wrote("words"), Some(expected.clone()));
-    let seen = [&*session, image, "/opt/program", "/etc/program"].map(Path::new);
+    let seen = ["/opt/program", "/etc/program"].map(Path::new);
     let spelled = Unit {
         name: &name,
         run_max_ms: 600_000,
         hidden: Path::new("/srv/tod/data"),
         cover: Path::new("/srv/tod/agent"),
+        session: Some(Path::new(&session)),
+        image: Some(Path::new(image)),
         seen: &seen,
         place: Path::new(place),
         wrap: &words(&["/usr/bin/unshare", "--pid"]),
@@ -180,18 +194,113 @@ fn a_unit_out_of_its_form_starts_no_client() {
     let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
     let narrow = |cover| [&SETTINGS[..7], &[cover], &SETTINGS[8..]].concat();
     let opened = |path| [&SETTINGS[..], &["--show", path]].concat();
-    for refused in [
+    let hidden = |path| [&SETTINGS[..5], &[path], &SETTINGS[6..]].concat();
+    let place = "/srv/tod/agent/work/0123";
+    let refused = [
         unit("/srv/tod/agent/sessions/other", &SETTINGS),
         unit(&session, &relative),
         unit(&session, &narrow("/srv/tod/agent/sessions")),
         unit(&session, &narrow("/srv/tod/agent/work")),
+        unit(&format!("{place}/{NAME}"), &narrow(place)),
+        unit(
+            &format!("/srv/tod/agent/../agent/sessions/{NAME}"),
+            &SETTINGS,
+        ),
+        unit(&session, &hidden("/srv/tod/agent/data")),
+        unit(&session, &hidden("/home/svc/data")),
         unit(&session, &opened("/srv/tod/agent/sessions")),
         unit(&session, &opened("/srv/tod/data/records")),
-    ] {
+        unit(&session, &opened("/srv/tod")),
+        unit(&session, &opened("/opt/../srv/tod/data")),
+        unit(&session, &opened("/run/user/1000")),
+        unit(&session, &opened("/tmp/program")),
+        unit(&session, &opened("/var/tmp/program")),
+        unit(&session, &opened("/dev/shm/program")),
+        unit(&session, &opened("/dev/mqueue/program")),
+    ];
+    let with_image = |unit| SessionUnit {
+        image: "/bin/cp".into(),
+        ..unit
+    };
+    for refused in refused.map(with_image) {
+        let settings = format!("{:?} {:?}", refused.words, refused.settings);
         let found = scripted.start(refused).map_err(|error| error.kind());
-        assert_eq!(found, Err(ErrorKind::InvalidInput));
+        assert_eq!(found, Err(ErrorKind::InvalidInput), "{settings}");
     }
     assert_eq!(scripted.wrote("words"), None, "no client ran");
+    let good = with_image(unit(&session, &SETTINGS));
+    scripted.start(good).expect("the control's client runs");
+    assert!(scripted.wrote("words").is_some(), "the control");
+    scripted.finish();
+}
+
+#[test]
+fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
+    let scripted = Scripted::new("unit-links");
+    let root = scripted.scratch.path().canonicalize();
+    let root = root.expect("the scratch directory's own path");
+    let at = |path: &str| {
+        let path = root.join(path).into_os_string();
+        path.into_string().expect("a UTF-8 path")
+    };
+    for dir in ["agent/sessions", "agent/work", "other"] {
+        fs::create_dir_all(at(&format!("{dir}/{NAME}"))).expect("a directory");
+    }
+    for (link, target) in [
+        ("agent/linked", "other"),
+        ("alias", "agent"),
+        ("shown", "agent/sessions"),
+    ] {
+        symlink(at(target), at(link)).expect("a link");
+    }
+    let unit = |session: &str, place: &str, cover: &str, show: &str| {
+        let [session, place] = [session, place].map(|dir| at(&format!("{dir}/{NAME}")));
+        let settings = ["--wrap", "/usr/bin/unshare", "--hide", "/etc", "--cover"];
+        let words = words(&[&["peer", &session, &place][..], &settings, &[&at(cover)]].concat());
+        let show = ["--show", show, "--", "/opt/program"].map(OsString::from);
+        let line = cli::line(words.into_iter().chain(show));
+        let Ok(Line::PeerWithUnit(words, unit)) = line else {
+            panic!("the words of a peer with a unit's settings: {line:?}");
+        };
+        SessionUnit::new("/bin/cp".into(), words, unit)
+    };
+    let (sessions, work, linked) = ("agent/sessions", "agent/work", "agent/linked");
+    let hidden = SessionUnit {
+        resolve: |path| {
+            let hidden = path == Path::new("/etc");
+            Ok(if hidden { "/data".into() } else { path.into() })
+        },
+        ..unit(sessions, work, "agent", "/usr")
+    };
+    for (refused, kind) in [
+        (unit(linked, work, "agent", "/usr"), ErrorKind::InvalidInput),
+        (
+            unit(sessions, linked, "agent", "/usr"),
+            ErrorKind::InvalidInput,
+        ),
+        (
+            unit("alias/sessions", "alias/work", "alias", "/usr"),
+            ErrorKind::InvalidInput,
+        ),
+        (
+            unit(sessions, work, "agent", &at("shown")),
+            ErrorKind::InvalidInput,
+        ),
+        (hidden, ErrorKind::InvalidInput),
+        (
+            unit(sessions, work, "agent", &at("absent")),
+            ErrorKind::NotFound,
+        ),
+    ] {
+        let words = format!("{:?} {:?}", refused.words, refused.settings);
+        let found = scripted.start_resolved(refused);
+        assert_eq!(found.map_err(|error| error.kind()), Err(kind), "{words}");
+    }
+    assert_eq!(scripted.wrote("words"), None, "no client ran");
+    let plain = unit(sessions, work, "agent", "/usr");
+    let ran = scripted.start_resolved(plain);
+    ran.expect("the client of the same paths with no link");
+    assert!(scripted.wrote("words").is_some(), "the control");
     scripted.finish();
 }
 

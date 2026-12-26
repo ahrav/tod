@@ -11,10 +11,14 @@ crate starts no program: `tod` starts the client.
 
 - The function answers `None` for a description it cannot spell. The manager splits a property's value at white space
   and `:`, reads quotes and backslashes in it and expands `%`. So each path is absolute, is made of ASCII letters,
-  digits and `/._-+@`, and holds no empty part, no `.` and no `..`, or no unit starts.
-- A path to be seen that is itself a covered path, the hidden path or the working place is refused. Of a cover and a
-  bind at one path the manager keeps the bind, so such a path would cancel the cover. The covered paths here include
-  `/home`, `/root` and `/run/user`, which `ProtectHome=tmpfs` covers.
+  digits and `/._-+@`, and holds no empty part, no `.` and no `..`, or no unit starts. A wrapper word or a word of the
+  command outside UTF-8 is refused too. The unit's name and its run limit are written as the caller gives them.
+- The function also judges how the paths of one description stand to each other, by the table in the file on the
+  session's unit. The session's directory and Tod's binary are members of their own, since a rule for a shown path would
+  refuse both: the first stands below the cover, and a build's binary can stand below a home. A description with neither
+  is spelled too.
+- Of a cover and a bind at one path the manager keeps the bind, so a bind at a covered path would cancel the cover. No
+  bind, and neither the covered directory nor the working place, is a fixed cover or a home itself.
 - `/usr/bin/env -i` reads a leading `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first
   wrapper word is an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
 - The manager expands `$NAME` in a command's words from the unit's environment, and reads `$$` as one `$`. So each `$`
@@ -22,11 +26,12 @@ crate starts no program: `tod` starts the client.
 - The unit's description is its name. With no `--description` the client joins the command's words into one, which
   reaches the manager's log and its unit file, a line end in a word included.
 
-**The client's process.** Its environment is `XDG_RUNTIME_DIR=/run/user/<id>` alone, where `<id>` is the owner of
-`/proc/self`. The package reads no further name of its environment. Its standard error is the null device, which
-`--pipe` hands on to the unit. The image is resolved ahead of the start, since `/proc/self/exe` would name another
-program inside the unit. The user's id and the client's path are members of `SessionUnit`, which a case replaces by a
-value. The peer's own names come from `Hosting::own_names`, which a case's hosting answers with a value.
+**The client's process.** Its environment is `XDG_RUNTIME_DIR=/run/user/<id>` alone, where `<id>` is the owner of a pipe
+that the peer makes, read by `stores::run_user` as elsewhere in the package. The package reads no further name of its
+environment. Its standard error is the null device, which `--pipe` hands on to the unit. The image is resolved ahead of
+the start, since `/proc/self/exe` would name another program inside the unit. The user's id, the resolver of the
+configured paths and the client's path are members of `SessionUnit`, which a case replaces by a value. The peer's own
+names come from `Hosting::own_names`, which a case's hosting answers with a value.
 
 **The fourth frame.** One row joins the table of `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`,
 and one row gains a second use.
@@ -62,6 +67,9 @@ end from outside ends it.
   kinds of frame with no version". They speak four.
 - The same file: "The frames are private to the package `tod`, and `tod::link` holds a writer and a bounded reader of
   each direction (section 2.3 of the companion of #509)." The direction from the link has two readers, by kind.
+- The same file: "**The reader** takes the kinds of its direction alone.", and its table's row "an unknown kind, or a kind
+  of the other direction" for `Kind`. `read_names` takes kind 4 alone and `read_link` kinds 1 and 2, so each also answers
+  `Kind` for a kind of its own direction that the other one takes.
 - The same file: "`tod peer` is to start the link from its own image, so one build writes and reads every frame. A second
   build on either end brings a version byte." A live link starts from the path that the peer's image resolves to. A file
   replaced between that read and the manager's start would be another build. No version byte is added for it: the

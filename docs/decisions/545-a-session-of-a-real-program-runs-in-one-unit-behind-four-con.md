@@ -65,8 +65,31 @@ refuses a line that holds `--port` itself. The output limit of the ticket of the
 option of `tod link` behind `--port`, and the peer hands it on with the words it does not take out.
 
 **When a session starts.** The unit is named `tod-session-<32 hex of the task's id>`, read from the session directory's
-name. The session directory and the working place stand under the covered directory, and no path of `--show` stands
-under it or under the hidden one. A unit whose name, wrapper or paths do not read in their form starts no client.
+name. A unit whose name, wrapper or paths do not read in their form starts no client, and neither does one whose paths
+break a rule below. The peer judges the first row on the file system. `Unit::words` judges the others by the paths' text.
+The fixed covers are `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`; the homes are `/home`, `/root` and
+`/run/user`.
+
+| Path | Rule |
+|---|---|
+| the session directory, the working place, `--hide`, each `--show` | it stands, and it resolves to the text given, so no part of it is a symbolic link. So does the covered directory, since the session directory stands below it |
+| the session directory and the working place | each stands below the covered directory, and they are two paths |
+| `--hide` | it stands outside the covered directory, the fixed covers and the homes, and the covered directory stands outside it |
+| `--show` | it is neither at, below nor above the covered directory, the hidden one or a fixed cover, and it is no home itself |
+| Tod's binary, by its resolved path | it stands outside the hidden directory |
+
+The reasons were read in the source of the manager's release 252 (`src/core/namespace.c`). No unit was started for them.
+
+- *Links.* The manager follows a link in a bind's source on the host. Where `sessions` under the covered directory is a
+  link, the unit binds its one session, and the link's target stays readable with every other session in it.
+- *A shown path under a fixed cover.* It brings back what the cover hides, and `/run/user/<id>` holds the sockets of
+  the user's manager. A path below a home stays admitted, since a program can be installed there, and it opens what it
+  names.
+- *A shown path above the covered or the hidden directory.* The manager mounts a parent ahead of what stands below it,
+  so both would still be covered. It is refused all the same, since no install of a program needs it.
+- *The hidden directory under a cover.* The cover is mounted first, the hidden path is then absent, and the unit does
+  not start. In the reverse layout the manager drops each mount below the hidden path. So a deployment whose root
+  stands below a home or a fixed cover starts no session.
 
 | What the peer finds | What follows |
 |---|---|
@@ -92,7 +115,17 @@ another.
 - #509, KTD13: "**A live launch fails closed at both processes:** each word runs only where `TOD_SESSION_TEST_NO_UNIT`
   holds `1`, which `main` reads once for both arms." Each word also runs live, by the table above. `main` still reads
   the variable once.
-- `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`: "Without it `tod link` writes
+- `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`, its title: "The peer stands outside, the program
+  inside, and no session runs outside a test", and its heading "**No session runs outside a test.**" One does where the
+  peer's words hold a unit's settings, in a unit whose four names the peer admitted.
+- The same file: "The peer hosts the link from its own image, with an environment of one pair, two fresh pipes and its
+  error stream dropped." That holds under the test variable. A live peer starts the manager's client, whose one pair is
+  `XDG_RUNTIME_DIR`, and the link in the unit gets the environment that the wrapper leaves.
+- The same file: "The link reads it once, whole, as UTF-8 text, behind the test variable and ahead of the bind, and the
+  program receives the text in `session/prompt`." A live link reads it behind the peer's empty answer.
+- The same file: "So behind the test variable and just ahead of the start the link restores the default action, by
+  `tod_host_os::sigchld::restore_default`." A live link does so behind the peer's empty answer.
+- The same file: "Without it `tod link` writes
   `tod link: no session runs outside a test` to its standard error and exits with the failed status, ahead of every other
   act: it reads no file, binds nothing and starts nothing." A live link reports its names and waits. Where no empty
   answer comes, it writes `tod link: the peer admitted no session` and exits with the failed status; until the answer
@@ -110,6 +143,12 @@ another.
   a live launch; the unit and its check are the sandbox adapter's" and "the link stands beside the program under the
   test variable, with no sandbox". Both words now run one, and the link stands beside the program in the unit. The
   rows that its loop gains stand in the file on the word-list function.
+- The same table: "the sandbox adapter's increment", beside #239's "That an agent program has no other way to a provider
+  is the next increment's sandbox's." `PrivateNetwork=yes` with `PrivateUsers=yes` is what the list now holds for it.
+- `513-a-session-is-launched-by-its-task-into-two-directories-made.md`: "A program of a dead session that still runs can
+  write into the remade working place by its path; the sandbox unit of a later increment ends such a program." and "The
+  limit ends with the sandbox unit, under which host code walks no tree that a program wrote." The unit is built here,
+  for a live session alone.
 
 **The cases that change,** none under a judged prefix.
 
@@ -118,7 +157,7 @@ another.
   the old line.
 - `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` leaves with its file
   `crates/tod/tests/link_unstarted.rs`. A live link's first act now writes to a descriptor it holds, and
-  `crates/tod/tests/link_live.rs` holds what follows it.
+  `crates/tod/tests/link/live.rs` holds what follows it.
 - `the_word_link_takes_two_directories_the_pairs_and_the_programs_words` gains `--port` in its line, in the value it
   reads, in its refused lines and in the usage text.
 
@@ -126,8 +165,11 @@ another.
 
 - A session can read each file that the service's user can read outside the paths of control 3, and connect to a
   socket file there.
-- Each path of `--show` is the deployment's word, judged by its text. One below a home, `/run` or another fixed cover
-  opens what it names, and a symbolic link to a covered path is not seen as one.
+- Each path of `--show` is the deployment's word, and one below a home opens what it names.
+- The peer reads each path once, ahead of the start. A link that takes a path's place between that read and the
+  manager's mounts is not seen, and neither is a bind mount that shows a covered directory at another path.
+- A path with a link in it, or a hidden directory under a cover, ends the session with no step and no line of its own.
+  So does a wrapper program that stands under one of the unit's own covers and under no shown path.
 - `ProtectSystem=strict` leaves `/dev`, `/proc` and `/sys` out. A device node that the service's user may write stays
   writable, such as that user's own terminal.
 - In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. The
