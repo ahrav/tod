@@ -40,11 +40,12 @@ empty sink.
 - **A cut whose sync failed** refuses its start. The next start finds complete lines and syncs nothing, so the contract's
   clause that every sync has succeeded does not hold behind such a failure. One receipt can rest on that clause: that of
   a whole line whose appender stopped ahead of its sync, which a later call finds and syncs (entry 62, "the found-line
-  sync shows nothing for data whose own sync failed"). Losing such a line also takes a power cut.
+  sync shows nothing for data whose own sync failed"). Such a line is lost once the kernel drops its cached pages, as
+  memory pressure, a reboot or a power cut can.
 - **The repair compares no stored receipt with the sink and reports no cut.** A sink that something outside Tod cut
   inside a confirmed line loses the rest of that line at the next start. The contract leaves that state out.
-- **What no case observes.** The unit case hands `repair` a sync of its own and shows one call, at the cut length and
-  under the lock. These are checked by reading the code: that `repair` syncs the file's data, that the length is read
+- **What no case observes.** The unit case hands `repair_synced`, the body of `repair`, a sync of its own and shows one
+  call, at the cut length and under the lock. These are checked by reading the code: that `repair` syncs the file's data, that the length is read
   behind the lock, a lock that fails for another reason than a holder, a failed read or cut, a failed release, that the
   set-up hands the repair the descriptor's path and not the sink's name, and that the repair stands ahead of the
   adapter's `open`.
