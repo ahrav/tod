@@ -574,6 +574,35 @@ mod tests {
             .map_err(|fault| fault.to_string())
     }
 
+    #[test]
+    fn a_length_line_is_digits_alone() {
+        assert!(asked("Content-Length: +5", "hello").is_err());
+    }
+
+    #[test]
+    fn two_length_lines_of_different_values_are_a_fault() {
+        assert!(asked("Content-Length: 5\r\nContent-Length: 9", "hello").is_err());
+    }
+
+    #[test]
+    fn two_length_lines_of_one_value_are_a_fault() {
+        assert!(asked("Content-Length: 5\r\nContent-Length: 5", "hello").is_err());
+    }
+
+    #[test]
+    fn an_answer_in_chunks_is_a_fault() {
+        let chunks = "5\r\nhello\r\n0\r\n\r\n";
+        assert!(asked("Transfer-Encoding: chunked", chunks).is_err());
+    }
+
+    fn asked(head: &str, body: &str) -> Result<String, String> {
+        let answer = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}");
+        let mut peer = Peer(answer.into_bytes(), 0, Vec::new(), 1000);
+        let read = exchange(&mut peer, "", &[]).map(|answer| answer.body);
+        let read = read.map(|body| String::from_utf8(body).unwrap());
+        read.map_err(|fault| fault.to_string())
+    }
+
     fn answered(status: &str, lines: &str, body: &str) -> Peer {
         let length = body.len();
         let answer = format!("HTTP/1.1 {status}\r\n{lines}Content-Length: {length}\r\n\r\n{body}");
