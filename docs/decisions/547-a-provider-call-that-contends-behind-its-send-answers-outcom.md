@@ -8,8 +8,10 @@ turn now answers `OutcomeUnknown`. Every other answer keeps its value.
 **Where the `Contended` comes from.** Behind the settle an answer takes the release guard, `Turn::admit_reply`. Where
 the guard's check-only commit conflicts, the guard reads the lease again through `Kernel::running` and returns that
 read's error as it is. `Kernel::fenced`, inside that read, answers `Contended` where the read finds a token other than
-the lease's and the fenced commit that follows conflicts on the task's version. By reading, no other line behind the
-send answers `Contended`: the guard turns the `Contended` of its fresh admission into `OutcomeUnknown` itself.
+the lease's and the fenced commit that follows conflicts on the task's version. It would also answer so where that
+commit applied, which takes one version of a row with two tokens, and no store that keeps its contract gives that. By
+reading, no other line behind the send answers `Contended`: the guard turns the `Contended` of its fresh admission into
+`OutcomeUnknown` itself.
 
 **No schedule of the kernel's own verbs is known to reach it.** The commit checks the fence ahead of the version, and a
 token only rises. So a read that finds another token meets a fence that refuses, and the answer is `LeaseLost`. The
@@ -29,9 +31,11 @@ answers `Busy`, and a repeat is correct. The charge does not decide. An answer t
 same, and its call answers `OutcomeUnknown` too. `LeaseLost`, `NotLeased` and `TaskCancelled` pass unchanged on both
 sides of the send, and `Paused` is answered ahead of it alone.
 
-**What stands behind such a call.** One `request` entry, one `output` entry with the answer's bytes and cost, and the
-charge on the scope's spend row, with no hold. The twin returns the charge beside the error, so a run with an open wait
-counts it against its wait budget. No byte of the answer reaches the run.
+**What stands behind such a call.** One `request` entry, one entry with the answer's bytes and cost, and the charge on
+the scope's spend row. The conversion changes none of it. The answer's entry is an `output`, or a `late-output` in a run
+that mixed the two model verbs, as `241-provider-call-is-a-second-caller-of-the-model-access-port.md` has it, and a hold
+whose settle does not apply stands as `241-a-dead-run-s-hold-is-left-standing.md` says. The twin returns the charge
+beside the error, so a run with an open wait counts it against its wait budget. No byte of the answer reaches the run.
 
 **What the relay reads.** No line of the relay changes. Its `map` gives `OutcomeUnknown` as the refusal
 `OutcomeUnknown`, "The call may have committed.", where it gave `Busy`, "Contention stopped the call before it
@@ -44,13 +48,15 @@ change `model_call` too.
 **What stays.** The public `model_call` returns `Contended` from the same lease read. Its charged twin, which the relay
 calls, already answers `OutcomeUnknown` there, since the turn's `input` entry stands by then.
 
-**The cases** stand in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` under `acceptance::p5`, through the relay:
+**The cases** stand in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` under `acceptance::p5`:
 
-- `a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown` plants the schedule under an open wait and a
-  wait budget of 400,000. The answer, the entries, the charge of 228,000 and one send are read, and the run's next call
-  is refused as `Quiet`, since 172,000 of the budget is left for a quote of 356,000.
-- `a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown` plants it behind an answer that costs
-  nothing.
+- `a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown` plants the schedule through the relay, under
+  an open wait. It reads the refusal, the entries, the settled charge and one send. The wait budget is that charge and
+  one more quote, so the run's next call is answered and the one behind it is `Quiet`.
+- `a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown` plants it through the relay behind an
+  answer that costs nothing.
+- `contention_alone_reads_outcome_unknown_behind_a_provider_send` calls the public verb. The schedule reads
+  `OutcomeUnknown`, a cancel inside the send `TaskCancelled`, and a holder cleared there under its token `NotLeased`.
 
 The landed cases of `crates/tod-kernel/tests/acceptance_p5_model.rs` hold the other side: `Contended` ahead of a send.
 

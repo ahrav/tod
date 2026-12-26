@@ -24,11 +24,15 @@ case of ticket 243. With one function the cases of both verbs judge that one tes
 claim refuse one claim at most.
 
 **A pause stands ahead of the lease at the last conflict.** Where the last conflict is on the store's row and the row
-holds a pause time, both verbs answer `Paused` and store nothing, whatever the lease's state is. `run_tool` reads its
-lease again behind a `Contended` alone. So a holder that left under its own token, with a pause ahead of the eighth
-commit, reads `Paused`, and its next call behind the resume reads `NotLeased`. This is the one place where `Paused`
-stands ahead of a refusal of the lease: at each plan `run_tool` reads the lease first. A cleared holder gives `claim`
-nothing to refuse.
+holds a pause time, both verbs answer `Paused` and commit no record, whatever the lease's state is. A failed read of the
+row answers `Unavailable` there in the same way. `run_tool` reads its lease again behind a `Contended` alone. So a
+holder that left under its own token, with a pause ahead of the eighth commit, reads `Paused`, and its next call behind
+the resume reads `NotLeased`. No verb of the kernel clears a task's holder, so the case plants that row with a raw put.
+For `run_tool` this is the one place where `Paused` stands ahead of a refusal of the lease, since each plan reads the
+lease first. A cleared holder gives `claim` nothing to refuse.
+
+A token that rose is no such state for `run_tool`. Its fence stands ahead of the check of the store's row, so its eighth
+commit is `Fenced` and the answer is `LeaseLost`. `claim` holds no fence and answers `Paused` there.
 
 **What a caller sees.** A claim whose last commit a pause conflicts answers `Paused` where it answered `Contended`, and
 `Unavailable` where the row cannot be read there. It makes one more get, of the store's row, so nine of that row in all.
@@ -41,7 +45,8 @@ with nine gets of the store's row, where each read `Contended`. Three cases are 
 
 - `a_claims_last_conflict_reads_the_stores_row_on_that_row_alone`, in the same file, for a grant and for a note: eight
   conflicts on the task's row read `Contended` with eight gets of the store's row, one a plan. A store's row that moved
-  and holds no pause reads `Contended`, and one out of the store's shape reads `Unavailable`, each with nine gets.
+  and holds no pause reads `Contended`, and one out of the store's shape reads `Unavailable`, each with nine gets. A
+  note that a rival wrote ahead of the eighth commit reads `Contended` with eight.
 - `eight_conflicts_on_the_task_s_row_read_the_store_s_row_once_a_plan`, in
   `crates/tod-kernel/tests/acceptance_p5_tools.rs`: the same eight conflicts under `run_tool`, with eight gets.
 - `a_pause_at_the_last_conflict_answers_ahead_of_a_lease_whose_holder_left`, beside it: the row of the holder that left.
@@ -60,6 +65,18 @@ The landed files keep their bytes.
 - `215-the-fourteen-cases-of-the-pause-and-the-restart-bound.md`, of case 3: "Case 3 plants seven conflicts on the
   task's version and then a pause ahead of the last of the kernel's eight attempts, for a grant and for a note, each
   answering `Contended` with nothing granted and no note." Each answers `Paused`, with nothing granted and no note.
+- `215-claim-refuses-a-task-at-the-restart-bound.md`: "A failed blob put or note lookup answers `Unavailable`, an id past
+  the id range `OutOfRange`, and a note's commit that conflicts on every attempt `Contended`; each grants nothing, and
+  the task row is unchanged." Where the last of those conflicts is on the store's row, the answer is that of
+  `last_conflict`. The list of the same answers in
+  `337-claim-grants-a-task-at-the-restart-bound-behind-a-rest.md` takes the same change.
+- `11-the-reference-kernel-s-verb-bodies.md`: "Each transaction gets up to eight plans, and then the verb returns
+  `Contended`." For `claim` and `run_tool` a last conflict on the store's row answers by that row.
+- `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md`: "A call whose every plan conflicted answers
+  `TaskCancelled`, `LeaseLost` or `NotLeased` where a fresh lease check finds one, and `Contended` otherwise;
+  `ask_person` answers the same way." Ticket 243 ended it for a `run_tool` whose last conflict is on a store's row that
+  holds a pause or cannot be read, and did not name it. It stands for every other last conflict of `run_tool` and for
+  `ask_person`.
 - `243-model-call-provider-call-and-run-tool-refuse-under-the-store.md`: "`claim` keeps its own lines." It takes the row
   through `Kernel::unpaused_store`, as the three verbs of that file do.
 - The same file, of the order of the answers: "For `run_tool` the lease's refusals and `Refused` stand ahead of it." That

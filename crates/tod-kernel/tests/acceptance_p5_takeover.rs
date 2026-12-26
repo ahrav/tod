@@ -8767,31 +8767,81 @@ mod acceptance {
             assert_eq!(world.submitted().len(), 1, "the served call submits once");
         }
 
+        fn contend_behind_the_send(world: &World, store: &Arc<Hooked>, task: TaskId) {
+            let leased = world.rig.task(task).0;
+            let mut raised = leased.clone();
+            raised.fencing_token = raised.fencing_token.successor().unwrap();
+            let puts = [&leased, &raised, &leased];
+            let puts = puts.map(|row| peer_put(&world.rig, Record::Task(row.clone())));
+            let (puts, store) = (Mutex::new(Some(puts)), Arc::downgrade(store));
+            let stand_in = world.rig.ports.model_access();
+            stand_in.on_call(Box::new(move || {
+                let Some([rewrite, raise, lower]) = locked(&puts).take() else {
+                    return;
+                };
+                rewrite();
+                let again = store.clone();
+                let at_the_lease_read = move || {
+                    raise();
+                    again.upgrade().unwrap().before_commit(lower);
+                };
+                let store = store.upgrade().unwrap();
+                store.before_get(Key::Task(task), at_the_lease_read);
+            }));
+        }
+
+        fn cancel_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
+            let peer = world.rig.other_worker();
+            let cancel = move || assert_eq!(peer.cancel_task(task), Ok(()));
+            world.rig.ports.model_access().on_call(Box::new(cancel));
+        }
+
+        fn leave_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
+            let mut left = world.rig.task(task).0;
+            (left.lease_holder, left.lease_expires_at) = (None, None);
+            let leave = Mutex::new(Some(peer_put(&world.rig, Record::Task(left))));
+            let leave = move || locked(&leave).take().expect("one send")();
+            world.rig.ports.model_access().on_call(Box::new(leave));
+        }
+
+        #[test]
+        fn contention_alone_reads_outcome_unknown_behind_a_provider_send() {
+            type Edit = fn(&World, &Arc<Hooked>, TaskId);
+            let name = "contention_alone_reads_outcome_unknown_behind_a_provider_send";
+            let mut draws = Stream::new(tod_seed(), name);
+            let (policy, body) = (provider_policy(&mut draws), provider_body(&mut draws));
+            let edits: [(Edit, KernelError); 3] = [
+                (contend_behind_the_send, KernelError::OutcomeUnknown),
+                (cancel_behind_the_send, KernelError::TaskCancelled),
+                (leave_behind_the_send, KernelError::NotLeased),
+            ];
+            for (edit, want) in edits {
+                let world = World::new();
+                world.set_cap(ROOMY);
+                let task = world.task("public");
+                let store = Hooked::over(world.rig.worker_store());
+                let kernel = kernel_on(&world.rig, store.clone());
+                let lease = kernel.claim(task).unwrap();
+                let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+                kernel.begin_run(&lease, run, &[]).unwrap();
+                edit(&world, &store, task);
+                let limit = Cost::from_billionths(u64::MAX);
+                let answer = kernel.provider_call(&lease, run, &policy, &body, limit);
+                assert_eq!(answer.map(|_| ()), Err(want));
+                forwarded(&world, &policy, std::slice::from_ref(&body));
+                settled(&world, 228_000);
+            }
+        }
+
         #[track_caller]
-        fn edited_behind_the_send(
+        fn unknown_behind_the_send(
             world: &World,
             hand: &mut Hand,
             task: TaskId,
             (seq, charge): (u64, u64),
         ) {
             let leased = world.rig.task(task).0;
-            let mut raised = leased.clone();
-            raised.fencing_token = raised.fencing_token.successor().unwrap();
-            let puts = [&leased, &raised, &leased];
-            let puts = puts.map(|row| peer_put(&world.rig, Record::Task(row.clone())));
-            let (puts, store) = (Mutex::new(Some(puts)), Arc::downgrade(&hand.store));
-            let stand_in = world.rig.ports.model_access();
-            stand_in.on_call(Box::new(move || {
-                let [rewrite, raise, lower] = locked(&puts).take().expect("one send");
-                rewrite();
-                let commits = store.clone();
-                let at_the_lease_read = move || {
-                    raise();
-                    commits.upgrade().unwrap().before_commit(lower);
-                };
-                let gets = store.upgrade().unwrap();
-                gets.before_get(Key::Task(task), at_the_lease_read);
-            }));
+            contend_behind_the_send(world, &hand.store, task);
             let tried = hand.store.commit_attempts().len();
             let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
             assert_eq!(refused, Some(KernelError::OutcomeUnknown));
@@ -8805,7 +8855,8 @@ mod acceptance {
                 "the hold, the request, the output, the settle, the release check and the lease read"
             );
             assert_eq!(world.rig.task(task).0, leased, "the lease's token is back");
-            assert_eq!(stand_in.forwards().len(), 1, "one send");
+            let sent = world.rig.ports.model_access().forwards().len();
+            assert_eq!(sent, 1, "one send");
             one_entry(world, task, TraceLabel::Request);
             let output = one_entry(world, task, TraceLabel::Output);
             assert_eq!(output.cost.billionths(), charge);
@@ -8817,23 +8868,27 @@ mod acceptance {
             let name = "a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown";
             let mut draws = Stream::new(tod_seed(), name);
             let policy = provider_policy(&mut draws);
-            let bodies = [provider_body(&mut draws), provider_body(&mut draws)];
+            let bodies = [0; 3].map(|_| provider_body(&mut draws));
             let world = World::new();
             let task = world.task("edited");
             let wait = wait_on(world.rig.correlation(), START + LONG);
-            let store_wait = Step::Ask(RunRequest::RegisterWait(wait));
-            let run = vec![store_wait, asks(&bodies[0]), asks(&bodies[1])];
+            let mut run = vec![Step::Ask(RunRequest::RegisterWait(wait))];
+            run.extend(bodies.iter().map(|body| asks(body)));
             let mut hand = provider_hand(&world, &policy, vec![run]);
-            let wait_budget = Cost::from_billionths(400_000);
+            let wait_budget = Cost::from_billionths(228_000 + 356_000);
             hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
             hand.start();
             assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
-            edited_behind_the_send(&world, &mut hand, task, (2, 228_000));
+            unknown_behind_the_send(&world, &mut hand, task, (2, 228_000));
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = hand.answered(3);
+            let rule = "the rest of the wait budget is the next call's quote";
+            assert!(matches!(answer, RunReply::Model(_)), "{rule}: {answer:?}");
             assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
             let quiet = RunReply::Refused(RunRefusal::Quiet);
-            let rule = "the run goes on, and its wait budget holds the unknown call's charge";
-            assert_eq!(hand.answered(3), quiet, "{rule}");
-            forwarded(&world, &policy, &bodies[..1]);
+            let rule = "the wait budget holds the unknown call's charge";
+            assert_eq!(hand.answered(4), quiet, "{rule}");
+            forwarded(&world, &policy, &bodies[..2]);
         }
 
         #[test]
@@ -8846,7 +8901,7 @@ mod acceptance {
             let task = world.task("free");
             let mut hand = provider_hand(&world, &policy, vec![vec![asks(&[])]]);
             hand.start();
-            edited_behind_the_send(&world, &mut hand, task, (1, 0));
+            unknown_behind_the_send(&world, &mut hand, task, (1, 0));
         }
     }
 }

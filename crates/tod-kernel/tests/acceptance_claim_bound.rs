@@ -719,48 +719,37 @@ mod acceptance {
 
         #[test]
         fn a_claims_last_conflict_reads_the_stores_row_on_that_row_alone() {
+            use KernelError::{Contended, Unavailable};
+
             let fx = Fx::new("a_claims_last_conflict_reads_the_stores_row_on_that_row_alone");
             let (pending, bound) = (fx.task(), fx.task());
             fx.grants(bound, RESTART_BOUND);
             fx.expire();
-            let store = Key::Scope(ScopeId::STORE);
-            for (task, what) in [(pending, "a grant"), (bound, "a note")] {
-                let (own, row) = (Key::Task(task), Record::Task(fx.row(task).0));
-                let resumed = fx.store_paused(None);
-                let mut misshapen = resumed.clone();
-                misshapen.authority = misshapen.authority.with_publish(tracker());
-                let (resumed, misshapen) = (Record::Scope(resumed), Record::Scope(misshapen));
-                for (last, key, gets, want) in [
-                    (&row, &own, ATTEMPTS, KernelError::Contended),
-                    (&resumed, &store, ATTEMPTS + 1, KernelError::Contended),
-                    (&misshapen, &store, ATTEMPTS + 1, KernelError::Unavailable),
-                ] {
-                    let case = format!("{what}: {want:?} at a last conflict on {key:?}");
-                    let (handoff, write) = (Handoff::new(), peer_put(&fx.rig, last.clone()));
-                    let (handed, peer) = (handoff.clone(), fx.rig.worker_store());
-                    fx.store.before_commit(move || {
-                        write();
-                        handed.hand(&peer);
-                    });
+            for (task, what, texts) in [(pending, "a grant", 0), (bound, "a note", ATTEMPTS)] {
+                let row = fx.row(task).0;
+                let note = fx.alert(task).note(row.scope, row.compartment, fx.now());
+                let note = (task == bound).then(|| Record::Note(note.unwrap()));
+                let row = Record::Task(row);
+                let mut lasts = vec![
+                    (row.clone(), ATTEMPTS, Contended),
+                    (fx.rig.store_scope(None), ATTEMPTS + 1, Contended),
+                    (fx.rig.bent_store_scope(None), ATTEMPTS + 1, Unavailable),
+                ];
+                lasts.extend(note.map(|note| (note, ATTEMPTS, Contended)));
+                for (last, gets, want) in lasts {
+                    fx.rig.resume();
+                    let case = format!("{what}: {want:?} at a last conflict on {:?}", last.key());
+                    let mut conflicts = vec![Err(CommitError::Conflict(row.key())); ATTEMPTS - 1];
+                    conflicts.push(Err(CommitError::Conflict(last.key())));
+                    fx.store.before_commit(peer_put(&fx.rig, last));
                     for _ in 1..ATTEMPTS {
                         fx.store.before_commit(peer_put(&fx.rig, row.clone()));
                     }
-                    let (_, calls) = fx.measured(|| {
-                        assert_refused_after_hook(
-                            fx.rig.observer(),
-                            fx.store.records(),
-                            &fx.rig.destination,
-                            &handoff,
-                            want,
-                            || fx.kernel.claim(task),
-                        );
-                    });
-                    let mut conflicts = vec![Err(CommitError::Conflict(own.clone())); ATTEMPTS - 1];
-                    conflicts.push(Err(CommitError::Conflict(key.clone())));
-                    assert_eq!(calls.commits, conflicts, "{case}");
-                    assert_eq!(store_gets(&calls), gets, "{case}: gets of the store's row");
+                    let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+                    assert_eq!((answer, store_gets(&calls)), (Err(want), gets), "{case}");
+                    assert_eq!(calls.commits, conflicts, "{case}: no commit applied");
+                    assert_eq!(calls.puts.len(), texts, "{case}: the alert's text a plan");
                 }
-                fx.rig.resume();
             }
         }
 
