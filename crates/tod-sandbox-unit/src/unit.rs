@@ -7,6 +7,7 @@ pub const TASKS_MAX: u32 = 256;
 pub const PLACE_MAX: u64 = 1 << 30;
 
 const COVERED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
+const HOMES: [&str; 3] = ["/home", "/root", "/run/user"];
 
 /// One transient service of the calling user's service manager.
 #[derive(Debug)]
@@ -54,8 +55,9 @@ impl Unit<'_> {
         property(&format!("TemporaryFileSystem={cover}:ro"));
         for path in self.seen {
             let path = plain(path)?;
-            // Of two mounts at one path the manager keeps the bind.
-            if COVERED.contains(&path) || [hidden, cover, place].contains(&path) {
+            // Of a cover and a bind at one path the manager keeps the bind.
+            let covers = COVERED.iter().chain(&HOMES);
+            if covers.chain(&[hidden, cover, place]).any(|at| *at == path) {
                 return None;
             }
             property(&format!("BindReadOnlyPaths={path}"));

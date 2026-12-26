@@ -12,8 +12,9 @@ crate starts no program: `tod` starts the client.
 - The function answers `None` for a description it cannot spell. The manager splits a property's value at white space
   and `:`, reads quotes and backslashes in it and expands `%`. So each path is absolute, is made of ASCII letters,
   digits and `/._-+@`, and holds no empty part, no `.` and no `..`, or no unit starts.
-- A path to be seen that is itself a covered path, the hidden path or the working place is refused. Of two mounts at one
-  path the manager keeps the bind, so such a path would cancel the cover.
+- A path to be seen that is itself a covered path, the hidden path or the working place is refused. Of a cover and a
+  bind at one path the manager keeps the bind, so such a path would cancel the cover. The covered paths here include
+  `/home`, `/root` and `/run/user`, which `ProtectHome=tmpfs` covers.
 - `/usr/bin/env -i` reads a leading `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first
   wrapper word is an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
 - The manager expands `$NAME` in a command's words from the unit's environment, and reads `$$` as one `$`. So each `$`
@@ -61,6 +62,12 @@ end from outside ends it.
   kinds of frame with no version". They speak four.
 - The same file: "The frames are private to the package `tod`, and `tod::link` holds a writer and a bounded reader of
   each direction (section 2.3 of the companion of #509)." The direction from the link has two readers, by kind.
+- The same file: "`tod peer` is to start the link from its own image, so one build writes and reads every frame." A live
+  link starts from the path that the peer's image resolves to. A file replaced between that read and the manager's
+  start would be another build.
+- `513-the-word-peer-stands-behind-the-feature-runner-child-in-one.md`: "`main` is that caller in the binary, and builds
+  one only where `in_test` holds." `main` now hands a `LinkProcess` and what `in_test` read to `peer::host::run`, which
+  starts it only where that is `true`.
 - `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`, row 2: "keeps the pending events, starts the
   link", next `Serving`. A live hosting goes to `AwaitNames`.
 - The same file: "In `Serving`, `InCall` and `EndTaken` it ends the link, plain, and exits." So it does in `AwaitNames`.

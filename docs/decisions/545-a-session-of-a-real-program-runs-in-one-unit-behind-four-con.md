@@ -62,8 +62,8 @@ refuses a line that holds `--port` itself. The output limit of the ticket of the
 option of `tod link` behind `--port`, and the peer hands it on with the words it does not take out.
 
 **When a session starts.** The unit is named `tod-session-<32 hex of the task's id>`, read from the session directory's
-name. The session directory and the working place stand under the covered directory. A unit whose name, wrapper or
-paths do not read in their form starts no client.
+name. The session directory and the working place stand under the covered directory, and no path of `--show` stands
+under it or under the hidden one. A unit whose name, wrapper or paths do not read in their form starts no client.
 
 | What the peer finds | What follows |
 |---|---|
@@ -75,5 +75,60 @@ paths do not read in their form starts no client.
 
 **What the compare rests on.** A unit that the manager leaves in its own namespaces differs from the peer only where the
 peer stands outside them. So the check holds where the service's process stands in the user, mount, network and process
-namespaces of the user's manager. That is a fact of a deployment, which DH-6 reads. A cover that a manager accepts and
-does not apply passes the check, since the check reads namespaces alone.
+namespaces of the user's manager. That is a fact of a deployment, which DH-6 reads. A property that a manager accepts and
+does not apply passes the check where it makes none of the four namespaces: a cover is one, and `PrivateIPC=yes` is
+another.
+
+**The sentences this decision narrows.** Each published text and each file keeps its bytes.
+
+- #509, KTD17: "**KTD17. The session's sandbox unit is a later increment's.** Nothing of it is built here: not the unit,
+  not its controls and not its start check." It is built here.
+- #509, R20: "A live launch is refused at both processes: without the test variable the peer hosts no session's child,
+  and the link binds no listener and starts no program (W8; ruling 4; KTD13, KTD14, KTD17)." The peer now hosts one in a
+  unit, and refuses where its words hold no unit settings. The link binds and starts behind the peer's answer.
+- #509, KTD13: "**A live launch fails closed at both processes:** each word runs only where `TOD_SESSION_TEST_NO_UNIT`
+  holds `1`, which `main` reads once for both arms." Each word also runs live, by the table above. `main` still reads
+  the variable once.
+- `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`: "Without it `tod link` writes
+  `tod link: no session runs outside a test` to its standard error and exits with the failed status, ahead of every other
+  act: it reads no file, binds nothing and starts nothing." A live link reports its names and waits. Where no empty
+  answer comes, it writes `tod link: the peer admitted no session` and exits with the failed status; until the answer
+  it opens no prompt, binds nothing and starts nothing.
+- The same file: "Under it alone the peer hosts a link, and it hands the link the variable as the one pair of its
+  environment." A live peer hosts a link in a unit and hands it no variable.
+- The same file: "A failure ahead of the turn writes one fixed line (the prompt did not read, the listener did not bind,
+  the program did not start) and no frame." A live link has written its `names` frame by then.
+- The same file: "No sandbox unit stands. The program runs as the host's user, reads that user's files and reaches any
+  network address." Narrowed to a session under the test variable. In a unit the program still runs as that user and
+  reads that user's files outside control 3, and it reaches no network address.
+- `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`, in its table on #239's words: "both words refuse
+  a live launch; the unit and its check are the sandbox adapter's" and "the link stands beside the program under the
+  test variable, with no sandbox". Both words now run one, and the link stands beside the program in the unit. The
+  rows that its loop gains stand in the file on the word-list function.
+
+**The cases that change,** none under a judged prefix.
+
+- `the_link_starts_nothing_where_the_test_variable_does_not_hold_1` and
+  `a_refused_link_opens_no_prompt_that_would_block_it` read one `names` frame and the new line in place of no frame and
+  the old line.
+- `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` leaves with its file
+  `crates/tod/tests/link_unstarted.rs`. A live link's first act now writes to a descriptor it holds, and
+  `crates/tod/tests/link_live.rs` holds what follows it.
+- `the_word_link_takes_two_directories_the_pairs_and_the_programs_words` gains `--port` in its line, in the value it
+  reads, in its refused lines and in the usage text.
+
+**The limits.** This is no proof of containment.
+
+- A session can read each file that the service's user can read outside the paths of control 3, and connect to a
+  socket file there.
+- Each path of `--show` is the deployment's word, judged by its text. One below `/run` or a home opens what it names,
+  and a symbolic link to a covered path is not seen as one.
+- `ProtectSystem=strict` leaves `/dev`, `/proc` and `/sys` out. A device node that the service's user may write stays
+  writable, such as that user's own terminal.
+- In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. The
+  list bounds no swap and no processor time.
+- The peer ends a unit by closing the link's input. The program runs as the link's user and could stop the link, and
+  the unit then stands until its run limit. A task's next session cannot start while a unit of the same name still
+  stands, and that start counts as a grant with no step.
+- The peer resolves its own image at the start. Where the file was replaced since the peer began, no unit starts.
+- A job's unit is not built.

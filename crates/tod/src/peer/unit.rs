@@ -43,8 +43,11 @@ impl SessionUnit {
         };
         let image = self.image.canonicalize()?;
         let (session, place) = (Path::new(session), Path::new(place));
-        let cover = &self.settings.cover;
-        if !session.starts_with(cover) || !place.starts_with(cover) {
+        let (cover, hide) = (&self.settings.cover, &self.settings.hide);
+        let covered = session.starts_with(cover) && place.starts_with(cover);
+        let show = &self.settings.show;
+        let opened = |path: &PathBuf| path.starts_with(cover) || path.starts_with(hide);
+        if !covered || show.iter().any(opened) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let task = session.file_name().and_then(OsStr::to_str);
@@ -55,11 +58,11 @@ impl SessionUnit {
         command.extend([session.into(), place.into(), "--port".into(), port.into()]);
         command.extend_from_slice(rest);
         let mut seen = vec![session, &image];
-        seen.extend(self.settings.show.iter().map(PathBuf::as_path));
+        seen.extend(show.iter().map(PathBuf::as_path));
         let unit = unit::Unit {
             name: &format!("tod-session-{task}"),
             run_max_ms: LIMITS.deadline_ms,
-            hidden: &self.settings.hide,
+            hidden: hide,
             cover,
             seen: &seen,
             place,

@@ -90,7 +90,7 @@ impl Hosting for ScriptedUnit {
     }
 }
 
-fn context() -> RunReply {
+pub fn context() -> RunReply {
     let at = Timestamp::from_millis(5);
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
     let row = Task::new(task(), Serves::Goal, scope, CompartmentId::of(scope), at);

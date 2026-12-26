@@ -173,7 +173,7 @@ fn peer(args: &[OsString]) -> Option<Line> {
     let (hide, cover) = (hide?, cover?);
     let switched = |word: &OsString| {
         let word = word.to_str();
-        word.is_none_or(|word| word.contains("TOD_SESSION_TEST_NO_UNIT"))
+        word.is_some_and(|word| word.contains("TOD_SESSION_TEST_NO_UNIT"))
     };
     if wrap.is_empty() || wrap.iter().any(switched) {
         return None;

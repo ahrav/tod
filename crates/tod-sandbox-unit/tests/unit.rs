@@ -134,8 +134,9 @@ fn a_path_to_be_seen_that_is_itself_covered_hidden_or_the_place_is_refused() {
     let wrap = words(&["/usr/bin/unshare"]);
     let good = unit(&wrap);
     let covers = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"].map(Path::new);
+    let homes = ["/home", "/root", "/run/user"].map(Path::new);
     let named = [good.hidden, good.cover, good.place];
-    for path in covers.into_iter().chain(named) {
+    for path in covers.into_iter().chain(homes).chain(named) {
         let seen = [path];
         let spelled = Unit {
             seen: &seen,

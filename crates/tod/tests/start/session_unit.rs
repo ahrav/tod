@@ -10,13 +10,12 @@ use tod::drill::kill;
 use tod::peer::Hosting;
 use tod::peer::unit::SessionUnit;
 use tod::stores::Scratch;
-use tod_core::records::{CompartmentId, ScopeId, Serves, Task, Timestamp};
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::WakeContext;
 use tod_runner_child::wire;
 use tod_sandbox_unit::unit::Unit;
 
 use crate::agent::{self, Act};
+use crate::names::context;
 use crate::peer::{guarded, task};
 use crate::peer_loop::{QUIET, Sessions, VARIABLE};
 
@@ -180,11 +179,14 @@ fn a_unit_out_of_its_form_starts_no_client() {
     let session = format!("/srv/tod/agent/sessions/{NAME}");
     let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
     let narrow = |cover| [&SETTINGS[..7], &[cover], &SETTINGS[8..]].concat();
+    let opened = |path| [&SETTINGS[..], &["--show", path]].concat();
     for refused in [
         unit("/srv/tod/agent/sessions/other", &SETTINGS),
         unit(&session, &relative),
         unit(&session, &narrow("/srv/tod/agent/sessions")),
         unit(&session, &narrow("/srv/tod/agent/work")),
+        unit(&session, &opened("/srv/tod/agent/sessions")),
+        unit(&session, &opened("/srv/tod/data/records")),
     ] {
         let found = scripted.start(refused).map_err(|error| error.kind());
         assert_eq!(found, Err(ErrorKind::InvalidInput));
@@ -206,13 +208,6 @@ fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
     let own = unit.own_names().expect("a live launch").expect("the names");
     assert_eq!(String::from_utf8(own), Ok(names.concat()));
     scripted.finish();
-}
-
-fn context() -> RunReply {
-    let at = Timestamp::from_millis(5);
-    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
-    let row = Task::new(task(), Serves::Goal, scope, CompartmentId::of(scope), at);
-    RunReply::WakeContext(WakeContext::new(row, vec![], vec![], vec![], vec![]))
 }
 
 #[test]
