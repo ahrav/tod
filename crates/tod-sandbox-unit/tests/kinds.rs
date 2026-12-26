@@ -223,6 +223,21 @@ fn open_makes_no_lost_instances_again_beside_a_jobs_that_links_to_no_target() {
 }
 
 #[test]
+fn open_names_a_root_that_others_reach_ahead_of_a_part_that_it_lost() {
+    let case = Case::new("root-first");
+    case.open();
+    let root = case.root();
+    fs::remove_dir(root.join("jobs")).expect("jobs is empty behind a first open");
+    fs::set_permissions(&root, Permissions::from_mode(0o750)).expect("loosen the root");
+    let error = UnitDirectory::open(case.root()).expect_err("open is refused");
+    assert!(
+        error.detail().contains("the root"),
+        "{error:?} names the root"
+    );
+    case.finish();
+}
+
+#[test]
 fn open_refuses_each_bit_of_a_group_or_of_others_on_the_root_and_on_each_part() {
     let case = Case::new("bits");
     case.open();
