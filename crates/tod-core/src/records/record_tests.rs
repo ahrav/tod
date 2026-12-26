@@ -715,7 +715,7 @@ fn spend_builds_empty_and_full() {
         scope,
         compartment,
         created_at,
-        schema_version: SchemaVersion::INITIAL,
+        schema_version: SchemaVersion::new(3).unwrap(),
     };
     assert_eq!(spend, expected);
     let correlation = CorrelationId::mint(at(4), 1).unwrap();
@@ -724,6 +724,7 @@ fn spend_builds_empty_and_full() {
         (hold.correlation, hold.amount, hold.reserved_at),
         (correlation, Cost::from_billionths(5), at(150))
     );
+    assert_eq!(hold.call, None);
     spend.settled = Cost::from_billionths(9);
     spend.holds = vec![hold.clone()];
     assert_eq!(spend.sum(), Some(Cost::from_billionths(14)));

@@ -128,8 +128,8 @@ pub fn case() {
     drop(SqliteStore::open(&clean, level_1::clock()).expect("the raise with no kill"));
     let raised = closed_read(&clean);
     assert_eq!(
-        raised.0[2], 2,
-        "the store raised with no kill stands at level 2"
+        raised.0[2], 3,
+        "the store raised with no kill stands at level 3"
     );
     let case = scratch.path().to_path_buf();
     let (mut reached, mut killed, mut reopened, mut checked) = (0, 0, 0, 0);
@@ -151,7 +151,7 @@ pub fn case() {
         let (log, level) = if site == 1 {
             (0, 1)
         } else {
-            (one_frame_log_len(&dir), 2)
+            (one_frame_log_len(&dir), 3)
         };
         assert_eq!(log_len(&dir), log, "the log after the kill at {name}");
         let read = held_read(&dir);
@@ -166,7 +166,7 @@ pub fn case() {
         let after = closed_read(&dir);
         assert_eq!(
             after,
-            ([id, layout, 2, mark], cells),
+            ([id, layout, 3, mark], cells),
             "after {name} the plain open keeps each cell and each field of meta beside the level"
         );
         assert_eq!(

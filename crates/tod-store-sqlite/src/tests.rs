@@ -227,7 +227,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (5, (1, 5, 2, MARK)));
+    assert_eq!((user_version, meta), (5, (1, 5, 3, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -321,7 +321,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 4, 2, MARK));
+    assert_eq!(before.2, (1, 4, 3, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 4");
@@ -669,7 +669,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (6, (1, 6, 2, MARK)));
+    assert_eq!((moved.1, moved.2), (6, (1, 6, 3, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -680,7 +680,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((6, 2)),
+        Ok((6, 3)),
         "the store already at layout 6 needs no step"
     );
     assert_eq!(
@@ -705,10 +705,10 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         raised,
-        Ok((6, 2)),
+        Ok((6, 3)),
         "a store lowered to level 1 with no pending step is raised"
     );
-    assert_eq!(state(&connect(&dir)).2, (1, 6, 2, MARK + 1));
+    assert_eq!(state(&connect(&dir)).2, (1, 6, 3, MARK + 1));
     assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
@@ -758,7 +758,7 @@ fn the_raise_runs_inside_the_migration_s_write_transaction() {
         "a raise between a rollback and a second begin stands outside the checked transaction"
     );
     drop(store);
-    assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+    assert_eq!(state(&connect(&dir)).2.2, 3, "the store stands raised");
     remove(&dir);
 }
 
@@ -909,8 +909,8 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
         let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
         assert_eq!(
             state(&connect(&dir)).2.2,
-            2,
-            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 2"
+            3,
+            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 3"
         );
         drop(store);
         let len = fs::metadata(dir.join(FILE_NAME))
@@ -922,7 +922,7 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
             "close checkpoint {close_checkpoint}: the main file holds whole pages"
         );
         drop(SqliteStore::open(&dir, clock()).expect("a plain open"));
-        assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+        assert_eq!(state(&connect(&dir)).2.2, 3, "the store stands raised");
         remove(&dir);
     }
 }
@@ -1149,7 +1149,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 4, 2, 0),
+        (1, 4, 3, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -1429,7 +1429,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     let edits = [
         "DELETE FROM meta",
         "UPDATE meta SET layout = 5",
-        "UPDATE meta SET form_level = 3",
+        "UPDATE meta SET form_level = 4",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
     ];

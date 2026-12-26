@@ -103,8 +103,8 @@ fn an_old_store_opens_raised_reads_filled_and_takes_level_2_rows() {
     let store = SqliteStore::open(&dir, level_1::clock()).expect("the old store opens");
     assert_eq!(
         level_1::meta(&peer),
-        [id, layout, 2, mark],
-        "the peer reads level 2 before any commit"
+        [id, layout, 3, mark],
+        "the peer reads level 3 before any commit"
     );
     let rows = fixture.records().map(|record| Versioned::new(record, 1));
     for row in &rows {
@@ -276,7 +276,7 @@ fn an_old_store_under_a_held_write_lock_fails_busy_and_stays_at_level_1() {
     let [id, layout, _, mark] = before.0;
     assert_eq!(
         (level_1::meta(&writer), level_1::cells(&writer)),
-        ([id, layout, 2, mark], before.1),
+        ([id, layout, 3, mark], before.1),
         "the later open raises the store and keeps every cell"
     );
     writer
@@ -299,7 +299,7 @@ fn a_repeated_open_of_a_raised_store_changes_no_byte() {
         "the closed store holds its main file alone"
     );
     let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
-    assert_eq!(level_1::form_level(&peer), 2, "the baseline stands raised");
+    assert_eq!(level_1::form_level(&peer), 3, "the baseline stands raised");
     let version = data_version(&peer);
     for _ in 0..2 {
         let store = SqliteStore::open(&dir, level_1::clock()).expect("open the raised store");

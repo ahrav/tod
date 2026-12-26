@@ -27,7 +27,7 @@ const NOTHING: Cost = Cost::from_billionths(0);
 pub(crate) const MAX_ANSWER_LEN: usize = MAX_FRAME_BODY_LEN - 4;
 const _: () = assert!(MAX_ANSWER_LEN >= 1 << 14 && MAX_ANSWER_LEN < 1 << 21);
 
-const ENDS: [TraceLabel; 3] = [
+pub(crate) const ENDS: [TraceLabel; 3] = [
     TraceLabel::Output,
     TraceLabel::Fault,
     TraceLabel::LateOutput,
@@ -322,7 +322,7 @@ impl Kernel {
         let hash = hasher.finish();
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
-        let scope = self.reserve_placed(lease, correlation, hold, placed)?;
+        let scope = self.reserve_placed(lease, correlation, hold, placed, None)?;
         let turn = Turn {
             kernel: self,
             lease,
@@ -575,7 +575,7 @@ impl Turn<'_> {
             write(label, &[output, late])
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
-        let settled = kernel.settle_applied(self.scope, self.correlation, asked);
+        let settled = kernel.settle_applied(self.scope, self.correlation, asked, None);
         let charge = if matches!(settled, Ok(true)) {
             asked
         } else {

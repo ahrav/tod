@@ -19,6 +19,7 @@ use crate::ports::record_store::{Record, RecordKind};
 pub const MAX_BODY_LEN: usize = 1 << 20;
 
 const LEVEL_2: SchemaVersion = SchemaVersion::new(2).expect("2 lies above the initial version");
+const LEVEL_3: SchemaVersion = SchemaVersion::new(3).expect("3 lies above the initial version");
 
 pub const FORM_LEVEL: SchemaVersion = {
     let mut highest = SchemaVersion::INITIAL;
@@ -37,11 +38,15 @@ const _: () = {
     let mut at = 0;
     while at < RecordKind::ALL.len() {
         let kind = RecordKind::ALL[at];
-        let raised = matches!(kind, RecordKind::Event | RecordKind::TraceEntry);
+        let level = match kind {
+            RecordKind::Event | RecordKind::TraceEntry => 2,
+            RecordKind::Spend => 3,
+            _ => 1,
+        };
         assert!(
-            kind.level().get() == if raised { 2 } else { 1 },
-            "decode reads a tag below a kind's level through the level 1 copies of Event and TraceEntry \
-             alone, and a raise of any kind takes FORM_LEVEL plus one"
+            kind.level().get() == level,
+            "decode reads a tag below a kind's level through the level 1 copies of Event, TraceEntry and \
+             Spend alone, and a raise of any kind takes FORM_LEVEL plus one"
         );
         at += 1;
     }
@@ -300,6 +305,10 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         RecordKind::TraceEntry if tag < reader => {
             return level_1::trace_entry(tag, rest, bytes).map(Record::TraceEntry);
         }
+        RecordKind::Spend if tag == 1 => {
+            return level_1::spend(tag, rest, bytes).map(Record::Spend);
+        }
+        RecordKind::Spend if tag < reader => return Err(FormError::Malformed),
         RecordKind::Scope => Record::Scope(whole(rest)?),
         RecordKind::Event => Record::Event(whole(rest)?),
         RecordKind::Task => Record::Task(whole(rest)?),
@@ -333,6 +342,7 @@ impl RecordKind {
     pub const fn level(self) -> SchemaVersion {
         match self {
             Self::Event | Self::TraceEntry => LEVEL_2,
+            Self::Spend => LEVEL_3,
             Self::Scope
             | Self::Task
             | Self::Wait
@@ -342,7 +352,6 @@ impl RecordKind {
             | Self::Claim
             | Self::SourceCursor
             | Self::Note
-            | Self::Spend
             | Self::Connection => SchemaVersion::INITIAL,
         }
     }

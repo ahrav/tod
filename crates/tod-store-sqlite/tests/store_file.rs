@@ -284,7 +284,7 @@ fn created_schema_equals_the_pinned_rows() {
             })
             .expect("meta"),
     );
-    assert_eq!(header, (0x546F_6452, 4, "wal".to_owned(), (1, 4, 2, 0)));
+    assert_eq!(header, (0x546F_6452, 4, "wal".to_owned(), (1, 4, 3, 0)));
     drop(store);
     drop(statement);
     drop(connection);
@@ -1572,7 +1572,7 @@ fn a_store_in_utf16_opens() {
         drop(store);
         assert_eq!(
             layout_of(&path),
-            (pinned_schema(), 4, (1, 4, 2, 0)),
+            (pinned_schema(), 4, (1, 4, 3, 0)),
             "{encoding}: the empty store moves to layout 4"
         );
     }
@@ -1694,7 +1694,7 @@ fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteSto
     let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case);
     case.store("base");
     let base = base_store(case.path());
-    for (level, second) in [(1, 0), (1, 2), (2, 0), (2, 2)] {
+    for (level, second) in [(1, 0), (1, 2), (3, 0), (3, 2)] {
         let name = format!("level_{level}_row_{second}");
         let dir = case.store(&name);
         owner_store(&dir, &base);
@@ -1716,7 +1716,7 @@ fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteSto
         assert_eq!(listing(&dir), before, "{name}");
         edit(&format!("DELETE FROM meta WHERE id = {second}"));
         drop(enter(&dir).expect(&name));
-        assert_eq!(meta_rows(&file), [(1, 4, 2, 0)], "{name}: the one row");
+        assert_eq!(meta_rows(&file), [(1, 4, 3, 0)], "{name}: the one row");
     }
     case.remove();
 }
@@ -3770,7 +3770,7 @@ fn the_second_step_adds_eight_nullable_blob_columns_on_a_fresh_store() {
     let dir = case.store("store");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
-    assert_eq!(layout_of(&path), (pinned_schema(), 4, (1, 4, 2, 0)));
+    assert_eq!(layout_of(&path), (pinned_schema(), 4, (1, 4, 3, 0)));
     let connection = Connection::open(&path).expect("open a reader");
     let mut statement = connection
         .prepare(
@@ -3891,13 +3891,13 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .and_then(|connection| {
             connection.execute_batch(
                 "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, x'aa');
-                 UPDATE meta SET form_level = 3;",
+                 UPDATE meta SET form_level = 4;",
             )
         })
         .expect("write a record and a newer form level");
     assert_eq!(
         SqliteStore::open(&newer, clock()).expect_err("two reasons"),
-        OpenError::NewerFormLevel { found: 3, known: 2 },
+        OpenError::NewerFormLevel { found: 4, known: 3 },
         "a landed reason comes first"
     );
 
@@ -3905,7 +3905,7 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .and_then(|connection| connection.execute_batch("DELETE FROM record"))
         .expect("delete the record");
     drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
-    assert_eq!(layout_of(&path), (pinned_schema(), 4, (1, 4, 2, 0)));
+    assert_eq!(layout_of(&path), (pinned_schema(), 4, (1, 4, 3, 0)));
     case.remove();
 }
 
