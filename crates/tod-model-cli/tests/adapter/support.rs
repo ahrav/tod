@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ProviderRequest};
@@ -8,7 +9,8 @@ pub const LIMIT: u32 = 16;
 pub const REGIONS: [&str; 2] = ["region-a", "region-b"];
 pub const NEEDED: &str = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
 pub const ANSWER: &str = r#"{ "id": "answer-1", "usage": {"output_tokens": 5, "input_tokens": 2},
-  "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}] }"#;
+  "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}] }
+"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
@@ -68,18 +70,18 @@ impl Client for Scripted {
     }
 }
 
-pub fn answered(output: &str) -> Exchange {
+pub fn answered(output: impl AsRef<[u8]>) -> Exchange {
     Exchange {
         ending: Ending::Exited(0),
-        output: output.as_bytes().to_vec(),
+        output: output.as_ref().to_vec(),
         error: Vec::new(),
     }
 }
 
 pub fn adapter(client: &Scripted, regions: &[&str]) -> ModelCli {
     let values = Values {
-        price_in: 15_000,
-        price_out: 75_000,
+        price_in: NonZeroU64::new(15_000).expect("a price"),
+        price_out: NonZeroU64::new(75_000).expect("a price"),
         framing: 64,
         regions: regions.iter().map(|&region| region.to_owned()).collect(),
     };

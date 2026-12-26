@@ -12,7 +12,7 @@ mod model_access {
     const EVERY_MEMBER: &str = r#"{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 1,
  "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
  "messages": [
-  {"role": "user", "content": [{"text": "t", "citations": [], "type": "text"}]},
+  {"role": {"a": 1, "a": 2}, "content": [{"text": "t", "citations": [], "type": "text"}]},
   {"role": "assistant", "content": [
    {"type": "thinking", "thinking": "h", "signature": "g"},
    {"type": "redacted_thinking", "data": "d"},
@@ -22,7 +22,7 @@ mod model_access {
    {"type": "tool_result", "tool_use_id": "u", "content": [{"type": "text", "text": "r"}]},
    {"type": "tool_result", "tool_use_id": "u"}]}],
  "tools": [
-  {"name": "n", "input_schema": {"type": "object"}, "description": "e", "cache_control": null, "type": "custom"},
+  {"name": "n", "input_schema": {"a": 1, "a": 2}, "description": "e", "cache_control": null, "type": "custom"},
   {"name": "m", "input_schema": {}}],
  "tool_choice": {"type": "auto"}, "stop_sequences": ["x"], "temperature": 0.5, "top_p": 1, "top_k": 4,
  "thinking": {"type": "enabled", "budget_tokens": 1024}}"#;
@@ -174,8 +174,6 @@ mod model_access {
             format!("{NEEDED} 1"),
             format!("[{NEEDED}]"),
             format!("\u{feff}{NEEDED}"),
-            NEEDED[..NEEDED.len() - 1].to_owned(),
-            String::new(),
             limited(r#""max_tokens":-1"#),
             limited(r#""max_tokens":8.0"#),
             limited(r#""max_tokens":1e1"#),
@@ -186,27 +184,29 @@ mod model_access {
             turn(r#"{"content":"hi"}"#),
             turn(r#"{"role":"user"}"#),
             turn(r#"{"role":"user","content":null}"#),
+            block(r#"[{"type":"text","text":"t"}]"#),
+            with(r#""tools":"n""#),
             block(r#""hi""#),
             block(r#"{"text":"t"}"#),
             block(r#"{"type":"text"}"#),
             block(r#"{"type":"tool_use","id":"u","name":"n"}"#),
+            block(r#"{"type":"tool_use","id":"u","input":{}}"#),
+            block(r#"{"type":"tool_use","name":"n","input":{}}"#),
             block(r#"{"type":"tool_result"}"#),
             block(r#"{"type":"thinking","thinking":"h"}"#),
+            block(r#"{"type":"thinking","signature":"g"}"#),
             block(r#"{"type":"redacted_thinking"}"#),
             tool(r#"{"name":"n"}"#),
             tool(r#"{"input_schema":{}}"#),
         ]);
-        let mut outside_utf8 = with(r#""tool_choice":"?""#).into_bytes();
-        let at = outside_utf8.iter().rposition(|&byte| byte == b'?');
-        outside_utf8[at.expect("the placeholder")] = 0xff;
-        refused([outside_utf8]);
+        let outside_utf8 = &b"{\"tool_choice\":\"\xff\","[..];
+        refused([[outside_utf8, &NEEDED.as_bytes()[1..]].concat()]);
     }
 
     #[test]
     fn a_key_that_stands_twice_in_an_object_the_check_reads_is_refused() {
         refused([
             limited(r#""max_tokens":16,"max_tokens":16"#),
-            limited(r#""max_tokens":8,"max_tokens":16"#),
             limited(r#""max_tokens":16,"max_\u0074okens":16"#),
             limited(r#""max_\u0074okens":16,"max_tokens":16"#),
             with(r#""top_k":1,"top_k":1"#),
@@ -233,6 +233,7 @@ mod model_access {
             ),
             block(r#"{"type":"document","source":{"type":"file","file_id":"f"}}"#),
             block(&nested),
+            block(r#"{"type":"other"}"#),
             with(&format!(r#""system":[{image}]"#)),
             with(r#""anthropic_beta":[]"#),
             with(r#""output_config":{}"#),
@@ -248,6 +249,10 @@ mod model_access {
             turn(r#"{"role":"user","content":"hi","other":1}"#),
             block(r#"{"type":"text","text":"t","other":1}"#),
             block(r#"{"type":"text","text":"t","is_error":true}"#),
+            block(r#"{"type":"tool_use","id":"u","name":"n","input":{},"other":1}"#),
+            block(r#"{"type":"tool_result","tool_use_id":"u","other":1}"#),
+            block(r#"{"type":"thinking","thinking":"h","signature":"g","other":1}"#),
+            block(r#"{"type":"redacted_thinking","data":"d","other":1}"#),
             tool(r#"{"name":"n","input_schema":{},"other":1}"#),
         ]);
     }

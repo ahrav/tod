@@ -31,7 +31,7 @@ enum Place {
 type Keys = &'static [&'static str];
 
 impl Place {
-    fn needed_and_other(self, kind: Option<&str>) -> Option<(Keys, Keys)> {
+    fn members(self, kind: Option<&str>) -> Option<(Keys, Keys)> {
         let keys: (Keys, Keys) = match (self, kind) {
             (Self::Body { .. }, _) => (
                 &["anthropic_version", "max_tokens", "messages"],
@@ -128,11 +128,12 @@ impl<'de> Visitor<'de> for Place {
             }
             ensure(keys.insert(key))?;
         }
-        let Some((needed, other)) = self.needed_and_other(kind.as_deref()) else {
+        let Some((needed, optional)) = self.members(kind.as_deref()) else {
             return ensure(false);
         };
         let whole = needed.iter().all(|key| keys.contains(*key));
-        let listed = |key: &String| needed.contains(&key.as_str()) || other.contains(&key.as_str());
+        let listed =
+            |key: &String| needed.contains(&key.as_str()) || optional.contains(&key.as_str());
         ensure(whole && keys.iter().all(listed))
     }
 }

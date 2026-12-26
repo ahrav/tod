@@ -13,7 +13,8 @@ and no credential. It forbids unsafe code.
 The workspace's member pattern `crates/*` takes it in. No manifest but its own names it: the feature of the package
 `tod` that takes it in comes with the ticket that constructs the adapter.
 
-Its direct dependencies are `tod-core`, and `serde` and `serde_json` with default features off, as the workspace
-declares them: `serde` with `derive` and `alloc`, `serde_json` with `alloc`. `serde` gives the visitor that sees each key
-of an object, a second one of the same name among them. `serde_json` reads and writes JSON. The lock file gains the
-crate's own entry and no other line. Every other line of the replaced entry stands.
+Its direct dependencies are `tod-core`, and `serde` and `serde_json` with default features off, as `tod-core` declares
+them: `serde` with `derive` and `alloc`, `serde_json` with `alloc`. `serde` gives the visitor that sees each key of an
+object, a second one of the same name among them. `serde_json` reads and writes JSON. The lock file gains the crate's
+own entry and no other line. Every other line of the replaced entry stands as
+`381-a-command-on-a-held-root-goes-through-the-named-front.md` narrowed it.

@@ -4,6 +4,7 @@ mod ended;
 mod form;
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -27,9 +28,11 @@ pub trait Client: Send + Sync {
     fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Exchange {
     pub ending: Ending,
+    /// A client that stops reading early must keep at least `MAX_ANSWER_LEN + 1` bytes, so `ended::answer`
+    /// refuses the cut output.
     pub output: Vec<u8>,
     pub error: Vec<u8>,
 }
@@ -37,6 +40,7 @@ pub struct Exchange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
     Exited(i32),
+    /// After the client starts, a signal ends it, a read from it fails, or the wait for it fails.
     Killed,
     NotStarted,
 }
@@ -45,9 +49,9 @@ pub enum Ending {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Values {
     /// At least every rate the service bills for an input token, cache writes among them.
-    pub price_in: u64,
+    pub price_in: NonZeroU64,
     /// At least every rate the service bills for an output token.
-    pub price_out: u64,
+    pub price_out: NonZeroU64,
     /// The most input tokens the service counts beyond a body's bytes.
     pub framing: u64,
     pub regions: Vec<String>,
@@ -82,8 +86,8 @@ impl ModelCli {
     }
 
     fn price(&self, input: u64, output: u64) -> Cost {
-        let input = self.values.price_in.saturating_mul(input);
-        let output = self.values.price_out.saturating_mul(output);
+        let input = self.values.price_in.get().saturating_mul(input);
+        let output = self.values.price_out.get().saturating_mul(output);
         Cost::from_billionths(input.saturating_add(output))
     }
 

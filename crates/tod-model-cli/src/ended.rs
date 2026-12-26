@@ -120,9 +120,10 @@ pub(crate) fn fault(ending: Ending, error: &[u8]) -> ModelError {
         ),
         Ending::Exited(253) => (ModelFault::Unauthorized, "the client found no credentials"),
         Ending::Exited(254) => service_fault(error),
-        Ending::Exited(_) | Ending::Killed => {
-            (ModelFault::Unknown, "the client left no valid answer")
-        }
+        Ending::Exited(_) | Ending::Killed => (
+            ModelFault::Unknown,
+            "the client left no answer the adapter accepts",
+        ),
     };
     ModelError::new(fault, detail)
 }
@@ -133,9 +134,10 @@ fn service_fault(error: &[u8]) -> (ModelFault, &'static str) {
         Some("ThrottlingException" | "TooManyRequestsException") => {
             (ModelFault::Throttled, "the service limited the rate")
         }
-        Some("ServiceUnavailableException" | "ModelNotReadyException") => {
-            (ModelFault::Overloaded, "the service had no capacity")
-        }
+        Some("ServiceUnavailableException" | "ModelNotReadyException") => (
+            ModelFault::Overloaded,
+            "the service or its model was not ready",
+        ),
         Some("ValidationException" | "ResourceNotFoundException") => {
             (ModelFault::Invalid, "the service refused the request")
         }
