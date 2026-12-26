@@ -44,7 +44,9 @@ shows against the service's bill alone. A `framing` set too low shows where the 
 the body's length.
 
 **The class of each other ending.** The client's structured error is one JSON object on its error output, over several
-lines, with the texts `Code` and `Message` and further members that the reader passes over.
+lines, with the texts `Code` and `Message` and further members that the reader passes over. `Exchange::error` is
+`Some(bytes)` only for complete stderr within the client's bound. A truncated or failed read yields `None`; at status
+254 this returns `Server` and charges the hold, even if the retained prefix alone looks like a service refusal.
 
 | The exchange ended | Class |
 |---|---|
@@ -58,8 +60,10 @@ lines, with the texts `Code` and `Message` and further members that the reader p
 | any other status; killed; status 0 with no answer or with output past the bound | `Unknown` |
 
 `Server` and `Unknown` charge the hold and the rest charge zero, as the port's `charge` has it. So a code that the
-table does not list charges the hold, and the seam's implementor returns `NotStarted` only where it sent nothing. A
-refusal ahead of the exchange (a spent id, a body outside the form, a prompt that is no text, no region) is `Invalid`.
+table does not list charges the hold, and the seam's implementor returns `NotStarted` only where it sent nothing. The
+adapter charges zero for statuses 252 and 253 from the status alone, so an implementation must return either status
+only where its client sent nothing and billed nothing. A refusal ahead of the exchange (a spent id, a body outside the
+form, a prompt that is no text, no region) is `Invalid`.
 
 A fault's detail is fixed words chosen by the row. No byte of a body, of an answer or of the client's error text
 stands in it, and the crate writes no log and no trace. The statuses and the error object were read on a loopback
@@ -75,12 +79,13 @@ prompt where `max_output` is at least 1, and takes `forward`'s road from the exc
   since the form takes no empty turn (an assumption).
 - The body holds the version member, `max_tokens` at the request's `max_output`, the turn and the `system` text, and
   no `model`. The request's instruction version is not sent. The body built is not run through the check, so a
-  `max_output` of 0 is sent.
+  `max_output` of 0 is sent. This is an exception for `call` alone: `forward` refuses the same body without sending it.
 - A part outside UTF-8, a first cut inside a character among them, is `Invalid` with no exchange, and its id is spent.
-- Its `output` is the answer's `text` parts joined, with no part of another type. A part is an object with a `type`,
-  and a text part holds one `text`. An answer with another part in its `content` is `Unknown` to `call` and an answer
-  to `forward`. Its quote reads the prompt's length, and its cost is held to that quote. The body's own members lie
-  beyond that length, so `framing` has to cover them too.
+- Its `output` is the texts of the answer's `text` parts, joined in order. A part of another `type`, such as
+  `thinking`, is passed over. `call` answers `Unknown` where an entry of `content` is no object, where its `type` is
+  absent, doubled or no text, and where the `text` of a `text` part is absent, doubled or no text. `forward` reads no
+  entry of `content`, so it returns such an answer. The quote of `call` reads the prompt's length, and its cost is held
+  to that quote. The body's own members lie beyond that length, so `framing` has to cover them too.
 
 **`submit`** keeps the repeat rule in a set of its own and starts no work. The port says: "`submit` sends `request` to
 the model under `correlation` and returns without waiting for the answer". The adapter departs from that sentence:
@@ -94,6 +99,11 @@ replaces this paragraph.
 - A failed start is `Invalid` whatever its cause, a passing one of the host among them.
 - The endings at status 254 that charge zero rest on the seam's contract of one attempt: a client that tries again
   behind a request that was billed could end with a code of the table that charges zero.
-- The adapter keeps each spent id for its life, as the port's third sentence asks, and forgets none.
+- The zero charge at statuses 252 and 253 rests on the implementor's duty: an implementation must return either status
+  only where its client sent nothing and billed nothing. The adapter reads the status alone, so a billed request that
+  ends with one of the two is charged zero.
+- The adapter keeps each spent id for its life, as the port's third sentence asks, and forgets none. The set of
+  `submit` keeps each of its ids too. Each set gains one entry for a distinct id, and an id is 16 bytes ahead of what
+  the set itself takes.
 - One region serves. The regions behind the first are held for the adapter's second ticket.
 - No case reads the service. Each case runs over a scripted client.

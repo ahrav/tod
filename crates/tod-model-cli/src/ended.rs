@@ -3,13 +3,17 @@ use std::marker::PhantomData;
 
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, Deserializer, MapAccess, Visitor};
+use serde::de::{
+    DeserializeOwned, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, StopReason, Usage};
 use tod_core::records::{Cost, ModelVersion};
 use tod_core::run::MAX_FRAME_BODY_LEN;
 
 use crate::Ending;
 
+/// `answer` returns `None` when `output.len() > MAX_ANSWER_LEN`. A `RunReply::Model` of `MAX_ANSWER_LEN` bytes
+/// encodes to `MAX_FRAME_BODY_LEN` bytes: 1 tag byte, 3 length bytes and the output.
 pub const MAX_ANSWER_LEN: usize = MAX_FRAME_BODY_LEN - 4;
 
 #[derive(Deserialize)]
@@ -29,13 +33,62 @@ struct Counts {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum Part {
-    Text {
-        text: String,
-    },
-    #[serde(other)]
-    Other,
+pub(crate) struct Part {
+    r#type: String,
+}
+
+struct Texts<'a>(&'a [Object<Part>], Vec<u8>);
+
+impl<'de> DeserializeSeed<'de> for &mut Texts<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<(), D::Error> {
+        reader.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Texts<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an answer with a list of content parts")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "content" {
+                map.next_value_seed(&mut *self)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut parts: A) -> Result<(), A::Error> {
+        #[derive(Deserialize)]
+        struct Text {
+            text: String,
+        }
+        for Object(part) in self.0 {
+            if part.r#type == "text" {
+                let next = parts
+                    .next_element::<Object<Text>>()?
+                    .ok_or_else(|| serde::de::Error::custom("missing part"))?;
+                self.1.extend_from_slice(next.0.text.as_bytes());
+            } else {
+                parts.next_element::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn joined(output: &[u8], parts: &[Object<Part>]) -> Option<Vec<u8>> {
+    let mut texts = Texts(parts, Vec::new());
+    serde_json::Deserializer::from_slice(output)
+        .deserialize_map(&mut texts)
+        .ok()?;
+    Some(texts.1)
 }
 
 #[derive(Deserialize)]
@@ -47,7 +100,7 @@ struct ClientError {
 }
 
 /// A derived reader accepts a list of its fields in order beside an object; `Object` accepts an object alone.
-pub(crate) struct Object<T>(pub T);
+pub(crate) struct Object<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

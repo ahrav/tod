@@ -27,26 +27,46 @@ use ended::{Object, Part};
 /// The user turn's text where a prompt holds no data byte.
 const EMPTY_TURN: &str = "(no data)";
 
+/// `ModelCli` calls `attempt` at most once for each `call` or `forward` and turns the returned `Exchange` into a
+/// `ModelAnswer` or a `ModelError`.
 pub trait Client: Send + Sync {
     /// An implementation must send `body` unchanged, at most once, and must return `Ending::NotStarted` only where
     /// it sent nothing.
+    /// An implementation may return `Ending::Exited(252)` or `Ending::Exited(253)` only when it can show that its
+    /// client sent nothing and that the provider charged zero for the request.
+    ///
+    /// `ModelCli` waits for `attempt` to return, so an implementation must return within a deadline of its own and
+    /// must report `Ending::Killed` if the implementation terminates the client at that deadline and receives no exit
+    /// status.
     fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange;
 }
 
+/// The result of one `Client::attempt`. `ModelCli` passes `output` to `ended::answer` for `Ending::Exited(0)`. It
+/// passes `ending` and `&error` to `ended::fault` when `ending` differs from `Ending::Exited(0)` or `ended::answer`
+/// returns `None`.
 #[derive(Clone)]
 pub struct Exchange {
+    /// `ModelCli::exchange` passes `output` to `ended::answer` only when `ending` is `Ending::Exited(0)`.
     pub ending: Ending,
     /// A client that stops reading early must keep at least `MAX_ANSWER_LEN + 1` bytes, so `ended::answer`
     /// refuses the cut output.
     pub output: Vec<u8>,
-    pub error: Vec<u8>,
+    /// Identifying a zero-charge service refusal from stderr requires a complete read within the client's read bound.
+    /// Truncated or failed reads must yield `None`.
+    pub error: Option<Vec<u8>>,
 }
 
+/// How the client ended in one `Client::attempt`. `ended::fault` maps an `Ending` and its error text to a `ModelFault`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
+    /// The client's exit status. `exchange` passes `output` to `ended::answer` for 0. `fault` maps 252 to
+    /// `ModelFault::Invalid`, 253 to `ModelFault::Unauthorized`, 254 to the class that `service_fault` selects from
+    /// `error`, and every other status to `ModelFault::Unknown`.
     Exited(i32),
     /// The client started and its exit status is unknown.
     Killed,
+    /// The implementation sent nothing. `fault` maps `Ending::NotStarted` to `ModelFault::Invalid`, for which
+    /// `ModelFault::charge` returns zero.
     NotStarted,
 }
 
@@ -59,6 +79,8 @@ pub struct Values {
     pub price_out: NonZeroU64,
     /// The most input tokens the service counts beyond a body's bytes.
     pub framing: u64,
+    /// The first entry in `regions` selects the request region. An empty `regions` list causes `exchange` to return
+    /// `unsent("no region is given")` before attempting the request.
     pub regions: Vec<String>,
     /// Each region admits up to `budget` units per `window`. A call's units are the bytes of its prompt (`call`) or its
     /// body (`forward`), plus `framing` and its output limit.
@@ -130,7 +152,12 @@ impl ModelCli {
             Ending::Exited(0) => ended::answer(exchange.output, model, cost),
             _ => None,
         }
-        .ok_or_else(|| ended::fault(exchange.ending, &exchange.error))
+        .ok_or_else(|| {
+            ended::fault(
+                exchange.ending,
+                exchange.error.as_deref().unwrap_or_default(),
+            )
+        })
     }
 }
 
@@ -184,13 +211,9 @@ impl ModelAccess for ModelCli {
             .ok_or_else(|| unsent("a part of the prompt is no UTF-8 text"))?;
         let quote = self.quote(model, prompt.len() as u64, max_output);
         let quote = (self.admit(model, prompt.len() as u64, max_output)?, quote);
-        let (mut answer, parts) = self.exchange(model, &body, quote)?;
-        answer.output.clear();
-        for part in parts {
-            if let Object(Part::Text { text }) = part {
-                answer.output.extend_from_slice(text.as_bytes());
-            }
-        }
+        let (mut answer, parts) = self.exchange::<Object<Part>>(model, &body, quote)?;
+        answer.output = ended::joined(&answer.output, &parts)
+            .ok_or_else(|| ended::fault(Ending::Exited(0), &[]))?;
         Ok(answer)
     }
 
