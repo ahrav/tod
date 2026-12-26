@@ -42,15 +42,10 @@ Five limits stand:
   can free an accepted id or an issued number again, or leave a file empty. An empty `record` of an instance with
   no `ended` mark fails `held` for every owner and every later pass, and no pass repairs it. The error names the
   instance's number, and an operator ends it with an empty file `ended` beside the record.
-- `submit` reads the instance, then the accepted ids, and then puts the job in place. A release or a pass behind
-  the first read leaves an accepted job on an ended instance, the state that a release right behind the submit
-  leaves. Two overlapping submits of one id around that release can answer `New` and `Refused`, which the
-  in-memory adapter's lock excludes. This narrows a sentence of
-  `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md`: "So a cancel cannot race a first submit that a
-  stalled earlier holder still has under way: that submit names the lost instance and is refused." Over this
-  adapter such a submit can still be accepted. Its job starts nothing and a pass closes it, and the late result
-  changes no cancelled wait. The first form of the adapter that starts a program takes one lock in `submit`, in
-  `release` and in the pass's end of an instance.
+- `submit` reads the instance, then the accepted ids, and then puts the job in place, under no lock, so a release
+  or a pass behind the first read can leave an accepted job on an ended instance.
+  `540-entry-288-s-cancel-can-race-a-first-submit-over-tod-sandbox.md` narrows a sentence of entry 288 by this
+  limit and states what ends the narrowing.
 - `held` lists the numbers and then reads each instance, so an instance provisioned behind the listing, or ended
   ahead of its own read, is absent from that answer. The kernel provisions a wait's instance before it commits the
   wait, so a read made for a stored wait lists that wait's instance while it is live.
