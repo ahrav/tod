@@ -23,6 +23,27 @@ pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Waits for write readiness or a terminal event. The caller's write reports the outcome.
+#[cfg(unix)]
+pub fn wait_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut event = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `event` is one writable pollfd and `fd` keeps its descriptor open throughout the call.
+        if unsafe { libc::poll(&mut event, 1, -1) } > 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 #[must_use]
 pub fn open_flag() -> Option<i32> {
     #[cfg(target_os = "linux")]

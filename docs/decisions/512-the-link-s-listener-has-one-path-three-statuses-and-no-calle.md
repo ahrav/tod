@@ -44,6 +44,13 @@ program's own session alone. A client that closes ahead of its answer loses it, 
 later connection, as long as the parent writes one answer for each call frame. The link does not check that: the
 decision on the peer and the program states what its mark does not see.
 
+**What a client that left still costs.** Its exchange holds the listener until its answer frame arrives. A queued
+request whose head and body had arrived whole is still read and framed behind it, although its client has closed by
+then. So a program that gives up an attempt and sends it again puts one more call frame at the parent, and its next
+answer waits behind the earlier ones. What a frame costs there is the parent's to decide. A queued client that closed
+with a part of its body unsent ends the session as a failed turn, as above. The link does not take the end of a
+client's bytes as its leave: a client that closed its write side alone still waits for its answer.
+
 **No caller check, under the test bypass alone.** The project's security policy says:
 
 - "A listener binds to 127.0.0.1, or to the private network of the deployment where other hosts of the deployment reach

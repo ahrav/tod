@@ -19,6 +19,9 @@ use tod::link::run::{Unstarted, run};
 
 const DESCRIPTORS: i32 = 7;
 
+// SAFETY: On the 64-bit Linux targets of this file's `cfg`, `rlimit` is two `u64` values, the current limit ahead of
+// the maximum. Each reference is valid for its call, `getrlimit` writes through the exclusive one, and `setrlimit`
+// reads through the shared one.
 unsafe extern "C" {
     safe fn getrlimit(resource: i32, limit: &mut [u64; 2]) -> i32;
     safe fn setrlimit(resource: i32, limit: &[u64; 2]) -> i32;

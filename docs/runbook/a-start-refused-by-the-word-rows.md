@@ -1,0 +1,594 @@
+# A start refused by the word `rows`
+
+## The state
+
+A start of the service ended at status 1 with this line on standard error (`HostFns::read_pairs`,
+`crates/tod/src/serve/host.rs`):
+
+    tod serve: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy
+
+or `tod status <data>` ended at status 1 with the same line, in which `tod status: the stores did not open: ` stands in
+the place of `tod serve: `. `README.md` says how to read `<root>` and `<data>`, and a start's line names `<data>` by its
+absolute path (`resolve`, `crates/tod/src/stores.rs`).
+
+A start's line stands in the unit's journal at the level of an information line, so read the journal at every level:
+`journalctl -r -o cat -u <unit>` prints the newest line first. With `-o cat` a start's line opens with `tod serve: `,
+while each line of the plain form opens with the date, the host and the program's name (measured).
+
+With `cover`, `index` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take
+steps 1, 3, 6 and 7. Such a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
+
+## Set the names
+
+    data=$(realpath -e "<root>/var/tod/data") && at=$(date -u +%Y%m%dT%H%M%SZ) && test -d "$data/records" && echo "$data $at"
+
+Good end: status 0 with one line, the path and the time. Any other end: the path is wrong; correct it and run the command
+again. Write both values down as printed. A new shell sets the same two first, `data="<the path>" at="<the time>"`, and
+`copy` by its own command of step 6. Where the shell answers a command with a line on `data`, `at` or `from`, the command
+did not run: set that name to the value that you wrote down, and run the command again.
+
+**Where the host restarted** ahead of the copy of step 3, begin again at step 1. Behind that copy and ahead of step 7, no
+status that you read before the restart counts: a copy can be short, the mark of step 6 can be gone, and the boot can
+have started the unit. Take step 1 again, then stop, and keep every copy and every moved directory. A `sync` said behind
+the restart shows nothing of such a copy.
+
+## 1. Stop the unit
+
+    systemctl show -p ActiveState,SubState,MainPID <unit>
+    systemctl stop <unit>
+    systemctl show -p ActiveState,SubState,MainPID <unit>
+
+Read the manager's state first: a unit with a restart policy can stand between two starts. Good end: the stop ends at
+status 0, and the second reading holds `MainPID=0` with `ActiveState=inactive` or `ActiveState=failed`. The restart policy
+starts nothing behind this stop (measured). Hold off everything else that starts the unit until step 7, such as a timer
+or a deployment: at `ActiveState=activating` one of these started it, so hold that off, and take this step again. Any
+other end: stop.
+
+## 2. The one question
+
+Was any file of `<data>/records` laid, copied or restored by hand since the service last ran?
+
+Count from the last start that read healthy: a refused start is no run. A restore by a tool counts as by hand.
+
+Behind a refused start no read of the health file gives that last healthy one, since each start writes the file anew
+(measured). The journal gives it. A start that comes up writes the line `tod serve: started on <address>` to standard
+output, behind its `healthy` in the health file (`STARTED` and `entry`, `crates/tod/src/serve.rs`). The line says that
+this start opened its listener. It does not say that the start went on to serve: a start on a record store with two zeroed
+pages wrote it and then the refusal below (measured), and at such a fault the health file reads `unhealthy` with the
+reason `stores` (`ended`, `crates/tod/src/serve/run.rs`):
+
+    tod serve: stores: <data>/records: read failed: corrupt error, code 11
+
+So a start counts as the last one that came up where its process wrote the start line and no refusal line, neither ahead
+of the start line nor behind it. A thread of its own writes the start line, so the code sets no order between the two
+(`announce`, `crates/tod/src/serve.rs`). This command prints each start line with its time, the newest first (measured,
+on systemd 252):
+
+    journalctl -r -o short-iso -g 'tod serve: started on ' -u <unit>
+
+Go through the start lines from the newest on. For each, print the lines of its process, the oldest first, with the process
+id that the start line's own entry prints in brackets behind the program's name (measured):
+
+    journalctl -o short-iso -u <unit> _PID=<pid>
+
+A process of another boot can have had the same id. Its lines stand apart behind a line `-- Boot <id> --`: read those of
+the start line's own boot alone. A second process with that id inside one boot can only add a refusal. That sends you to
+an earlier start line, which only widens the question.
+
+Take the first start line whose process wrote no refusal line. On a record store with two zeroed pages the start line
+stood ahead of the refusal, in three rows of three. A start refused by the word `rows` wrote no start line, in two rows
+of two, so in the unit's journal its refusal stands behind the manager's start line alone (measured). A start with no
+trust anchor writes the same start line and reads `unhealthy` with the reason `gate`.
+
+Where a record of your own holds the last healthy start, count from that record. Otherwise the answer is "not sure" where
+the command prints no line, where the process of each start line wrote a refusal line too, or where you cannot say that
+the start had its trust anchor.
+
+- **No:** step 3, then steps 4, 5 and 7.
+- **Yes,** a newer file or an older one: step 3, then steps 6 and 7.
+- **Not sure:** the answer is yes.
+
+This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
+a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
+main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
+most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
+`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds.
+
+## 3. The copy aside
+
+Stop independent writers, readers and their launchers as well as the unit, and keep them stopped until step 7.
+Read the holders with root's rights, since without them status 1 with no line is no proof here (`README.md`):
+`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Use the good end and mount-point rules of step 6, act 1. An
+empty reading only describes that instant. If you cannot keep other programs
+off the root throughout recovery, stop before copying: a standalone spool writer does not take the directory lease.
+
+For each copy, **open the flush session** before starting `cp`. In a second terminal set `data` to the recorded absolute
+path and run `: "${data:?}" && xfs_io -r "${data%/*}"`. This opens the destination's parent on its XFS volume. At the
+`xfs_io>` prompt type `help syncfs` and verify that the command exists. Leave the session open. Use Linux 5.8 or later,
+as `uname -r` prints it, where `syncfs(2)` reports filesystem writeback errors since the last call on that descriptor.
+Stop if unavailable.
+
+To **finish the flush**, after `cp` succeeds type `syncfs` at that same prompt. Good end: the prompt returns without a
+diagnostic. Then type `quit`. On any error, interruption or lost session, stop; do not open a new session to certify an
+earlier copy. A plain `sync` does not report writeback errors. Neither a successful flush nor `cp` verifies backup contents.
+
+On an XFS volume that shares blocks the copy can share its blocks with `<data>`. `xfs_info <mount point>` prints
+`reflink=1` for such a volume, and `df -h "$data"` prints the mount point in its last column. On `<data>` itself, where it
+is no mount point, `xfs_info` ends at status 1 with `Is a directory` (measured). On any other volume `--reflink=auto`
+writes every byte, with no line that says so. There see first that `df -h "$data"` shows more
+room than `du -sh "$data"` takes (not measured), and stop where it does not.
+
+    test ! -e "$data-aside-${at:?}" && test -d "$data" && flock -n "$data" cp -a --reflink=auto "$data" "$data-aside-$at" && echo "$data-aside-$at"
+
+The service holds an exclusive advisory lock on the directory `<data>` itself while it runs, and a word of `tod` takes it
+for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *the lease*, and a command behind
+`test -d "$data" && flock -n "$data"` runs *under the lease*.
+
+- **Good end:** status 0 with one line, the absolute path of the copy just made. Record it. The copy is the way back on
+  both answers: keep it until "Cleanup after recovery" lets you remove it.
+  Then finish the flush before step 4 or step 6. Do not change the root unless the flush succeeded.
+- **Status 1 with no line,** here and at each later command under the lease: nothing was run, because another process
+  holds the lease. Go no further until the holder has ended: with root's rights `fuser -v "${data:?}"` names it (*the
+  read of the holders*, `README.md`), and `lslocks` read by the root's path answers nothing (measured). Without root's
+  rights `fuser` names no service here, so read the unit's main process by the two commands that `README.md` gives. Then
+  run the command again. Behind a copy that ended so, type `quit` in the flush session, and open a new one ahead of the
+  next copy. Where `fuser` with root's rights names no process, a `test` ended the command: `<data>` is no directory, so
+  set both names to the values that you wrote down; or the copy's name stands already, so set a new `at` and write it
+  down.
+- **Any other end,** or an end that you did not read: stop. The name can hold a part of a copy. A later try sets a new
+  `at`.
+
+The test stands ahead of `flock` because status 0 proves the lease only where the path is the data directory itself. At
+an absent name in a directory that stands, `flock` makes an empty file, runs the command with no lease and ends at status
+0, and that file refuses a later start while `<data>` is absent. At a file inside the data directory it ends at status 0
+beside a live holder (measured).
+
+Run no `tod status` on this copy. Even on a sound copy the word can rewrite files. Status 1 does not prove that the bytes
+are unchanged: `status` can commit an alert before its output fails (`crates/tod/src/operator.rs`).
+
+## 4. The statement
+
+Only where the answer of step 2 is no. See first that the host's `sqlite3` reads the store's tables, which are `STRICT`
+(`crates/tod-store-sqlite/src/layout.rs`):
+
+    env sqlite3 -init /dev/null :memory: "CREATE TABLE probe (a INTEGER) STRICT;" < /dev/null
+
+Good end: status 0 with no line, which 3.37.0 and later give (https://www.sqlite.org/stricttables.html). It opens no file
+of the root, and `env` finds the program on the path as `flock` does, past an alias of your shell. At any other end, stop:
+an older `sqlite3` ends at an error on such a table (the same page), and its status then says nothing of the store's
+bytes. Run this command again in each new shell, ahead of the check of step 5 too. Its good end is measured, and an older
+`sqlite3` is not. Then the statement:
+
+    test -d "$data" && flock -n "$data" sqlite3 -init /dev/null -noheader -list -separator '|' "$data/records/store.db" "PRAGMA wal_checkpoint(TRUNCATE);" < /dev/null
+
+The input is `/dev/null` because at a terminal, without it, the host's `sqlite3` prints a first line
+`-- Loading resources from /dev/null` ahead of its answer (measured), and that line is no part of the answer.
+
+- **Good end:** status 0 with the line `0|0|0` (https://www.sqlite.org/c3ref/wal_checkpoint_v2.html).
+- **Status 1 with no line:** as at step 3.
+- **Status 11,** behind the good end of the first command: a failed check: step 6. Do not run the statement again: that
+  does not help (measured).
+- **A line that opens with `1|` (https://www.sqlite.org/pragma.html#pragma_wal_checkpoint) or holds `database is locked`,**
+  the engine's text for a busy file: another program has the store open and blocked the statement.
+  With root's rights `fuser -v "$data/records/store.db"` names it. End it and run the statement again, which then gave
+  `0|0|0` (measured).
+- **Any other end,** such as a full disk, or an end that you did not read: stop. "Where steps 4 and 5 say stop", at the end
+  of step 5, names the cures.
+
+## 5. The checks
+
+Take them in this order. Three good ends lead to step 7, and a failed check leads to step 6.
+
+1. The integrity check:
+
+       test -d "$data" && flock -n "$data" sqlite3 -init /dev/null -noheader -list -separator '|' "$data/records/store.db" "PRAGMA integrity_check;" < /dev/null
+
+   Good end: status 0 with the one line `ok`. Any other answer at status 0, and status 11 behind the good end of the first
+   command of step 4, is a failed check. Status 1 with no line: as at step 3. `database is locked`: end the program as at
+   step 4, and run this check again. Any other end: stop.
+
+   This check counts above the rest: in measured runs it alone told a wrong act that `tod status` and a start read as
+   sound. `PRAGMA quick_check;` does not stand in its place (measured). On a sound store the check prints nothing until it
+   ends, and it is slow on a root put back from a copy by reference (measured). Let it end. No time counts as hung.
+
+2. The log is absent or holds 0 bytes:
+
+       (
+           test -n "${data:-}" && test -f "$data/records/store.db" && test -r "$data/records/store.db" || exit 2
+           wal=$(find "$data/records" -maxdepth 1 -name store.db-wal -printf '%y:%s') || exit 2
+           case "$wal" in ''|f:0) exit 0;; f:[1-9]*) exit 1;; *) exit 2;; esac
+       )
+
+   Status 0: the directory was listed and the WAL was absent or an empty regular file. Status 1: a regular WAL still
+   held bytes; take step 6. At any other end, stop and verify the recorded path, the main file and directory access.
+
+3. The word, with no front named, so that it reads this root and asks no running service (`forward::held`,
+   `crates/tod/src/forward.rs`). It takes the lease itself, so run it without `flock`:
+
+       env -u TOD_FRONT_FOR tod status "$data"
+
+   Good end: status 0. Where a start was refused, the line `service status=unhealthy reason=stores ...` (`service`,
+   `crates/tod/src/render.rs`) is the last word of that start and stands until the next one.
+
+**The line of a refusal,** at this word and at the start of step 7, is read so:
+
+- It holds `are not of one life`: a failed check.
+- Status 3, or a line that ends with one of these: a program holds the root or one of its files.
+  `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
+  first path of the command below,
+  `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
+  `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
+  `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
+  With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names
+  it. End it, and run the word or the start again.
+- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`registered_in`,
+  `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused the health file reads `unhealthy` with the reason
+  `spool`.
+- Any other line: stop.
+
+**Where steps 4 and 5 say stop,** the root stays stopped, with the copy aside. Where the end names a thing of the host, such
+as an absent or older `sqlite3`, a full disk, a file that does not open, or the process's mask or file size limit, cure it
+and run the same command again. Any other end goes to whoever owns the deployment, with the command's whole output.
+
+## 6. The laying of one whole copy
+
+This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
+It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
+held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
+since no read of a copy tells one that stopped ahead of its logs. These lines take no such copy and name no place for
+one. A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
+no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
+stays stopped.
+
+    copy=$(realpath -e "<the directory of that copy>") && test "$copy" != "${data:?}" && test -f "$copy/records/store.db" && test -d "$copy/blobs" && test -f "$copy/spool/spool.db" && test -f "$copy/sink.jsonl" && echo "$copy"
+
+Good end: status 0 with the path. The files and directories are those that a start asks for (`judge`,
+`crates/tod/src/serve/setup.rs`). Write down when the copy was taken: the arrivals since then are the loss. At any other
+end the path is wrong or the copy lacks a part: correct the path and run the command again, or stop.
+
+Where `xfs_info` on the mount point of `<data>` prints no `reflink=1` (step 3), or `df "${data:?}" "$copy"` prints two
+filesystems in its first column, act 3 writes every byte. There see first that `df -h "${data:?}"` shows more room than
+`du -sh "$copy"` takes, and stop where it does not, with nothing changed (not measured). The room can still run out, so
+read the status of act 3.
+
+Run the first command of step 4 too, to its good end, since the laid root is read by the same `sqlite3`. At any other end,
+stop, with nothing changed.
+
+Then run five acts in this order and read the status of each. **At the first status that is not 0, or that you did not
+read, stop, and leave the mark standing.** There are two exceptions: the read of the holders between acts 1 and 2, whose
+good end is status 1, and status 1 with no line at act 2.
+
+1. The mark: `: "${data:?}" && mkdir "${data%/*}/restoring"`. While this entry stands, a start and `tod status` are
+   refused at status 1 (`setup::restoring`, `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with
+   these lines:
+
+       tod serve: stores: <root>/var/tod/restoring: the mark of a root under restore
+       tod status: the stores did not open
+
+   While `<data>` is absent after the move, `tod status` can instead print the line below. `<count>` is eight or more
+   entries counted beside `<data>` (`Layout::beside`, `crates/tod/src/serve/layout.rs`). The mark stays in place.
+
+       tod status: the stores did not open: <root>/var/tod: <count> entries beside data, at the bound of 8
+
+   A mark that stands already belongs to a laying that is under way or was stopped: stop, and leave it.
+
+   With the mark standing, and ahead of act 2, read with root's rights which processes hold the root or a file of it:
+
+       fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
+
+   Go on only at its good end: status 1 with no line, or status 0 with the row of a mount point at `<root>/var/tod`
+   alone. Status 0 with a process: end it, and run the command again. A mount point at `<data>` or below it: stop, since
+   act 2 moves a directory and no mount. At any other end, stop. Without root's rights status 1 with no line is no proof
+   here (`README.md`); the read so ran in one play, and with root's rights it is not measured. The lease proves that no
+   service holds the root, and a program without the lease, such as an engine shell left from step 4, would go on writing
+   into the moved directory.
+2. The move, under the lease:
+   `test -d "$data" && flock -n "$data" mv -T "$data" "$data-moved-${at:?}" && echo "$data-moved-$at"`. Status 1 with no
+   line: where `$data-moved-$at` stands and the move is recorded for this recovery, go on with act 3; if its origin
+   is uncertain, stop. Otherwise find the lease holder as at step 3 and retry after it ends, with the mark standing.
+   Good end: status 0 with one line, the absolute path that the directory was moved to. Record it, and whether another
+   start could have answered on that root.
+3. After the move, open the flush session as in step 3. The copy into its place has to be on XFS, since a start refuses
+   another file system (`on_xfs`,
+   `crates/tod/src/serve/setup.rs`): `test ! -e "${data:?}" && cp -a --reflink=auto "$copy" "$data"`. It runs without
+   `flock`, which would make a file at the absent name. Status 1 with no line: a data directory stands.
+4. After the copy succeeds, finish the flush as in step 3. On any error leave the mark standing. The call flushes the
+   destination filesystem, so the size of this copy does not bound the wait (https://man7.org/linux/man-pages/man2/sync.2.html).
+   The copied files have to be durable ahead of the mark's removal. A
+   start behind that removal syncs the directory that holds the mark and `<data>` (`open`,
+   `crates/tod/src/serve/setup.rs`), and so can make the removal durable while copied bytes still stand in memory alone. No
+   crash was measured. In the measurements, which used plain `sync`, the flush on a root of 2.1 GB took 9 to 23 ms
+   where the copy shared its blocks with its source, as
+   act 3 can where the copy and `<data>` stand on one XFS volume that shares blocks, and 15.5 to 15.7 s where the laying
+   wrote the bytes (measured).
+5. The mark away: `: "${data:?}" && rmdir "${data%/*}/restoring"`. This is the last act of the laying. The stop of step 1
+   keeps a restart policy out of it; where one still runs, the removal is itself the start (measured).
+
+The mark is there because, with none, a start told between the main files and the logs came up healthy, answered posts with
+202 and left a root that refuses its next start, with 11 of 16 answered keys missing (measured). So a healthy read inside a
+laying proves nothing.
+
+The acts' own statuses and the mark tell two ends of a failed laying, and nothing later does (measured). A copy that
+stopped ahead of the three logs leaves a root that reads sound, starts healthy and lacks the keys answered ahead of the
+copy. A copy that landed inside the standing data directory leaves the service on the directory that was to be replaced.
+
+Where a start came inside a laying all the same, the mark was absent. Stop the unit, set a new `at`, and run the five acts
+again, the read of the holders among them, with `$data-answered-$at` in both places of `$data-moved-$at`, so that act 2
+prints that path to record: the keys that this start answered stand in that directory, so keep it. Where the mark stands,
+it refused the start and no such start came: go on by the statuses of the acts.
+
+**Behind act 5, and ahead of step 7, read the laid root.** Run the word first:
+
+    env -u TOD_FRONT_FOR tod status "$data"
+
+Good end: status 0. The word compares each main file with its log (`judge`, `crates/tod/src/serve/setup.rs`), and a close
+by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
+run check 1 of step 5, to its good end. At any other end of the two, stop the unit by step 1, lay the mark again by the
+command of act 1, and stop, with every directory kept. A copy that lacks keys passes both.
+
+The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
+`crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
+`env -u TOD_FRONT_FOR tod pause "$data"`. Good end: status 0 with `paused=yes`. Where the line reads `paused=yes` and the
+store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`.
+Then replay each recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "$data" <task id>`. Good end: status 0
+or `the task is done` (`cancel`, `crates/tod/src/operator.rs`). At `no task stands at the id`, keep the unit stopped:
+the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
+(`crates/tod-kernel/src/router/mod.rs`). At that end, or if the list of cancels is incomplete, run
+`env -u TOD_FRONT_FOR tod pause "$data"`, read its status, lay the mark again and stop even if the pause failed.
+Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
+At any other cancel error, lay the mark again and stop. A paused service reads healthy
+and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
+could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of the word and of check 1, the
+pause, and the cancel that finds no task are measured; `tod resume` and a cancel that finds its task are not.
+
+## 7. The start
+
+    from=$(date '+%F %T') && echo "$from" && systemctl start <unit>
+    : "${data:?}" && cat "${data%/*}/health.json"
+    systemctl show -p MainPID <unit>
+
+The first command prints the time of the start: write it down. *Started healthy* means that `health.json`, beside
+`<data>`, holds `"status":"healthy"`, that its `pid` is the unit's `MainPID`, or the child's process id where you started
+the service by hand, that both read the same a minute later, and that the lines of this start hold no refusal. The file
+is one line with the members `v`, `status`, `reason`, `at_ms`, `started_at_ms`, `pid`, `mode` and `region`
+(`HealthFile::line`, `crates/tod/src/serve/health.rs`). A clean stop writes nothing to it (`run`,
+`crates/tod/src/serve/run.rs`), so the `healthy` of an ended process stays. Read it and the process
+id together, in this order:
+
+- **`MainPID=0`,** or the child that you started by hand has ended: no process of this start runs. Read the lines of this
+  start, as below.
+- **Another `pid` than `MainPID`, or `starting`:** the start is under way. `starting` stands for the whole of a first
+  open. Read both again.
+
+  How long the first start behind a laying stood in `starting`, on a root of 2.1 GB with 2,010 keys (measured):
+
+  - Behind a laying by `cp -a --reflink=auto` on one XFS volume that shares blocks, the
+    start read healthy inside 0.4 s behind the start word, in four rows, three of them with plain `sync`.
+  - Behind a laying that wrote the bytes, by `cp -a --reflink=never`, and said no sync, the start read healthy 15.6 to
+    16.3 s on, in three rows. It stood in `starting` until then: the listener refused each connection, while the manager
+    read `active (running)` from 0.9 s on. With `sync` said behind such a copy the wait stood in the sync, 15.5 to 15.7 s,
+    and the start read healthy 0.2 s behind its word, in three rows.
+  - A stop word said in `starting` took 14.3 to 14.9 s and ended the process by TERM. The next start read healthy 26 ms
+    on, with 2,010 of 2,010 keys handled. These roots were laid with `--reflink=never`, in two of the five rows with
+    `--sparse=always` beside it, and with no sync.
+
+  So where `starting` stands long behind a laying, read both again, and say no stop word for that reason alone.
+- **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
+  the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
+  stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
+  `healthy` shows no sound store: check 1 of step 5 alone looks for a damaged page.
+- **`unhealthy`:** the start was refused, or, with the reason `gate` while the process of its `pid` runs, the service runs
+  with no trust anchor (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`, with the unit left as it runs.
+
+**The lines of this start,** or, where you started the service by hand, the lines that the child printed:
+
+    journalctl -r -o cat --since "${from:?}" -u <unit>
+
+The refusal is the newest line that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`;
+`-o short-iso` in the place of `-o cat` prints the time of each line. Behind step 5, read it as step 5 says; a failed
+check then takes steps 1 and 6. Where no such line stands and a line of the manager ends with
+`Start request repeated too quickly.`, the unit was at its start limit and the manager ran no program: run
+`systemctl reset-failed <unit>`, which sets that count to zero (`systemctl(1)`; not measured), and take this step again.
+With neither line, and everywhere else, stop.
+
+## Cleanup after recovery
+
+Only clean up paths you recorded as created by this recovery, once the service has started healthy (step 7). Keep every
+answered directory from a start during a laying. Keep the moved directory of step 6 where a start ran or may have run
+between the copy aside and the move. Otherwise it can be removed while the copy aside stands.
+
+The copy aside is then the last whole set of the bytes that were refused, and behind a laying the arrivals since the laid
+copy stand there alone. No read of these lines shows that the recovered root lacks nothing. So hand its path, and behind a
+laying the time of the laid copy, to whoever owns the deployment, and remove it on that owner's recorded word alone.
+
+Remove one directory at a time, with the time in its name and its whole path as you recorded them:
+
+    old="${data:?}-aside-<the time in its name>" && test "$old" = "<recorded absolute path>" && test -d "$old" && flock -n "$old" rm -r -- "$old"
+
+For the moved directory, `-moved-` stands in the place of `-aside-`. The command builds the name itself, so a path cut
+short to `<data>` ends at the test and removes nothing. Good end: status 0. At any other end, and where this recovery's
+record does not name the path, keep the directory. The tests and both ends of the command are measured, and its operand
+as worded is not.
+
+## What was measured
+
+Each row is an outside measurement of 24 or 25 December 2026 on the default branch, at `7ca134c7b9d6` where the row names
+no other commit: one host, one file system (XFS), cuts that the measurement wrote into stopped roots, the host's
+`sqlite3` 3.40.0, `flock` of util-linux 2.37.4 and, outside the plays and the rows on a root of 2.1 GB, a record store of
+about 540 MB. No power cut was run. In a row with no overlay the service ran as the measurement's own child process over
+that commit's code, or in the plays as the unit's program that "The lines played" names. `tod status` and the replacement
+word ran by that commit's built binary. At `7ca134c7b9d6` its sha256 opens `ef96edd4` in the rows whose outside records
+name that sum, those of 24 December and of the night of 25 December. *The second build* is a further build of
+`7ca134c7b9d6` in a clone of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran by it.
+
+*With the word `serve`* marks a row with an overlay: it ran on that base with the production diff of ticket 223's open
+pull request laid by `git apply`. That diff holds the changes of the crates' `src` directories and `Cargo.toml` files at
+the head `e10b81d8`: 24,755 bytes as `git diff -U2 --abbrev=9` prints them, sha256 opening `b8813c70`. The later head
+`b365e9ec` holds the same production lines. Two built forms stand behind these rows, each a release build in a clone
+and target directory of its own:
+
+1. The diff with one constant changed, the client program's path. The binary's sha256 opens `0acdc368`. Its rows: the
+   unit's streams and stops, the mark under a unit, and repeats of the put-back's rows and of two failed layings.
+2. The diff with the same constant at a stand-in. The binary's sha256 opens `827085cb`. Its rows: a laying under a
+   restart loop, with and without the mark, a unit stopped by the manager's word, and five of the seven rows of a hold,
+   the fill to the spool's budget behind a held record log among them.
+
+Every row that neither these lists nor its own bullet puts on a built form, and that names no other commit, ran on
+`7ca134c7b9d6` itself. One set of rows ran with the word `serve` on `182d2dbd02b0`, and its bullet names that build.
+
+- **The lease (steps 3 to 6).** Beside a live service the copy under the lease ended at status 1 with nothing copied in 22
+  of 22 tries, and on a stopped root at status 0 in 10 of 10. The ends of `flock` at an absent name and at a file inside
+  the data directory, and the answer of `lslocks`, are measured as step 3 states them. In these rows `fuser -v` on the data
+  directory named the holder; the code at `7ca134c7b9d6` leaves the dumpable flag of the service's process set.
+- **A copy with no lease.** Of 30 copies taken beside a running service under a feed, one run a row, 25 held every key
+  answered ahead of the copy, 3 were refused at their start by the line on the stored cursor, and 2 started healthy over
+  events whose payloads are gone. This is why the copy aside is taken under the lease.
+- **A statement and a check with no lease.** Beside a fed service the statement alone left the record store's log under
+  1 MB. The integrity check held the log open and grew it: the first check, on files out of the cache, ran 214 s and the
+  log reached 268 MB (record store 539.5 MB). No answered arrival was lost in either row. Such a command holds the
+  service's work for as long as it runs. In two rows the log stood at its bound of 256 MiB for 65 s and for 32 s, the
+  service handled nothing meanwhile, and behind the reader's end every answered goal was handled, 12,000 of 12,000 and
+  24,000 of 24,000.
+- **The tell of such a hold.** The health file, standard error and the `status` of the health document (`GET /v1/health`;
+  `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
+  does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
+  while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
+  answered 202 through a hold of 600 s and handled behind its end.
+- **The question (step 2).** Of 18 layings of a newer main file beside an older log, every check passed in 7 of the 7 where
+  the later life had not made the main file longer; in 3 of those 7 the later life only repeated old keys. Where it had
+  made the file longer, the engine told 11 of 11: the statement ended at status 11 in 9, and in 2 the statement passed,
+  `tod status` ended at status 0, a start served, and the integrity check alone told a broken index. That the file's length
+  sorts the two is a reading of these runs.
+- **The statement (step 4).** On cut pages with no file laid by hand the root lost no answered arrival, at 8 stops of 8. At
+  `7be82d48`, on three layings of a newer main file beside an older log, the statement ended at status 11, and again at
+  status 11 when it was run again, 3 of 3; no start came up, and the copy put back stood byte for byte.
+- **The checks (step 5).** Of twelve layings of a newer main file beside an older log, one passed the statement, the quick
+  check, `tod status` and the start, and the integrity check alone told two of its indexes as broken.
+- **The time of a check.** On a record store of about 540 MB that the host had read since its start, the integrity check
+  took 1.65 to 1.71 s and the quick check 0.62 to 0.68 s. The first check on a root just put back from a copy by reference,
+  whichever check it was, read the whole store from the device and took 66.3 to 67.5 s with no line meanwhile. Neither
+  figure is a bound.
+- **`tod status` on a stopped root.** The first word at status 0 folds the three logs: the main files change, and the logs
+  and index files of the record store and the blob store leave. A later one changes the spool's index file alone, and the
+  first one behind the source's turn to stale writes the record store again. A root read so starts and serves. A root put
+  back from a copy on which the word was run passed every check and served at 12 stops of 12. In eight measured refusals
+  at status 1, the bytes compared before and after the word were unchanged.
+- **The laying (steps 6 and 7).** With the mark, a start and `tod status` refused at status 1 and changed no byte of the
+  data directory; behind its removal the start read healthy and the copy aside kept its bytes. These rows, and the start
+  between the main files and the logs that step 6 names, ran on `7ca134c7b9d6` itself. The first built form repeated the
+  put-back under the mark and the start between the main files and the logs, one row each, and read the same. The stated
+  rows laid the mark as an empty file. One row more made it by `mkdir`, as step 6 words it: a start and `tod status` were
+  refused with the same two lines, no byte of the data directory changed, and behind `rmdir` the start read healthy. That
+  row ran on `7ca134c7b9d6` unchanged with the second build (`b5f71619`). `mkdir` refuses a mark that stands (measured).
+  The look at the name judges no kind (`stores::stands`, `crates/tod/src/stores.rs`). In five rows a root of 2.1 GB laid
+  by `cp` in its own order was written in 227 to 241 ms, and no start of a restarting unit fell inside a laying: that is no
+  proof that none can, and the mark and the stop word stay the guard. The five were laid with `--reflink=never`, in two of
+  the five rows with `--sparse=always` beside it, and with no sync. They ran on `7ca134c7b9d6` itself with the second
+  build (`b5f71619`), the service as the measurement's own child under a unit of the user's manager: four at a restart
+  interval of 2 s, and one at 100 ms with the start limit off. The stop word that step 7 states was said in the same five
+  rows, on that tree and by that build. By reference, as step 6 words the line, the copy ended inside 6 ms, on the tree and
+  by the build of the next bullet.
+- **The sync and the first start (steps 6 and 7).** These rows ran on `182d2dbd02b0` unchanged, with the measurement's own
+  test files and not with the word `serve`, by a release build whose binary's sha256 opens `1b45ddfd`: one XFS volume, a
+  root of 2.1 GB with 2,010 keys, and the service as the measurement's own child under a unit of the user's manager. Where
+  the copy shared its blocks, the sync took 9 to 23 ms in three rows, and the start read healthy inside 0.4 s behind the
+  start word in four rows, three of them with the sync. Where the laying wrote the bytes, by `cp -a --reflink=never`, the
+  sync took 15.5 to 15.7 s in five rows. The start then read healthy 0.2 s behind its word in three rows, and with no sync
+  15.6 to 16.3 s on in three rows. A service at work behind each form of the laying took 300 posts of 1 MiB in 8.93 to
+  8.96 s, with the same pending age and the same rest, in two rows of each form. That workload appends, and it times the
+  spool's commits.
+- **A unit's restarts (steps 1 and 6).** With the word `serve`, under the user's manager and with no mark, a unit with a
+  restart interval of 1.9 s or more never reached the default start limit and was started 0.7 to 4.3 s into a laying, in 13
+  rows of 13, and with the limit turned off 0.3 s into it. A unit stopped by the manager's word stayed out, in 3 rows of 3.
+  With the mark each restart stayed out, and the mark's removal was then the start, 0.7 to 1.4 s on, in 3 rows of 3. The
+  last two sets of three rows ran on the second built form. In two further rows under the mark, on the first built form,
+  at an interval of 5 s the removal was the start, 4.1 s on, and at the manager's default interval the unit had failed at
+  its start limit 1.4 s on and waited for a word.
+- **Five failed layings (step 6),** one run each, on `7ca134c7b9d6` itself. A missing source, a main file cut short and
+  empty spool files are refused by their lines. The other two are the ends that step 6 names; the root of the first lacked
+  the ten keys answered ahead of the copy. The row of a full volume is a stand-in that writes a set count of bytes. The
+  first built form repeated two of the five, the volume's and the spool's, and read the same.
+- **A damaged record store (steps 4 to 6).** On a record store with two zeroed pages the statement of step 4 passed with
+  `0|0|0`, the integrity check of step 5 told the damage at status 11, and the laying of step 6, which had four acts and no
+  read of the holders then, brought a healthy start
+  with 25 of 25 keys handled. This is one row, on `7ca134c7b9d6` unchanged with the second build (`b5f71619`). A start on
+  that store wrote its start line and then its refusal, as step 2 says. Two refusal lines that step 5 does not list were
+  read in that row, `tod status: the status read failed` and the line of step 2 that ends with `corrupt error, code 11`;
+  both fall under "Any other line: stop".
+- **What the reads print (the state, steps 2 and 4).** The opening of a line under `journalctl -o cat` and in the plain
+  form, the health file written anew by each start, and the first line of `sqlite3` at a terminal are measured as those
+  places state them, in the plays' rows on `7ca134c7b9d6` unchanged, with the host's `sqlite3` 3.40.0. The command of step 2
+  that prints the start lines ran in the second play, on systemd 252, in the form that step 2 words now; the form of
+  `a5a55558` printed no entry. The order of a start's lines, and the command that prints the lines of one process, ran
+  with the word `serve` on `182d2dbd02b0`: the
+  diff above with the client program's path at a stand-in, a release build whose binary's sha256 opens `4b8dd93b`, and a
+  unit of the user's manager whose program is that binary's `serve`, on a root of 2.1 GB with 2,010 keys. The command ran
+  in three rows, the start refused by `rows` in two, and the start on two zeroed pages in three.
+- **The lines played.** Twice a script that says each act by the wording of this file and of `the-replacement-word.md`
+  played both procedures under a unit of the user's manager, each time at a head of these files. At `c8583683` it played 43
+  acts on a sound stopped root, each good end as the lines state it, both procedures to a healthy start, and all 25
+  answered keys were handled. At `a5a55558` it played 54 acts: the same on a sound root, then on a record store with two
+  zeroed pages, then through step 6, step 7 and the second procedure. Each act that `a5a55558` had changed was played, and
+  all 25 answered keys were handled.
+
+  In every play the unit started the measurement's own test program, which runs the serve entry of the package's library
+  on the tree of `7ca134c7b9d6` unchanged, since the binary of that tree holds no word `serve`. `tod status` and
+  `tod replace-spool` ran from that tree's built binary, the second build (`b5f71619`). The operator's record names the
+  head of the lines and that build.
+
+  Not played as worded here, since they changed behind `a5a55558`: the second reading of step 1; the sentences of step 2
+  around its journal commands; the holder and flush checks of step 3; the first command of step 4; the WAL and holder checks of step 5; step 6 as
+  five acts, with its test of the copy, the read of the holders, the checked flush, the read of the laid root, cancellation reconciliation and the second run
+  behind a start inside a laying; the second reading and the lines of the start in step 7; the removals of both files; the
+  `fuser` command of the second procedure; and the stop of the unit ahead of a hand-over.
+
+  Not played: a root refused by the word `rows` in fact, a start with no trust anchor, the bad ends of steps 4 and 5 but
+  for those of the damaged record store above, the other rows of the word's table, and a left-over `spool-next-<ms>`.
+- **The lines played at the head.** The two lists above say what the two earlier plays left out. At `1c90686e` a session
+  that built none of these files played both procedures by scripts that hold each command as worded there: 25 plays of
+  500 acts. In the removals alone the operand of `rm` was typed as the recorded absolute path, since a rule of that
+  session bars a variable there, so their tests and their ends are measured and their operand as worded is not. 473 acts
+  ended at the stated good end, 24 at another end that the files name, and 3 at neither, each of the three a read of the
+  holders beside a running service without root's rights. One run a row:
+
+  - A told cut, the main file one version of a row ahead of its log: five stops of a unit under a feed, and one of a unit
+    that restarts. Steps 1 to 5 and 7 brought each to a start that read healthy twice, with every answered key handled
+    once.
+  - A root of two lives, once by each answer of step 2. By "yes" and by "no" step 6 brought a start that read healthy
+    twice, with 200 of 200 keys of the laid copy handled; by "yes" the 500 keys since that copy were absent, as step 2
+    says. By "no" the statement ended at status 11, a start and `tod status` were refused under the mark, and the copy
+    aside kept its bytes.
+  - A cancel that found no task: status 1, then the pause at status 0 with `paused=yes`, the mark laid again, and the stop.
+  - The reads, each at its good end: the journal command of the state 10 times, the two of step 2 11 times each, the first
+    command of step 4 12 times, and `tod status` and check 1 on a laid root 3 times each.
+  - The copy of step 3 beside a running service: status 1, no line, and nothing at the copy's name.
+  - Check 2 of step 5: status 0 with the log absent and with an empty one, 1 at 4,152 bytes, 2 with a directory that did
+    not list and with `data` empty.
+  - The statement beside an open read of another `sqlite3`: `1|1|1` at status 0. `fuser` named that program, and behind
+    its end the statement gave `0|0|0`.
+  - The removals of the cleanup: a copy aside and a moved directory went at status 0, and a path cut short to `<data>`
+    behind `=` ended at status 1 with nothing removed.
+  - The flush session, opened 16 times: `syncfs` returned the prompt with no line, 14 times of 14.
+  - The second reading of step 7, 58 to 66 s behind the first, at 18 starts: `healthy` with the same `pid`, and no
+    refusal in the lines of the start.
+  - The replacement word: "What was measured" of `the-replacement-word.md` states its rows.
+
+  The host: aarch64, kernel 6.18.65-130.183.amzn2023, XFS with `reflink=1`, `xfs_io` 6.12.0, `sqlite3` 3.40.0, `flock`
+  and `lslocks` of util-linux 2.37.4, `fuser` of PSmisc 23.4, systemd 252. The units' program, `tod status` and
+  `tod replace-spool` were one release build of ticket 223's branch at `f187926a`, whose sha256 opens `3eefab77`. By that
+  branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
+  descriptors of its process are root's to read. The default branch holds no such code yet.
+
+**Not measured:** any read of the holders with root's rights, which the host of the play at the head does not grant; in
+that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
+the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the
+statement's ends after a laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the
+copy and the sync; a writeback failure during copying, which the flush session is there to tell; a file system that
+shares no blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by
+reference; a copy laid from another volume; the end `database is locked` of steps 4 and 5, which is read in SQLite's
+documents; the ends at which steps 4 and 5 stop, which are read from what each command needs, but for status 2 of check
+2; a line `-- Boot <id> --` in step 2, read in the output of systemd 252 on another unit; a host restart inside the
+procedure; an `sqlite3` older than 3.37.0 at the first command of step 4; the path `<root>/var/tod` in the `fuser` command
+of step 5, and a read of the holders on a root whose directory is a mount point; the room ahead of a copy; the second run
+of the five acts; `tod resume` on a laid root, and a cancel there that finds its task; the operand of the cleanup's
+removal as worded; a start that the manager denies at the unit's start limit; `<data>` taken from a line of the unit.
