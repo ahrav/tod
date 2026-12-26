@@ -21,12 +21,7 @@ pub fn shaped(body: &[u8], limit: NonZeroU32) -> Option<Shaped> {
     let tokens = value(&members, "max_tokens").filter(within);
     let tokens = tokens.unwrap_or(&most);
     let set = [("max_tokens", tokens), ("anthropic_version", VERSION)];
-    let twice = |name| members.iter().filter(|member| member.key == name).count() > 1;
-    if REMOVED
-        .into_iter()
-        .chain(set.map(|(name, _)| name))
-        .any(twice)
-    {
+    if repeats(&members, &REMOVED) || repeats(&members, &set.map(|(name, _)| name)) {
         return None;
     }
     let streamed = value(&members, "stream") == Some("true");
@@ -67,6 +62,11 @@ pub(super) fn elements(text: &str) -> Option<Vec<&str>> {
 pub(super) fn value<'a>(members: &[Member<'a>], name: &str) -> Option<&'a str> {
     let found = members.iter().rfind(|member| member.key == name);
     found.map(|member| member.value)
+}
+
+pub(super) fn repeats(members: &[Member<'_>], names: &[&str]) -> bool {
+    let twice = |name: &&str| members.iter().filter(|member| member.key == *name).count() > 1;
+    names.iter().any(twice)
 }
 
 pub(super) fn object(members: &[Member<'_>], set: &[(&str, &str)]) -> String {

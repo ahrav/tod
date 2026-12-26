@@ -52,15 +52,25 @@ status as before. Its events stand in the order of section 2.8's table. The make
 text, so a number keeps its digits and a text its escapes. A line end between two tokens becomes a space, since a raw
 one would end the event's `data` line. A tool call's input goes out as the JSON text that the answer holds.
 
-- An absent `stop_reason` or `stop_sequence` reads as `null`.
+- An absent `stop_reason` or `stop_sequence` reads as `null`, so a reader that folds the stream holds it as `null`.
 - A `text` block whose `text` is absent or no text, and a `tool_use` block with no `input`, go out whole with no delta,
   as a block of another type does.
 - An answer goes out whole, in the form of a request that asked no stream, where it is no JSON object in UTF-8, its
-  `content` is no list, or a block is no object with a text `type`. This ticket adds one row: where the answer holds no
-  object `usage` with `output_tokens`, since no event could give that answer back.
+  `content` is no list, or a block is no object with a text `type`. This ticket adds two rows. One: the answer holds no
+  object `usage` with `output_tokens`, since no event could give that answer back. Two: a member that the maker reads
+  stands twice, which is `content`, `stop_reason`, `stop_sequence` or `usage` in the answer, `output_tokens` in its
+  `usage`, and `type`, `text` or `input` in a block. Two readers could take different copies of it, and a rebuilt `usage`
+  written into each copy could grow with the square of the answer's length. Any other repeated member keeps its bytes.
+  The body of an answer that goes out whole holds no event.
 
 **What it costs.** The program waits for the whole answer ahead of the first byte of its stream. A request that the link
 refuses with 400 costs no provider call. A body that the adapter refuses costs a refused call, which ends the session.
+
+The link lowers `max_tokens` and reads no `thinking`. By the provider's public rule a fixed thinking budget
+(`thinking.type` of `enabled`, outside interleaved thinking) stands below `max_tokens`, so a body whose `budget_tokens`
+is at or above the limit can be valid as posted and is not valid as shaped. That call is refused and the session ends
+under `call-invalid`, as for any other refused body; the request body in the trace tells the causes apart. So the placed
+program's configuration asks no fixed budget at or above the limit. Adaptive thinking holds no `budget_tokens`.
 
 **The sentences this decision ends or narrows.** Each file and each published text keeps its bytes.
 
@@ -72,6 +82,7 @@ Of #509 and the decision files of #512:
 | the companion of #509, section 1.2, row 10 | "The link answers one whole body; no stream is made." | ended in the same case |
 | the companion of #509, section 2.4 | "An answer is a status line, `content-type: application/json`, a `content-length` and `connection: close`, and every answer closes the connection." | a stream's answer holds `Content-Type: text/event-stream` |
 | #509, KTD14 | "`POST /messages` with a length from 1 to `BODY_MAX` becomes one call frame; the same request with a longer stated length reads 413; every other request reads 400; an answer frame goes back as status 200." | with the word, a body that does not shape reads 400, and one that passes `BODY_MAX` by its shaping reads 413 |
+| #509, "Invariants", T2 | "The peer and the link hand a body on whole and read no byte of one" | with the word, the link reads the body's JSON and changes the four members. T2 itself stands, since the kernel parses no byte a run supplied, and the peer still hands the body on whole and reads no byte of it |
 | #509, R11 | "A `POST /messages` whose stated length is over that bound gets status 413 and no frame." | with the word, so does a body that passes the bound by its shaping |
 | `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md` | "every other, once its whole body has arrived" with status "200, once the answer frame arrives" and "one call frame that equals the body" | with the word, the frame equals the shaped body |
 | the same file | "`HTTP/1.1 200 OK`, `HTTP/1.1 400 Bad Request` or `HTTP/1.1 413 Content Too Large`, then `Content-Length`, `Content-Type: application/json` and `Connection: close`, in the order and letter case of the listener crate's own answer and on every answer, one of 0 bytes included." | a stream's answer holds `Content-Type: text/event-stream` |
@@ -92,10 +103,12 @@ Of #533 and its companion, as #546 replaces them:
 | section 2.7, the row of a body that "names any `model`, or none" | "sets `model` to the policy's model" | the member is removed |
 | section 2.7 | "The link reads no other member and judges no content: what a body may ask of the provider beyond these three members is the adapter's check." | beyond the four members |
 | section 2.8, row 3 | "one for a `text` or a `tool_use` block and none for another" | none for a `text` block with no text and for a `tool_use` block with no `input` either |
-| section 2.8 | "(no JSON object, no list `content`, a block that is no object with a text `type`)" | an answer with no object `usage` that holds `output_tokens` joins them |
+| section 2.8 | "(no JSON object, no list `content`, a block that is no object with a text `type`)" | an answer with no object `usage` that holds `output_tokens` joins them, and so does one that holds a member the maker reads twice |
+| section 2.8 | "Nothing of the answer is dropped or added." | an absent `stop_reason` or `stop_sequence` is added as `null`; every other member folds back equal |
 | LK-1 | "A shaped body names the policy's model, an output limit from 1 to the policy's, and no stream, whatever spelling a JSON reader takes for the three keys" | no model and no stream member, an output limit from 1 to the policy's, and the version member, for the four keys |
 | LK-2, LK-3 | "Every other member of a body keeps its bytes and its place"; "A body the link cannot shape is refused with 400 and nothing is framed" | kept; the version member twice is refused too |
 | LK-4 | "Without the policy's two words the link shapes nothing, and with one alone it does not start" | without the option the link shapes nothing |
+| LK-7 | "Folding the stream gives the answer: nothing is dropped, added or changed" | an absent `stop_reason` or `stop_sequence` folds back as `null` |
 | case 7.1 | "with neither word nothing is shaped; with one of the two words alone the link writes its usage line and starts nothing" | without the word nothing is shaped |
 | case 7.2 | "the call frame's body, and the body in the model stand-in's log, name the policy's model and limit and hold no `stream` member" | they hold the policy's limit, the version member and no `model` or `stream` member |
 | case 7.7 | "one loopback session with scripted answers, the link holding the policy's two words and the program posting bodies that the shaping changes in length" | the link holds the one option |

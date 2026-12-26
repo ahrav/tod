@@ -1,11 +1,16 @@
 use serde_json::Value;
 
-use super::shape::{elements, members, object, value};
+use super::shape::{elements, members, object, repeats, value};
+
+const REBUILT: [&str; 4] = ["content", "stop_reason", "stop_sequence", "usage"];
 
 #[must_use]
 pub fn events(answer: &[u8]) -> Option<String> {
     let message = members(std::str::from_utf8(answer).ok()?)?;
     let usage = members(value(&message, "usage")?)?;
+    if repeats(&message, &REBUILT) || repeats(&usage, &["output_tokens"]) {
+        return None;
+    }
     let tokens = value(&usage, "output_tokens")?;
     let blocks = elements(value(&message, "content")?)?;
     let blocks: Vec<_> = blocks.into_iter().map(block).collect::<Option<_>>()?;
@@ -46,6 +51,9 @@ fn event(name: &str, rest: &str) -> String {
 
 fn block(text: &str) -> Option<(String, Option<String>)> {
     let members = members(text)?;
+    if repeats(&members, &["type", "text", "input"]) {
+        return None;
+    }
     let kind: String = serde_json::from_str(value(&members, "type")?).ok()?;
     let (name, empty, delta) = match (&*kind, value(&members, "text"), value(&members, "input")) {
         ("text", Some(said), _) if said.starts_with('"') => {

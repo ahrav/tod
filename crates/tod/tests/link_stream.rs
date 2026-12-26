@@ -75,6 +75,55 @@ fn an_answer_that_is_no_message_gives_no_stream() {
     assert_eq!(events(answer), None, "no UTF-8");
 }
 
+#[test]
+fn an_answer_that_repeats_a_member_the_maker_reads_gives_no_stream() {
+    let usage = r#""usage":{"output_tokens":1}"#;
+    let block = |block| format!(r#"{{"content":[{{{block}}}],{usage}}}"#);
+    for answer in [
+        format!(r#"{{"content":[],"usage":{{"output_tokens":2}},{usage}}}"#),
+        format!(r#"{{"content":[],"us\u0061ge":{{"output_tokens":2}},{usage}}}"#),
+        format!(r#"{{"content":[{{"type":"a"}}],"content":[],{usage}}}"#),
+        format!(r#"{{"content":[],"stop_reason":"a","stop_reason":"b",{usage}}}"#),
+        format!(r#"{{"content":[],"stop_sequence":"a","stop_sequence":null,{usage}}}"#),
+        r#"{"content":[],"usage":{"output_tokens":2,"output_tokens":1}}"#.to_owned(),
+        block(r#""type":"a","type":"b""#),
+        block(r#""type":"text","text":"a","text":"b""#),
+        block(r#""type":"tool_use","input":{"a":1},"input":{}"#),
+    ] {
+        assert_eq!(events(answer.as_bytes()), None, "{answer}");
+    }
+    let named = format!(r#"{{"id":"a","id":"b","content":[],{usage}}}"#);
+    let stream = events(named.as_bytes()).expect("a message");
+    assert!(
+        stream.contains(r#"{"id":"a","id":"b","content""#),
+        "{stream}"
+    );
+}
+
+#[test]
+fn a_text_that_is_no_text_stays_in_its_block_and_an_input_of_any_kind_is_a_delta() {
+    let answer = r#"{"content":[{"type":"text","text":7},{"type":"tool_use","input":[1]}],
+        "usage":{"output_tokens":1}}"#;
+    let stream = events(answer.as_bytes()).expect("a message");
+    let sent = stream.trim_end().split("\n\n").map(data);
+    let blocks: Vec<Value> = sent.filter(|event| event.get("index").is_some()).collect();
+    let (whole, empty) = (
+        json!({"type": "text", "text": 7}),
+        json!({"type": "tool_use", "input": {}}),
+    );
+    let delta = json!({"type": "input_json_delta", "partial_json": "[1]"});
+    let expected = [
+        json!({"type": "content_block_start", "index": 0, "content_block": whole}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block": empty}),
+        json!({"type": "content_block_delta", "index": 1, "delta": delta}),
+        json!({"type": "content_block_stop", "index": 1}),
+    ];
+    assert_eq!(blocks, expected);
+}
+
+const STOPS: [&str; 2] = ["stop_reason", "stop_sequence"];
+
 struct Draws(InMemoryEntropy);
 
 impl Draws {
@@ -116,20 +165,29 @@ impl Draws {
             3 => json!({"type": "text"}),
             4 => json!({"type": "text", "text": null}),
             5 => json!({"type": "tool_use", "id": self.text()}),
-            _ => json!({"type": self.text(), "text": self.value(1), "input": self.value(1)}),
+            _ => {
+                let (free, at) = (self.text(), self.below(3) as usize);
+                let kind = ["text", "tool_use", &free][at];
+                json!({"type": kind, "text": self.value(1), "input": self.value(1)})
+            }
         }
     }
 
     fn answer(&self) -> Value {
         let content: Vec<Value> = (0..self.below(5)).map(|_| self.block()).collect();
-        let sequence = (self.below(2) == 0).then(|| self.text());
-        json!({
+        let mut answer = json!({
             "id": self.text(),
             "content": content,
-            "stop_reason": self.text(),
-            "stop_sequence": sequence,
             "usage": {"output_tokens": self.below(5000), "input_tokens": self.value(2)},
-        })
+        });
+        for name in STOPS {
+            match self.below(3) {
+                0 => {}
+                1 => answer[name] = Value::Null,
+                _ => answer[name] = json!(self.text()),
+            }
+        }
+        answer
     }
 }
 
@@ -161,7 +219,7 @@ fn folded(stream: &str) -> Value {
         match event["type"].as_str().expect("a type") {
             "message_start" => {
                 message = event["message"].clone();
-                for name in ["stop_reason", "stop_sequence"] {
+                for name in STOPS {
                     assert_eq!(message.get(name), Some(&Value::Null), "{name} at the start");
                 }
             }
@@ -200,13 +258,16 @@ fn folding_a_stream_gives_the_answer() {
     let seed = std::env::var("TOD_SEED").map_or(0, |text| text.parse().expect("a decimal seed"));
     let draws = Draws(InMemoryEntropy::new(seed));
     for round in 0..512 {
-        let answer = draws.answer();
+        let mut answer = draws.answer();
         let text = match draws.below(3) {
             0 => answer.to_string(),
             1 => format!("{answer:#}"),
             _ => format!("{answer:#}").replace('\n', "\r\n"),
         };
         let stream = events(text.as_bytes()).expect("a message");
+        for name in STOPS {
+            object(&mut answer).entry(name).or_insert(Value::Null);
+        }
         assert_eq!(folded(&stream), answer, "TOD_SEED={seed}, round {round}");
     }
 }

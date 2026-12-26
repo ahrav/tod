@@ -30,6 +30,11 @@ fn the_model_and_the_stream_leave_and_the_limit_and_the_version_are_set() {
             false,
         ),
         (
+            r#"{"max_tokens":999,"anthropic_version":0}"#,
+            r#"{"max_tokens":999,"anthropic_version":"bedrock-2023-05-31"}"#,
+            false,
+        ),
+        (
             r#"{"system":"s","stream":"true"}"#,
             r#"{"system":"s","max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#,
             false,
@@ -103,6 +108,9 @@ fn a_body_that_is_no_one_object_or_holds_one_of_the_four_twice_is_refused() {
         "{\"a\":\"\n\"}",
         "{\"a\":\"x\"\u{c}}",
         "{}\u{c}",
+        "{\u{c}}",
+        "{\"a\"\u{c}:1}",
+        "{\"a\":\u{c}1}",
     ];
     for body in twice.into_iter().chain(malformed) {
         assert_eq!(shape(body.as_bytes()), None, "{body}");

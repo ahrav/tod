@@ -69,6 +69,8 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
         ((of_kind_9, vec![]), "frame"),
         ((vec![2, 1, 0, 0, 0, 6], vec![]), "frame"),
         ((vec![], vec![]), "link"),
+        ((call(b"body")[..3].to_vec(), vec![]), "link"),
+        ((call(b"body")[..7].to_vec(), vec![]), "link"),
     ] {
         let replies = [vec![context()], replies].concat();
         let (ended, _) = played(
