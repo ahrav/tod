@@ -1110,6 +1110,62 @@ fn a_spend_body_tagged_2_is_malformed() {
 }
 
 #[test]
+fn a_level_1_spend_row_of_55_187_smallest_holds_reads_and_is_too_large_at_level_3() {
+    use super::MAX_BODY_LEN;
+    let (kind, shape, golden) = LEVEL_1_GOLDENS[4];
+    assert_eq!((kind, shape), (RecordKind::Spend, "plain"));
+    let empty = hex(golden);
+    let list_at = 2;
+    assert_eq!(
+        empty[..=list_at],
+        [1, 0, 0],
+        "the tag, nothing settled and an empty list of holds"
+    );
+    let smallest = |n: usize| {
+        let id = CorrelationId::from_bytes((n as u128).to_be_bytes());
+        (id, Cost::from_billionths(0), at(0))
+    };
+    assert_eq!(
+        stored(&smallest(1)).len(),
+        18,
+        "an id of 16 bytes and two numbers of one byte each"
+    );
+    let level_1_row_of = |count: usize| {
+        let holds: Vec<_> = (0..count).map(smallest).collect();
+        replaced(&empty, list_at, &stored(&holds))
+    };
+    let encodes_again =
+        |count| decode(kind, &level_1_row_of(count)).is_ok_and(|row| encode(&row).is_ok());
+    let (mut largest, mut refused) = (0, MAX_BODY_LEN / 16);
+    while refused - largest > 1 {
+        let middle = usize::midpoint(largest, refused);
+        if encodes_again(middle) {
+            largest = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    let measured = [largest, largest + 1].map(|count| {
+        let older = level_1_row_of(count);
+        let row = decode(kind, &older).expect("the row reads from its level 1 bytes");
+        let Record::Spend(spend) = &row else {
+            unreachable!("a spend body reads as a spend row");
+        };
+        assert_eq!(spend.holds.len(), count);
+        let level_3_len = stored(&(3u64, spend)).len();
+        let written = encode(&row).map(|body| body.len());
+        (count, older.len(), level_3_len, written)
+    });
+    assert_eq!(
+        measured,
+        [
+            (55_186, 993_388, 1_048_574, Ok(1_048_574)),
+            (55_187, 993_406, 1_048_593, Err(FormError::TooLarge)),
+        ]
+    );
+}
+
+#[test]
 fn trace_entry_golden_by_hand() {
     let hash: Vec<u8> = (0x60..0x80).collect();
     let operation = b"Operation id, 32 bytes, 00000017";

@@ -28,12 +28,28 @@ rows, so the shape does not change in place.
   depend on when the event is recorded. Its level 1 shape, its two level 1 golden constants and what a level 1 body fills to
   are frozen. Its level 3 shape and its two level 3 golden constants are frozen from the landing of this change: a later
   change to a hold or to the row takes the next level. The leave of every other kind stands as entry 190 has it.
-- **One limit.** A level 1 row of `h` holds is `h` bytes longer at level 3. A level 1 row within `h` bytes of `MAX_BODY_LEN`
-  reads, and the next put of it is `Invalid`. A level 1 hold takes at most 36 bytes, so such a row needs at least
-  28,000 standing holds. If removing one hold still leaves the new body above the limit, no single-hold settlement can
-  commit. Before upgrading such a store, drain reservations on the earlier binary until every spend row fits with one
-  additional byte per remaining hold. Opening the store on the new binary commits the level raise even for an oversized
-  replacement; it does not perform this check.
+- **One limit.** No bound but `MAX_BODY_LEN`, 1,048,576 bytes, holds the count of a row's holds, and a level 1 row of `h`
+  holds is `h` bytes longer at level 3. A level 1 row longer than `MAX_BODY_LEN - h` bytes and at most `MAX_BODY_LEN` reads,
+  and a put of it with all its holds is `Invalid`. A level 1 hold takes 18 to 36 bytes, so such a row needs at least 28,000
+  standing holds. With holds of 18 bytes, the smallest, in the plain level 1 golden:
+
+  | Holds | Level 1 body, bytes | Level 3 body, bytes | `encode` |
+  |---|---|---|---|
+  | 55,186 | 993,388 | 1,048,574 | writes the row |
+  | 55,187 | 993,406 | 1,048,593 | `TooLarge` |
+
+  The core's case `a_level_1_spend_row_of_55_187_smallest_holds_reads_and_is_too_large_at_level_3` finds both rows. A settle
+  puts the row with one hold fewer, so the row of 55,187 holds still settles one of them at a charge of nothing. From 55,188
+  holds on, a settle ends with `KernelError::TooLarge`, and every hold stands and counts against the cap: measured once each
+  at 55,188, 57,000 and 58,252 holds in a SQLite store raised from level 2, the last row at `MAX_BODY_LEN` itself. The
+  clearing pass ends at such a row with its holds standing too, since a level 1 hold names no call. A settle is the kernel's
+  one removal of a hold and takes one a put, so no verb of the kernel shrinks such a row at level 3.
+
+  An operator drains the scope's holds on the earlier binary, ahead of the first start that raises the store, until each
+  spend row's level 1 length plus one byte for each hold left is at most `MAX_BODY_LEN`. There a settle writes level 1. A
+  dead run's hold needs a call of `Kernel::settle_spend` there, and no command of `tod` makes one. An open raises the store
+  whatever the length of its rows. A store with no provider wired holds no hold: the peer that `tod serve` wires asks for no
+  model call and no provider call, and `reserve_spend` has no caller outside the tests.
 
 ## The class of the change
 
