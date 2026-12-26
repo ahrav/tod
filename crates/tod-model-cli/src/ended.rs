@@ -47,7 +47,7 @@ struct ClientError {
 }
 
 /// A derived reader accepts a list of its fields in order beside an object; `Object` accepts an object alone.
-struct Object<T>(T);
+pub(crate) struct Object<T>(pub T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

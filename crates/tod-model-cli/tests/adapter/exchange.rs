@@ -212,6 +212,7 @@ fn an_output_out_of_the_answers_form_is_no_answer() {
         r#"{"content":[],"stop_reason":"end_turn"}"#.to_owned(),
         whole.replace(r#""input_tokens":1"#, r#""input_tokens":1.0"#),
         whole.replace(r#""output_tokens":1"#, r#""output_tokens":-1"#),
+        whole.replace(r#""model-2""#, "2"),
         r#"{"content":[],"stop_reason":"end_turn","usage":[1,1,0,0]}"#.to_owned(),
         r#"[[],"end_turn",{"input_tokens":1,"output_tokens":1},null]"#.to_owned(),
         format!("{whole}{whole}"),
@@ -278,6 +279,12 @@ fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
         assert!(repeat.is_ok(), "the body built is of the form: {shown}");
     }
     assert_eq!(client.sent().len(), 2 * shapes.len());
+    client.ends(answered(text.replace(
+        r#"{"type":"thinking","thinking":"no"}"#,
+        r#"["text","no"]"#,
+    )));
+    let listed = called(&adapter, 99, b"data", &[]).expect_err("a part is an object");
+    assert_eq!(listed.fault(), ModelFault::Unknown);
 }
 
 #[test]

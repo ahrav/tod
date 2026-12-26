@@ -92,8 +92,8 @@ replaces this paragraph.
 - No ending is classed `TooLong`. A request past the model's context window reads `Invalid`, by the code
   `ValidationException`, until a host run reads what the service answers to one.
 - A failed start is `Invalid` whatever its cause, a passing one of the host among them.
-- Two endings that charge zero rest on the seam's contract of one attempt: a client that tries again behind a request
-  that was billed could end with a code of the table that charges zero.
+- The endings at status 254 that charge zero rest on the seam's contract of one attempt: a client that tries again
+  behind a request that was billed could end with a code of the table that charges zero.
 - The adapter keeps each spent id for its life, as the port's third sentence asks, and forgets none.
 - One region serves. The regions behind the first are held for the adapter's second ticket.
 - No case reads the service. Each case runs over a scripted client.

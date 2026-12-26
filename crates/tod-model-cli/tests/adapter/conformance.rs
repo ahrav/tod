@@ -161,9 +161,14 @@ mod model_access {
             NEEDED.replace(r#""max_tokens":16,"#, ""),
         ]);
         let client = Scripted::new();
-        let error = forward(&adapter(&client, &[]), 1, NEEDED.as_bytes()).unwrap_err();
-        let read = (error.fault(), error.detail());
-        assert_eq!(read, (ModelFault::Invalid, "no region is given"));
+        let adapter = adapter(&client, &[]);
+        for detail in ["no region is given", "the correlation id is spent"] {
+            let error = forward(&adapter, 1, NEEDED.as_bytes()).expect_err(detail);
+            assert_eq!(
+                (error.fault(), error.detail()),
+                (ModelFault::Invalid, detail)
+            );
+        }
         assert_eq!(client.sent(), []);
     }
 

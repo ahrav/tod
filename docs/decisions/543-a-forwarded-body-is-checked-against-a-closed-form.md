@@ -35,9 +35,10 @@ nothing inside one is judged: an address inside an `input_schema` is one such va
 **Three sentences beyond the build plan's.** The decision panel reads each as built.
 
 1. A body that asks more than a model's answer is refused. To run a tool of the service's own, a body holds a tool
-   entry of another `type` than `custom`. To fetch from an address, it holds a block `image` or `document` whose
-   `source` is of the type `url`. To read what is stored under the host's account, it holds a `source` of the type
-   `file`. None of the three stands in the table.
+   entry of another `type` than `custom`, or an entry with no `type` and no `input_schema`, or a block
+   `tool_addition`, which the page on tool use shows. To fetch from an address, it holds a block `image` or `document`
+   whose `source` is of the type `url`. To read what is stored under the host's account, it holds a `source` of the
+   type `file`. None of these stands in the table.
 2. The table is a closed list. A list of what to refuse misses each member that the form gains later. The cost of the
    closed list is a body that the service would take and the adapter refuses. The list grows by a decision file on a
    measured body. A member that the table lists and `Place::visit_map` gives no arm is a free part.
@@ -71,8 +72,8 @@ nothing inside one is judged: an address inside an `input_schema` is one such va
   body marks its cache breakpoints on blocks and tool entries.
 
 **Priced members.** The quote reads the body's length and the output limit alone, so the table admits what those two
-bound. It leaves out a member that is priced otherwise: a block `image`, `service_tier`, `anthropic_beta` and
-`output_config`.
+bound under the assumptions below. It leaves out the members that the ticket counts as priced otherwise: a block
+`image`, `service_tier`, `anthropic_beta` and `output_config`.
 
 **Assumptions,** none of which a case can observe:
 
@@ -84,7 +85,8 @@ bound. It leaves out a member that is priced otherwise: a block `image`, `servic
   `framing` is a fixed addend and covers no ratio. So a program that writes such a body can have the service bill more
   than the quote. The cost is held to the quote, the scope's settled spend stays at or under its cap, and the
   service's bill can pass both. No line of this crate has to change to cover it: `price_in` can be given as the rate
-  times the greatest count of tokens a byte, which a host run measures. That also raises the cost of each plain body.
+  times the greatest count of tokens a byte. A host run reads that count for the texts it tries, so it gives a lower
+  bound of it. Such a price also raises the cost of each plain body.
 - Thinking counts inside `max_tokens`. The page on extended thinking calls `max_tokens` a strict limit that includes
   the thinking budget. It lets the budget pass `max_tokens` under interleaved thinking alone, whose beta header is a
   member outside the table. The page on adaptive thinking says that adaptive thinking turns interleaved thinking on by

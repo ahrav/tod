@@ -17,7 +17,7 @@ use tod_core::ports::model_access::{
 use tod_core::records::{CorrelationId, Cost, ModelVersion};
 
 pub use ended::MAX_ANSWER_LEN;
-use ended::Part;
+use ended::{Object, Part};
 
 /// The user turn's text where a prompt holds no data byte.
 const EMPTY_TURN: &str = "(no data)";
@@ -40,7 +40,7 @@ pub struct Exchange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
     Exited(i32),
-    /// After the client starts, a signal ends it, a read from it fails, or the wait for it fails.
+    /// The client started and its exit status is unknown.
     Killed,
     NotStarted,
 }
@@ -168,7 +168,7 @@ impl ModelAccess for ModelCli {
         let (mut answer, parts) = self.exchange(model, &body, quote)?;
         answer.output.clear();
         for part in parts {
-            if let Part::Text { text } = part {
+            if let Object(Part::Text { text }) = part {
                 answer.output.extend_from_slice(text.as_bytes());
             }
         }
