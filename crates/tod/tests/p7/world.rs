@@ -21,6 +21,11 @@ use tod_kernel::{Kernel, PassKind, RunLimits, Worker};
 use crate::hosting::Script;
 use crate::peer::{Looped, Sessions};
 
+use crate::jobs::{Jobs, Submit, Submits};
+use tod::peer::Ended;
+use tod_core::ports::record_store::{InMemoryRecordStore, IndexEntry};
+use tod_core::records::{CorrelationId, Wait};
+
 const START: Timestamp = Timestamp::from_millis(1_000_000);
 const STALE_AFTER_MS: u64 = 10_000;
 const CAP: Cost = Cost::from_billionths(1 << 50);
@@ -42,6 +47,8 @@ pub struct World {
     runner: Arc<InMemoryRunner>,
     run_tasks: Arc<Mutex<Vec<TaskId>>>,
     sessions: OnceLock<Arc<Sessions>>,
+    submits: Submits,
+    hired: Option<(Arc<InMemoryPorts>, Arc<Jobs>)>,
 }
 
 struct Exits;
@@ -85,6 +92,8 @@ impl World {
             runner: hosts,
             run_tasks,
             sessions: OnceLock::new(),
+            submits: Submits::default(),
+            hired: None,
         }
     }
 
@@ -169,6 +178,97 @@ impl World {
         let tasks = self.run_tasks.lock();
         tasks.unwrap_or_else(PoisonError::into_inner).clone()
     }
+
+    /// The world's worker is dropped and a fresh one takes its place, on a store handle of its own and with the
+    /// submits of its sandbox logged.
+    pub fn hire(&mut self) {
+        let hand = Arc::new(self.ports.worker());
+        hand.clock().set(self.now());
+        let jobs = Arc::new(Jobs::new(&hand, &self.submits));
+        let mut ports = hand.ports();
+        ports.sandbox = jobs.clone();
+        self.worker = worker(ports, self.runner.clone(), &self.triage.source);
+        self.hired = Some((hand, jobs));
+    }
+
+    fn hired(&self) -> &(Arc<InMemoryPorts>, Arc<Jobs>) {
+        self.hired.as_ref().expect("a hired worker")
+    }
+
+    pub fn store(&self) -> &InMemoryRecordStore {
+        self.hired().0.record_store()
+    }
+
+    pub fn jobs(&self) -> &Jobs {
+        &self.hired().1
+    }
+
+    pub fn submits(&self) -> Vec<Submit> {
+        let submits = self.submits.lock();
+        submits.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// A session asks for a replay where the store holds no wait of its task, and else writes the document of
+    /// `script`. The peer's loop of each later run ends as `ends` names it, or in any way for `None`.
+    pub fn host_replays(&self, script: &Script, ends: Option<Ended>) {
+        let sessions = self.sessions.get_or_init(|| Arc::new(Sessions::new()));
+        let (ports, sessions) = (self.ports(), sessions.clone());
+        let script = script.clone();
+        self.runner.on_submit(Box::new(move |task| {
+            let to = private_destination();
+            let script = match waits(&*ports.record_store, task)[..] {
+                [] => script.asks_a_replay(),
+                _ => script.clone(),
+            };
+            Box::new(Looped::new(&sessions, &ports, to, task, Some(script)).ending(ends))
+        }));
+    }
+
+    pub fn now(&self) -> Timestamp {
+        self.ports.record_store().now().unwrap()
+    }
+
+    pub fn set_clock(&self, at: Timestamp) {
+        self.ports.record_store().set(at);
+    }
+
+    pub fn finish(&self, job: CorrelationId, line: &str) -> DeliveryKey {
+        let result = self.ports.sandbox().finish(job, line.as_bytes());
+        let key = result.key().clone();
+        self.push_to(&self.triage, result);
+        key
+    }
+
+    pub fn step(&mut self) -> PassKind {
+        self.worker.pass().did
+    }
+
+    /// The passes up to the first one that `last` names, that pass among them.
+    pub fn step_until(&mut self, last: impl Fn(&PassKind) -> bool) -> Vec<PassKind> {
+        let mut passes = Vec::new();
+        while !passes.last().is_some_and(&last) {
+            assert!(passes.len() < PASS_BOUND, "no such pass in {PASS_BOUND}");
+            passes.push(self.step());
+        }
+        passes
+    }
+
+    pub fn waits(&self, task: TaskId) -> Vec<(Wait, u64)> {
+        waits(&*self.ports().record_store, task)
+    }
+}
+
+/// The waits of `task` in key order, each with the version of its row.
+pub fn waits(records: &dyn RecordStore, task: TaskId) -> Vec<(Wait, u64)> {
+    let rows = records.records_with(&IndexEntry::WaitTask(task), None, PAGE);
+    let waits = rows.unwrap().into_iter().map(|row| {
+        let version = row.version();
+        match row.into_record() {
+            Record::Wait(wait) => (wait, version),
+            other => panic!("{other:?} under a wait key"),
+        }
+    });
+    waits.collect()
 }
 
 fn worker(ports: Ports, runner: Arc<InMemoryRunner>, source: &SourceId) -> Worker {

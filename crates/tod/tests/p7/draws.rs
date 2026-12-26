@@ -5,6 +5,10 @@ use crate::hosting::Script;
 use crate::seed::Stream;
 use crate::{BUILD, INVARIANT, LETTERS, quoted, text};
 
+use std::fmt::Display;
+
+const NOT_REPRODUCED: &str = r#""reproduction":null"#;
+
 #[derive(Clone)]
 pub struct Failure {
     pub build: String,
@@ -130,12 +134,16 @@ impl Drawn {
         self.failure.as_ref().expect("a bundle")
     }
 
+    pub fn script(&self) -> &Script {
+        self.script.as_ref().expect("a script")
+    }
+
     pub fn serves(&self) -> Serves {
         let failure = self.failure.as_ref();
         failure.map_or(Serves::Goal, |failure| Serves::Finding(failure.finding()))
     }
 
-    fn opened(&self, verdict: &str, event: EventId) -> String {
+    fn opened(&self, verdict: &str, event: impl Display) -> String {
         let payload = hex(ContentHash::of(self.envelope.as_bytes()).as_bytes());
         format!(
             r#"{{"verdict":"{verdict}","v":1,"delivery":{{"key":"{}","event":"{event}","payload":"{payload}"}}"#,
@@ -143,7 +151,7 @@ impl Drawn {
         )
     }
 
-    pub fn report(&self, event: EventId) -> String {
+    pub fn report(&self, event: impl Display) -> String {
         let failure = self.failure();
         format!(
             r#"{},"finding":"{}","observed":{{"build":{},"seed":{},"invariant":{}}},"reproduction":null,"suspected_cause":{}}}"#,
@@ -154,6 +162,22 @@ impl Drawn {
             quoted(&failure.invariant),
             quoted(self.cause.as_ref().expect("a cause"))
         )
+    }
+
+    pub fn reproduced<E: Display>(&self, event: E, replay: (impl Display, E, u8)) -> String {
+        let (job, completion, exit) = replay;
+        let stated =
+            format!(r#""reproduction":{{"job":"{job}","event":"{completion}","exit":{exit}}}"#);
+        let report = self.report(event);
+        assert_eq!(report.matches(NOT_REPRODUCED).count(), 1, "{report}");
+        report.replace(NOT_REPRODUCED, &stated)
+    }
+
+    /// The bytes that the sandbox port's version 1, the drawn build and the drawn seed give.
+    pub fn command(&self) -> Vec<u8> {
+        let failure = self.failure();
+        let words = format!("{} {}", failure.build, failure.seed);
+        [b"\x01", words.as_bytes()].concat()
     }
 
     pub fn repeat(&self, event: EventId, report: OperationId) -> String {
