@@ -107,7 +107,11 @@ impl ChildClient {
                 return Some(Exchange {
                     ending: status.code().map_or(Ending::Killed, Ending::Exited),
                     output: output.join().ok()?.ok()?,
-                    error: error.join().ok()?.ok()?,
+                    error: error
+                        .join()
+                        .ok()?
+                        .ok()
+                        .filter(|held| held.len() < ERROR_HELD),
                 });
             }
             let now = self.clock.now().as_millis();
@@ -137,7 +141,7 @@ impl Client for ChildClient {
         let bare = |ending| Exchange {
             ending,
             output: Vec::new(),
-            error: Vec::new(),
+            error: None,
         };
         let begun = self.clock.now();
         let Some(mut started) = self.start(region, model) else {

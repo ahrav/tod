@@ -58,17 +58,18 @@ serve the pipes, so a child that writes before it reads blocks nothing.
 **The wait.** The clock is read once ahead of the start. The child and then the clock are read every millisecond. An
 attempt ends with the child's status once the child has exited and both output pipes have ended. Where the clock reads
 the deadline or more past the first reading, the attempt ends `Killed`. So does a child that a signal ended, a failed
-read or wait, and a thread that could not start. The adapter's table reads `Killed` as `Unknown`, which charges the
-hold. On every way out, a panic of the clock among them, the child is killed where it still runs and then polled for
-its exit every millisecond, at most 1,000 times. So an attempt can outlast its deadline by the start and by the reap,
-and the ticket that constructs the adapter leaves room for both under the kernel's bound. The reap's bound counts
-polls: it is about one second on an idle host and longer on a loaded one. No case observes that bound.
+read of standard output, a failed wait, and a thread that could not start. The adapter's table reads `Killed` as
+`Unknown`, which charges the hold. On every way out, a panic of the clock among them, the child is killed where it still
+runs and then polled for its exit every millisecond, at most 1,000 times. So an attempt can outlast its deadline by the
+start and by the reap, and the ticket that constructs the adapter leaves room for both under the kernel's bound. The
+reap's bound counts polls: it is about one second on an idle host and longer on a loaded one. No case observes that
+bound.
 
 **The bytes held.** Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one
-byte that shows a longer answer. Of standard error at most 16,385 are held, a working figure for one structured error
-until a host run records the longest. Bytes past a bound are read and dropped, so a full pipe never blocks a child.
-Both figures are lengths of one attempt. The buffer behind a length grows by doubling, so its capacity can be about
-twice as large, and attempts that overlap each hold their own.
+byte that shows a longer answer. Of standard error at most 16,385 are held: 16,384, a working figure for one structured
+error until a host run records the longest, and the one byte that shows a longer text. Bytes past a bound are read and
+dropped, so a full pipe never blocks a child. Both figures are lengths of one attempt. The buffer behind a length grows
+by doubling, so its capacity can be about twice as large, and attempts that overlap each hold their own.
 
 **No credential passes through the adapter.** The client reads the host's role and signs by itself. No code of the
 workspace reads a credential for a model call, so the core's port `Secrets` keeps no caller. A credential could leak in
@@ -93,9 +94,14 @@ builder ran `ChildClient` over a wrapper that adds an address and a made-up key 
 **Unread against the model service:** the service's codes and messages, the longest error text, and the credential with
 which the client signs on a host. Three of these can move a charge. The class table charges zero for
 `ValidationException`, and the service could answer it behind work that it bills, as under a filter on its output. A
-code that the table does not list charges the hold. An error text past 16,385 bytes is cut with no mark. The cut text
-is no JSON object and charges the hold, with one exception: where the held bytes are one whole object and white space,
-the adapter reads that object's code, which can charge zero.
+code that the table does not list charges the hold. An error text past 16,384 bytes charges the hold at status 254,
+whatever its code.
+
+**The error text is given whole or not at all.** `Exchange::error` is `Some` where standard error was read to its end
+and holds at most 16,384 bytes. It is `None` where the text is longer, where its read failed, and where the attempt
+ended `Killed` or `NotStarted` with no text read. The adapter reads `None` as an empty text, so a cut text is never read
+as a structured error. A failed read of standard error leaves the client's status and its answer as they are. No case
+observes such a failed read.
 
 **Four facts that no case observes.** Each is a line of a deployment's host run.
 
@@ -135,8 +141,8 @@ comes back with a third crate that starts the client or a change of the environm
 - Each call's client reads the host's role anew, with one attempt and a timeout of one second, by the pairs that entry
   218 chose for a reader at a start alone. One missed read ends the client with status 253, as on a host with no role.
   The call then reads `Unauthorized`, whose recovery is `Stop`, although the role is valid.
-- `Unknown` reads the same for a deadline, a signal, a failed read, status 255 and an answer that does not parse. Tod's
-  trace stores the class alone, so it does not show how many calls the deadline ended.
+- `Unknown` reads the same for a deadline, a signal, a failed read of standard output, status 255 and an answer that does
+  not parse. Tod's trace stores the class alone, so it does not show how many calls the deadline ended.
 - A host process that ends inside an attempt leaves its client running until the client ends by itself.
 - The deadline is as good as the given clock. Under a wall clock a step forward ends an attempt early as `Unknown`. The
   clock of `tod-host-os` stands still behind a step back until the wall clock has caught up, so the deadline then comes

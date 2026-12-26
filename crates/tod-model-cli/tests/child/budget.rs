@@ -247,7 +247,7 @@ fn room_is_counted_in_units_and_a_failed_call_keeps_its_record() {
         client.ends(Exchange {
             ending,
             output: Vec::new(),
-            error: throttled.into(),
+            error: Some(throttled.into()),
         });
         let (adapter, _) = limited(&[a], 100, Box::new(client.clone()));
         assert_eq!(refused(forwarded(&adapter, 1)).0, class);

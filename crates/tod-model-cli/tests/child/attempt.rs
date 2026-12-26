@@ -1,10 +1,11 @@
+use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::model_access::{ModelAccess, ModelFault, ModelRequest, ProviderRequest};
-use tod_core::records::{InstructionVersion, ModelVersion, Timestamp};
+use tod_core::records::{Cost, InstructionVersion, ModelVersion, Timestamp};
 use tod_model_cli::{ChildClient, Client, Ending, ModelCli};
 
 use crate::budget::{FRAMING, full, limited, refused};
@@ -72,6 +73,7 @@ fn a_path_with_no_file_or_a_path_that_is_not_absolute_starts_nothing() {
         };
         let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
         assert_eq!(exchange.ending, Ending::NotStarted, "{shown}");
+        assert_eq!(exchange.error, None, "{shown}");
         let next = clock.now();
         assert_eq!(next, Timestamp::from_millis(2), "one reading: {shown}");
         assert_eq!(fault(client), ModelFault::Invalid, "{shown}");
@@ -216,6 +218,24 @@ fn bytes_past_each_bound_are_read_and_dropped() {
     let (client, _) = home.client(flood, LONG);
     let exchange = client.attempt("region-a", &model(), &unread);
     assert_eq!(exchange.ending, Ending::Exited(254));
-    let held = (exchange.error.len(), exchange.error[0]);
-    assert_eq!(held, (16_385, b'e'));
+    assert_eq!(exchange.error.map(|held| held.len()), None);
+}
+
+#[test]
+fn a_cut_error_text_charges_the_hold_and_a_whole_one_reads_its_code() {
+    const OBJECT: &str = r#"{"Code":"ThrottlingException","Message":"m"}"#;
+    let hold = Cost::from_billionths(123);
+    for (case, length, behind, class, charged) in [
+        ("error-cut", 16_385, "further text", ModelFault::Server, 123),
+        ("error-past", 16_385, "", ModelFault::Server, 123),
+        ("error-whole", 16_384, "", ModelFault::Throttled, 0),
+    ] {
+        let home = Home::new(case);
+        let text = format!("{OBJECT:<length$}{behind}");
+        fs::write(home.0.join("error"), text).expect("the error text's file");
+        let (client, _) = home.client("/bin/cat error >&2; exit 254", LONG);
+        let fault = fault(client);
+        let got = (fault, fault.charge(hold).billionths());
+        assert_eq!(got, (class, charged), "{case}");
+    }
 }
