@@ -30,13 +30,13 @@ not change in place.
   change to a hold or to the row takes the next level. The leave of every other kind stands as entry 190 has it.
 - **One limit.** A level 1 row of `h` holds is `h` bytes longer at level 3. A level 1 row within `h` bytes of `MAX_BODY_LEN`
   reads, and the next put of it is `Invalid`. A level 1 hold takes at most 36 bytes, so such a row needs at least
-  29,000 standing holds.
+  28,000 standing holds.
 
 ## The class of the change
 
 The edit is backward compatible only: this reader takes level 1 and level 3 bodies, and an earlier reader refuses tag 3
-with `NewerThanReader`. Readers come first. One change can hold both the reader and the writer, because a store meets no reader of the earlier
-binary behind its first level 3 body: a service's data directory has one owning process
+with `NewerThanReader`. Readers come first. One change can hold both the reader and the writer, because no earlier binary
+reads a store that holds a level 3 body. A service's data directory has one owning process
 (`305-a-root-has-one-owning-process.md`), and an open commits the raise before it returns a handle. A handle of the earlier
 binary that was open when the raise ran is quarantined at its first commit that compares the `meta` row.
 
