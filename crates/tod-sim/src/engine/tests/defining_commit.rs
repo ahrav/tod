@@ -1133,6 +1133,7 @@ fn taken_over(forged: bool) -> (Scenario, Hooks, Commits, Arc<Mutex<Option<Forge
         };
         let before = (held.lease_holder, held.fencing_token);
         held.fencing_token = held.fencing_token.successor().expect("a later token");
+        held.grants_since_step += 1;
         let term = run.world.store_time().as_millis() + tod_core::verbs::LEASE_TERM_MS;
         held.lease_expires_at = Some(Timestamp::from_millis(term));
         let put = Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
