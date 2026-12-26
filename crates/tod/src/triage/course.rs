@@ -488,6 +488,18 @@ mod tests {
     }
 
     #[test]
+    fn plain_takes_no_new_retry_from_a_second_end_in_one_context() {
+        let mut plain = Plain::default();
+        let pending = [event(1)];
+        let wake = context(Serves::Goal, &[], &pending);
+        assert_eq!(plain.next(wake), Move::Session);
+        assert_eq!(plain.next(ended(r#"{"act":"quiet"}"#)), finish(&pending));
+        assert_eq!(plain.next(refused(RunRefusal::Busy)), finish(&pending));
+        assert_eq!(plain.next(ended(r#"{"act":"quiet"}"#)), finish(&pending));
+        assert_eq!(plain.next(refused(RunRefusal::Busy)), Move::Exit);
+    }
+
+    #[test]
     fn a_state_short_of_confirmed_ends_the_run_wherever_the_course_reads_one() {
         let id = row("report", task_id(7), OperationState::Confirmed).id;
         for state in [
