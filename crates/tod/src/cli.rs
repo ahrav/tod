@@ -14,6 +14,8 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
+    /// The words behind `serve`, which `serve::start` parses.
+    Serve(Vec<OsString>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +105,10 @@ fn hold(words: &[OsString]) -> Option<Hold> {
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
-    let args: Vec<OsString> = args.into_iter().collect();
+    let mut args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|word| word == "serve") {
+        return Ok(Line::Serve(args.split_off(1)));
+    }
     if args.first().is_some_and(|word| word == HOLDER) {
         return hold(&args[1..]).map(Line::Hold).ok_or(USAGE);
     }
@@ -206,17 +211,30 @@ mod tests {
         ] {
             assert_eq!(line(words.clone()), Err(LOAD_USAGE), "{words:?}");
         }
-        for words in [
-            args(&[]),
-            args(&["Load", "burst", "--json"]),
-            args(&["serve"]),
-        ] {
+        for words in [args(&[]), args(&["Load", "burst", "--json"])] {
             assert_eq!(line(words.clone()), Err(USAGE), "{words:?}");
         }
     }
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn line_hands_every_word_behind_serve_on() {
+        use super::{Line, USAGE, line};
+
+        for words in [&[][..], &["--mode", "shadow"], &["serve", "status", "r"]] {
+            let whole = [&["serve"], words].concat();
+            assert_eq!(
+                line(args(&whole)),
+                Ok(Line::Serve(args(words))),
+                "{whole:?}"
+            );
+        }
+        for words in [args(&["Serve"]), args(&["--mode", "serve"])] {
+            assert_eq!(line(words.clone()), Err(USAGE), "{words:?}");
+        }
     }
 
     #[test]
@@ -372,21 +390,6 @@ mod tests {
             args(&["cancel", "r", &id[1..]]),
             args(&["cancel", "r", &id.to_uppercase()]),
             args(&["cancel", "r", &id, "x"]),
-            args(&[
-                "serve",
-                "--mode",
-                "shadow",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                "8443",
-                "--destination",
-                "private",
-                "--region",
-                "r1",
-                "--secret",
-                "name",
-            ]),
         ];
         for line in lines {
             assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");

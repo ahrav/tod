@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{Stepped, Wait, Woke};
+use tod::serve::run::{Board, Faults, Stepped, Stepper, StopAsked, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::{Host, References, Stops};
 use tod::stores;
@@ -101,6 +101,21 @@ pub fn private_dirs(dir: &Path) {
     let mut made = fs::DirBuilder::new();
     made.recursive(true).mode(0o700);
     made.create(dir).expect("the directories are made");
+}
+
+pub fn unstopped() -> StopAsked {
+    Arc::new(|| false)
+}
+
+pub fn looped(
+    stepper: Stepper,
+    faults: &Faults,
+    wait: Wait,
+    stops: &Stops,
+    health: &mut tod::serve::health::HealthFile,
+    board: &Board,
+) -> u8 {
+    tod::serve::run::run(stepper, faults, wait, &unstopped(), stops, health, board)
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -619,6 +634,15 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
+    pub fn address(&mut self) -> Result<std::net::SocketAddr, Stopped> {
+        loop {
+            let line = self.read_line(OUT, "")?;
+            if let Some(address) = started(&line) {
+                return Ok(address);
+            }
+        }
+    }
+
     /// `reached` returns `Ok(())` when `done()` returns true within the child's deadline, including on the final
     /// call after `try_wait()` reports exit. It answers `Err` once the deadline has passed, or once the child has
     /// ended and `done()` still returns false. Each poll calls `done()` before `try_wait()` can reap the child and
@@ -932,6 +956,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         wake: Arc::new(|| {}),
+        stop_asked: unstopped(),
         stops,
         fns: fns(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -984,10 +1009,22 @@ pub fn healthy() -> (String, serde_json::Value) {
     ("healthy".to_owned(), serde_json::Value::Null)
 }
 
+pub const PRINCIPAL: &str = "case-front-caller";
+
+pub fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    declared(path, body, body.len())
+}
+
+pub fn declared(path: &str, body: &[u8], length: usize) -> Vec<u8> {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\nContent-Length: {length}\r\n\r\n"
+    );
+    [head.as_bytes(), body].concat()
+}
+
 /// `admitted` is a request that the wired gate admits: an exact pair, one principal and no body.
 pub fn admitted() -> Vec<u8> {
-    let principal = "case-front-caller";
-    format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {principal}\r\n\r\n")
+    format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\n\r\n")
         .into_bytes()
 }
 
@@ -1039,11 +1076,9 @@ pub fn presenting(keys: &Keys, presented: Option<&Keys>) -> Arc<rustls::ClientCo
 
 use rustls::pki_types::pem::PemObject;
 
-pub fn exchange(
-    at: std::net::SocketAddr,
-    config: &Arc<rustls::ClientConfig>,
-    request: &[u8],
-) -> Vec<u8> {
+pub type Talk = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>;
+
+pub fn shaken(at: std::net::SocketAddr, config: &Arc<rustls::ClientConfig>) -> Talk {
     let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
     let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
     let socket = std::net::TcpStream::connect(at).expect("a connection");
@@ -1060,7 +1095,20 @@ pub fn exchange(
             .complete_io(&mut stream.sock)
             .expect("the handshake completes before the request");
     }
+    stream
+}
+
+pub fn exchange(
+    at: std::net::SocketAddr,
+    config: &Arc<rustls::ClientConfig>,
+    request: &[u8],
+) -> Vec<u8> {
+    let mut stream = shaken(at, config);
     let _ = stream.write_all(request).and_then(|()| stream.flush());
+    answered(stream)
+}
+
+pub fn answered(mut stream: Talk) -> Vec<u8> {
     let mut answer = Vec::new();
     let read = std::io::Read::read_to_end(&mut stream, &mut answer);
     let late = |error: &std::io::Error| {
@@ -1193,12 +1241,7 @@ impl Up {
     ///
     /// `address` propagates `Stopped` if `read_line` fails before `address` finds a start line.
     pub fn address(&mut self) -> Result<std::net::SocketAddr, Stopped> {
-        loop {
-            let line = self.0.read_line(OUT, "")?;
-            if let Some(address) = started(&line) {
-                return Ok(address);
-            }
-        }
+        self.0.address()
     }
 
     pub fn running(&mut self) -> bool {

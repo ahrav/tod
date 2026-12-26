@@ -36,21 +36,9 @@ use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, PassKind};
 use tod_listener_https::{Handler, Serving};
 
-use support::{Case, LINE, START, StoreClock};
+use support::{Case, LINE, PRINCIPAL, START, StoreClock, declared, post};
 
 const CHILD: &str = "child";
-const PRINCIPAL: &str = "case-front-caller";
-
-fn post(path: &str, body: &[u8]) -> Vec<u8> {
-    declared(path, body, body.len())
-}
-
-fn declared(path: &str, body: &[u8], length: usize) -> Vec<u8> {
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\nContent-Length: {length}\r\n\r\n"
-    );
-    [head.as_bytes(), body].concat()
-}
 
 fn get(path: &str) -> Vec<u8> {
     format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\n\r\n")
@@ -1151,7 +1139,7 @@ fn task_id() -> String {
 mod ep_7_operator_closed_route {
     use super::*;
 
-    const OTHER_WORDS: [&str; 1] = ["load"];
+    const OTHER_WORDS: [&str; 4] = ["load", "drill", "drill-holder", "serve"];
 
     #[test]
     fn the_four_forms_read_200_and_every_other_form_reads_400_with_no_store_call() {
@@ -1161,7 +1149,7 @@ mod ep_7_operator_closed_route {
         let id = task_id();
         let mut bodies: Vec<Vec<u8>> = OTHER_WORDS
             .iter()
-            .chain(&["serve", "drill", "stat", "Status", ""])
+            .chain(&["stat", "Status", ""])
             .map(|word| format!(r#"{{"v":1,"command":"{word}"}}"#).into_bytes())
             .collect();
         for word in ["status", "pause", "resume"] {

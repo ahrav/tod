@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::OpenFlags;
 use tod::serve::health::{Reason, Status};
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
+use tod::serve::run::{Faults, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
 use tod_blob_fs::FsBlobStore;
@@ -122,7 +122,7 @@ fn first_host(
         wait(period)
     });
     let (wait, stops) = support::guarded(wait, stops);
-    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+    let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
     let line = reads.line();
     println!("{line}");
     println!(
@@ -860,4 +860,97 @@ fn a_full_disk_leg_with_no_mount_program_fails_unless_the_variable_lists_its_key
         assert_eq!(lines, 1, "{keys:?}: one passed-over line: {err}");
     }
     case.finish();
+}
+
+mod the_put_of_a_connection_s_manifest {
+    use super::*;
+
+    use tod::connections::{INTAKE, TRACKER};
+    use tod_core::ports::{blob_store::BlobStore, clock::InMemoryClock, entropy::InMemoryEntropy};
+    use tod_core::records::{Connection, Timestamp};
+
+    /// `limited(PAGE - 1)` sets a limit of `PAGE` bytes. It leaves room for an index file of `INDEX_FILE_LEN` bytes
+    /// and falls 56 bytes short of a one-frame log.
+    const PAGE: u64 = 65_536;
+
+    #[test]
+    fn child() {
+        if let Some((_, words)) = support::role() {
+            let dir = std::env::current_dir().expect("the child's working directory");
+            std::process::exit(i32::from(start(words, &dir)));
+        }
+    }
+
+    fn start(words: Vec<std::ffi::OsString>, root: &Path) -> u8 {
+        let (clock, wait) = (StoreClock::at(START), support::done_at_first_wait());
+        let host = support::host(&clock, wait, support::no_stops());
+        support::entry(words, root, host)
+    }
+
+    fn registered(layout: &Layout) {
+        let clock = StoreClock::at(START).host();
+        let ids = InMemoryClock::new(Timestamp::from_millis(START));
+        let ids = (&ids as _, &InMemoryEntropy::new(223) as _);
+        let (none, stops) = (BTreeSet::new(), support::no_stops());
+        let opened = tod::serve::setup::set_up(layout, &clock, &none, ids, &stops, support::fns());
+        let scope = support::registered(&*opened.expect("the set-up builds").records);
+        let file = format!("{}.db", support::hex(&scope.to_bytes()));
+        repaged(&layout.data().join(tod::stores::BLOBS).join(file));
+    }
+
+    fn repaged(file: &Path) {
+        let plain = rusqlite::Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE);
+        let plain = plain.expect("the closed compartment opens");
+        let pages = format!("PRAGMA journal_mode = DELETE; PRAGMA page_size = {PAGE}; VACUUM;");
+        plain.execute_batch(&pages).expect("the pages change");
+        let mode = plain.query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0));
+        let page = plain.query_one("PRAGMA page_size", [], |row| row.get(0));
+        assert_eq!((mode, page), (Ok("wal".to_owned()), Ok(PAGE.cast_signed())));
+        plain.close().expect("the compartment closes");
+    }
+
+    fn stored(layout: &Layout) -> Vec<Connection> {
+        let records = support::open_records(layout, &StoreClock::at(START));
+        let rows = support::rows(&records, RecordKind::Connection).into_iter();
+        rows.map(|row| match row {
+            Record::Connection(connection) => connection,
+            other => panic!("{other:?} under a connection's key"),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_failed_put_ends_the_start_and_the_next_start_on_the_same_root_stores_both_connections() {
+        let case = Case::new("serve-limit-manifest");
+        let layout = case.layout();
+        registered(&layout);
+        assert_eq!(stored(&layout), [], "the set-up stores no connection");
+        let child = "the_put_of_a_connection_s_manifest::child";
+        let command = support::rerun(child, "start", case.root(), &LINE);
+        let ran = support::ran(shelled(&[], &limited(PAGE - 1), &command), "start");
+        assert_eq!(ran.status.code(), Some(1), "{}", text(&ran));
+        assert_eq!(support::status(&layout), support::unhealthy("connections"));
+        let line = format!(
+            "tod serve: connections: {}: the blob store's put of a manifest returned an error: \
+             outcome unknown: commit the payload failed: I/O error, code 778\n",
+            layout.data().display()
+        );
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+        assert_eq!(stored(&layout), [], "no record behind the failed put");
+        assert_eq!(start(support::line(), case.root()), 0, "the next start");
+        assert_eq!(support::status(&layout), support::healthy());
+        let blobs = FsBlobStore::open(&layout.data().join(tod::stores::BLOBS));
+        let blobs = blobs.expect("the blob store opens");
+        let read = stored(&layout).into_iter().map(|row| {
+            let manifest = blobs.get(row.compartment, &row.manifest).expect("a read");
+            (row.id.as_str().to_owned(), manifest)
+        });
+        let listed = [INTAKE, TRACKER].map(|listed| {
+            let manifest = listed.manifest.as_bytes().to_vec();
+            (listed.id.to_owned(), Some(manifest))
+        });
+        assert_eq!(read.collect::<Vec<_>>(), listed);
+        drop(blobs);
+        case.finish();
+    }
 }

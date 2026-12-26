@@ -66,6 +66,16 @@ fn main() -> ExitCode {
                 Err(drill::kill::Held::Failed) => Exit::Failed,
             }
         }
+        Ok(Line::Serve(words)) => {
+            drop((out, err));
+            let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let values = [
+                std::env::var_os("TOD_TLS_KEY"),
+                std::env::var_os("TOD_TLS_CERT"),
+                std::env::var_os("TOD_FRONT_CERT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values));
+        }
         Ok(Line::Version) => {
             let line = format!(
                 "version build={} form_level={} records_layout={} spool_layout={}",

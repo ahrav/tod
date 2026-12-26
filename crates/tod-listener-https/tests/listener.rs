@@ -202,6 +202,9 @@ struct Script {
     after_step: Duration,
     failed: Vec<usize>,
     late_out: Vec<u8>,
+    interrupted: Option<(bool, usize, Duration)>,
+    interrupted_reads: Option<(bool, usize, Duration)>,
+    broken: Option<(bool, usize, Duration)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,6 +248,9 @@ impl Duplex {
             after_step: Duration::ZERO,
             failed: Vec::new(),
             late_out: Vec::new(),
+            interrupted: None,
+            interrupted_reads: None,
+            broken: None,
         })))
     }
 
@@ -268,6 +274,19 @@ impl Read for Duplex {
         let mut guard = self.0.borrow_mut();
         let script = &mut *guard;
         script.calls.push('R');
+        let shaking = script.client.is_handshaking();
+        let refill = script.at == script.out.len() && !script.client.wants_write();
+        if let Some((of_the_body, left @ 1.., takes)) = script.interrupted_reads
+            && if of_the_body {
+                !shaking && refill
+            } else {
+                shaking
+            }
+        {
+            script.interrupted_reads = Some((of_the_body, left - 1, takes));
+            script.elapsed += takes;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if !script.client.is_handshaking() {
             script.elapsed += script.after_step;
         }
@@ -315,6 +334,20 @@ impl Duplex {
         let mut guard = self.0.borrow_mut();
         let script = &mut *guard;
         let answering = !script.client.is_handshaking();
+        if let Some((of_the_answer, left @ 1.., takes)) = script.interrupted
+            && of_the_answer == answering
+        {
+            script.interrupted = Some((answering, left - 1, takes));
+            script.elapsed += takes;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some((of_the_answer, left @ 1.., takes)) = script.broken
+            && of_the_answer == answering
+        {
+            script.broken = Some((answering, left - 1, takes));
+            script.elapsed += takes;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         if script.zero == Zero::Always || (script.zero == Zero::Answer && answering) {
             script.zeros += 1;
             assert!(
@@ -2373,6 +2406,113 @@ fn a_write_that_takes_no_byte_ends_the_connection_on_a_still_clock() {
             assert!(script.received.is_empty(), "{version:?} {closed:?}");
             assert!(!unframed(&script.wire), "{version:?} {closed:?}");
             assert_eq!(script.elapsed, Duration::ZERO, "{version:?} {closed:?}");
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_write_goes_on_until_its_deadline() {
+    let keys = keys();
+    let second = Duration::from_secs(1);
+    for version in VERSIONS {
+        for (answering, deadline) in [(false, HEAD), (true, ANSWER)] {
+            for (count, outcome, received) in [
+                (3, Outcome::Refused, REFUSAL),
+                (100, Outcome::Closed(Closed::Deadline), &b""[..]),
+            ] {
+                let row = format!("{version:?} {answering} {count}");
+                let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+                let duplex = Duplex::new(&client(&keys, version), head, usize::MAX, Duration::ZERO);
+                duplex.script().interrupted = Some((answering, count, second));
+                assert_eq!(duplex.served(&listener(&keys)), outcome, "{row}");
+                let script = duplex.script();
+                assert_eq!(script.received, received, "{row}");
+                let ended = if received.is_empty() {
+                    deadline
+                } else {
+                    3 * second
+                };
+                assert_eq!(script.elapsed, ended, "{row}: the clock at the end");
+                assert!(!unframed(&script.wire), "{row}");
+                let limited = script.calls.matches("LW").count();
+                assert_eq!(
+                    limited,
+                    script.calls.matches('W').count(),
+                    "{row}: {}",
+                    script.calls
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_broken_write_is_not_asked_again() {
+    let keys = keys();
+    let second = Duration::from_secs(1);
+    for version in VERSIONS {
+        for (answering, outcome) in [
+            (false, Outcome::Closed(Closed::Handshake)),
+            (true, Outcome::Closed(Closed::Stream)),
+        ] {
+            let row = format!("{version:?} {answering}");
+            let head = b"GET /v1/health HTTP/1.1\r\n\r\n";
+            let duplex = Duplex::new(&client(&keys, version), head, usize::MAX, Duration::ZERO);
+            duplex.script().broken = Some((answering, 3, second));
+            assert_eq!(duplex.served(&listener(&keys)), outcome, "{row}");
+            let script = duplex.script();
+            assert_eq!(
+                script.broken,
+                Some((answering, 2, second)),
+                "{row}: one write fails"
+            );
+            assert_eq!(script.received, b"", "{row}");
+            assert_eq!(script.elapsed, second, "{row}: the clock at the end");
+            assert!(!unframed(&script.wire), "{row}");
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_read_goes_on_until_its_deadline() {
+    let keys = keys();
+    let front = front("case front");
+    let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
+    let head = request("POST", "/v1/intake", &lines, b"abc");
+    let second = Duration::from_secs(1);
+    for version in VERSIONS {
+        for (of_the_body, deadline) in [(false, HEAD), (true, BODY)] {
+            for (count, outcome) in [
+                (3, Outcome::Answered(Code::Ok)),
+                (100, Outcome::Closed(Closed::Deadline)),
+            ] {
+                let row = format!("{version:?} {of_the_body} {count}");
+                let config = presenting(&keys, version, &front);
+                let duplex = Duplex::new(&config, &head, usize::MAX, Duration::ZERO);
+                duplex.script().on_late = b"defghij".to_vec();
+                duplex.script().interrupted_reads = Some((of_the_body, count, second));
+                let (listener, _) = wired(&keys, &front.pem);
+                let (handler, log) = recording();
+                assert_eq!(duplex.handled(&listener, &handler), outcome, "{row}");
+                let bodies: Vec<_> = seen(&log).into_iter().map(|seen| seen.body).collect();
+                let script = duplex.script();
+                if outcome == Outcome::Answered(Code::Ok) {
+                    assert_eq!(bodies, [b"abcdefghij"], "{row}");
+                    assert_eq!(script.received, answered(), "{row}");
+                    assert_eq!(script.elapsed, 3 * second, "{row}");
+                } else {
+                    let read: &[&[u8]] = if of_the_body { &[b"abc"] } else { &[] };
+                    assert_eq!(bodies, read, "{row}");
+                    assert!(script.received.is_empty(), "{row}: no HTTP byte");
+                    assert_eq!(script.elapsed, deadline, "{row}");
+                }
+                assert_eq!(
+                    script.calls.matches("LR").count(),
+                    script.calls.matches('R').count(),
+                    "{row}: {}",
+                    script.calls
+                );
+            }
         }
     }
 }

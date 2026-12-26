@@ -449,8 +449,13 @@ impl<T: Transport> Read for Timed<'_, T> {
 
 impl<T: Transport> Write for Timed<'_, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.limit()?;
-        let written = self.transport.write(buf)?;
+        let written = loop {
+            self.limit()?;
+            match self.transport.write(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                ended => break ended?,
+            }
+        };
         if written == 0 && !buf.is_empty() {
             return Err(io::ErrorKind::WriteZero.into());
         }

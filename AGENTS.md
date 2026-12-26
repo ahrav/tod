@@ -16,10 +16,12 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo fmt --all --check`
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo nextest run --workspace`, which passes on Linux where Cargo's target directory stands on XFS, `/dev/shm`
-  stands on another file system, the process's mask holds no bit of 0700, the process holds no file size limit and
+  stands on another file system, the process's mask holds no bit of 0700, the process holds no file size limit, its
+  hard limit of core files is above 1 byte, `/proc` is mounted without `hidepid` and
   `/proc/sys/fs/leases-enable` reads 1: the cases of `tod load concurrent` run the service's set-up on the host's own
   reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory, one case runs it under `/dev/shm` to read the
-  refusal of a directory off XFS, and the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`
+  refusal of a directory off XFS, two cases read the core limit that a start lowers, one case reads the state of a child
+  that is not dumpable, and the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`
 
   The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or

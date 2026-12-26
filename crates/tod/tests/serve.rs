@@ -870,11 +870,14 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 4] = [
+    const READS: [(&str, &str); 7] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_REGION\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -931,7 +934,8 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(
-            counts, [1; 4],
+            counts,
+            [1; READS.len()],
             "each read of the list stands once in its file"
         );
         let read = READS[0].1;
@@ -1009,7 +1013,11 @@ mod sv_02_args_refused_line {
             "src/main.rs",
         ];
         assert_eq!(files, expected.map(at), "{reads:?}");
-        assert_eq!(counts, [2, 0, 0, 0], "a second read in its file counts");
+        assert_eq!(
+            counts,
+            [2, 0, 0, 0, 0, 0, 0],
+            "a second read in its file counts"
+        );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -1908,6 +1916,7 @@ mod sv_16_the_peer_asks_twice {
             store_clock: _,
             wait: _,
             wake: _,
+            stop_asked: _,
             stops: _,
             fns: _,
             read_deadline,
@@ -1965,6 +1974,7 @@ mod sv_16_the_peer_asks_twice {
             RecordKind::Scope | RecordKind::SourceCursor => 1,
             RecordKind::Event | RecordKind::Task => 3,
             RecordKind::TraceEntry => 6,
+            RecordKind::Connection => 2,
             _ => 0,
         });
         assert_eq!(
@@ -2743,7 +2753,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use rusqlite::Connection;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, Stepper};
+    use tod::serve::run::{Faults, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -2956,7 +2966,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -3059,7 +3069,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, support::no_stops());
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!((status, waits.load(Ordering::SeqCst)), (1, 7));
         let data = layout.data().to_path_buf();
         let named = || faults.named(&data).map(|refusal| refusal.to_string());
@@ -3137,7 +3147,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let counts: Vec<serde_json::Value> = seen.iter().map(|(count, _)| count.clone()).collect();
@@ -3234,7 +3244,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
@@ -3481,7 +3491,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         });
         let wait = Box::new(|_| Woke::Done);
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         let last = producer.last(&source).expect("last");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
@@ -3747,14 +3757,14 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
-        let sql = "DELETE FROM blob WHERE length(data) > 0";
+        let sql = "DELETE FROM blob WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-absent", sql);
         assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
     }
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
-        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE length(data) > 0";
+        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
         assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
     }
@@ -4619,7 +4629,7 @@ mod sv_16_each_run_of_the_entry_asks_twice {
 mod sv_21_a_quiet_pass_and_a_late_pause {
     use super::*;
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, IDLE, Stepper};
+    use tod::serve::run::{Faults, IDLE, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::FailedCall;
@@ -4662,7 +4672,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
         assert_eq!(
-            run::run(stepper, &faults, wait, &stops, &mut health, &board),
+            support::looped(stepper, &faults, wait, &stops, &mut health, &board),
             0
         );
         let seen = log.seen();
@@ -5357,7 +5367,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(start(&case), 0);
         let file = compartment_file(&case, &clock);
         let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
-        let removed = connection.execute("DELETE FROM blob", []);
+        let removed = connection.execute("DELETE FROM blob WHERE length(data) = 0", []);
         assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
         drop(connection);
         refused(&case);
@@ -6167,7 +6177,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let case = built("serve-registration-blob");
         let file = compartment_file(&case, &clock);
         let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
-        let removed = connection.execute("DELETE FROM blob", []);
+        let removed = connection.execute("DELETE FROM blob WHERE length(data) = 0", []);
         assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
         drop(connection);
         let found = "the blob of no bytes does not read back: absent";
