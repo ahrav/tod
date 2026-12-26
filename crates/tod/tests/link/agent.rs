@@ -52,12 +52,13 @@ fn inventory_observes_fd_nine_before_protocol_redirection() {
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
-    fn ptrace(request: i32, ...) -> isize;
+    fn ptrace(request: i32, ...) -> std::ffi::c_long;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Act {
     Post { body: String, answer: String },
+    PostBytes { body: String, answer: Vec<u8> },
     Ask(usize),
     Withhold,
     Cut,
@@ -174,7 +175,8 @@ pub fn play() {
     let mut helpers = Vec::new();
     for act in acts {
         match act {
-            Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
+            Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
+            Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
             Act::Withhold => {
                 let mut stream = connected();
@@ -323,15 +325,16 @@ fn asked_of(body: &str) -> TcpStream {
     stream
 }
 
-/// `answered` returns the answer's body as `escape_ascii` writes it.
-fn answered(mut stream: TcpStream) -> String {
+fn answered(mut stream: TcpStream) -> Vec<u8> {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).expect("the answer");
-    let answer = answer.escape_ascii().to_string();
-    let head = answer.split_once(r"\r\n\r\n");
-    let (head, body) = head.expect("an answer's head");
-    assert!(head.starts_with(r"HTTP/1.1 200 OK\r\n"), "{head}");
-    body.to_owned()
+    let end = answer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("an answer's head");
+    let head = std::str::from_utf8(&answer[..end + 2]).expect("HTTP headers");
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    answer.split_off(end + 4)
 }
 
 /// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.

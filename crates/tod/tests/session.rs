@@ -1,5 +1,12 @@
 #![cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 
+#[path = "../../tod-runner-child/tests/support/silence.rs"]
+#[allow(
+    dead_code,
+    reason = "these cases use the bounded child and its pipe readers"
+)]
+mod silence;
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
@@ -92,6 +99,7 @@ fn assert_private(dir: &Path) {
 }
 
 const LAUNCHED: &str = "launched-under-022";
+const CHILD_PACES: u32 = 5_000;
 
 #[test]
 fn a_launch_makes_two_private_directories_and_returns_the_peers_words_alone() {
@@ -101,12 +109,12 @@ fn a_launch_makes_two_private_directories_and_returns_the_peers_words_alone() {
         return;
     }
     let case = "a_launch_makes_two_private_directories_and_returns_the_peers_words_alone";
-    let child = std::process::Command::new("/bin/sh")
+    let mut command = std::process::Command::new("/bin/sh");
+    command
         .args(["-c", "umask 022 && exec \"$0\" \"$@\""])
         .arg(std::env::current_exe().expect("the test binary"))
-        .args(["--exact", case, "--nocapture", LAUNCHED])
-        .output()
-        .expect("the child runs");
+        .args(["--exact", case, "--nocapture", LAUNCHED]);
+    let child = silence::bounded(&mut command, CHILD_PACES).expect("the launch case ends in time");
     let out = String::from_utf8_lossy(&child.stdout);
     let err = String::from_utf8_lossy(&child.stderr);
     assert!(child.status.success(), "{out} {err}");
@@ -230,6 +238,7 @@ fn a_refused_launch_changes_nothing() {
         (b"p", program(&["agent"]), Unlaunched::Words),
         (b"p", pair(""), Unlaunched::Words),
         (b"p", pair("A=B"), Unlaunched::Words),
+        (b"p", pair("TOD_SESSION_TEST_NO_UNIT"), Unlaunched::Words),
     ];
     for (draw, (prompt, settings, refusal)) in (1..).zip(rows) {
         roots.settings = settings;
@@ -281,16 +290,15 @@ fn no_source_file_names_the_module_of_the_launch_by_a_path() {
 ))]
 #[test]
 fn a_build_with_no_runner_refuses_the_word_peer_by_its_fixed_line() {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     for value in [None, Some("1")] {
-        let ran = Command::new(env!("CARGO_BIN_EXE_tod"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command
             .args(["peer", "s", "w", "--", "/bin/p"])
             .env_clear()
-            .envs(value.map(|value| ("TOD_SESSION_TEST_NO_UNIT", value)))
-            .stdin(Stdio::null())
-            .output()
-            .expect("the built binary runs");
+            .envs(value.map(|value| ("TOD_SESSION_TEST_NO_UNIT", value)));
+        let ran = silence::bounded(&mut command, CHILD_PACES).expect("the built peer ends in time");
         let line = String::from_utf8(ran.stderr).expect("a text");
         assert_eq!(line, "tod peer: this build holds no child-process runner\n");
         assert_eq!(ran.stdout, b"", "{value:?}");

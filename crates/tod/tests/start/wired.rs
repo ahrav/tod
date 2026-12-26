@@ -26,7 +26,7 @@ const SEED: u64 = 0;
 const MOST: u32 = 64;
 const BODIES: [&str; 3] = ["one", "and two", "and then three"];
 
-fn launch(sessions: &Sessions, task: TaskId) -> Launch {
+fn launch(sessions: &mut Sessions, task: TaskId) -> Launch {
     let words = sessions.words(task).into_iter();
     let launch = Launch::new(env!("CARGO_BIN_EXE_tod")).env(VARIABLE, "1");
     words.fold(launch, Launch::arg)
@@ -44,7 +44,7 @@ struct Case {
 }
 
 impl Case {
-    fn new(name: &str, first: impl FnOnce(&Sessions, TaskId) -> Launch) -> Self {
+    fn new(name: &str, first: impl FnOnce(&mut Sessions, TaskId) -> Launch) -> Self {
         let mut world = World::new(SEED, &[LABEL.to_owned()]);
         let (model, rules) = (&world.policy.model, &world.policy.instructions);
         world.provider = Some(ProviderPolicy::new(model.clone(), rules.clone(), MOST));
@@ -60,16 +60,16 @@ impl Case {
             let answer = stand_in.forward(id.expect("an id"), &request);
             let answer = answer.expect("an answer");
             costs += answer.cost.billionths();
-            acts.push(Act::Post {
+            acts.push(Act::PostBytes {
                 body: body.to_owned(),
-                answer: answer.output.escape_ascii().to_string(),
+                answer: answer.output,
             });
         }
         acts.push(Act::Result(QUIET.to_owned()));
         acts.push(Act::End("end_turn".to_owned()));
-        let sessions = Sessions::new(name, &acts);
+        let mut sessions = Sessions::new(name, &acts);
         let task = world.tasks[0].1;
-        let wired = Wired::new(world, first(&sessions, task));
+        let wired = Wired::new(world, first(&mut sessions, task));
         Self {
             wired,
             sessions,
@@ -92,7 +92,7 @@ impl Case {
 
     fn finished_by_a_fresh_session(mut self, forwarded: &[&str]) {
         self.wired.world.expire(self.task);
-        let fresh = launch(&self.sessions, self.task);
+        let fresh = launch(&mut self.sessions, self.task);
         self.wired.runner.set_launch(fresh);
         assert_eq!(self.run_to_its_end(), (EndCause::Finished, 4));
         self.assert_records(2, forwarded);
@@ -205,7 +205,10 @@ pub fn part(_: &str, _: u64) -> Part {
 #[test]
 fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
     let held = tod::descriptors::inherited().expect("the descriptor table");
-    let mut case = Case::new("wired-done", launch);
+    let mut case = Case::new("wired-done", |sessions, task| {
+        sessions.settings.program[2].insert_str(0, "/bin/ls -l /proc/$$/fd >table; ");
+        launch(sessions, task)
+    });
     assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
     case.assert_records(1, &BODIES);
     let world = &case.wired.world;
@@ -225,7 +228,9 @@ fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
     let spend = case.spend();
     assert_eq!(spend.settled, Cost::from_billionths(case.costs));
     assert_eq!(spend.holds, [], "no hold stands");
-    let report = agent::read_report(&place(&case.sessions, case.task));
+    let working = place(&case.sessions, case.task);
+    assert_shell_table(&working, &held);
+    let report = agent::read_report(&working);
     agent::judge_descriptors(&report, &held, Path::new(NO_FIFO));
     case.finish();
 }
@@ -254,26 +259,14 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
 
 #[test]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
-    let role = |_: &Sessions, _| peer::launch(PART, "killed-ahead-of-its-step", SEED, GRACE);
+    let role = |_: &mut Sessions, _| peer::launch(PART, "killed-ahead-of-its-step", SEED, GRACE);
     let mut case = Case::new("wired-step", role);
     assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 4));
     case.finished_by_a_fresh_session(&[BODIES, BODIES].concat());
 }
 
-#[test]
-fn the_programs_shell_starts_with_three_streams_and_no_descriptor_of_the_session_beside_them() {
-    let held = tod::descriptors::inherited().expect("the descriptor table");
-    let listed = |sessions: &Sessions, task: TaskId| {
-        let mut settings = sessions.settings.clone();
-        let line = format!("/bin/ls -l /proc/$$/fd >table; {}", settings.program[2]);
-        settings.program[2] = line;
-        let words = tod::session::launch(&settings, task, b"p").expect("a launch");
-        let launch = Launch::new(env!("CARGO_BIN_EXE_tod")).env(VARIABLE, "1");
-        words.into_iter().fold(launch, Launch::arg)
-    };
-    let mut case = Case::new("wired-table", listed);
-    assert_eq!(case.run_to_its_end(), (EndCause::Finished, 4));
-    let table = place(&case.sessions, case.task).join("table");
+fn assert_shell_table(working: &Path, held: &[u32]) {
+    let table = working.join("table");
     let table = std::fs::read_to_string(table).expect("the shell's descriptor table");
     let mut streams = Vec::new();
     for (entry, target) in table.lines().filter_map(|line| line.split_once(" -> ")) {
@@ -291,5 +284,4 @@ fn the_programs_shell_starts_with_three_streams_and_no_descriptor_of_the_session
     streams.sort_unstable();
     streams.truncate(3);
     assert_eq!(streams, [0, 1, 2], "{table}");
-    case.finish();
 }

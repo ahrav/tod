@@ -253,7 +253,7 @@ fn hosted(rest: &[Entry]) -> Vec<Entry> {
 fn a_session_of_three_calls_ends_the_link_and_then_commits_one_finishing_step() {
     let replies = [
         context(),
-        model(b"answer 1"),
+        model(b"Answer 1"),
         model(b"answer 22"),
         model(b"answer 333"),
         RunReply::Stepped,
@@ -261,7 +261,7 @@ fn a_session_of_three_calls_ends_the_link_and_then_commits_one_finishing_step() 
     let frames = [call(b"1"), call(b"22"), call(b"333"), end(TurnEnd::EndTurn)];
     let expected = hosted(&[
         asked(b"1"),
-        answered(b"answer 1"),
+        answered(b"Answer 1"),
         asked(b"22"),
         answered(b"answer 22"),
         asked(b"333"),
@@ -791,7 +791,15 @@ fn the_link_of_a_session_holds_the_test_variable_alone_and_the_null_device_as_it
 fn the_built_peer_exits_0_behind_stepped_and_failed_where_its_input_ends_in_place_of_that_reply() {
     for (reply, status) in [(None, 1), (Some(RunReply::Stepped), 0)] {
         guarded("the built peer", move || {
-            let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+            let text = "first line\nsecond line: \\é";
+            let acts = [
+                Act::Post {
+                    body: "body".into(),
+                    answer: text.into(),
+                },
+                Act::Result(QUIET.into()),
+                Act::End("end_turn".into()),
+            ];
             let sessions = Sessions::new("peer-step", &acts);
             let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
                 .args(sessions.words(task()))
@@ -810,6 +818,10 @@ fn the_built_peer_exits_0_behind_stepped_and_failed_where_its_input_ends_in_plac
             input
                 .write_all(&context)
                 .expect("the peer reads its context");
+            let call = Ok(Some(RunRequest::ProviderCall(b"body".to_vec())));
+            assert_eq!(wire::read_request(&mut output), call);
+            let answer = wire::reply_frame(&model(text.as_bytes())).expect("the text encodes");
+            input.write_all(&answer).expect("the peer reads the answer");
             let step = Step::new(events(), vec![], vec![], StepEnd::Finish);
             let step = Ok(Some(RunRequest::CommitStep(step)));
             assert_eq!(wire::read_request(&mut output), step, "{status}");

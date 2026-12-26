@@ -59,8 +59,12 @@ pub fn launch(
     let name = task.to_string();
     let (session, place) = (settings.sessions.join(&name), settings.working.join(&name));
     let mut words: Vec<OsString> = vec!["peer".into(), (&session).into(), (&place).into()];
-    let pairs = settings.pairs.iter();
-    words.extend(pairs.map(|(name, value)| format!("{name}={value}").into()));
+    for (name, value) in &settings.pairs {
+        if name == "TOD_SESSION_TEST_NO_UNIT" {
+            return Err(Unlaunched::Words);
+        }
+        words.push(format!("{name}={value}").into());
+    }
     words.push("--".into());
     words.extend(settings.program.iter().map(OsString::from));
     if cli::link(&words[1..]).is_none_or(|read| read.pairs != settings.pairs) {

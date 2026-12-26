@@ -34,8 +34,9 @@ The 32 digits are the task id as its `Display` writes it. `PROMPT_MAX` is 65,536
 A failed removal, create or write is the launch's error, with nothing started. The mode is the create's, so a process
 mask that holds a bit of 0700 makes a narrower directory.
 
-**No pair of an environment is returned.** The answer is a list of words, so a caller that wants the test variable on
-the peer names it itself, and only a case does.
+**The test variable belongs to the caller.** A caller that needs `TOD_SESSION_TEST_NO_UNIT` on the peer sets it in
+the peer's environment. The launch refuses that name in `settings.pairs` with `Unlaunched::Words` before it removes
+either directory, since the link gives those pairs to the program.
 
 **One directory for one task.** A second session of a task reads no file of a first whose processes ended, so a fresh
 session finishes the task from the record alone. A program of a dead session that still runs can write into the remade

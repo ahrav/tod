@@ -347,7 +347,13 @@ mod tests {
 
         let good = ["s", "w", "A=1", "--", "/bin/p", "C=2", "--", "x"];
         let words = |words: &[&str]| args(&[&["peer"], words].concat());
-        assert_eq!(line(words(&good)), Ok(Line::Peer(args(&good))));
+        let Ok(Line::Peer(forwarded)) = line(words(&good)) else {
+            panic!("expected the peer's words");
+        };
+        assert_eq!(forwarded, args(&good));
+        let parsed = super::link(&forwarded).expect("the link accepts the forwarded words");
+        assert_eq!(parsed.pairs, [("A".into(), "1".into())]);
+        assert_eq!(parsed.words, ["C=2", "--", "x"]);
         for refused in [
             &["s", "w", "A=1", "/bin/p"][..],
             &["s", "w", "A=1", "--"],
