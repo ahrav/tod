@@ -9,7 +9,9 @@ cuts that partial line.
   the last byte is no line end, it cuts the file back to the end of its last complete line and syncs the data. It holds
   the lock across the read, the cut and the sync. An empty file and a file of complete lines keep every byte, and a file
   of one partial line becomes empty. It reads back from the end in pieces of 4,096 bytes, so a sound file costs one read
-  whatever its length. Its failures are the errors of `open` and the new variant `OpenError::Unrepaired`.
+  whatever its length. Its failures are the errors of `open` and the new variant `OpenError::Unrepaired`, whose cause
+  names the step that failed: the lock call, the read of the length or of the last line, the cut, the sync behind the cut
+  or the release of the lock. A failed sync or release can stand behind a cut that was made.
 - **The one call.** The set-up that a start runs calls it, behind the admission of the sink and ahead of
   `FileDestination::open`, on the path of the admitted descriptor. A sink that the set-up refuses keeps its bytes. A
   repair that fails ends the start `unhealthy` with the reason `sink`.
@@ -44,11 +46,14 @@ empty sink.
   memory pressure, a reboot or a power cut can.
 - **The repair compares no stored receipt with the sink and reports no cut.** A sink that something outside Tod cut
   inside a confirmed line loses the rest of that line at the next start. The contract leaves that state out.
-- **What no case observes.** The unit case hands `repair_synced`, the body of `repair`, a sync of its own and shows one
-  call, at the cut length and under the lock. These are checked by reading the code: that `repair` syncs the file's data, that the length is read
-  behind the lock, a lock that fails for another reason than a holder, a failed read or cut, a failed release, that the
-  set-up hands the repair the descriptor's path and not the sink's name, and that the repair stands ahead of the
-  adapter's `open`.
+- **What no case observes.** The unit case hands `repair_synced`, the body of `repair`, a sync of its own. It shows one
+  call, at the cut length and under the lock, the failed sync as the named answer, and a second repair of the same file
+  that syncs nothing. The kill case writes the second line's key alone under the sink's exclusive lock and is killed as
+  that lock's holder. That is a short write on a running kernel: it interrupts no write call of the adapter and shows
+  nothing for a power cut. These are checked by reading the code: that `repair` syncs the file's data, that the length is
+  read behind the lock, a lock that fails for another reason than a holder, a killed holder's lock that outlives its
+  exit, a failed read or cut, a failed release, a kill inside the repair, that the set-up hands the repair the
+  descriptor's path and not the sink's name, and that the repair stands ahead of the adapter's `open`.
 
 ## The sentence this narrows
 

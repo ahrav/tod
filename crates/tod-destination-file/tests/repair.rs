@@ -1,39 +1,19 @@
 use std::error::Error;
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use fixture::{Scratch, operation};
 use tod_core::ports::destination::Destination;
-use tod_core::records::{
-    CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
-    ScopeId, Serves, TaskId, Timestamp,
-};
+use tod_core::records::Receipt;
 use tod_destination_file::FileDestination;
 
 mod common;
-
-fn operation(kind: &str, payload: &[u8]) -> Operation {
-    let at = Timestamp::from_millis(0);
-    let scope = ScopeId::mint(at, 1).expect("an id");
-    let compartment = CompartmentId::of(scope);
-    let task = TaskId::mint(at, 2).expect("an id");
-    let kind = EffectKind::new(kind).expect("a label");
-    let to = DestinationId::new("file").expect("a destination");
-    let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
-    let hash = ContentHash::of(payload);
-    Operation::new(id, task, hash, to, scope, compartment, at)
-}
-
-struct Scratch {
-    dir: PathBuf,
-    file: PathBuf,
-}
+#[path = "common/fixture.rs"]
+mod fixture;
 
 impl Scratch {
     fn new(case: &str) -> Self {
-        let dir = common::scratch_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), case);
-        let file = dir.join("destination.jsonl");
-        File::create_new(&file).expect("a new file");
-        Self { dir, file }
+        Self::under(Path::new(env!("CARGO_TARGET_TMPDIR")), case)
     }
 
     fn read(&self) -> Vec<u8> {
@@ -51,21 +31,21 @@ impl Scratch {
         FileDestination::repair(&self.file).expect("a repair");
         self.read()
     }
-
-    fn finish(self) {
-        fs::remove_file(&self.file).expect("the case's file goes");
-        fs::remove_dir(&self.dir).expect("the case's directory goes");
-    }
 }
 
 #[test]
 fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
     const PIECE: usize = 4096;
     let scratch = Scratch::new("repair-table");
-    for (kind, payload) in [("first", b"one"), ("second", b"two")] {
+    for (kind, payload) in [
+        ("long", &[b'p'; PIECE][..]),
+        ("first", b"one"),
+        ("second", b"two"),
+    ] {
         scratch.deliver(kind, payload);
     }
     let lines = scratch.read();
+    assert!(lines.len() > PIECE, "the last line end stands past a piece");
     let behind = |tail: &[u8]| [&lines[..], tail].concat();
     let (piece, pieces) = ([b'x'; PIECE], [b'x'; 2 * PIECE + 1]);
     let rows = [

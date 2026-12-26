@@ -37,18 +37,24 @@ not be read from a service. The handler finds both figures in the record store a
 
 ## What the read costs the service
 
-- **One read scans every trace entry of the store.** An entry's row holds a reference to its bytes, so no body is read.
-  An index of trace entries by task waits for a deployment whose reports read passes a stated time.
+- **One read scans every trace entry of the store.** An entry's row holds a reference to its payload, so no payload blob
+  is read. The scan decodes the stored record of every trace entry into one list under the handle's lock, and the handler
+  then adds up one sum a task. Both grow with the store's count of trace entries, whatever the count of report lines. An
+  index of trace entries by task waits for a deployment whose reports read passes a stated time. No time is stated yet:
+  the deployment's stress stage reads it (limit L13).
 - **The read uses the loop's record store handle.** A call of the loop waits for the scan, and a fault that the read
   meets on the handle ends the host as the loop's own fault does. Entry
   `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` says both of the operator's runner.
 - **Up to eight reads at a time contend with the loop for the handle,** one for each worker of the listener, and the
-  handle's lock keeps no order among them. While eight reads run, no other request is served.
+  handle's lock keeps no order among them. While eight reads run, no other request is served. The listener's 40 s for an
+  answer run from the accept and bound its write alone. A scan that passes them keeps the handle to its end.
 - **The read wakes no loop.** The loop finds a fault behind its wait of at most 5,000 ms and then the handle's lock.
   Damage in an old trace entry is such a fault: a start does not read it, and each reports read over a sink with a line
   does.
-- **The facts are built ahead of the answer's reservation.** The 503 for an answer that cannot be reserved covers the
-  sink's bytes and the final body.
+- **An answer whose buffers cannot be reserved gives 503,** and the service goes on. That covers the sink's bytes, the
+  sums by task, the rendered facts and the final body. The list that the scan returns, a row's decode, the text of one
+  fact and the listener's copy of the answer are plain allocations, and one that the allocator refuses ends the process.
+  A case refuses the reservation of the facts. That of the sums is checked by reading the code.
 
 `v` stays 1. The same entry lets the service add a member under `v` 1, and a reader ignores a member it does not know.
 The health document gains no member.
@@ -71,7 +77,8 @@ Each quoted text keeps its bytes where it stands, in `219-the-four-endpoints-wha
 
 Each keeps what it asserts of `reports`. None stands under a judged prefix.
 
-- In `crates/tod/tests/endpoints.rs`: the helper `reports`, which asserts the answer's members, and the cases
+- In `crates/tod/tests/endpoints.rs`: the helper `reports`, which asserts the answer's members, the helper `report`,
+  which takes the same operation from the builder of the new cases, and the cases
   `the_list_holds_each_complete_line_verbatim_and_an_unreadable_sink_reads_503`,
   `ahead_of_the_settled_write_a_post_reads_503_and_behind_the_start_line_its_answer` and
   `a_marker_in_a_payload_a_refused_body_and_each_header_stands_in_no_answer_output_or_text_file`.

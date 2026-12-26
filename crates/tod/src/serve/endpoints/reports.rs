@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -37,10 +37,7 @@ fn private(found: &Metadata, uid: u32) -> bool {
 /// `answer` lists newline-terminated sink lines in file order and preserves the bytes preceding each newline.
 #[must_use]
 pub(crate) fn answer(sink: &Sink, store: &dyn RecordStore) -> Answer {
-    let body = sink_bytes(sink).and_then(|bytes| {
-        let facts = serde_json::to_vec(&facts(&bytes, store)?).ok()?;
-        listed(&bytes, &facts)
-    });
+    let body = sink_bytes(sink).and_then(|bytes| listed(&bytes, &facts(&bytes, store)?));
     let Some(body) = body else {
         return unavailable();
     };
@@ -57,23 +54,34 @@ struct Fact<'a> {
     cost_billionths: Option<u64>,
 }
 
+/// `ENTRY` bounds the byte length of a serialized `Fact` plus a comma: `key` contributes up to 64 digits; `at_ms`
+/// and `cost_billionths` contribute up to 20 decimal digits each.
+const ENTRY: usize = r#"{"key":"","at_ms":,"cost_billionths":},"#.len() + 64 + 20 + 20;
+
+const FRAME: [&[u8]; 3] = [br#"{"v":1,"reports":["#, br#"],"facts":"#, b"}"];
+
 fn complete(sink: &[u8]) -> impl Iterator<Item = &[u8]> {
     let lines = sink.split_inclusive(|byte| *byte == b'\n');
     lines.filter_map(|line| line.strip_suffix(b"\n"))
 }
 
-fn facts<'a>(sink: &'a [u8], store: &dyn RecordStore) -> Option<Vec<Fact<'a>>> {
-    if complete(sink).next().is_none() {
-        return Some(Vec::new());
-    }
-    let mut costs = BTreeMap::new();
-    for row in store.scan(RecordKind::TraceEntry).ok()? {
-        if let Record::TraceEntry(entry) = row.into_record() {
-            let sum = costs.entry(entry.task).or_insert(0_u64);
-            *sum = sum.saturating_add(entry.cost.billionths());
+fn facts(sink: &[u8], store: &dyn RecordStore) -> Option<Vec<u8>> {
+    let lines = complete(sink).count();
+    let mut list = Vec::new();
+    let most = lines.checked_mul(ENTRY)?.checked_add(b"[]".len())?;
+    list.try_reserve_exact(most).ok()?;
+    list.push(b'[');
+    let mut costs = HashMap::new();
+    if lines > 0 {
+        for row in store.scan(RecordKind::TraceEntry).ok()? {
+            if let Record::TraceEntry(entry) = row.into_record() {
+                costs.try_reserve(1).ok()?;
+                let sum = costs.entry(entry.task).or_insert(0_u64);
+                *sum = sum.saturating_add(entry.cost.billionths());
+            }
         }
     }
-    let fact = |line| {
+    for (at, line) in complete(sink).enumerate() {
         let mut fact = Fact::default();
         if let Some((key, id)) = key(line) {
             fact.key = Some(key);
@@ -83,9 +91,13 @@ fn facts<'a>(sink: &'a [u8], store: &dyn RecordStore) -> Option<Vec<Fact<'a>>> {
                 fact.cost_billionths = Some(costs.get(&row.task).copied().unwrap_or(0));
             }
         }
-        Some(fact)
-    };
-    complete(sink).map(fact).collect()
+        if at > 0 {
+            list.push(b',');
+        }
+        list.extend_from_slice(&serde_json::to_vec(&fact).ok()?);
+    }
+    list.push(b']');
+    Some(list)
 }
 
 fn key(line: &[u8]) -> Option<(&str, Key)> {
@@ -132,24 +144,27 @@ fn sink_bytes(sink: &Sink) -> Option<Vec<u8>> {
 #[must_use]
 pub(crate) fn listed(sink: &[u8], facts: &[u8]) -> Option<Vec<u8>> {
     let end = sink.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+    let [opens, between, closes] = FRAME;
+    let frame = opens.len() + between.len() + closes.len();
+    let length = end.checked_add(facts.len())?.checked_add(frame)?;
     let mut body = Vec::new();
-    body.try_reserve_exact(end + facts.len() + 29).ok()?;
-    body.extend_from_slice(br#"{"v":1,"reports":["#);
+    body.try_reserve_exact(length).ok()?;
+    body.extend_from_slice(opens);
     for (at, line) in complete(sink).enumerate() {
         if at > 0 {
             body.push(b',');
         }
         body.extend_from_slice(line);
     }
-    body.extend_from_slice(br#"],"facts":"#);
+    body.extend_from_slice(between);
     body.extend_from_slice(facts);
-    body.push(b'}');
+    body.extend_from_slice(closes);
     Some(body)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::listed;
+    use super::{ENTRY, Fact, listed};
 
     #[test]
     fn the_list_holds_the_complete_lines_alone() {
@@ -179,10 +194,18 @@ mod tests {
         let short = listed(&complete, facts).expect("a body");
         let torn = listed(&[&complete[..], &[b'x'; 4096][..]].concat(), facts).expect("a body");
         assert_eq!(short, torn, "the torn tail is left out");
-        assert_eq!(
-            torn.capacity(),
-            complete.len() - 1 + facts.len() + 29,
-            "no room for the tail"
-        );
+        assert_eq!(torn.capacity(), torn.len(), "no room for the tail");
+    }
+
+    #[test]
+    fn the_longest_fact_fills_its_share_of_the_reservation() {
+        let digits = "f".repeat(64);
+        let fact = Fact {
+            key: Some(&digits),
+            at_ms: Some(u64::MAX),
+            cost_billionths: Some(u64::MAX),
+        };
+        let text = serde_json::to_vec(&fact).expect("the text");
+        assert_eq!(text.len() + b",".len(), ENTRY);
     }
 }

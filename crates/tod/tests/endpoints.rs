@@ -1611,21 +1611,9 @@ mod ep_13_reports_complete_lines {
     }
 
     pub(super) fn report() -> (tod_core::records::Operation, Vec<u8>) {
-        use tod_core::records::{
-            DestinationId, EffectKind, Operation, OperationId, OperationState, ScopeId, Serves,
-        };
-        let at = Timestamp::from_millis(START);
-        let scope = ScopeId::mint(at, 1).expect("an id");
-        let compartment = CompartmentId::of(scope);
-        let task = TaskId::mint(at, 2).expect("an id");
-        let kind = EffectKind::new("report").expect("a label");
-        let to = DestinationId::new("private").expect("a name");
-        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
-        let payload = b"a report".to_vec();
-        let hash = ContentHash::of(&payload);
-        let mut operation = Operation::new(id, task, hash, to, scope, compartment, at);
-        operation.state = OperationState::Dispatched;
-        (operation, payload)
+        let mut operation = facts::operation("report", facts::task(2), START);
+        operation.state = tod_core::records::OperationState::Dispatched;
+        (operation, facts::REPORT.to_vec())
     }
 
     #[test]

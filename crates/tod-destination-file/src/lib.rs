@@ -151,7 +151,7 @@ impl FileDestination {
     ) -> Result<(), OpenError> {
         let file = Self::opened(path)?;
         let locked = file.try_lock().map_err(|error| match error {
-            TryLockError::Error(error) => error,
+            TryLockError::Error(error) => named("the lock call failed")(error),
             TryLockError::WouldBlock => {
                 let held = "another process holds the file's lock";
                 io::Error::new(io::ErrorKind::WouldBlock, held)
@@ -160,6 +160,7 @@ impl FileDestination {
         locked.map_err(OpenError::Unrepaired)?;
         let cut = cut_partial_line(&file, sync);
         let released = file.unlock();
+        let released = released.map_err(named("the release of the lock failed"));
         cut.and(released).map_err(OpenError::Unrepaired)
     }
 
@@ -169,14 +170,39 @@ impl FileDestination {
     }
 }
 
+#[derive(Debug)]
+struct Step {
+    failed: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.failed)
+    }
+}
+
+impl std::error::Error for Step {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn named(failed: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |source| io::Error::new(source.kind(), Step { failed, source })
+}
+
 fn cut_partial_line(file: &File, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
-    let length = file.metadata()?.len();
-    let mut chunk = [0; 4096];
+    const PIECE: usize = 4096;
+    let found = file.metadata().map_err(named("the length read failed"))?;
+    let length = found.len();
+    let mut chunk = [0; PIECE];
     let mut end = length;
     while end > 0 {
-        let start = end.saturating_sub(chunk.len() as u64);
+        let start = end.saturating_sub(PIECE as u64);
         let piece = &mut chunk[..(end - start) as usize];
-        file.read_exact_at(piece, start)?;
+        let read = file.read_exact_at(piece, start);
+        read.map_err(named("the read of the last line failed"))?;
         if let Some(at) = piece.iter().rposition(|&byte| byte == b'\n') {
             end = start + at as u64 + 1;
             break;
@@ -184,8 +210,8 @@ fn cut_partial_line(file: &File, sync: impl FnOnce(&File) -> io::Result<()>) -> 
         end = start;
     }
     if end < length {
-        file.set_len(end)?;
-        sync(file)?;
+        file.set_len(end).map_err(named("the cut failed"))?;
+        sync(file).map_err(named("the sync behind the cut failed"))?;
     }
     Ok(())
 }
@@ -604,23 +630,26 @@ impl Destination for HookedDestination {
 mod common;
 
 #[cfg(test)]
+#[path = "../tests/common/fixture.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::error::Error;
     use std::fs::{self, File, TryLockError};
     use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::destination::Destination;
-    use tod_core::records::{
-        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
-        ScopeId, Serves, TaskId, Timestamp,
-    };
+    use tod_core::records::{Operation, Receipt};
 
+    use super::fixture::{Scratch, operation};
     use super::{
-        Delivery, FileDestination, Found, append_all, append_once, append_synced, find, key_prefix,
-        receipt, settle,
+        Delivery, FileDestination, Found, OpenError, append_all, append_once, append_synced, find,
+        key_prefix, receipt, settle,
     };
 
     /// A writer that answers each call with the next scripted answer: a count of accepted bytes or an error.
@@ -705,56 +734,44 @@ mod tests {
         assert_eq!(synced(Ok(())), (Ok(()), line));
     }
 
-    /// A new directory under the system's temporary directory with one empty file in it. `finish` removes
-    /// both by name.
-    struct Scratch {
-        dir: PathBuf,
-        file: PathBuf,
-    }
-
     impl Scratch {
         fn new(case: &str) -> Self {
-            let dir = super::common::scratch_dir(&std::env::temp_dir(), &format!("unit-{case}"));
-            let file = dir.join("destination.jsonl");
-            File::create_new(&file).expect("make the case's new file");
-            Self { dir, file }
+            Self::under(&std::env::temp_dir(), &format!("unit-{case}"))
         }
 
         fn open(&self) -> FileDestination {
             FileDestination::open(&self.file).expect("open the destination file")
         }
-
-        fn finish(self) {
-            fs::remove_file(&self.file).expect("remove the case's file");
-            fs::remove_dir(&self.dir).expect("remove the case's directory");
-        }
-    }
-
-    fn operation(kind: &str, payload: &[u8]) -> Operation {
-        let at = Timestamp::from_millis(0);
-        let mint = "time 0 lies inside the id range";
-        let scope = ScopeId::mint(at, 1).expect(mint);
-        let compartment = CompartmentId::of(scope);
-        let task = TaskId::mint(at, 2).expect(mint);
-        let kind = EffectKind::new(kind).expect("a valid label");
-        let file = DestinationId::new("file").expect("a valid destination");
-        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file);
-        let hash = ContentHash::of(payload);
-        Operation::new(id, task, hash, file, scope, compartment, at)
     }
 
     #[test]
     fn a_cut_is_synced_once_at_its_length_under_the_lock_and_a_failed_sync_is_the_answer() {
         let scratch = Scratch::new("cut-sync");
-        for (bytes, synced) in [("{}\n{", Some((3, false))), ("{}\n", None)] {
-            fs::write(&scratch.file, bytes).expect("write the row");
+        fs::write(&scratch.file, "{}\n{").expect("write a torn file");
+        let failed = [
+            "the sync behind the cut failed".to_owned(),
+            "the planted sync".to_owned(),
+        ];
+        for (row, synced, refused) in [
+            ("the cut", Some((3, false)), Some(failed)),
+            ("the next repair of the same file", None, None),
+        ] {
             let mut found = None;
             let repaired = FileDestination::repair_synced(&scratch.file, |file| {
                 found = Some((file.metadata()?.len(), lock_is_free(&scratch.file)));
-                Err(io::Error::from(ErrorKind::Other))
+                Err(io::Error::other("the planted sync"))
             });
-            assert_eq!(found, synced, "{bytes:?}");
-            assert_eq!(repaired.is_err(), synced.is_some(), "{bytes:?}");
+            let repaired = repaired.err().map(|error| match error {
+                OpenError::Unrepaired(step) => {
+                    let cause = step.source().expect("the step's cause").to_string();
+                    [step.to_string(), cause]
+                }
+                other => panic!("{row}: {other:?}"),
+            });
+            assert_eq!(found, synced, "{row}");
+            assert_eq!(repaired, refused, "{row}");
+            let bytes = fs::read(&scratch.file).expect("read the file");
+            assert_eq!(bytes, b"{}\n", "{row}");
         }
         scratch.finish();
     }

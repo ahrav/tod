@@ -1,11 +1,40 @@
 use super::ep_13_reports_complete_lines::{listed, unheld};
 use super::*;
+use std::alloc::{GlobalAlloc, Layout as Block, System};
 use tod_core::ports::destination::Destination;
 use tod_core::records::{
     Cost, DestinationId, EffectKind, Operation, OperationId, PayloadRef, RunId, ScopeId, Serves,
     TraceEntry, TraceId, TraceKind,
 };
 use tod_destination_file::FileDestination;
+
+pub(super) const REPORT: &[u8] = b"a report";
+
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+struct RefusesOne;
+
+// SAFETY: each method forwards its caller's arguments to `System`, or `alloc` returns null, which its contract
+// allows as a refusal.
+unsafe impl GlobalAlloc for RefusesOne {
+    unsafe fn alloc(&self, block: Block) -> *mut u8 {
+        let asked = block.size();
+        let refused = REFUSED.compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst);
+        if refused.is_ok() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller upholds `alloc`'s contract for `block`.
+        unsafe { System.alloc(block) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, block: Block) {
+        // SAFETY: `ptr` came from `System.alloc` through `alloc` with this `block`.
+        unsafe { System.dealloc(ptr, block) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: RefusesOne = RefusesOne;
 
 pub(super) fn at(millis: u64) -> Timestamp {
     Timestamp::from_millis(millis)
@@ -24,7 +53,7 @@ pub(super) fn operation(kind: &str, task: TaskId, created: u64) -> Operation {
     let kind = EffectKind::new(kind).expect("a label");
     let to = DestinationId::new("private").expect("a name");
     let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &to);
-    let hash = ContentHash::of(b"a report");
+    let hash = ContentHash::of(REPORT);
     Operation::new(id, task, hash, to, scope, compartment, at(created))
 }
 
@@ -63,7 +92,7 @@ fn put(records: &dyn RecordStore, rows: impl IntoIterator<Item = Record>) {
 fn deliver(sink: &Path, operations: &[&Operation]) {
     let file = FileDestination::open(sink).expect("the sink");
     for operation in operations {
-        file.deliver(operation, b"a report").expect("a line");
+        file.deliver(operation, REPORT).expect("a line");
     }
 }
 
@@ -126,13 +155,83 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_the_read()
 }
 
 #[test]
+fn a_refused_reservation_of_the_facts_gives_503_and_the_next_read_serves() {
+    const LINES: usize = 101;
+    const LONGEST: usize = 143;
+    let case = Case::new("ep-13-facts-refused");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let read = || served.exchange(&get("/v1/reports"));
+    let sink = served.layout.data().join(SINK);
+    std::fs::write(sink, "{}\n".repeat(LINES)).expect("the sink, in place");
+    REFUSED.store(LINES * LONGEST + 2, Ordering::SeqCst);
+    let answer = read();
+    assert_eq!(REFUSED.swap(0, Ordering::SeqCst), 0, "one refusal");
+    assert_eq!(answer, support::UNAVAILABLE);
+    let expected = listed(&[&b"{}"[..]; LINES], &[NULLS; LINES]);
+    assert_eq!(support::parts(&read()).2, expected, "the next read");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn a_read_over_a_damaged_trace_row_gives_503_and_ends_the_waiting_host_at_its_next_pass() {
+    let case = Case::new("ep-13-facts-damaged");
+    let (layout, clock) = (case.layout(), StoreClock::at(START));
+    settle(&case);
+    let records = support::open_records(&layout, &clock);
+    put(&records, [entry(10, task(2), 20, "output", 9)]);
+    drop(records);
+    std::fs::write(layout.data().join(SINK), "{}\n").expect("the sink, in place");
+    let id = TraceId::mint(at(START), 10).expect("an id").to_bytes();
+    let dir = layout.data().join("records");
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let file = dir.join(tod_store_sqlite::FILE_NAME);
+    let rows = rusqlite::Connection::open_with_flags(file, flags).expect("a connection");
+    let row = "SELECT body FROM record WHERE key = ?1";
+    let body = rows.query_row(row, [&id[..]], |row| row.get::<_, Vec<u8>>(0));
+    let body = body.expect("the entry's row");
+    let write = |body: &[u8]| {
+        let row = "UPDATE record SET body = ?2 WHERE key = ?1";
+        assert_eq!(rows.execute(row, [&id[..], body]), Ok(1));
+    };
+    write(&body[..body.len() - 1]);
+
+    let keys = support::keys();
+    let stand_in = support::StandIn::serving(&keys);
+    let client = support::client(&keys, true);
+    let mut up = Up::start(case.root(), "up", &stand_in);
+    up.idle();
+    let status = health(&up, &client)["status"].clone();
+    assert_eq!(status, "healthy", "a start and a pass read no trace row");
+    let answer = up.exchange(&client, &get("/v1/reports"));
+    assert_eq!(answer, support::UNAVAILABLE);
+    up.idle();
+    write(&body);
+    drop(rows);
+    up.send("pass");
+    let ran = up.finish();
+    assert_eq!(ran.status.code(), Some(1));
+    assert_eq!(support::status(&layout), support::unhealthy("stores"));
+    let said = String::from_utf8(ran.stderr).expect("the text");
+    let opens = format!("tod serve: stores: {}: ", dir.display());
+    assert!(said.starts_with(&opens), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    case.finish();
+}
+
+#[test]
 fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_gives_503() {
     let case = Case::new("ep-13-facts-failed");
     let served = Served::new(&case, &StoreClock::at(START), quiet());
     let read = || served.exchange(&get("/v1/reports"));
-    let calls = served.calls.count();
-    assert_eq!(support::parts(&read()).2, listed(&[], &[]));
-    assert_eq!(served.calls.count(), calls, "an empty sink reads no row");
+    let sink = served.layout.data().join(SINK);
+    for (row, bytes) in [("one partial line", "{\"key\":"), ("an empty sink", "")] {
+        std::fs::write(&sink, bytes).expect("the sink, in place");
+        let calls = served.calls.count();
+        assert_eq!(support::parts(&read()).2, listed(&[], &[]), "{row}");
+        assert_eq!(served.calls.count(), calls, "{row} reads no row");
+    }
 
     let paid = operation("report", task(2), START - 3);
     let most = operation("report", task(3), START - 2);
@@ -151,9 +250,9 @@ fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_give
         r#"{"key":"k"}"#.to_owned(),
         format!(r#"{{"key":"{}","later":1}}"#, held.to_uppercase()),
         format!(r#"{{"key":"{held}0","later":1}}"#),
+        format!(r#"{{"key":"{held}"}}"#),
         format!(r#"{{ "key" : "{held}", "later" : 1 }}"#),
     ];
-    let sink = served.layout.data().join(SINK);
     deliver(&sink, &[&paid, &most]);
     let mut writer = std::fs::OpenOptions::new()
         .append(true)

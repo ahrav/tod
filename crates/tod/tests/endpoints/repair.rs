@@ -1,4 +1,4 @@
-use super::facts::{at, operation, scope, task};
+use super::facts::{REPORT, at, operation, scope, task};
 use super::*;
 use tod::stores;
 use tod_core::ports::destination::Destination;
@@ -23,18 +23,24 @@ fn kernel(mut ports: Ports, destination: Arc<dyn Destination>, worker: u128) -> 
     Kernel::new(ports, WorkerId::mint(at(START), worker).expect("an id"))
 }
 
+fn opening(operation: &Operation) -> String {
+    let key = support::hex(operation.id.as_bytes());
+    format!(r#"{{"key":"{key}","#)
+}
+
 struct StopsInsideTheAppend {
     file: Arc<FileDestination>,
     sink: PathBuf,
 }
 
 impl Destination for StopsInsideTheAppend {
-    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
-        self.file.deliver(operation, payload).expect("a whole line");
-        let sink = std::fs::OpenOptions::new().write(true).open(&self.sink);
-        let sink = sink.expect("the sink");
-        let whole = sink.metadata().expect("the sink's length").len();
-        sink.set_len(whole - 30).expect("the line's first part");
+    fn deliver(&self, operation: &Operation, _: &[u8]) -> Result<Receipt, PortError> {
+        let sink = std::fs::OpenOptions::new().append(true).open(&self.sink);
+        let mut sink = sink.expect("the sink");
+        sink.lock().expect("the append's lock");
+        let part = opening(operation);
+        sink.write_all(part.as_bytes())
+            .expect("the line's first part");
         park(TORN)
     }
 
@@ -74,7 +80,7 @@ fn child() {
     for (kernel, kind) in [(whole, "report"), (stopping, TORN)] {
         let row = sent(kind);
         let label = EffectKind::new(kind).expect("a label");
-        let request = EffectRequest::new(label, row.destination, b"a report".to_vec());
+        let request = EffectRequest::new(label, row.destination, REPORT.to_vec());
         assert_eq!(kernel.request_effect(&lease, request), Ok(row.id));
         let answer = kernel.dispatch(&lease, row.id);
         assert_eq!(answer, Ok(OperationState::Confirmed), "{kind}");
@@ -102,6 +108,13 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
         .stderr(Stdio::piped());
     let mut killed = support::Child::start(command, TORN);
     line_of(&mut killed, "@at torn");
+    let probe = std::fs::File::open(&sink).expect("a second open of the sink");
+    let held = matches!(
+        probe.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    );
+    assert!(held, "the child holds the sink's lock at the kill");
+    drop(probe);
     assert_eq!(killed.kill().status.signal(), Some(9));
 
     let torn = bytes();
@@ -111,11 +124,13 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     };
     let (first, tail) = torn.split_at(end + 1);
     let id = sent(TORN).id;
-    let opens = format!(r#"{{"key":"{}","#, support::hex(id.as_bytes()));
-    assert!(tail.starts_with(opens.as_bytes()), "the torn line's key");
+    assert_eq!(tail, opening(&sent(TORN)).as_bytes(), "the torn line");
     let (other, _) = super::ep_13_reports_complete_lines::report();
-    let refused = FileDestination::open(&sink).expect("the sink");
-    let refused = refused.deliver(&other, b"a report");
+    let copy = case.root().join("torn-copy");
+    std::fs::write(&copy, &torn).expect("a copy of the torn bytes");
+    let refused = FileDestination::open(&copy).expect("the copy");
+    let refused = refused.deliver(&other, REPORT);
+    std::fs::remove_file(&copy).expect("the copy goes");
     let unavailable = tod_core::port_error::PortErrorKind::Unavailable;
     assert_eq!(refused.map_err(|error| error.kind()), Err(unavailable));
     let lease = stores::lock(layout.data()).expect("the root's lease");
@@ -171,7 +186,7 @@ fn a_refused_start_keeps_the_bytes_of_a_torn_sink() {
     settle(&case);
     let layout = case.layout();
     let (sink, second) = (layout.data().join(SINK), layout.data().join(SECOND));
-    let torn = b"{\"complete\":1}\n{\"key\":\"torn";
+    let (kept, torn) = (b"{\"complete\":1}\n", b"{\"complete\":1}\n{\"key\":\"torn");
     std::fs::write(&sink, torn).expect("a torn sink");
     let refused = |row: &str, reason: &str, read_pair: fn(&Path) -> Option<&'static str>| {
         let clock = StoreClock::at(START);
@@ -200,6 +215,6 @@ fn a_refused_start_keeps_the_bytes_of_a_torn_sink() {
     refused("a held lock", "sink", |_| None);
     held.unlock().expect("the holder's release");
     settle(&case);
-    assert_eq!(std::fs::read(&sink).expect("the sink"), torn[..15]);
+    assert_eq!(std::fs::read(&sink).expect("the sink"), kept);
     case.finish();
 }
