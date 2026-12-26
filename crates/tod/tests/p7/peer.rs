@@ -1,10 +1,10 @@
 use std::fs;
 use std::io::{self, Cursor, ErrorKind, Sink};
+use std::mem;
 use std::panic::resume_unwind;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use tod::peer::{Ended, HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
@@ -19,7 +19,6 @@ use tod_core::run::{RunReply, RunRequest};
 
 use crate::hosting::Script;
 
-const GUARD: Duration = Duration::from_secs(60);
 pub const RELATIVE_ROOT: Unlaunched = Unlaunched::Session(session::Unlaunched::WorkingRoot);
 
 pub struct Sessions {
@@ -103,15 +102,19 @@ impl Hosting for Script {
 struct Turns {
     asks: Sender<RunRequest>,
     replies: Receiver<RunReply>,
+    owed: bool,
 }
 
 impl HostSide for Turns {
     fn send(&mut self, request: &RunRequest) -> io::Result<()> {
+        let owed = mem::replace(&mut self.owed, true);
+        assert!(!owed, "{request:?} ahead of the last reply");
         let sent = self.asks.send(request.clone());
         sent.map_err(|_| ErrorKind::BrokenPipe.into())
     }
 
     fn reply(&mut self) -> io::Result<Option<RunReply>> {
+        assert!(mem::take(&mut self.owed), "a reply read with no request");
         Ok(self.replies.recv().ok())
     }
 }
@@ -133,7 +136,12 @@ impl Looped {
         let mut course = Triage::new(destination, sessions.launch(ports, task));
         let (asks, asked) = channel();
         let (answers, replies) = channel();
-        let host = Turns { asks, replies };
+        let owed = false;
+        let host = Turns {
+            asks,
+            replies,
+            owed,
+        };
         let thread = thread::spawn(move || run_course(host, script, &mut course));
         Self {
             asked,
@@ -154,14 +162,11 @@ impl ScriptedPeer for Looped {
         if let (Some(reply), Some(replies)) = (reply, &self.replies) {
             let _ = replies.send(reply.clone());
         }
-        match self.asked.recv_timeout(GUARD) {
-            Ok(request) => PeerMove::Ask(request),
-            Err(RecvTimeoutError::Disconnected) => {
-                assert_eq!(self.join(), Some(Ended::Stepped), "the loop's end");
-                PeerMove::Exit
-            }
-            Err(RecvTimeoutError::Timeout) => panic!("the peer's loop hangs"),
+        if let Ok(request) = self.asked.recv() {
+            return PeerMove::Ask(request);
         }
+        assert_eq!(self.join(), Some(Ended::Stepped), "the loop's end");
+        PeerMove::Exit
     }
 }
 
