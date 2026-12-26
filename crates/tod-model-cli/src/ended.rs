@@ -1,0 +1,153 @@
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, Deserializer, MapAccess, Visitor};
+use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, StopReason, Usage};
+use tod_core::records::{Cost, ModelVersion};
+use tod_core::run::MAX_FRAME_BODY_LEN;
+
+use crate::Ending;
+
+pub const MAX_ANSWER_LEN: usize = MAX_FRAME_BODY_LEN - 4;
+
+#[derive(Deserialize)]
+struct Answer<C> {
+    content: Vec<C>,
+    stop_reason: String,
+    usage: Object<Counts>,
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Counts {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Part {
+    Text {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct ClientError {
+    #[serde(rename = "Code")]
+    code: String,
+    #[serde(rename = "Message")]
+    _message: String,
+}
+
+/// A derived reader accepts a list of its fields in order beside an object; `Object` accepts an object alone.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+struct ObjectVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+    type Value = Object<T>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+    }
+}
+
+fn object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let Object(value) = serde_json::from_str(text).ok()?;
+    Some(value)
+}
+
+pub(crate) fn answer<C: DeserializeOwned>(
+    output: Vec<u8>,
+    asked: &ModelVersion,
+    cost: impl FnOnce(Usage) -> Cost,
+) -> Option<(ModelAnswer, Vec<C>)> {
+    if output.len() > MAX_ANSWER_LEN {
+        return None;
+    }
+    let answer: Answer<C> = object(&output)?;
+    let stop = match answer.stop_reason.as_str() {
+        "end_turn" | "stop_sequence" | "tool_use" => StopReason::End,
+        "max_tokens" | "model_context_window_exceeded" => StopReason::OutputLimit,
+        "refusal" => StopReason::Refused,
+        _ => return None,
+    };
+    let Object(counts) = answer.usage;
+    let cached = counts.cache_read_input_tokens.unwrap_or(0);
+    let written = counts.cache_creation_input_tokens.unwrap_or(0);
+    let input = counts.input_tokens.saturating_add(cached);
+    let usage = Usage {
+        input: input.saturating_add(written),
+        cached,
+        output: counts.output_tokens,
+    };
+    let named = answer
+        .model
+        .and_then(|named| ModelVersion::new(&named).ok());
+    let read = ModelAnswer {
+        output,
+        model: named.unwrap_or_else(|| asked.clone()),
+        usage,
+        cost: cost(usage),
+        stop,
+    };
+    Some((read, answer.content))
+}
+
+pub(crate) fn fault(ending: Ending, error: &[u8]) -> ModelError {
+    let (fault, detail) = match ending {
+        Ending::NotStarted | Ending::Exited(252) => (
+            ModelFault::Invalid,
+            "the client did not start or refused its input",
+        ),
+        Ending::Exited(253) => (ModelFault::Unauthorized, "the client found no credentials"),
+        Ending::Exited(254) => service_fault(error),
+        Ending::Exited(_) | Ending::Killed => {
+            (ModelFault::Unknown, "the client left no valid answer")
+        }
+    };
+    ModelError::new(fault, detail)
+}
+
+fn service_fault(error: &[u8]) -> (ModelFault, &'static str) {
+    let error: Option<ClientError> = object(error);
+    match error.as_ref().map(|error| error.code.as_str()) {
+        Some("ThrottlingException" | "TooManyRequestsException") => {
+            (ModelFault::Throttled, "the service limited the rate")
+        }
+        Some("ServiceUnavailableException" | "ModelNotReadyException") => {
+            (ModelFault::Overloaded, "the service had no capacity")
+        }
+        Some("ValidationException" | "ResourceNotFoundException") => {
+            (ModelFault::Invalid, "the service refused the request")
+        }
+        Some(
+            "AccessDeniedException"
+            | "ExpiredTokenException"
+            | "UnrecognizedClientException"
+            | "InvalidSignatureException",
+        ) => (ModelFault::Unauthorized, "the service refused the caller"),
+        _ => (
+            ModelFault::Server,
+            "the service failed or gave an unknown error",
+        ),
+    }
+}
