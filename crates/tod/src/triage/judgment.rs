@@ -98,11 +98,11 @@ pub(super) fn verdict(task: TaskId) -> EffectKind {
     EffectKind::new(&format!("verdict.{task}")).expect("a label of 40 bytes")
 }
 
-pub(super) fn own(task: &Task, to: &DestinationId) -> [OperationId; 2] {
-    [report(), verdict(task.id)].map(|kind| id(task, &kind, to))
+pub(super) fn own_ids(task: &Task, to: &DestinationId) -> [OperationId; 2] {
+    [report(), verdict(task.id)].map(|kind| operation_id(task, &kind, to))
 }
 
-pub(super) fn id(task: &Task, kind: &EffectKind, to: &DestinationId) -> OperationId {
+pub(super) fn operation_id(task: &Task, kind: &EffectKind, to: &DestinationId) -> OperationId {
     OperationId::derive(task.compartment, task.id, task.serves, kind, to)
 }
 

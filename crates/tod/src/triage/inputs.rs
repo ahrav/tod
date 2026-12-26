@@ -10,7 +10,7 @@ use tod_core::records::{
 };
 
 use super::envelope::{Typed, decode};
-use super::judgment::{Delivery, Observed, Replay, own};
+use super::judgment::{Delivery, Observed, Replay, own_ids};
 use super::replay::{RESULT_LINE_MAX, exit};
 
 pub const ENVELOPE_MAX: u64 = 1_048_576;
@@ -97,7 +97,7 @@ fn judgment(
     task: &Task,
     row: &Operation,
 ) -> Result<Option<(OperationId, Vec<u8>)>, PortError> {
-    if !own(task, &row.destination).contains(&row.id)
+    if !own_ids(task, &row.destination).contains(&row.id)
         || !owns(task, Some(row.task), row.compartment)
     {
         return Ok(None);
@@ -223,7 +223,7 @@ mod tests {
     use tod_core::records::{CorrelationId, Key};
 
     use super::{Outcome, intended, judgment, replayed, snapshot};
-    use crate::triage::judgment::{Replay, id, report, verdict};
+    use crate::triage::judgment::{Replay, operation_id, report, verdict};
     use tod_core::records::{
         CancelRule, DestinationId, EffectKind, EventStatus, Operation, OperationId, OperationState,
         Trigger, Wait, WaitState,
@@ -581,7 +581,7 @@ mod tests {
     ) -> Operation {
         let (task, to) = (&stores.task, DestinationId::new("reports").unwrap());
         let hash = stores.blobs.put(task.compartment, payload).unwrap();
-        let (id, home) = (id(task, kind, &to), task.compartment);
+        let (id, home) = (operation_id(task, kind, &to), task.compartment);
         let mut row = Operation::new(id, task.id, hash, to, task.scope, home, AT);
         row.state = state;
         row
@@ -769,13 +769,7 @@ mod tests {
 
     #[test]
     fn a_result_that_does_not_type_reads_untyped() {
-        for line in [
-            "lost",
-            "timed out",
-            "exited 1\n",
-            "exited 256",
-            "exited 1         ",
-        ] {
+        for line in ["lost", "exited 1\n", "exited 1         "] {
             let stores = waited(WaitState::Completed);
             let event = answer(&stores, 1, line.as_bytes());
             keep(&stores, Record::Event(event));

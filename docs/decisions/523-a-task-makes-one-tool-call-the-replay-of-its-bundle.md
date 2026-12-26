@@ -29,8 +29,9 @@ a session away from an open wait.
 
 **Why one call a task.**
 
-1. The worker's waking pass submits a stored call whose job is gone again, under its stored id. A kill between the call's
-   commit and its submit leaves no settled wait for a second call to answer.
+1. The worker's waking pass submits a stored call whose job is gone again, under its stored id, ahead of the wait's
+   deadline and while the call's instance stands. So a kill between the call's commit and its submit needs no second call
+   to start the job. A later restart finds the wait timed out or cancelled, and the task is judged with no replay.
 2. The kernel refuses a second call behind a `TimedOut` wait while the task's instance stands at its limit.
 3. One call a task bounds what a session's act can run.
 
@@ -39,7 +40,8 @@ The kernel admits a further call on a live instance, so the standing alone holds
 **A refused park ends the run with no step.** A worker's take-in can settle the wait between the tool call and the park,
 and the kernel refuses a park with no open wait. The course asks nothing further. Behind the lease's expiry a fresh launch
 reads the result. A second wake context in the same run would be judged on inputs that were read ahead of the run and
-hold no result. The cost is one grant with no step and at most one lease term, at most once a task.
+hold no result. The cost is one grant with no step, at most once a task: up to one lease term, or the restart bound's rest
+where that grant reaches the bound.
 
 **The command** is byte 1, the sandbox port's `COMMAND_V1`, then the build, one space and the seed's decimal digits. A
 build passes with 1 to 256 bytes, the first an ASCII letter or digit, the rest ASCII letters, digits, `.`, `_` and `-`.
@@ -54,12 +56,31 @@ leaves both forms to its adapter, and no adapter writes a result line yet: these
 **What a reproduction says.** The one job of the host's command ended with that exit code. It does not say that the
 report's invariant is what failed. A build that fails for another cause reads the same.
 
+**Two limits of a session that is told nothing.** No session is handed the standing or the outcome, and each reads the same
+prompt.
+
+- A session that answers `replay` where none is allowed ends its run with no step, and the next grant hosts a session that
+  has no ground to answer otherwise. Each such grant pays a session, at the pace of the kernel's restart bound, and no
+  judgment is stored while the answer stays the same. The prompt says that host code makes one such run for a delivery. A
+  later increment that hands a session the standing ends this.
+- A session that answers `quiet` behind a run that failed leaves a suppression, and its payload names no run. The wait and
+  its completion event stay in the store.
+
 **An answer names the row that was asked.** The course compares the operation id of each answer with the id that it asked
 for: the row behind the read of the finding's report, and the effect behind a judgment. A confirmed row at another id ends
 the run with no step. The decision panel bound this rule on 26 December 2026 in its pass on a finding of ticket 522's
 review.
 
-**The sentences of ticket 522 that this decision ends.** Each file keeps its bytes. The sentence is from
-`522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`: "The course reads no wait, makes no tool call and
-holds no call cap." It now does all three. That file's sentence that "The triage course repeats no request." stands, for
-the tool call and the park too.
+**The sentences of ticket 522 that this decision ends or narrows.** Each file keeps its bytes.
+
+- `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`: "The course reads no wait, makes no tool call and
+  holds no call cap." It now does all three. That file's sentence that "The triage course repeats no request." stands, for
+  the tool call and the park too.
+- The same file, on #509's "Three requests and no other.": "The triage course also sends `Read` and `RequestEffect`." It
+  now also sends `RunTool`.
+- `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md`: "A wake with no operation of the task and no such
+  agreement ends with no step, and the next launch reads again." It stands where no wait of the task is open. An open wait
+  parks, whatever the inputs hold.
+- `522-a-held-report-ends-its-finding-s-later-tasks-as-repeat.md`: "At a wake with a bundle and no operation of the task,
+  the course asks one keyed read ahead of any session: the operation id of a `report` for the task's finding at the private
+  destination." It stands where no wait of the task is open and the result of a `Completed` wait was read.

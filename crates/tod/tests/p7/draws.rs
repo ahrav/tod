@@ -1,11 +1,9 @@
 use tod_core::ports::failure_bundles::finding;
-use tod_core::records::{ContentHash, EventId, OperationId, Serves, SubjectId};
+use tod_core::records::{ContentHash, CorrelationId, EventId, OperationId, Serves, SubjectId};
 
 use crate::hosting::Script;
 use crate::seed::Stream;
 use crate::{BUILD, INVARIANT, LETTERS, quoted, text};
-
-use std::fmt::Display;
 
 const NOT_REPRODUCED: &str = r#""reproduction":null"#;
 
@@ -143,7 +141,7 @@ impl Drawn {
         failure.map_or(Serves::Goal, |failure| Serves::Finding(failure.finding()))
     }
 
-    fn opened(&self, verdict: &str, event: impl Display) -> String {
+    fn opened(&self, verdict: &str, event: EventId) -> String {
         let payload = hex(ContentHash::of(self.envelope.as_bytes()).as_bytes());
         format!(
             r#"{{"verdict":"{verdict}","v":1,"delivery":{{"key":"{}","event":"{event}","payload":"{payload}"}}"#,
@@ -151,7 +149,7 @@ impl Drawn {
         )
     }
 
-    pub fn report(&self, event: impl Display) -> String {
+    pub fn report(&self, event: EventId) -> String {
         let failure = self.failure();
         format!(
             r#"{},"finding":"{}","observed":{{"build":{},"seed":{},"invariant":{}}},"reproduction":null,"suspected_cause":{}}}"#,
@@ -164,7 +162,7 @@ impl Drawn {
         )
     }
 
-    pub fn reproduced<E: Display>(&self, event: E, replay: (impl Display, E, u8)) -> String {
+    pub fn reproduced(&self, event: EventId, replay: (CorrelationId, EventId, u8)) -> String {
         let (job, completion, exit) = replay;
         let stated =
             format!(r#""reproduction":{{"job":"{job}","event":"{completion}","exit":{exit}}}"#);

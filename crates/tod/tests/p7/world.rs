@@ -22,7 +22,7 @@ use crate::hosting::Script;
 use crate::peer::{Looped, Sessions};
 
 use crate::jobs::{Jobs, Submit, Submits};
-use tod::peer::Ended;
+use crate::peer::Ended;
 use tod_core::ports::record_store::{InMemoryRecordStore, IndexEntry};
 use tod_core::records::{CorrelationId, Wait};
 
@@ -216,12 +216,17 @@ impl World {
         let script = script.clone();
         self.runner.on_submit(Box::new(move |task| {
             let to = private_destination();
-            let script = match waits(&*ports.record_store, task)[..] {
-                [] => script.asks_a_replay(),
-                _ => script.clone(),
-            };
+            let mut script = script.clone();
+            if waits(&*ports.record_store, task).is_empty() {
+                script.document = r#"{"act":"replay"}"#.into();
+            }
             Box::new(Looped::new(&sessions, &ports, to, task, Some(script)).ending(ends))
         }));
+    }
+
+    /// The next write reaches no destination, and its sender reads a lost response.
+    pub fn drop_next_send(&self) {
+        self.ports.destination().drop_next_request();
     }
 
     pub fn now(&self) -> Timestamp {

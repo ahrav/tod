@@ -5,7 +5,7 @@ use tod_core::records::{
 };
 use tod_kernel::PassKind;
 
-use tod::peer::Ended;
+use crate::peer::Ended;
 
 use crate::draws::Drawn;
 use crate::world::World;
@@ -21,14 +21,13 @@ pub struct Outcome {
     pub waits: Vec<(Trigger, WaitState)>,
     pub operations: Vec<(OperationId, OperationState)>,
     pub writes: Vec<(OperationId, String)>,
-    pub submissions: Vec<(&'static str, Vec<u8>)>,
+    pub submissions: Vec<(String, Vec<u8>)>,
 }
 
 /// One world with one delivery, whose session asks for a replay and then for a report.
 pub struct Run<'a> {
     pub world: World,
     drawn: &'a Drawn,
-    finished: bool,
 }
 
 impl<'a> Run<'a> {
@@ -37,25 +36,19 @@ impl<'a> Run<'a> {
         world.hire();
         world.host_replays(drawn.script(), None);
         world.push(route(drawn.envelope.as_bytes()).expect("a route"));
-        Self {
-            world,
-            drawn,
-            finished: false,
-        }
+        Self { world, drawn }
     }
 
     /// Steps the worker until its store handle refuses a commit, or until it is idle with no job left to finish.
-    /// Each run finishes the job of its open wait once.
     pub fn drive(&mut self) {
         for _ in 0..PASS_BOUND {
             let idle = self.world.step() == PassKind::Idle;
             if self.world.store().killed() {
                 return;
             }
-            match self.job().filter(|_| !self.finished) {
+            match self.job() {
                 Some((job, WaitState::Open)) if idle => {
                     self.world.finish(job, "exited 1");
-                    self.finished = true;
                 }
                 _ if idle => return,
                 _ => {}
@@ -128,14 +121,7 @@ impl<'a> Run<'a> {
                 .map(|write| (write.operation_id(), named(write.payload())))
                 .collect(),
             submissions: submits
-                .map(|submit| {
-                    let of = if submit.job == job {
-                        "the job"
-                    } else {
-                        "another job"
-                    };
-                    (of, submit.command)
-                })
+                .map(|submit| (named(submit.job.to_string().as_bytes()), submit.command))
                 .collect(),
         }
     }

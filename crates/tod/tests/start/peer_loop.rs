@@ -942,10 +942,13 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         }
     }
 
-    fn hosts(course: impl Course + Send + 'static, frames: Vec<u8>) -> (Vec<Event>, Vec<Entry>) {
+    fn hosts(
+        course: impl Course + Send + 'static,
+        frames: Vec<u8>,
+        answers: &[RunReply],
+    ) -> (Vec<Event>, Vec<Entry>) {
         let log = Log::default();
-        let answers = (0..33).map(|_| model(b"a"));
-        let replies: Vec<_> = [context()].into_iter().chain(answers).collect();
+        let replies = [&[context()], answers].concat();
         let host = faulty(&log, None, &replies);
         let link = ScriptedLink {
             log: log.clone(),
@@ -973,9 +976,20 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
     };
     let failed = [calls(32), end(TurnEnd::Failed)].concat();
     let ended = Event::Ended(TurnEnd::Failed, QUIET.into());
-    assert_eq!(hosts(triage(), calls(33)), (vec![Event::Cut], turns(32)));
-    assert_eq!(hosts(triage(), failed), (vec![ended], turns(32)));
+    let answers = vec![model(b"a"); 33];
+    let cut = hosts(triage(), calls(33), &answers);
+    assert_eq!(cut, (vec![Event::Cut], turns(32)));
+    let judged = hosts(triage(), failed, &answers);
+    assert_eq!(judged, (vec![ended], turns(32)));
+    let busy = [&answers[..31], &[refused(RunRefusal::Busy)], &answers].concat();
+    let (behind, mut log) = hosts(triage(), calls(32), &busy);
+    assert_eq!(behind, [Event::Cut]);
+    assert_eq!(log.pop(), Some(Entry::Ended));
+    assert_eq!(log.pop(), Some(asked(b"x")));
+    let mut sent = turns(31);
+    sent.pop();
+    assert_eq!(log, sent);
     let broken = Event::Ended(TurnEnd::Failed, vec![]);
-    let relayed = hosts(Plain::default(), calls(33));
+    let relayed = hosts(Plain::default(), calls(33), &answers);
     assert_eq!(relayed, (vec![broken], turns(33)));
 }

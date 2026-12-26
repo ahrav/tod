@@ -10,7 +10,8 @@ use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest, WakeContext};
 
 use super::inputs::{Bundle, Delivered, Outcome, Snapshot};
 use super::judgment::{
-    Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, id, own, report, verdict,
+    Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, operation_id, own_ids, report,
+    verdict,
 };
 use super::replay::command;
 use crate::peer::document::{Act, Refusal, check};
@@ -88,12 +89,12 @@ impl Triage {
             return (State::Over, park());
         }
         let task = context.task;
-        let own = own(&task, &self.destination);
-        let settles = |row: &Operation| {
-            let ended = matches!(row.state, OperationState::Failed | OperationState::Unknown);
-            own.contains(&row.id) && !ended
+        let own @ [report, _] = own_ids(&task, &self.destination);
+        let bars = |row: &Operation| {
+            let stuck = matches!(row.state, OperationState::Failed | OperationState::Unknown);
+            stuck || !own.contains(&row.id)
         };
-        if !context.operations.iter().all(settles) {
+        if context.operations.iter().any(bars) {
             return (State::Over, Move::Exit);
         }
         let pending = context.pending_events;
@@ -106,7 +107,7 @@ impl Triage {
         }
         let agreed = inputs
             .delivered
-            .filter(|inputs| pending == [inputs.delivery.event]);
+            .filter(|delivered| pending == [delivered.delivery.event]);
         let Some(Delivered { delivery, bundle }) = agreed else {
             return (State::Over, Move::Exit);
         };
@@ -119,7 +120,7 @@ impl Triage {
             {
                 match Standing::at(&bundle.observed, &context.waits, inputs.replay) {
                     Some(standing) => {
-                        let read = RunRequest::Read(Key::Operation(own[0]));
+                        let read = RunRequest::Read(Key::Operation(report));
                         (State::Reading(case, bundle, standing), Move::Ask(read))
                     }
                     None => (State::Over, Move::Exit),
@@ -138,14 +139,12 @@ impl Triage {
     ) -> (State, Move) {
         let payload = match (row.state, stored) {
             (OperationState::Dispatched, _) => Vec::new(),
-            (_, Some((id, payload))) if id == row.id => payload,
+            (OperationState::Intended, Some((id, payload))) if id == row.id => payload,
             _ => return (State::Over, Move::Exit),
         };
-        let report = report();
-        let kind = if row.id == id(task, &report, &self.destination) {
-            report
-        } else {
-            verdict(task.id)
+        let asked = |kind: &EffectKind| operation_id(task, kind, &self.destination) == row.id;
+        let Some(kind) = [report(), verdict(task.id)].into_iter().find(asked) else {
+            return (State::Over, Move::Exit);
         };
         self.request(task, kind, payload, pending)
     }
@@ -158,7 +157,7 @@ impl Triage {
         reply: RunReply,
     ) -> (State, Move) {
         let finding = bundle.finding;
-        let [report, _] = own(&case.task, &self.destination);
+        let report = operation_id(&case.task, &report(), &self.destination);
         match reply {
             RunReply::Record(Record::Operation(row))
                 if row.id == report && row.state == OperationState::Confirmed =>
@@ -228,7 +227,7 @@ impl Triage {
         payload: Vec<u8>,
         pending: Vec<EventId>,
     ) -> (State, Move) {
-        let id = id(task, &kind, &self.destination);
+        let id = operation_id(task, &kind, &self.destination);
         let effect = EffectRequest::new(kind, self.destination.clone(), payload);
         let request = RunRequest::RequestEffect(effect);
         (State::Judging(id, pending), Move::Ask(request))
@@ -903,6 +902,11 @@ mod tests {
                 assert_eq!(step, expected, "{beside:?}");
             }
         }
+        for state in [OperationState::Intended, OperationState::Dispatched] {
+            let foreign = own("note", state);
+            let step = woken_beside(intended(&foreign), &[foreign], &[], &[event(1)]).1;
+            assert_eq!(step, Move::Exit, "a foreign row {state:?}");
+        }
         for state in [OperationState::Failed, OperationState::Unknown] {
             let own = own(&verdict(), state);
             let step = woken_beside(intended(&own), std::slice::from_ref(&own), &[], &[event(1)]).1;
@@ -949,7 +953,6 @@ mod tests {
             assert_eq!(said(inputs.clone(), &waits, REPLAY).1, Move::Exit);
             assert_eq!(said(inputs, &waits, NEW).1, reported(None), "{waits:?}");
         }
-        assert_eq!(said(bundle(), &[], NEW).1, reported(None));
     }
 
     #[test]

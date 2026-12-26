@@ -17,14 +17,3 @@ impl Script {
         frames
     }
 }
-
-pub const REPLAY: &str = r#"{"act":"replay"}"#;
-
-impl Script {
-    pub fn asks_a_replay(&self) -> Self {
-        Self {
-            bodies: self.bodies.clone(),
-            document: REPLAY.into(),
-        }
-    }
-}

@@ -10,7 +10,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tod::peer::{Ended, HostSide, Hosting, run_course};
+pub use tod::peer::Ended;
+use tod::peer::{HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
 use tod::triage::course::Triage;
 use tod::triage::inputs::{Inputs, Snapshot};

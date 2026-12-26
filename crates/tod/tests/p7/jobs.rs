@@ -55,16 +55,16 @@ impl Sandbox for Jobs {
             Some(Record::Wait(wait)) => Some(wait.state),
             _ => None,
         };
-        let command = command.to_vec();
-        let mut submits = self.submits.lock().unwrap_or_else(PoisonError::into_inner);
+
         let reached = !self.dies.swap(false, Ordering::Relaxed);
+        let mut submits = self.submits.lock().unwrap_or_else(PoisonError::into_inner);
         submits.push(Submit {
             job,
-            command,
+            command: command.to_vec(),
             wait,
             reached,
         });
-        let command = &submits.last().expect("the submit").command;
+        drop(submits);
         if !reached {
             let store = self.hand.record_store();
             store.kill_after(store.commits());

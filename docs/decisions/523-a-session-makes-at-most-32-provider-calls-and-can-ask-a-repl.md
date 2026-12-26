@@ -30,7 +30,8 @@ writes it from typed values. The job's raw result line stands in no payload.
 - A failure seen again at another seed gets a second report and a second session. The word `repeat` comes from the exact
   rule alone, and a finding is its build, seed and invariant. A repeat that a session judges waits on a deployment's
   measured share of such reports.
-- A refused provider call ends the run with no step. No wait is stored behind the refusal. The kernel's restart bound
+- A refused provider call ends the run with no step, but for the first `Busy` of a call. No wait is stored behind the
+  refusal. The kernel's restart bound
   grants the task again: eight grants with no step, then a rest between grants that doubles to a ceiling. Each such grant
   pays a session again. The first provider's measured refusals bring the stored wait back.
 
