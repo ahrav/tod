@@ -39,6 +39,7 @@ enum Harm {
     Lost,
     Damaged,
     Swapped,
+    Grown,
     Unread,
 }
 
@@ -95,6 +96,7 @@ impl BlobStore for Blobs {
                 let stored = self.inner.get(home, hash)?;
                 Ok(stored.map(|bytes| bytes.into_iter().rev().collect()))
             }
+            Some(Harm::Grown) => Ok(Some(vec![0; 100_000])),
             Some(Harm::Unread) => failed(PortErrorKind::Unavailable),
         }
     }
@@ -409,7 +411,7 @@ fn a_body_puts_as_one_batch_the_parts_that_the_run_s_last_body_lacks() {
 
 #[test]
 fn a_shared_part_that_the_store_lost_or_damaged_is_put_again() {
-    for harm in [Harm::Lost, Harm::Damaged, Harm::Swapped] {
+    for harm in [Harm::Lost, Harm::Damaged, Harm::Swapped, Harm::Grown] {
         let (body, parts) = long_body();
         let request = RunRequest::ProviderCall(body.clone());
         let mut relay = Relay::started(vec![request.clone(), request]);

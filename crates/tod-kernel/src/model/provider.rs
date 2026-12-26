@@ -202,12 +202,13 @@ impl Turn<'_> {
             BoundedBlob::Within(_) => Err(TraceError::PartMismatch(index)),
             BoundedBlob::Longer(len) => Ok(len),
         };
-        let mended = |index: usize, _: &EvidenceRef, bound| match read(index, bound) {
-            Err(error) if listed(index) && is_unstored(&error) => {
-                blobs.put(home, parts[index])?;
-                read(index, bound)
+        let mended = |index: usize, _: &EvidenceRef, bound| {
+            let found = read(index, bound);
+            if !listed(index) || !is_unstored(&found, parts[index].len() as u64) {
+                return found;
             }
-            answer => answer,
+            blobs.put(home, parts[index])?;
+            read(index, bound)
         };
         check_parts(&manifest, mended).map_err(kind_only)?;
         (kept.stored_parts, kept.hashed_parts) = (hashes, Some(hashed));
@@ -224,11 +225,12 @@ impl Turn<'_> {
 }
 
 /// A `Refused` read triggers the same repair attempt for a listed part as `MissingPart` or `PartMismatch`.
-fn is_unstored(error: &TraceError) -> bool {
-    match error {
-        TraceError::MissingPart(_) | TraceError::PartMismatch(_) => true,
-        TraceError::Port(error) => error.kind() == PortErrorKind::Refused,
-        _ => false,
+fn is_unstored(found: &Result<u64, TraceError>, len: u64) -> bool {
+    match found {
+        Ok(found) => *found != len,
+        Err(TraceError::MissingPart(_) | TraceError::PartMismatch(_)) => true,
+        Err(TraceError::Port(error)) => error.kind() == PortErrorKind::Refused,
+        Err(_) => false,
     }
 }
 

@@ -14,9 +14,11 @@ parts of a new body then take one synced commit together, where each part took i
 - **Every part is still read back** ahead of the send, in the manifest's order. The verb holds the body, so it compares
   the stored bytes with the body's and takes no second hash of them: equal bytes have the hash that the kernel took of
   the part. Other bytes are `PartMismatch` at the same index, as before.
-- **A part that was left out and does not stand.** Where its read-back finds it absent, with other bytes, or refused as
-  damaged, the verb puts it and reads it once more. The call is then answered, as it is where every part is put first.
-  Any other failed read refuses the call at once.
+- **A part that was left out and does not stand.** Where its read-back finds it absent, with other bytes, at another
+  length, or refused as damaged, the verb puts it and reads it once more. The call is then answered, as it is where every
+  part is put first. Any other failed read refuses the call at once. A store that refuses one read of a sound part and
+  serves the next one is answered too, where a put of every part would have read once and refused. The local store
+  refuses a read for the bytes that stand, so its answers are the same on both ways.
 - **The public verb** starts with nothing kept, so it puts every part.
 - **What a kill leaves.** The local store keeps all of a batch's new payloads or none. Another store may keep the first
   few. Either way they are blobs that no entry names, as before.
