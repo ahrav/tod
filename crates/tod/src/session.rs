@@ -1,6 +1,6 @@
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
-use std::io::{self, ErrorKind};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -84,5 +84,50 @@ fn remade(session: &Path, place: &Path, prompt: &[u8]) -> io::Result<()> {
     for dir in [session, place] {
         DirBuilder::new().mode(0o700).create(dir)?;
     }
-    fs::write(session.join("prompt.md"), prompt)
+    written(session, prompt)
+}
+
+fn written(session: &Path, prompt: &[u8]) -> io::Result<()> {
+    File::create_new(session.join("prompt.md"))?.write_all(prompt)
+}
+
+#[cfg(all(test, feature = "store-sqlite", feature = "blob-fs"))]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
+
+    use super::{Unlaunched, written};
+    use crate::stores::Scratch;
+
+    #[test]
+    fn a_link_or_a_file_at_the_prompts_name_fails_the_write_and_its_bytes_stay() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "session-prompt").expect("a new scratch directory");
+        let [linked, stood] = ["linked", "stood"].map(|name| {
+            let session = case.path().join(name);
+            fs::create_dir(&session).expect("a session directory");
+            session
+        });
+        let (target, file) = (case.path().join("target"), stood.join("prompt.md"));
+        for old in [&target, &file] {
+            fs::write(old, "old").expect("an old file");
+        }
+        symlink(&target, linked.join("prompt.md")).expect("a symbolic link");
+        let found = [(&linked, &target), (&stood, &file)].map(|(session, kept)| {
+            let write = written(session, b"new");
+            let failed = write.map_err(|error| Unlaunched::Directory(error.kind()));
+            (
+                failed,
+                fs::read_to_string(kept).expect("the old file reads"),
+            )
+        });
+        let refused = || {
+            let failed = Unlaunched::Directory(ErrorKind::AlreadyExists);
+            (Err(failed), "old".to_owned())
+        };
+        assert_eq!(found, [refused(), refused()], "a link, then a file");
+        fs::remove_dir_all(case.path()).expect("the scratch directory is removed");
+    }
 }
