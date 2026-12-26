@@ -316,3 +316,23 @@ fn a_child_gets_no_variable_that_the_cases_own_process_holds_for_the_client() {
     assert_eq!(environment, want);
     fs::write(ran, "").expect("the outer case's file");
 }
+
+#[test]
+fn a_client_that_closes_standard_input_ahead_of_the_bodys_end_gives_no_answer() {
+    let home = Home::new("cut");
+    let script = "/usr/bin/head -c 10 > part\nexec 0<&-\n/bin/cat answer";
+    let (client, _) = home.client(script, LONG);
+    assert_eq!(fault(client), ModelFault::Unknown);
+}
+
+#[test]
+fn a_body_still_unread_behind_the_childs_exit_gives_no_answer_at_the_deadline() {
+    const DEADLINE: u64 = 50;
+    let home = Home::new("held-input");
+    let holder = "( read -r line < hold ) > /dev/null 2>&1 &";
+    let script = format!("exec 3<&0 0< /dev/null\n{holder}\n/bin/cat answer");
+    let (client, clock) = home.client(&script, DEADLINE);
+    clock.holds(home.hold());
+    assert_eq!(fault(client), ModelFault::Unknown);
+    assert_eq!(clock.passed(), DEADLINE);
+}

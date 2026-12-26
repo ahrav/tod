@@ -29,7 +29,8 @@ impl Home {
 
     pub fn client(&self, script: &str, deadline: u64) -> (ChildClient, Arc<Stepped>) {
         let path = self.0.join("client");
-        let script = format!("#!/bin/sh\necho $$ > pid\necho >> starts\n{script}\n");
+        let drain = "trap '/bin/cat > /dev/null 2>&1' EXIT";
+        let script = format!("#!/bin/sh\n{drain}\necho $$ > pid\necho >> starts\n{script}\n");
         // Writing the script in a separate shell keeps its write handle private to that shell while other test
         // threads spawn children.
         let write = r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#;

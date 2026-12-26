@@ -95,15 +95,17 @@ impl ChildClient {
 
     fn wait(&self, child: &mut Child, begun: Timestamp, body: &[u8]) -> Option<Exchange> {
         let (mut input, body) = (child.stdin.take()?, body.to_vec());
-        let writing = move || input.write_all(&body);
-        thread::Builder::new().spawn(writing).ok()?;
+        let write = move || input.write_all(&body);
+        let written = thread::Builder::new().spawn(write).ok()?;
         let output = hold(child.stdout.take()?, OUTPUT_HELD)?;
         let error = hold(child.stderr.take()?, ERROR_HELD)?;
         loop {
             if let Some(status) = child.try_wait().ok()?
+                && written.is_finished()
                 && output.is_finished()
                 && error.is_finished()
             {
+                written.join().ok()?.ok()?;
                 return Some(Exchange {
                     ending: status.code().map_or(Ending::Killed, Ending::Exited),
                     output: output.join().ok()?.ok()?,

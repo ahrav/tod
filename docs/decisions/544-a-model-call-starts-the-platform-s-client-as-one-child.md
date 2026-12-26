@@ -7,8 +7,8 @@ Ticket 544. `crates/tod-model-cli/src/child.rs` holds `ChildClient`, the one imp
 **What this ends.** `543-tod-model-cli-joins-the-workspace-fourteen-crates.md` says: "The crate starts no process and
 reads no environment variable, no file and no credential." The crate now starts a process, in `ChildClient` alone. The
 rest of that sentence stands. `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md` says: "`Killed` is
-every ending of a started client that gave no exit status". An attempt whose output pipe outlives its deadline now also
-ends `Killed`, where the client's status may have been read.
+every ending of a started client that gave no exit status". An attempt whose output pipe outlives its deadline, or whose
+body was not written whole, now also ends `Killed`, where the client's status may have been read.
 
 **Four given values.** `path` is the client's file, `home` the client's home, `deadline` the milliseconds of one
 attempt and `clock` a `Clock` of the core. The adapter reads the path from no environment variable, no configuration
@@ -56,14 +56,19 @@ case reads the child's start for each of the two settings.
 serve the pipes, so a child that writes before it reads blocks nothing.
 
 **The wait.** The clock is read once ahead of the start. The child and then the clock are read every millisecond. An
-attempt ends with the child's status once the child has exited and both output pipes have ended. Where the clock reads
-the deadline or more past the first reading, the attempt ends `Killed`. So does a child that a signal ended, a failed
-read of standard output, a failed wait, and a thread that could not start. The adapter's table reads `Killed` as
-`Unknown`, which charges the hold. On every way out, a panic of the clock among them, the child is killed where it still
-runs and then polled for its exit every millisecond, at most 1,000 times. So an attempt can outlast its deadline by the
-start and by the reap, and the ticket that constructs the adapter leaves room for both under the kernel's bound. The
-reap's bound counts polls: it is about one second on an idle host and longer on a loaded one. No case observes that
-bound.
+attempt ends with the child's status once the child has exited, the body's write has ended and both output pipes have
+ended. Where the clock reads the deadline or more past the first reading, the attempt ends `Killed`. So does a child
+that a signal ended, a failed write of the body, a failed read of standard output, a failed wait, and a thread that could
+not start. The adapter's table reads `Killed` as `Unknown`, which charges the hold. On every way out, a panic of the
+clock among them, the child is killed where it still runs and then polled for its exit every millisecond, at most 1,000
+times. So an attempt can outlast its deadline by the start and by the reap, and the ticket that constructs the adapter
+leaves room for both under the kernel's bound. The reap's bound counts polls: it is about one second on an idle host and
+longer on a loaded one. No case observes that bound.
+
+**A client that does not take the body whole gives no answer.** Where it closes its standard input ahead of the body's
+end, the write fails, and the attempt reads `Unknown` whatever the client printed and whatever its status, 252 to 254
+among them. A body that fits the pipe's buffer is written whole also where the client reads none of it, so the write
+does not show that.
 
 **The bytes held.** Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one
 byte that shows a longer answer. Of standard error at most 16,385 are held: 16,384, a working figure for one structured
@@ -123,10 +128,11 @@ comes back with a third crate that starts the client or a change of the environm
 
 **Limits.**
 
-- The kill reaches the client alone. A process that the client started and that holds an output pipe keeps the attempt
-  until the deadline, and the attempt then ends `Killed` although the client's own status was read. Such a process also
-  keeps the thread of the pipe that it holds, the input's thread with its copy of the body among them. Nothing counts
-  what such attempts leave, so their processes, threads, descriptors and buffers add up across calls with no bound.
+- The kill reaches the client alone. A process that the client started and that holds an output pipe, or the input's
+  pipe with the body unread, keeps the attempt until the deadline, and the attempt then ends `Killed` although the
+  client's own status was read. Such a process also keeps the thread of the pipe that it holds, the input's thread with
+  its copy of the body among them. Nothing counts what such attempts leave, so their processes, threads, descriptors and
+  buffers add up across calls with no bound.
 - A child that the system holds in an uninterruptible wait past the reap's last poll is reaped by nobody until the host
   process ends.
 - The host keeps the default action of `SIGCHLD` and collects no child of this adapter, as `tod-runner-child` also asks.
@@ -141,8 +147,9 @@ comes back with a third crate that starts the client or a change of the environm
 - Each call's client reads the host's role anew, with one attempt and a timeout of one second, by the pairs that entry
   218 chose for a reader at a start alone. One missed read ends the client with status 253, as on a host with no role.
   The call then reads `Unauthorized`, whose recovery is `Stop`, although the role is valid.
-- `Unknown` reads the same for a deadline, a signal, a failed read of standard output, status 255 and an answer that does
-  not parse. Tod's trace stores the class alone, so it does not show how many calls the deadline ended.
+- `Unknown` reads the same for a deadline, a signal, a failed write of the body, a failed read of standard output,
+  status 255 and an answer that does not parse. Tod's trace stores the class alone, so it does not show how many calls
+  the deadline ended.
 - A host process that ends inside an attempt leaves its client running until the client ends by itself.
 - The deadline is as good as the given clock. Under a wall clock a step forward ends an attempt early as `Unknown`. The
   clock of `tod-host-os` stands still behind a step back until the wall clock has caught up, so the deadline then comes
