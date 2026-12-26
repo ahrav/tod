@@ -19,8 +19,9 @@ crate starts no program: `tod` starts the client.
   is spelled too.
 - Of a cover and a bind at one path the manager keeps the bind, so a bind at a covered path would cancel the cover. No
   bind, and neither the covered directory nor the working place, is a fixed cover or a home itself.
-- `/usr/bin/env -i` reads a leading `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first
-  wrapper word is an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
+- `/usr/bin/env -i` stands ahead of the wrapper words and again ahead of the command. It reads a leading
+  `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first wrapper word and the command's first
+  word are each an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
 - The manager expands `$NAME` in a command's words from the unit's environment, and reads `$$` as one `$`. So each `$`
   behind `--` is doubled, and the link reads its words as they were configured.
 - The unit's description is its name. With no `--description` the client joins the command's words into one, which

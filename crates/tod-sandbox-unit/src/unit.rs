@@ -29,8 +29,10 @@ impl Unit<'_> {
     pub fn words(&self) -> Option<Vec<OsString>> {
         let name = self.name;
         // `env -i` reads a leading `NAME=VALUE` as a pair.
+        let program = |word: &str| word.starts_with('/') && !word.contains('=');
         let first = self.wrap.first()?.to_str()?;
-        if !first.starts_with('/') || first.contains('=') {
+        let command = self.command.first().map(|word| word.to_str());
+        if !program(first) || !command.is_none_or(|word| word.is_some_and(program)) {
             return None;
         }
         let (hidden, cover) = (plain(self.hidden)?, plain(self.cover)?);
@@ -95,8 +97,10 @@ impl Unit<'_> {
         property(&format!("MemoryMax={MEMORY_MAX}"));
         property(&format!("TasksMax={TASKS_MAX}"));
         property("LimitCORE=0");
-        words.extend(["--", "/usr/bin/env", "-i"].map(OsString::from));
-        for word in self.wrap.iter().chain(self.command) {
+        words.push("--".into());
+        // The second `env -i` drops each variable that the wrapper sets.
+        let env = ["/usr/bin/env", "-i"].map(OsString::from);
+        for word in [&env, self.wrap, &env, self.command].concat() {
             // The manager expands `$NAME` in a command's words and reads `$$` as one `$`.
             words.push(word.to_str()?.replace('$', "$$").into());
         }

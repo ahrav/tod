@@ -99,6 +99,8 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "/usr/bin/unshare",
         "--pid",
         "--kill-child",
+        "/usr/bin/env",
+        "-i",
         "/opt/tod/bin/tod",
         "link",
         "A=$$HOME",
@@ -138,6 +140,23 @@ fn a_wrapper_or_a_path_that_would_read_as_another_word_is_refused() {
             assert_eq!(unit.words(), None, "{unit:?}");
         }
     }
+}
+
+#[test]
+fn a_command_whose_first_word_env_would_read_as_a_pair_or_an_option_is_refused() {
+    let wrap = words(&["/usr/bin/unshare"]);
+    let spelled = |first: &str| {
+        let command = words(&[first, "link"]);
+        let spelled = Unit {
+            command: &command,
+            ..unit(&wrap)
+        };
+        spelled.words().is_some()
+    };
+    for first in ["A=1", "/a=b", "-u", "tod", ""] {
+        assert!(!spelled(first), "{first:?}");
+    }
+    assert!(spelled("/opt/tod/bin/tod"), "the control");
 }
 
 const FIXED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];

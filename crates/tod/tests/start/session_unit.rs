@@ -1,14 +1,16 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tod::cli::{self, Line};
 use tod::drill::kill;
+use tod::link::{self, read_names};
 use tod::peer::Hosting;
-use tod::peer::unit::SessionUnit;
+use tod::peer::unit::{LINK_PORT, SessionUnit};
 use tod::stores::Scratch;
 use tod_core::run::{RunReply, RunRequest};
 use tod_runner_child::wire;
@@ -159,7 +161,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "word",
     ];
     let expected = format!(
-        "--user\n--quiet\n--unit={name}\n--description={name}\n--wait\n--pipe\n--collect\n{}--\n/usr/bin/env\n-i\n/usr/bin/unshare\n--pid\n{}\n",
+        "--user\n--quiet\n--unit={name}\n--description={name}\n--wait\n--pipe\n--collect\n{}--\n/usr/bin/env\n-i\n/usr/bin/unshare\n--pid\n/usr/bin/env\n-i\n{}\n",
         properties.concat(),
         command.join("\n"),
     );
@@ -185,6 +187,90 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let environment = Some("XDG_RUNTIME_DIR=/run/user/4242\0".to_owned());
     assert_eq!(scripted.wrote("environment"), environment);
     assert_eq!(scripted.wrote("errors"), Some("/dev/null\n".to_owned()));
+    scripted.finish();
+}
+
+/// The case supplies dollar-free words behind `--`, so `MANAGER` hands them to `exec` verbatim.
+const MANAGER: &str = r#"#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@" 2>"$0.errors"
+"#;
+const WRAPPER: &str = r#"export TOD_SESSION_TEST_NO_UNIT=1
+exec "$@"
+"#;
+
+#[test]
+fn a_wrapper_that_sets_the_test_variable_and_runs_its_words_starts_a_live_link() {
+    let scripted = Scripted::new("unit-wrapped");
+    let at = |path: &str| {
+        let path = scripted.scratch.path().join(path).into_os_string();
+        path.into_string().expect("a UTF-8 path")
+    };
+    let session = at(&format!("agent/sessions/{NAME}"));
+    let place = at("agent/work/0123");
+    for dir in [&session, &place] {
+        fs::create_dir_all(dir).expect("a directory");
+    }
+    let prompt = Path::new(&session).join("prompt.md");
+    fs::write(prompt, "Say what failed.").expect("the prompt");
+    fs::write(&scripted.client, MANAGER).expect("the manager's script");
+    let wrapper = at("wrapper");
+    fs::write(&wrapper, WRAPPER).expect("the wrapper's script");
+    let left = Command::new("/bin/sh")
+        .args([&wrapper, "/usr/bin/env"])
+        .env_clear()
+        .output()
+        .expect("the wrapper runs");
+    let left = String::from_utf8(left.stdout).expect("the environment it leaves");
+    let set = format!("{VARIABLE}=1");
+    assert!(left.lines().any(|pair| pair == set), "the control: {left}");
+    let line = [
+        "peer",
+        &session,
+        &place,
+        "--wrap",
+        "/bin/sh",
+        "--wrap",
+        &wrapper,
+        "--hide",
+        "/srv/tod/data",
+        "--cover",
+        &at("agent"),
+        "--",
+        "/usr/bin/touch",
+        "started",
+    ];
+    let line = cli::line(words(&line));
+    let Ok(Line::PeerWithUnit(words, unit)) = line else {
+        panic!("the words of a peer with a unit's settings: {line:?}");
+    };
+    let hosting = SessionUnit {
+        client: scripted.client.clone(),
+        user: || Ok(4242),
+        resolve: |path| Ok(path.to_owned()),
+        ..SessionUnit::new(env!("CARGO_BIN_EXE_tod").into(), words, unit)
+    };
+    let held = TcpListener::bind(("127.0.0.1", LINK_PORT));
+    let taken = held
+        .as_ref()
+        .map_or_else(io::Error::kind, |_| ErrorKind::AddrInUse);
+    assert_eq!(taken, ErrorKind::AddrInUse, "the link's port is taken");
+    let (names, rest, status) = guarded("the link behind the wrapper", move || {
+        let (input, mut output, mut link) = hosting.start().expect("the link starts");
+        let names = read_names(&mut output);
+        drop(input);
+        let mut rest = Vec::new();
+        output.read_to_end(&mut rest).expect("the output's end");
+        (names, rest, link.wait().expect("the link's exit").code())
+    });
+    let own = link::names::own().expect("the names of this process");
+    assert_eq!((names, rest, status), (Ok(own), Vec::new(), Some(1)));
+    let errors = scripted.wrote("errors");
+    let unadmitted = "tod link: the peer admitted no session\n";
+    assert_eq!(errors.as_deref(), Some(unadmitted), "no bind was tried");
+    let started = Path::new(&place).join("started").exists();
+    assert!(!started, "no program runs ahead of the answer");
     scripted.finish();
 }
 

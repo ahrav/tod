@@ -49,10 +49,13 @@ owed those three attempts. DH-5 is owed one more: a process inside the unit abor
 host, beside a control unit without `LimitCORE=0`. DH-2 is owed one more too: a write to the service's `oom_score_adj`
 from inside. Where a line shows a control unmet, the list changes by a decision file.
 
-**The unit's command** is `/usr/bin/env -i`, the wrapper words, and then `tod link` with the session's words. The
-companion's list also holds "the unit's pairs" behind `env -i`. This unit hands over none: the link's own words carry
-the configured pairs, and the link gives them to the program alone. So the link's environment is what the wrapper
-leaves, and a pair that is named like the test variable cannot switch the check off inside the unit.
+**The unit's command** is `/usr/bin/env -i`, the wrapper words, `/usr/bin/env -i` once more, and then `tod link` with
+the session's words. The companion's list also holds "the unit's pairs" behind `env -i`. This unit hands over none: the
+link's own words carry the configured pairs, and the link gives them to the program alone. The first `env -i` clears the
+environment that the wrapper gets, and the second one drops what the wrapper sets. So the link's environment is empty,
+and neither a pair that is named like the test variable nor a wrapper that sets that variable can switch the check off
+inside the unit. This holds for a wrapper that runs the words it is handed. A wrapper that starts another program, or
+that changes those words, stays trusted configuration like the rest of the deployment's.
 
 **The process table.** The wrapper has a duty beside the process namespace that it makes: it mounts a procfs of that
 namespace. A wrapper that only unshares the process namespace, such as `unshare --pid --kill-child` with no
@@ -145,7 +148,8 @@ another.
   peer's words hold a unit's settings, in a unit whose four names the peer admitted.
 - The same file: "The peer hosts the link from its own image, with an environment of one pair, two fresh pipes and its
   error stream dropped." That holds under the test variable. A live peer starts the manager's client, whose one pair is
-  `XDG_RUNTIME_DIR`, and the link in the unit gets the environment that the wrapper leaves.
+  `XDG_RUNTIME_DIR`, and the link in the unit gets an empty environment behind a wrapper that runs the words it is
+  handed.
 - The same file: "The link reads it once, whole, as UTF-8 text, behind the test variable and ahead of the bind, and the
   program receives the text in `session/prompt`." A live link reads it behind the peer's empty answer.
 - The same file: "So behind the test variable and just ahead of the start the link restores the default action, by
