@@ -194,3 +194,68 @@ fn open_makes_no_lost_part_again_and_completes_a_root_that_a_kill_left() {
         case.finish();
     }
 }
+
+#[test]
+fn open_refuses_each_bit_of_a_group_or_of_others_on_the_root_and_on_each_part() {
+    let case = Case::new("bits");
+    case.open();
+    let parts = PARTS.map(|name| case.root().join(name));
+    for dir in parts.into_iter().chain([case.root()]) {
+        for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+            let loose = Permissions::from_mode(0o700 | bit);
+            fs::set_permissions(&dir, loose).expect("loosen the directory");
+            assert_eq!(opened(&case), UNAVAILABLE, "{dir:?} {bit:o}");
+        }
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("close the directory");
+        assert_eq!(opened(&case), Ok(()), "{dir:?} as it was made");
+    }
+    case.finish();
+}
+
+#[test]
+fn open_makes_no_part_behind_a_part_that_it_refuses() {
+    for refused in 0..PARTS.len() {
+        let case = Case::new("behind");
+        for name in &PARTS[..=refused] {
+            make_private(&case.root().join(name));
+        }
+        let loose = case.root().join(PARTS[refused]);
+        fs::set_permissions(&loose, Permissions::from_mode(0o710)).expect("loosen the part");
+        assert_eq!(opened(&case), UNAVAILABLE, "{}", PARTS[refused]);
+        let stand = fs::read_dir(case.root()).expect("list the root").count();
+        assert_eq!(stand, refused + 1, "no part behind {}", PARTS[refused]);
+        case.finish();
+    }
+}
+
+#[test]
+fn a_refused_open_names_the_root_or_the_lost_part_and_what_stands_behind_it() {
+    let case = Case::new("named");
+    let unit = case.open();
+    let names = |words: [&str; 2]| {
+        let error = UnitDirectory::open(case.root()).expect_err("open is refused");
+        for word in words {
+            assert!(error.detail().contains(word), "{error:?} names {word}");
+        }
+    };
+    let root = case.root();
+    fs::set_permissions(&root, Permissions::from_mode(0o750)).expect("loosen the root");
+    names(["open the directory", "the root"]);
+    fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("close the root");
+
+    let [instances, jobs, scratch] = PARTS.map(|name| root.join(name));
+    case.reach_of(&jobs, false);
+    names(["jobs", "scratch"]);
+    case.reach_of(&jobs, true);
+    case.reach_of(&instances, false);
+    names(["instances", "jobs"]);
+    case.reach_of(&instances, true);
+
+    assert_eq!(unit.provision(task(1), UNTIL), Ok(Instance::new(1)));
+    fs::remove_dir(&scratch).expect("scratch is empty behind a call");
+    case.reach_of(&jobs, false);
+    names(["jobs", "an issued instance"]);
+    case.reach_of(&jobs, true);
+    case.open();
+    case.finish();
+}

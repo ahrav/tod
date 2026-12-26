@@ -76,3 +76,28 @@ fn open_makes_no_part_on_a_target_whose_open_flags_are_unknown() {
     assert_eq!(made(), PARTS.len());
     fs::remove_dir_all(root).expect("remove the case's directory");
 }
+
+#[test]
+fn a_private_directory_is_refused_for_a_user_that_does_not_own_it() {
+    let dir = case_dir("owner");
+    let owner = super::run_user().expect("read this process's user");
+    super::check_private_dir(&dir, owner).expect("the owner's private directory");
+    for other in [owner ^ 1, owner.wrapping_add(1), u32::MAX - owner] {
+        let error = super::check_private_dir(&dir, other).expect_err("another user's directory");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{other}");
+    }
+    fs::remove_dir_all(dir).expect("remove the case's directory");
+}
+
+#[test]
+fn a_root_that_a_group_reaches_fails_setup_with_its_name_and_the_kind_of_the_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = case_dir("kind");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o750)).expect("loosen the root");
+    let error = open_parts(&root, Some(0)).expect_err("a root that a group reaches");
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(error.to_string().starts_with("the root: "), "{error}");
+    let made = fs::read_dir(&root).expect("list the root").count();
+    assert_eq!(made, 0, "a refused root gains no part");
+    fs::remove_dir_all(root).expect("remove the case's directory");
+}

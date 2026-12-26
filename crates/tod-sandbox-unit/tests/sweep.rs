@@ -83,6 +83,68 @@ fn the_source_names_no_type_that_starts_a_program() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn children_of_this_process() -> (Vec<String>, Vec<String>) {
+    const PARENT: usize = 1;
+    const CMINFLT_AND_CMAJFLT: [usize; 2] = [8, 10];
+    let fields_behind_the_name = |process: &str| {
+        let stat = fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+        let (_, behind) = stat.rsplit_once(')')?;
+        let fields = behind.split_whitespace().map(str::to_owned);
+        Some(fields.collect::<Vec<_>>())
+    };
+    let own = fields_behind_the_name("self").expect("read this process's line");
+    let waited_for = CMINFLT_AND_CMAJFLT.map(|place| own[place].clone());
+    let this = std::process::id().to_string();
+    let listed = fs::read_dir("/proc").expect("list the processes");
+    let standing = listed
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|process| {
+            fields_behind_the_name(process).is_some_and(|fields| fields[PARENT] == this)
+        });
+    (standing.collect(), waited_for.to_vec())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn each_call_of_a_job_s_life_leaves_this_process_with_no_child() {
+    let before = children_of_this_process();
+    let (case, unit, instance) = provisioned("child");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::Duplicate));
+    let other_version = kind_of(unit.submit(instance, job(2), b""));
+    assert_eq!(other_version, Err(PortErrorKind::Refused));
+    assert_eq!(unit.log(job(1), 0, 1).map(|log| log.next), Ok(0));
+    for handle in [
+        ResourceHandle::Job(job(1)),
+        ResourceHandle::Workspace(instance),
+    ] {
+        assert_eq!(unit.probe(handle), Presence::Live);
+    }
+    assert_eq!(unit.provision(task(2), UNTIL), Ok(Instance::new(2)));
+    assert_eq!(unit.held(task(1)).map(|held| held.len()), Ok(1));
+    assert_eq!(unit.sweep(EARLY).map(|arrivals| arrivals.len()), Ok(1));
+    assert_eq!(unit.sent(job(1)), Ok(()));
+    assert_eq!(unit.release(instance), Ok(()));
+    assert_eq!(case.open().sweep(UNTIL), Ok(vec![]));
+    assert_eq!(unit.held(task(2)), Ok(vec![]));
+    let after = children_of_this_process();
+    assert_eq!(
+        after, before,
+        "a call started a process: the children that stand, then the faults of those waited for"
+    );
+    case.finish();
+}
+
+#[test]
+fn the_crate_s_root_forbids_unsafe_code_so_that_no_raw_call_builds() {
+    let root = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+    let root = root.expect("read the crate's root");
+    let forbids = root.lines().any(|line| line == "#![forbid(unsafe_code)]");
+    assert!(forbids, "the crate's root forbids no unsafe code");
+}
+
 #[test]
 fn a_standing_result_keeps_its_line_through_a_later_pass() {
     let (case, unit, instance) = provisioned("standing");
