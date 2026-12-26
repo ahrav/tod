@@ -99,7 +99,12 @@ impl Case {
         self.finish();
     }
 
-    fn kill_in_call(&self, at: usize, named: fn(&Report) -> (u32, u64)) -> Arc<AtomicUsize> {
+    fn kill_in_call(
+        &self,
+        at: usize,
+        named: fn(&Report) -> (u32, u64),
+        depth: usize,
+    ) -> Arc<AtomicUsize> {
         let kills = Arc::new(AtomicUsize::new(0));
         let (calls, counted) = (AtomicUsize::new(0), Arc::clone(&kills));
         let working = place(&self.sessions, self.task);
@@ -107,6 +112,10 @@ impl Case {
             if calls.fetch_add(1, Ordering::SeqCst) + 1 == at {
                 let (pid, started) = named(&agent::read_report(&working));
                 if !Identity::at(pid, started).gone() {
+                    let parent = |pid| peer::stat(pid).map(|(_, parent, _)| parent);
+                    let line = std::iter::successors(Some(pid), |pid| parent(*pid));
+                    let above = line.take(depth + 1).last();
+                    assert_eq!(above, Some(std::process::id()), "{pid} at depth {depth}");
                     kill9(pid);
                     counted.fetch_add(1, Ordering::SeqCst);
                 }
@@ -224,7 +233,7 @@ fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
 #[test]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
     let mut case = Case::new("wired-peer", launch);
-    let kills = case.kill_in_call(2, |report| report.grandparent);
+    let kills = case.kill_in_call(2, |report| report.grandparent, 1);
     let armed = case.run_to_its_end();
     let admitted = [(EndCause::AnswerFailed, 2), (EndCause::PeerGone, 3)];
     assert!(admitted.contains(&armed), "{armed:?}");
@@ -236,7 +245,7 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
 #[test]
 fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
     let mut case = Case::new("wired-link", launch);
-    let kills = case.kill_in_call(1, |report| report.parent);
+    let kills = case.kill_in_call(1, |report| report.parent, 2);
     assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 2));
     let [one, two, three] = BODIES;
     case.finished_by_a_fresh_session(&[one, one, two, three]);

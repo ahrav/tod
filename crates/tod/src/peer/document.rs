@@ -61,8 +61,10 @@ mod tests {
             TurnEnd::Cancelled,
             TurnEnd::Failed,
         ] {
-            let checked = check(end, br#"{"act":"quiet"}"#);
-            assert_eq!(checked, Err(Refusal::Turn), "{end:?}");
+            for document in [r#"{"act":"quiet"}"#, "", r#"{"act":"unknown"}"#] {
+                let checked = check(end, document.as_bytes());
+                assert_eq!(checked, Err(Refusal::Turn), "{end:?} {document:?}");
+            }
         }
     }
 

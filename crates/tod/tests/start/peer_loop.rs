@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use tod::link::{BODY_MAX, TurnEnd, write_answer, write_call, write_end};
-use tod::peer::{Ended, HostSide, Hosting, run};
+use tod::peer::{Ended, HostSide, Hosting, LinkProcess, run};
 use tod::session::{self, Settings};
 use tod::stores::Scratch;
 use tod_core::ports::model_access::ModelRecovery;
@@ -19,6 +19,7 @@ use tod_runner_child::wire;
 
 use crate::PART;
 use crate::agent::{self, Act};
+use crate::peer::identity::Identity;
 use crate::peer::{guarded, task};
 
 pub const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
@@ -179,18 +180,12 @@ impl Hosting for ScriptedLink {
 
 fn played(replies: &[RunReply], frames: &[Vec<u8>], behind: Behind) -> (Ended, Vec<Entry>) {
     let log = Log::default();
-    let host = ScriptedHost {
-        log: log.clone(),
-        replies: replies.iter().cloned().collect(),
-    };
     let link = ScriptedLink {
         log: log.clone(),
         written: frames.concat(),
         behind,
     };
-    let ended = guarded("the peer's loop", move || run(host, Some(link)));
-    let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
-    (ended, log.clone())
+    looped(&log, faulty(&log, None, replies), link)
 }
 
 fn events() -> Vec<EventId> {
@@ -221,8 +216,12 @@ fn call(body: &[u8]) -> Vec<u8> {
 }
 
 fn end(end: TurnEnd) -> Vec<u8> {
+    end_with(end, QUIET)
+}
+
+fn end_with(end: TurnEnd, document: &str) -> Vec<u8> {
     let mut frame = Vec::new();
-    write_end(&mut frame, end, QUIET.as_bytes()).expect("an end frame");
+    write_end(&mut frame, end, document.as_bytes()).expect("an end frame");
     frame
 }
 
@@ -317,6 +316,10 @@ fn a_busy_call_is_asked_once_more_and_every_other_refusal_ends_the_session() {
         (vec![recover(ModelRecovery::Compact)], &waiting, &once),
         (vec![recover(ModelRecovery::BackOff)], &waiting, &once),
         (vec![recover(ModelRecovery::Retry)], &waiting, &once),
+        (vec![recover(ModelRecovery::Stop)], &waiting, &once),
+        (vec![refused(RunRefusal::WrongTask)], &waiting, &once),
+        (vec![refused(RunRefusal::Quiet)], &waiting, &once),
+        (vec![refused(RunRefusal::TooLarge)], &waiting, &once),
         (vec![refused(RunRefusal::Denied)], &finished, &once),
         (vec![refused(RunRefusal::Invalid)], &waiting, &once),
         (vec![refused(RunRefusal::OutcomeUnknown)], &waiting, &once),
@@ -342,6 +345,26 @@ fn a_failed_turn_and_an_output_that_ends_with_no_end_frame_commit_no_step() {
 }
 
 #[test]
+fn a_turn_or_a_document_that_the_check_refuses_commits_no_step() {
+    for (turn, document) in [
+        (TurnEnd::EndTurn, ""),
+        (TurnEnd::EndTurn, r#"{"act":"quiet","v":1}"#),
+        (TurnEnd::EndTurn, r#"{"act":"unknown"}"#),
+        (TurnEnd::MaxTokens, QUIET),
+        (TurnEnd::MaxTurnRequests, QUIET),
+        (TurnEnd::Refusal, QUIET),
+        (TurnEnd::Cancelled, QUIET),
+        (TurnEnd::Failed, QUIET),
+    ] {
+        let replies = [context(), RunReply::Stepped];
+        let frames = [end_with(turn, document)];
+        let found = played(&replies, &frames, Behind::OutputClosed);
+        let expected = (Ended::NoStep, hosted(&[Entry::Ended]));
+        assert_eq!(found, expected, "{turn:?} {document:?}");
+    }
+}
+
+#[test]
 fn a_refused_context_starts_no_link_and_a_busy_step_is_asked_once_more() {
     let frames = [end(TurnEnd::EndTurn)];
     let too_large = [refused(RunRefusal::TooLarge)];
@@ -352,6 +375,73 @@ fn a_refused_context_starts_no_link_and_a_busy_step_is_asked_once_more() {
     let repeated = hosted(&[Entry::Ended, stepped(), stepped()]);
     let found = played(&busy, &frames, Behind::OutputClosed);
     assert_eq!(found, (Ended::Stepped, repeated));
+}
+
+#[test]
+fn every_refusal_but_busy_ends_the_peer_at_its_context_and_at_its_step() {
+    let recover = [
+        ModelRecovery::BackOff,
+        ModelRecovery::Compact,
+        ModelRecovery::Retry,
+        ModelRecovery::Stop,
+    ];
+    let others = [
+        RunRefusal::Denied,
+        RunRefusal::WrongTask,
+        RunRefusal::OutcomeUnknown,
+        RunRefusal::Quiet,
+        RunRefusal::TooLarge,
+        RunRefusal::Invalid,
+    ];
+    let frames = [end(TurnEnd::EndTurn)];
+    let shut = vec![Entry::Sent(RunRequest::WakeContext)];
+    let one = hosted(&[Entry::Ended, stepped()]);
+    for refusal in others.into_iter().chain(recover.map(RunRefusal::Recover)) {
+        let name = format!("{refusal:?}");
+        let refusal = refused(refusal);
+        let at_context = [refusal.clone(), context(), RunReply::Stepped];
+        let found = played(&at_context, &frames, Behind::OutputClosed);
+        assert_eq!(found, (Ended::NoStep, shut.clone()), "context: {name}");
+        let at_step = [context(), refusal, RunReply::Stepped];
+        let found = played(&at_step, &frames, Behind::OutputClosed);
+        assert_eq!(found, (Ended::NoStep, one.clone()), "step: {name}");
+    }
+}
+
+#[test]
+fn a_peer_with_no_hosting_reads_the_contexts_reply_ahead_of_its_refusal() {
+    let sent = Entry::Sent(RunRequest::WakeContext);
+    for (reply, ended, expected) in [
+        (
+            context(),
+            Ended::OutsideTest,
+            vec![sent.clone(), Entry::Context],
+        ),
+        (
+            refused(RunRefusal::TooLarge),
+            Ended::NoStep,
+            vec![sent.clone()],
+        ),
+    ] {
+        let log = Log::default();
+        let host = faulty(&log, None, &[reply]);
+        let found = guarded("the peer's loop", move || run(host, None::<ScriptedLink>));
+        assert_eq!(found, ended);
+        let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*log, expected, "{ended:?}");
+    }
+}
+
+#[test]
+fn the_links_wait_collects_it_and_its_exit_status_decides_nothing() {
+    for script in ["exit 0", "exit 1", "kill -9 $$"] {
+        let link = Command::new("/bin/sh").args(["-c", script]).spawn();
+        let link = link.expect("a shell starts");
+        let identity = Identity::of(link.id());
+        let waited = guarded("the wait for the link", move || LinkProcess::end(link));
+        assert!(identity.gone(), "{script}: the link is collected");
+        assert!(waited.is_ok(), "{script}: {waited:?}");
+    }
 }
 
 #[test]

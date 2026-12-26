@@ -33,7 +33,8 @@ read. `main` is that caller in the binary, and builds one only where `in_test` h
 table gains the binary's four features, since its cases run the built binary. The gate's command keeps its words, and
 the guide's sentence on it changes. The gate's two nextest commands for the package `tod` build that binary with two
 feature sets at one path, so they run one after the other in one target directory, never at one time. Beside a run of
-the other command, a case of `start` can meet the build with no runner.
+the other command, a case of `start` can meet the build with no runner, and the case of `tests/session.rs` that reads
+the fixed line of a build with no runner can meet the build that holds one.
 
 - Old: "`cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
   descriptor check, whose feature no default build of `tod` holds"

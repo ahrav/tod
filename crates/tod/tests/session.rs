@@ -81,20 +81,50 @@ fn names(dir: &Path) -> Vec<OsString> {
         .collect()
 }
 
+fn mode(path: &Path) -> u32 {
+    let found = fs::symlink_metadata(path).expect("the path stands");
+    found.permissions().mode()
+}
+
+fn assert_private(dir: &Path) {
+    let inherited = mode(dir.parent().expect("a root")) & 0o2000;
+    assert_eq!(mode(dir), 0o040_700 | inherited, "{}", dir.display());
+}
+
+const LAUNCHED: &str = "launched-under-022";
+
 #[test]
 fn a_launch_makes_two_private_directories_and_returns_the_peers_words_alone() {
+    if std::env::args().any(|word| word == LAUNCHED) {
+        launches_under_the_mask_022();
+        println!("{LAUNCHED} to its end");
+        return;
+    }
+    let case = "a_launch_makes_two_private_directories_and_returns_the_peers_words_alone";
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 022 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", case, "--nocapture", LAUNCHED])
+        .output()
+        .expect("the child runs");
+    let out = String::from_utf8_lossy(&child.stdout);
+    let err = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{out} {err}");
+    let line = format!("{LAUNCHED} to its end\n");
+    assert!(out.contains(&line), "{out} {err}");
+}
+
+fn launches_under_the_mask_022() {
     let roots = Roots::new("session-launch");
-    let root = fs::symlink_metadata(&roots.settings.sessions).expect("the root stands");
-    let wide = root.permissions().mode() & 0o077;
-    assert_ne!(wide, 0, "the mask leaves a bit for the launch to narrow");
+    let wide = mode(&roots.settings.sessions) & 0o077;
+    assert_eq!(wide, 0o055, "the mask leaves bits for the launch to narrow");
     let prompt = "é".repeat(PROMPT_MAX / 2);
     assert_eq!(prompt.len(), PROMPT_MAX);
     for task in [task(1), task(2)] {
         let words = launch(&roots.settings, task, prompt.as_bytes()).expect("a launch");
         let (session, place) = roots.paths(task);
         for dir in [&session, &place] {
-            let found = fs::symlink_metadata(dir).expect("the directory stands");
-            assert_eq!(found.permissions().mode(), 0o040_700, "{}", dir.display());
+            assert_private(dir);
         }
         assert_eq!(names(&session), ["prompt.md"]);
         let written = fs::read(session.join("prompt.md")).expect("the prompt");
@@ -120,8 +150,15 @@ fn a_launch_makes_two_private_directories_and_returns_the_peers_words_alone() {
 fn a_launch_remakes_the_directories_of_an_earlier_session() {
     let roots = Roots::new("session-remade");
     roots.stood(task(1));
-    launch(&roots.settings, task(1), b"new").expect("a launch");
     let (session, place) = roots.paths(task(1));
+    for dir in [&session, &place] {
+        let wide = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(dir, wide).expect("a wide old directory");
+    }
+    launch(&roots.settings, task(1), b"new").expect("a launch");
+    for dir in [&session, &place] {
+        assert_private(dir);
+    }
     assert_eq!(names(&session), ["prompt.md"]);
     let prompt = fs::read(session.join("prompt.md")).expect("the prompt");
     assert_eq!(prompt, b"new");
@@ -140,6 +177,7 @@ fn a_symbolic_link_at_the_tasks_path_is_removed_and_its_target_keeps_its_files()
     launch(&roots.settings, task(1), b"p").expect("a launch");
     let found = fs::symlink_metadata(&place).expect("the working place stands");
     assert!(found.is_dir(), "the link is gone: {found:?}");
+    assert_private(&place);
     let kept = fs::read_to_string(target.join("kept")).expect("the target's file");
     assert_eq!(kept, "kept");
     roots.finish();

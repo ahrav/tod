@@ -47,6 +47,32 @@ launch of the task fails the same way until a hand clears the path. The session 
 removed first. #509 fixes the removal and writes no case for such a tree. The limit ends with the sandbox unit, under
 which host code walks no tree that a program wrote.
 
+**A tree of any depth.** `remove_dir_all` calls itself once for each level of a tree and holds one open directory a
+level. Where the program left a chain deeper than the process's free descriptors, the launch fails with
+`Directory(TooManyOpenFiles)`, and a later launch over that tree under the same limits fails the same way. Where the
+stack runs out first, the process that called `launch` aborts, and the caller reads no `Unlaunched`. The session
+directory is gone by then in both cases. Only a case calls `launch` today. The ticket that wires the launch into the
+service bounds the removal itself or runs it outside the worker's process, since a depth that is read ahead of the
+removal can grow behind the read.
+
+**A mount under a task's path.** The removal follows no symbolic link, and it compares no device. So it walks into a
+file system that is mounted at either path or below one, can delete the entries there, and then fails at the mount
+point. A failed launch puts nothing back. The caller owes two paths with no mount point at any depth, bind mounts
+included, and `launch` checks none of that. No code of this increment mounts one.
+
+**The time of the removal.** The launch removes the old trees on its caller's thread, so its time grows with the entries
+that the program left. This ticket bounds neither and measured neither. A case calls `launch` ahead of the pass that
+submits the run. The hook named below calls it inside `submit`, under the lock of the starts and in the worker's pass.
+The ticket that builds the hook first reads the wall time of `launch` over a populated working place, with the count of
+entries and the state of the cache controlled, and holds it against the lease's renewal point and its term.
+
+**Settings that step 1 passes and no launch can carry out.** Equal roots, two spellings of one directory and an absent
+working root fail at a create, behind the removal. A NUL byte in the working root fails at the removal of the working
+place. A NUL byte in a pair or in a word of the program passes the launch, and the start of the peer fails. None of
+them starts a session, and what is removed is what every launch of the task removes. The create that fails where the
+name stands is the guard on the two roots, and it also catches two spellings, which a comparison of the paths would
+miss. The ticket that wires the launch into the service reads these settings and judges them once, at its start.
+
 **One caller, a case.** A case hands the launch to the runner with the landed `ChildRunner::set_launch`, ahead of the
 pass that submits the run. No command of the binary calls `launch`. The runner's hook that builds a launch at a submit,
 `ChildRunner::on_submit`, will take a function from a task's id to a `Launch` and call it behind the duplicate check of
