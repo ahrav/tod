@@ -47,5 +47,20 @@ for any caller at any time.
 4. A measured row of the interleaving that reads otherwise than `New` on the submit, one result at the next pass,
    `Gone` on `probe` and `Refused` on `log`.
 
-**The measured row.** A probe measures the interleaving, in a session that built none of the ticket. The row is
-recorded with its result when it stands, and this entry states no result of it.
+**The measured row.** The interleaving was measured on 26 December 2026, with this result.
+
+A copy of the adapter with one added stop in `submit` between the read of the instance and the put; one run, by a session that built none of the ticket, on the draft's head `4a701fc1`.
+
+| Call, in order | Answer |
+|---|---|
+| second `release(instance)` inside the first's `submit` | `Ok(())`; `held` is empty |
+| first `submit(instance, id, v1)` | `Ok(New)`; `jobs/<id>/job` stands |
+| `probe(Job(id))`, `log(id, 0, 1)` | `Gone`, `Refused`: ahead of the pass, behind it and behind `sent` |
+| `submit(instance, id, v1)` again | `Ok(Duplicate)` |
+| the next pass, and one more ahead of `sent` | one arrival each time: key the id's 32 digits, kind `tool-result`, payload `not started: no command`, correlation id the job's |
+| `sent(id)`, then a pass | `Ok(())`, no arrival |
+| `submit(instance, fresh id, v1)` with no stall | `Refused` |
+
+The caller holds `New` for a job that every probe reads as `Gone`, and one result for it arrives at the next pass.
+
+This row meets the decision panel's condition for the form as built.

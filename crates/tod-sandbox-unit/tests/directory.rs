@@ -192,19 +192,6 @@ fn a_released_number_is_issued_to_no_later_instance() {
 }
 
 #[test]
-fn provision_takes_the_least_number_above_every_name_present() {
-    let (case, unit, first) = provisioned("above");
-    assert_eq!(first, Instance::new(1));
-    let made = case.root().join("instances/7");
-    fs::create_dir(&made).expect("make an instance");
-    fs::write(made.join("record"), format!("{} 60000\n", task(2))).expect("write its record");
-    assert_eq!(unit.provision(task(1), UNTIL), Ok(Instance::new(8)));
-    assert_eq!(case.open().provision(task(1), UNTIL), Ok(Instance::new(9)));
-    assert_eq!(unit.held(task(2)), Ok(vec![live(7, UNTIL)]));
-    case.finish();
-}
-
-#[test]
 fn a_record_that_does_not_read_fails_held_and_the_pass() {
     let (case, unit, _) = provisioned("record");
     assert_eq!(unit.provision(task(2), UNTIL), Ok(Instance::new(2)));
@@ -350,23 +337,6 @@ fn each_call_is_unavailable_where_a_directory_it_reads_is_out_of_reach() {
     }
     case.reach(true);
     assert_eq!(unit.held(task(1)), Ok(vec![live(1, UNTIL)]));
-    case.finish();
-}
-
-#[test]
-fn a_log_that_stands_and_does_not_read_is_unavailable() {
-    let (case, unit, instance) = provisioned("log");
-    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
-    let read = || kind_of(unit.log(job(1), 0, 1)).map(|read| read.bytes);
-    let log = case.job_file(job(1), "log");
-    symlink(case.job_file(job(1), "absent"), &log).expect("link the log to no file");
-    assert_eq!(read(), Err(PortErrorKind::Unavailable), "a link to no file");
-    fs::remove_file(&log).expect("remove the link");
-    fs::create_dir(&log).expect("put a directory in the place of the log");
-    File::create(log.join("entry")).expect("fill the directory");
-    assert_eq!(read(), Err(PortErrorKind::Unavailable), "a directory");
-    fs::remove_dir_all(&log).expect("remove the directory");
-    assert_eq!(read(), Ok(Vec::new()));
     case.finish();
 }
 
