@@ -6,8 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,11 +17,12 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Value, json};
 
 const HEAD_BYTES: usize = 16 * 1024;
+const HEADERS: usize = 64;
 /// The greatest length of an answer's body in bytes.
 const ANSWER_BYTES: u64 = 4 << 20;
-/// `TOD_FRONT_ROOT` must contain one or two root certificates.
 const ROOTS: usize = 2;
-/// One second under the gateway's own limit of 29, so that the caller reads this program's answer.
+const CONNECT: Duration = Duration::from_secs(5);
+const READER: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(28);
 
 type Fault = Box<dyn std::error::Error>;
@@ -36,26 +38,46 @@ struct Answer {
 }
 
 impl Answer {
-    fn header(&self, name: &str) -> Option<&str> {
+    fn headers(&self, name: &str) -> impl Iterator<Item = &str> {
         self.head
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers(name).next()
+    }
+
+    /// `Ok(None)` means connection closure marks the end of the body.
+    fn length(&self) -> Result<Option<u64>, Fault> {
+        if self.status < 200 || self.header("transfer-encoding").is_some() {
+            return Err("the answer has a framing that is not read".into());
+        }
+        let refused = "the answer states no single length";
+        let mut lengths = self.headers("content-length");
+        match (lengths.next(), lengths.next()) {
+            (None, _) => Ok(None),
+            (Some(length), None) if length.bytes().all(|b| b.is_ascii_digit()) => {
+                length.parse().map(Some).map_err(|_| refused.into())
+            }
+            _ => Err(refused.into()),
+        }
     }
 }
 
-fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result<Answer, Fault> {
+fn opened(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result<Answer, Fault> {
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
     let mut read = Vec::new();
     let mut part = [0; HEAD_BYTES];
     loop {
-        let mut lines = [httparse::EMPTY_HEADER; 64];
-        let mut answer = httparse::Response::new(&mut lines);
-        if let httparse::Status::Complete(at) = answer.parse(&read)? {
-            let status = answer.code.ok_or("an answer with no status")?;
-            let head: Vec<(String, String)> = answer
+        let mut lines = [httparse::EMPTY_HEADER; HEADERS];
+        let mut parsed = httparse::Response::new(&mut lines);
+        if let httparse::Status::Complete(at) = parsed.parse(&read)? {
+            let status = parsed.code.ok_or("an answer with no status")?;
+            let head = parsed
                 .headers
                 .iter()
                 .map(|h| {
@@ -65,30 +87,11 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
                     )
                 })
                 .collect();
-            let mut answer = Answer {
+            return Ok(Answer {
                 status,
                 head,
                 body: read.split_off(at),
-            };
-            // An answer that states no length ends with its connection, and TLS tells such an end from a cut.
-            let length: Option<u64> = answer
-                .header("content-length")
-                .map(str::parse)
-                .transpose()?;
-            if let Some(length) = length
-                && length > ANSWER_BYTES
-            {
-                return Err(format!("the answer states {length} bytes").into());
-            }
-            let most = length
-                .unwrap_or(ANSWER_BYTES + 1)
-                .saturating_sub(answer.body.len() as u64);
-            stream.take(most).read_to_end(&mut answer.body)?;
-            let read = answer.body.len() as u64;
-            if read > ANSWER_BYTES || length.is_some_and(|length| length != read) {
-                return Err(format!("the answer has {read} bytes and states {length:?}").into());
-            }
-            return Ok(answer);
+            });
         }
         let room = HEAD_BYTES - read.len();
         if room == 0 {
@@ -101,28 +104,65 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
     }
 }
 
-/// One request to the platform's own programs beside this one. HTTP/1.0 asks them for an answer in one piece.
-fn plain(address: &str, head: &str, body: &[u8]) -> Result<Answer, Fault> {
-    exchange(&mut TcpStream::connect(address)?, head, body)
+/// `whole` stops at the declared length and rejects both a short body and excess bytes already buffered with the head.
+/// For a connection-delimited body, `whole` reads to EOF or until it detects a byte beyond `ANSWER_BYTES`.
+fn whole(stream: &mut impl Read, mut answer: Answer) -> Result<Answer, Fault> {
+    let length = answer.length()?;
+    if let Some(length) = length
+        && length > ANSWER_BYTES
+    {
+        return Err(format!("the answer states {length} bytes").into());
+    }
+    let most = length
+        .unwrap_or(ANSWER_BYTES + 1)
+        .saturating_sub(answer.body.len() as u64);
+    stream.take(most).read_to_end(&mut answer.body)?;
+    let read = answer.body.len() as u64;
+    if read > ANSWER_BYTES || length.is_some_and(|length| length != read) {
+        return Err(format!("the answer has {read} bytes and states {length:?}").into());
+    }
+    Ok(answer)
+}
+
+fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result<Answer, Fault> {
+    let answer = opened(stream, head, body)?;
+    whole(stream, answer)
+}
+
+fn dialed(address: &str, wait: Option<Duration>) -> Result<TcpStream, Fault> {
+    let socket = TcpStream::connect(address)?;
+    socket.set_read_timeout(wait)?;
+    socket.set_write_timeout(wait)?;
+    Ok(socket)
 }
 
 /// A value of the parameter store, by the platform's own reader that runs beside this program.
 fn parameter(variable: &str) -> Result<Vec<u8>, Fault> {
+    let (name, token) = (setting(variable)?, setting("AWS_SESSION_TOKEN")?);
+    let mut reader = dialed("localhost:2773", Some(READER))
+        .map_err(|fault| format!("{variable} does not read: {fault}"))?;
+    stored(&mut reader, variable, &name, &token)
+}
+
+fn stored(
+    reader: &mut (impl Read + Write),
+    variable: &str,
+    name: &str,
+    token: &str,
+) -> Result<Vec<u8>, Fault> {
     let head = format!(
-        "GET /systemsmanager/parameters/get?withDecryption=true&name={} HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: {}\r\n\r\n",
-        setting(variable)?.replace('/', "%2F"),
-        setting("AWS_SESSION_TOKEN")?
+        "GET /systemsmanager/parameters/get?withDecryption=true&name={} HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: {token}\r\n\r\n",
+        name.replace('/', "%2F"),
     );
-    let answer = plain("localhost:2773", &head, &[])?;
+    let answer = exchange(reader, &head, &[])
+        .map_err(|fault| format!("{variable} does not read: {fault}"))?;
     if answer.status != 200 {
         return Err(format!("{variable} does not read: {}", answer.status).into());
     }
-    let value: Value = serde_json::from_slice(&answer.body)?;
-    Ok(value["Parameter"]["Value"]
-        .as_str()
-        .ok_or("a parameter with no value")?
-        .as_bytes()
-        .to_vec())
+    serde_json::from_slice(&answer.body)
+        .ok()
+        .and_then(|value: Value| Some(value["Parameter"]["Value"].as_str()?.into()))
+        .ok_or_else(|| format!("{variable} reads as no value").into())
 }
 
 #[expect(deprecated, reason = "the provider is ring, as in the host's listener")]
@@ -134,7 +174,26 @@ fn bad(name: &str) -> Fault {
     format!("{name} holds no value of its form").into()
 }
 
+fn nested(text: &str) -> bool {
+    let mut open = None;
+    for line in text.split(['\n', '\r']) {
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if open.is_some() {
+                return true;
+            }
+            let label = rest.trim_end_matches(['-', ' ']).len();
+            open = Some(&rest[..label + rest[label..].find('-').unwrap_or(0)]);
+        } else if open.is_some_and(|label| line.starts_with(&format!("-----END {label}-----"))) {
+            open = None;
+        }
+    }
+    false
+}
+
 fn certificates(name: &str, text: &[u8]) -> Result<Vec<CertificateDer<'static>>, Fault> {
+    if std::str::from_utf8(text).map_or(true, nested) {
+        return Err(bad(name));
+    }
     let all: Vec<_> = CertificateDer::pem_slice_iter(text)
         .collect::<Result<_, _>>()
         .map_err(|_| bad(name))?;
@@ -219,6 +278,17 @@ fn logged(fault: Fault) -> Fault {
     format!("the host's certificate is refused: {kind}").into()
 }
 
+/// TLS verifies the host certificate against `name`; TCP connects to the first socket address resolved from `address`.
+fn target(name: &str, address: &str) -> Result<(ServerName<'static>, SocketAddr), Fault> {
+    let name = ServerName::try_from(name.to_owned()).map_err(|_| bad("TOD_FRONT_HOST_NAME"))?;
+    let address = address
+        .to_socket_addrs()
+        .map_err(|fault| format!("TOD_FRONT_HOST gives no address: {fault}"))?
+        .next()
+        .ok_or("TOD_FRONT_HOST gives no address")?;
+    Ok((name, address))
+}
+
 /// Sends the request of `event` to the host and returns the host's answer in the gateway's form.
 fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
     let asked = |value: &Value| {
@@ -232,25 +302,22 @@ fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
     let path =
         asked(&event["requestContext"]["resourcePath"]).ok_or("the gateway names no path")?;
     let method = asked(&event["httpMethod"]).ok_or("the gateway names no method")?;
-    let text = event["body"].as_str().unwrap_or_default();
-    let body = if event["isBase64Encoded"] == true {
-        decoded(text)?
-    } else {
-        text.as_bytes().to_vec()
+    let body: Cow<[u8]> = match (&event["body"], &event["isBase64Encoded"]) {
+        (Value::Null, Value::Null | Value::Bool(_)) => Cow::default(),
+        (Value::String(text), Value::Null | Value::Bool(false)) => text.as_bytes().into(),
+        (Value::String(text), Value::Bool(true)) => decoded(text)?.into(),
+        _ => return Err("the gateway gives the body in no known form".into()),
     };
     let name = setting("TOD_FRONT_HOST_NAME")?;
-    let address = setting("TOD_FRONT_HOST")?
-        .to_socket_addrs()?
-        .next()
-        .ok_or("the host has no address")?;
-    let socket = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
+    let (verified, address) = target(&name, &setting("TOD_FRONT_HOST")?)?;
+    let socket = TcpStream::connect_timeout(&address, CONNECT)?;
     socket.set_read_timeout(Some(WAIT))?;
     socket.set_write_timeout(Some(WAIT))?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {name}\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let session = ClientConnection::new(way.clone(), ServerName::try_from(name)?)?;
+    let session = ClientConnection::new(way.clone(), verified)?;
     let answer = exchange(&mut StreamOwned::new(session, socket), &head, &body)?;
     let kind = answer
         .header("content-type")
@@ -260,41 +327,62 @@ fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
     )
 }
 
+/// On an event fault, `turn` sends an empty 502 response and writes one line to `log`.
+fn turn<S: Read + Write>(
+    runtime: &str,
+    mut dial: impl FnMut(Option<Duration>) -> Result<S, Fault>,
+    serve: impl FnOnce(&[u8]) -> Result<Value, Fault>,
+    mut log: impl FnMut(String),
+) -> Result<(), Fault> {
+    let head =
+        format!("GET /2018-06-01/runtime/invocation/next HTTP/1.0\r\nHost: {runtime}\r\n\r\n");
+    let mut socket = dial(None)?;
+    let next = opened(&mut socket, &head, &[])?;
+    if next.status != 200 {
+        return Err(format!("the runtime interface answers {}", next.status).into());
+    }
+    let id = next
+        .header("lambda-runtime-aws-request-id")
+        .ok_or("an invocation with no id")?
+        .to_string();
+    let answer = whole(&mut socket, next)
+        .and_then(|event| serve(&event.body))
+        .unwrap_or_else(|fault| {
+            log(format!("front: {id}: {}", logged(fault)));
+            json!({ "statusCode": 502, "headers": {}, "body": "" })
+        })
+        .to_string();
+    drop(socket);
+    let head = format!(
+        "POST /2018-06-01/runtime/invocation/{id}/response HTTP/1.0\r\nHost: {runtime}\r\nContent-Length: {}\r\n\r\n",
+        answer.len()
+    );
+    let status = exchange(&mut dial(Some(WAIT))?, &head, answer.as_bytes())?.status;
+    let says = format!("front: {id}: the runtime interface answers {status}");
+    match status {
+        202 => Ok(()),
+        500.. => Err(says.into()),
+        _ => {
+            log(says);
+            Ok(())
+        }
+    }
+}
+
 fn main() -> Result<(), Fault> {
     let runtime = setting("AWS_LAMBDA_RUNTIME_API")?;
     let mut ready = None;
     loop {
-        let next = plain(
-            &runtime,
-            &format!("GET /2018-06-01/runtime/invocation/next HTTP/1.0\r\nHost: {runtime}\r\n\r\n"),
-            &[],
-        )?;
-        let id = next
-            .header("lambda-runtime-aws-request-id")
-            .ok_or("an invocation with no id")?
-            .to_string();
-        // The values are read at the first request, since their reader answers from then on.
-        let answer = match &ready {
-            Some(way) => Ok(Arc::clone(way)),
-            None => way(parameter),
-        }
-        .and_then(|way| {
-            ready = Some(Arc::clone(&way));
-            forward(&way, &serde_json::from_slice(&next.body)?)
-        })
-        .unwrap_or_else(|fault| {
-            println!("front: {id}: {}", logged(fault));
-            json!({ "statusCode": 502, "headers": {}, "body": "" })
-        })
-        .to_string();
-        plain(
-            &runtime,
-            &format!(
-                "POST /2018-06-01/runtime/invocation/{id}/response HTTP/1.0\r\nHost: {runtime}\r\nContent-Length: {}\r\n\r\n",
-                answer.len()
-            ),
-            answer.as_bytes(),
-        )?;
+        let serve = |event: &[u8]| {
+            // The values are read at the first request, since their reader answers from then on.
+            let way = match &ready {
+                Some(way) => way,
+                None => ready.insert(way(parameter)?),
+            };
+            forward(way, &serde_json::from_slice(event)?)
+        };
+        let dial = |wait| dialed(&runtime, wait);
+        turn(&runtime, dial, serve, |line| println!("{line}"))?;
     }
 }
 
@@ -393,6 +481,192 @@ mod tests {
 
         assert_eq!(ask(&stated(5), 9, 1), (Ok(5), stated(5).len() + 5));
         assert!(ask(&stated(5), 9, STEP).0.is_err(), "more than it states");
+
+        assert_eq!((HEAD_BYTES, bound), (16_384, 4_194_304));
+        assert_eq!([CONNECT, READER, WAIT].map(|w| w.as_secs()), [5, 5, 28]);
+        let lines = |count: usize| {
+            let others = "x: y\r\n".repeat(count - 1);
+            format!("HTTP/1.1 200 OK\r\n{others}Content-Length: 5\r\n\r\n")
+        };
+        assert_eq!(ask(&lines(64), 5, STEP).0, Ok(5));
+        assert!(ask(&lines(65), 5, STEP).0.is_err(), "65 header lines");
+    }
+
+    #[test]
+    fn an_answer_whose_framing_is_not_read_is_a_fault() {
+        let unread = "the answer has a framing that is not read";
+        let lengths = "the answer states no single length";
+        for (status, lines, says) in [
+            (200, "Transfer-Encoding: chunked\r\n", unread),
+            (
+                200,
+                "transfer-encoding: gzip\r\nContent-Length: 5\r\n",
+                unread,
+            ),
+            (100, "", unread),
+            (101, "Content-Length: 5\r\n", unread),
+            (200, "Content-Length: 5\r\ncontent-length: 9\r\n", lengths),
+            (200, "Content-Length: 5\r\nContent-Length: 5\r\n", lengths),
+            (200, "Content-Length: +5\r\n", lengths),
+            (200, "Content-Length: 5, 5\r\n", lengths),
+            (200, "Content-Length: five\r\n", lengths),
+            (200, "Content-Length:\r\n", lengths),
+            (200, "Content-Length: 18446744073709551616\r\n", lengths),
+        ] {
+            let head = format!("HTTP/1.1 {status} OK\r\n{lines}\r\n");
+            let mut peer = Peer(format!("{head}hello").into_bytes(), 0, Vec::new(), 1);
+            let fault = exchange(&mut peer, "", &[])
+                .map(|answer| answer.body)
+                .unwrap_err();
+            assert_eq!(fault.to_string(), says, "{lines:?}");
+            assert_eq!(peer.1, head.len(), "refused ahead of the body: {lines:?}");
+        }
+        let zeros = "HTTP/1.1 200 OK\r\nContent-Length: 005\r\n\r\n";
+        assert_eq!(peered(zeros, "hello"), Ok(b"hello".to_vec()));
+    }
+
+    fn peered(head: &str, body: &str) -> Result<Vec<u8>, String> {
+        let mut peer = Peer(format!("{head}{body}").into_bytes(), 0, Vec::new(), 1);
+        let read = exchange(&mut peer, "", &[]);
+        read.map(|answer| answer.body)
+            .map_err(|fault| fault.to_string())
+    }
+
+    fn answered(status: &str, lines: &str, body: &str) -> Peer {
+        let length = body.len();
+        let answer = format!("HTTP/1.1 {status}\r\n{lines}Content-Length: {length}\r\n\r\n{body}");
+        Peer(answer.into_bytes(), 0, Vec::new(), 1000)
+    }
+
+    #[test]
+    fn a_parameter_is_read_by_its_name_and_a_fault_names_its_variable_alone() {
+        let ask = |mut peer: Peer| {
+            let read = stored(&mut peer, "TOD_FRONT_KEY", "/tod/key", "a-token");
+            let sent = "GET /systemsmanager/parameters/get?withDecryption=true&name=%2Ftod%2Fkey HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: a-token\r\n\r\n";
+            assert_eq!(String::from_utf8(peer.2).unwrap(), sent);
+            read.map_err(|fault| fault.to_string())
+        };
+        let held = r#"{"Parameter":{"Name":"other","Value":"the value"}}"#;
+        assert_eq!(ask(answered("200 OK", "", held)), Ok(b"the value".to_vec()));
+        for (status, body, says) in [
+            ("400 Bad Request", "a-secret", "does not read: 400"),
+            ("400 Bad Request", held, "does not read: 400"),
+            ("200 OK", "a-secret", "reads as no value"),
+            (
+                "200 OK",
+                r#"{"Parameter":{"Value":7}}"#,
+                "reads as no value",
+            ),
+        ] {
+            let says = Err(format!("TOD_FRONT_KEY {says}"));
+            assert_eq!(ask(answered(status, "", body)), says, "{body}");
+        }
+        let cut = Peer(b"HTTP/1.1 200 OK\r\n".to_vec(), 0, Vec::new(), 1000);
+        let says = "TOD_FRONT_KEY does not read: the connection ended with no answer";
+        assert_eq!(ask(cut), Err(says.to_owned()));
+    }
+
+    /// The tuple contains the turn result, the log, and the requests sent to `next` and `posted`, in that order.
+    fn turned(
+        next: Peer,
+        posted: Peer,
+        serve: impl FnOnce(&[u8]) -> Result<Value, Fault>,
+    ) -> (Result<(), String>, Vec<String>, [String; 2]) {
+        let (mut peers, mut waits, mut log) = ([next, posted], Vec::new(), Vec::new());
+        let mut given = peers.iter_mut();
+        let dial = |wait| {
+            waits.push(wait);
+            Ok(given.next().unwrap())
+        };
+        let done = turn("runtime", dial, serve, |line| log.push(line));
+        assert!([None, Some(WAIT)].starts_with(&waits), "{waits:?}");
+        let sent = peers.map(|peer| String::from_utf8(peer.2).unwrap());
+        (done.map_err(|fault| fault.to_string()), log, sent)
+    }
+
+    const ID: &str = "Lambda-Runtime-Aws-Request-Id: an-id\r\n";
+    const POLL: &str = "GET /2018-06-01/runtime/invocation/next HTTP/1.0\r\nHost: runtime\r\n\r\n";
+
+    fn post(answer: &str) -> String {
+        let length = answer.len();
+        format!(
+            "POST /2018-06-01/runtime/invocation/an-id/response HTTP/1.0\r\nHost: runtime\r\nContent-Length: {length}\r\n\r\n{answer}"
+        )
+    }
+
+    #[test]
+    fn a_fault_of_an_event_gives_an_empty_502_and_one_line_of_the_log() {
+        let empty = post(r#"{"body":"","headers":{},"statusCode":502}"#);
+        let taken = || answered("202 Accepted", "", "");
+
+        let serve = |event: &[u8]| Ok(json!(String::from_utf8(event.to_vec())?));
+        let (done, log, sent) = turned(answered("200 OK", ID, "an event"), taken(), serve);
+        assert_eq!((done, log), (Ok(()), vec![]));
+        assert_eq!(sent, [POLL.to_owned(), post(r#""an event""#)]);
+
+        let refused = |_: &[u8]| {
+            let refused = rustls::CertificateError::NotValidForNameContext {
+                expected: ServerName::try_from("host.example")?,
+                presented: vec!["DnsName(\"another.example\")".to_owned()],
+            };
+            Err(std::io::Error::other(rustls::Error::from(refused)).into())
+        };
+        let (done, log, sent) = turned(answered("200 OK", ID, "{}"), taken(), refused);
+        let line = "front: an-id: the host's certificate is refused: NotValidForNameContext";
+        assert_eq!((done, log), (Ok(()), vec![line.to_owned()]));
+        assert_eq!(sent, [POLL.to_owned(), empty.clone()]);
+
+        let bound = usize::try_from(ANSWER_BYTES).unwrap();
+        let stated = format!(
+            "HTTP/1.1 200 OK\r\n{ID}Content-Length: {}\r\n\r\n",
+            bound + 1
+        );
+        let unstated = format!("HTTP/1.1 200 OK\r\n{ID}\r\n");
+        for (head, says) in [
+            (stated, format!("the answer states {} bytes", bound + 1)),
+            (
+                unstated,
+                format!("the answer has {} bytes and states None", bound + 1),
+            ),
+        ] {
+            let event = [head.as_bytes(), &vec![b'a'; bound + 1]].concat();
+            let next = Peer(event, 0, Vec::new(), 64 * 1024);
+            let (done, log, sent) = turned(next, taken(), |_| unreachable!());
+            assert_eq!((done, log), (Ok(()), vec![format!("front: an-id: {says}")]));
+            assert_eq!(sent, [POLL.to_owned(), empty.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_status_of_the_runtime_interface_is_named() {
+        let served = |_: &[u8]| Ok(json!("an answer"));
+        let posted = |status: &str| {
+            let next = answered("200 OK", ID, "{}");
+            let (done, log, _) = turned(next, answered(status, "", "a-secret"), served);
+            (done, log)
+        };
+        let line = |status| format!("front: an-id: the runtime interface answers {status}");
+        assert_eq!(posted("413 Too Large"), (Ok(()), vec![line(413)]));
+        assert_eq!(posted("500 Error"), (Err(line(500)), vec![]));
+        let none = || Peer(Vec::new(), 0, Vec::new(), 1);
+        for (next, says) in [
+            (
+                answered("500 Error", "", "a-secret"),
+                "the runtime interface answers 500",
+            ),
+            (answered("200 OK", "", "{}"), "an invocation with no id"),
+        ] {
+            let (done, log, _) = turned(next, none(), served);
+            assert_eq!((done, log), (Err(says.to_owned()), vec![]));
+        }
+        let (done, log, _) = turned(answered("200 OK", ID, "{}"), none(), served);
+        assert_eq!(
+            (done, log),
+            (
+                Err("the connection ended with no answer".to_owned()),
+                vec![]
+            )
+        );
     }
 
     struct Cut(Peer);
@@ -473,7 +747,17 @@ mod tests {
             ("/requestContext/resourcePath", "path"),
             ("/httpMethod", "method"),
         ] {
-            for text in ["", "a b", "a\r\nx-tod-principal:b", "a\nb", "a\u{7f}", "é"] {
+            for text in [
+                "",
+                "a b",
+                "a\tb",
+                "a\0b",
+                "a\rb",
+                "a\nb",
+                "a\r\nx-tod-principal:b",
+                "a\u{7f}",
+                "é",
+            ] {
                 let mut event = json!({
                     "httpMethod": "POST", "body": "",
                     "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
@@ -524,6 +808,54 @@ mod tests {
         assert_eq!(fault, refused);
     }
 
+    #[test]
+    fn a_body_of_another_form_is_refused_and_an_absent_one_is_empty() {
+        let event = |body: Value, flag: Value| {
+            json!({
+                "httpMethod": "POST", "body": body, "isBase64Encoded": flag,
+                "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+            })
+        };
+        let says = |event: &Value| forward(&trusting_none(), event).unwrap_err().to_string();
+        let refused = "the gateway gives the body in no known form";
+        for (body, flag) in [
+            (json!({ "a": "a-secret" }), json!(false)),
+            (json!(7), Value::Null),
+            (json!("Zg=="), json!("true")),
+            (json!("Zg=="), json!(1)),
+            (Value::Null, json!("true")),
+        ] {
+            assert_eq!(says(&event(body, flag)), refused);
+        }
+        for (body, flag) in [
+            (Value::Null, json!(false)),
+            (Value::Null, json!(true)),
+            (json!("Zg"), json!(false)),
+            (json!("Zg"), Value::Null),
+            (json!("Zg=="), json!(true)),
+        ] {
+            assert_eq!(says(&event(body, flag)), "TOD_FRONT_HOST_NAME is not set");
+        }
+    }
+
+    #[test]
+    fn a_host_out_of_its_form_is_named_by_its_variable() {
+        let says = |name, address| target(name, address).unwrap_err().to_string();
+        let (name, address) = target("host.example", "192.0.2.1:443").unwrap();
+        assert_eq!(name.to_str(), "host.example");
+        assert_eq!(address.to_string(), "192.0.2.1:443");
+        assert_eq!(
+            says("https://host.example", "192.0.2.1:443"),
+            "TOD_FRONT_HOST_NAME holds no value of its form"
+        );
+        let fault = says("host.example", "192.0.2.1");
+        assert!(
+            fault.starts_with("TOD_FRONT_HOST gives no address: "),
+            "{fault}"
+        );
+        assert!(!fault.contains("192.0.2.1"), "{fault}");
+    }
+
     fn identity() -> (String, String) {
         let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         (made.cert.pem(), made.signing_key.serialize_pem())
@@ -543,6 +875,41 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_opens_inside_another_makes_its_value_a_fault() {
+        let ((first, key), (second, _)) = (identity(), identity());
+        let note = "-----BEGIN NOTE-----\n";
+        let encoded = second.split_once('\n').unwrap().1;
+        let encoded = encoded.split_once("-----END").unwrap().0;
+        let certificate = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n";
+        let inside = format!("{first}{note}{encoded}{certificate}");
+        let closed = format!("{first}a line\n{note}{encoded}-----END NOTE-----\n{second}");
+        let read = |text: &str| CertificateDer::pem_slice_iter(text.as_bytes()).count();
+        assert_eq!(
+            (read(&inside), read(&closed)),
+            (2, 2),
+            "the library's reader"
+        );
+        let made = |root: &str, chain: &str| {
+            way(|variable| {
+                let value = match variable {
+                    "TOD_FRONT_ROOT" => root,
+                    "TOD_FRONT_CERT" => chain,
+                    _ => &key,
+                };
+                Ok(value.as_bytes().to_vec())
+            })
+            .map(|_| ())
+            .map_err(|fault| fault.to_string())
+        };
+        assert_eq!(made(&closed, &closed), Ok(()));
+        for inside in [&inside, &inside.replace('\n', "\r")] {
+            let says = |variable| Err(format!("{variable} holds no value of its form"));
+            assert_eq!(made(inside, &first), says("TOD_FRONT_ROOT"));
+            assert_eq!(made(&first, inside), says("TOD_FRONT_CERT"));
+        }
+    }
+
+    #[test]
     fn a_value_out_of_its_form_is_named_by_its_variable_alone() {
         let ((certificate, key), (other, _)) = (identity(), identity());
         let framed =
@@ -556,6 +923,9 @@ mod tests {
                     "TOD_FRONT_CERT" => chain,
                     _ => return Err(variable.into()),
                 };
+                if value == "unread" {
+                    return Err("a value is read ahead of its turn".into());
+                }
                 Ok(value.as_bytes().to_vec())
             })
         };
@@ -568,6 +938,8 @@ mod tests {
             (certificate, key, &other, "TOD_FRONT_KEY"),
             (certificate, key, "secret", "TOD_FRONT_CERT"),
             (certificate, key, &no_certificate, "TOD_FRONT_CERT"),
+            ("secret", "unread", "unread", "TOD_FRONT_ROOT"),
+            (certificate, "secret", "unread", "TOD_FRONT_KEY"),
         ] {
             let fault = made(root, key, chain).unwrap_err().to_string();
             assert_eq!(fault, format!("{named} holds no value of its form"));
@@ -586,6 +958,15 @@ mod tests {
             logged(refused.into()).to_string(),
             "the host's certificate is refused: NotValidForNameContext"
         );
+        let inner = rustls::OtherError(Arc::new(Error::other("a-secret (of the peer)")));
+        for (error, kind) in [
+            (rustls::CertificateError::Other(inner), "Other"),
+            (rustls::CertificateError::UnknownIssuer, "UnknownIssuer"),
+        ] {
+            let refused = Error::new(ErrorKind::InvalidData, rustls::Error::from(error));
+            let says = format!("the host's certificate is refused: {kind}");
+            assert_eq!(logged(refused.into()).to_string(), says);
+        }
         let ended = Error::new(ErrorKind::UnexpectedEof, "the peer ended the session");
         assert_eq!(
             logged(ended.into()).to_string(),

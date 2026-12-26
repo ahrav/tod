@@ -11,8 +11,8 @@ stands.
 The reason. The gateway hands each admitted request to a function, so the function stands on the path of every
 caller, and it writes the line by which the host knows the caller. Its source stood outside the repository, where no
 case and no review of the repository read it. The crate starts from that measured source and keeps its behavior but for
-the bounds of `548-the-bounds-of-the-front-s-function.md`, its own decoder of an encoded body and the fault texts below,
-and the workspace's checks now read it at every head.
+the bounds and the rule on an answer's end in `548-the-bounds-of-the-front-s-function.md`, its own decoder of an encoded
+body, and the refusals and fault texts below, and the workspace's checks now read it at every head.
 
 The form has one limit: a party that may call the function directly, or change it, can name any caller to the host.
 Who may do either is the deployment's to grant.
@@ -23,18 +23,70 @@ the event is refused. A value with a line end could write a second `x-tod-princi
 ahead of the connection. Of what the caller sent, the body alone goes on. The function reads no header of the caller,
 so a caller's own `x-tod-principal` reaches no host.
 
+The body is the event's member `body`. An absent or null member is an empty body, and a string goes on as its bytes, or
+decoded where `isBase64Encoded` is true. A body of another type, or a flag that is neither a boolean nor null, is
+refused ahead of the connection.
+
+The host's gate asks more of a request. It also refuses a principal that holds a comma or is longer than 2,048 bytes
+(`218-the-principal-is-one-header-read-on-a-verified-connection-al.md`), and a method and path outside its own table.
+The function sends such a request on. Where the gate's 403 reaches the function, the caller reads that 403 and the log
+holds no line, since only a fault writes one.
+
+**What the function reads of its environment.** The deployment sets five variables. `TOD_FRONT_ROOT`, `TOD_FRONT_CERT`
+and `TOD_FRONT_KEY` each hold the name of a parameter, whose value is the PEM text. `TOD_FRONT_HOST` holds the host's
+address with its port, and `TOD_FRONT_HOST_NAME` the name that the host's certificate is verified for. The platform
+sets `AWS_LAMBDA_RUNTIME_API`, the address of its runtime interface, and `AWS_SESSION_TOKEN`, the token for its
+parameter reader.
+
+The host has a variable `TOD_FRONT_CERT` of its own, and the two values have different forms. The host's value is a set
+of pinned leaves in any order. The function's value is one ordered chain: its first certificate belongs to the key of
+`TOD_FRONT_KEY` and equals a leaf of the host's set, and any further certificate is an intermediate. One parameter can
+serve both while it holds one leaf alone.
+
 **What the function trusts.** The TLS client's root store starts empty and takes the certificates of the value that
 `TOD_FRONT_ROOT` names. The host's certificate has to verify under them for the name in `TOD_FRONT_HOST_NAME`.
 Session resumption is off, so each connection runs each of these checks. The values come from the platform's
 parameter reader on loopback, which takes the function's own session token in a header. The token goes to that reader
 alone. The function reads the three values until they make a client and then keeps that client, so a replaced root,
 certificate or key takes effect only where a new copy of the function starts. To end the trust in a root, the
-deployment also ends each running copy.
+deployment also ends each running copy. The function's copies of the key's text are released unzeroed, since the client
+that it keeps holds the signing key for as long as the process runs.
+
+A replacement therefore has an order:
+
+- A root. Write the old root and the new one to the value, and end each running copy. Then let the host present a
+  certificate under the new root. Then write the new root alone, and end each running copy again. A copy that holds the
+  old root alone gives 502 to every caller once the host presents a certificate under the new one.
+- The certificate with its key. The function and the host need separate parameters for this time. Add the new leaf to
+  the host's set beside the old leaf and start the host again, since the host reads its set at a start alone. Then write
+  the function's chain and its key, and end each running copy. Then take the old leaf out of the host's set and start
+  the host again. The old leaf stays in the set, and inside its validity, until each copy that holds it has ended.
+- A first value that has the right form and is the wrong value. The function keeps the client of such a value too, so
+  correct the value and end each running copy.
+
+The values of the root and of the certificate pass the listener's rule on PEM text ahead of the TLS library's reader: a
+text in which a `-----BEGIN ` line stands inside an open block is refused with the fault of its variable. From such a
+text that reader can return a certificate that no block encodes, as
+`218-the-listener-s-seam-gains-the-trust-anchor-and-the-principal.md` states. The rule, `nested`, stands in this crate
+as a copy, since the crate depends on no crate of the workspace. A block that lost its `-----BEGIN ` line, a closed
+block of another label, and a block whose `-----BEGIN ` mark shares a line with the end of the block ahead of it are
+text outside the blocks for that reader. Each can drop a certificate from a value with no fault, and none adds a root. A
+value left with no certificate is refused. The listener also refuses a chain whose later certificate does not parse. The
+function parses its first certificate alone, and the host's verifier judges the rest.
 
 **What a fault says.** A fault behind the read of an event's id gives the caller status 502 with no body and the log
-one line, `front: <id>: <fault>`. A fault of the runtime interface itself ends the process, with the fault on standard
-error. No fault's text holds a byte of a key, a certificate, the session token or a body. Four texts follow from that
-rule, or from the operator who reads them:
+one line, `front: <id>: <fault>`. An event whose body is over its bound is such a fault. A fault of the runtime
+interface itself ends the process, with the fault on standard error: a poll that gives no event with an id, a connection
+to that interface that breaks off, or a status of 500 or above for an answer's post. Any other status for that post but
+202 gives the log the line `front: <id>: the runtime interface answers <status>`, and the function goes on to the next
+event.
+
+A refusal of the host's gate, for any of its causes, can read as this 502 where the function is still writing the body:
+the host closes with the body unread, and the write then meets the reset that
+`217-the-working-figures-of-the-listener.md` records.
+
+No fault's text holds a byte of a key, a certificate, the session token or a body. Five texts follow from that rule, or
+from the operator who reads them:
 
 - A host's certificate that the TLS library refuses is logged by the kind of the refusal alone, such as
   `NotValidForNameContext` or `UnknownIssuer`. The library's own text for a wrong name lists the names of the
@@ -43,9 +95,12 @@ rule, or from the operator who reads them:
   it.
 - A value that the parameter reader answers with a status other than 200 is named by its variable, as in
   `TOD_FRONT_KEY does not read: 400`. The variable's own text stays out, since a deployment that sets the key itself
-  there, in the place of its name, would else find the key in the log.
+  there, in the place of its name, would else find the key in the log. A connection to that reader that fails or passes
+  its limit is named in the same way, and an answer of status 200 with no value reads `TOD_FRONT_KEY reads as no value`.
 - A value of `TOD_FRONT_CERT` whose first `CERTIFICATE` section holds no certificate is named by that variable. A key
   that belongs to another certificate reads as the fault of `TOD_FRONT_KEY`.
+- A value of `TOD_FRONT_HOST_NAME` that is no name, and one of `TOD_FRONT_HOST` that gives no address, are named by
+  their variables. The second also gives the system's reason.
 
 **The provider.** This entry also amends two entries on the TLS provider. The first sentence of
 `217-ring-is-the-tls-provider-and-nothing-else.md` gives `ring` the listener's TLS and no other role: `ring` is from

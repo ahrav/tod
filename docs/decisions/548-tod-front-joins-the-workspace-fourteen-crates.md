@@ -16,7 +16,9 @@ of the replaced entry stands. The workspace's member pattern `crates/*` takes th
 `crates/tod-front` joins the table of "Four crates, each with its layer" with layer `bin`, `publish = false`, and the
 role of the managed front's function. It implements no port, so it is no adapter. It is shipped and stands on every
 caller's path, so it is no tool. It depends on no crate of the workspace, no crate depends on it, and nothing in the
-repository starts it. It forbids unsafe code and stores nothing. An archive's file name and build profile belong to
+repository starts it. The words `tod-front operator` that the operator's call hands the platform's client
+(`381-a-command-on-a-held-root-goes-through-the-named-front.md`) name that client's model of the front's API and not this
+binary. It forbids unsafe code and stores nothing. An archive's file name and build profile belong to
 the build of that archive, so the crate holds no profile and no lock of its own.
 
 Its direct dependencies, each with default features off and each on the line that a manifest of the workspace already
@@ -31,7 +33,8 @@ holds, counted with `cargo tree -e normal,build` and checked with `cargo deny ch
 
 The lock file gains the crate's own entry and no other package. The listener's case
 `each_manifest_names_ring_alone_and_the_built_listener_installs_it` counts the manifests that name `rustls`: it read two
-and now reads three.
+and now reads three. Issue #548 admits no change of a landed case, and this one figure stands by the lead's ruling on
+request `548-provider-case`. Every other line of the case stands, and its check of each manifest reads the new one too.
 
 **The decoder of an encoded body stands in the crate.** The gateway marks a body that it encoded, and the function
 decodes it with one function, `decoded`: the standard alphabet of RFC 4648 with padding, whole or refused. It was
