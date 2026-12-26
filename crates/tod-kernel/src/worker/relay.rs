@@ -510,7 +510,7 @@ const fn map(
         KernelError::LeaseLost | KernelError::NotLeased => Err(EndCause::LeaseLost),
         KernelError::TaskCancelled => Err(EndCause::Cancelled),
         KernelError::Unavailable if settling => Err(EndCause::Unsettled),
-        KernelError::Denied(_) => Ok(RunRefusal::Denied),
+        KernelError::Denied(_) | KernelError::Paused => Ok(RunRefusal::Denied),
         KernelError::WrongTask => Ok(RunRefusal::WrongTask),
         KernelError::Contended if dispatched => Ok(RunRefusal::OutcomeUnknown),
         KernelError::Contended => Ok(RunRefusal::Busy),
@@ -518,7 +518,6 @@ const fn map(
         KernelError::NotBuilt
         | KernelError::Refused
         | KernelError::LeaseHeld
-        | KernelError::Paused
         | KernelError::RestartBound
         | KernelError::SourceUnreadable
         | KernelError::NotFound(_)
@@ -540,21 +539,19 @@ mod tests {
     use super::map;
     use crate::KernelError;
 
-    /// `Paused` and `RestartBound` are answers of `claim`, which no relayed verb calls. `map` sorts both with
-    /// `LeaseHeld`, as `RunRefusal::Invalid`, whatever the turn settles or dispatched.
     #[test]
-    fn map_sorts_the_two_refusals_of_claim_with_lease_held() {
-        let claims = [
-            KernelError::LeaseHeld,
-            KernelError::Paused,
-            KernelError::RestartBound,
+    fn map_sorts_a_pause_as_denied_and_the_restart_bound_with_lease_held() {
+        let sorted = [
+            (KernelError::LeaseHeld, RunRefusal::Invalid),
+            (KernelError::Paused, RunRefusal::Denied),
+            (KernelError::RestartBound, RunRefusal::Invalid),
         ];
-        for error in claims {
+        for (error, refusal) in sorted {
             for settling in [false, true] {
                 for dispatched in [false, true] {
                     assert_eq!(
                         map(&error, settling, dispatched),
-                        Ok(RunRefusal::Invalid),
+                        Ok(refusal),
                         "{error:?}, settling {settling}, dispatched {dispatched}"
                     );
                 }
