@@ -353,7 +353,6 @@ mod acceptance {
         }
 
         mod replay {
-
             use tod_core::records::{
                 CorrelationId, EffectKind, EventId, EventStatus, Operation, OperationId,
                 OperationState, TaskId, TaskState, Timestamp, WaitState,
@@ -694,6 +693,7 @@ mod acceptance {
                 };
                 let asked = |submit: &Submit| (submit.job, submit.command.clone());
                 assert_eq!(asked(died), asked(again), "{at_submit}");
+                assert_eq!(run.world.posted(), clean.world.posted(), "{at_submit}");
 
                 let at_send = format!("{at}: a kill behind the mark with no write");
                 let mut run = Run::new(world, &new);

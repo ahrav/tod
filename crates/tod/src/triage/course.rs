@@ -891,6 +891,8 @@ mod tests {
         for (beside, expected) in [
             (confirmed, sent(&verdict(), b"stored")),
             (own("note", OperationState::Confirmed), Move::Exit),
+            (own("note", OperationState::Dispatched), Move::Exit),
+            (own("note", OperationState::Intended), Move::Exit),
             (own("report", OperationState::Failed), Move::Exit),
             (own("report", OperationState::Unknown), Move::Exit),
         ] {
@@ -901,11 +903,6 @@ mod tests {
                 let step = woken_beside(intended(&stored), &rows, &[], &[event(1)]).1;
                 assert_eq!(step, expected, "{beside:?}");
             }
-        }
-        for state in [OperationState::Intended, OperationState::Dispatched] {
-            let foreign = own("note", state);
-            let step = woken_beside(intended(&foreign), &[foreign], &[], &[event(1)]).1;
-            assert_eq!(step, Move::Exit, "a foreign row {state:?}");
         }
         for state in [OperationState::Failed, OperationState::Unknown] {
             let own = own(&verdict(), state);

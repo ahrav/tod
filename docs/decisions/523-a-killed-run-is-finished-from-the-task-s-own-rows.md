@@ -20,7 +20,8 @@ only where the row's id is one of the two ids that the task's judgments have at 
 **Read (d)** gives an exit code only where exactly one event carries the wait's correlation id, names the task, stands in
 its compartment and is `Handled`, and where its line types. Every other case with a `Completed` wait is "untyped", and no
 blob of a foreign event is read. A read that a store fails is an error of the launch, as it is for read (a), and gives none
-of the three values. The two values "untyped" and "nothing" stay apart because the course treats them
+of the three values. So a result line that its store refuses for good keeps the task from ending, also behind a stored
+judgment. The two values "untyped" and "nothing" stay apart because the course treats them
 apart. An untyped result was read, so the task is judged without a reproduction. A result that was not read ends the run,
 and the next launch reads again.
 
@@ -44,8 +45,8 @@ from bytes that the replayed build writes. The log is also refused once the inst
 Behind an answer that reads `Confirmed` the course finishes the task and lists the context's pending events. `Failed` and `Unknown`, and an
 operation outside the two ids, end the run ahead of these rows.
 
-**Why the stored bytes.** The kernel replaces the payload of an `Intended` row with the bytes of the request and refuses no
-request for a difference. A fresh session could choose another act, and the kernel refuses a finish while a second operation is not
+**Why the stored bytes.** The kernel replaces the payload of an `Intended` row with the bytes of the request and, while the
+row has store versions left for a send, refuses no request for a difference. A fresh session could choose another act, and the kernel refuses a finish while a second operation is not
 `Confirmed`. So the stored judgment is sent again as it stands, with no session. The kernel reads no byte of a request
 over a row past `Intended` and sends the stored bytes, so the payload there is empty.
 
@@ -72,7 +73,7 @@ states that this kill alone does not. One stops the handle inside the sandbox's 
 the one write behind the mark that stores `Dispatched`, so the fresh worker meets that row with no write at the
 destination.
 
-The fresh worker starts one millisecond past the lease's expiry. That is ahead of the wait's deadline, with the call's
+The fresh worker starts one millisecond past the lease's expiry where the task holds a lease. That is ahead of the wait's deadline, with the call's
 instance live. A restart behind the deadline can settle the wait with no result, and the report then states no
 reproduction. No leg holds that case.
 
@@ -82,7 +83,7 @@ reproduction. No leg holds that case.
 - The row W5: "an operation outside the task's two derived ids, or one that is not `Confirmed`", with the move `Exit`. It
   stands for an operation outside the two ids, and for `Failed` and `Unknown`.
 - "An operation of the task that is not `Confirmed` ends each run with no step." It stands for `Failed` and `Unknown`, and
-  for one run where the bytes of an `Intended` row were not read.
+  for each run whose launch read no bytes for an `Intended` row.
 - "It compares the bundle's `finding` alone. That the build, the seed and the invariant derive that finding is checked
   where host code types the delivery, in `typed`, and not again here." The course now checks both.
 

@@ -55,7 +55,6 @@ impl Sandbox for Jobs {
             Some(Record::Wait(wait)) => Some(wait.state),
             _ => None,
         };
-
         let reached = !self.dies.swap(false, Ordering::Relaxed);
         let mut submits = self.submits.lock().unwrap_or_else(PoisonError::into_inner);
         submits.push(Submit {

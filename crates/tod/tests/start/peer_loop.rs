@@ -981,14 +981,14 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
     assert_eq!(cut, (vec![Event::Cut], turns(32)));
     let judged = hosts(triage(), failed, &answers);
     assert_eq!(judged, (vec![ended], turns(32)));
-    let busy = [&answers[..31], &[refused(RunRefusal::Busy)], &answers].concat();
-    let (behind, mut log) = hosts(triage(), calls(32), &busy);
-    assert_eq!(behind, [Event::Cut]);
-    assert_eq!(log.pop(), Some(Entry::Ended));
-    assert_eq!(log.pop(), Some(asked(b"x")));
-    let mut sent = turns(31);
-    sent.pop();
-    assert_eq!(log, sent);
+    for ahead in [0, 31] {
+        let busy = [&answers[..ahead], &[refused(RunRefusal::Busy)], &answers].concat();
+        let (behind, log) = hosts(triage(), calls(32), &busy);
+        assert_eq!(behind, [Event::Cut], "Busy behind {ahead} answers");
+        let sends = log.iter().filter(|entry| **entry == asked(b"x"));
+        assert_eq!(sends.count(), 32, "Busy behind {ahead} answers");
+        assert_eq!(log.last(), Some(&Entry::Ended));
+    }
     let broken = Event::Ended(TurnEnd::Failed, vec![]);
     let relayed = hosts(Plain::default(), calls(33), &answers);
     assert_eq!(relayed, (vec![broken], turns(33)));
