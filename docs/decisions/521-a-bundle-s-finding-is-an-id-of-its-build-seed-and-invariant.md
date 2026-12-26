@@ -6,6 +6,11 @@ function, `finding(build: &str, seed: u64, invariant: &str) -> Result<SubjectId,
 `FINDING_ENCODING`, the version byte 1. Two deliveries of one failure have one finding: the signature takes no delivery
 key and no artifact.
 
+**The ruling.** On 26 December 2026 the campaign's decision panel ruled on the form as built, both seats passing.
+Admitted as built are the signature in the port's file, the version byte 1, the hashed bytes in their order, the id at
+the time 0 with the digest's bytes 6 to 15, the fixed values and the three rules. A commit that edits a pinned id brings
+the change back to the panel.
+
 **The derivation, in order.**
 
 1. The build's byte length and then the invariant's pass the landed `check_len`, so a text of 0 bytes is `Malformed` and
@@ -34,7 +39,12 @@ byte is hashed first and cannot be read back from the id. A new version gives a 
 from the first deployed store on:
 
 1. The hashed bytes of version 1 and the two known answers are fixed values. They are never edited, and the derivation
-   never changes without a new version byte.
+   never changes without a new version byte. The cases of the port's file pin five ids, and all five are fixed values
+   under this rule: the two known answers; the further id of rule 2, `000000000000ae68bdb49d583696a062`;
+   `000000000000fb11c1872a81a8af969c` for a build of 256 bytes `b`, the seed 1 and an invariant of 256 bytes `i`; and
+   `0000000000007f4dbb5a3894ddaad592` for the build U+00C9, the seed 1 and the invariant U+00E9. Each was also computed
+   by a tool that shares none of `finding`'s own code: the ticket's probe hashed the bytes, written with standard
+   commands, with the BLAKE3 command-line tool, and read the five ids from the digests.
 2. The identity is the triple as the envelope's typing gives it: the build and the invariant as their UTF-8 bytes
    unchanged, with no trim, case fold or normalization, and the seed as a `u64`. A change of the typing that gives
    another triple for bytes that typed as a bundle before is a change of the finding.
@@ -49,6 +59,10 @@ and "The values a stored identity accepts, the key identities and `DeliveryId` a
 rests on the version byte of the operation id's entry, cited above. The ticket that builds a second version states how one
 finding keeps one id across the two, as `3-admission-reuses-stored-operation-ids-across-encoding-versio.md` asks for an
 operation id. Rule 2 is this file's own.
+
+**The time part.** The time part 0 is no time, and a finding's id sorts ahead of every id minted at a real time. The id
+type's own description, 48 bits of milliseconds since the Unix epoch and then 80 random bits, does not describe a
+finding's id. No code reads a finding's time.
 
 **The width.** An id holds 80 digest bits. A second triple with a given id costs about 2^80 digests, and two triples of
 one id cost about 2^40.
