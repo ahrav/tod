@@ -74,11 +74,6 @@ pub struct ModelCli {
     submitted: Mutex<BTreeSet<CorrelationId>>,
 }
 
-struct Admitted<'a> {
-    region: &'a str,
-    quote: Cost,
-}
-
 fn unsent(detail: &str) -> ModelError {
     ModelError::new(ModelFault::Invalid, detail)
 }
@@ -112,18 +107,18 @@ impl ModelCli {
         fresh.ok_or_else(|| unsent("the correlation id is spent"))
     }
 
-    fn admit(&self, quote: Cost, len: u64, max_output: u32) -> Result<Admitted<'_>, ModelError> {
+    fn admit(&self, quote: Cost, len: u64, max_output: u32) -> Result<(&str, Cost), ModelError> {
         let input = len.saturating_add(self.values.framing);
         let units = input.saturating_add(u64::from(max_output));
         let region = self.budget.admit(&self.values, units)?;
-        Ok(Admitted { region, quote })
+        Ok((region, quote))
     }
 
     fn exchange<C: DeserializeOwned>(
         &self,
         model: &ModelVersion,
         body: &[u8],
-        Admitted { region, quote }: Admitted<'_>,
+        (region, quote): (&str, Cost),
     ) -> Result<(ModelAnswer, Vec<C>), ModelError> {
         let exchange = self.client.attempt(region, model, body);
         let cost = |usage: Usage| self.price(usage.input, usage.output).min(quote);

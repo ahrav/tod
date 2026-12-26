@@ -20,6 +20,7 @@ impl Home {
     pub fn new(case: &str) -> Self {
         let name = format!("tod-model-cli-{case}-{}", process::id());
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).expect("a new directory");
         let path = path.canonicalize().expect("the directory's own path");
         fs::write(path.join("answer"), ANSWER).expect("the answer's file");

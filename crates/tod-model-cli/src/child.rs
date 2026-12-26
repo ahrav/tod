@@ -40,6 +40,8 @@ const ENVIRONMENT: [(&str, &str); 7] = [
 
 const POLL: Duration = Duration::from_millis(1);
 
+const REAPS: u32 = 1_000;
+
 const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
 
 const ERROR_HELD: usize = 16 * 1024 + 1;
@@ -54,12 +56,18 @@ pub struct ChildClient {
     pub clock: Arc<dyn Clock>,
 }
 
+/// `Started::drop` kills the child, then polls its exit up to `REAPS` times.
 struct Started(Child);
 
 impl Drop for Started {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        for _ in 0..REAPS {
+            if !matches!(self.0.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(POLL);
+        }
     }
 }
 

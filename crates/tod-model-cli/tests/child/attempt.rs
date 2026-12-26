@@ -9,7 +9,8 @@ use crate::support::{ANSWER, NEEDED, forward, model};
 
 fn fault(client: ChildClient) -> ModelFault {
     let adapter = over(client);
-    let answer = forward(&adapter, 1, NEEDED.as_bytes());
+    let body = NEEDED.to_owned() + &" ".repeat(200_000);
+    let answer = forward(&adapter, 1, body.as_bytes());
     answer.expect_err("no answer").fault()
 }
 
@@ -48,6 +49,7 @@ fn each_end_of_a_child_has_its_ending_and_its_class() {
         let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
         assert_eq!(exchange.ending, ending, "{case}");
         assert_eq!(fault(client), class, "{case}");
+        assert_eq!(home.starts(), 2, "{case}");
     }
 }
 
@@ -70,9 +72,8 @@ fn a_path_with_no_file_or_a_path_that_is_not_absolute_starts_nothing() {
 fn a_child_that_never_ends_is_killed_and_reaped_at_the_deadline() {
     const DEADLINE: u64 = 50;
     let home = Home::new("deadline");
-    let hold = home.hold();
     let (client, clock) = home.client("read -r line < hold", DEADLINE);
-    clock.holds(hold);
+    clock.holds(home.hold());
     assert_eq!(fault(client), ModelFault::Unknown);
     assert_eq!(clock.passed(), DEADLINE);
     let pid = home.read("pid");
@@ -90,8 +91,8 @@ fn a_pipe_held_past_the_childs_exit_keeps_the_attempt_until_it_ends_or_the_deadl
     let answer = forward(&adapter, 1, NEEDED.as_bytes()).expect("an answer");
     assert_eq!(answer.output, ANSWER.as_bytes());
     fs::remove_file(home.0.join("pid")).expect("the first child's id");
-    let _hold = home.hold();
     let (client, clock) = home.client("( read -r line < hold ) &", DEADLINE);
+    clock.holds(home.hold());
     assert_eq!(fault(client), ModelFault::Unknown);
     assert_eq!(clock.passed(), DEADLINE);
 }

@@ -23,7 +23,8 @@ application/json --accept application/json --output off --no-cli-pager --cli-err
 
 - The region is the one the adapter chose, and the model is the request's `model`. No byte of the body stands in an
   argument.
-- `--cli-read-timeout 0` turns the client's own read timeout off, so the deadline is the one bound of an attempt.
+- `--cli-read-timeout 0` turns the client's own read timeout off, so the deadline is the one bound on the wait for an
+  answer. The client keeps its own connect timeout, 60 seconds by default.
 - The command's priced options, `--service-tier` and `--performance-config-latency` among them, are never passed.
 
 **The child's environment** is cleared and then holds eight pairs. Seven are those of
@@ -33,11 +34,11 @@ application/json --accept application/json --output off --no-cli-pager --cli-err
 `HOME` at the home, which is also the working directory.
 
 **One attempt and no pager.** The class table of `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md`
-charges zero for status 253 and for ten codes at status 254. That is safe where no such ending can follow an attempt
-that the service billed. `AWS_MAX_ATTEMPTS=1` keeps the client to one attempt: the client's page of configuration
-variables counts the first attempt in that number and gives 3 as its default. `--no-cli-pager` keeps a pager from
-standing between the client and the pipe. The cleared environment holds neither `AWS_PAGER` nor `PAGER`. One case reads
-the child's start for each of the two settings.
+charges zero for the statuses 252 and 253 and for ten codes at status 254. That is safe where no such ending can
+follow an attempt that the service billed. `AWS_MAX_ATTEMPTS=1` keeps the client to one attempt: the client's page of
+configuration variables counts the first attempt in that number and gives 3 as its default. `--no-cli-pager` keeps a
+pager from standing between the client and the pipe. The cleared environment holds neither `AWS_PAGER` nor `PAGER`. One
+case reads the child's start for each of the two settings.
 
 **The three streams** are pipes. The body goes to standard input unchanged, and the pipe is then closed. Three threads
 serve the pipes, so a child that writes before it reads blocks nothing.
@@ -46,7 +47,9 @@ serve the pipes, so a child that writes before it reads blocks nothing.
 attempt ends with the child's status once the child has exited and both output pipes have ended. Where the clock reads
 the deadline or more past the first reading, the attempt ends `Killed`. So does a child that a signal ended, a failed
 read or wait, and a thread that could not start. The adapter's table reads `Killed` as `Unknown`, which charges the
-hold. On every way out, the child is killed where it still runs, and reaped.
+hold. On every way out, a panic of the clock among them, the child is killed where it still runs and then polled for
+its exit every millisecond, at most 1,000 times. So an attempt can outlast its deadline by the start and by about one
+second, and the ticket that constructs the adapter leaves room for both under the kernel's bound.
 
 **The bytes held.** Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one
 byte that shows a longer answer. Of standard error at most 16,385 are held, a working figure for one structured error
@@ -64,13 +67,17 @@ sentence.
 **Read on loopback** with the client at version 2.38.0, with a stand-in on the loopback in the service's place. The
 builder ran `ChildClient` over a wrapper that adds an address and a made-up key and passes each word through.
 
-- Bodies of 74 bytes and of 1,048,577 bytes reached the stand-in byte for byte, each in one send.
+- Bodies of 75 bytes and of 1,048,577 bytes reached the stand-in byte for byte, each in one send.
 - The answer's body reached the pipe byte for byte, with nothing beside it and nothing on standard error.
 - Behind an error answer the status was 254, standard output was empty, and standard error held one JSON object with
   `Code` and `Message`.
+- An answer that came 70 seconds behind the request was read whole. The client's default read timeout is 60 seconds.
+- Behind a connection that the stand-in closed with no answer, the client sent once and ended with status 255, which
+  reads `Unknown`.
 
 **Unread against the model service:** the service's codes and messages, the longest error text, and the credential with
-which the client signs on a host.
+which the client signs on a host. One of these can move a charge: whether the service answers `ValidationException`
+behind work that it bills, as under a filter on its output. The class table charges zero for that code.
 
 **Three facts that no case observes.** Each is a line of a deployment's host run.
 
@@ -85,18 +92,26 @@ The cases hold the first two variables as pairs of the environment alone.
 
 **A start of its own,** weighed against the start in `crates/tod-reference-reader`. An adapter crate depends on no other
 adapter crate. That start also hands its child no standard input and reads no error text. One start for both crates
-comes back with a third use of the client or a change of the environment's list.
+comes back with a third crate that starts the client or a change of the environment's list.
 
 **Limits.**
 
 - The kill reaches the client alone. A process that the client started and that holds an output pipe keeps the attempt
-  until the deadline, and keeps the thread that reads the pipe until the pipe ends.
-- The reap has no bound of its own. A child that the system holds in an uninterruptible wait keeps the call past its
-  deadline.
+  until the deadline, and the attempt then ends `Killed` although the client's own status was read. Such a process also
+  keeps the thread of the pipe that it holds, the input's thread with its copy of the body among them.
+- A child that the system holds in an uninterruptible wait past the reap's last poll is reaped by nobody until the host
+  process ends.
+- The host keeps the default action of `SIGCHLD` and collects no child of this adapter, as `tod-runner-child` also asks.
+  Under an ignored `SIGCHLD` each answered call reads `Unknown`, and the kill can name a process id that is free again.
+- The child inherits each descriptor of the host that is open across a start. The standard library opens each of its own
+  as closed at a start.
+- The start itself runs on the calling thread with no bound.
 - A host process that ends inside an attempt leaves its client running until the client ends by itself.
-- The clock is a wall clock on a host. A step forward ends an attempt early as `Unknown`.
+- The deadline is as good as the given clock. Under a wall clock a step forward ends an attempt early as `Unknown`. The
+  clock of `tod-host-os` stands still behind a step back until the wall clock has caught up, so the deadline then comes
+  late by the length of the step. The ticket that constructs the adapter chooses the clock's source.
 - The home is judged by nobody here, where entry 218's start judges its home ahead of each child. The client reads
-  command aliases and service models under its home.
+  command aliases and service models under its home. A relative home is taken as given.
 - The client reads an argument that opens with `file://` or `fileb://` as the content of the file it names. On loopback
   it did so for `--model-id`. The model is the host policy's, so the policy is trusted with that.
 - No case starts the platform's client. Each case over a child runs a script in its place.

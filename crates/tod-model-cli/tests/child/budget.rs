@@ -5,7 +5,7 @@ use std::thread;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault, ModelRequest};
 use tod_core::records::{InstructionVersion, Timestamp};
-use tod_model_cli::{Client, ModelCli, Values};
+use tod_model_cli::{Client, Ending, Exchange, ModelCli, Values};
 
 use crate::home::{Home, LONG};
 use crate::support::{LIMIT, REGIONS, Scripted, forward, id, model, values};
@@ -31,20 +31,28 @@ fn limited(
     (Arc::new(adapter), clock)
 }
 
-fn forwarded(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
-    let body = format!("{EMPTY:<LEN$}");
+fn sized(adapter: &ModelCli, draw: u128, len: usize) -> Result<(), ModelError> {
+    let body = format!("{EMPTY:<len$}");
     forward(adapter, draw, body.as_bytes()).map(drop)
 }
 
-fn called(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
+fn forwarded(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
+    sized(adapter, draw, LEN)
+}
+
+fn prompted(adapter: &ModelCli, draw: u128, byte: u8) -> Result<(), ModelError> {
     let request = ModelRequest {
-        prompt: &[b'p'; LEN],
+        prompt: &[byte; LEN],
         breakpoints: &[],
         model: &model(),
         instructions: &InstructionVersion::new("instructions-1").expect("a valid label"),
         max_output: LIMIT,
     };
     adapter.call(id(draw), &request).map(drop)
+}
+
+fn called(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
+    prompted(adapter, draw, b'p')
 }
 
 fn refused(outcome: Result<(), ModelError>) -> (ModelFault, String) {
@@ -160,9 +168,10 @@ fn a_call_is_recorded_ahead_of_its_send_and_a_call_without_room_starts_no_child(
 }
 
 #[test]
-fn a_region_named_twice_has_one_budget() {
+fn a_region_named_twice_has_one_budget_also_at_the_clocks_greatest_reading() {
     let client = Scripted::new();
-    let (adapter, _) = limited(&["region-a", "region-a"], 100, Box::new(client.clone()));
+    let (adapter, clock) = limited(&["region-a", "region-a"], 100, Box::new(client.clone()));
+    clock.set(Timestamp::from_millis(u64::MAX));
     assert_eq!(forwarded(&adapter, 1), Ok(()));
     assert_eq!(refused(forwarded(&adapter, 2)), full());
     assert_eq!(client.sent().len(), 1);
@@ -195,6 +204,9 @@ fn refused_bodies_and_spent_ids_take_no_room() {
         let refusal = forward(&adapter, draw, streamed.as_bytes()).map(drop);
         assert_eq!(refused(refusal).0, ModelFault::Invalid);
         assert_eq!(refused(forwarded(&adapter, draw)).0, ModelFault::Invalid);
+        assert_eq!(refused(called(&adapter, draw)).0, ModelFault::Invalid);
+        let outside = prompted(&adapter, 100 + draw, 0xff);
+        assert_eq!(refused(outside).0, ModelFault::Invalid);
     }
     assert_eq!(home.starts(), 0);
     for draw in 11..=17 {
@@ -202,4 +214,28 @@ fn refused_bodies_and_spent_ids_take_no_room() {
     }
     assert_eq!(refused(forwarded(&adapter, 18)), full());
     assert_eq!(home.starts(), 7);
+}
+
+#[test]
+fn room_is_counted_in_units_and_a_failed_call_keeps_its_record() {
+    let client = Scripted::new();
+    let (adapter, _) = limited(&REGIONS, 299, Box::new(client.clone()));
+    assert_eq!(sized(&adapter, 1, LEN + 100), Ok(()));
+    assert_eq!(
+        [2, 3].map(|draw| forwarded(&adapter, draw)),
+        [Ok(()), Ok(())]
+    );
+    assert_eq!(refused(forwarded(&adapter, 4)), full());
+    let [a, b] = REGIONS;
+    assert_eq!(regions(&client), [a, b, b]);
+
+    let throttled = r#"{"Code":"ThrottlingException","Message":"m"}"#;
+    client.ends(Exchange {
+        ending: Ending::Exited(254),
+        output: Vec::new(),
+        error: throttled.into(),
+    });
+    let (adapter, _) = limited(&[a], 100, Box::new(client));
+    assert_eq!(refused(forwarded(&adapter, 1)).0, ModelFault::Throttled);
+    assert_eq!(refused(forwarded(&adapter, 2)), full());
 }
