@@ -91,7 +91,14 @@ impl Session {
         let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         drop(input);
         let mut program = self.program.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = program.kill().and_then(|()| program.wait());
+        // If `kill` fails and the child keeps running, `wait` would block until the child exits.
+        let refused = program.kill().is_err() && matches!(program.try_wait(), Ok(None));
+        let end = if refused {
+            TurnEnd::Failed
+        } else {
+            let _ = program.wait();
+            end
+        };
         // `end_from_outside` takes this lock while `write_end` can block on a full pipe.
         drop(program);
         let document = match end {

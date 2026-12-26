@@ -327,6 +327,11 @@ mod tests {
             args(&["link", "s", "w", "A=1", "--"]),
             args(&["link", "s", "w", "--", "p"]),
             args(&["link", "s", "w", "A", "--", "/bin/p"]),
+            args(&["link", "s", "w", "=1", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--", "bin/p"]),
+            args(&["link", "s", "--", "/bin/p"]),
+            args(&["link", "s"]),
+            args(&["link"]),
         ] {
             assert_eq!(line(words.clone()), Err(LINK_USAGE), "{words:?}");
         }
@@ -458,6 +463,27 @@ mod tests {
         let mut drill = drill.to_vec();
         drill[1] = OsString::from_vec(vec![0xff]);
         assert_eq!(super::line(drill), Err(super::DRILL_USAGE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_word_link_keeps_the_bytes_of_its_directories_and_takes_text_behind_them() {
+        use super::{LINK_USAGE, Line, line};
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = |text: &[u8]| OsString::from_vec([text, &[0xff]].concat());
+        let link = |pair, word| {
+            let [dash, program] = ["--", "/bin/p"].map(OsString::from);
+            let places = ["link".into(), raw(b"s"), raw(b"w")];
+            line(places.into_iter().chain([pair, dash, program, word]))
+        };
+        let Ok(Line::Link(good)) = link("A=1".into(), "C".into()) else {
+            panic!("two directories outside UTF-8 are refused");
+        };
+        assert_eq!(good.session, PathBuf::from(raw(b"s")));
+        assert_eq!(good.place, PathBuf::from(raw(b"w")));
+        assert_eq!(link(raw(b"A="), "C".into()), Err(LINK_USAGE), "a pair");
+        assert_eq!(link("A=1".into(), raw(b"C")), Err(LINK_USAGE), "a word");
     }
 
     #[test]

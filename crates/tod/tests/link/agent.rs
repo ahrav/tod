@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -14,17 +15,37 @@ pub const ADDRESS: &str = "TOD_LINK_ADDRESS";
 pub const REPORT: &str = "report";
 const LINE: &str = "exec \"$0\" \"$@\" 9>&1 1>&2";
 const FLAGS: [&str; 3] = ["--exact", "--nocapture", "--test-threads=1"];
-const HANG: Duration = Duration::from_secs(120);
+pub const HANG: Duration = Duration::from_secs(600);
+pub const GATE: &str = "gate";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Act {
     Post { body: String, answer: String },
+    Ask(usize),
     Withhold,
     Cut,
     Result(String),
     Say(String),
     Hang,
+    Wait,
     End(String),
+    Last(String),
+}
+
+struct Fifo(File);
+
+impl Fifo {
+    fn mark(&mut self) {
+        self.0.write_all(b"x").expect("the FIFO takes a byte");
+    }
+}
+
+impl Drop for Fifo {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.write_all(b"!");
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -65,7 +86,7 @@ pub fn play() {
     let [.., fifo, acts, _] = &args[..] else {
         panic!("the script's words: {args:?}");
     };
-    let mut fifo = File::options().write(true).open(fifo).expect("the FIFO");
+    let mut fifo = Fifo(File::options().write(true).open(fifo).expect("the FIFO"));
     let descriptors = descriptors();
     let acts: Vec<Act> = serde_json::from_str(acts).expect("the script decodes");
     let mut front = Front {
@@ -97,23 +118,41 @@ pub fn play() {
     let mut held = Vec::new();
     for act in acts {
         match act {
-            Act::Post { body, answer } => assert_eq!(post(&body), answer),
+            Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
+            Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
             Act::Withhold => {
                 let mut stream = connected();
                 let head = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\n";
                 stream.write_all(head.as_bytes()).expect("the head");
                 held.push(stream);
-                fifo.write_all(b"x").expect("the FIFO takes a byte");
+                fifo.mark();
             }
             Act::Cut => {
                 let request = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\ncut";
-                let sent = connected().write_all(request.as_bytes());
+                let mut stream = connected();
+                let sent = stream.write_all(request.as_bytes());
                 sent.expect("a request cut short");
+                fifo.mark();
             }
             Act::Result(document) => fs::write("result.json", document).expect("the document"),
             Act::Say(line) => front.say(&line),
             Act::Hang => std::thread::sleep(HANG),
+            Act::Wait => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(HANG);
+                    std::process::exit(1);
+                });
+                drop(File::open(GATE).expect("the gate opens"));
+            }
             Act::End(reason) => front.result(&asked, json!({"stopReason": reason})),
+            Act::Last(reason) => {
+                let line = response(&asked, json!({"stopReason": reason}));
+                let script = "read -r _; printf '%s\\n' \"$0\" >&9";
+                let mut behind = Command::new("/bin/sh");
+                behind.args(["-c", script, &line]).stdin(Stdio::piped());
+                let _behind = behind.spawn().expect("the last line's writer");
+                std::process::exit(0);
+            }
         }
     }
     let _ = io::copy(&mut front.input, &mut io::sink());
@@ -141,14 +180,17 @@ impl Front {
     }
 
     fn result(&mut self, request: &Value, result: Value) {
-        let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
-        self.say(&response.to_string());
+        self.say(&response(request, result));
     }
 
     fn say(&mut self, line: &str) {
         let line = format!("{line}\n");
         self.output.write_all(line.as_bytes()).expect("a line");
     }
+}
+
+fn response(request: &Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string()
 }
 
 fn shown(path: &Path) -> String {
@@ -164,12 +206,16 @@ fn connected() -> TcpStream {
     TcpStream::connect(address).expect("the listener takes a connection")
 }
 
-/// `post` returns the answer's body as `escape_ascii` writes it.
-fn post(body: &str) -> String {
+fn asked_of(body: &str) -> TcpStream {
     let mut stream = connected();
     let head = "POST /messages HTTP/1.1\r\nhost: localhost\r\nx-api-key: none\r\n";
     let request = format!("{head}content-length: {}\r\n\r\n{body}", body.len());
     stream.write_all(request.as_bytes()).expect("the request");
+    stream
+}
+
+/// `answered` returns the answer's body as `escape_ascii` writes it.
+fn answered(mut stream: TcpStream) -> String {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).expect("the answer");
     let answer = answer.escape_ascii().to_string();
@@ -191,10 +237,11 @@ fn process(pid: u32) -> (u32, u64) {
 fn descriptors() -> BTreeMap<u32, String> {
     let listing = fs::read_dir("/proc/self/fd").expect("the descriptor table");
     let entries = listing.map(|entry| entry.expect("an entry"));
-    let read = entries.filter_map(|entry| {
-        let target = fs::read_link(entry.path()).ok()?;
-        let number = entry.file_name().to_str()?.parse().ok()?;
-        Some((number, shown(&target)))
+    let read = entries.map(|entry| {
+        let target = fs::read_link(entry.path()).expect("a descriptor's target");
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.parse().ok());
+        (number.expect("a descriptor's number"), shown(&target))
     });
     read.collect()
 }

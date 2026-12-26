@@ -117,6 +117,13 @@ mod tests {
             write_answer(&mut frame, &body).expect("an answer frame");
             assert!(read_answer(&mut &*frame) == Ok(body), "answer {length}");
         }
+        let literal = |write: fn(&mut Vec<u8>, &[u8]) -> io::Result<()>| {
+            let mut frame = Vec::new();
+            write(&mut frame, b"ab").expect("a frame");
+            frame
+        };
+        assert_eq!(literal(write_call), b"\x01\x02\x00\x00\x00ab");
+        assert_eq!(literal(write_answer), b"\x03\x02\x00\x00\x00ab");
         let alone = |kind: u8, length: usize| {
             let length = u32::try_from(length).expect("a length of 32 bits");
             header(kind, length)
@@ -136,6 +143,11 @@ mod tests {
             let frame = [&alone(kind, 1)[..], b"x"].concat();
             assert_eq!(link(&frame), Err(FrameFault::Kind), "kind {kind}");
         }
+        for kind in [CALL, END, 4] {
+            let frame = [&alone(kind, 1)[..], &[1]].concat();
+            let read = read_answer(&mut &*frame);
+            assert_eq!(read, Err(FrameFault::Kind), "an answer of kind {kind}");
+        }
         assert_eq!(link(&alone(CALL, 1)[..4]), Err(FrameFault::Cut), "header");
         let cut = [&alone(CALL, 2)[..], b"x"].concat();
         assert_eq!(link(&cut), Err(FrameFault::Cut), "body");
@@ -143,16 +155,17 @@ mod tests {
 
     #[test]
     fn each_of_the_six_ends_reads_as_itself_and_a_seventh_byte_is_refused() {
-        for end in [
-            TurnEnd::Failed,
-            TurnEnd::EndTurn,
-            TurnEnd::MaxTokens,
-            TurnEnd::MaxTurnRequests,
-            TurnEnd::Refusal,
-            TurnEnd::Cancelled,
+        for (byte, end) in [
+            (0, TurnEnd::Failed),
+            (1, TurnEnd::EndTurn),
+            (2, TurnEnd::MaxTokens),
+            (3, TurnEnd::MaxTurnRequests),
+            (4, TurnEnd::Refusal),
+            (5, TurnEnd::Cancelled),
         ] {
             let mut frame = Vec::new();
             write_end(&mut frame, end, b"{}").expect("an end frame");
+            assert_eq!(frame, [2, 3, 0, 0, 0, byte, b'{', b'}'], "{end:?}");
             let expected = LinkFrame::End(end, b"{}".to_vec());
             assert_eq!(read_link(&mut &*frame), Ok(expected));
         }
