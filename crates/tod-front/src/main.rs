@@ -1231,6 +1231,21 @@ mod tests {
 
     #[test]
     fn a_body_of_another_form_is_refused_and_an_absent_one_is_empty() {
+        if std::env::var_os("TOD_FRONT_HOST_NAME").is_some() {
+            let test = "tests::a_body_of_another_form_is_refused_and_an_absent_one_is_empty";
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env_remove("TOD_FRONT_HOST_NAME")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(
+                String::from_utf8(result.stdout)
+                    .unwrap()
+                    .contains("1 passed")
+            );
+            return;
+        }
         let set = std::env::var_os("TOD_FRONT_HOST_NAME");
         assert_eq!(set, None, "this case reads the fault of the unset variable");
         let says = |event: &Value| forward(&trusting_none(), event).unwrap_err().to_string();
