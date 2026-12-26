@@ -475,13 +475,15 @@ mod tests {
     }
 
     #[test]
-    fn plain_sends_its_finishing_step_once_more_behind_busy() {
+    fn plain_retries_its_finishing_step_once_per_context() {
         let mut plain = Plain::default();
-        plain.next(context(Serves::Goal, &[], &[event(1)]));
-        plain.next(ended(r#"{"act":"quiet"}"#));
-        let repeated = plain.next(refused(RunRefusal::Busy));
-        assert_eq!(repeated, finish(&[event(1)]));
-        assert_eq!(plain.next(refused(RunRefusal::Busy)), Move::Exit);
+        for pending in [[event(1)], [event(2)]] {
+            let wake = context(Serves::Goal, &[], &pending);
+            assert_eq!(plain.next(wake), Move::Session);
+            assert_eq!(plain.next(ended(r#"{"act":"quiet"}"#)), finish(&pending));
+            assert_eq!(plain.next(refused(RunRefusal::Busy)), finish(&pending));
+            assert_eq!(plain.next(refused(RunRefusal::Busy)), Move::Exit);
+        }
         assert_eq!(plain.next(reply(RunReply::Stepped)), Move::Exit);
     }
 

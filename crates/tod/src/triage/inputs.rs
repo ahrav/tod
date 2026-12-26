@@ -248,6 +248,15 @@ mod tests {
     }
 
     #[test]
+    fn a_matching_seed_alone_does_not_identify_the_tasks_finding() {
+        for (build, invariant) in [("c", "i"), ("b", "j")] {
+            let stores = Stores::new(Serves::Finding(finding(build, 7, invariant).unwrap()));
+            stores.pend(stores.event(1, BUNDLE.as_bytes()));
+            stores.reads(None);
+        }
+    }
+
+    #[test]
     fn no_pending_event_and_two_pending_events_are_not_read() {
         let stores = Stores::new(found());
         stores.reads(None);

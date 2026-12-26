@@ -210,7 +210,7 @@ impl Course for Plain {
     fn next(&mut self, event: Event) -> Move {
         match event {
             Event::Context(context) => {
-                self.pending = context.pending_events;
+                (self.pending, self.repeated) = (context.pending_events, false);
                 Move::Session
             }
             Event::Ended(end, document) if check(end, &document) == Ok(Act::Quiet) => {

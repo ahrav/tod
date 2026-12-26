@@ -15,8 +15,8 @@ pub struct Failure {
 
 impl Failure {
     pub fn draw(stream: &mut Stream) -> Self {
-        let mut invariant: Vec<char> = text(stream, INVARIANT, 0, 30).chars().collect();
-        invariant.extend(['"', '\\']);
+        let mut invariant: Vec<char> = text(stream, INVARIANT, 0, 29).chars().collect();
+        invariant.extend(['"', '\\', '<']);
         stream.shuffle(&mut invariant);
         Self {
             build: build(stream),
@@ -57,6 +57,21 @@ impl Failure {
 
 fn build(stream: &mut Stream) -> String {
     text(stream, LETTERS, 1, 1) + &text(stream, BUILD, 0, 31)
+}
+
+#[test]
+fn drawn_invariants_include_all_three_special_bytes_within_32_bytes() {
+    let mut stream = Stream::new(0, "drawn_invariants");
+    for _ in 0..128 {
+        let invariant = Failure::draw(&mut stream).invariant;
+        assert!(invariant.len() <= 32, "{invariant:?}");
+        for required in ['"', '\\', '<'] {
+            assert!(
+                invariant.contains(required),
+                "{invariant:?} lacks {required}"
+            );
+        }
+    }
 }
 
 pub struct Drawn {
