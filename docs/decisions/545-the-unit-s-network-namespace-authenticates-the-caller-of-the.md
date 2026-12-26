@@ -19,21 +19,26 @@ link's listener, in the sense of the policy's rules `anonymous-refused` and `gat
   processes, since each of them can read it.
 - *What fails closed.* The manager's word is not enough: it can accept a property that has no effect. So a live link
   binds nothing until the peer has read the link's four namespace names, compared each with its own and answered. An
-  equal name, a name out of its form on either side, a failed read, another first frame or a unit that did not start
-  ends the link with no listener bound. The peer stands outside the unit, and the program starts behind the compare,
-  so no byte of the program reaches it.
+  equal name, a name out of its form on either side, a failed read or a unit that did not start ends the link with no
+  listener bound. Any other first frame ends the link with no step. A call or an end as the first frame is what a link
+  under the test variable writes, and that link's listener and program already stood. The peer stands outside the unit,
+  and a live link's program starts behind the compare, so no byte of the program reaches it.
 
-**Where the two rules ask for more than a namespace gives.** The panel rules with these three points open.
+**Where the two rules ask for more than a namespace gives.** The panel rules with these four points open.
 
 - `gate-fail-closed` says "A gate verifies a credential." No credential is verified here. What is verified is the place
   a caller's socket was made in, by the kernel.
 - `anonymous-refused` says that "an anonymous client fetches it and gets the gate's own denial". A client outside the
   unit gets no answer of this listener: its connection goes to its own loopback, where this listener does not stand.
   DH-3 of #533 reads that on a host.
-- The check rests on what the wrapper words and the peer's words say. A wrapper that itself starts the link with the
-  test variable set would switch the check off inside the unit. The peer refuses a wrapper word that holds the
-  variable's name. It cannot judge what a wrapper program does, so the wrapper is as trusted as the rest of the
-  deployment's configuration.
+- The check rests on a wrapper that runs the words it is handed. The unit clears the environment again directly ahead of
+  the link's image, so a variable that such a wrapper sets does not reach the link, and the peer refuses a wrapper word
+  that holds the test variable's name. A wrapper that does not run those words could itself start the link with that
+  variable set, which would switch the check off inside the unit. The peer cannot judge what a wrapper program does, so
+  such a wrapper is as trusted as the rest of the deployment's configuration.
+- The link trusts the process that holds its input. A direct start of `tod link` whose parent writes an empty answer runs
+  with no unit and no caller check on its listener. `tod peer` is the one caller in the package that writes that answer,
+  and it writes it behind the compare alone.
 
 **What it does not verify.** The compare shows that the link's network namespace is not the peer's. It does not show
 that no third process stands in it. A process with authority over the user's processes can enter a namespace, and it can
@@ -50,8 +55,11 @@ variable.
 
 - #509, KTD14: "The listener has no caller check of its own and stands under the test bypass (KTD13); the check that is
   owed is the session unit's network namespace." In a live launch the check stands.
-- `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`: "By the third the listener stands only where
-  `TOD_SESSION_TEST_NO_UNIT` holds `1`." It also stands in a unit whose four names the peer admitted.
+- `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`, its title: "The link's listener has one path,
+  three statuses and no caller check", and its heading "**No caller check, under the test bypass alone.**" In a live
+  launch the unit's network namespace is that check, and the listener stands outside the bypass.
+- The same file: "By the third the listener stands only where `TOD_SESSION_TEST_NO_UNIT` holds `1`." It also stands in a
+  unit whose four names the peer admitted.
 - The same file: "The check that is owed is the network namespace of the session's sandbox unit, a mechanism of the
   platform as the last asks, which a later increment builds." It is built here.
 

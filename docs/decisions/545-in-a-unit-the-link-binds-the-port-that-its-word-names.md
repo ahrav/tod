@@ -38,7 +38,8 @@ the system's choice, and no word widens the address.
   variable; the case `one_bind_call_stands_in_the_workspaces_sources` pins that line." A live link makes that call behind
   the peer's empty answer. The case still pins the line.
 - The same file: "The binary opens the link's listener for the word `link` alone, on `127.0.0.1` alone, at a port the
-  system chooses, under the test variable alone." The listener also stands at the word's port, in an admitted unit.
+  system chooses, under the test variable alone." The listener also stands at the word's port, in a live link that has
+  read an empty answer; `tod peer` writes one to an admitted unit alone.
 
 **The source checks that change,** by the lead's answer to this ticket's request `545-bind-lines`. Two cases hold the
 bind as exact text. Two literals of each change by the parameter alone; every count they assert keeps its figure.
