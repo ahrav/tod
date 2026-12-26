@@ -3,7 +3,7 @@
 use std::fmt;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, Error, MapAccess, Unexpected, Visitor};
+use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 use tod_core::records::Locator;
@@ -19,13 +19,16 @@ pub enum Typed {
         invariant: String,
         artifacts: Vec<Locator>,
     },
-    /// Zero bytes, or a `dst` envelope whose `body` is `null`.
+    /// Zero bytes, or an envelope whose `v` is 1, `feed` is `dst` and `body` is `null`, each standing once.
     Empty,
     Neither,
 }
 
 /// `decode` ignores unknown members, `id` among them, and returns `Typed::Neither` where a member it reads is
 /// absent or stands twice.
+///
+/// If `decode` assigns a different build, seed or invariant to the same payload, `finding` gives that payload a
+/// different id: `docs/decisions/521-a-bundle-s-finding-is-an-id-of-its-build-seed-and-invariant.md`.
 #[must_use]
 pub fn decode(payload: &[u8]) -> Typed {
     if payload.is_empty() {
@@ -62,14 +65,14 @@ struct Body {
     #[serde(deserialize_with = "seed")]
     seed: u64,
     invariant: String,
+    #[serde(deserialize_with = "artifacts")]
     artifacts: Vec<Locator>,
 }
 
 impl Body {
     fn typed(self) -> Option<Typed> {
         let within = (1..=MAX_BUILD_LEN).contains(&self.build.len())
-            && (1..=MAX_INVARIANT_LEN).contains(&self.invariant.len())
-            && self.artifacts.len() <= MAX_ARTIFACTS;
+            && (1..=MAX_INVARIANT_LEN).contains(&self.invariant.len());
         within.then_some(Typed::Bundle {
             build: self.build,
             seed: self.seed,
@@ -127,12 +130,40 @@ fn seed<'de, D: Deserializer<'de>>(seed: D) -> Result<u64, D::Error> {
     seed.deserialize_any(Seed)
 }
 
+fn artifacts<'de, D: Deserializer<'de>>(list: D) -> Result<Vec<Locator>, D::Error> {
+    struct Artifacts;
+
+    impl<'de> Visitor<'de> for Artifacts {
+        type Value = Vec<Locator>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX_ARTIFACTS} locators")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+            let mut artifacts = Vec::new();
+            while let Some(artifact) = list.next_element()? {
+                if artifacts.len() == MAX_ARTIFACTS {
+                    return Err(A::Error::invalid_length(MAX_ARTIFACTS + 1, &self));
+                }
+                artifacts.push(artifact);
+            }
+            Ok(artifacts)
+        }
+    }
+
+    list.deserialize_seq(Artifacts)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
+    use serde::de::value::{self, SeqDeserializer};
     use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
     use tod_core::records::Locator;
 
-    use super::{Typed, decode};
+    use super::{Typed, artifacts as read_artifacts, decode};
 
     const SEED: u64 = 9_007_199_254_740_993;
     const FIELDS: [(&str, &str); 4] = [
@@ -217,6 +248,7 @@ mod tests {
             "3e2",
             r#"" 300""#,
             r#""+300""#,
+            r#""""#,
         ];
         for seed in refused {
             types(&with("seed", seed), &Typed::Neither);
@@ -256,10 +288,22 @@ mod tests {
             &list(MAX_ARTIFACTS, "a"),
             &given(vec![locator("a"); MAX_ARTIFACTS]),
         );
+        types(&list(64, "a"), &given(vec![locator("a"); 64]));
         types(&list(MAX_ARTIFACTS + 1, "a"), &Typed::Neither);
+        types(&list(0, "a"), &given(Vec::new()));
+        types(&list(1, ""), &Typed::Neither);
         let longest = "a".repeat(Locator::MAX_LEN);
         types(&list(1, &longest), &given(vec![locator(&longest)]));
         types(&list(1, &format!("{longest}a")), &Typed::Neither);
+    }
+
+    #[test]
+    fn the_reader_stops_at_the_first_artifact_past_the_bound() {
+        let mut read = 0;
+        let sent = iter::repeat_n("a", 1_000).inspect(|_| read += 1);
+        let list = SeqDeserializer::<_, value::Error>::new(sent);
+        assert!(read_artifacts(list).is_err());
+        assert_eq!(read, MAX_ARTIFACTS + 1);
     }
 
     #[test]
@@ -304,8 +348,9 @@ mod tests {
         for feed in ["issue", "pull", "ticket", "alarm", "review", "oncall"] {
             types(&envelope(feed, "null"), &Typed::Neither);
         }
-        for feed in ["dst2", "dst-notes", "DST"] {
+        for feed in ["dst2", "dst-notes", "DST", "ds", "st", ""] {
             types(&envelope(feed, &object(&FIELDS)), &Typed::Neither);
+            types(&envelope(feed, "null"), &Typed::Neither);
         }
     }
 
@@ -313,6 +358,7 @@ mod tests {
     fn a_payload_outside_the_form_is_neither() {
         let whole = envelope("dst", &object(&FIELDS));
         types(&whole.replacen(r#""v":1"#, r#""v":2"#, 1), &Typed::Neither);
+        types(&whole.replacen(r#""v":1"#, r#""v":0"#, 1), &Typed::Neither);
         let values = FIELDS.map(|(_, value)| value).join(",");
         types(&envelope("dst", &format!("[{values}]")), &Typed::Neither);
         types(

@@ -8,6 +8,8 @@ use super::envelope::{Typed, decode, object};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Triage,
+    /// When `sort` returns `Sorted::Held`, `route` selects `Source::Held` and creates an `Arrival` with an empty
+    /// subject list.
     Held,
 }
 
@@ -31,6 +33,8 @@ struct Event {
     id: String,
 }
 
+/// `route` must check `v`, `feed` and `id` in the same order as `arrival` in
+/// `crates/tod/src/serve/endpoints/intake.rs`.
 #[must_use]
 pub fn route(body: &[u8]) -> Option<Routed> {
     let event: Event = object(body)?;
@@ -95,6 +99,9 @@ mod tests {
         let body = envelope("dst", r"run\u002d7\/1", BUNDLE);
         routes(&body, Source::Triage, "run-7/1", "feed.dst", &[found()]);
         assert_eq!(sort(body.as_bytes()), Sorted::Bundle(found()));
+        let members = r#""v":1,"task":"t","correlation_id":"c","subjects":["s"]"#;
+        let named = body.replacen(r#""v":1"#, members, 1);
+        routes(&named, Source::Triage, "run-7/1", "feed.dst", &[found()]);
     }
 
     #[test]
@@ -128,11 +135,30 @@ mod tests {
             String::new(),
             whole.replacen(r#""id":"run-7/1","#, "", 1),
             whole.replacen(r#""v":1"#, r#""v":2"#, 1),
+            whole.replacen(r#""v":1"#, r#""v":0"#, 1),
         ];
         for body in refused {
             assert_eq!(route(body.as_bytes()), None, "{body}");
         }
         assert_eq!(sort(b""), Sorted::Empty);
+    }
+
+    #[test]
+    fn a_feed_or_an_id_outside_its_form_has_no_route() {
+        let (feed, id) = ("a".repeat(60), "i".repeat(257));
+        let refused = [
+            envelope("", "run-7/1", "null"),
+            envelope("Dst", "run-7/1", "null"),
+            envelope(&feed, "run-7/1", "null"),
+            envelope("dst", "", "null"),
+            envelope("dst", &id, "null"),
+        ];
+        for body in refused {
+            assert_eq!(route(body.as_bytes()), None, "{body}");
+        }
+        let (feed, id) = (&feed[1..], &id[1..]);
+        let longest = envelope(feed, id, "null");
+        routes(&longest, Source::Held, id, &format!("feed.{feed}"), &[]);
     }
 
     #[test]

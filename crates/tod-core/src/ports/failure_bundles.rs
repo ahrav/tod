@@ -245,6 +245,9 @@ const FINDING_ENCODING: u8 = 1;
 /// `finding` checks `build` before `invariant` and returns `Malformed` for an empty text and `TooLong` for one
 /// past its bound, `MAX_BUILD_LEN` or `MAX_INVARIANT_LEN`.
 ///
+/// From the first deployed store on, `finding` keeps accepting a build and an invariant of 1 to 256 bytes:
+/// `docs/decisions/521-a-bundle-s-finding-is-an-id-of-its-build-seed-and-invariant.md`.
+///
 /// # Panics
 ///
 /// Never: the time 0 lies inside the time range of an id.
@@ -765,6 +768,12 @@ mod finding_tests {
         let text = " E\u{301} ";
         let found = finding(text, 300, text).unwrap();
         assert_eq!(found.to_string(), "000000000000ae68bdb49d583696a062");
+    }
+
+    #[test]
+    fn each_byte_of_the_seed_has_its_place() {
+        let found = finding("build-7", 0x0807_0605_0403_0201, "i2").unwrap();
+        assert_eq!(found.to_string(), "00000000000075f6373749e7fc345f0f");
     }
 
     #[test]

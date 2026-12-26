@@ -50,6 +50,12 @@ from the first deployed store on:
    another triple for bytes that typed as a bundle before is a change of the finding.
 3. The accepted values never narrow: a build and an invariant of 1 to 256 bytes keep their ids.
 
+**A sixth pinned id** stands beside the five that rule 1 counts, and it is a fixed value under that rule too. Round 1 of
+the review added it behind the ruling and edited none of the five. The build `build-7`, the seed 578437695752307201,
+whose eight little-endian bytes are 1 to 8, and the invariant `i2` give `00000000000075f6373749e7fc345f0f`. The five have
+the seeds 1 and 300, so a build that writes the seed's bytes 2 to 7 in another order gives the five and not the sixth.
+The BLAKE3 command-line tool gave the sixth from bytes written with `printf`.
+
 `66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` lets a lower figure bind `FailureBundle::encode` alone. Such
 a figure does not bind `finding` or the envelope's typing: both keep taking 256 bytes. The three read one pair of
 constants today, so a lower figure for `encode` takes a constant of its own.
@@ -60,9 +66,12 @@ rests on the version byte of the operation id's entry, cited above. The ticket t
 finding keeps one id across the two, as `3-admission-reuses-stored-operation-ids-across-encoding-versio.md` asks for an
 operation id. Rule 2 is this file's own.
 
-**The time part.** The time part 0 is no time, and a finding's id sorts ahead of every id minted at a real time. The id
-type's own description, 48 bits of milliseconds since the Unix epoch and then 80 random bits, does not describe a
-finding's id. No code reads a finding's time.
+**The time part.** The time part 0 is no time, and a finding's id sorts ahead of every id minted at a real time. A
+finding's id has the layout of `3-ids-are-48-bits-of-time-and-80-random-bits-minted-by-a-pure.md`, and its inputs are
+others: the time is 0 and no clock's reading, and the low 80 bits are the digest's bytes 6 to 15 and no random draw. So
+that entry's words "milliseconds since the Unix epoch in the top 48 bits, then the low 80 bits of a random draw" do not
+describe a finding's id, and they stand for every id minted from a clock's reading and a random draw. No code reads a
+finding's time.
 
 **The width.** An id holds 80 digest bits. A second triple with a given id costs about 2^80 digests, and two triples of
 one id cost about 2^40.
@@ -74,7 +83,9 @@ reports. So which sender may use the feed word `dst` is a deployment's condition
 **The port.** The file gains the function, the constant, one import and a second test module, and no line of it changes.
 `66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` added items the same way: "The provisional port gains items
 and none is redefined". The trait `FailureBundles`, its in-memory adapter, its suite, form 1 and `arrival` stay as they
-are.
+are. The doc comment of `BundleError` keeps its text, which names `encode`, `decode` and `arrival`: `finding` is a fourth
+source of that error, with `Malformed` and `TooLong`, and the next ticket that may edit a landed line of the file adds it
+there.
 
 **Weighed.** The core's file of ids is a proof subject with a digest record, and a function that reads a port's bounds
 would bring that proof stage to each change of it. A method of `FailureBundle` would make each caller build a bundle
@@ -84,4 +95,6 @@ where the port's bounds and its error stand.
 `finding_tests` in the port's file holds the two known answers, each field changed alone with bits 32 and 63 of the seed
 among them, the two splits at the seed 7089336938131513954, whose eight bytes are all `b`, and the bounds of both texts.
 A further pinned id holds rule 2: a build and an invariant that are each a space, `E`, the combining accent U+0301 and a
-space give `000000000000ae68bdb49d583696a062` at the seed 300.
+space give `000000000000ae68bdb49d583696a062` at the seed 300. The other pinned ids have cases of their own. Further
+cases hold that a bound counts bytes, that the build is judged first where both texts are refused, and that a build whose
+last eight bytes read as a seed is another finding than the shorter build under that seed.
