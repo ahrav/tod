@@ -705,12 +705,14 @@ The unit remains port calls. The ceiling applies to the phase's landed credit al
   not bound, and the most claims of one passed task in a phase was 13, at an edited count of 14.
 - Past seed 65,535, three lines of 983,040 of `I6_PAGED`, at the seeds 376,563, 866,347 and 956,653, hold one grant of a
   hired worker at a row not yet stored. Each such task has one such grant, and no line of 3,145,728 holds two. Over
-  11,829,248 lines of four walks no line holds two grants at a row not stored. Both were measured outside this lane.
+  11,829,248 lines of four walks, with the chunks past each whole range, no line holds two grants at a row not stored.
+  Both were measured outside this lane.
 - At a page of 1, seed 1,023,571 of the case fails the unchanged kernel without the term: `liveness-bound` at 600 port
   calls, 174 planned and 426 of credit, with a passed task claimed 8 times beside the rest. With the term it passes, and
   its least room under the liveness bound is 50. This lane read both. It is one natural line in 1,048,576 at that page.
-  Measured outside this lane at that page over the seeds 0 to 6,389,759, the change without the term
-  fails five natural seeds. Each fails at the liveness bound behind eight grants of a passed task with no step. The term
+  Measured outside this lane at that page, the change without the term fails five natural seeds among the seeds 0 to
+  6,389,759, each walked, 6,389,760 lines. 20,480 further lines ran in chunks past that range and passed. Each of the five
+  fails at the liveness bound behind eight grants of a passed task with no step. The term
   alone and the ruled form pass all five.
 - Apart from those five, every failing row of a passed task that is claimed again and again beside a resting one is an
   edited row or arithmetic. At the case's own page of 4 no natural seed of 1,048,576 fails, measured outside this lane.
