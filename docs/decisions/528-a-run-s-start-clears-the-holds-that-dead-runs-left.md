@@ -147,6 +147,73 @@ reading of the clock and the reads of its class, also where it then stands. A ho
 of the row, and a commit where it is settled. No run of the simulation makes a provider call, so `PER_WAKE` counts a start
 beside no such hold. The largest credits that the file reports for one phase, 750 and 516, were read with the term at 26.
 
+In `500-a-worker-meets-a-task-at-the-restart-bound-and-no-grant-fall.md`: each figure made from `PER_WAKE` at 26. At 28 the
+figures follow from the constants of `crates/tod-sim/src/liveness.rs` by the engine's rules:
+
+- A claiming pass of a passed task sends and earns `PER_SEEK + PER_GRANT`, 20. The start behind it sends and earns
+  `PER_WAKE` and `PER_UNKNOWN` for each `Unknown` operation, 30 with one and 32 with two. The end sends and earns
+  `PER_END`, 1. So a claim is 51 port calls with one such operation and 53 with two.
+- A claim with the landed credit alone earns `PER_SEEK + PER_WAKE`, 44. A claim past the 13 of `most_claims` earns that and
+  sends 51, so it loses 7, as it did at 26.
+- A phase's credit is the landed sum, stopped at 1,200, plus the passed sum. A liveness bound is the plan, 56 port calls for
+  each task of the unit rows, plus that credit. The run's cap is 1,200 plus the credits of both phases.
+
+The same rules at 26 give each landed figure. The cases of `engine/tests/passed_tasks.rs` hold the bounds, the cap and the
+credits at 28, and the unit row on the kernel's worker in `roles/worker.rs` holds what the worker sends.
+
+| Landed sentence | At 28 |
+|---|---|
+| "For one `Unknown` operation the claiming pass sends 20 port calls, the start 28 and the end 1: 49, where the landed terms credit 42." | 20, 30 and 1: 51, where the landed terms credit 44 |
+| "With two such operations the start sends 30 and the claim 51." | 32 and 53 |
+| "`PER_UNKNOWN`, 2: one get and one destination lookup, which the pass that starts the run sends for each `Unknown` operation of the task beside its 26." | beside its 28 |
+| "A later start of one claim keeps its 26 in the landed sum." | its 28 |
+| "The landed sum holds each 16 and each 26 and has no stop." | each 16 and each 28 |
+| "The passed sum holds every credit of a pass on a passed task: the new terms, and with them the 16 of the claiming pass, where that pass was credited it, and the 26 of the start, which leave the landed sum." | the 28 of the start |
+| "A bound's text names the ceiling where the landed sum stands above 1,200 at that failure, so a 16 or a 26 that passed it and then moved out leaves no clause." | a 16 or a 28 |
+| "A pass on a passed task keeps its 16 or 26 in the landed sum or moves it outside, inside the count of claims and past it, in both phases." | its 16 or 28 |
+| "A claim past it gains none of the new terms, and its 16 and 26 stay in the landed sum, inside the ceiling." | its 16 and 28 |
+| "With one `Unknown` operation such a claim keeps 42 of its 49 port calls and loses 7." | 44 of its 51, and loses 7 |
+| "The start and the end of an admitted claim then put 28 and 1 outside the ceiling with no place in the liveness count." | 30 and 1 |
+| "Those of a refused claim keep 26 inside it and lose 3, and the text of the liveness bound names no guard for them." | keep 28, and lose 3 |
+| "A claim is then three marked passes of 20, 28 and 1 port calls, a split that the script sets by hand." | 20, 30 and 1 |
+| "Six of the eleven also state a bound that holds at a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558." | 911, 823, 763, 1,482, 719 and the cap of 2,614 |
+| "Over a passed task with one `Unknown` operation and with two, at each of three claims of one hired worker, the claiming step sends 20 port calls, the last four of them the claim's, the starting step 28 and 30 with one lookup an operation, and the ending step one reading of the clock." | the starting step 30 and 32 |
+| "The split of 20, 28 and 1 in the scripted rows is set by hand, and the row on the kernel's worker holds it to what the worker sends." | 20, 30 and 1 |
+
+Its tables of the unit rows state such figures too. Each row below quotes the figures of one landed row:
+
+| The unit row | Landed | At 28 |
+|---|---|---|
+| `a_slot_that_claims_one_passed_task_without_end_ends_at_the_liveness_bound_by_the_guard` | "the 18th claim, at a bound of 877: 56 planned and 821" | the 18th claim, at 911: 56 and 855 |
+| `a_claim_of_a_passed_task_that_sends_a_call_more_than_its_credit_ends_at_the_liveness_bound` | "a bound of 793: 56 and 737" | 823: 56 and 767 |
+| `claims_of_a_task_with_an_open_row_gain_the_landed_credit_alone` | "168 of credit for 196 port calls and the one ahead of them, and a bound of 224" | 176 for 204, and 232 |
+| `a_slot_whose_every_pass_is_credited_behind_two_claims_of_a_passed_task_ends_by_the_ceiling` | "a bound of 1,354: 56 and 1,298" | 1,358: 56 and 1,302 |
+| `as_many_claims_of_one_passed_task_as_the_restart_rule_grants_keep_every_credit` | "637 of credit" | 663 |
+| `one_claim_more_than_the_restart_rule_grants_keeps_its_landed_credit_and_meets_the_guard` | "679 of credit" | 707 |
+| `each_passed_task_has_a_count_of_claims_of_its_own` | "1,274 of credit with no mark, then 1,316" | 1,326, then 1,370 |
+| `each_phase_has_a_count_of_claims_of_its_own` | "679 and 637 of credit" | 707 and 663 |
+| `a_claim_gains_two_calls_an_unknown_operation_and_the_landed_credit_alone_under_a_slot_s_id` | "49, 51, 49 and 42 of credit" | 51, 53, 51 and 44 |
+| `a_second_start_of_one_claim_keeps_its_landed_credit_inside_the_ceiling` | "starts without end, of 28 port calls each and of 26 each"; "48 outside in both; a bound of 468 with no ceiling, and one of 1,304 with the ceiling's clause" | of 30 and of 28; 50 outside, 470 and 1,306 |
+| `a_hire_alone_drops_the_claim_that_a_quiet_pass_keeps` | "49 outside behind the quiet pass; behind the hire 20 outside and 26 in the landed sum" | 51; 20 and 28 |
+| `a_run_behind_an_ended_one_gains_nothing_from_its_claim` | "49 outside, and 42 in the landed sum" | 51 and 44 |
+| `a_start_behind_the_claim_of_an_open_task_is_credited_outside_where_the_task_is_passed` | "16 in the landed sum, 28 and then 29 outside" | 16, 30 and then 31 |
+| `an_end_mark_that_holds_both_flags_credits_a_passed_task_s_start_and_drops_its_claim` | "48 outside" | 50 |
+| `a_passed_task_behind_an_open_one_in_the_plan_is_credited_by_its_own_rows` | "49 outside, then 42 in the landed sum" | 51, then 44 |
+| `a_credit_that_returns_the_landed_sum_to_the_ceiling_leaves_no_clause_in_the_bound_s_text` | "a claim's 16 or a start's 26 that moves out" | a start's 28 |
+| `the_text_of_the_run_s_cap_names_the_guard_of_each_phase` | "the cap of 2,558" | 2,614 |
+| `a_claim_of_the_kernel_s_worker_earns_its_run_s_calls_and_one_under_the_slot_s_id_its_seek` | "49 of credit for 49 port calls at each claim" | 51 for 51 |
+| `a_claim_of_a_task_that_no_planned_row_names_gains_the_landed_credit_alone` | "42 in the landed sum" | 44 |
+| `a_worker_s_next_claim_takes_the_place_of_a_claim_that_did_not_end` | "16 in the landed sum and 49 outside" | 16 and 51 |
+| `a_claim_of_the_fault_phase_keeps_its_verdict_and_its_place_there_in_the_liveness_phase` | "29 outside for the first and 26 inside for the 14th" | 31 and 28 |
+| `a_start_ahead_of_the_loss_leaves_the_next_start_of_its_claim_to_move_outside` | "42 in the landed sum; then 28 outside; then 26 more in the landed sum" | 44; then 30; then 28 |
+| `a_claim_of_a_task_whose_rows_are_all_closed_gains_the_landed_credit_alone` | "42 in the landed sum" | 44 |
+
+What that file measured over seeds was read with the term at 26, and this change read none of it again: the rooms under the
+liveness bound and the cap, the counts of port calls of whole runs, and the failing line at "174 planned and 426 of credit".
+Two of its measured sentences name a figure of the term: "Under a stricter form, in which a claim past the count loses its
+16 and 26 as well, those 12 fail and no other verdict moves." and "The first claims beside a rest send up to 12 port calls
+more than 49 each." The terms they name are 28 and 51 now.
+
 ## Weighed and not built
 
 - **The link as a record of its own** beside the hold, keyed by the hold's correlation id. It leaves the spend record at

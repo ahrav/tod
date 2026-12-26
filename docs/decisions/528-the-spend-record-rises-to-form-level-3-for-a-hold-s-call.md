@@ -21,8 +21,14 @@ rows, so the shape does not change in place.
 - **The writer.** `encode` writes level 3 alone, and `Spend::new` stamps `RecordKind::Spend.level()`. A put of a spend row
   with the version 1 or 2 is `Invalid` on both adapters. A stored level 1 row keeps its bytes until the next put of its
   scope's row.
-- **The store.** A new SQLite store's `meta` row holds form level 3, and `open` and `from_connection` raise a store at
-  level 1 or 2 to 3, as `190-the-store-s-form-level-is-raised-at-open.md` states.
+- **The store.** A new SQLite store's `meta` row holds form level 3. The service's start alone raises a standing store. It
+  opens the store by `SqliteStore::open`, which raises a store at level 1 or 2 to 3, as
+  `190-the-store-s-form-level-is-raised-at-open.md` states. An operator's word of this binary (`status`, `pause`, `resume`,
+  `cancel` or `replace-spool`) opens a store at level 2 as it finds it and leaves it at 2, by
+  `527-an-operator-s-word-opens-the-record-store-at-the-form-level.md`. No word puts a spend row, the one kind whose put
+  through a handle at level 2 is `Invalid`. An earlier binary's reopen of a raised store is held by the persisted level,
+  which that binary refuses with `NewerFormLevel`, and by no run of that binary in this repository's cases. Three cases of
+  `crates/tod/tests/serve.rs` read the persisted level of a store at level 2 behind the words and behind a start.
 - **What ends.** Clause (b) of entry 190 lets the shape of a kind change in place until the first store that outlives a test
   run. No entry has recorded that event yet. For `Spend` that leave ends here, for both shapes, so that no store's spend rows
   depend on when the event is recorded. Its level 1 shape, its two level 1 golden constants and what a level 1 body fills to
@@ -47,7 +53,7 @@ rows, so the shape does not change in place.
 
   An operator drains the scope's holds on the earlier binary, ahead of the first start that raises the store, until each
   spend row's level 1 length plus one byte for each hold left is at most `MAX_BODY_LEN`. There a settle writes level 1. A
-  dead run's hold needs a call of `Kernel::settle_spend` there, and no command of `tod` makes one. An open raises the store
+  dead run's hold needs a call of `Kernel::settle_spend` there, and no command of `tod` makes one. A start raises the store
   whatever the length of its rows. A store with no provider wired holds no hold: the peer that `tod serve` wires asks for no
   model call and no provider call, and `reserve_spend` has no caller outside the tests.
 
@@ -56,8 +62,8 @@ rows, so the shape does not change in place.
 The edit is backward compatible only: this reader takes level 1 and level 3 bodies, and an earlier reader refuses tag 3
 with `NewerThanReader`. Readers come first. One change can hold both the reader and the writer, because no earlier binary
 reads a store that holds a level 3 body. A service's data directory has one owning process
-(`305-a-root-has-one-owning-process.md`), and an open commits the raise before it returns a handle. A handle of the earlier
-binary that was open when the raise ran is quarantined at its first commit that compares the `meta` row.
+(`305-a-root-has-one-owning-process.md`), and a start commits the raise before its open returns a handle. A handle of the
+earlier binary that was open when the raise ran is quarantined at its first commit that compares the `meta` row.
 
 A rollback of the binary across this change is not safe, since no binary lowers a level. Once this binary has raised a store,
 an earlier binary refuses it with `NewerFormLevel { found: 3, known: 2 }`, whether or not a level 3 body was written. Only a
@@ -130,6 +136,19 @@ In the other files:
   field added later stands after `schema_version`". The later field of `Spend` stands at the end of each hold, inside the
   list, and `schema_version` stays the row's last field. The same file: "raises the level by one". By entry 190's one rising
   sequence, this raise goes from 1 to 3.
+- `527-an-operator-s-word-opens-the-record-store-at-the-form-level.md`: "with eleven kinds in the place of the ten" that
+  write level 1. Ten kinds do, and `Spend` writes level 3. "Through a handle at level 1 a put of `Event` or `TraceEntry` is
+  `Invalid` and writes nothing." So is a put of `Spend` through a handle at level 1 or 2. "Every store that a service of the
+  default branch made stands at level 2, so the first store that this keeps is one that meets the next raise." This raise
+  is that one.
+
+In this file's own text ahead of the join with the change of issue 527:
+
+- "A new SQLite store's `meta` row holds form level 3, and `open` and `from_connection` raise a store at level 1 or 2 to 3,
+  as `190-the-store-s-form-level-is-raised-at-open.md` states." Every open of this binary raised a standing store then.
+  "The store" above says which open raises one now and which leaves it.
+- "An open raises the store whatever the length of its rows." and "an open commits the raise before it returns a handle".
+  Both now say that a start does.
 
 ## Rustdoc that this entry holds
 
