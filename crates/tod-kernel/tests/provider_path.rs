@@ -547,3 +547,65 @@ fn a_manifest_ahead_of_a_failed_read_back_is_named_by_no_entry() {
     assert_eq!((holds, settled > 0), (0, true));
     relay.holds(&[body]);
 }
+
+#[test]
+fn a_body_that_ends_inside_a_part_of_the_run_s_last_body_is_recorded_whole() {
+    let (whole, _) = long_body();
+    let lengths = [20_000, 10_000, 8_192, 100, 16_384, 16_383, 0, 8_193];
+    let bodies = lengths.map(|len| whole[..len].to_vec());
+    let requests = bodies.iter().cloned().map(RunRequest::ProviderCall);
+    let mut relay = Relay::started(requests.collect());
+    let mut last: Vec<ContentHash> = vec![];
+    for body in &bodies {
+        let parts: Vec<_> = body.chunks(8_192).map(ContentHash::of).collect();
+        let lacks = |index: &usize| last.get(*index) != Some(&parts[*index]);
+        let put: Vec<_> = (0..parts.len()).filter(lacks).collect();
+        let put: Vec<_> = put.into_iter().map(|index| parts[index]).collect();
+        let calls = relay.blob_calls();
+        let mut want = vec![batch(&put, body)];
+        want.extend(read_back(&parts));
+        assert_eq!(calls[..want.len()], want, "{} bytes", body.len());
+        puts_the_answer(&calls[want.len()..]);
+        last = parts;
+    }
+    relay.holds(&bodies);
+    for (position, body) in (0..).zip(&bodies) {
+        let id = run_entry_id(relay.run(), TraceLabel::Request, position);
+        let prompt = relay.rig.kernel.rebuild_prompt(id).unwrap();
+        assert_eq!(prompt.bytes(), body, "position {position}");
+    }
+}
+
+#[test]
+fn the_next_run_of_a_worker_starts_at_its_first_position_with_nothing_kept() {
+    let (body, parts) = long_body();
+    let request = RunRequest::ProviderCall(body.clone());
+    let mut relay = Relay::started(vec![request.clone(), request.clone(), request]);
+    relay.answered(0);
+    relay.answered(0);
+    relay
+        .runner
+        .fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+    let ended = relay.did();
+    assert!(matches!(ended, PassKind::Ended(_)), "{ended:?}");
+    let first = relay.run();
+    let event = relay.rig.take_in(arrival("a second goal"));
+    relay.rig.kernel.bind(event).unwrap().unwrap();
+    assert_eq!(relay.did(), PassKind::Claimed);
+    assert_eq!(relay.did(), PassKind::Started);
+    let from = locked(&relay.blobs.calls).len();
+    let did = relay.did();
+    assert!(matches!(did, PassKind::Relayed(_)), "{did:?}");
+    let calls = locked(&relay.blobs.calls)[from..].to_vec();
+    let mut want = vec![batch(&parts, &body)];
+    want.extend(read_back(&parts));
+    assert_eq!(calls[..want.len()], want, "the first call puts each part");
+    let requests = relay.rig.trace_entries().into_iter();
+    let requests = requests.filter(|entry| entry.kind == TraceLabel::Request.kind());
+    let later: Vec<_> = requests.filter(|entry| entry.run != first).collect();
+    let [entry] = &later[..] else {
+        panic!("one request of the next run: {later:?}")
+    };
+    let id = run_entry_id(entry.run, TraceLabel::Request, 0);
+    assert_eq!(entry.id, id, "the next run's first position");
+}

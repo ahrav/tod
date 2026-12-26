@@ -703,6 +703,49 @@ mod tests {
         assert!(!RunReply::Model(vec![0; over]).fits_one_frame());
     }
 
+    #[test]
+    fn a_reply_s_body_reaches_the_encoder_as_one_write() {
+        let len = 70_000;
+        let record = Record::Task(task());
+        let stored = encode(&record).expect("the record encodes").len();
+        let log = RunReply::JobLog {
+            bytes: vec![7; len],
+            next: 300,
+        };
+        let replies = [
+            (RunReply::Model(vec![7; len]), len),
+            (log, len),
+            (RunReply::Record(record), stored),
+        ];
+        for (reply, len) in replies {
+            let writes = postcard::serialize_with_flavor(&reply, Writes(vec![]));
+            let writes = writes.expect("the reply encodes");
+            let whole = writes.contains(&len);
+            assert!(whole, "{len} bytes in {} writes", writes.len());
+        }
+    }
+
+    #[test]
+    fn a_length_past_the_frame_s_end_is_refused_ahead_of_a_buffer() {
+        let most = postcard::to_allocvec(&usize::MAX).expect("the length encodes");
+        let code = RecordKind::Task.code();
+        let claimed = |tags: &[u8]| [tags, &most[..], &[0; 3]].concat();
+        for tag in [7, 10] {
+            assert_eq!(
+                postcard::from_bytes::<RunRequest>(&claimed(&[tag])),
+                Err(postcard::Error::DeserializeUnexpectedEnd),
+                "request {tag}"
+            );
+        }
+        for tags in [&[6][..], &[7], &[1, code]] {
+            assert_eq!(
+                postcard::from_bytes::<RunReply>(&claimed(tags)),
+                Err(postcard::Error::DeserializeUnexpectedEnd),
+                "reply {tags:?}"
+            );
+        }
+    }
+
     /// The bytes of a `RunReply::Record`: the variant's number 1, then the pair of `code` and `body`.
     fn record_reply_bytes(code: u8, body: &[u8]) -> Vec<u8> {
         let pair = postcard::to_allocvec(&(code, body)).expect("the pair encodes");
