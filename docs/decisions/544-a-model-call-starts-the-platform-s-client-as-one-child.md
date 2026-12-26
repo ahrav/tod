@@ -130,7 +130,11 @@ whatever its code.
 and holds at most 16,384 bytes. It is `None` where the hold of the text reached 16,385 bytes, where its read failed, and
 where the attempt ended `Killed` or `NotStarted` with no text read. The adapter reads `None` as an empty text, so 16,384
 bytes is the longest error text that is read as a structured error. A failed read of standard error leaves the client's
-status and its answer as they are. No case observes such a failed read.
+status and its answer as they are. The case `a_failed_read_of_a_childs_error_text_keeps_its_status_and_gives_no_text`
+makes that read fail for a child at the statuses 252, 253 and 254: it sets the pipe's read end nonblocking through a
+duplicate of the descriptor, so the read behind the text answers `WouldBlock` while the child still runs. The case's
+file `tests/child/attempt.rs` holds one `unsafe` block for that duplicate, and the library keeps
+`#![forbid(unsafe_code)]`.
 
 **Four facts that no case observes.** Each is a line of a deployment's host run.
 

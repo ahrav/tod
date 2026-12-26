@@ -185,4 +185,18 @@ mod tests {
             .unwrap();
         assert_eq!(held.len(), 16_385);
     }
+
+    #[test]
+    fn a_read_that_fails_behind_some_bytes_gives_its_error_and_no_bytes() {
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let pipe = io::Cursor::new(b"held").chain(Failing);
+        let read = hold(pipe, ERROR_HELD).unwrap().join().unwrap();
+        let read = read.map_err(|error| error.kind());
+        assert_eq!(read, Err(io::ErrorKind::ConnectionReset));
+    }
 }

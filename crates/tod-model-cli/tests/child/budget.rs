@@ -37,7 +37,7 @@ fn sized(adapter: &ModelCli, draw: u128, len: usize) -> Result<(), ModelError> {
     forward(adapter, draw, body.as_bytes()).map(drop)
 }
 
-fn forwarded(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
+pub fn forwarded(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
     sized(adapter, draw, LEN)
 }
 
@@ -52,7 +52,7 @@ fn prompted(adapter: &ModelCli, draw: u128, byte: u8) -> Result<(), ModelError> 
     adapter.call(id(draw), &request).map(drop)
 }
 
-fn called(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
+pub fn called(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
     prompted(adapter, draw, b'p')
 }
 

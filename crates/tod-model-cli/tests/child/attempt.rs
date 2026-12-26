@@ -1,16 +1,23 @@
 use std::fs;
+use std::io::Write;
+use std::os::fd::BorrowedFd;
+use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tod_core::ports::clock::{Clock, InMemoryClock};
-use tod_core::ports::model_access::{ModelAccess, ModelFault, ModelRequest, ProviderRequest};
+use tod_core::ports::model_access::{
+    ModelAccess, ModelError, ModelFault, ModelRequest, ProviderRequest,
+};
 use tod_core::records::{Cost, InstructionVersion, ModelVersion, Timestamp};
-use tod_model_cli::{ChildClient, Client, Ending, ModelCli};
+use tod_model_cli::{ChildClient, Client, Ending, Exchange, ModelCli};
 
-use crate::budget::{FRAMING, full, limited, refused};
+use crate::budget::{FRAMING, called, forwarded, full, limited, refused};
 use crate::home::{Home, LONG, Stepped, over, started};
-use crate::support::{ANSWER, LIMIT, NEEDED, forward, id, model};
+use crate::support::{
+    ANSWER, LIMIT, NEEDED, REGIONS, Scripted, adapter, answered, forward, id, model,
+};
 
 fn fault(client: ChildClient) -> ModelFault {
     let adapter = over(client);
@@ -56,6 +63,33 @@ fn each_end_of_a_child_has_its_ending_and_its_class() {
         assert_eq!(fault(client), class, "{case}");
         assert_eq!(home.starts(), 2, "{case}");
     }
+}
+
+#[test]
+fn a_status_without_an_error_text_has_its_class_and_its_charge_by_both_methods() {
+    use ModelFault::{Invalid, Server, Unauthorized};
+    type Method = fn(&ModelCli, u128) -> Result<(), ModelError>;
+    let hold = Cost::from_billionths(123);
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    let rows: [(&str, Method, i32, ModelFault, u64); 5] = [
+        ("forward", forwarded, 252, Invalid, 0),
+        ("forward", forwarded, 253, Unauthorized, 0),
+        ("call", called, 252, Invalid, 0),
+        ("call", called, 253, Unauthorized, 0),
+        ("call", called, 254, Server, 123),
+    ];
+    for (draw, (name, method, status, class, charged)) in (1..).zip(rows) {
+        client.ends(Exchange {
+            ending: Ending::Exited(status),
+            error: None,
+            ..answered(ANSWER)
+        });
+        let fault = method(&adapter, draw).expect_err(name).fault();
+        let got = (fault, fault.charge(hold).billionths());
+        assert_eq!(got, (class, charged), "{name} {status}");
+    }
+    assert_eq!(client.sent().len(), 5);
 }
 
 #[test]
@@ -417,6 +451,98 @@ fn a_cut_error_text_charges_the_hold_and_a_whole_one_reads_its_code() {
         let fault = fault(client);
         let got = (fault, fault.charge(hold).billionths());
         assert_eq!(got, (class, charged), "{case}");
+    }
+}
+
+fn reader_of(pipe: &str) -> Option<i32> {
+    let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+    let named = |path| fs::read_link(path).is_ok_and(|link| link.as_os_str() == pipe);
+    let entry = table
+        .map(|entry| entry.expect("an entry"))
+        .find(|entry| named(entry.path()))?;
+    let number = entry
+        .file_name()
+        .to_str()
+        .and_then(|name| name.parse().ok());
+    Some(number.expect("a descriptor's number"))
+}
+
+struct Unblocking {
+    clock: Arc<Stepped>,
+    pipe: PathBuf,
+    state: Mutex<(u32, fs::File)>,
+}
+
+impl Clock for Unblocking {
+    fn now(&self) -> Timestamp {
+        let mut state = self.state.lock().unwrap();
+        let pipe = fs::read_to_string(&self.pipe).unwrap_or_default();
+        if let Some(pipe) = pipe.strip_suffix('\n') {
+            let goes_on = match (state.0, reader_of(pipe)) {
+                (0, Some(number)) => {
+                    // SAFETY: `ChildStderr` keeps `number` open while its reader waits for more text. The child holds
+                    // the write end and waits for the line that this clock writes after `try_clone_to_owned`.
+                    let reader = unsafe { BorrowedFd::borrow_raw(number) };
+                    let shared = reader.try_clone_to_owned().expect("a duplicate");
+                    let unblocked = UnixStream::from(shared).set_nonblocking(true);
+                    unblocked.expect("the pipe's read end takes the flag");
+                    true
+                }
+                (1, None) => true,
+                _ => false,
+            };
+            if goes_on {
+                state.1.write_all(b"\n").expect("the hold takes a line");
+                state.0 += 1;
+            }
+        }
+        self.clock.now()
+    }
+}
+
+fn with_a_failing_read(case: &str, status: i32) -> (Home, ChildClient) {
+    let home = Home::new(case);
+    let script = format!(
+        r#"trap '' PIPE
+/bin/cat answer
+printf '{{"Code":"ThrottlingException","Message":"m"}}' >&2
+/usr/bin/readlink /proc/$$/fd/2 > pipe
+read -r line < hold
+printf ' ' >&2
+read -r line < hold
+exit {status}"#
+    );
+    let (client, clock) = home.client(&script, LONG);
+    let clock = Unblocking {
+        clock,
+        pipe: home.0.join("pipe"),
+        state: Mutex::new((0, home.hold())),
+    };
+    let client = ChildClient {
+        clock: Arc::new(clock),
+        ..client
+    };
+    (home, client)
+}
+
+#[test]
+fn a_failed_read_of_a_childs_error_text_keeps_its_status_and_gives_no_text() {
+    use ModelFault::{Invalid, Server, Unauthorized};
+    let hold = Cost::from_billionths(123);
+    for (status, class, charged) in [
+        (252, Invalid, 0),
+        (253, Unauthorized, 0),
+        (254, Server, 123),
+    ] {
+        let (_home, client) = with_a_failing_read(&format!("unread-{status}"), status);
+        let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
+        assert_eq!(exchange.ending, Ending::Exited(status));
+        assert_eq!(exchange.output, ANSWER.as_bytes(), "{status}");
+        assert_eq!(exchange.error, None, "{status}");
+        let (_home, client) = with_a_failing_read(&format!("charged-{status}"), status);
+        let fault = fault(client);
+        let got = (fault, fault.charge(hold).billionths());
+        assert_eq!(got, (class, charged), "{status}");
     }
 }
 
