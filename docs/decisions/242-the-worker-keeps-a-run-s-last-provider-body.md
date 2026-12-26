@@ -19,6 +19,8 @@ hashes and one hasher. `Rule` holds them for one run and goes with it.
   that the change was measured on, which is inside the noise, and freed at most one body more. The plain form stays.
 - **What follows from the shared parts.** `242-a-body-s-whole-hash-resumes-at-the-parts-it-shares.md` counts them by this
   comparison of bytes. A part behind the first change is matched by its hash, as
-  `242-a-body-s-new-parts-are-put-as-one-batch.md` says, and is not put again.
+  `242-a-body-s-new-parts-are-put-as-one-batch.md` says, and is not put again. A put that is no longer made cannot fail, so
+  a call that was refused before for the failed put of a shared part is answered here. A shared part that is put again
+  behind a refused read leaves no alert, no entry and no line.
 - **The public verb** starts with nothing kept and hashes every part. `KeptRun::for_one_call` keeps no body, no part hash
   and no hasher, since nothing reads them behind the call.

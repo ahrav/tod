@@ -23,7 +23,8 @@ They count what is handed to `put_batch` and say nothing of a log's size or a lo
   hashes of the run's last body whose parts passed their read-back: 32 bytes a part and at most 4,128 bytes at the frame's
   bound. A part whose own hash stands there at the same index is not put again, also behind a part that changed. A relayed
   call hashes the parts from the first that differs on, as `242-the-worker-keeps-a-run-s-last-provider-body.md` says. The
-  public verb starts with nothing kept and hashes every part.
+  public verb starts with nothing kept and hashes every part. A put that is no longer made cannot fail, so a call that was
+  refused before for the failed put of a shared part is answered here.
 - **Why a batch of the new parts alone.** The local store's batch that holds one new payload probes each payload of the
   call twice. Bodies of one run share their leading parts, so a batch of all parts would pay for the shared ones.
 - **Every part is still read back** ahead of the send, in the manifest's order. The verb holds the body, so it compares
@@ -34,7 +35,8 @@ They count what is handed to `put_batch` and say nothing of a log's size or a lo
   part is put first. Any other failed read refuses the call at once. A store that refuses one read of a sound part and
   serves the next one is answered too, where a put of every part would have read once and refused. The local store
   refuses a read for the bytes that stand, so a call behind a refused read ends the same on both ways there. A row whose
-  cell is no blob is refused too, as `242-a-bounded-read-refuses-a-row-whose-cell-is-no-blob.md` says.
+  cell is no blob is refused too, as `242-a-bounded-read-refuses-a-row-whose-cell-is-no-blob.md` says. A part that is put
+  again behind a refused read leaves no alert, no entry and no line.
 - **The public verb** starts with nothing kept, so it puts every part.
 - **What a kill leaves.** The local store keeps all of a batch's new payloads or none. Another store may keep the first
   few. Either way they are blobs that no entry names, as before.
