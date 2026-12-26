@@ -333,13 +333,20 @@ it refused the start and no such start came: go on by the statuses of the acts.
 Good end: status 0. The word compares each main file with its log (`judge_as_found` and `judge_by`,
 `crates/tod/src/serve/setup.rs`), and a close
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
-run check 1 of step 5, to its good end. Where the word ends at the line of step 5 that names the pending layout steps, the
-act of that row and its last two sentences hold here too: start the service once and read it as started healthy (step 7),
-stop it by step 1, then run this word again and go on from its result. Take that act only where the store was not paused
-at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead of the pause and the
-cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or you cannot tell, that
-line counts as any other end. At any other end of the two, stop the unit by step 1, lay the mark again by the
-command of act 1, and stop, with every directory kept. A copy that lacks keys passes both.
+run check 1 of step 5, to its good end.
+
+Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
+of any start. The word has compared the files with their logs ahead of that line (`judge_by`), and a start writes the
+pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
+service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
+Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
+the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
+store was not paused at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead
+of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
+you cannot tell, that line counts as any other end.
+
+At any other end of the word or of the check, stop the unit by step 1, lay the mark again by the command of act 1, and
+stop, with every directory kept. A copy that lacks keys passes both.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
