@@ -3,6 +3,7 @@ use serde_json::Value;
 use super::shape::{elements, members, object, repeats, value};
 
 const REBUILT: [&str; 4] = ["content", "stop_reason", "stop_sequence", "usage"];
+const READ: [&str; 5] = ["type", "text", "input", "thinking", "signature"];
 
 #[must_use]
 pub fn events(answer: &[u8]) -> Option<String> {
@@ -27,10 +28,10 @@ pub fn events(answer: &[u8]) -> Option<String> {
         ],
     );
     let mut stream = event("message_start", &format!(r#","message":{start}"#));
-    for (at, (start, delta)) in blocks.iter().enumerate() {
+    for (at, (start, deltas)) in blocks.iter().enumerate() {
         let start = format!(r#","index":{at},"content_block":{start}"#);
         stream += &event("content_block_start", &start);
-        if let Some(delta) = delta {
+        for delta in deltas {
             let delta = format!(r#","index":{at},"delta":{delta}"#);
             stream += &event("content_block_delta", &delta);
         }
@@ -49,23 +50,32 @@ fn event(name: &str, rest: &str) -> String {
     format!("event: {name}\ndata: {{\"type\":\"{name}\"{rest}}}\n\n")
 }
 
-fn block(text: &str) -> Option<(String, Option<String>)> {
+fn block(text: &str) -> Option<(String, Vec<String>)> {
     let members = members(text)?;
-    if repeats(&members, &["type", "text", "input"]) {
+    if repeats(&members, &READ) {
         return None;
     }
     let kind: String = serde_json::from_str(value(&members, "type")?).ok()?;
-    let (name, empty, delta) = match (&*kind, value(&members, "text"), value(&members, "input")) {
-        ("text", Some(said), _) if said.starts_with('"') => {
+    let said = |name| value(&members, name).filter(|value| value.starts_with('"'));
+    let signed = said("thinking").zip(said("signature"));
+    let (empty, deltas) = match (&*kind, said("text"), value(&members, "input"), signed) {
+        ("text", Some(said), ..) => {
             let delta = format!(r#"{{"type":"text_delta","text":{said}}}"#);
-            ("text", r#""""#, delta)
+            (vec![("text", r#""""#)], vec![delta])
         }
-        ("tool_use", _, Some(input)) => {
+        ("tool_use", _, Some(input), _) => {
             let input = Value::from(input);
             let delta = format!(r#"{{"type":"input_json_delta","partial_json":{input}}}"#);
-            ("input", "{}", delta)
+            (vec![("input", "{}")], vec![delta])
         }
-        _ => return Some((text.to_owned(), None)),
+        ("thinking", .., Some((thinking, signature))) => (
+            vec![("thinking", r#""""#), ("signature", r#""""#)],
+            vec![
+                format!(r#"{{"type":"thinking_delta","thinking":{thinking}}}"#),
+                format!(r#"{{"type":"signature_delta","signature":{signature}}}"#),
+            ],
+        ),
+        _ => return Some((text.to_owned(), Vec::new())),
     };
-    Some((object(&members, &[(name, empty)]), Some(delta)))
+    Some((object(&members, &empty), deltas))
 }

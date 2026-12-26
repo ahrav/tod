@@ -8,7 +8,8 @@ const ANSWER: &str = r#"{
     {"type": "text", "text": "a \"b\"\né"},
     {"type": "tool_use", "id": "t1", "name": "run", "input": {"command": "echo \"a\"\nls",
       "at": 12345678901234567890123}},
-    {"type": "thinking", "thinking": "so", "signature": "x=="}
+    {"type": "thinking", "thinking": "so", "signature": "x=="},
+    {"type": "redacted_thinking", "data": "r=="}
   ],
   "stop_reason": "tool_use", "stop_sequence": null,
   "usage": {"input_tokens": 9,
@@ -37,10 +38,22 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":1}
 
 event: content_block_start
-data: {"type":"content_block_start","index":2,"content_block":{"type": "thinking", "thinking": "so", "signature": "x=="}}
+data: {"type":"content_block_start","index":2,"content_block":{"type": "thinking", "thinking": "", "signature": ""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"so"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"x=="}}
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type": "redacted_thinking", "data": "r=="}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
 
 event: message_delta
 data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":41}}
@@ -89,6 +102,8 @@ fn an_answer_that_repeats_a_member_the_maker_reads_gives_no_stream() {
         block(r#""type":"a","type":"b""#),
         block(r#""type":"text","text":"a","text":"b""#),
         block(r#""type":"tool_use","input":{"a":1},"input":{}"#),
+        block(r#""type":"thinking","thinking":"a","thinking":"b","signature":"x""#),
+        block(r#""type":"thinking","thinking":"a","signature":"x","signature":"y""#),
     ] {
         assert_eq!(events(answer.as_bytes()), None, "{answer}");
     }
@@ -226,17 +241,24 @@ fn folded(stream: &str) -> Value {
             "content_block_start" => {
                 let content = message["content"].as_array_mut().expect("a list");
                 assert_eq!(content.len(), at, "the block's place");
-                content.push(event["content_block"].clone());
+                let block = event["content_block"].clone();
+                if block["type"] == "thinking" {
+                    let start = [&block["thinking"], &block["signature"]];
+                    assert_eq!(start, ["", ""], "a thinking block's start");
+                }
+                content.push(block);
                 input.clear();
             }
             "content_block_delta" => {
                 let (block, delta) = (&mut message["content"][at], &event["delta"]);
-                if delta["type"] == "text_delta" {
-                    let text = [&block["text"], &delta["text"]].map(|text| text.as_str());
-                    block["text"] = json!(text.map(|text| text.expect("a text")).concat());
-                } else {
+                let kind = delta["type"].as_str().expect("the delta's type");
+                let name = kind.strip_suffix("_delta").expect("a delta");
+                if name == "input_json" {
                     input += delta["partial_json"].as_str().expect("a text");
                     block["input"] = serde_json::from_str(&input).expect("the input is JSON");
+                } else {
+                    let text = [&block[name], &delta[name]].map(|text| text.as_str());
+                    block[name] = json!(text.map(|text| text.expect("a text")).concat());
                 }
             }
             "content_block_stop" => {
@@ -269,6 +291,63 @@ fn folding_a_stream_gives_the_answer() {
             object(&mut answer).entry(name).or_insert(Value::Null);
         }
         assert_eq!(folded(&stream), answer, "TOD_SEED={seed}, round {round}");
+    }
+}
+
+#[test]
+fn a_reader_of_the_deltas_alone_rebuilds_signed_thinking_beside_a_tool_call() {
+    let answer = json!({
+        "content": [
+            {"type": "thinking", "thinking": "a \"b\"\né", "signature": "x+/=="},
+            {"type": "thinking", "thinking": "", "signature": "y=="},
+            {"type": "tool_use", "id": "t1", "name": "run", "input": {"command": "ls"}},
+        ],
+        "usage": {"output_tokens": 1},
+    });
+    let stream = events(answer.to_string().as_bytes()).expect("a message");
+    let mut turn: Vec<Value> = Vec::new();
+    for event in stream.trim_end().split("\n\n").map(data) {
+        let Some(at) = event["index"].as_u64() else {
+            continue;
+        };
+        if event["type"] == "content_block_start" {
+            let mut block = event["content_block"].clone();
+            for payload in ["thinking", "signature", "input"] {
+                object(&mut block).remove(payload);
+            }
+            turn.push(block);
+        }
+        let (block, delta) = (&mut turn[at as usize], &event["delta"]);
+        match delta["type"].as_str() {
+            Some("thinking_delta") => block["thinking"] = delta["thinking"].clone(),
+            Some("signature_delta") => block["signature"] = delta["signature"].clone(),
+            Some("input_json_delta") => {
+                let input = delta["partial_json"].as_str().expect("a text");
+                block["input"] = serde_json::from_str(input).expect("the input is JSON");
+            }
+            other => assert_eq!(other, None),
+        }
+    }
+    assert_eq!(json!(turn), answer["content"]);
+}
+
+#[test]
+fn a_thinking_block_short_of_a_text_and_a_redacted_one_go_out_whole_with_no_delta() {
+    for block in [
+        r#"{"type":"thinking","thinking":"so"}"#,
+        r#"{"type":"thinking","thinking":"so","signature":7}"#,
+        r#"{"type":"thinking","signature":"x=="}"#,
+        r#"{"type":"thinking","thinking":null,"signature":"x=="}"#,
+        r#"{"type":"redacted_thinking","thinking":"so","signature":"x=="}"#,
+    ] {
+        let answer = format!(r#"{{"content":[{block}],"usage":{{"output_tokens":7}}}}"#);
+        let stream = events(answer.as_bytes()).expect("a message");
+        let parts: Vec<&str> = stream.split("\n\n").collect();
+        let start =
+            format!(r#"{{"type":"content_block_start","index":0,"content_block":{block}}}"#);
+        let start = format!("event: content_block_start\ndata: {start}");
+        let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
+        assert_eq!(parts[1..3], [&*start, stop], "{block}");
     }
 }
 

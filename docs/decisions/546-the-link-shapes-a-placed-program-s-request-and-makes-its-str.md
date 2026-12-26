@@ -55,18 +55,25 @@ one would end the event's `data` line. A tool call's input goes out as the JSON 
 - An absent `stop_reason` or `stop_sequence` reads as `null`, so a reader that folds the stream holds it as `null`.
 - A `text` block whose `text` is absent or no text, and a `tool_use` block with no `input`, go out whole with no delta,
   as a block of another type does.
+- A `thinking` block that holds a text `thinking` and a text `signature` starts with both as empty texts. One
+  `thinking_delta` with the text and one `signature_delta` with the signature follow in that order, an empty text
+  included, ahead of the block's stop. This is the provider's public form, so a reader that takes the two from the
+  deltas alone holds both. A `thinking` block that lacks one of the two texts goes out whole with no delta, and so does
+  a `redacted_thinking` block.
+- Two payloads that the public form sends in deltas stand whole in the start event: the `citations` of a `text` block
+  and the `input` of a server tool's block.
 - An answer goes out whole, in the form of a request that asked no stream, where it is no JSON object in UTF-8, its
   `content` is no list, or a block is no object with a text `type`. This ticket adds two rows. One: the answer holds no
   object `usage` with `output_tokens`, since no event could give that answer back. Two: a member that the maker reads
   stands twice, which is `content`, `stop_reason`, `stop_sequence` or `usage` in the answer, `output_tokens` in its
-  `usage`, and `type`, `text` or `input` in a block. Two readers could take different copies of it, and a rebuilt `usage`
-  written into each copy could grow with the square of the answer's length. Any other repeated member keeps its bytes.
-  The body of an answer that goes out whole holds no event.
+  `usage`, and `type`, `text`, `input`, `thinking` or `signature` in a block. Two readers could take different copies of
+  it, and a rebuilt `usage` written into each copy could grow with the square of the answer's length. Any other repeated
+  member keeps its bytes. The body of an answer that goes out whole holds no event.
 
 **What it costs.** The program waits for the whole answer ahead of the first byte of its stream. A request that the link
 refuses with 400 costs no provider call. A body that the adapter refuses costs a refused call, which ends the session.
 
-The link lowers `max_tokens` and reads no `thinking`. By the provider's public rule a fixed thinking budget
+The link lowers `max_tokens` and reads no `thinking` of a request. By the provider's public rule a fixed thinking budget
 (`thinking.type` of `enabled`, outside interleaved thinking) stands below `max_tokens`, so a body whose `budget_tokens`
 is at or above the limit can be valid as posted and is not valid as shaped. That call is refused and the session ends
 under `call-invalid`, as for any other refused body; the request body in the trace tells the causes apart. So the placed
@@ -102,7 +109,8 @@ Of #533 and its companion, as #546 replaces them:
 | section 2.7 | "With neither word (the scripted sessions of #512's and #513's cases) the link shapes nothing and answers as #509 states, so those cases keep their bytes. One word without the other is refused with the link's usage line." | there is one option; without it the link shapes nothing |
 | section 2.7, the row of a body that "names any `model`, or none" | "sets `model` to the policy's model" | the member is removed |
 | section 2.7 | "The link reads no other member and judges no content: what a body may ask of the provider beyond these three members is the adapter's check." | beyond the four members |
-| section 2.8, row 3 | "one for a `text` or a `tool_use` block and none for another" | none for a `text` block with no text and for a `tool_use` block with no `input` either |
+| section 2.8, row 2 | "for a block of any other type, the block whole" | a `thinking` block that holds a text `thinking` and a text `signature` starts with both as `""`; every other such block stays whole |
+| section 2.8, row 3 | "one for a `text` or a `tool_use` block and none for another" | none for a `text` block with no text and for a `tool_use` block with no `input` either; two for a `thinking` block that holds both texts, `thinking_delta` and then `signature_delta` |
 | section 2.8 | "(no JSON object, no list `content`, a block that is no object with a text `type`)" | an answer with no object `usage` that holds `output_tokens` joins them, and so does one that holds a member the maker reads twice |
 | section 2.8 | "Nothing of the answer is dropped or added." | an absent `stop_reason` or `stop_sequence` is added as `null`; every other member folds back equal |
 | LK-1 | "A shaped body names the policy's model, an output limit from 1 to the policy's, and no stream, whatever spelling a JSON reader takes for the three keys" | no model and no stream member, an output limit from 1 to the policy's, and the version member, for the four keys |
