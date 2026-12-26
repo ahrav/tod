@@ -70,7 +70,8 @@ use tod_core::records::{Operation, Receipt};
 ///
 /// The contract covers an empty file and a file of complete lines of the form above whose last byte is a line
 /// end. If the file ends in a partial line, `deliver` and `lookup` answer as follows and leave the file's bytes,
-/// and `repair` cuts that line. A key on a complete line keeps its receipt from both verbs. Every other `deliver` answers
+/// and `repair` truncates the partial line. For a key on a complete line, `deliver` and `lookup` return its
+/// receipt. Every other `deliver` answers
 /// `Unavailable` and leaves the file's bytes. A `lookup` of a key whose field the partial line opens with, or
 /// stops inside, answers `Unavailable`, since the torn write can be that key's, and it does so on every call
 /// until the file is repaired; a `lookup` of any other key answers `None`.
