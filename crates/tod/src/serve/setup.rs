@@ -36,7 +36,7 @@ pub const LEASE_TRIES: u32 = 2_000;
 /// `set_up` passes `LEASE_PAUSE` to `HostFns::pause` before each retry of `try_lock`.
 pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
-pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
+pub(crate) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
     None
 } else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
     Some(0o4000 | 0o100000)
