@@ -1961,6 +1961,111 @@ fn peer_arrival(
     }
 }
 
+mod dead_holds {
+    use super::*;
+    use tod_core::verbs::ProviderPolicy;
+
+    type Held = (u64, u64, Option<(RunId, u64)>);
+
+    fn spent(world: &World) -> (u64, Vec<Held>) {
+        let spend = world.spend().expect("a spend row");
+        let holds = spend.holds.iter().map(|hold| {
+            let at = hold.reserved_at.as_millis();
+            (hold.amount.billionths(), at, hold.call)
+        });
+        (spend.settled.billionths(), holds.collect())
+    }
+
+    fn quote(body: &[u8]) -> u64 {
+        1_000 * body.len() as u64 + 4_000 * 64
+    }
+
+    fn price(body: &[u8]) -> u64 {
+        1_000 * body.len() as u64 + 4_000 * 32
+    }
+
+    fn provider_policy(draws: &mut Stream) -> ProviderPolicy {
+        let base = policy(draws);
+        ProviderPolicy::new(base.model, base.instructions, 64)
+    }
+
+    fn caller(world: &World, policy: &ProviderPolicy, bodies: &[Vec<u8>]) -> Hand {
+        let mut hand = world.hand(64, None, |store| store);
+        let wait_budget = Cost::from_billionths(0);
+        hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
+        let ask = |body: &Vec<u8>| Step::Ask(RunRequest::ProviderCall(body.clone()));
+        let steps: Vec<Step> = bodies.iter().map(ask).collect();
+        hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+        hand
+    }
+
+    fn before_commit_number(hand: &Hand, n: usize, hook: impl FnOnce() + Send + 'static) {
+        hand.store.before_commit(hook);
+        for _ in 1..n {
+            hand.store.before_commit(|| {});
+        }
+    }
+
+    #[track_caller]
+    fn dies_in_its_call(hand: &mut Hand, kill: u64) {
+        let before = hand.commits();
+        hand.store.records().kill_after(before + kill - 1);
+        turn(hand.did(), RequestKind::ProviderCall);
+        assert!(hand.store.records().killed(), "the kill refused a commit");
+        assert_eq!(hand.commits(), before + kill - 1);
+    }
+
+    fn first_run(world: &World, task: TaskId) -> RunId {
+        let mut found = world.rig.trace_entries();
+        found.retain(|entry| entry.task == task && entry.kind == TraceLabel::Checkpoint.kind());
+        assert_eq!(found.len(), 1, "one checkpoint entry: {found:?}");
+        found[0].run
+    }
+
+    #[test]
+    fn a_pass_s_second_settle_is_refused_where_the_lease_moved_behind_its_first() {
+        let name = "a_pass_s_second_settle_is_refused_where_the_lease_moved_behind_its_first";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+        let task = world.task("fenced twice");
+        let row = Key::Spend(world.rig.scope);
+        let mut first = caller(&world, &policy, &bodies);
+        first.start();
+        let store = first.store.clone();
+        before_commit_number(&first, 3, move || {
+            store.fail_get_of(row, PortErrorKind::Unavailable);
+        });
+        assert_eq!(turn(first.did(), RequestKind::ProviderCall).refused, None);
+        assert_eq!(first.store.ran().read_faults, 1, "the first settle's read");
+        dies_in_its_call(&mut first, 4);
+        let run = first_run(&world, task);
+        let dead = [0, 1].map(|at| (quote(&bodies[at]), START, Some((run, at as u64))));
+        assert_eq!(spent(&world), (0, dead.to_vec()));
+
+        world.at(world.expiry(task) + 1);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let (peer, _, _) = world.second();
+        let observer = world.rig.worker_store();
+        let next = Timestamp::from_millis(world.expiry(task) + 1);
+        before_commit_number(&second, 3, move || {
+            observer.set(next);
+            peer.claim(task).unwrap();
+        });
+        assert_eq!(second.did(), PassKind::Started);
+        assert_eq!(second.store.ran().before_commit, 3);
+        let attempts = second.store.commit_attempts();
+        let fenced = Err(CommitError::Fenced(task));
+        assert_eq!(attempts[attempts.len() - 3..], [Ok(()), Ok(()), fenced]);
+        let token = world.rig.task(task).0.fencing_token.get();
+        assert_eq!(token, 3, "the peer's claim");
+        assert_eq!(spent(&world), (price(&bodies[0]), vec![dead[1]]));
+    }
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
