@@ -58,8 +58,10 @@ lines, with the texts `Code` and `Message` and further members that the reader p
 | any other status; killed; status 0 with no answer or with output past the bound | `Unknown` |
 
 `Server` and `Unknown` charge the hold and the rest charge zero, as the port's `charge` has it. So a code that the
-table does not list charges the hold, and the seam's implementor returns `NotStarted` only where it sent nothing. A
-refusal ahead of the exchange (a spent id, a body outside the form, a prompt that is no text, no region) is `Invalid`.
+table does not list charges the hold, and the seam's implementor returns `NotStarted` only where it sent nothing. The
+adapter charges zero for statuses 252 and 253 from the status alone, so an implementation must return either status
+only where its client sent nothing and billed nothing. A refusal ahead of the exchange (a spent id, a body outside the
+form, a prompt that is no text, no region) is `Invalid`.
 
 A fault's detail is fixed words chosen by the row. No byte of a body, of an answer or of the client's error text
 stands in it, and the crate writes no log and no trace. The statuses and the error object were read on a loopback
@@ -95,6 +97,9 @@ replaces this paragraph.
 - A failed start is `Invalid` whatever its cause, a passing one of the host among them.
 - The endings at status 254 that charge zero rest on the seam's contract of one attempt: a client that tries again
   behind a request that was billed could end with a code of the table that charges zero.
+- The zero charge at statuses 252 and 253 rests on the implementor's duty: an implementation must return either status
+  only where its client sent nothing and billed nothing. The adapter reads the status alone, so a billed request that
+  ends with one of the two is charged zero.
 - The adapter keeps each spent id for its life, as the port's third sentence asks, and forgets none. The set of
   `submit` keeps each of its ids too. Each set gains one entry for a distinct id, and an id is 16 bytes ahead of what
   the set itself takes.

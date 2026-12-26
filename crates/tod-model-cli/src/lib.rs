@@ -22,26 +22,44 @@ use ended::{Object, Part};
 /// The user turn's text where a prompt holds no data byte.
 const EMPTY_TURN: &str = "(no data)";
 
+/// `ModelCli` calls `attempt` at most once for each `call` or `forward` and turns the returned `Exchange` into a
+/// `ModelAnswer` or a `ModelError`.
 pub trait Client: Send + Sync {
     /// An implementation must send `body` unchanged, at most once, and must return `Ending::NotStarted` only where
     /// it sent nothing.
+    ///
+    /// `ModelCli` waits for `attempt` to return, so an implementation must return within a deadline of its own and
+    /// must report `Ending::Killed` if the implementation terminates the client at that deadline and receives no exit
+    /// status.
     fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange;
 }
 
+/// The result of one `Client::attempt`. `ModelCli` passes `output` to `ended::answer` for `Ending::Exited(0)`. It
+/// passes `ending` and `&error` to `ended::fault` when `ending` differs from `Ending::Exited(0)` or `ended::answer`
+/// returns `None`.
 #[derive(Clone)]
 pub struct Exchange {
+    /// `ModelCli::exchange` passes `output` to `ended::answer` only when `ending` is `Ending::Exited(0)`.
     pub ending: Ending,
     /// A client that stops reading early must keep at least `MAX_ANSWER_LEN + 1` bytes, so `ended::answer`
     /// refuses the cut output.
     pub output: Vec<u8>,
+    /// A `Client` implementation must bound `error` while reading because `service_fault` passes the full slice to
+    /// `object` for `Ending::Exited(254)`.
     pub error: Vec<u8>,
 }
 
+/// How the client ended in one `Client::attempt`. `ended::fault` maps an `Ending` and its error text to a `ModelFault`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
+    /// The client's exit status. `exchange` passes `output` to `ended::answer` for 0. `fault` maps 252 to
+    /// `ModelFault::Invalid`, 253 to `ModelFault::Unauthorized`, 254 to the class that `service_fault` selects from
+    /// `error`, and every other status to `ModelFault::Unknown`.
     Exited(i32),
     /// The client started and its exit status is unknown.
     Killed,
+    /// The implementation sent nothing. `fault` maps `Ending::NotStarted` to `ModelFault::Invalid`, for which
+    /// `ModelFault::charge` returns zero.
     NotStarted,
 }
 
