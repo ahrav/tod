@@ -70,6 +70,11 @@ impl Home {
         pairs.split_terminator('\0').map(str::to_owned).collect()
     }
 
+    pub fn child_is_gone(&self) -> bool {
+        let pid = self.read("pid");
+        !Path::new("/proc").join(pid.trim()).exists()
+    }
+
     pub fn starts(&self) -> usize {
         fs::read_to_string(self.0.join("starts")).map_or(0, |starts| starts.lines().count())
     }

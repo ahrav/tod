@@ -6,7 +6,9 @@ Ticket 544. `crates/tod-model-cli/src/child.rs` holds `ChildClient`, the one imp
 
 **What this ends.** `543-tod-model-cli-joins-the-workspace-fourteen-crates.md` says: "The crate starts no process and
 reads no environment variable, no file and no credential." The crate now starts a process, in `ChildClient` alone. The
-rest of that sentence stands.
+rest of that sentence stands. `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md` says: "`Killed` is
+every ending of a started client that gave no exit status". An attempt whose output pipe outlives its deadline now also
+ends `Killed`, where the client's status may have been read.
 
 **Four given values.** `path` is the client's file, `home` the client's home, `deadline` the milliseconds of one
 attempt and `clock` a `Clock` of the core. The adapter reads the path from no environment variable, no configuration
@@ -15,7 +17,7 @@ caller makes the home and judges it.
 
 **The deadline's value is the caller's.** No call of an adapter may outlast the kernel's bound on one call's time. Issue
 528 adds that bound, with 60,000 ms as its working figure, and has not landed. This crate fixes no deadline. The ticket
-that constructs the adapter holds the deadline at or under the bound.
+that constructs the adapter holds the deadline under the bound by the room that "The wait" names.
 
 **The child's arguments,** in order: `bedrock-runtime invoke-model --body fileb:///dev/stdin --content-type
 application/json --accept application/json --output off --no-cli-pager --cli-error-format json --cli-read-timeout 0
@@ -48,8 +50,9 @@ attempt ends with the child's status once the child has exited and both output p
 the deadline or more past the first reading, the attempt ends `Killed`. So does a child that a signal ended, a failed
 read or wait, and a thread that could not start. The adapter's table reads `Killed` as `Unknown`, which charges the
 hold. On every way out, a panic of the clock among them, the child is killed where it still runs and then polled for
-its exit every millisecond, at most 1,000 times. So an attempt can outlast its deadline by the start and by about one
-second, and the ticket that constructs the adapter leaves room for both under the kernel's bound.
+its exit every millisecond, at most 1,000 times. So an attempt can outlast its deadline by the start and by the reap,
+and the ticket that constructs the adapter leaves room for both under the kernel's bound. The reap's bound counts
+polls: it is about one second on an idle host and longer on a loaded one. No case observes that bound.
 
 **The bytes held.** Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one
 byte that shows a longer answer. Of standard error at most 16,385 are held, a working figure for one structured error
@@ -76,8 +79,10 @@ builder ran `ChildClient` over a wrapper that adds an address and a made-up key 
   reads `Unknown`.
 
 **Unread against the model service:** the service's codes and messages, the longest error text, and the credential with
-which the client signs on a host. One of these can move a charge: whether the service answers `ValidationException`
-behind work that it bills, as under a filter on its output. The class table charges zero for that code.
+which the client signs on a host. Three of these can move a charge. The class table charges zero for
+`ValidationException`, and the service could answer it behind work that it bills, as under a filter on its output. A
+code that the table does not list charges the hold. So does an error text past 16,385 bytes, since the cut text is no
+JSON object.
 
 **Three facts that no case observes.** Each is a line of a deployment's host run.
 
@@ -103,6 +108,8 @@ comes back with a third crate that starts the client or a change of the environm
   process ends.
 - The host keeps the default action of `SIGCHLD` and collects no child of this adapter, as `tod-runner-child` also asks.
   Under an ignored `SIGCHLD` each answered call reads `Unknown`, and the kill can name a process id that is free again.
+- The host ignores `SIGPIPE`, as the Rust runtime sets before `main`. Under its default action, a client that ends ahead
+  of its input's end would end the host process with it.
 - The child inherits each descriptor of the host that is open across a start. The standard library opens each of its own
   as closed at a start.
 - The start itself runs on the calling thread with no bound.

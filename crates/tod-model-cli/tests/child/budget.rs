@@ -219,23 +219,27 @@ fn refused_bodies_and_spent_ids_take_no_room() {
 #[test]
 fn room_is_counted_in_units_and_a_failed_call_keeps_its_record() {
     let client = Scripted::new();
-    let (adapter, _) = limited(&REGIONS, 299, Box::new(client.clone()));
+    let (adapter, _) = limited(&REGIONS, 399, Box::new(client.clone()));
     assert_eq!(sized(&adapter, 1, LEN + 100), Ok(()));
-    assert_eq!(
-        [2, 3].map(|draw| forwarded(&adapter, draw)),
-        [Ok(()), Ok(())]
-    );
-    assert_eq!(refused(forwarded(&adapter, 4)), full());
+    for draw in 2..=5 {
+        assert_eq!(forwarded(&adapter, draw), Ok(()));
+    }
+    assert_eq!(refused(forwarded(&adapter, 6)), full());
     let [a, b] = REGIONS;
-    assert_eq!(regions(&client), [a, b, b]);
+    assert_eq!(regions(&client), [a, b, b, a, b]);
 
     let throttled = r#"{"Code":"ThrottlingException","Message":"m"}"#;
-    client.ends(Exchange {
-        ending: Ending::Exited(254),
-        output: Vec::new(),
-        error: throttled.into(),
-    });
-    let (adapter, _) = limited(&[a], 100, Box::new(client));
-    assert_eq!(refused(forwarded(&adapter, 1)).0, ModelFault::Throttled);
-    assert_eq!(refused(forwarded(&adapter, 2)), full());
+    for (ending, class) in [
+        (Ending::NotStarted, ModelFault::Invalid),
+        (Ending::Exited(254), ModelFault::Throttled),
+    ] {
+        client.ends(Exchange {
+            ending,
+            output: Vec::new(),
+            error: throttled.into(),
+        });
+        let (adapter, _) = limited(&[a], 100, Box::new(client.clone()));
+        assert_eq!(refused(forwarded(&adapter, 1)).0, class);
+        assert_eq!(refused(forwarded(&adapter, 2)), full());
+    }
 }

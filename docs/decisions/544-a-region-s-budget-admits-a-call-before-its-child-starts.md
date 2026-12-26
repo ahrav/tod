@@ -31,8 +31,9 @@ value.
 
 **A call's units** are the sizes of its quote: its length, `framing` and its output limit, saturating. An assumption
 stands behind them: at a request's start the service deducts the sum of its input tokens and its output limit. The
-units bound that sum from above where a token covers at least one byte, which ticket 543's entry on the form states as
-an assumption with the evidence against it. A host run reads both.
+units bound that sum from above where a token covers at least one byte and `framing` holds what the service counts
+beyond. Ticket 543's entry on the form states both as assumptions, with the evidence against the first. A host run reads
+them.
 
 **The admission,** under the budget's one lock:
 
@@ -59,13 +60,15 @@ Room is counted by a region's name, so a region that stands twice in the given l
 
 - The budget is one adapter value's, so one process's. The spend of several hosts adds up, and a restart empties the
   window: a region can then take one more budget inside one window.
-- A thread that is held up between its record and its child's start sends later than its record says. The starts inside
-  one window can then hold up to two budgets. A window longer by the greatest such delay takes that back.
+- The service counts at the request, which comes later than the record by the child's start, the client's own start and
+  its connect. Where that delay is at most one window, the requests inside one window can hold up to two budgets, and a
+  longer delay can bring more. A window longer by the greatest delay takes that back. The deadline bounds the client's
+  part of it.
 - The service counts output at a model's own rate. The caller's figure for the budget allows for that.
 - The window is as good as the given clock. Under a wall clock a step forward empties the window early, and a region can
   then take more than one budget inside one window of the service. Behind a step back the clock of `tod-host-os` stands
   still until the wall clock has caught up, so records stay longer and a full region refuses for longer.
-- One budget holds for every region and every model.
+- The same figure holds for each region, and all models share a region's budget.
 - An admission walks each record of the window. A forwarded body has at least one unit, so the budget bounds their
   count. A `call` with an empty prompt, a limit of 0 and a `framing` of 0 has no unit and passes every budget. The
   configured service never uses `call`.

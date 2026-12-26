@@ -1,10 +1,14 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
 
+use tod_core::ports::clock::Clock;
 use tod_core::ports::model_access::ModelFault;
+use tod_core::records::Timestamp;
 use tod_model_cli::{ChildClient, Client, Ending};
 
-use crate::home::{Home, LONG, over, started};
+use crate::home::{Home, LONG, Stepped, over, started};
 use crate::support::{ANSWER, NEEDED, forward, model};
 
 fn fault(client: ChildClient) -> ModelFault {
@@ -76,9 +80,31 @@ fn a_child_that_never_ends_is_killed_and_reaped_at_the_deadline() {
     clock.holds(home.hold());
     assert_eq!(fault(client), ModelFault::Unknown);
     assert_eq!(clock.passed(), DEADLINE);
-    let pid = home.read("pid");
-    let process = Path::new("/proc").join(pid.trim());
-    assert!(!process.exists(), "the child is gone");
+    assert!(home.child_is_gone());
+}
+
+struct Broken(Arc<Stepped>);
+
+impl Clock for Broken {
+    fn now(&self) -> Timestamp {
+        let now = self.0.now();
+        assert!(self.0.passed() < 5, "the case's clock breaks");
+        now
+    }
+}
+
+#[test]
+fn a_clock_that_panics_leaves_no_child() {
+    let home = Home::new("panic");
+    let (client, clock) = home.client("read -r line < hold", LONG);
+    clock.holds(home.hold());
+    let client = ChildClient {
+        clock: Arc::new(Broken(clock)),
+        ..client
+    };
+    let attempt = || client.attempt("region-a", &model(), NEEDED.as_bytes());
+    assert!(catch_unwind(AssertUnwindSafe(attempt)).is_err());
+    assert!(home.child_is_gone());
 }
 
 #[test]
@@ -91,7 +117,7 @@ fn a_pipe_held_past_the_childs_exit_keeps_the_attempt_until_it_ends_or_the_deadl
     let answer = forward(&adapter, 1, NEEDED.as_bytes()).expect("an answer");
     assert_eq!(answer.output, ANSWER.as_bytes());
     fs::remove_file(home.0.join("pid")).expect("the first child's id");
-    let (client, clock) = home.client("( read -r line < hold ) &", DEADLINE);
+    let (client, clock) = home.client("( read -r line < hold ) & exit 252", DEADLINE);
     clock.holds(home.hold());
     assert_eq!(fault(client), ModelFault::Unknown);
     assert_eq!(clock.passed(), DEADLINE);
