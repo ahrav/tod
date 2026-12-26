@@ -49,7 +49,8 @@ pub enum Error {
     /// `drop_logs` returns `Held` with the main file when `sole` returns an error for the main file or its log,
     /// or when `leased` returns `Ok(false)` or `Err(_)` for either file.
     Held(PathBuf),
-    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on its log.
+    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on the main file or
+    /// its log.
     Log(PathBuf, ErrorKind),
 }
 
@@ -234,8 +235,10 @@ pub fn drop_logs(
         };
         held.push((main, main_lease, log_lease));
     }
-    for (main, _, log_lease) in &held {
-        advise(log_lease).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
+    for (main, main_lease, log_lease) in &held {
+        advise(main_lease)
+            .and_then(|_| advise(log_lease))
+            .map_err(|error| Error::Log((*main).clone(), error.kind()))?;
     }
     for (main, main_lease, log_lease) in &held {
         if !(leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false)) {
@@ -1496,6 +1499,11 @@ mod tests {
         CALLS.lock().expect("the list of calls").push(call);
     }
 
+    fn told(found: std::io::Result<fs::Metadata>) -> String {
+        let found = found.expect("the file's metadata");
+        format!("file {} {}", found.dev(), found.ino())
+    }
+
     #[test]
     fn a_log_of_one_byte_is_leased_and_a_store_whose_log_is_absent_or_empty_opens_no_file() {
         let case = scratch("short-logs");
@@ -1517,8 +1525,9 @@ mod tests {
         let answer = super::drop_logs(
             &[absent.clone(), empty.clone(), short.clone()],
             sole,
-            |_| {
+            |file| {
                 called("advise".to_owned());
+                called(told(file.metadata()));
                 Ok(true)
             },
             leased,
@@ -1528,6 +1537,9 @@ mod tests {
             format!("sole {}", short.display()),
             format!("sole {}", log(&short).display()),
             "advise".to_owned(),
+            told(fs::metadata(&short)),
+            "advise".to_owned(),
+            told(fs::metadata(log(&short))),
             "leased".to_owned(),
             "leased".to_owned(),
         ];

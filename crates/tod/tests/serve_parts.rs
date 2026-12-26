@@ -5383,7 +5383,7 @@ mod the_set_ups_syncs {
             let (opened, seen) = step_set_up(&case);
             let opened = opened.expect("the set-up behind the holder's kill");
             let advised = seen.iter().filter(|seen| matches!(seen, Seen::Advised(..)));
-            assert_eq!(advised.count(), 3, "{role} {at}: behind the holder's kill");
+            assert_eq!(advised.count(), 6, "{role} {at}: behind the holder's kill");
             drop(opened);
             case.finish(&[], &[]);
         }
@@ -5402,7 +5402,7 @@ mod the_set_ups_syncs {
         let case = held_root("step-alone", CASE);
         let files = files(&case);
         let ids = files.clone().map(|file| identity(&file));
-        let logs = [1, 3, 5].map(|at| (ids[at], length(&files[at])));
+        let advices = files.each_ref().map(|file| (identity(file), length(file)));
         let sorted = |files: &[PathBuf]| {
             let mut files = files.to_vec();
             files.sort();
@@ -5420,7 +5420,7 @@ mod the_set_ups_syncs {
         let opened = opened.expect("the set-up comes up");
         let leased = files.iter().map(|file| Seen::Sole(file.clone(), Ok(true)));
         let six = (sorted(&files), leases(&ids));
-        let advised = logs.map(|log| Seen::Advised(log, six.0.clone(), six.1.clone()));
+        let advised = advices.map(|file| Seen::Advised(file, six.0.clone(), six.1.clone()));
         let read = ids.map(|id| Seen::ReadBack(id, Ok(true)));
         let expected: Vec<Seen> = opening(&case)
             .into_iter()
@@ -5453,12 +5453,13 @@ mod the_set_ups_syncs {
         let compartment = [
             Seen::Sole(files[0].clone(), Ok(true)),
             Seen::Sole(files[1].clone(), Ok(true)),
-            Seen::Advised(logs[0], two.0, two.1),
+            Seen::Advised(advices[0], two.0.clone(), two.1.clone()),
+            Seen::Advised(advices[1], two.0, two.1),
             Seen::ReadBack(ids[0], Ok(true)),
             Seen::ReadBack(ids[1], Ok(true)),
         ];
         let expected: Vec<Seen> = opening(&case).into_iter().chain(compartment).collect();
-        assert_eq!(seen, expected, "a later start: the compartment's log alone");
+        assert_eq!(seen, expected, "a later start: the compartment alone");
         drop(opened);
         case.finish(&[], &[]);
         announced(ALONE);
@@ -5516,12 +5517,12 @@ mod the_set_ups_syncs {
             (unproven, taken, standing, None, 0),
             (spool_unproven, taken, standing, None, 0),
             (plain, refused, standing, Some(Reason::Stores), 1),
-            (plain, spool_refused, standing, Some(Reason::Spool), 3),
-            (plain, unasked, standing, None, 3),
-            (plain, taken, lost, Some(Reason::Stores), 3),
-            (plain, taken, failed, Some(Reason::Stores), 3),
-            (plain, taken, spool_lost, Some(Reason::Spool), 3),
-            (plain, taken, spool_log_lost, Some(Reason::Spool), 3),
+            (plain, spool_refused, standing, Some(Reason::Spool), 6),
+            (plain, unasked, standing, None, 6),
+            (plain, taken, lost, Some(Reason::Stores), 6),
+            (plain, taken, failed, Some(Reason::Stores), 6),
+            (plain, taken, spool_lost, Some(Reason::Spool), 6),
+            (plain, taken, spool_log_lost, Some(Reason::Spool), 6),
         ];
         for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
             let case = held_root(&format!("step-own-{at}"), CASE);
