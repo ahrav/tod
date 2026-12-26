@@ -5,5 +5,6 @@ nextest-version = "0.9.77"
 filter = '''
 (package(=tod-host-os) & binary(=signals) & (test(=each_stop_signal_sets_the_flag_and_wakes_once_and_ends_no_process) | test(=the_pipe::a_later_signal_writes_no_byte)))
 | (package(=tod) & binary(=deploy_contract) & test(=the_stop_signal::a_wake_ahead_of_a_wait_and_a_later_wake_each_end_a_wait_and_so_does_a_period))
+| (package(=tod) & kind(lib) & (test(=serve::run::tests::a_wait_with_no_period_stands_until_a_wake_reaches_it) | test(=serve::run::tests::a_wait_with_no_period_ends_where_every_wake_is_dropped)))
 '''
 slow-timeout = { period = "30s", terminate-after = 2 }
