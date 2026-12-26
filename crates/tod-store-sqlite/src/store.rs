@@ -380,8 +380,8 @@ enum Bad {
 impl SqliteStore {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
     /// usable only if SQLite remains in autocommit mode. Both `Pass::Held` from `checkpoint` and `SQLITE_BUSY` from
-    /// the NOOP read leave the handle usable. Any other commit engine error, corruption detected during a read, or a
-    /// failed directory sync at `open` or `from_connection` permanently sets the fault. The crate's
+    /// the NOOP read leave the handle usable. Any other commit engine error, corruption detected during a read, or an
+    /// error in `synced` from opening or syncing the directory's handle permanently sets the fault. The crate's
     /// documentation lists every cause and the reads a quarantined handle still answers.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
@@ -744,7 +744,7 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
 /// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
-/// in this transaction holds the binary's form level. A schema change made through `connection` that leaves
+/// in this transaction holds the handle's form level. A schema change made through `connection` that leaves
 /// `DATA_VERSION` and `SCHEMA_VERSION` equal to the pair in `passed` reaches `layout::holds_kept` within
 /// `PASSES + 1` later commits.
 fn judge<'a>(
@@ -1104,10 +1104,9 @@ impl RecordStore for SqliteStore {
     }
 
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.
-    /// An invalid transaction or a put that `encode` refuses yields `CommitError::Invalid`, which takes
-    /// precedence over an out-of-range last reading.
-    /// A last reading above `i64::MAX` makes every later valid commit on the handle `Unavailable` with no fault, since
-    /// the handle's readings never decrease.
+    /// An invalid transaction, a put that `encode` refuses, or a put whose kind exceeds the handle's form level
+    /// yields `CommitError::Invalid`. After these checks, a last reading above `i64::MAX` yields
+    /// `CommitError::Unavailable` and leaves the handle's fault state unchanged.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.raw();
         if inner.fault.is_none() {
@@ -1121,6 +1120,11 @@ impl RecordStore for SqliteStore {
         }
         let encoded = transaction.puts().iter().map(Encoded::of);
         let encoded = encoded.collect::<Result<Vec<_>, _>>()?;
+        let level = inner.meta.level.cast_unsigned();
+        let above = |put: &Encoded| put.key.kind().level().get() > level;
+        if encoded.iter().any(above) {
+            return Err(CommitError::Invalid);
+        }
         let mark = i64::try_from(inner.last).map_err(|_| CommitError::Unavailable)?;
         let length = inner.log_length();
         if length >= inner.bound {

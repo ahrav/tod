@@ -97,7 +97,7 @@ pub struct Stepper {
     kept: Option<Vec<Leased>>,
 }
 
-fn first_task(planned: &PlannedTask, world: &World) -> Option<(Event, Task)> {
+pub(super) fn first_task(planned: &PlannedTask, world: &World) -> Option<(Event, Task)> {
     let first = world.unique_event(&planned.rows.first()?.delivery)?;
     let task = world.task(first.task?)?;
     Some((first, task))
@@ -216,7 +216,8 @@ impl Role for Stepper {
         if ctx.is_dead() {
             return Ok(Did::Idle);
         }
-        if !is_slack(&pass.did) && after != before {
+        let lost = pass.did == PassKind::Ended(EndCause::LeaseLost);
+        if lost || !is_slack(&pass.did) && after != before {
             return Ok(Did::Acted);
         }
         let sweeps = if seeks {
@@ -237,19 +238,22 @@ impl Role for Stepper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::liveness::{PER_SEEK, PER_WAKE};
+    use crate::liveness::{PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
     use crate::plan_waits::{WaitRow, completion, correlation};
     use crate::ports::Grant;
-    use crate::roles::claim;
     use crate::roles::faults::grant_delivery;
-    use crate::roles::fixture::{another, before_calls, past, planned, step_and_dispatch};
+    use crate::roles::fixture::{
+        another, before_calls, methods_since, past, planned, step_and_dispatch,
+    };
     use crate::roles::tasks::Slot;
+    use crate::roles::{claim, passed_unknowns};
     use crate::scenarios::View;
     use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
-    use crate::world::testing::{A, Rig, START, arrival, rig};
-    use tod_core::predicates::PlannedTask;
-    use tod_core::records::{Timestamp, WorkerId};
-    use tod_core::verbs::{SettleOutcome, Settlement};
+    use crate::world::testing::{A, Rig, START, arrival, rig, to};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::predicates::{ExpectedWork, PlannedTask};
+    use tod_core::records::{EffectKind, OperationId, Serves, Timestamp, WorkerId};
+    use tod_core::verbs::{LEASE_TERM_MS, SettleOutcome, Settlement};
     use tod_kernel::Kernel;
 
     struct Stage {
@@ -454,6 +458,61 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_a_start_and_an_end_of_a_passed_task_s_run_make_the_port_calls_of_its_terms() {
+        use crate::ports::Method::{Commit, Get, Lookup, Now};
+        for unknowns in [1, 2] {
+            let mut stage = Stage::new();
+            let (mut work, task) = planned(&stage.rig, &mut stage.slot);
+            assert_eq!(claim(&mut stage.slot, &work), Ok(Did::Acted));
+            grant_delivery(&stage.rig, Grant::FailBefore);
+            let row = work.tasks[0].rows[0].clone();
+            let sent = step_and_dispatch(&stage.rig, &mut stage.slot, task, &row);
+            assert_eq!(sent, OperationState::Unknown);
+            let world = Arc::clone(&stage.rig.shared.world);
+            if unknowns == 2 {
+                let mut second = world.task_operations(task).remove(0);
+                let (home, kind) = (
+                    second.compartment,
+                    EffectKind::new("send").expect("a label"),
+                );
+                second.id = OperationId::derive(home, task, Serves::Goal, &kind, &to(1));
+                second.destination = to(1);
+                let put = Transaction::new().put(Record::Operation(second), Expect::Absent);
+                let store = world.host().record_store();
+                store.commit(put).expect("a second operation");
+            }
+            let plan = (*stage.role.plan).clone();
+            work.tasks.push(plan.expected.tasks[0].clone());
+            assert_eq!(passed_unknowns(&world, task, &work), Some(unknowns));
+            stage.role = Stepper::new(Arc::new(TaskPlan {
+                expected: work,
+                ..plan
+            }));
+            let start = PER_WAKE + unknowns * PER_UNKNOWN;
+            let rows = [
+                (witness::CLAIMED, PER_SEEK + PER_GRANT),
+                (witness::STARTED, start),
+                (witness::ENDED, PER_END),
+            ];
+            for nth in 1..=3 {
+                stage.wait(LEASE_TERM_MS + 1);
+                let sent = rows.map(|(kind, calls)| {
+                    let leg = format!("{kind}, {unknowns} unknown, claim {nth}");
+                    let first = before_calls(&stage.rig, A);
+                    assert_eq!(stage.step().1, calls, "{leg}");
+                    assert_eq!(stage.count(kind), nth, "{leg}");
+                    methods_since(&stage.rig, A, first).collect::<Vec<_>>()
+                });
+                assert!(sent[0].ends_with(&[Get, Get, Now, Commit]), "{sent:?}");
+                let lookups = sent[1].iter().filter(|method| **method == Lookup);
+                assert_eq!(u32::try_from(lookups.count()), Ok(unknowns), "{sent:?}");
+                assert_eq!(sent[2], [Now]);
+            }
+            stage.rig.engine.release();
+        }
+    }
+
+    #[test]
     fn a_stepper_s_page_bounds_the_chunk_that_its_worker_takes_in() {
         for (page, stored) in [(1, 1), (2, 2), (4, 3)] {
             let mut stage = Stage::new();
@@ -627,6 +686,8 @@ mod tests {
         step(Vec::new(), Vec::new(), StepEnd::Finish);
         let state = world.task(task).map(|task| task.state);
         assert_eq!(state, Some(TaskState::Done));
+        let work = ExpectedWork::new(vec![planned.clone()]);
+        assert_eq!(passed_unknowns(world, task, &work), None, "closed rows");
     }
 
     #[test]
@@ -732,6 +793,55 @@ mod tests {
         assert_eq!(stage.step().0, Did::Acted);
         assert!(!world.needs_pump(&source()), "the arrival is taken in");
         stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_pass_that_ends_by_a_lost_lease_is_followed_by_the_next_pass_on_an_unmoved_stamp() {
+        let mut stage = Stage::new();
+        stage.arrive(0);
+        stage.step_until(witness::CLAIMED, 1);
+        let (task, first) = stage.stored();
+        stage.wait(LEASE_TERM_MS + 1);
+        let taken = stage.host().claim(task).expect("another worker's claim");
+        stage.wait(LEASE_TERM_MS + 1);
+        let before = stage.slot.stamp();
+        assert_eq!(stage.step().0, Did::Acted, "the lost lease");
+        assert_eq!(stage.count(witness::ENDED), 1);
+        assert_eq!(stage.slot.stamp(), before);
+        assert_eq!(stage.count(witness::SWEPT), 0);
+        assert_eq!(stage.stored(), (task, taken.token));
+        assert_eq!(stage.step().0, Did::Acted, "the next pass");
+        assert_eq!(stage.count(witness::CLAIMED), 2);
+        assert!(first < taken.token && taken.token < stage.stored().1);
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn a_slot_that_dies_in_a_pass_that_ends_by_a_lost_lease_answers_idle() {
+        let lost = |crash: Option<u32>| {
+            let mut stage = Stage::new();
+            stage.arrive(0);
+            stage.step_until(witness::CLAIMED, 1);
+            let (task, _) = stage.stored();
+            stage.wait(LEASE_TERM_MS + 1);
+            stage.host().claim(task).expect("another worker's claim");
+            stage.wait(LEASE_TERM_MS + 1);
+            if let Some(nth) = crash {
+                let first = before_calls(&stage.rig, A);
+                stage.rig.engine.grant(A, first + nth, Grant::Crash);
+            }
+            let (did, calls) = stage.step();
+            let seen = (did, stage.count(witness::ENDED), stage.slot.is_dead());
+            stage.rig.engine.release();
+            (seen, calls)
+        };
+        let (seen, calls) = lost(None);
+        assert_eq!(seen, (Did::Acted, 1, false));
+        assert!(calls > 1, "the pass sends calls behind its first");
+        for nth in 0..calls {
+            let ended = u64::from(nth > 0);
+            assert_eq!(lost(Some(nth)).0, (Did::Idle, ended, true), "call {nth}");
+        }
     }
 
     #[test]

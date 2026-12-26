@@ -242,6 +242,15 @@ struct Meta {
     level: i64,
 }
 
+/// `Older` selects what `validate` does with a store below this binary's layout or form level.
+#[derive(Clone, Copy)]
+enum Older {
+    /// `migrate` runs pending layout steps and raises the form level if it is below this binary's level.
+    Migrate,
+    /// `validate` preserves the form level and rejects the store if any layout step is pending.
+    AsFound,
+}
+
 /// `check` and every commit read the `meta` row with this statement.
 const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
 
@@ -458,11 +467,32 @@ impl SqliteStore {
         Self::enter(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
 
+    /// `open_as_found` preserves the store's form level, which `form_level` returns. When a layout step is pending,
+    /// `open_as_found` returns `OpenError::Failed` with step "run the pending layout steps", class `ErrorClass::Other`
+    /// and code 0 before `empty_log` runs.
+    ///
+    /// If opening or syncing the directory handle fails, `synced` preserves any existing fault or records a
+    /// `Phase::DirectorySync` fault, and `open_as_found` returns the handle. `fault()` returns that fault.
+    pub fn open_as_found(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        let open = |path: &Path| File::open(path);
+        Self::enter_by(dir, clock, Older::AsFound, &open, &File::sync_all)
+    }
+
     /// `enter` runs `open` with the functions that open the store directory's handle and sync it as arguments,
     /// so the unit tests reach the open and the sync.
     fn enter(
         dir: &Path,
         clock: HostClock,
+        open: OpenDir<'_>,
+        sync: SyncDir<'_>,
+    ) -> Result<Self, OpenError> {
+        Self::enter_by(dir, clock, Older::Migrate, open, sync)
+    }
+
+    fn enter_by(
+        dir: &Path,
+        clock: HostClock,
+        older: Older,
         open: OpenDir<'_>,
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
@@ -542,6 +572,7 @@ impl SqliteStore {
                 validate(
                     &mut connection,
                     layout::STEPS,
+                    older,
                     &path,
                     filled,
                     sync,
@@ -691,7 +722,8 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate(&mut connection, steps, &main, filled, sync, None)
+            let older = Older::Migrate;
+            validate(&mut connection, steps, older, &main, filled, sync, None)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync).owning(share))
@@ -801,6 +833,12 @@ impl SqliteStore {
         inner
     }
 
+    /// `form_level` returns the level of the `meta` value that this handle's commits require.
+    #[must_use]
+    pub fn form_level(&self) -> u64 {
+        self.raw().meta.level.cast_unsigned()
+    }
+
     /// The store's time: the greatest of the host clock, this handle's last reading and the `meta` row's
     /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing.
     ///
@@ -823,6 +861,7 @@ impl SqliteStore {
 fn validate(
     connection: &mut Connection,
     steps: &[&str],
+    older: Older,
     main: &Path,
     filled: bool,
     sync: SyncDir<'_>,
@@ -846,7 +885,8 @@ fn validate(
         "run the checks",
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
-            let early = filled && meta.layout >= layout::LEAST_POPULATED;
+            let migrates = matches!(older, Older::Migrate);
+            let early = migrates && filled && meta.layout >= layout::LEAST_POPULATED;
             let budget = if early && layout::third_pending(steps, current) {
                 Some(step_room(step_peak(guard, current)?, 0))
             } else if early && layout::fourth_pending(steps, current) {
@@ -859,12 +899,18 @@ fn validate(
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
-    if !up_to_date(current, steps, meta) {
-        if let Some(budget) = early {
-            budget?;
-            empty_log(connection, main, sync, wait)?;
+    match older {
+        Older::Migrate if !up_to_date(current, steps, meta) => {
+            if let Some(budget) = early {
+                budget?;
+                empty_log(connection, main, sync, wait)?;
+            }
+            (meta, schema) = migrate(connection, steps, main)?;
         }
-        (meta, schema) = migrate(connection, steps, main)?;
+        Older::AsFound if current < steps.len() => {
+            return Err(OpenError::setting(PENDING_STEPS));
+        }
+        Older::Migrate | Older::AsFound => {}
     }
     if filled {
         empty_log(connection, main, sync, wait)?;
