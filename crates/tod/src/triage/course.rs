@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn a_course_that_asked_its_finish_exits_at_every_later_event() {
-        let id = row("report", task_id(7), OperationState::Confirmed).id;
+        let id = row(&verdict(), task_id(7), OperationState::Confirmed).id;
         let confirmed = || reply(RunReply::Effect(id, OperationState::Confirmed));
         let mut judged = behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
         assert_eq!(judged.next(confirmed()), finish(&[event(1)]));

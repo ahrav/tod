@@ -491,7 +491,8 @@ mod tests {
         ] {
             let replies = [replies, vec![RunReply::WakeContext(context.clone())]].concat();
             let mut course = Moves(vec![Move::Ask(RunRequest::WakeContext), Move::Session]);
-            let ended = run_course(Answers(replies), Some(Frames(frames)), &mut course);
+            let ended =
+                guarded(move || run_course(Answers(replies), Some(Frames(frames)), &mut course));
             assert_eq!(ended, Ended::Stepped);
         }
     }
