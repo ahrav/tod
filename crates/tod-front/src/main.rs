@@ -1,0 +1,475 @@
+//! The front's forwarder: the gateway calls it with a request that IAM admitted, and it sends that request to the host over TLS.
+//!
+//! It presents the front's client certificate and accepts a host whose certificate the run's root signed for the host's name. The caller's
+//! name is the one that the gateway's own context holds, and it reaches the host as the one line `x-tod-principal`. Of what the caller sent,
+//! the body alone goes on. A host that cannot be reached or proven gives the caller 502 with no body, and the log one line with the reason.
+
+#![forbid(unsafe_code)]
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde_json::{Value, json};
+
+/// The most bytes of an answer that are read.
+const ANSWER_BYTES: u64 = 4 << 20;
+/// One second under the gateway's own limit of 29, so that the caller reads this program's answer.
+const WAIT: Duration = Duration::from_secs(28);
+
+type Fault = Box<dyn std::error::Error>;
+
+fn setting(name: &str) -> Result<String, Fault> {
+    std::env::var(name).map_err(|_| format!("{name} is not set").into())
+}
+
+/// One request and its answer: the status, the value of a header, and the body.
+struct Answer {
+    status: u16,
+    head: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result<Answer, Fault> {
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    let mut read = Vec::new();
+    let mut part = [0; 16 * 1024];
+    loop {
+        let mut lines = [httparse::EMPTY_HEADER; 64];
+        let mut answer = httparse::Response::new(&mut lines);
+        if let httparse::Status::Complete(at) = answer.parse(&read)? {
+            let status = answer.code.ok_or("an answer with no status")?;
+            let head: Vec<(String, String)> = answer
+                .headers
+                .iter()
+                .map(|h| {
+                    (
+                        h.name.to_string(),
+                        String::from_utf8_lossy(h.value).into_owned(),
+                    )
+                })
+                .collect();
+            let mut answer = Answer {
+                status,
+                head,
+                body: read.split_off(at),
+            };
+            // An answer that states no length ends with its connection, and TLS tells such an end from a cut.
+            let length: Option<u64> = answer
+                .header("content-length")
+                .map(str::parse)
+                .transpose()?;
+            let most = length
+                .unwrap_or(ANSWER_BYTES + 1)
+                .saturating_sub(answer.body.len() as u64);
+            stream.take(most).read_to_end(&mut answer.body)?;
+            let read = answer.body.len() as u64;
+            if read > ANSWER_BYTES || length.is_some_and(|length| length != read) {
+                return Err(format!("the answer has {read} bytes and states {length:?}").into());
+            }
+            return Ok(answer);
+        }
+        match stream.read(&mut part)? {
+            0 => return Err("the connection ended with no answer".into()),
+            n => read.extend_from_slice(&part[..n]),
+        }
+    }
+}
+
+/// One request to the platform's own programs beside this one. HTTP/1.0 asks them for an answer in one piece.
+fn plain(address: &str, head: &str, body: &[u8]) -> Result<Answer, Fault> {
+    exchange(&mut TcpStream::connect(address)?, head, body)
+}
+
+/// A value of the parameter store, by the platform's own reader that runs beside this program.
+fn parameter(name: &str) -> Result<Vec<u8>, Fault> {
+    let head = format!(
+        "GET /systemsmanager/parameters/get?withDecryption=true&name={} HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: {}\r\n\r\n",
+        name.replace('/', "%2F"),
+        setting("AWS_SESSION_TOKEN")?
+    );
+    let answer = plain("localhost:2773", &head, &[])?;
+    if answer.status != 200 {
+        return Err(format!("{name} does not read: {}", answer.status).into());
+    }
+    let value: Value = serde_json::from_slice(&answer.body)?;
+    Ok(value["Parameter"]["Value"]
+        .as_str()
+        .ok_or("a parameter with no value")?
+        .as_bytes()
+        .to_vec())
+}
+
+#[expect(deprecated, reason = "the provider is ring, as in the host's listener")]
+fn client() -> rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
+    ClientConfig::builder()
+}
+
+fn bad(name: &str) -> Fault {
+    format!("{name} holds no value of its form").into()
+}
+
+fn certificates(name: &str, text: &[u8]) -> Result<Vec<CertificateDer<'static>>, Fault> {
+    let all: Vec<_> = CertificateDer::pem_slice_iter(text)
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad(name))?;
+    if all.is_empty() {
+        Err(bad(name))
+    } else {
+        Ok(all)
+    }
+}
+
+fn configured(root: &[u8], key: &[u8], chain: &[u8]) -> Result<ClientConfig, Fault> {
+    let mut roots = RootCertStore::empty();
+    for root in certificates("TOD_FRONT_ROOT", root)? {
+        roots.add(root).map_err(|_| bad("TOD_FRONT_ROOT"))?;
+    }
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| bad("TOD_FRONT_KEY"))?;
+    let mut way = client()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certificates("TOD_FRONT_CERT", chain)?, key)
+        .map_err(|error| match error {
+            rustls::Error::InvalidCertificate(_) => bad("TOD_FRONT_CERT"),
+            _ => bad("TOD_FRONT_KEY"),
+        })?;
+    way.resumption = rustls::client::Resumption::disabled();
+    Ok(way)
+}
+
+fn way() -> Result<Arc<ClientConfig>, Fault> {
+    let value = |name: &str| parameter(&setting(name)?);
+    Ok(Arc::new(configured(
+        &value("TOD_FRONT_ROOT")?,
+        &value("TOD_FRONT_KEY")?,
+        &value("TOD_FRONT_CERT")?,
+    )?))
+}
+
+/// `decoded` requires an input length divisible by four and permits up to two trailing padding characters.
+fn decoded(text: &str) -> Result<Vec<u8>, Fault> {
+    let bad = "the body is no base64 text";
+    let data = text.trim_end_matches('=');
+    if !text.len().is_multiple_of(4) || text.len() - data.len() > 2 {
+        return Err(bad.into());
+    }
+    let mut body = Vec::with_capacity(text.len() / 4 * 3);
+    for group in data.as_bytes().chunks(4) {
+        let mut bits = 0;
+        for byte in group {
+            let six = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(bad.into()),
+            };
+            bits = bits << 6 | u32::from(six);
+        }
+        let absent = 4 - group.len();
+        let [_, bytes @ ..] = (bits << (6 * absent)).to_be_bytes();
+        let (held, unused) = bytes.split_at(3 - absent);
+        if unused.iter().any(|&byte| byte != 0) {
+            return Err(bad.into());
+        }
+        body.extend_from_slice(held);
+    }
+    Ok(body)
+}
+
+/// For certificate refusals, `logged` reports only the `CertificateError` variant name.
+fn logged(fault: Fault) -> Fault {
+    let refused = fault
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .and_then(|error| error.downcast_ref());
+    let Some(rustls::Error::InvalidCertificate(error)) = refused else {
+        return fault;
+    };
+    let text = format!("{error:?}");
+    let kind = text.split(|c: char| !c.is_ascii_alphanumeric()).next();
+    format!(
+        "the host's certificate is refused: {}",
+        kind.unwrap_or_default()
+    )
+    .into()
+}
+
+/// Sends the request of `event` to the host and returns the host's answer in the gateway's form.
+fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
+    let asked = |value: &Value| {
+        value
+            .as_str()
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+            .map(str::to_string)
+    };
+    let principal = asked(&event["requestContext"]["identity"]["userArn"])
+        .ok_or("the gateway names no caller")?;
+    let path =
+        asked(&event["requestContext"]["resourcePath"]).ok_or("the gateway names no path")?;
+    let method = asked(&event["httpMethod"]).ok_or("the gateway names no method")?;
+    let text = event["body"].as_str().unwrap_or_default();
+    let body = if event["isBase64Encoded"] == true {
+        decoded(text)?
+    } else {
+        text.as_bytes().to_vec()
+    };
+    let name = setting("TOD_FRONT_HOST_NAME")?;
+    let address = setting("TOD_FRONT_HOST")?
+        .to_socket_addrs()?
+        .next()
+        .ok_or("the host has no address")?;
+    let socket = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
+    socket.set_read_timeout(Some(WAIT))?;
+    socket.set_write_timeout(Some(WAIT))?;
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {name}\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let session = ClientConnection::new(way.clone(), ServerName::try_from(name)?)?;
+    let answer = exchange(&mut StreamOwned::new(session, socket), &head, &body).map_err(logged)?;
+    let kind = answer
+        .header("content-type")
+        .map_or(json!({}), |kind| json!({ "Content-Type": kind }));
+    Ok(
+        json!({ "statusCode": answer.status, "headers": kind, "body": String::from_utf8(answer.body)? }),
+    )
+}
+
+fn main() -> Result<(), Fault> {
+    let runtime = setting("AWS_LAMBDA_RUNTIME_API")?;
+    let mut ready = None;
+    loop {
+        let next = plain(
+            &runtime,
+            &format!("GET /2018-06-01/runtime/invocation/next HTTP/1.0\r\nHost: {runtime}\r\n\r\n"),
+            &[],
+        )?;
+        let id = next
+            .header("lambda-runtime-aws-request-id")
+            .ok_or("an invocation with no id")?
+            .to_string();
+        // The values are read at the first request, since their reader answers from then on.
+        let answer = match &ready {
+            Some(way) => Ok(Arc::clone(way)),
+            None => way(),
+        }
+        .and_then(|way| {
+            ready = Some(Arc::clone(&way));
+            forward(&way, &serde_json::from_slice(&next.body)?)
+        })
+        .unwrap_or_else(|fault| {
+            println!("front: {id}: {fault}");
+            json!({ "statusCode": 502, "headers": {}, "body": "" })
+        })
+        .to_string();
+        plain(
+            &runtime,
+            &format!(
+                "POST /2018-06-01/runtime/invocation/{id}/response HTTP/1.0\r\nHost: {runtime}\r\nContent-Length: {}\r\n\r\n",
+                answer.len()
+            ),
+            answer.as_bytes(),
+        )?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer that gives its answer in pieces of three bytes and keeps what it was sent.
+    struct Peer(Vec<u8>, usize, Vec<u8>);
+
+    impl Read for Peer {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let n = into.len().min(3).min(self.0.len() - self.1);
+            into[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+            self.1 += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Peer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.2.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_answer_is_read_whole_or_not_at_all() {
+        let ask = |answer: &str| {
+            let mut peer = Peer(answer.as_bytes().to_vec(), 0, Vec::new());
+            let read = exchange(&mut peer, "POST /a HTTP/1.1\r\n\r\n", b"body")
+                .map(|a| (a.status, String::from_utf8(a.body).unwrap()))
+                .map_err(|f| f.to_string());
+            assert_eq!(peer.2, b"POST /a HTTP/1.1\r\n\r\nbody");
+            read
+        };
+        assert_eq!(
+            ask("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"),
+            Ok((200, "hello".into()))
+        );
+        assert_eq!(
+            ask("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
+            Ok((403, String::new()))
+        );
+        assert_eq!(
+            ask("HTTP/1.0 200 OK\r\n\r\nto the end"),
+            Ok((200, "to the end".into()))
+        );
+        assert!(
+            ask("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello").is_err(),
+            "a cut answer"
+        );
+        assert!(ask("HTTP/1.1 200 OK\r\nContent-Le").is_err(), "a cut head");
+        assert!(ask("").is_err(), "no answer");
+    }
+
+    #[test]
+    fn a_name_that_could_write_a_header_of_its_own_goes_nowhere() {
+        let way = Arc::new(
+            client()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let event = |arn: Value, path: &str| json!({ "httpMethod": "POST", "body": "", "requestContext": { "resourcePath": path, "identity": { "userArn": arn } } });
+        for (event, says) in [
+            (
+                event(json!("arn:a\r\nx-tod-principal: arn:b"), "/v1/operator"),
+                "the gateway names no caller",
+            ),
+            (
+                event(json!("arn:a b"), "/v1/operator"),
+                "the gateway names no caller",
+            ),
+            (
+                event(json!(""), "/v1/operator"),
+                "the gateway names no caller",
+            ),
+            (
+                event(Value::Null, "/v1/operator"),
+                "the gateway names no caller",
+            ),
+            (
+                event(json!("arn:a"), "/v1/operator HTTP/1.1\r\nx: y"),
+                "the gateway names no path",
+            ),
+        ] {
+            assert_eq!(forward(&way, &event).unwrap_err().to_string(), says);
+        }
+    }
+
+    #[test]
+    fn an_encoded_body_is_decoded_whole_or_refused() {
+        for (text, body) in [
+            ("", ""),
+            ("Zg==", "f"),
+            ("Zm8=", "fo"),
+            ("Zm9v", "foo"),
+            ("Zm9vYg==", "foob"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYmFy", "foobar"),
+        ] {
+            assert_eq!(decoded(text).unwrap(), body.as_bytes(), "{text}");
+        }
+        assert_eq!(decoded("+/+/").unwrap(), [0xfb, 0xff, 0xbf]);
+        for (clause, texts) in [
+            ("length", ["Zg", "Zg=", "Zm9vY"]),
+            ("padding inside", ["Zg==Zm9v", "Z=g=", "=Zm9"]),
+            ("padding of three or four", ["A===", "====", "Zm9vA==="]),
+            ("alphabet", ["Zm9-", "Zm9_", "Zmé"]),
+            ("unused bits", ["Zh==", "Zm9=", "Zm9vZm9="]),
+        ] {
+            for text in texts {
+                let fault = decoded(text).expect_err(clause).to_string();
+                assert_eq!(fault, "the body is no base64 text", "{clause}: {text}");
+            }
+        }
+        let way = Arc::new(
+            client()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let event = json!({
+            "httpMethod": "POST", "body": "Zg", "isBase64Encoded": true,
+            "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+        });
+        let fault = forward(&way, &event).unwrap_err().to_string();
+        assert_eq!(fault, "the body is no base64 text");
+    }
+
+    fn identity() -> (String, String) {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        (made.cert.pem(), made.signing_key.serialize_pem())
+    }
+
+    #[test]
+    fn a_value_out_of_its_form_is_named_by_its_variable_alone() {
+        let ((certificate, key), (other, _)) = (identity(), identity());
+        let framed =
+            |label: &str| format!("-----BEGIN {label}-----\nc2VjcmV0\n-----END {label}-----\n");
+        let (no_certificate, no_key) = (framed("CERTIFICATE"), framed("PRIVATE KEY"));
+        let (certificate, key) = (certificate.as_str(), key.as_str());
+        assert!(
+            configured(
+                certificate.as_bytes(),
+                key.as_bytes(),
+                certificate.as_bytes()
+            )
+            .is_ok()
+        );
+        for (root, key, chain, named) in [
+            ("", key, certificate, "TOD_FRONT_ROOT"),
+            (&no_certificate, key, certificate, "TOD_FRONT_ROOT"),
+            (certificate, "secret", certificate, "TOD_FRONT_KEY"),
+            (certificate, &no_key, certificate, "TOD_FRONT_KEY"),
+            (certificate, key, &other, "TOD_FRONT_KEY"),
+            (certificate, key, "secret", "TOD_FRONT_CERT"),
+            (certificate, key, &no_certificate, "TOD_FRONT_CERT"),
+        ] {
+            let fault = configured(root.as_bytes(), key.as_bytes(), chain.as_bytes()).unwrap_err();
+            let says = format!("{named} holds no value of its form");
+            assert_eq!(fault.to_string(), says, "{root:?} {chain:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_certificate_is_logged_by_its_kind_alone() {
+        use std::io::{Error, ErrorKind};
+        let refused = rustls::CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("host.example").unwrap(),
+            presented: vec!["DnsName(\"another.example\")".to_owned()],
+        };
+        let refused = Error::new(ErrorKind::InvalidData, rustls::Error::from(refused));
+        assert_eq!(
+            logged(refused.into()).to_string(),
+            "the host's certificate is refused: NotValidForNameContext"
+        );
+        let ended = Error::new(ErrorKind::UnexpectedEof, "the peer ended the session");
+        assert_eq!(
+            logged(ended.into()).to_string(),
+            "the peer ended the session"
+        );
+    }
+}

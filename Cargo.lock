@@ -676,6 +676,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-front"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+ "rcgen",
+ "rustls",
+ "serde_json",
+]
+
+[[package]]
 name = "tod-host-os"
 version = "0.1.0"
 dependencies = [
