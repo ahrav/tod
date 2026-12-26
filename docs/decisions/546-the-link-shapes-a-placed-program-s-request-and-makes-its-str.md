@@ -31,7 +31,7 @@ adapter's check, which stays the guard for every body: the link stands on the pr
 **The limit word** is the option `--output-limit <tokens>`, two words of the line. The tokens stand in decimal digits,
 from 1 to 4,294,967,295, with no sign and no leading zero. The option stands ahead of the first pair:
 
-`tod link <session directory> <working place> [--output-limit <tokens>] [<name>=<value>]... -- <program> [<word>]...`
+`tod link <session directory> <working place> [--output-limit <tokens>] [<name>=<value>]... -- <absolute program path> [<word>]...`
 
 This is the form that the ticket of the session's unit (#545) states for new words: an option `--<name>` and its value,
 behind the two directories and ahead of the first pair. `--<name>` holds no `=`, so every such line was refused until
@@ -88,17 +88,17 @@ Of #533 and its companion, as #546 replaces them:
 | DV10 | "The link shapes those three members and no other, and the model access adapter's check stays the guard for every body; its refusal of a body that has the model service act for it is a row of that adapter's ticket (OQ-B6)" | four members: the version member joins them |
 | the acceptance line of B-PR7 | "A body that names another model, a limit above the policy's and a stream reaches the port with the policy's model, a limit from 1 to the policy's and no stream, every other member byte for byte in its place (cases 7.1, 7.2)." | it reaches the port with no model member and with the version member |
 | section 2.7 | "The launch writes both into the link's words from the one policy value that the worker holds." | the limit alone |
-| section 2.7 | "With neither word (the scripted sessions of #512's and #513's cases) the link shapes nothing and answers as #509 states, so those cases keep their bytes. One word without the other is refused with the link's usage line." | there is one word; without it the link shapes nothing |
+| section 2.7 | "With neither word (the scripted sessions of #512's and #513's cases) the link shapes nothing and answers as #509 states, so those cases keep their bytes. One word without the other is refused with the link's usage line." | there is one option; without it the link shapes nothing |
 | section 2.7, the row of a body that "names any `model`, or none" | "sets `model` to the policy's model" | the member is removed |
 | section 2.7 | "The link reads no other member and judges no content: what a body may ask of the provider beyond these three members is the adapter's check." | beyond the four members |
 | section 2.8, row 3 | "one for a `text` or a `tool_use` block and none for another" | none for a `text` block with no text and for a `tool_use` block with no `input` either |
 | section 2.8 | "(no JSON object, no list `content`, a block that is no object with a text `type`)" | an answer with no object `usage` that holds `output_tokens` joins them |
 | LK-1 | "A shaped body names the policy's model, an output limit from 1 to the policy's, and no stream, whatever spelling a JSON reader takes for the three keys" | no model and no stream member, an output limit from 1 to the policy's, and the version member, for the four keys |
 | LK-2, LK-3 | "Every other member of a body keeps its bytes and its place"; "A body the link cannot shape is refused with 400 and nothing is framed" | kept; the version member twice is refused too |
-| LK-4 | "Without the policy's two words the link shapes nothing, and with one alone it does not start" | without the one word the link shapes nothing |
+| LK-4 | "Without the policy's two words the link shapes nothing, and with one alone it does not start" | without the option the link shapes nothing |
 | case 7.1 | "with neither word nothing is shaped; with one of the two words alone the link writes its usage line and starts nothing" | without the word nothing is shaped |
 | case 7.2 | "the call frame's body, and the body in the model stand-in's log, name the policy's model and limit and hold no `stream` member" | they hold the policy's limit, the version member and no `model` or `stream` member |
-| case 7.7 | "one loopback session with scripted answers, the link holding the policy's two words and the program posting bodies that the shaping changes in length" | the link holds the one word |
+| case 7.7 | "one loopback session with scripted answers, the link holding the policy's two words and the program posting bodies that the shaping changes in length" | the link holds the one option |
 | EX-C3 | "`always`: the call frame equals the request's body, byte for byte." | with the word, it equals the shaped body |
 | EX-C5 | "Every answer is status 200, 400 or 413 with three fixed headers and one whole body, and then the close." | a stream's answer holds the stream's content type, and its body is the events made from the answer frame |
 

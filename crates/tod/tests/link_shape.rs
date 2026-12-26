@@ -121,6 +121,7 @@ fn words(word: &str, set: &[&str]) -> Vec<OsString> {
 fn the_limit_option_stands_between_the_working_place_and_the_first_pair() {
     for (set, limit, pair) in [
         (&[OPTION, "2000", "A=1"][..], Some(2000), ("A", "1")),
+        (&[OPTION, "4294967295", "A=1"], Some(u32::MAX), ("A", "1")),
         (&["--output-limit=2000"], None, (OPTION, "2000")),
     ] {
         let Ok(Line::Link(link)) = line(words("link", set)) else {
