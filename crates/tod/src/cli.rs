@@ -14,6 +14,8 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
+    Link(Link),
+    Peer(Vec<OsString>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,15 @@ pub struct Hold {
     pub dir: PathBuf,
     pub at: Timestamp,
     pub seed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub session: PathBuf,
+    pub place: PathBuf,
+    pub pairs: Vec<(String, String)>,
+    pub program: String,
+    pub words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +83,10 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
+pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
 
@@ -95,6 +110,30 @@ fn hold(words: &[OsString]) -> Option<Hold> {
     })
 }
 
+pub(crate) fn link(args: &[OsString]) -> Option<Link> {
+    let [session, place, rest @ ..] = args else {
+        return None;
+    };
+    let rest: Vec<String> = rest
+        .iter()
+        .map(|word| word.to_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    let at = rest.iter().position(|word| word == "--")?;
+    let pair = |word: &String| {
+        let (name, value) = word.split_once('=')?;
+        (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+    };
+    let pairs = rest[..at].iter().map(pair).collect::<Option<_>>()?;
+    let (program, words) = rest[at + 1..].split_first()?;
+    Path::new(program).is_absolute().then(|| Link {
+        session: session.into(),
+        place: place.into(),
+        pairs,
+        program: program.clone(),
+        words: words.to_vec(),
+    })
+}
+
 /// `line` expects the arguments after the program name.
 ///
 /// # Errors
@@ -102,6 +141,7 @@ fn hold(words: &[OsString]) -> Option<Hold> {
 /// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
+/// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|word| word == HOLDER) {
@@ -118,6 +158,14 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             [root] => Ok(Line::ReplaceSpool(root.into())),
             _ => Err(REPLACE_SPOOL_USAGE),
         };
+    }
+    if args.first().is_some_and(|word| word == "link") {
+        return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
+    }
+    if args.first().is_some_and(|word| word == "peer") {
+        return link(&args[1..])
+            .map(|_| Line::Peer(args[1..].to_vec()))
+            .ok_or(PEER_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -248,6 +296,67 @@ mod tests {
     }
 
     #[test]
+    fn the_word_link_takes_two_directories_the_pairs_and_the_programs_words() {
+        use super::{LINK_USAGE, Line, Link, line};
+
+        let good = [
+            "link",
+            "s",
+            "w",
+            "A=1",
+            "B=x={port}",
+            "--",
+            "/bin/p",
+            "C=2",
+            "--",
+            "{port}",
+        ];
+        let pairs = [("A", "1"), ("B", "x={port}")];
+        let link = Link {
+            session: PathBuf::from("s"),
+            place: PathBuf::from("w"),
+            pairs: pairs
+                .map(|(name, value)| (name.into(), value.into()))
+                .into(),
+            program: "/bin/p".into(),
+            words: ["C=2", "--", "{port}"].map(String::from).into(),
+        };
+        assert_eq!(line(args(&good)), Ok(Line::Link(link)));
+        for words in [
+            args(&["link", "s", "w", "A=1", "/bin/p"]),
+            args(&["link", "s", "w", "A=1", "--"]),
+            args(&["link", "s", "w", "--", "p"]),
+            args(&["link", "s", "w", "A", "--", "/bin/p"]),
+            args(&["link", "s", "w", "=1", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--", "bin/p"]),
+            args(&["link", "s", "--", "/bin/p"]),
+            args(&["link", "s"]),
+            args(&["link"]),
+        ] {
+            assert_eq!(line(words.clone()), Err(LINK_USAGE), "{words:?}");
+        }
+        assert!(LINK_USAGE.starts_with("usage: tod link <session directory> "));
+    }
+
+    #[test]
+    fn the_word_peer_takes_the_words_of_link_and_keeps_them_as_given() {
+        use super::{Line, PEER_USAGE, line};
+
+        let good = ["s", "w", "A=1", "--", "/bin/p", "C=2", "--", "x"];
+        let words = |words: &[&str]| args(&[&["peer"], words].concat());
+        assert_eq!(line(words(&good)), Ok(Line::Peer(args(&good))));
+        for refused in [
+            &["s", "w", "A=1", "/bin/p"][..],
+            &["s", "w", "A=1", "--"],
+            &["s", "w", "--", "p"],
+            &["s", "w", "A", "--", "/bin/p"],
+        ] {
+            assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
+        }
+        assert!(PEER_USAGE.starts_with("usage: tod peer <session directory> "));
+    }
+
+    #[test]
     fn line_routes_drill_to_its_own_words() {
         use super::{DRILL_USAGE, LOAD_USAGE, Line, USAGE, line};
         use crate::drill::Drill;
@@ -354,6 +463,27 @@ mod tests {
         let mut drill = drill.to_vec();
         drill[1] = OsString::from_vec(vec![0xff]);
         assert_eq!(super::line(drill), Err(super::DRILL_USAGE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_word_link_keeps_the_bytes_of_its_directories_and_takes_text_behind_them() {
+        use super::{LINK_USAGE, Line, line};
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = |text: &[u8]| OsString::from_vec([text, &[0xff]].concat());
+        let link = |pair, word| {
+            let [dash, program] = ["--", "/bin/p"].map(OsString::from);
+            let places = ["link".into(), raw(b"s"), raw(b"w")];
+            line(places.into_iter().chain([pair, dash, program, word]))
+        };
+        let Ok(Line::Link(good)) = link("A=1".into(), "C".into()) else {
+            panic!("two directories outside UTF-8 are refused");
+        };
+        assert_eq!(good.session, PathBuf::from(raw(b"s")));
+        assert_eq!(good.place, PathBuf::from(raw(b"w")));
+        assert_eq!(link(raw(b"A="), "C".into()), Err(LINK_USAGE), "a pair");
+        assert_eq!(link("A=1".into(), raw(b"C")), Err(LINK_USAGE), "a word");
     }
 
     #[test]

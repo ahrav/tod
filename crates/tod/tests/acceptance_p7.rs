@@ -1,3 +1,15 @@
+#![cfg(all(
+    feature = "store-sqlite",
+    feature = "blob-fs",
+    feature = "listener-https"
+))]
+
+#[path = "p7/draws.rs"]
+mod draws;
+#[path = "p7/hosting.rs"]
+mod hosting;
+#[path = "p7/peer.rs"]
+mod peer;
 #[path = "../../tod-kernel/tests/support/seed.rs"]
 #[allow(dead_code, reason = "the cases use a part of the mounted seed support")]
 mod seed;
@@ -156,5 +168,256 @@ mod acceptance {
                 assert_eq!(sorted(control.run_tasks()), bound, "{at}: a run a delivery");
             }
         }
+
+        mod report {
+            use tod_core::records::{
+                EffectKind, EventId, EventStatus, OperationId, OperationState, Serves, TaskId,
+                TaskState,
+            };
+
+            use crate::draws::{Drawn, Failure};
+            use crate::route;
+            use crate::seed::{Stream, tod_seed};
+            use crate::world::{World, private_destination};
+
+            struct Case {
+                at: String,
+                world: World,
+                posted: Vec<Vec<u8>>,
+                judged: usize,
+            }
+
+            struct Report {
+                id: OperationId,
+                task: TaskId,
+            }
+
+            fn started(name: &str) -> (Case, Stream) {
+                let seed = tod_seed();
+                let mut stream = Stream::new(seed, name);
+                let case = Case {
+                    at: format!("TOD_SEED={seed}"),
+                    world: World::new(stream.draw()),
+                    posted: Vec::new(),
+                    judged: 0,
+                };
+                (case, stream)
+            }
+
+            impl Case {
+                fn id(&self, serves: Serves, task: TaskId, kind: &str) -> OperationId {
+                    let kind = EffectKind::new(kind).expect("a label");
+                    let home = self.world.triage.compartment;
+                    OperationId::derive(home, task, serves, &kind, &private_destination())
+                }
+
+                #[track_caller]
+                fn ends(
+                    &mut self,
+                    drawn: &Drawn,
+                    kind: impl Fn(TaskId) -> String,
+                    payload: impl Fn(EventId) -> String,
+                ) -> Report {
+                    let at = format!("{}: {}", self.at, drawn.envelope);
+                    let (before, script) = (self.world.run_tasks().len(), drawn.script.clone());
+                    let bodies = script.iter().flat_map(|script| script.bodies.clone());
+                    self.posted.extend(bodies);
+                    self.judged += 1;
+                    self.world.host(script);
+                    let routed = route(drawn.envelope.as_bytes()).expect("a route");
+                    let key = routed.arrival.key().clone();
+                    self.world.push(routed);
+                    self.world.step_to_idle();
+
+                    let world = &self.world;
+                    let event = world.event(&world.triage, &key).expect("a stored event");
+                    assert_eq!(event.status, EventStatus::Handled, "{at}");
+                    let task = event.task.expect("a bound event");
+                    let row = world.tasks().into_iter().find(|row| row.id == task);
+                    assert_eq!(row.map(|row| row.state), Some(TaskState::Done), "{at}");
+                    assert_eq!(world.run_tasks()[before..], [task], "{at}: one run");
+                    let (rows, writes) = (world.operations(), world.writes());
+                    assert_eq!(rows.len(), self.judged, "{at}: one row a delivery");
+                    assert_eq!(writes.len(), self.judged, "{at}: one write a delivery");
+                    let own: Vec<_> = rows.iter().filter(|row| row.task == task).collect();
+                    let id = self.id(drawn.serves(), task, &kind(task));
+                    assert_eq!(own.len(), 1, "{at}: {own:?}");
+                    assert_eq!(
+                        (own[0].id, own[0].state),
+                        (id, OperationState::Confirmed),
+                        "{at}"
+                    );
+                    assert_eq!(own[0].destination, private_destination(), "{at}");
+                    let write = writes.iter().find(|write| write.operation_id() == id);
+                    let written = write.expect("the write of the operation").payload();
+                    let written = String::from_utf8(written.to_vec()).expect("a text");
+                    assert_eq!(written, payload(event.id), "{at}");
+                    assert_eq!(world.posted(), self.posted, "{at}: each body once");
+                    Report { id, task }
+                }
+
+                #[track_caller]
+                fn reports(&mut self, drawn: &Drawn) -> Report {
+                    self.ends(drawn, |_| "report".into(), |event| drawn.report(event))
+                }
+
+                #[track_caller]
+                fn repeats(&mut self, drawn: &Drawn, report: &Report) {
+                    let repeat = |event| drawn.repeat(event, report.id);
+                    self.ends(drawn, |task| format!("verdict.{task}"), repeat);
+                }
+
+                #[track_caller]
+                fn is_quiet(&mut self, drawn: &Drawn, ground: &str) {
+                    let quiet = |event| drawn.quiet(event, ground);
+                    self.ends(drawn, |task| format!("verdict.{task}"), quiet);
+                }
+
+                #[track_caller]
+                fn unrelated(&mut self, drawn: &[Drawn]) {
+                    for drawn in drawn {
+                        if drawn.cause.is_some() {
+                            self.reports(drawn);
+                        } else {
+                            self.is_quiet(drawn, "judged");
+                        }
+                    }
+                }
+
+                #[track_caller]
+                fn still_names_its_task(&self, report: &Report) {
+                    let rows = self.world.operations();
+                    let row = rows.iter().find(|row| row.id == report.id);
+                    assert_eq!(row.map(|row| row.task), Some(report.task), "{}", self.at);
+                }
+            }
+
+            #[test]
+            fn a_new_failure_ends_in_one_private_report() {
+                let (mut case, mut draw) = started("a_new_failure_ends_in_one_private_report");
+                let failure = Failure::draw(&mut draw);
+                let ahead = Drawn::unrelated(&mut draw);
+                let new = Drawn::said_new(&mut draw, &failure);
+                let behind = Drawn::unrelated(&mut draw);
+                case.unrelated(&ahead);
+                case.reports(&new);
+                case.unrelated(&behind);
+            }
+
+            #[test]
+            fn a_known_failure_ends_repeat_with_no_second_report() {
+                let name = "a_known_failure_ends_repeat_with_no_second_report";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let new = Drawn::said_new(&mut draw, &failure);
+                let between = [Drawn::unrelated(&mut draw), Drawn::unrelated(&mut draw)];
+                let other = failure.with_another_artifact(&mut draw);
+                let second = Drawn::of(&mut draw, Some(&other));
+                let third = Drawn::of(&mut draw, Some(&failure));
+                let report = case.reports(&new);
+                case.unrelated(&between[0]);
+                case.repeats(&second, &report);
+                case.unrelated(&between[1]);
+                case.repeats(&third, &report);
+                case.still_names_its_task(&report);
+            }
+
+            #[test]
+            fn a_near_miss_ends_quiet_with_no_report() {
+                let (mut case, mut draw) = started("a_near_miss_ends_quiet_with_no_report");
+                let failure = Failure::draw(&mut draw);
+                let between = [Drawn::unrelated(&mut draw), Drawn::unrelated(&mut draw)];
+                let empty = Drawn::of(&mut draw, None);
+                let quiet = Drawn::said_quiet(&mut draw, &failure);
+                let new = Drawn::said_new(&mut draw, &failure);
+                case.unrelated(&between[0]);
+                case.is_quiet(&empty, "empty");
+                case.is_quiet(&quiet, "judged");
+                case.unrelated(&between[1]);
+                case.reports(&new);
+            }
+
+            #[test]
+            fn a_changed_build_is_reported_and_its_near_miss_is_a_repeat() {
+                let name = "a_changed_build_is_reported_and_its_near_miss_is_a_repeat";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let new = Drawn::said_new(&mut draw, &failure);
+                let between = Drawn::unrelated(&mut draw);
+                let changed = Drawn::said_new(&mut draw, &failure.at_another_build());
+                let other = failure.with_another_artifact(&mut draw);
+                let near = Drawn::of(&mut draw, Some(&other));
+                let report = case.reports(&new);
+                case.unrelated(&between);
+                case.reports(&changed);
+                case.repeats(&near, &report);
+            }
+        }
+    }
+}
+
+mod launched {
+    use std::sync::Arc;
+
+    use tod::triage::inputs::ENVELOPE_MAX;
+    use tod::triage::session::Unlaunched;
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::records::{CompartmentId, ContentHash, TaskId, Timestamp};
+    use tod_listener_https::Action;
+
+    use crate::peer::{RELATIVE_ROOT, Sessions};
+    use crate::route;
+    use crate::world::World;
+
+    fn task() -> TaskId {
+        TaskId::mint(Timestamp::from_millis(5), 7).expect("a time inside the id range")
+    }
+
+    #[test]
+    fn a_task_with_no_row_is_launched_with_no_inputs() {
+        let ports = InMemoryPorts::new(0).ports();
+        assert_eq!(Sessions::new().launch(&ports, task()), None);
+    }
+
+    #[test]
+    fn a_refused_session_is_the_launchs_error() {
+        let ports = InMemoryPorts::new(0).ports();
+        let sessions = Sessions::new().at_a_relative_root();
+        assert_eq!(sessions.refused(&ports, task()), Some(RELATIVE_ROOT));
+    }
+
+    struct Away;
+
+    impl BlobStore for Away {
+        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
+            Err(away())
+        }
+
+        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+            Err(away())
+        }
+    }
+
+    fn away() -> PortError {
+        PortError::new(PortErrorKind::Unavailable, "the store is away")
+    }
+
+    #[test]
+    fn a_failed_read_of_a_store_is_the_launchs_error() {
+        let mut world = World::new(0);
+        let empty = br#"{"v":1,"feed":"dst","id":"run-7","body":null}"#;
+        world.push(route(empty).expect("a route"));
+        world.step_to_idle();
+        let mut ports = world.ports();
+        ports.blob_store = Arc::new(Away);
+        let refused = Sessions::new().refused(&ports, world.run_tasks()[0]);
+        assert_eq!(refused, Some(Unlaunched::Read(away())));
+    }
+
+    #[test]
+    fn a_stored_envelope_is_read_up_to_the_bound_of_the_gate() {
+        assert_eq!(ENVELOPE_MAX, Action::Intake.bound());
     }
 }

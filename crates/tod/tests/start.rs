@@ -9,6 +9,27 @@ use std::process::Command;
 
 use tod::descriptors::{self, Refusal};
 
+#[path = "link/agent.rs"]
+#[allow(dead_code, reason = "no program of this target withholds a body")]
+mod agent;
+#[path = "../../tod-runner-child/tests/support/peer.rs"]
+mod peer;
+#[path = "start/peer_loop.rs"]
+mod peer_loop;
+#[path = "start/wired.rs"]
+mod wired;
+#[path = "../../tod-runner-child/tests/support/world.rs"]
+#[allow(dead_code, reason = "a session takes a part of the world alone")]
+mod world;
+
+const PART: &str = "part";
+
+#[test]
+fn part() {
+    agent::play();
+    peer::play(wired::part);
+}
+
 const ROLE: &str = "TOD_START_ROLE";
 
 /// Run in the started process alone: the routine's answer as the exit status, 0 for a built runner, the

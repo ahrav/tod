@@ -1,0 +1,269 @@
+use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
+use tod_core::ports::failure_bundles::finding;
+use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore, Versioned};
+use tod_core::records::{CompartmentId, Event, Key, Serves, SubjectId, Task, TaskId};
+
+use super::envelope::{Typed, decode};
+use super::judgment::{Delivery, Observed};
+
+pub const ENVELOPE_MAX: u64 = 1_048_576;
+
+const TWO: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivered {
+    pub delivery: Delivery,
+    /// `None` represents an empty delivery.
+    pub bundle: Option<Bundle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    pub finding: SubjectId,
+    pub observed: Observed,
+}
+
+pub type Inputs = Option<Delivered>;
+
+type Read = Result<Inputs, PortError>;
+
+/// `delivered` propagates store errors. It reads the payload only when the pending-event lookup yields a single
+/// event whose `task` and `compartment` match the task record.
+pub(super) fn delivered(records: &dyn RecordStore, blobs: &dyn BlobStore, task: TaskId) -> Read {
+    let task = records.get(&Key::Task(task))?.map(Versioned::into_record);
+    let Some(Record::Task(task)) = task else {
+        return Ok(None);
+    };
+    let pending = records.records_with(&IndexEntry::PendingEventTask(task.id), None, TWO)?;
+    match pending.first().map(Versioned::record) {
+        Some(Record::Event(event)) if pending.len() == 1 => typed(blobs, &task, event),
+        _ => Ok(None),
+    }
+}
+
+fn typed(blobs: &dyn BlobStore, task: &Task, event: &Event) -> Read {
+    if !owns(task, event.task, event.compartment) {
+        return Ok(None);
+    }
+    let payload = blobs.get_within(task.compartment, &event.payload_hash, ENVELOPE_MAX)?;
+    let BoundedBlob::Within(payload) = payload else {
+        return Ok(None);
+    };
+    let bundle = match (decode(&payload), task.serves) {
+        (Typed::Empty, Serves::Goal) => None,
+        (
+            Typed::Bundle {
+                build,
+                seed,
+                invariant,
+                ..
+            },
+            Serves::Finding(served),
+        ) if finding(&build, seed, &invariant) == Ok(served) => Some(Bundle {
+            finding: served,
+            observed: Observed {
+                build,
+                seed,
+                invariant,
+            },
+        }),
+        _ => return Ok(None),
+    };
+    let delivery = Delivery {
+        key: event.delivery_id.key().clone(),
+        event: event.id,
+        payload: event.payload_hash,
+    };
+    Ok(Some(Delivered { delivery, bundle }))
+}
+
+fn owns(task: &Task, holder: Option<TaskId>, compartment: CompartmentId) -> bool {
+    holder == Some(task.id) && compartment == task.compartment
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
+    use tod_core::ports::failure_bundles::finding;
+    use tod_core::ports::record_store::{
+        Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
+    };
+    use tod_core::records::{
+        CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, ScopeId,
+        Serves, SourceId, Task, TaskId, Timestamp,
+    };
+
+    use super::{Bundle, Delivered, Delivery, ENVELOPE_MAX, Observed, delivered, typed};
+
+    const AT: Timestamp = Timestamp::from_millis(5);
+    const BUNDLE: &str =
+        r#"{"v":1,"feed":"dst","body":{"build":"b","seed":7,"invariant":"i","artifacts":["a"]}}"#;
+    const EMPTY: &str = r#"{"v":1,"feed":"dst","body":null}"#;
+
+    fn scope(draw: u128) -> ScopeId {
+        ScopeId::mint(AT, draw).unwrap()
+    }
+
+    fn task(serves: Serves) -> Task {
+        let id = TaskId::mint(AT, 7).unwrap();
+        Task::new(id, serves, scope(1), CompartmentId::of(scope(1)), AT)
+    }
+
+    fn found() -> Serves {
+        Serves::Finding(finding("b", 7, "i").unwrap())
+    }
+
+    struct Stores {
+        records: InMemoryRecordStore,
+        blobs: InMemoryBlobStore,
+        task: Task,
+    }
+
+    impl Stores {
+        fn new(serves: Serves) -> Self {
+            let records = InMemoryRecordStore::new();
+            let task = task(serves);
+            let row = Transaction::new().put(Record::Task(task.clone()), Expect::Absent);
+            records.commit(row).unwrap();
+            let blobs = InMemoryBlobStore::new();
+            Self {
+                records,
+                blobs,
+                task,
+            }
+        }
+
+        fn event(&self, draw: u128, payload: &[u8]) -> Event {
+            let source = SourceId::new("triage").unwrap();
+            let key = DeliveryKey::new(&format!("key-{draw}")).unwrap();
+            let home = self.task.compartment;
+            let mut event = Event::new(
+                EventId::mint(AT, draw).unwrap(),
+                DeliveryId::new(source, key),
+                EventKind::new("feed.dst").unwrap(),
+                self.blobs.put(home, payload).unwrap(),
+                self.task.scope,
+                home,
+                AT,
+            );
+            event.task = Some(self.task.id);
+            event
+        }
+
+        fn pend(&self, event: Event) {
+            let row = Transaction::new().put(Record::Event(event), Expect::Absent);
+            self.records.commit(row).unwrap();
+        }
+
+        #[track_caller]
+        fn reads(&self, expected: Option<Delivered>) {
+            let records = self.records.worker();
+            let read = delivered(&records, &self.blobs, self.task.id);
+            assert_eq!(read, Ok(expected));
+            assert_eq!(records.commits(), 0);
+        }
+    }
+
+    fn delivery(event: &Event) -> Delivery {
+        Delivery {
+            key: event.delivery_id.key().clone(),
+            event: event.id,
+            payload: event.payload_hash,
+        }
+    }
+
+    #[test]
+    fn a_bundle_is_read_for_the_task_of_its_finding() {
+        let stores = Stores::new(found());
+        let event = stores.event(1, BUNDLE.as_bytes());
+        stores.pend(event.clone());
+        let bundle = Bundle {
+            finding: finding("b", 7, "i").unwrap(),
+            observed: Observed {
+                build: "b".into(),
+                seed: 7,
+                invariant: "i".into(),
+            },
+        };
+        stores.reads(Some(Delivered {
+            delivery: delivery(&event),
+            bundle: Some(bundle),
+        }));
+    }
+
+    #[test]
+    fn an_empty_delivery_is_read_for_a_task_that_serves_the_goal() {
+        let stores = Stores::new(Serves::Goal);
+        let event = stores.event(1, EMPTY.as_bytes());
+        stores.pend(event.clone());
+        stores.reads(Some(Delivered {
+            delivery: delivery(&event),
+            bundle: None,
+        }));
+    }
+
+    #[test]
+    fn a_payload_that_the_task_does_not_serve_is_not_read() {
+        let other = Serves::Finding(finding("b", 8, "i").unwrap());
+        for (serves, payload) in [
+            (Serves::Goal, r#"{"v":1,"feed":"dst","body":7}"#),
+            (Serves::Goal, BUNDLE),
+            (other, BUNDLE),
+            (found(), EMPTY),
+        ] {
+            let stores = Stores::new(serves);
+            stores.pend(stores.event(1, payload.as_bytes()));
+            stores.reads(None);
+        }
+    }
+
+    #[test]
+    fn no_pending_event_and_two_pending_events_are_not_read() {
+        let stores = Stores::new(found());
+        stores.reads(None);
+        stores.pend(stores.event(1, BUNDLE.as_bytes()));
+        stores.pend(stores.event(2, BUNDLE.as_bytes()));
+        stores.reads(None);
+    }
+
+    #[test]
+    fn a_blob_is_read_at_the_bound_and_not_one_byte_past_it() {
+        let length = usize::try_from(ENVELOPE_MAX).unwrap();
+        for (length, read) in [(length, true), (length + 1, false)] {
+            let stores = Stores::new(found());
+            let mut payload = BUNDLE.as_bytes().to_vec();
+            payload.resize(length, b' ');
+            let event = stores.event(1, &payload);
+            stores.pend(event);
+            let records = &stores.records;
+            let found = delivered(records, &stores.blobs, stores.task.id).unwrap();
+            assert_eq!(found.is_some(), read, "{length}");
+        }
+    }
+
+    #[test]
+    fn a_row_of_another_task_or_another_compartment_is_not_read() {
+        let stores = Stores::new(found());
+        let mut foreign = stores.event(1, BUNDLE.as_bytes());
+        foreign.task = TaskId::mint(AT, 8);
+        assert_eq!(typed(&stores.blobs, &stores.task, &foreign), Ok(None));
+        let mut away = stores.event(1, BUNDLE.as_bytes());
+        away.compartment = CompartmentId::of(scope(2));
+        stores
+            .blobs
+            .put(away.compartment, BUNDLE.as_bytes())
+            .unwrap();
+        stores.pend(away);
+        stores.reads(None);
+    }
+
+    #[test]
+    fn a_blob_that_no_store_holds_is_not_read() {
+        let stores = Stores::new(found());
+        let mut event = stores.event(1, BUNDLE.as_bytes());
+        event.payload_hash = ContentHash::of(b"never put");
+        stores.pend(event);
+        stores.reads(None);
+    }
+}
