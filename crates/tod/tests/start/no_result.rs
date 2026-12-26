@@ -148,3 +148,28 @@ fn the_built_peer_hands_the_limit_on_and_writes_the_one_line_with_no_byte_of_its
         sessions.finish();
     });
 }
+
+#[test]
+fn a_task_whose_id_holds_letters_is_named_in_lower_case_hex() {
+    let hex = "0123456789abcdef0123456789abcdef";
+    let id: tod_core::records::TaskId = hex.parse().expect("an id of 32 hex digits");
+    let line = Ended::NoResult(id, tod::peer::Cause::Link).line();
+    let expected = format!("tod peer: task {hex} ended with no result: link");
+    assert_eq!(line, Some(expected));
+}
+
+#[test]
+fn the_line_names_the_tasks_id_and_no_other_id_of_the_context() {
+    use tod_core::records::{CompartmentId, ScopeId, Serves, Task, Timestamp};
+
+    let at = Timestamp::from_millis(5);
+    let id = crate::peer::task_of(7);
+    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
+    let row = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+    let context = tod_core::verbs::WakeContext::new(row, vec![], vec![], vec![], super::events());
+    let replies = [RunReply::WakeContext(context)];
+    let (ended, _) = played(&replies, &[vec![]], Behind::OutputClosed);
+    let hex = format!("{:032x}", u128::from_be_bytes(id.to_bytes()));
+    let expected = format!("tod peer: task {hex} ended with no result: link");
+    assert_eq!(ended.line(), Some(expected));
+}

@@ -271,3 +271,61 @@ fn folding_a_stream_gives_the_answer() {
         assert_eq!(folded(&stream), answer, "TOD_SEED={seed}, round {round}");
     }
 }
+
+fn assert_folds(answer: &str) {
+    let stream = events(answer.as_bytes()).expect("a message");
+    let read: Value = serde_json::from_str(answer).expect("the answer is JSON");
+    assert_eq!(folded(&stream), read, "{answer}");
+}
+
+#[test]
+fn a_character_outside_the_basic_plane_folds_back_as_it_was_answered() {
+    assert_folds(
+        r#"{"content":[{"type":"text","text":"a😀b\ud83d\ude00\u00e9\/"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"output_tokens":2}}"#,
+    );
+}
+
+#[test]
+fn an_answer_with_a_member_twice_folds_back_as_a_reader_takes_it() {
+    assert_folds(
+        r#"{"content":[{"type":"text","text":"first"}],"content":[{"type":"text","type":"tool_use","input":{"a":1},"input":{"b":2}}],"stop_reason":"a","stop_reason":"b","stop_sequence":null,"usage":{"output_tokens":1},"usage":{"output_tokens":2,"output_tokens":3}}"#,
+    );
+}
+
+#[test]
+fn a_block_of_another_type_that_holds_a_text_and_an_input_goes_out_whole() {
+    let block = r#"{"type":"server_tool_use","id":"s","input":{"q":1},"text":"t"}"#;
+    let answer = format!(r#"{{"content":[{block}],"usage":{{"output_tokens":7}}}}"#);
+    let stream = events(answer.as_bytes()).expect("a message");
+    let parts: Vec<&str> = stream.split("\n\n").collect();
+    let start = format!(r#"{{"type":"content_block_start","index":0,"content_block":{block}}}"#);
+    assert_eq!(
+        parts[1],
+        format!("event: content_block_start\ndata: {start}")
+    );
+    let stop = r#"{"type":"content_block_stop","index":0}"#;
+    assert_eq!(parts[2], format!("event: content_block_stop\ndata: {stop}"));
+}
+
+#[test]
+fn a_member_that_the_maker_does_not_read_folds_back_in_the_answer_and_in_its_usage() {
+    assert_folds(
+        r#"{"id":"m","type":"message","role":"assistant","model":"n","container":{"a":[1]},"content":[{"type":"text","text":"a"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"cache_read_input_tokens":4,"server_tool_use":{"web":1},"output_tokens":7,"service_tier":"standard"},"later":null}"#,
+    );
+}
+
+#[test]
+fn a_text_with_no_character_and_an_input_with_no_member_each_have_their_one_delta() {
+    let answer = r#"{"content":[{"type":"text","text":""},{"type":"tool_use","id":"t","input":{}}],"usage":{"output_tokens":1}}"#;
+    let stream = events(answer.as_bytes()).expect("a message");
+    let parts: Vec<&str> = stream.split("\n\n").collect();
+    let delta = |at: usize, delta: &str| {
+        let data = format!(r#"{{"type":"content_block_delta","index":{at},"delta":{delta}}}"#);
+        format!("event: content_block_delta\ndata: {data}")
+    };
+    assert_eq!(parts[2], delta(0, r#"{"type":"text_delta","text":""}"#));
+    assert_eq!(
+        parts[5],
+        delta(1, r#"{"type":"input_json_delta","partial_json":"{}"}"#)
+    );
+}

@@ -158,3 +158,50 @@ fn a_limit_option_out_of_its_form_or_its_place_is_refused() {
         assert_eq!(line(words("peer", set)), Err(PEER_USAGE), "{set:?}");
     }
 }
+
+const END: &str = r#""max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
+
+#[test]
+fn a_nested_object_that_holds_the_four_gives_the_body_none_of_them() {
+    let inner = r#""metadata":{"model":"m","max_tokens":5,"stream":true,"anthropic_version":"v"}"#;
+    assert_shaped(&format!("{{{inner}}}"), &format!("{{{inner},{END}"), false);
+}
+
+#[test]
+fn a_body_with_no_member_gains_the_limit_and_the_version() {
+    for body in ["{}", "{ }", "{\t\r\n}"] {
+        assert_shaped(body, &format!("{{{END}"), false);
+    }
+}
+
+#[test]
+fn white_space_behind_a_colon_changes_no_reading_of_the_stream_or_the_limit() {
+    for space in [" ", "\t", "\n", "\r"] {
+        let body = format!("{{\"stream\":{space}true,\"max_tokens\":{space}7}}");
+        let expected =
+            format!("{{\"max_tokens\":{space}7,\"anthropic_version\":\"bedrock-2023-05-31\"}}");
+        assert_shaped(&body, &expected, true);
+    }
+}
+
+#[test]
+fn a_limit_written_with_an_exponent_is_set_to_the_policys() {
+    for asked in ["1e2", "1E2", "2e3", "1e0"] {
+        let body = format!(r#"{{"max_tokens":{asked}}}"#);
+        assert_shaped(&body, &format!("{{{END}"), false);
+    }
+}
+
+#[test]
+fn a_stream_member_that_is_no_true_asks_no_stream() {
+    for value in ["1", "0", "null", r#""1""#, "[true]", r#"{"stream":true}"#] {
+        let body = format!(r#"{{"stream":{value}}}"#);
+        assert_shaped(&body, &format!("{{{END}"), false);
+    }
+}
+
+#[test]
+fn a_key_that_only_resembles_one_of_the_four_is_another_member() {
+    let kept = r#""Model":"m","STREAM":true,"model_id":1,"stream_options":{"a":1},"max_tokens_to_sample":5,"Max_Tokens":6,"Anthropic_Version":"v""#;
+    assert_shaped(&format!("{{{kept}}}"), &format!("{{{kept},{END}"), false);
+}
