@@ -39,13 +39,14 @@ not be read from a service. The handler finds both figures in the record store a
 
 - **One read scans every trace entry of the store.** An entry's row holds a reference to its bytes, so no body is read.
   An index of trace entries by task waits for a deployment whose reports read passes a stated time.
-- **The read uses the loop's record store handle.** The loop's calls wait for the scan. The listener holds eight
-  workers, so up to eight reads can stand ahead of one call of the loop, and while they do no other request is served.
-- **A fault that the read meets on the handle ends the host,** as the loop's own fault does. The read wakes no loop, so
-  the loop finds the fault behind its wait, at most one idle period of 5,000 ms later. Damage in an old trace entry is
-  such a fault: a start does not read it, and each reports read over a sink with a line does. Entry
-  `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` says this of the operator's runner, and it now
-  holds for the reports read too.
+- **The read uses the loop's record store handle.** A call of the loop waits for the scan, and a fault that the read
+  meets on the handle ends the host as the loop's own fault does. Entry
+  `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` says both of the operator's runner.
+- **Up to eight reads at a time contend with the loop for the handle,** one for each worker of the listener, and the
+  handle's lock keeps no order among them. While eight reads run, no other request is served.
+- **The read wakes no loop.** The loop finds a fault behind its wait of at most 5,000 ms and then the handle's lock.
+  Damage in an old trace entry is such a fault: a start does not read it, and each reports read over a sink with a line
+  does.
 - **The facts are built ahead of the answer's reservation.** The 503 for an answer that cannot be reserved covers the
   sink's bytes and the final body.
 

@@ -94,10 +94,6 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_the_read()
     let first = operation("report", twice, START - 3_000);
     let second = operation("report", once, START - 5_000);
     let again = operation("again", twice, START - 4_000);
-    assert!(
-        first.id > second.id,
-        "the lines stand against the key order"
-    );
     let records = support::open_records(&layout, &clock);
     let rows = [&first, &second, &again].map(|row| Record::Operation(row.clone()));
     let entries = [

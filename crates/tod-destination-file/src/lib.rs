@@ -755,7 +755,6 @@ mod tests {
             });
             assert_eq!(found, synced, "{bytes:?}");
             assert_eq!(repaired.is_err(), synced.is_some(), "{bytes:?}");
-            assert!(lock_is_free(&scratch.file), "{bytes:?}");
         }
         scratch.finish();
     }

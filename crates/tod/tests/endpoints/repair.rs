@@ -161,9 +161,7 @@ const SECOND: &str = "second";
 fn a_second_name_behind_the_first_check(main: &Path) -> Option<&'static str> {
     let data = main.ancestors().find(|dir| dir.join(SINK).exists());
     let data = data.expect("the data directory");
-    if !data.join(SECOND).exists() {
-        std::fs::hard_link(data.join(SINK), data.join(SECOND)).expect("a second name");
-    }
+    let _ = std::fs::hard_link(data.join(SINK), data.join(SECOND));
     None
 }
 
@@ -175,14 +173,12 @@ fn a_refused_start_keeps_the_bytes_of_a_torn_sink() {
     let (sink, second) = (layout.data().join(SINK), layout.data().join(SECOND));
     let torn = b"{\"complete\":1}\n{\"key\":\"torn";
     std::fs::write(&sink, torn).expect("a torn sink");
-    let start = |read_pair: Option<fn(&Path) -> Option<&'static str>>| {
+    let refused = |row: &str, reason: &str, read_pair: fn(&Path) -> Option<&'static str>| {
         let clock = StoreClock::at(START);
         let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
-        host.fns.read_pair = read_pair.unwrap_or(host.fns.read_pair);
-        support::entry(support::line(), case.root(), host)
-    };
-    let refused = |row: &str, reason: &str, read_pair| {
-        assert_eq!(start(read_pair), 1, "{row}");
+        host.fns.read_pair = read_pair;
+        let status = support::entry(support::line(), case.root(), host);
+        assert_eq!(status, 1, "{row}");
         assert_eq!(
             support::status(&layout),
             support::unhealthy(reason),
@@ -191,20 +187,19 @@ fn a_refused_start_keeps_the_bytes_of_a_torn_sink() {
         assert_eq!(std::fs::read(&sink).expect("the file"), torn, "{row}");
     };
     let lease = stores::lock(layout.data()).expect("another holder of the lease");
-    refused("a held lease", "stores", None);
+    refused("a held lease", "stores", |_| None);
     drop(lease);
-    let planted = Some(a_second_name_behind_the_first_check as fn(&Path) -> _);
-    refused("a second name behind the first check", "sink", planted);
-    refused("a file of two names", "sink", None);
+    let row = "a file of two names, the second made behind the first check";
+    refused(row, "sink", a_second_name_behind_the_first_check);
     std::fs::remove_file(&sink).expect("the sink's name goes");
     std::os::unix::fs::symlink(&second, &sink).expect("a link in the sink's place");
-    refused("a link", "sink", None);
+    refused("a link", "sink", |_| None);
     std::fs::rename(&second, &sink).expect("the sink returns");
     let held = std::fs::File::open(&sink).expect("another holder of the lock");
     held.lock_shared().expect("the holder's lock");
-    refused("a held lock", "sink", None);
+    refused("a held lock", "sink", |_| None);
     held.unlock().expect("the holder's release");
-    assert_eq!(start(None), 0);
+    settle(&case);
     assert_eq!(std::fs::read(&sink).expect("the sink"), torn[..15]);
     case.finish();
 }

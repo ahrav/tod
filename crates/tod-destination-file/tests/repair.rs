@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -6,7 +7,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
     ScopeId, Serves, TaskId, Timestamp,
 };
-use tod_destination_file::{FileDestination, OpenError};
+use tod_destination_file::FileDestination;
 
 mod common;
 
@@ -103,10 +104,12 @@ fn a_repair_beside_another_holder_of_the_lock_fails_and_keeps_the_bytes() {
     let holder = File::open(&scratch.file).expect("the holder's open");
     holder.lock_shared().expect("the holder's lock");
     let refused = FileDestination::repair(&scratch.file);
-    let Err(OpenError::Unrepaired(held)) = refused else {
-        panic!("{refused:?}");
-    };
-    assert_eq!(held.to_string(), "another process holds the file's lock");
+    let refused = refused.expect_err("a refusal");
+    let text = "the destination file could not be repaired";
+    assert_eq!(refused.to_string(), text);
+    let cause = refused.source().map(ToString::to_string);
+    let held = "another process holds the file's lock";
+    assert_eq!(cause.as_deref(), Some(held));
     assert_eq!(scratch.read(), b"{\"key\":");
     scratch.finish();
 }

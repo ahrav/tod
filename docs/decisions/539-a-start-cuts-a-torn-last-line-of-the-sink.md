@@ -37,14 +37,17 @@ empty sink.
 - **The repair judges the last byte alone.** A power cut can leave a damaged line that ends in a line end, and the repair
   keeps it. The service claims nothing for a power cut (`216-the-limits-of-the-service-and-its-loop.md`).
 - **An earlier build on a torn root** starts, lists the complete lines and refuses each new line, as before this change.
-- **A cut whose sync failed** refuses its start. The next start finds complete lines and syncs nothing. Each later
-  receipt still needs a sync of its own, and a tail that a power cut brings back is cut by the start behind it. So the
-  contract's clause that every sync has succeeded does not hold behind such a failure, and no receipt rests on it.
+- **A cut whose sync failed** refuses its start. The next start finds complete lines and syncs nothing, so the contract's
+  clause that every sync has succeeded does not hold behind such a failure. One receipt can rest on that clause: that of
+  a whole line whose appender stopped ahead of its sync, which a later call finds and syncs (entry 62, "the found-line
+  sync shows nothing for data whose own sync failed"). Losing such a line also takes a power cut.
 - **The repair compares no stored receipt with the sink and reports no cut.** A sink that something outside Tod cut
   inside a confirmed line loses the rest of that line at the next start. The contract leaves that state out.
 - **What no case observes.** The unit case hands `repair` a sync of its own and shows one call, at the cut length and
   under the lock. These are checked by reading the code: that `repair` syncs the file's data, that the length is read
-  behind the lock, a failed read or cut, a failed release, and that the repair stands ahead of the adapter's `open`.
+  behind the lock, a lock that fails for another reason than a holder, a failed read or cut, a failed release, that the
+  set-up hands the repair the descriptor's path and not the sink's name, and that the repair stands ahead of the
+  adapter's `open`.
 
 ## The sentence this narrows
 
@@ -81,16 +84,13 @@ Each quoted text keeps its bytes where it stands.
   the public function `setup::judge`". That body is now the private `judge_with`, which `judge` calls with no repair and
   the set-up's open with the repair. "The word leaves out three steps that a start takes beside the judgment": the repair
   is a fourth, so a repair that fails refuses a start that the status word passes.
-- Three more sentences name `setup::judge` where a start now runs `judge_with`: "The set-up's open keeps its sync of
-  `var/tod` and hands `judge` the layout's user" of the same entry, "`setup::open` and `wire::judged` both call
-  `setup::judge`" of `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, and "a start, `tod load
-  concurrent` and `tod drill`: `setup::judge` reads each compartment file" of
-  `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`. The checks they describe are the same.
-- `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md` ends the order of a start with "and the adapters'
-  opens". The repair stands among them, behind the spool's open and ahead of the sink's.
-- Four texts describe the sink's open in the set-up: `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`
-  ("the sink with the file destination's `open` as it stands"),
-  `222-the-file-destination-s-hooked-form-what-it-records-and-where.md` ("`serve::setup::set_up` opens the sink with
-  `FileDestination::open`"), `219-health-reports-producer-failures.md` ("It opens the file destination through that
-  descriptor's entry under `/proc/self/fd`") and `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`
-  ("the sink's pin and its open"). The repair, with an open of its own, now stands ahead of that open.
+
+These entries describe `setup::judge` or the sink's open in a start, and what they say of the checks stands. A start now
+runs `judge_with`, with the repair behind the spool's open and ahead of the sink's:
+`216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`, `219-health-reports-producer-failures.md`,
+`222-the-file-destination-s-hooked-form-what-it-records-and-where.md`,
+`304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`,
+`367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`,
+`370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`,
+`386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md` and
+`482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`.
