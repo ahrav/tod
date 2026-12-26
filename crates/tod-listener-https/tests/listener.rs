@@ -1697,6 +1697,7 @@ mod ls_1_one_bind_site {
                 sources(&src, &mut files);
             }
         }
+        files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
         (crates, files)
     }
 
@@ -1724,10 +1725,8 @@ mod ls_1_one_bind_site {
             "listen(",
         ];
         let found = relative(&crates, hits(&files, &needles));
-        let expected = vec![(
-            "tod-listener-https/src/server.rs".to_owned(),
-            "TcpListener::bind".to_owned(),
-        )];
+        let expected = ["tod-listener-https/src/server.rs", "tod/src/link/http.rs"]
+            .map(|file| (file.to_owned(), "TcpListener::bind".to_owned()));
         assert_eq!(found, expected);
         let wiring = std::fs::read_to_string(crates.join("tod/src/serve/wire.rs"))
             .expect("the wiring's source");
@@ -1747,10 +1746,26 @@ mod ls_1_one_bind_site {
         let text =
             std::fs::read_to_string(crates.join(&expected[0].0)).expect("the server's source");
         assert_eq!(text.matches("TcpListener::bind").count(), 1);
+        let link = std::fs::read_to_string(crates.join(&expected[1].0)).expect("the link's source");
+        assert_eq!(link.matches("TcpListener::bind").count(), 1);
+        let read = |file| std::fs::read_to_string(file).expect("a source file");
+        let texts: Vec<String> = files.iter().map(read).collect();
+        let lines = texts.iter().flat_map(|text| text.lines().map(str::trim));
+        let binds: Vec<&str> = lines
+            .filter(|line| line.contains("link_listener"))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                "pub fn link_listener() -> io::Result<(TcpListener, u16)> {",
+                "let (listener, port) = http::link_listener().map_err(|_| Unstarted::Listener)?;",
+            ],
+            "the link's one bind is its own function, called on one line of the word's run"
+        );
         let sockets = ["TcpListener", "UdpSocket", "UnixListener", "UnixDatagram"];
         let naming = relative(&crates, hits(&files, &sockets));
-        let server = (expected[0].0.clone(), sockets[0].to_owned());
-        assert_eq!(naming, [server], "the files that name a type that binds");
+        let binding = expected.map(|(file, _)| (file, sockets[0].to_owned()));
+        assert_eq!(naming, binding, "the files that name a type that binds");
         let named = |text: &str| -> Vec<String> {
             let code = text.lines().map(str::trim);
             let named = code.filter(|line| {

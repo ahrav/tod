@@ -870,11 +870,15 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 4] = [
+    const READS: [(&str, &str); 5] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_REGION\")"),
+        (
+            "src/main.rs",
+            "std::env::var_os(\"TOD_SESSION_TEST_NO_UNIT\")",
+        ),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -931,7 +935,7 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(
-            counts, [1; 4],
+            counts, [1; 5],
             "each read of the list stands once in its file"
         );
         let read = READS[0].1;
@@ -1009,7 +1013,7 @@ mod sv_02_args_refused_line {
             "src/main.rs",
         ];
         assert_eq!(files, expected.map(at), "{reads:?}");
-        assert_eq!(counts, [2, 0, 0, 0], "a second read in its file counts");
+        assert_eq!(counts, [2, 0, 0, 0, 0], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -10356,6 +10360,26 @@ mod the_status_judges_a_root_as_a_start_does {
         assert_eq!(start(&case), 0);
         assert_eq!(level(&data), OWN, "behind the start");
         assert_eq!(lines(&case).1, format!("store form_level={OWN} layout=4"));
+        case.finish();
+    }
+
+    #[test]
+    fn judge_raises_a_store_below_the_binary_s_form_level_and_leaves_a_torn_sink_its_bytes() {
+        let case = Case::new("status-judged-judge");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let sink = data.join(tod::serve::layout::SINK);
+        let torn = b"{\"complete\":1}\n{\"key\":\"torn";
+        fs::write(&sink, torn).expect("a torn sink");
+        lower(&data);
+        let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+        let fns = tod::serve::host::HostFns::system();
+        let lease = tod::stores::lock(&data).expect("the root's lease");
+        let judged = tod::serve::setup::judge(&data, user(&case), &clock, lease, fns);
+        assert_eq!(judged.map(drop), Ok(()), "the judged root");
+        assert_eq!(level(&data), OWN, "judge raises the level");
+        let found = fs::read(&sink).expect("the sink");
+        assert_eq!(found, torn, "judge cuts nothing");
         case.finish();
     }
 

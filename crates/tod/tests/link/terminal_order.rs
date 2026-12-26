@@ -1,0 +1,260 @@
+use super::*;
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+))]
+const WAIT4: u32 = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
+    260
+} else if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
+    0x4000_0000 + 61
+} else if cfg!(target_arch = "x86_64") {
+    61
+} else {
+    114
+};
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+))]
+#[test]
+fn a_status_error_after_either_kill_outcome_suppresses_the_reason_and_document() {
+    let observed = [false, true].map(|kill_refused| {
+        let case = Case::new("link-status-error");
+        let acts = [
+            Act::Result(DOCUMENT.into()),
+            Act::End("end_turn".into()),
+            Act::Wait,
+        ];
+        let mut link = session(&case, &acts);
+        refuse_kill(&mut link, WAIT4);
+        if kill_refused {
+            refuse_kill(&mut link, KILL.unwrap());
+        }
+        let linked = Linked::of(case, link);
+        let fifo = guarded("the program's start", &linked.fifo);
+        let frame = linked.frame();
+        closed(&linked.frames);
+        assert_eq!(linked.child.ended().status.code(), Some(0));
+        if kill_refused {
+            released(&linked.case);
+        }
+        Linked::gone(fifo);
+        assert_document(&linked.case);
+        linked.case.finish();
+        frame
+    });
+    assert_eq!(
+        observed,
+        [false, true].map(|_| LinkFrame::End(TurnEnd::Failed, Vec::new()))
+    );
+}
+
+#[test]
+fn closing_input_immediately_after_the_end_preserves_status_zero() {
+    let case = Case::new("link-close-after-end");
+    let mut launched = launched(&case, session(&case, &ended()));
+    let fifo = guarded("the program's start", &launched.fifo);
+    let frames = started(move || {
+        let end = read_link(&mut launched.output);
+        drop(launched.input);
+        (end, next(&mut launched.output))
+    });
+    assert_eq!(
+        guarded("the complete end and EOF", &frames),
+        (Ok(LinkFrame::End(TurnEnd::EndTurn, Vec::new())), Ok(None))
+    );
+    assert_eq!(launched.child.ended().status.code(), Some(0));
+    Linked::gone(fifo);
+    case.finish();
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+))]
+fn refuse_status_probe(link: &mut Command) {
+    #[repr(C)]
+    struct Step(u16, u8, u8, u32);
+    #[repr(C)]
+    struct Filter(u16, *const Step);
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const THIRD_ARGUMENT: u32 = 32;
+    const NO_HANG: u32 = 1;
+    let install = || {
+        let steps = [
+            Step(0x20, 0, 0, 0),
+            Step(0x15, 0, 3, WAIT4),
+            Step(0x20, 0, 0, THIRD_ARGUMENT),
+            Step(0x15, 0, 1, NO_HANG),
+            Step(0x06, 0, 0, 0x0005_0001),
+            Step(0x06, 0, 0, 0x7fff_0000),
+        ];
+        let filter = Filter(6, steps.as_ptr());
+        // SAFETY: `filter` and `steps` outlive both calls, and the closure allocates nothing between fork and exec.
+        let set = unsafe {
+            prctl(38, 1_usize, 0_usize, 0_usize, 0_usize) == 0
+                && prctl(22, 2_usize, &raw const filter) == 0
+        };
+        set.then_some(()).ok_or_else(io::Error::last_os_error)
+    };
+    // SAFETY: `install` uses stack storage and lock-free operations between fork and exec.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(link, install) };
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+))]
+#[test]
+fn a_refused_kill_behind_a_refused_status_probe_awaits_no_program_that_still_runs() {
+    let case = Case::new("link-probe-refused");
+    let acts = [
+        Act::Result(DOCUMENT.into()),
+        Act::End("end_turn".into()),
+        Act::Wait,
+    ];
+    let mut link = session(&case, &acts);
+    refuse_kill(&mut link, KILL.unwrap());
+    refuse_status_probe(&mut link);
+    let linked = Linked::of(case, link);
+    let fifo = guarded("the program's start", &linked.fifo);
+    released(&linked.case);
+    Linked::gone(fifo);
+    assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    closed(&linked.frames);
+    assert_eq!(linked.child.ended().status.code(), Some(0));
+    assert_document(&linked.case);
+    linked.case.finish();
+}
+
+const OPEN_FILES: i32 = if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
+    5
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    6
+} else {
+    7
+};
+
+#[test]
+fn a_refused_wait_for_the_write_end_ends_the_link_failed_with_its_end_frame_cut() {
+    unsafe extern "C" {
+        fn prlimit(process: i32, resource: i32, new: *const [u64; 2], old: *mut [u64; 2]) -> i32;
+    }
+    let acts = [Act::Ask(1), Act::Wait, Act::End("end_turn".to_owned())];
+    let linked = Linked::new("link-poll-refused", &acts);
+    let fifo = guarded("the program's start", &linked.fifo);
+    assert_eq!(linked.frame(), LinkFrame::Call(b"b".to_vec()));
+    let link = i32::try_from(linked.child.id()).expect("a process id");
+    // SAFETY: `prlimit` reads the two zeros behind `new` and takes a null `old`.
+    let set = unsafe { prlimit(link, OPEN_FILES, &[0, 0], std::ptr::null_mut()) };
+    assert_eq!(set, 0, "{}", io::Error::last_os_error());
+    released(&linked.case);
+    let end = guarded("the output's end", &linked.frames);
+    assert_eq!(end, Err(FrameFault::Cut), "a whole end frame");
+    Linked::gone(fifo);
+    assert_eq!(linked.child.ended().status.code(), Some(1));
+    linked.case.finish();
+}
+
+fn awaiting(name: &str, document: &str) -> (Case, Child, PipeWriter, PipeReader, File, usize) {
+    let case = Case::new(name);
+    let length = if RESULT_FLAGS_KNOWN {
+        document.len()
+    } else {
+        0
+    };
+    let mut acts = vec![Act::Wait, Act::End("end_turn".to_owned())];
+    if length > 0 {
+        acts.insert(1, Act::Result(document.to_owned()));
+    }
+    let Launched {
+        child,
+        input,
+        mut output,
+        fifo,
+    } = launched(&case, session(&case, &acts));
+    let fifo = guarded("the program's start", &fifo);
+    // On Linux, `poll` reports a pipe of one buffer writable only while the pipe holds no byte.
+    one_page(&output);
+    released(&case);
+    let taken = if length > 0 { 7 } else { 1 };
+    let first = started(move || output.read_exact(&mut [0; 7][..taken]).map(|()| output));
+    let output = guarded("the frame's first bytes", &first).expect("the output reads");
+    (case, child, input, output, fifo, 5 + length - taken)
+}
+
+#[test]
+fn the_inputs_end_finds_an_end_frame_that_awaits_its_write_end_short_of_its_last_byte() {
+    for document in ["", DOCUMENT] {
+        let (case, child, input, output, fifo, left) = awaiting("link-await-input", document);
+        drop(input);
+        Linked::gone(fifo);
+        assert_eq!(child.ended().status.code(), Some(1));
+        assert_eq!(rest(output), left, "the end frame less its last byte");
+        case.finish();
+    }
+}
+
+#[test]
+fn an_output_closed_ahead_of_the_last_byte_ends_the_link_with_the_failed_status() {
+    let (case, child, _input, output, fifo, _) = awaiting("link-await-closed", DOCUMENT);
+    drop(output);
+    Linked::gone(fifo);
+    assert_eq!(child.ended().status.code(), Some(1));
+    case.finish();
+}
+
+#[test]
+fn a_reader_that_takes_the_rest_of_an_awaited_end_frame_reads_its_last_byte_and_status_zero() {
+    let (case, child, _input, output, fifo, left) = awaiting("link-await-read", DOCUMENT);
+    assert_eq!(rest(output), left + 1, "the end frame with its last byte");
+    Linked::gone(fifo);
+    assert_eq!(child.ended().status.code(), Some(0));
+    case.finish();
+}
+
+#[test]
+fn an_output_that_is_a_regular_file_takes_the_whole_end_frame_and_status_zero() {
+    let case = Case::new("link-file-output");
+    let acts = [
+        Act::Result(DOCUMENT.to_owned()),
+        Act::End("end_turn".to_owned()),
+    ];
+    let mut link = session(&case, &acts);
+    let frames = case.root().join("frames");
+    let output = File::create(&frames).expect("the output's file");
+    let (given, _input) = io::pipe().expect("a pipe");
+    link.env(VARIABLE, "1").stdin(given).stdout(output);
+    let child = Child::grouped(link, "link");
+    let fifo = fifo(&case);
+    let fifo = started(move || File::open(fifo).expect("the FIFO opens"));
+    Linked::gone(guarded("the program's start", &fifo));
+    assert_eq!(child.ended().status.code(), Some(0));
+    let written = fs::read(frames).expect("the output's file");
+    let mut bytes = &*written;
+    let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
+    assert_eq!(read_link(&mut bytes), Ok(end));
+    assert_eq!(bytes, b"", "no byte behind the end frame");
+    case.finish();
+}
