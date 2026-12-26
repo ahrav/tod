@@ -49,7 +49,8 @@ pub enum Error {
     /// `drop_logs` returns `Held` with the main file when `sole` returns an error for the main file or its log,
     /// or when `leased` returns `Ok(false)` or `Err(_)` for either file.
     Held(PathBuf),
-    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on its log.
+    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on the main file or
+    /// its log.
     Log(PathBuf, ErrorKind),
 }
 
@@ -212,6 +213,8 @@ pub fn main_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(mains)
 }
 
+/// `drop_logs` requests cache eviction for each held store's main file, then its log; the kernel decides whether
+/// to evict the pages.
 pub fn drop_logs(
     mains: &[PathBuf],
     sole: fn(&Path) -> io::Result<Option<File>>,
@@ -234,8 +237,10 @@ pub fn drop_logs(
         };
         held.push((main, main_lease, log_lease));
     }
-    for (main, _, log_lease) in &held {
-        advise(log_lease).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
+    for (main, main_lease, log_lease) in &held {
+        advise(main_lease)
+            .and_then(|_| advise(log_lease))
+            .map_err(|error| Error::Log((*main).clone(), error.kind()))?;
     }
     for (main, main_lease, log_lease) in &held {
         if !(leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false)) {
@@ -1496,6 +1501,11 @@ mod tests {
         CALLS.lock().expect("the list of calls").push(call);
     }
 
+    fn told(found: std::io::Result<fs::Metadata>) -> String {
+        let found = found.expect("the file's metadata");
+        format!("file {} {}", found.dev(), found.ino())
+    }
+
     #[test]
     fn a_log_of_one_byte_is_leased_and_a_store_whose_log_is_absent_or_empty_opens_no_file() {
         let case = scratch("short-logs");
@@ -1517,8 +1527,9 @@ mod tests {
         let answer = super::drop_logs(
             &[absent.clone(), empty.clone(), short.clone()],
             sole,
-            |_| {
+            |file| {
                 called("advise".to_owned());
+                called(told(file.metadata()));
                 Ok(true)
             },
             leased,
@@ -1528,6 +1539,9 @@ mod tests {
             format!("sole {}", short.display()),
             format!("sole {}", log(&short).display()),
             "advise".to_owned(),
+            told(fs::metadata(&short)),
+            "advise".to_owned(),
+            told(fs::metadata(log(&short))),
             "leased".to_owned(),
             "leased".to_owned(),
         ];
@@ -1547,6 +1561,37 @@ mod tests {
         assert_eq!(calls, expected[..3], "no read back behind a failed advice");
         let files = [log(&empty), log(&short), absent, empty, short];
         case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[test]
+    fn a_failed_advice_of_the_log_alone_answers_log_with_the_main_file_and_reads_no_lease_back() {
+        let case = scratch("failed-log-advice");
+        let [main, log] = ["a.db", "a.db-wal"].map(|name| case.path().join(name));
+        fs::write(&main, "").expect("a main file");
+        fs::write(&log, "x").expect("a log of one byte");
+        let [main_file, log_file] = [&main, &log].map(|file| told(fs::metadata(file)));
+        let files = || TOLD.lock().expect("the log and the advised files");
+        files().push(log_file.clone());
+        let answer = super::drop_logs(
+            std::slice::from_ref(&main),
+            |path| File::open(path).map(Some),
+            |file| {
+                let mut files = TOLD.lock().expect("the log and the advised files");
+                files.push(told(file.metadata()));
+                match files.last() == files.first() {
+                    true => Err(ErrorKind::TimedOut.into()),
+                    false => Ok(true),
+                }
+            },
+            |_| panic!("a lease is read back behind the log's failed advice"),
+        );
+        assert_eq!(answer, Err(Error::Log(main.clone(), ErrorKind::TimedOut)));
+        let advised = files().split_off(1);
+        assert_eq!(advised, [main_file, log_file], "the main file first");
+        case.remove(&[log, main], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
