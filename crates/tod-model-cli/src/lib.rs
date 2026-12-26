@@ -139,8 +139,10 @@ impl ModelCli {
         if !regions.all(|region| child::fits_region(region)) {
             return Err(unsent("a given region is outside its form"));
         }
-        let input = len.saturating_add(self.values.framing);
-        let units = input.saturating_add(u64::from(max_output));
+        let units = len
+            .checked_add(self.values.framing)
+            .and_then(|input| input.checked_add(u64::from(max_output)))
+            .ok_or_else(|| unsent("the call is above a region's whole budget"))?;
         self.budget.admit(&self.values, units)
     }
 

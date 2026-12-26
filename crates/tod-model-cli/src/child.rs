@@ -57,7 +57,7 @@ pub(crate) fn fits_region(text: &str) -> bool {
 }
 
 pub(crate) fn fits_model(text: &str) -> bool {
-    !text.is_empty() && !text.starts_with('-') && !text.contains("://")
+    !text.is_empty() && !text.starts_with('-') && !text.contains('\0') && !text.contains("://")
 }
 
 /// `ChildClient` requires the host to keep the default `SIGCHLD` action so `try_wait` can read the child's exit status.
@@ -67,8 +67,6 @@ pub struct ChildClient {
     pub path: PathBuf,
     /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
     pub home: PathBuf,
-    /// `ChildClient::attempt` ends an unfinished attempt with `Ending::Killed` once `clock` reads at least `deadline_ms`
-    /// milliseconds past its reading before the child's start.
     pub deadline_ms: u64,
     pub clock: Arc<dyn Clock>,
 }
@@ -117,6 +115,7 @@ impl ChildClient {
         let written = thread::Builder::new().spawn(write).ok()?;
         let output = hold(child.stdout.take()?, OUTPUT_HELD)?;
         let error = hold(child.stderr.take()?, ERROR_HELD)?;
+        let deadline = begun.as_millis().saturating_add(self.deadline_ms);
         loop {
             if let Some(status) = child.try_wait().ok()?
                 && written.is_finished()
@@ -135,7 +134,7 @@ impl ChildClient {
                 });
             }
             let now = self.clock.now().as_millis();
-            if now.saturating_sub(begun.as_millis()) >= self.deadline_ms {
+            if now >= deadline {
                 return None;
             }
             thread::sleep(POLL);
@@ -169,5 +168,21 @@ impl Client for ChildClient {
         };
         let ended = self.wait(&mut started.0, begun, body);
         ended.unwrap_or_else(|| bare(Ending::Killed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_error_reader_returns_only_the_bounded_prefix() {
+        let bytes = vec![b'e'; 1 << 20];
+        let held = hold(io::Cursor::new(bytes), ERROR_HELD)
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.len(), 16_385);
     }
 }

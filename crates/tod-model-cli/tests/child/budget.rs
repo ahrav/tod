@@ -281,6 +281,17 @@ fn units_and_room_do_not_wrap_at_the_greatest_count() {
     assert_eq!(forwarded(&adapter, 1), Ok(()));
     assert_eq!(refused(called(&adapter, 2)), full());
     assert_eq!(client.sent().len(), 1);
+    let adapter = over(u64::MAX, u64::MAX);
+    for (send, draw) in [forwarded, called].into_iter().zip(1..) {
+        assert_eq!(
+            refused(send(&adapter, draw)),
+            (ModelFault::Invalid, above.clone())
+        );
+    }
+    assert_eq!(client.sent().len(), 1);
+    let adapter = over(u64::MAX - LEN as u64 - u64::from(LIMIT), u64::MAX);
+    assert_eq!(called(&adapter, 1), Ok(()));
+    assert_eq!(client.sent().len(), 2);
 }
 
 #[test]

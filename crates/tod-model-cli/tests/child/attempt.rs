@@ -127,6 +127,7 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
         (5, "global.model-1://0"),
         (11, "--version"),
         (13, "-model-1"),
+        (15, "m\0x"),
     ] {
         let outcomes = both(&adapter, draw, model);
         assert_eq!(outcomes, [reference.clone(), reference.clone()], "{model}");
@@ -216,6 +217,27 @@ fn a_child_that_never_ends_is_killed_and_reaped_at_the_deadline() {
     assert_eq!(fault(client), ModelFault::Unknown);
     assert_eq!(clock.passed(), DEADLINE);
     assert!(home.child_is_gone());
+}
+
+#[test]
+fn a_deadline_beyond_the_clock_range_ends_at_its_last_reading() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Last(AtomicUsize);
+    impl Clock for Last {
+        fn now(&self) -> Timestamp {
+            let read = self.0.fetch_add(1, Ordering::Relaxed);
+            assert!(read <= 1, "attempt continued beyond the last reading");
+            Timestamp::from_millis(if read == 0 { u64::MAX - 1 } else { u64::MAX })
+        }
+    }
+    let home = Home::new("last-reading");
+    let _hold = home.hold();
+    let (client, _) = home.client("read -r line < hold", 2);
+    let client = ChildClient {
+        clock: Arc::new(Last(AtomicUsize::new(0))),
+        ..client
+    };
+    assert_eq!(fault(client), ModelFault::Unknown);
 }
 
 struct Broken(Arc<Stepped>);
