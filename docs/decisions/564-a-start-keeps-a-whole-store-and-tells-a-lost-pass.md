@@ -58,7 +58,8 @@ name with the flags of the reads, `tod_store_sqlite::READ_FLAGS`, which on Linux
 path and wait at no pipe. It writes only where the opened file has the device and the inode of the entry that it looked at,
 and it reads kind, link count and length again from the opened file, by the same rule. So a link, a pipe or another file
 that takes the name behind the look ends the step with `Error::Uncut`. The second read is a snapshot too: a link made
-behind it goes unseen. A failed cut ends the step with `Error::Uncut`, which holds the main file.
+behind it goes unseen. On a Linux architecture for which the constant holds no flags the step cuts nothing and ends with
+`Error::Uncut`. A failed cut ends the step with `Error::Uncut`, which holds the main file.
 
 **The read.** `read_held` takes the open descriptors of a main file and its log with the main file's path. It opens
 neither file again, finds the index by name, and answers as `read_pair` does. Both hand their descriptors to one private
@@ -217,7 +218,8 @@ over copies of a store's files.
 - **An earlier build.** A build with the step of entry 386 and the four reads that starts ahead of this one comes up over
   the cached pair of states 2 and 3. The same holds behind a refusal of this step ahead of a store's two advices, since
   the cached pair then stands. Behind a refusal by `tail` or for a log that moved the pages are dropped, so with the files
-  unchanged that build meets the same bytes and refuses by `tail` or by `index`. A build from before entry 482 has no such
+  unchanged that build meets the same bytes and refuses by `tail` or by `index`. A page that the advice left in the cache
+  can leave later, and that build then meets other bytes. A build from before entry 482 has no such
   read. So behind a refusal by `tail` or for a log that moved, no word and no start of a build older than the one that
   refused runs on that root. `docs/runbook/a-start-refused-by-the-word-rows.md` holds the rule.
 

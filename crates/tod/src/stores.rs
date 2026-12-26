@@ -363,6 +363,9 @@ fn cut_named(index: &Path, named: &Metadata) -> io::Result<()> {
     if left(named) {
         return Ok(());
     }
+    if cfg!(target_os = "linux") && READ_FLAGS == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
     let mut options = File::options();
     let options = options.write(true).custom_flags(READ_FLAGS);
     let file = options.open(index)?;
