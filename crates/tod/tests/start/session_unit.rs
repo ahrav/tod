@@ -252,3 +252,89 @@ fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_
         });
     }
 }
+
+#[test]
+fn a_wrapper_word_that_holds_the_test_variables_name_is_refused_in_each_place_and_form() {
+    let session = format!("/srv/tod/agent/sessions/{NAME}");
+    let places = ["peer", &session, "/srv/tod/agent/work/0123"];
+    let behind = ["--hide", "/srv/tod/data", "--cover", "/srv/tod/agent"];
+    let program = ["A=1", "--", "/opt/program"];
+    let line = |wrap: [&str; 3]| {
+        let wrap = wrap.map(|word| ["--wrap", word]).concat();
+        cli::line(words(&[&places[..], &wrap, &behind, &program].concat()))
+    };
+    let control = line(["/usr/bin/env", "A=1", "/usr/bin/unshare"]);
+    assert!(matches!(control, Ok(Line::PeerWithUnit(..))), "{control:?}");
+    for word in [
+        "TOD_SESSION_TEST_NO_UNIT=1",
+        "TOD_SESSION_TEST_NO_UNIT=",
+        "TOD_SESSION_TEST_NO_UNIT",
+        "/x/TOD_SESSION_TEST_NO_UNIT=1",
+        "--setenv=TOD_SESSION_TEST_NO_UNIT=1",
+        "A=1 TOD_SESSION_TEST_NO_UNIT=1",
+    ] {
+        for wrap in [
+            [word, "/usr/bin/env", "--pid"],
+            ["/usr/bin/env", word, "--pid"],
+            ["/usr/bin/env", "--pid", word],
+        ] {
+            assert_eq!(line(wrap), Err(cli::PEER_USAGE), "{wrap:?}");
+        }
+    }
+}
+
+#[test]
+fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
+    let scripted = Scripted::new("unit-payload");
+    let root = scripted.scratch.path().to_str().expect("a UTF-8 path");
+    let session = format!("{root}/agent/sessions/{NAME}");
+    let place = format!("{root}/agent/work/0123");
+    let (hide, cover) = (format!("{root}/data"), format!("{root}/agent"));
+    let line = [
+        "peer",
+        &session,
+        &place,
+        "--wrap",
+        "/usr/bin/unshare",
+        "--hide",
+        &hide,
+        "--cover",
+        &cover,
+        "A=1",
+        "--",
+        "/opt/program",
+        "word",
+    ];
+    let spelled = || {
+        let line = cli::line(words(&line));
+        let Ok(Line::PeerWithUnit(words, unit)) = line else {
+            panic!("the words of a peer with a unit's settings: {line:?}");
+        };
+        let hosting = SessionUnit::new(kill::image(), words, unit);
+        scripted.start(hosting).expect("the client runs");
+        scripted.wrote("words").expect("the client's words")
+    };
+    fs::create_dir_all(&session).expect("the session directory");
+    let bare = spelled();
+    let marker = "a-byte-of-the-session";
+    for file in ["prompt.md", "bundle.json", "result.json"] {
+        let written = fs::write(Path::new(&session).join(file), marker);
+        written.expect("a file of the session");
+    }
+    let found = spelled();
+    assert!(!found.contains(marker), "{found}");
+    assert_eq!(found, bare, "the words behind the session's files");
+    scripted.finish();
+}
+
+#[test]
+fn the_units_wait_collects_its_client_and_its_exit_status_decides_nothing() {
+    for script in ["exit 0", "exit 1", "kill -9 $$"] {
+        let client = Command::new("/bin/sh").args(["-c", script]).spawn();
+        let client = client.expect("a shell starts");
+        let identity = crate::peer::identity::Identity::of(client.id());
+        let waited = guarded("the wait for the client", move || SessionUnit::end(client));
+        assert!(identity.gone(), "{script}: the client is collected");
+        assert!(waited.is_ok(), "{script}: {waited:?}");
+    }
+}
