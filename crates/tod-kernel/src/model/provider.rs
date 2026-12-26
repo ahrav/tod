@@ -1,7 +1,10 @@
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
 use tod_core::ports::record_store::Transaction;
 use tod_core::records::{ContentHash, CorrelationId, Cost, EvidenceRef, RunId, Task};
-use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError, TraceLabel, run_entry_id};
+use tod_core::trace::{
+    MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel, run_entry_id,
+};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, ProviderPolicy};
 
 use super::{ENDS, MAX_ANSWER_LEN, NOTHING, Turn, malformed};
@@ -16,6 +19,22 @@ const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 /// The `ModelFault` is `Some` where the call's `ModelError` became the `ModelOutcome`, and `None` for every other
 /// outcome.
 type Classed = (ModelOutcome, Option<ModelFault>);
+
+/// Each position of the run below `next` holds a `TraceLabel::Request` entry. `parts` lists the part hashes of the
+/// run's last body that `request_blob` accepted.
+pub(crate) struct Kept {
+    next: u64,
+    parts: Vec<ContentHash>,
+}
+
+impl Kept {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: 0,
+            parts: Vec::new(),
+        }
+    }
+}
 
 impl Kernel {
     /// `provider_call` forwards `body` at most once per call, after reserving the quoted cost and successfully
@@ -38,12 +57,11 @@ impl Kernel {
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let (outcome, _) =
-            self.charged_provider_call(lease, run, policy, body, Some(limit), &mut 0);
+            self.charged_provider_call(lease, run, policy, body, Some(limit), &mut Kept::new());
         outcome.map(|(outcome, _)| outcome)
     }
 
-    /// The caller guarantees that each position of `run` below `next` holds a `TraceLabel::Request` entry.
-    /// `charged_provider_call` preserves this invariant whenever it advances `next`.
+    /// `kept` belongs to `run` alone: the first call of a run passes `Kept::new()`.
     pub(crate) fn charged_provider_call(
         &self,
         lease: &Lease,
@@ -51,10 +69,10 @@ impl Kernel {
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-        next: &mut u64,
+        kept: &mut Kept,
     ) -> (Result<Classed, KernelError>, Cost) {
         let mut charged = NOTHING;
-        let told = (&mut charged, next);
+        let told = (&mut charged, kept);
         let outcome = self.provider_turn(lease, run, policy, body, limit, told);
         (outcome, charged)
     }
@@ -66,11 +84,11 @@ impl Kernel {
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-        (charged, next): (&mut Cost, &mut u64),
+        (charged, kept): (&mut Cost, &mut Kept),
     ) -> Result<Classed, KernelError> {
         let (task, mut admission, _) = self.begun(lease, run)?;
-        let position = self.request_position(&task, run, *next)?;
-        *next = position;
+        let position = self.request_position(&task, run, kept.next)?;
+        kept.next = position;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
         if limit.is_none_or(|limit| hold > limit) {
@@ -95,8 +113,9 @@ impl Kernel {
             scope,
             hold,
         };
-        let sent = turn.record_body(&mut admission, body).map(|()| {
-            *next = position.saturating_add(1);
+        let recorded = turn.record_body(&mut admission, body, &mut kept.parts);
+        let sent = recorded.map(|()| {
+            kept.next = position.saturating_add(1);
             let request = ProviderRequest {
                 body,
                 model: &policy.model,
@@ -134,26 +153,54 @@ impl Kernel {
 }
 
 impl Turn<'_> {
-    fn record_body(&self, admission: &mut Transaction, body: &[u8]) -> Result<(), KernelError> {
-        let kernel = self.kernel;
+    /// A matching hash in `kept` skips the batch write for that index; `request_blob` still checks every part.
+    fn record_body(
+        &self,
+        admission: &mut Transaction,
+        body: &[u8],
+        kept: &mut Vec<ContentHash>,
+    ) -> Result<(), KernelError> {
+        let (kernel, home) = (self.kernel, self.task.compartment);
         manifest_fits(body.len()).map_err(malformed)?;
-        let mut parts = Vec::with_capacity(body.len().div_ceil(PART_LEN));
-        for part in body.chunks(PART_LEN) {
-            self.put(part)?;
-            parts.push(EvidenceRef::Blob(ContentHash::of(part)));
-        }
+        let parts: Vec<&[u8]> = body.chunks(PART_LEN).collect();
+        let hashes: Vec<_> = parts.iter().map(|part| ContentHash::of(part)).collect();
+        let listed = |index: usize| kept.get(index) == Some(&hashes[index]);
+        let fresh = (0..parts.len()).filter(|&index| !listed(index));
+        let fresh: Vec<&[u8]> = fresh.map(|index| parts[index]).collect();
+        let blobs = &kernel.ports.blob_store;
+        let put = blobs.put_batch(home, &fresh);
+        put.map_err(|error| kind_only(error.into()))?;
+        let read = kernel.part_lens(home);
+        let mended = |index: usize, part: &EvidenceRef, bound: u64| match read(index, part, bound) {
+            Err(error) if listed(index) && is_unstored(&error) => {
+                blobs.put(home, parts[index])?;
+                read(index, part, bound)
+            }
+            answer => answer,
+        };
         let hash = ContentHash::of(body);
+        let refs = hashes.iter().copied().map(EvidenceRef::Blob).collect();
         let manifest =
-            Manifest::new(parts, Vec::new(), body.len() as u64, hash).map_err(malformed)?;
+            Manifest::new(refs, Vec::new(), body.len() as u64, hash).map_err(malformed)?;
         let context = self.context(NOTHING);
         let (stored, expected) = kernel
-            .request_blob(&context, &manifest)
+            .request_blob(&context, &manifest, mended)
             .map_err(kind_only)?;
+        *kept = hashes;
         if stored != expected {
             return Err(KernelError::Contended);
         }
         let absent = ENDS.map(|label| self.id(label));
         self.admit(admission, TraceLabel::Request, &context, expected, &absent)
+    }
+}
+
+/// A `Refused` read triggers the same repair attempt for a listed part as `MissingPart` or `PartMismatch`.
+fn is_unstored(error: &TraceError) -> bool {
+    match error {
+        TraceError::MissingPart(_) | TraceError::PartMismatch(_) => true,
+        TraceError::Port(error) => error.kind() == PortErrorKind::Refused,
+        _ => false,
     }
 }
 

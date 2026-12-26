@@ -28,22 +28,71 @@ impl ScriptedPeer for Asks {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlobCall {
+    Put(ContentHash),
+    Batch(Vec<ContentHash>),
+    Get(ContentHash),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Harm {
+    Lost,
+    Damaged,
+    Swapped,
+    Unread,
+}
+
 struct Blobs {
     inner: Arc<dyn BlobStore>,
+    calls: Mutex<Vec<BlobCall>>,
     refused: Mutex<Option<ContentHash>>,
+    harmed: Mutex<Option<(ContentHash, Harm)>>,
+}
+
+impl Blobs {
+    fn judge(&self, hash: ContentHash) -> Result<(), PortError> {
+        match locked(&self.refused).take_if(|chosen| *chosen == hash) {
+            Some(_) => Err(PortError::new(PortErrorKind::Refused, "an armed refusal")),
+            None => {
+                locked(&self.harmed).take_if(|(chosen, _)| *chosen == hash);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl BlobStore for Blobs {
     fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         let hash = ContentHash::of(bytes);
-        match locked(&self.refused).take_if(|chosen| *chosen == hash) {
-            Some(_) => Err(PortError::new(PortErrorKind::Refused, "an armed refusal")),
-            None => self.inner.put(home, bytes),
-        }
+        locked(&self.calls).push(BlobCall::Put(hash));
+        self.judge(hash)?;
+        self.inner.put(home, bytes)
+    }
+
+    fn put_batch(
+        &self,
+        home: CompartmentId,
+        payloads: &[&[u8]],
+    ) -> Result<Vec<ContentHash>, PortError> {
+        let hashes = payloads.iter().map(|bytes| ContentHash::of(bytes));
+        let hashes: Vec<_> = hashes.collect();
+        locked(&self.calls).push(BlobCall::Batch(hashes.clone()));
+        hashes.into_iter().try_for_each(|hash| self.judge(hash))?;
+        self.inner.put_batch(home, payloads)
     }
 
     fn get(&self, home: CompartmentId, hash: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-        self.inner.get(home, hash)
+        locked(&self.calls).push(BlobCall::Get(*hash));
+        let harm = locked(&self.harmed).filter(|(chosen, _)| chosen == hash);
+        let failed = |kind| Err(PortError::new(kind, "an armed read"));
+        match harm.map(|(_, harm)| harm) {
+            None => self.inner.get(home, hash),
+            Some(Harm::Lost) => Ok(None),
+            Some(Harm::Damaged) => failed(PortErrorKind::Refused),
+            Some(Harm::Swapped) => Ok(Some(b"other bytes".to_vec())),
+            Some(Harm::Unread) => failed(PortErrorKind::Unavailable),
+        }
     }
 }
 
@@ -85,7 +134,9 @@ impl Relay {
         let mut ports = host.ports();
         let blobs = Arc::new(Blobs {
             inner: ports.blob_store.clone(),
-            refused: Mutex::new(None),
+            calls: Mutex::default(),
+            refused: Mutex::default(),
+            harmed: Mutex::default(),
         });
         ports.record_store = store.clone();
         ports.blob_store = blobs.clone();
@@ -136,6 +187,13 @@ impl Relay {
         let (read, reply) = self.relayed();
         assert!(matches!(reply, RunReply::Model(_)), "{reply:?}");
         assert_eq!(read, reads, "the rows that the answered call reads by key");
+    }
+
+    #[track_caller]
+    fn blob_calls(&mut self) -> Vec<BlobCall> {
+        let from = locked(&self.blobs.calls).len();
+        self.answered(READS);
+        locked(&self.blobs.calls)[from..].to_vec()
     }
 
     fn run(&self) -> RunId {
@@ -267,4 +325,106 @@ fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
     assert_eq!(sent, 1, "the request whose commit lost its reply is unsent");
     relay.answered(READS + 1);
     relay.holds(&[0, 1, 2].map(body));
+}
+
+fn long_body() -> (Vec<u8>, Vec<ContentHash>) {
+    let body: Vec<u8> = (0..=250).cycle().take(20_000).collect();
+    let parts = body.chunks(8_192).map(ContentHash::of).collect();
+    (body, parts)
+}
+
+fn read_back(parts: &[ContentHash]) -> impl Iterator<Item = BlobCall> {
+    parts.iter().copied().map(BlobCall::Get)
+}
+
+#[track_caller]
+fn puts_two_more(calls: &[BlobCall]) {
+    let rest = "the manifest and the answer are each a put of their own";
+    let two = matches!(calls, [BlobCall::Put(_), BlobCall::Put(_)]);
+    assert!(two, "{rest}: {calls:?}");
+}
+
+#[test]
+fn a_body_puts_as_one_batch_the_parts_that_the_run_s_last_body_lacks() {
+    let (first, parts) = long_body();
+    let second = [&first[..16_384], b"another tail"].concat();
+    let shorter = second[8_192..].to_vec();
+    let tail = ContentHash::of(b"another tail");
+    let bodies = [&first, &second, &second, &shorter].map(Clone::clone);
+    let listed = [
+        (parts.clone(), parts.clone()),
+        (vec![tail], vec![parts[0], parts[1], tail]),
+        (vec![], vec![parts[0], parts[1], tail]),
+        (vec![parts[1], tail], vec![parts[1], tail]),
+    ];
+    let mut relay = Relay::started(bodies.clone().map(RunRequest::ProviderCall).to_vec());
+    for (put, read) in listed {
+        let calls = relay.blob_calls();
+        let mut want = vec![BlobCall::Batch(put)];
+        want.extend(read_back(&read));
+        assert_eq!(calls[..want.len()], want);
+        puts_two_more(&calls[want.len()..]);
+    }
+    relay.holds(&bodies);
+}
+
+#[test]
+fn a_shared_part_that_the_store_lost_or_damaged_is_put_again() {
+    for harm in [Harm::Lost, Harm::Damaged, Harm::Swapped] {
+        let (body, parts) = long_body();
+        let request = RunRequest::ProviderCall(body.clone());
+        let mut relay = Relay::started(vec![request.clone(), request]);
+        relay.answered(READS);
+        *locked(&relay.blobs.harmed) = Some((parts[1], harm));
+        let calls = relay.blob_calls();
+        let mut want = vec![BlobCall::Batch(vec![])];
+        want.extend(read_back(&parts[..2]));
+        want.push(BlobCall::Put(parts[1]));
+        want.extend(read_back(&parts[1..]));
+        assert_eq!(calls[..want.len()], want, "{harm:?}");
+        puts_two_more(&calls[want.len()..]);
+        relay.holds(&[body.clone(), body]);
+    }
+}
+
+#[test]
+fn a_shared_part_whose_read_fails_refuses_the_call_ahead_of_its_send() {
+    let (body, parts) = long_body();
+    let request = RunRequest::ProviderCall(body.clone());
+    let mut relay = Relay::started(vec![request.clone(), request.clone(), request]);
+    relay.answered(READS);
+    *locked(&relay.blobs.harmed) = Some((parts[1], Harm::Unread));
+    let from = locked(&relay.blobs.calls).len();
+    let refused = RunReply::Refused(RunRefusal::Invalid);
+    assert_eq!(relay.relayed().1, refused);
+    let calls = locked(&relay.blobs.calls)[from..].to_vec();
+    let mut want = vec![BlobCall::Batch(vec![])];
+    want.extend(read_back(&parts[..2]));
+    assert_eq!(calls, want);
+    assert_eq!(relay.rig.ports.model_access().forwards().len(), 1);
+    *locked(&relay.blobs.harmed) = None;
+    relay.answered(READS);
+    relay.holds(&[body.clone(), body]);
+}
+
+#[test]
+fn a_refused_batch_of_parts_sends_nothing_and_leaves_no_hold() {
+    let (body, parts) = long_body();
+    let request = RunRequest::ProviderCall(body.clone());
+    let mut relay = Relay::started(vec![request.clone(), request]);
+    *locked(&relay.blobs.refused) = Some(parts[1]);
+    let from = locked(&relay.blobs.calls).len();
+    let answer = RunReply::Refused(RunRefusal::Invalid);
+    assert_eq!(relay.relayed().1, answer);
+    let calls = locked(&relay.blobs.calls)[from..].to_vec();
+    assert_eq!(calls, [BlobCall::Batch(parts)]);
+    assert!(relay.rig.ports.model_access().forwards().is_empty());
+    let spend = relay.rig.row(&Key::Spend(relay.rig.scope)).into_record();
+    let Record::Spend(spend) = spend else {
+        panic!("a spend row")
+    };
+    assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
+    relay.holds(&[]);
+    relay.answered(READS);
+    relay.holds(&[body]);
 }

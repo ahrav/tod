@@ -44,7 +44,8 @@ impl Kernel {
         context: &TraceContext,
         manifest: &Manifest,
     ) -> Result<TraceId, KernelError> {
-        let payload = TracePayload::Bytes(self.checked_manifest(context, manifest)?);
+        let read = self.part_lens(context.compartment);
+        let payload = TracePayload::Bytes(checked_manifest(manifest, read)?);
         Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
     }
 
@@ -52,28 +53,21 @@ impl Kernel {
         &self,
         context: &TraceContext,
         manifest: &Manifest,
+        read: impl FnMut(usize, &EvidenceRef, u64) -> Result<u64, TraceError>,
     ) -> Result<(ContentHash, ContentHash), TraceError> {
-        let bytes = self.checked_manifest(context, manifest)?;
+        let bytes = checked_manifest(manifest, read)?;
         let stored = self.ports.blob_store.put(context.compartment, &bytes)?;
         Ok((stored, ContentHash::of(&bytes)))
     }
 
-    /// The manifest's bytes, after every part reads in the context's compartment and the parts' summed length
-    /// equals `total_len`.
-    fn checked_manifest(
+    pub(crate) fn part_lens(
         &self,
-        context: &TraceContext,
-        manifest: &Manifest,
-    ) -> Result<Vec<u8>, TraceError> {
-        let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
-        let mut actual: u128 = 0;
-        for (index, part) in manifest.parts().iter().enumerate() {
-            let bound = left(manifest, actual);
-            let (_, len) = self.read_part(context.compartment, index, part, bound)?;
-            actual += u128::from(len);
+        compartment: CompartmentId,
+    ) -> impl Fn(usize, &EvidenceRef, u64) -> Result<u64, TraceError> {
+        move |index, part, bound| {
+            let read = self.read_part(compartment, index, part, bound);
+            read.map(|(_, len)| len)
         }
-        manifest.check_len(actual)?;
-        Ok(bytes)
     }
 
     /// Rebuilds a request's prompt from the stores of the entry's own compartment and returns it only when every
@@ -320,6 +314,21 @@ impl Kernel {
             .clone_from(&context.instruction_version);
         Ok(transaction.put(Record::TraceEntry(entry), Expect::Absent))
     }
+}
+
+/// `checked_manifest` returns the encoded manifest when the lengths `read` reports for all parts sum to
+/// `total_len`.
+fn checked_manifest(
+    manifest: &Manifest,
+    mut read: impl FnMut(usize, &EvidenceRef, u64) -> Result<u64, TraceError>,
+) -> Result<Vec<u8>, TraceError> {
+    let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
+    let mut actual: u128 = 0;
+    for (index, part) in manifest.parts().iter().enumerate() {
+        actual += u128::from(read(index, part, left(manifest, actual))?);
+    }
+    manifest.check_len(actual)?;
+    Ok(bytes)
 }
 
 fn left(manifest: &Manifest, sum: u128) -> u64 {
