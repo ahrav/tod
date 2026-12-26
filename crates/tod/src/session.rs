@@ -143,7 +143,7 @@ mod tests {
         const MASKED: &str = "masked-222";
         if !std::env::args().any(|word| word == MASKED) {
             let module = module_path!()
-                .split_once("::")
+                .split_once("tod::")
                 .expect("a module of the crate");
             let case = format!(
                 "{}::the_prompts_bytes_go_through_the_creates_handle",
