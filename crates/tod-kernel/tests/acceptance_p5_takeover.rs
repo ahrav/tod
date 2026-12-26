@@ -2022,17 +2022,14 @@ mod dead_holds {
         found[0].run
     }
 
-    #[test]
-    fn a_pass_s_second_settle_is_refused_where_the_lease_moved_behind_its_first() {
-        let name = "a_pass_s_second_settle_is_refused_where_the_lease_moved_behind_its_first";
-        let mut draws = Stream::new(tod_seed(), name);
-        let policy = provider_policy(&mut draws);
-        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
-        let world = World::new();
-        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
-        let task = world.task("fenced twice");
+    fn two_dead_holds(
+        world: &World,
+        policy: &ProviderPolicy,
+        bodies: &[Vec<u8>; 2],
+    ) -> (TaskId, [Held; 2]) {
+        let task = world.task("two dead holds");
         let row = Key::Spend(world.rig.scope);
-        let mut first = caller(&world, &policy, &bodies);
+        let mut first = caller(world, policy, bodies);
         first.start();
         let store = first.store.clone();
         before_commit_number(&first, 3, move || {
@@ -2041,11 +2038,22 @@ mod dead_holds {
         assert_eq!(turn(first.did(), RequestKind::ProviderCall).refused, None);
         assert_eq!(first.store.ran().read_faults, 1, "the first settle's read");
         dies_in_its_call(&mut first, 4);
-        let run = first_run(&world, task);
+        let run = first_run(world, task);
         let dead = [0, 1].map(|at| (quote(&bodies[at]), START, Some((run, at as u64))));
-        assert_eq!(spent(&world), (0, dead.to_vec()));
-
+        assert_eq!(spent(world), (0, dead.to_vec()));
         world.at(world.expiry(task) + 1);
+        (task, dead)
+    }
+
+    #[test]
+    fn a_pass_s_second_settle_is_refused_where_the_lease_moved_behind_its_first() {
+        let name = "a_pass_s_second_settle_is_refused_where_the_lease_moved_behind_its_first";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+        let (task, dead) = two_dead_holds(&world, &policy, &bodies);
         let mut second = caller(&world, &policy, &[]);
         assert_eq!(second.did(), PassKind::Claimed);
         let (peer, _, _) = world.second();
@@ -2063,6 +2071,31 @@ mod dead_holds {
         let token = world.rig.task(task).0.fencing_token.get();
         assert_eq!(token, 3, "the peer's claim");
         assert_eq!(spent(&world), (price(&bodies[0]), vec![dead[1]]));
+    }
+
+    #[test]
+    fn a_pass_ends_at_a_settle_whose_reply_was_lost_with_the_next_hold_standing() {
+        let name = "a_pass_ends_at_a_settle_whose_reply_was_lost_with_the_next_hold_standing";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+        let (task, dead) = two_dead_holds(&world, &policy, &bodies);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        second.store.lose_commit_reply_after(1);
+        assert_eq!(second.did(), PassKind::Started);
+        let attempts = second.store.commit_attempts();
+        let lost = Err(CommitError::Unavailable);
+        assert_eq!(attempts[attempts.len() - 2..], [Ok(()), lost]);
+        assert_eq!(spent(&world), (price(&bodies[0]), vec![dead[1]]));
+
+        world.at(world.expiry(task) + 1);
+        let mut third = caller(&world, &policy, &[]);
+        third.start();
+        let both = price(&bodies[0]) + price(&bodies[1]);
+        assert_eq!(spent(&world), (both, vec![]));
     }
 }
 
