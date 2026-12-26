@@ -113,6 +113,11 @@ impl Clock for Stepped {
     }
 }
 
+pub fn over(client: ChildClient) -> ModelCli {
+    let clock = InMemoryClock::ticking(START);
+    ModelCli::new(values(&REGIONS), Box::new(client), Arc::new(clock))
+}
+
 pub fn started(case: &str, body: &str) -> Home {
     let home = Home::new(case);
     let report = r#"printf '%s\n' "$@" > words
@@ -122,7 +127,7 @@ pwd -P > directory
 /bin/cat > body
 /bin/cat answer"#;
     let (client, _) = home.client(report, LONG);
-    let adapter = ModelCli::new(values(&REGIONS), Box::new(client));
+    let adapter = over(client);
     let answer = forward(&adapter, 1, body.as_bytes()).expect("an answer");
     assert_eq!(answer.output, ANSWER.as_bytes());
     home

@@ -4,16 +4,15 @@ mod model_access {
         conformance_offsets,
     };
     use tod_core::records::InstructionVersion;
-    use tod_model_cli::ModelCli;
 
-    use crate::home::{Home, LONG, started};
-    use crate::support::{LIMIT, NEEDED, REGIONS, model, values};
+    use crate::home::{Home, LONG, over, started};
+    use crate::support::{LIMIT, NEEDED, model};
 
     #[test]
     fn the_ports_suites_pass_over_a_child_for_each_call() {
         let home = Home::new("suites");
         let (client, _) = home.client("/bin/cat > /dev/null\n/bin/cat answer", LONG);
-        let adapter = ModelCli::new(values(&REGIONS), Box::new(client));
+        let adapter = over(client);
         let instructions = InstructionVersion::new("instructions-1").expect("a valid label");
         let model = model();
         let first = ModelRequest {

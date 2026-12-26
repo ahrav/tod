@@ -2,13 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tod_core::ports::model_access::ModelFault;
-use tod_model_cli::{ChildClient, Client, Ending, ModelCli};
+use tod_model_cli::{ChildClient, Client, Ending};
 
-use crate::home::{Home, LONG, started};
-use crate::support::{ANSWER, NEEDED, REGIONS, forward, model, values};
+use crate::home::{Home, LONG, over, started};
+use crate::support::{ANSWER, NEEDED, forward, model};
 
 fn fault(client: ChildClient) -> ModelFault {
-    let adapter = ModelCli::new(values(&REGIONS), Box::new(client));
+    let adapter = over(client);
     let answer = forward(&adapter, 1, NEEDED.as_bytes());
     answer.expect_err("no answer").fault()
 }
@@ -86,7 +86,7 @@ fn a_pipe_held_past_the_childs_exit_keeps_the_attempt_until_it_ends_or_the_deadl
     let home = Home::new("held");
     let behind = "( while [ -d /proc/$$ ]; do :; done; /bin/cat answer ) &";
     let (client, _) = home.client(behind, LONG);
-    let adapter = ModelCli::new(values(&REGIONS), Box::new(client));
+    let adapter = over(client);
     let answer = forward(&adapter, 1, NEEDED.as_bytes()).expect("an answer");
     assert_eq!(answer.output, ANSWER.as_bytes());
     fs::remove_file(home.0.join("pid")).expect("the first child's id");

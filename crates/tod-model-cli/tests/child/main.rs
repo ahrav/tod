@@ -1,4 +1,5 @@
 mod attempt;
+mod budget;
 mod conformance;
 mod home;
 #[path = "../adapter/support.rs"]

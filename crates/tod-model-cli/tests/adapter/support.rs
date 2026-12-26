@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
+use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ProviderRequest};
 use tod_core::records::{CorrelationId, ModelVersion, Timestamp};
 use tod_model_cli::{Client, Ending, Exchange, ModelCli, Values};
@@ -84,11 +85,14 @@ pub fn values(regions: &[&str]) -> Values {
         price_out: NonZeroU64::new(75_000).expect("a price"),
         framing: 64,
         regions: regions.iter().map(|&region| region.to_owned()).collect(),
+        budget: u64::MAX,
+        window: NonZeroU64::MIN,
     }
 }
 
 pub fn adapter(client: &Scripted, regions: &[&str]) -> ModelCli {
-    ModelCli::new(values(regions), Box::new(client.clone()))
+    let clock = InMemoryClock::ticking(Timestamp::from_millis(1));
+    ModelCli::new(values(regions), Box::new(client.clone()), Arc::new(clock))
 }
 
 pub fn model() -> ModelVersion {

@@ -1,0 +1,60 @@
+# A region's budget admits a call before its child starts
+Area: Model access adapter
+
+Ticket 544. `crates/tod-model-cli/src/budget.rs` holds the adapter's budget a region. `forward` and `call` ask it
+behind the spent id and the check of the body, and ahead of the exchange. A call that fits no region starts no child.
+
+**What this ends.** Three sentences of ticket 543's entries name the first region.
+
+- `543-a-forwarded-body-is-checked-against-a-closed-form.md`: "One exchange goes to the first of the given regions with
+  the request's `model` and the body's bytes as received." The exchange now goes to the region that the budget admits.
+  The rest of the sentence stands.
+- `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md`: "`regions` holds the service's regions in
+  order, and an exchange goes to the first." The order now breaks a tie.
+- The same entry: "One region serves. The regions behind the first are held for the adapter's second ticket." Each
+  given region now serves.
+
+**The invariant.** For each region and each instant, the units of the calls that one adapter value started toward that
+region inside the window that ends at that instant sum to at most the budget.
+
+**The given values.** `Values` gains `budget`, the units that one region admits inside one window, and `window`, in
+milliseconds. The window is a `NonZeroU64`, since a window of 0 drops each record at once and bounds nothing. A budget
+of 0 admits nothing. `ModelCli::new` takes the clock. No source file holds a figure for either value.
+
+**A call's units** are the sizes of its quote: its length, `framing` and its output limit, saturating. An assumption
+stands behind them: at a request's start the service deducts the sum of its input tokens and its output limit. The
+units bound that sum from above where a token covers at least one byte, which ticket 543's entry on the form states as
+an assumption with the evidence against it. A host run reads both.
+
+**The admission,** under the budget's one lock:
+
+1. The clock is read.
+2. Each record whose time plus the window is at or before that reading leaves.
+3. The region with the most room is taken, the first of the given order among equals. With no region given the call is
+   `Invalid`, as before.
+4. Units above one region's whole budget are `Invalid`. Such a call can never be sent, and
+   `80-the-model-access-port-after-its-first-caller.md` says: "A request that the adapter rejects permanently before it
+   leaves, such as one it can never send, is `Invalid`".
+5. Units above the region's room are `Overloaded`: nothing is recorded, no child starts, and the call charges zero. The
+   correlation id stays spent, so a later attempt takes a fresh id.
+6. Otherwise the call is recorded at that reading with its units.
+
+The lock is released before the exchange, so calls to the service overlap. Two calls that ask at the same time are
+admitted one after the other, and the second sees the first one's record.
+
+A record is never lowered to the usage that an answer measures, and it leaves by time alone. So a call that ended early
+or was refused by the service keeps its units until its window has passed.
+
+Room is counted by a region's name, so a region that stands twice in the given list has one budget.
+
+**Limits.**
+
+- The budget is one adapter value's, so one process's. The spend of several hosts adds up, and a restart empties the
+  window: a region can then take one more budget inside one window.
+- The service counts output at a model's own rate. The caller's figure for the budget allows for that.
+- The clock is a wall clock on a host. A step forward empties the window early, and a region can then take more than one
+  budget inside one window of the service.
+- One budget holds for every region and every model.
+- An admission walks each record of the window. A record has at least one unit, so the budget bounds their count.
+- `Overloaded` reads the same for a full budget here and for a service that is not ready. The fault's detail tells them
+  apart: "no region has room for the call".
