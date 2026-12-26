@@ -380,8 +380,8 @@ enum Bad {
 impl SqliteStore {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
     /// usable only if SQLite remains in autocommit mode. Both `Pass::Held` from `checkpoint` and `SQLITE_BUSY` from
-    /// the NOOP read leave the handle usable. Any other commit engine error, corruption detected during a read, or a
-    /// failed directory sync at `open` or `from_connection` permanently sets the fault. The crate's
+    /// the NOOP read leave the handle usable. Any other commit engine error, corruption detected during a read, or an
+    /// error in `synced` from opening or syncing the directory's handle permanently sets the fault. The crate's
     /// documentation lists every cause and the reads a quarantined handle still answers.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {

@@ -295,6 +295,8 @@ fn l1_an_old_store_opened_as_found_reads_filled_refuses_level_2_puts_and_stays_a
     assert_eq!((store.form_level(), store.fault()), (1, None));
     drop(store);
     assert_eq!(level_1::meta(&peer), before.0, "the meta row's four cells");
+    let put_again = body(&peer, &Key::Task(fixture.task.id));
+    assert_eq!(put_again[0], 1, "the level of the task's new body");
     peer.close()
         .map_err(|(_, error)| error)
         .expect("close the peer");

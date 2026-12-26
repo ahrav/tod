@@ -429,6 +429,10 @@ pub fn judge(
 }
 
 /// `judge_as_found` preserves the record store's form level.
+///
+/// # Errors
+///
+/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_as_found_on` returns an error.
 pub fn judge_as_found(
     data: &Path,
     uid: u32,

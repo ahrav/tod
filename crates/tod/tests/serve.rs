@@ -10209,6 +10209,15 @@ mod the_status_judges_a_root_as_a_start_does {
         rows.and_then(Iterator::collect).expect("the rows")
     }
 
+    fn above_level_1(root: &Path) -> Vec<(u8, Vec<u8>, i64)> {
+        let connection = records_file(root);
+        let above = "SELECT kind, key, version FROM record WHERE substr(body, 1, 1) > X'01' \
+                     ORDER BY kind, key";
+        let mut rows = connection.prepare(above).expect("the rows' statement");
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+        rows.and_then(Iterator::collect).expect("the rows")
+    }
+
     fn twins(name: &str, records: impl Fn(ScopeId) -> Vec<Record>) -> [Case; 2] {
         [OWN, 1].map(|form_level| {
             let case = Case::new(&format!("{name}-{form_level}"));
@@ -10250,7 +10259,11 @@ mod the_status_judges_a_root_as_a_start_does {
             let lines: Vec<String> = out.lines().map(line_shown).collect();
             (lines.join("\n"), versions(case.layout().data()), out)
         };
+        let root = twins[1].layout().data().to_path_buf();
+        let above = above_level_1(&root);
+        assert!(!above.is_empty(), "{name}: the lowered root's event");
         let [(raised, rows, _), (lowered, found, out)] = twins.each_ref().map(ended);
+        assert_eq!(above_level_1(&root), above, "{name}: the level 2 rows");
         let store = |form_level: u64| format!("\nstore form_level={form_level} layout=4\n");
         let raised = raised.replace(&store(OWN), &store(1));
         assert_eq!(lowered, raised, "{name}: the printed words");

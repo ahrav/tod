@@ -467,8 +467,12 @@ impl SqliteStore {
         Self::enter(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
 
-    /// `open_as_found` opens the store at its existing form level, which `form_level` returns. If `current` is below
-    /// `steps.len()`, `validate` returns `OpenError::setting(PENDING_STEPS)` before it calls `empty_log`.
+    /// `open_as_found` preserves the store's form level, which `form_level` returns. When a layout step is pending,
+    /// `open_as_found` returns `OpenError::Failed` with step "run the pending layout steps", class `ErrorClass::Other`
+    /// and code 0 before `empty_log` runs.
+    ///
+    /// If opening or syncing the directory handle fails, `synced` preserves any existing fault or records a
+    /// `Phase::DirectorySync` fault, and `open_as_found` returns the handle. `fault()` returns that fault.
     pub fn open_as_found(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         let open = |path: &Path| File::open(path);
         Self::enter_by(dir, clock, Older::AsFound, &open, &File::sync_all)
@@ -881,7 +885,8 @@ fn validate(
         "run the checks",
         |guard| {
             let (current, meta, schema) = check(guard, steps, main)?;
-            let early = filled && meta.layout >= layout::LEAST_POPULATED;
+            let migrates = matches!(older, Older::Migrate);
+            let early = migrates && filled && meta.layout >= layout::LEAST_POPULATED;
             let budget = if early && layout::third_pending(steps, current) {
                 Some(step_room(step_peak(guard, current)?, 0))
             } else if early && layout::fourth_pending(steps, current) {
@@ -894,14 +899,18 @@ fn validate(
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
-    if matches!(older, Older::Migrate) && !up_to_date(current, steps, meta) {
-        if let Some(budget) = early {
-            budget?;
-            empty_log(connection, main, sync, wait)?;
+    match older {
+        Older::Migrate if !up_to_date(current, steps, meta) => {
+            if let Some(budget) = early {
+                budget?;
+                empty_log(connection, main, sync, wait)?;
+            }
+            (meta, schema) = migrate(connection, steps, main)?;
         }
-        (meta, schema) = migrate(connection, steps, main)?;
-    } else if current < steps.len() {
-        return Err(OpenError::setting(PENDING_STEPS));
+        Older::AsFound if current < steps.len() => {
+            return Err(OpenError::setting(PENDING_STEPS));
+        }
+        Older::Migrate | Older::AsFound => {}
     }
     if filled {
         empty_log(connection, main, sync, wait)?;
