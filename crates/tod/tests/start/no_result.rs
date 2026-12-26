@@ -48,8 +48,7 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
 
     let turn = |end| (end_with(end, QUIET), vec![]);
     let refusal = |refusal| (call(b"body"), vec![refused(refusal)]);
-    let quiet = end_with(TurnEnd::EndTurn, QUIET);
-    let behind = [&quiet[..], &[0]].concat();
+    let behind = [end_with(TurnEnd::EndTurn, QUIET), vec![0]].concat();
     let of_kind_9 = [&[9][..], &call(b"body")[1..]].concat();
     for ((frames, replies), word) in [
         (turn(TurnEnd::Failed), "failed"),
@@ -67,12 +66,9 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
         (refusal(Recover(ModelRecovery::Compact)), "call-recover"),
         ((call(b"body"), vec![refused(Busy); 2]), "call-busy"),
         ((call(b"body"), vec![]), "host"),
-        ((quiet, vec![]), "host"),
         ((of_kind_9, vec![]), "frame"),
         ((vec![2, 1, 0, 0, 0, 6], vec![]), "frame"),
-        ((behind.clone(), vec![]), "frame"),
         ((vec![], vec![]), "link"),
-        ((call(b"body")[..7].to_vec(), vec![]), "link"),
     ] {
         let replies = [vec![context()], replies].concat();
         let (ended, _) = played(

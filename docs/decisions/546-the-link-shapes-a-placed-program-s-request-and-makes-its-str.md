@@ -71,6 +71,7 @@ Of #509 and the decision files of #512:
 |---|---|---|
 | #509, "Out of Scope" | "The link answers one whole body." | ended for a request that asked a stream of a link that holds the limit word |
 | the companion of #509, section 1.2, row 10 | "The link answers one whole body; no stream is made." | ended in the same case |
+| the companion of #509, section 2.4 | "An answer is a status line, `content-type: application/json`, a `content-length` and `connection: close`, and every answer closes the connection." | a stream's answer holds `Content-Type: text/event-stream` |
 | #509, KTD14 | "`POST /messages` with a length from 1 to `BODY_MAX` becomes one call frame; the same request with a longer stated length reads 413; every other request reads 400; an answer frame goes back as status 200." | with the word, a body that does not shape reads 400, and one that passes `BODY_MAX` by its shaping reads 413 |
 | #509, R11 | "A `POST /messages` whose stated length is over that bound gets status 413 and no frame." | with the word, so does a body that passes the bound by its shaping |
 | `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md` | "every other, once its whole body has arrived" with status "200, once the answer frame arrives" and "one call frame that equals the body" | with the word, the frame equals the shaped body |
@@ -100,6 +101,7 @@ Of #533 and its companion, as #546 replaces them:
 | case 7.2 | "the call frame's body, and the body in the model stand-in's log, name the policy's model and limit and hold no `stream` member" | they hold the policy's limit, the version member and no `model` or `stream` member |
 | case 7.7 | "one loopback session with scripted answers, the link holding the policy's two words and the program posting bodies that the shaping changes in length" | the link holds the one word |
 | EX-C3 | "`always`: the call frame equals the request's body, byte for byte." | with the word, it equals the shaped body |
+| EX-C5 | "Every answer is status 200, 400 or 413 with three fixed headers and one whole body, and then the close." | a stream's answer holds the stream's content type, and its body is the events made from the answer frame |
 
 **The measurement.** `consecutive` in `crates/tod/tests/start/bodies.rs` gives, for each consecutive pair of the bodies
 that one session handed to the port, the two lengths and the length of the shared prefix. An absent member is appended

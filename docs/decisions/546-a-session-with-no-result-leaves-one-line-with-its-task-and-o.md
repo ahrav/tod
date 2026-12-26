@@ -18,7 +18,7 @@ closed set, and no byte that a program, a bundle or a provider wrote.
 | `link` | the link's output ended with no whole end frame, or the wait for the link's end failed |
 | `call-busy`, `call-invalid`, `call-denied`, `call-quiet`, `call-unknown`, `call-wrong-task`, `call-too-large`, `call-recover` | a refused provider call, by the refusal's tag; `call-busy` is the second `Busy` of one call, and `call-recover` covers every recovery |
 | `unit` | the hosting did not start |
-| `host` | the peer's input ended, a request to the host failed, or the host answered a request with another kind of reply |
+| `host` | the peer's input ended, a request to the host failed, a reply did not read, or the host answered a request with another kind of reply |
 
 **Four readings that the form left open.**
 

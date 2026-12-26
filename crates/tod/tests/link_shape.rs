@@ -101,6 +101,7 @@ fn a_body_that_is_no_one_object_or_holds_one_of_the_four_twice_is_refused() {
         r#"{"a":1"#,
         r#"{"\ud83d":1}"#,
         "{\"a\":\"\n\"}",
+        "{\"a\":\"x\"\u{a0}}",
     ];
     for body in twice.into_iter().chain(malformed) {
         assert_eq!(shape(body.as_bytes()), None, "{body}");

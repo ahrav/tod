@@ -71,6 +71,8 @@ fn an_answer_that_is_no_message_gives_no_stream() {
     ] {
         assert_eq!(events(answer.as_bytes()), None, "{answer}");
     }
+    let answer = b"{\"content\":[],\"id\":\"\xff\",\"usage\":{\"output_tokens\":1}}";
+    assert_eq!(events(answer), None, "no UTF-8");
 }
 
 struct Draws(InMemoryEntropy);

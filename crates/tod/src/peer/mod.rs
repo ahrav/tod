@@ -133,8 +133,8 @@ pub fn run<H: Hosting>(mut host: impl HostSide, hosting: Option<H>) -> Ended {
             },
             State::Finishing(step) => Course::settle(&mut host, step),
             State::NoResult(cause) => {
-                let ended = course.task.map(|task| Ended::NoResult(task, cause));
-                return ended.unwrap_or(Ended::NoStep);
+                let task = course.task.expect("a task behind the context");
+                return Ended::NoResult(task, cause);
             }
             State::Exit(ended) => return ended,
         };
