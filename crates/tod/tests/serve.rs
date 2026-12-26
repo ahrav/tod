@@ -10330,6 +10330,53 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step() {
+        let case = Case::new("status-judged-short");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let bare = case.root().join("bare");
+        drop(tod::stores::create(&bare).expect("a root of two stores"));
+        let layout = |root: &Path| {
+            let file = records_file(root);
+            let read = file.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+            read.expect("the layout number")
+        };
+        for root in [&data, &bare] {
+            let back = "DROP INDEX record_at_restart_bound; \
+                        ALTER TABLE record DROP COLUMN at_restart_bound; \
+                        PRAGMA user_version = 3; UPDATE meta SET layout = 3;";
+            let stepped = records_file(root).execute_batch(back);
+            stepped.expect("the fourth step taken back");
+        }
+        let at = Timestamp::from_millis(START);
+        let id = TaskId::mint(at, 0x527).expect("a task id").to_string();
+        let words = [
+            ("status", &data, None),
+            ("replace-spool", &data, None),
+            ("pause", &data, None),
+            ("resume", &data, None),
+            ("cancel", &data, Some(id.as_str())),
+            ("status", &bare, None),
+        ];
+        for (name, root, task) in words {
+            let ran = word(name, root, task);
+            let said = stderr(&ran);
+            let out = String::from_utf8_lossy(&ran.stdout);
+            let head = format!("tod {name}: the stores did not open: ");
+            assert_eq!((ran.status.code(), &*out), (Some(1), ""), "{name}: {said}");
+            assert!(said.starts_with(&head), "{name}: {said}");
+            assert_eq!(layout(root), 3, "{name}: the layout behind the word");
+        }
+        assert_eq!(start(&case), 0);
+        assert_eq!(
+            layout(&data),
+            tod_store_sqlite::LAYOUT,
+            "the start runs the step"
+        );
+        case.finish();
+    }
+
+    #[test]
     fn a_directory_serves_where_it_holds_a_spool_or_a_sink_and_a_link_serves_in_no_spelling() {
         use tod::serve::layout::serves;
 
