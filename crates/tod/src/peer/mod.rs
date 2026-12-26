@@ -459,4 +459,40 @@ mod tests {
         assert_eq!(seen(&call, None, None, None), failed);
         assert_eq!(seen(&call, None, None, denied), refused);
     }
+
+    struct Frames(Vec<u8>);
+
+    impl Hosting for Frames {
+        type Input = io::Sink;
+        type Output = io::Cursor<Vec<u8>>;
+        type Child = ();
+
+        fn start(self) -> io::Result<(io::Sink, io::Cursor<Vec<u8>>, ())> {
+            Ok((io::sink(), io::Cursor::new(self.0), ()))
+        }
+
+        fn end((): ()) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_refused_call_and_a_session_that_broke_reach_the_course() {
+        let at = Timestamp::from_millis(5);
+        let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).unwrap());
+        let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
+        let context = WakeContext::new(row, vec![], vec![], vec![], vec![]);
+        let mut call = Vec::new();
+        write_call(&mut call, b"one").unwrap();
+        let denied = RunReply::Refused(RunRefusal::Denied);
+        for (frames, replies) in [
+            (call, vec![RunReply::Stepped, denied]),
+            (Vec::new(), vec![RunReply::Stepped]),
+        ] {
+            let replies = [replies, vec![RunReply::WakeContext(context.clone())]].concat();
+            let mut course = Moves(vec![Move::Ask(RunRequest::WakeContext), Move::Session]);
+            let ended = run_course(Answers(replies), Some(Frames(frames)), &mut course);
+            assert_eq!(ended, Ended::Stepped);
+        }
+    }
 }

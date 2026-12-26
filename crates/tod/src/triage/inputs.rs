@@ -97,6 +97,12 @@ mod tests {
 
     use super::{Bundle, Delivered, Delivery, ENVELOPE_MAX, Observed, delivered, typed};
 
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, Versioned,
+    };
+    use tod_core::records::{CorrelationId, Key};
+
     const AT: Timestamp = Timestamp::from_millis(5);
     const BUNDLE: &str =
         r#"{"v":1,"feed":"dst","body":{"build":"b","seed":7,"invariant":"i","artifacts":["a"]}}"#;
@@ -292,5 +298,143 @@ mod tests {
         event.payload_hash = ContentHash::of(b"never put");
         stores.pend(event);
         stores.reads(None);
+    }
+
+    #[test]
+    fn a_missing_blob_under_a_task_that_serves_the_goal_is_no_empty_delivery() {
+        let stores = Stores::new(Serves::Goal);
+        let mut event = stores.event(1, EMPTY.as_bytes());
+        event.payload_hash = ContentHash::of(b"never put");
+        stores.pend(event);
+        stores.reads(None);
+    }
+
+    #[test]
+    fn each_of_two_tasks_reads_its_own_pending_event() {
+        let stores = Stores::new(found());
+        let mut other = stores.task.clone();
+        other.id = TaskId::mint(AT, 8).unwrap();
+        let row = Transaction::new().put(Record::Task(other.clone()), Expect::Absent);
+        stores.records.commit(row).unwrap();
+        let own = stores.event(1, BUNDLE.as_bytes());
+        let mut theirs = stores.event(2, BUNDLE.as_bytes());
+        theirs.task = Some(other.id);
+        stores.pend(own.clone());
+        stores.pend(theirs.clone());
+        for (task, event) in [(stores.task.id, &own), (other.id, &theirs)] {
+            let read = delivered(&stores.records, &stores.blobs, task).unwrap();
+            let read = read.map(|read| read.delivery);
+            assert_eq!(read, Some(delivery(event)), "{task}");
+        }
+    }
+
+    struct Away {
+        rows: InMemoryRecordStore,
+        task: bool,
+        pending: Rows,
+    }
+
+    fn away() -> PortError {
+        PortError::new(PortErrorKind::Unavailable, "the store is away")
+    }
+
+    type Rows = Result<Vec<Versioned>, PortError>;
+
+    impl RecordStore for Away {
+        fn max_version(&self) -> u64 {
+            self.rows.max_version()
+        }
+
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.rows.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            if self.task {
+                return Err(away());
+            }
+            self.rows.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Rows {
+            self.rows.scan(kind)
+        }
+
+        fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.rows.event_by_delivery(id)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.rows.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Rows {
+            let rows = &self.rows;
+            rows.pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Rows {
+            self.rows.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(&self, _: &IndexEntry, _: Option<&Key>, _: PageLimit) -> Rows {
+            self.pending.clone()
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Rows {
+            self.rows.records_due(index, through, after, limit)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.rows.commit(transaction)
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_task_or_of_its_pending_events_is_an_error() {
+        for (task, pending) in [(true, Ok(Vec::new())), (false, Err(away()))] {
+            let stores = Stores::new(found());
+            let rows = stores.records.worker();
+            let records = Away {
+                rows,
+                task,
+                pending,
+            };
+            let read = delivered(&records, &stores.blobs, stores.task.id);
+            assert_eq!(read, Err(away()), "the task's read fails: {task}");
+        }
+    }
+
+    #[test]
+    fn an_index_that_lists_an_event_of_another_task_gives_no_read() {
+        let stores = Stores::new(found());
+        let mut foreign = stores.event(1, BUNDLE.as_bytes());
+        foreign.task = TaskId::mint(AT, 8);
+        let key = Key::Event(foreign.id);
+        stores.pend(foreign);
+        let listed = stores.records.get(&key).unwrap().unwrap();
+        let records = Away {
+            rows: stores.records.worker(),
+            task: false,
+            pending: Ok(vec![listed]),
+        };
+        let read = delivered(&records, &stores.blobs, stores.task.id);
+        assert_eq!(read, Ok(None));
     }
 }

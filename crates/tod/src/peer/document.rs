@@ -189,4 +189,11 @@ mod tests {
             assert_eq!(checked, Err(Refusal::Turn), "{document:?}");
         }
     }
+
+    #[test]
+    fn the_turn_is_judged_ahead_of_the_form_and_the_act_ahead_of_the_text() {
+        let cut = check(TurnEnd::MaxTokens, b"no object");
+        assert_eq!(cut, Err(Refusal::Turn));
+        reads(r#"{"act":"post","cause":""}"#, Err(Refusal::Act));
+    }
 }

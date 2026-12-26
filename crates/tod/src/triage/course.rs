@@ -484,4 +484,72 @@ mod tests {
         assert_eq!(plain.next(refused(RunRefusal::Busy)), Move::Exit);
         assert_eq!(plain.next(reply(RunReply::Stepped)), Move::Exit);
     }
+
+    #[test]
+    fn a_state_short_of_confirmed_ends_the_run_wherever_the_course_reads_one() {
+        let id = row("report", task_id(7), OperationState::Confirmed).id;
+        for state in [
+            OperationState::Intended,
+            OperationState::Dispatched,
+            OperationState::Failed,
+            OperationState::Unknown,
+        ] {
+            let own = row(&verdict(), task_id(7), state);
+            let step = woken(bundle(), &[own], &[event(1)]);
+            assert_eq!(step, Move::Exit, "an own row {state:?}");
+            let held = row("report", task_id(99), state);
+            let held = reply(RunReply::Record(Record::Operation(held)));
+            assert_eq!(reading().next(held), Move::Exit, "a report {state:?}");
+            let mut judging = behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
+            let answered = reply(RunReply::Effect(id, state));
+            assert_eq!(judging.next(answered), Move::Exit, "a judgment {state:?}");
+        }
+    }
+
+    #[test]
+    fn a_course_that_asked_its_finish_exits_at_every_later_event() {
+        let id = row("report", task_id(7), OperationState::Confirmed).id;
+        let confirmed = || reply(RunReply::Effect(id, OperationState::Confirmed));
+        let mut judged = behind_a_session(ended(r#"{"act":"quiet"}"#)).0;
+        assert_eq!(judged.next(confirmed()), finish(&[event(1)]));
+        assert_eq!(judged.next(confirmed()), Move::Exit);
+        let own = [row("report", task_id(7), OperationState::Confirmed)];
+        let wake = || context(Serves::Finding(finding()), &own, &[event(1)]);
+        let mut finished = Triage::new(destination(), bundle());
+        assert_eq!(finished.next(wake()), finish(&[event(1)]));
+        assert_eq!(finished.next(wake()), Move::Exit);
+    }
+
+    #[test]
+    fn a_turn_that_ended_otherwise_than_end_turn_is_judged_by_no_document() {
+        for document in [r#"{"act":"new"}"#, r#"{"act":"quiet"}"#] {
+            let cut = Event::Ended(TurnEnd::MaxTokens, document.into());
+            assert_eq!(behind_a_session(cut).1, Move::Exit, "{document}");
+        }
+    }
+
+    #[test]
+    fn a_confirmed_verdict_of_a_task_that_serves_the_goal_is_finished() {
+        let task = task(Serves::Goal);
+        let (home, kind) = (task.compartment, EffectKind::new(&verdict()).unwrap());
+        let id = OperationId::derive(home, task.id, task.serves, &kind, &destination());
+        let hash = ContentHash::of(b"");
+        let mut own = Operation::new(id, task.id, hash, destination(), task.scope, home, AT);
+        own.state = OperationState::Confirmed;
+        let wake = context(Serves::Goal, &[own], &[event(1)]);
+        let step = Triage::new(destination(), unread()).next(wake);
+        assert_eq!(step, finish(&[event(1)]));
+    }
+
+    #[test]
+    fn the_ids_are_derived_in_the_tasks_compartment_where_its_scope_has_another() {
+        let mut task = task(Serves::Finding(finding()));
+        task.compartment = CompartmentId::of(ScopeId::mint(AT, 2).unwrap());
+        let kind = EffectKind::new("report").unwrap();
+        let (home, serves) = (task.compartment, task.serves);
+        let id = OperationId::derive(home, task_id(99), serves, &kind, &destination());
+        let wake = WakeContext::new(task, vec![], vec![], vec![], vec![event(1)]);
+        let step = Triage::new(destination(), bundle()).next(Event::Context(wake));
+        assert_eq!(step, Move::Ask(RunRequest::Read(Key::Operation(id))));
+    }
 }
