@@ -221,6 +221,10 @@ mod tests {
         })
     }
 
+    fn unread() -> Inputs {
+        None
+    }
+
     fn empty() -> Inputs {
         Some(Delivered {
             delivery: delivery(),
@@ -279,7 +283,7 @@ mod tests {
                 finish(&pending[..1])
             );
             let own = row(kind, task_id(7), OperationState::Confirmed);
-            assert_eq!(woken(None, &[own], &pending), finish(&pending));
+            assert_eq!(woken(unread(), &[own], &pending), finish(&pending));
         }
     }
 
@@ -303,7 +307,7 @@ mod tests {
             (bundle(), vec![event(1), event(2)]),
             (bundle(), vec![event(2)]),
             (empty(), vec![event(2)]),
-            (None, vec![event(1)]),
+            (unread(), vec![event(1)]),
         ] {
             assert_eq!(woken(inputs, &[], &pending), Move::Exit, "{pending:?}");
         }

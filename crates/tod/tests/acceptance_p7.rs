@@ -312,8 +312,8 @@ mod acceptance {
                 let new = Drawn::said_new(&mut draw, &failure);
                 let between = [Drawn::unrelated(&mut draw), Drawn::unrelated(&mut draw)];
                 let other = failure.with_another_artifact(&mut draw);
-                let second = Drawn::held(&mut draw, &other);
-                let third = Drawn::held(&mut draw, &failure);
+                let second = Drawn::of(&mut draw, Some(&other));
+                let third = Drawn::of(&mut draw, Some(&failure));
                 let report = case.reports(&new);
                 case.unrelated(&between[0]);
                 case.repeats(&second, &report);
@@ -327,7 +327,7 @@ mod acceptance {
                 let (mut case, mut draw) = started("a_near_miss_ends_quiet_with_no_report");
                 let failure = Failure::draw(&mut draw);
                 let between = [Drawn::unrelated(&mut draw), Drawn::unrelated(&mut draw)];
-                let empty = Drawn::empty(&mut draw);
+                let empty = Drawn::of(&mut draw, None);
                 let quiet = Drawn::said_quiet(&mut draw, &failure);
                 let new = Drawn::said_new(&mut draw, &failure);
                 case.unrelated(&between[0]);
@@ -346,7 +346,7 @@ mod acceptance {
                 let between = Drawn::unrelated(&mut draw);
                 let changed = Drawn::said_new(&mut draw, &failure.at_another_build());
                 let other = failure.with_another_artifact(&mut draw);
-                let near = Drawn::held(&mut draw, &other);
+                let near = Drawn::of(&mut draw, Some(&other));
                 let report = case.reports(&new);
                 case.unrelated(&between);
                 case.reports(&changed);
@@ -359,7 +359,6 @@ mod acceptance {
 mod launched {
     use std::sync::Arc;
 
-    use tod::session;
     use tod::triage::inputs::ENVELOPE_MAX;
     use tod::triage::session::Unlaunched;
     use tod_core::port_error::{PortError, PortErrorKind};
@@ -368,7 +367,7 @@ mod launched {
     use tod_core::records::{CompartmentId, ContentHash, TaskId, Timestamp};
     use tod_listener_https::Action;
 
-    use crate::peer::Sessions;
+    use crate::peer::{RELATIVE_ROOT, Sessions};
     use crate::route;
     use crate::world::World;
 
@@ -386,8 +385,7 @@ mod launched {
     fn a_refused_session_is_the_launchs_error() {
         let ports = InMemoryPorts::new(0).ports();
         let sessions = Sessions::new().at_a_relative_root();
-        let expected = Unlaunched::Session(session::Unlaunched::WorkingRoot);
-        assert_eq!(sessions.refused(&ports, task()), Some(expected));
+        assert_eq!(sessions.refused(&ports, task()), Some(RELATIVE_ROOT));
     }
 
     struct Away;

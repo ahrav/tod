@@ -43,22 +43,23 @@ W6 and W8 are one condition in the code, since both give `Exit`. Behind W6 the p
 inputs, so the finish behind a judgment lists that event.
 
 **The triage course repeats no request.** A `Busy` to its read, its judgment or its finish ends the run with no step, and
-the next wake takes the rows as they stand. A `Busy` at the judgment therefore pays one more session. The two repeats of
-#513 stay where they were: the loop repeats a provider call once for every course, and `Plain` alone repeats its step.
+the next wake takes the rows as they stand. A `Busy` at a judgment behind a session therefore pays one more session. The
+two repeats of #513 stay where they were: the loop repeats a provider call once for every course, and `Plain` alone
+repeats its step.
 
 **Why a machine.** Inside the loop the triage arms would grow its table from 13 rows to about 40, and each arm's case
 would need a world. As a machine each arm is one unit row, and a kill is one row over a context value.
 
 **What this ticket leaves open.** The course reads no wait, makes no tool call and holds no call cap. A session that never
-ends its turn ends by the run's turn cap.
+ends its turn ends by the run's turn cap where it keeps calling, and by the run's deadline where it is silent.
 
 An operation of the task that is not `Confirmed` ends each run with no step. Where it is the report, each later task of
 its finding ends the same way.
 
 | The row stands | Behind |
 |---|---|
-| `Intended` | a kill, a paused scope or a failed read, each ahead of the send |
-| `Dispatched`, with no write at the destination | a destination that was not reached |
+| `Intended` | a kill, a publish that the gate denies, as under a paused scope, or a failed read or commit, each ahead of the mark that stores `Dispatched` |
+| `Dispatched`, with no write at the destination | a kill between that mark and the send, or a destination that was not reached |
 | `Failed` | a write that the destination refused |
 | `Unknown`, with no write at the destination | a send whose outcome was lost |
 

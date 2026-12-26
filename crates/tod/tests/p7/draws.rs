@@ -49,7 +49,8 @@ impl Failure {
 
     pub fn at_another_build(&self) -> Self {
         let mut other = self.clone();
-        other.build.push('a');
+        let last = if other.build.ends_with('a') { "b" } else { "a" };
+        other.build.replace_range(other.build.len() - 1.., last);
         other
     }
 }
@@ -67,7 +68,7 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    fn of(stream: &mut Stream, failure: Option<&Failure>) -> Self {
+    pub fn of(stream: &mut Stream, failure: Option<&Failure>) -> Self {
         let key = format!("run-{:016x}", stream.draw());
         let body = failure.map_or("null".into(), Failure::body);
         Self {
@@ -77,14 +78,6 @@ impl Drawn {
             script: None,
             cause: None,
         }
-    }
-
-    pub fn empty(stream: &mut Stream) -> Self {
-        Self::of(stream, None)
-    }
-
-    pub fn held(stream: &mut Stream, failure: &Failure) -> Self {
-        Self::of(stream, Some(failure))
     }
 
     pub fn said_quiet(stream: &mut Stream, failure: &Failure) -> Self {

@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tod::peer::{Ended, HostSide, Hosting, run_course};
-use tod::session::Settings;
+use tod::session::{self, Settings};
 use tod::stores::Scratch;
 use tod::triage::course::Triage;
 use tod::triage::inputs::Inputs;
@@ -20,6 +20,7 @@ use tod_core::run::{RunReply, RunRequest};
 use crate::hosting::Script;
 
 const GUARD: Duration = Duration::from_secs(60);
+pub const RELATIVE_ROOT: Unlaunched = Unlaunched::Session(session::Unlaunched::WorkingRoot);
 
 pub struct Sessions {
     scratch: Scratch,
