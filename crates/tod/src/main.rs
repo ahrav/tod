@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tod::cli::{self, Command, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::forward::{self, Client};
+use tod::link;
 use tod::load;
 use tod::operator::{self, Exit};
 use tod::serve::health::{self, Refusal};
@@ -65,6 +66,13 @@ fn main() -> ExitCode {
                 }
                 Err(drill::kill::Held::Failed) => Exit::Failed,
             }
+        }
+        Ok(Line::Link(words)) => {
+            drop(out);
+            let value = std::env::var_os("TOD_SESSION_TEST_NO_UNIT");
+            let Err(unstarted) = link::run::run(words, value.is_some_and(|value| value == "1"));
+            let _ = writeln!(err, "{}", unstarted.line());
+            Exit::Failed
         }
         Ok(Line::Version) => {
             let line = format!(
