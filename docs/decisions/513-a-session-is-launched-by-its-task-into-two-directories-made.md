@@ -28,11 +28,19 @@ The 32 digits are the task id as its `Display` writes it. `PROMPT_MAX` is 65,536
 2. What stands at the task's two paths is removed by `std::fs::remove_dir_all`, which removes a symbolic link as a link.
    An absent path counts as removed. A regular file there is a failed removal.
 3. Both directories are made with mode 0700, by a create that fails where the name stands.
-4. `prompt.md` is written.
+4. `prompt.md` is created with `File::create_new`, which fails where a file or a link stands at the name, and is
+   written through the returned handle.
 5. The words are returned: `peer`, the two paths, each pair as `<name>=<value>`, `--` and the program's words.
 
 A failed removal, create or write is the launch's error, with nothing started. The mode is the create's, so a process
 mask that holds a bit of 0700 makes a narrower directory.
+
+**What the create of the prompt file claims.** The launch claims the last path component alone. The session
+directory's name is still resolved twice, by the create of the directory and by the create of the file. So under a
+directory that another process swapped, the launch still creates a file named `prompt.md` where the name leads, and
+truncates none. That no process swaps it rests on one condition: the sessions' root and its ancestors are the host's
+own, with no other writer, and a placed program of an earlier session counts as a writer. The condition is a row of the
+ticket that wires the launch into the service.
 
 **The test variable belongs to the caller.** A caller that needs `TOD_SESSION_TEST_NO_UNIT` on the peer sets it in
 the peer's environment. The launch refuses that name in `settings.pairs` with `Unlaunched::Words` before it removes
@@ -46,7 +54,10 @@ working place by its path; the sandbox unit of a later increment ends such a pro
 its owner cannot write to, with an entry inside, the launch fails with `Directory(PermissionDenied)`, and each later
 launch of the task fails the same way until a hand clears the path. The session directory is gone by then, since it is
 removed first. #509 fixes the removal and writes no case for such a tree. The limit ends with the sandbox unit, under
-which host code walks no tree that a program wrote.
+which host code walks no tree that a program wrote. Two limits more each end with the unit of the sandbox adapter. A
+tree nested deeper than the process's free descriptors fails every later launch of the task. A file system mounted
+below the working place is walked too. This ticket builds no bound in code: a depth and a device check on the handles
+of the removal are a row of the ticket that launches a session in such a unit.
 
 **A tree of any depth.** `remove_dir_all` calls itself once for each level of a tree and holds one open directory a
 level. Where the program left a chain deeper than the process's free descriptors, the launch fails with
