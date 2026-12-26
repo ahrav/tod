@@ -94,6 +94,7 @@ impl Unit<'_> {
         property("KillSignal=SIGKILL");
         property(&format!("MemoryMax={MEMORY_MAX}"));
         property(&format!("TasksMax={TASKS_MAX}"));
+        property("LimitCORE=0");
         words.extend(["--", "/usr/bin/env", "-i"].map(OsString::from));
         for word in self.wrap.iter().chain(self.command) {
             // The manager expands `$NAME` in a command's words and reads `$$` as one `$`.
