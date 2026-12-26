@@ -30,6 +30,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or
   walks the process's descriptors also counts what a sibling case opens or what a sibling's child inherits, so a
   run of that form is no verdict on such a case.
+
+  The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
+  one after the other, so the run needs a host that grants such a reservation.
 - `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
   descriptor check, whose feature no default build of `tod` holds
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
