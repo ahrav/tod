@@ -51,8 +51,8 @@ calls, already answers `OutcomeUnknown` there, since the turn's `input` entry st
 **The cases** stand in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` under `acceptance::p5`:
 
 - `a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown` plants the schedule through the relay, under
-  an open wait. It reads the refusal, the entries, the settled charge and one send. The wait budget is that charge and
-  one more quote, so the run's next call is answered and the one behind it is `Quiet`.
+  an open wait. It reads the refusal, the entries, the settled charge and one send. At a wait budget of 584,000, the
+  remaining 356,000 covers the next quote exactly. At 583,999, the next call is `Quiet` and sends nothing.
 - `a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown` plants it through the relay behind an
   answer that costs nothing.
 - `contention_alone_reads_outcome_unknown_behind_a_provider_send` calls the public verb. The schedule reads

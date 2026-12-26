@@ -8908,26 +8908,34 @@ mod acceptance {
             let mut draws = Stream::new(tod_seed(), name);
             let policy = provider_policy(&mut draws);
             let bodies = [0; 3].map(|_| provider_body(&mut draws));
-            let world = World::new();
-            let task = world.task("edited");
-            let wait = wait_on(world.rig.correlation(), START + LONG);
-            let mut run = vec![Step::Ask(RunRequest::RegisterWait(wait))];
-            run.extend(bodies.iter().map(|body| asks(body)));
-            let mut hand = provider_hand(&world, &policy, vec![run]);
-            let wait_budget = Cost::from_billionths(228_000 + 356_000);
-            hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
-            hand.start();
-            assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
-            unknown_behind_the_send(&world, &mut hand, task, (2, 228_000));
-            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
-            let answer = hand.answered(3);
-            let rule = "the rest of the wait budget is the next call's quote";
-            assert!(matches!(answer, RunReply::Model(_)), "{rule}: {answer:?}");
-            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
-            let quiet = RunReply::Refused(RunRefusal::Quiet);
-            let rule = "the wait budget holds the unknown call's charge";
-            assert_eq!(hand.answered(4), quiet, "{rule}");
-            forwarded(&world, &policy, &bodies[..2]);
+            for (budget, sends) in [(583_999, 1), (584_000, 2)] {
+                let world = World::new();
+                let task = world.task("edited");
+                let wait = wait_on(world.rig.correlation(), START + LONG);
+                let mut run = vec![Step::Ask(RunRequest::RegisterWait(wait))];
+                run.extend(bodies.iter().map(|body| asks(body)));
+                let mut hand = provider_hand(&world, &policy, vec![run]);
+                hand.worker = hand
+                    .worker
+                    .with_provider(policy.clone(), Cost::from_billionths(budget));
+                hand.start();
+                assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                unknown_behind_the_send(&world, &mut hand, task, (2, 228_000));
+                assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+                let answer = hand.answered(3);
+                let quiet = RunReply::Refused(RunRefusal::Quiet);
+                if sends == 2 {
+                    assert!(
+                        matches!(answer, RunReply::Model(_)),
+                        "budget {budget}: {answer:?}"
+                    );
+                } else {
+                    assert_eq!(answer, quiet, "budget {budget}");
+                }
+                assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+                assert_eq!(hand.answered(4), quiet, "budget {budget}");
+                forwarded(&world, &policy, &bodies[..sends]);
+            }
         }
 
         #[test]

@@ -25,9 +25,10 @@ lease behind that. No verb of the kernel moves a task to another compartment.
 whether a further read is made, and a build of `run_tool` that read the row at a last conflict on any key passed every
 case of ticket 243. With one function the cases of both verbs judge that one test.
 
-**A pause and its resume.** Where both commit ahead of the eighth plan's commit, the row holds no pause time and the
-answer is `Contended`. Nothing is stored, and the next call reads the row as it then stands. So a pause and its resume
-inside one claim refuse one claim at most.
+**A pause and its resume.** If both commit between the eighth plan's read of the store's row and its commit, that commit conflicts.
+If the final read finds the row unpaused, `claim` answers `Contended`. The same pause and resume can conflict with
+several workers' claims. None of those commits grants a lease or writes a note. A claim at the restart bound can
+already have stored the alert's text in the blob store before it attempts the note's commit.
 
 **A pause stands ahead of the lease at the last conflict.** Where the last conflict is on the store's row and the row
 holds a pause time, both verbs answer `Paused` and commit no record, whatever the lease's state is. A failed read of the

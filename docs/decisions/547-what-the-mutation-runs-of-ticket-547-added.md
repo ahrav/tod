@@ -1,5 +1,5 @@
 # What the mutation runs of ticket 547 added
-Area: Invariant tests
+Area: Kernel verbs
 
 The mutation stage of this ticket ran cargo-mutants 27.1.0 with `.cargo/mutants.toml` at `dd870af1`, each mutant
 judged by the tests of `tod-kernel`, and planted 23 wrong builds by hand, one build each, judged by the 754 cases of
