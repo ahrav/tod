@@ -1,46 +1,26 @@
+use super::facts::{at, operation, scope, task};
 use super::*;
 use tod::stores;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Authority, Budget, Cost, DestinationId, EffectKind, Operation, OperationId, OperationState,
-    Receipt, Scope, ScopeId, Serves, Task, WorkerId,
+    Authority, Budget, Cost, EffectKind, Operation, OperationId, OperationState, Receipt, Scope,
+    Serves, Task, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS};
 use tod_destination_file::FileDestination;
 use tod_kernel::Kernel;
 
 const TORN: &str = "torn";
+const JUDGED: u128 = 6;
 
-fn at() -> Timestamp {
-    Timestamp::from_millis(START)
-}
-
-fn scope() -> ScopeId {
-    ScopeId::mint(at(), 5).expect("an id")
-}
-
-fn task() -> TaskId {
-    TaskId::mint(at(), 6).expect("an id")
-}
-
-fn private() -> DestinationId {
-    DestinationId::new("private").expect("a name")
-}
-
-fn effect(kind: &str) -> (OperationId, EffectRequest) {
-    let compartment = CompartmentId::of(scope());
-    let kind = EffectKind::new(kind).expect("a label");
-    let id = OperationId::derive(compartment, task(), Serves::Goal, &kind, &private());
-    let payload = b"a report".to_vec();
-    (id, EffectRequest::new(kind, private(), payload))
+fn sent(kind: &str) -> Operation {
+    operation(kind, task(JUDGED), START)
 }
 
 fn kernel(mut ports: Ports, destination: Arc<dyn Destination>, worker: u128) -> Kernel {
-    let entropy = tod_host_os::OsEntropy::system().expect("the random device");
-    ports.entropy = Arc::new(entropy);
     ports.destination = destination;
-    Kernel::new(ports, WorkerId::mint(at(), worker).expect("an id"))
+    Kernel::new(ports, WorkerId::mint(at(START), worker).expect("an id"))
 }
 
 struct StopsInsideTheAppend {
@@ -75,10 +55,10 @@ fn child() {
     let compartment = CompartmentId::of(scope());
     let authority = Authority::empty()
         .with_read(compartment)
-        .with_publish(private());
+        .with_publish(sent(TORN).destination);
     let budget = Budget::capped_at(Cost::from_billionths(0));
-    let publisher = Scope::new(scope(), authority, budget, compartment, at());
-    let judged = Task::new(task(), Serves::Goal, scope(), compartment, at());
+    let publisher = Scope::new(scope(), authority, budget, compartment, at(START));
+    let judged = Task::new(task(JUDGED), Serves::Goal, scope(), compartment, at(START));
     let rows = Transaction::new()
         .put(Record::Scope(publisher), Expect::Absent)
         .put(Record::Task(judged), Expect::Absent);
@@ -90,12 +70,14 @@ fn child() {
     };
     let whole = kernel(ports.clone(), opened.sink.clone(), 3);
     let stopping = kernel(ports, Arc::new(stopping), 3);
-    let lease = whole.claim(task()).expect("the task's lease");
+    let lease = whole.claim(task(JUDGED)).expect("the task's lease");
     for (kernel, kind) in [(whole, "report"), (stopping, TORN)] {
-        let (id, request) = effect(kind);
-        assert_eq!(kernel.request_effect(&lease, request), Ok(id));
-        let sent = kernel.dispatch(&lease, id);
-        assert_eq!(sent, Ok(OperationState::Confirmed), "{kind}");
+        let row = sent(kind);
+        let label = EffectKind::new(kind).expect("a label");
+        let request = EffectRequest::new(label, row.destination, b"a report".to_vec());
+        assert_eq!(kernel.request_effect(&lease, request), Ok(row.id));
+        let answer = kernel.dispatch(&lease, row.id);
+        assert_eq!(answer, Ok(OperationState::Confirmed), "{kind}");
     }
 }
 
@@ -128,7 +110,7 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
         panic!("one line end: {ends:?}");
     };
     let (first, tail) = torn.split_at(end + 1);
-    let (id, _) = effect(TORN);
+    let id = sent(TORN).id;
     let opens = format!(r#"{{"key":"{}","#, support::hex(id.as_bytes()));
     assert!(tail.starts_with(opens.as_bytes()), "the torn line's key");
     let (other, _) = super::ep_13_reports_complete_lines::report();
@@ -156,9 +138,11 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     assert_eq!(stored(&*records, id), (OperationState::Dispatched, None));
     let file = FileDestination::open(&sink).expect("the sink");
     let successor = kernel(ports, Arc::new(file), 4);
-    let taken = successor.claim(task()).expect("the successor's lease");
-    let sent = successor.dispatch(&taken, id);
-    assert_eq!(sent, Ok(OperationState::Confirmed));
+    let taken = successor
+        .claim(task(JUDGED))
+        .expect("the successor's lease");
+    let answer = successor.dispatch(&taken, id);
+    assert_eq!(answer, Ok(OperationState::Confirmed));
     let receipt = Receipt::new("line-2").expect("a receipt");
     let confirmed = (OperationState::Confirmed, Some(receipt));
     assert_eq!(stored(&*records, id), confirmed);
@@ -172,35 +156,55 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     case.finish();
 }
 
+const SECOND: &str = "second";
+
+fn a_second_name_behind_the_first_check(main: &Path) -> Option<&'static str> {
+    let data = main.ancestors().find(|dir| dir.join(SINK).exists());
+    let data = data.expect("the data directory");
+    if !data.join(SECOND).exists() {
+        std::fs::hard_link(data.join(SINK), data.join(SECOND)).expect("a second name");
+    }
+    None
+}
+
 #[test]
-fn a_start_that_refuses_the_sink_keeps_the_bytes_of_the_file_behind_its_name() {
+fn a_refused_start_keeps_the_bytes_of_a_torn_sink() {
     let case = Case::new("ep-repair-refused");
     settle(&case);
     let layout = case.layout();
-    let sink = layout.data().join(SINK);
-    let aside = case.root().join("aside.jsonl");
+    let (sink, second) = (layout.data().join(SINK), layout.data().join(SECOND));
     let torn = b"{\"complete\":1}\n{\"key\":\"torn";
     std::fs::write(&sink, torn).expect("a torn sink");
-    let refused = |row: &str| {
+    let start = |read_pair: Option<fn(&Path) -> Option<&'static str>>| {
         let clock = StoreClock::at(START);
-        let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
-        let status = support::entry(support::line(), case.root(), host);
-        assert_eq!(status, 1, "{row}");
-        let status = support::status(&layout);
-        assert_eq!(status, support::unhealthy("sink"), "{row}");
+        let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+        host.fns.read_pair = read_pair.unwrap_or(host.fns.read_pair);
+        support::entry(support::line(), case.root(), host)
+    };
+    let refused = |row: &str, reason: &str, read_pair| {
+        assert_eq!(start(read_pair), 1, "{row}");
+        assert_eq!(
+            support::status(&layout),
+            support::unhealthy(reason),
+            "{row}"
+        );
         assert_eq!(std::fs::read(&sink).expect("the file"), torn, "{row}");
     };
-    std::fs::hard_link(&sink, &aside).expect("a second name");
-    refused("a file of two names");
+    let lease = stores::lock(layout.data()).expect("another holder of the lease");
+    refused("a held lease", "stores", None);
+    drop(lease);
+    let planted = Some(a_second_name_behind_the_first_check as fn(&Path) -> _);
+    refused("a second name behind the first check", "sink", planted);
+    refused("a file of two names", "sink", None);
     std::fs::remove_file(&sink).expect("the sink's name goes");
-    std::os::unix::fs::symlink(&aside, &sink).expect("a link in the sink's place");
-    refused("a link");
-    std::fs::rename(&aside, &sink).expect("the sink returns");
-    let held = std::fs::File::open(&sink).expect("another holder");
+    std::os::unix::fs::symlink(&second, &sink).expect("a link in the sink's place");
+    refused("a link", "sink", None);
+    std::fs::rename(&second, &sink).expect("the sink returns");
+    let held = std::fs::File::open(&sink).expect("another holder of the lock");
     held.lock_shared().expect("the holder's lock");
-    refused("a held lock");
+    refused("a held lock", "sink", None);
     held.unlock().expect("the holder's release");
-    settle(&case);
+    assert_eq!(start(None), 0);
     assert_eq!(std::fs::read(&sink).expect("the sink"), torn[..15]);
     case.finish();
 }

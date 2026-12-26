@@ -10,7 +10,7 @@ line of the sink verbatim, in file order. The list `facts` is new. It holds one 
 - **`at_ms`** is the `created_at` of the operation's row.
 - **`cost_billionths`** is the sum of `cost` over the trace entries whose task is the operation's task: every run of
   that task, entries of the kind `fault` with a charge included, and no entry of another task. The sum stops at the
-  largest 64-bit value.
+  largest unsigned 64-bit value.
 
 The reason: a report line holds no time and no cost, and a run cannot know its own cost, so the cost of a report could
 not be read from a service. The handler finds both figures in the record store at each request.
@@ -30,18 +30,20 @@ not be read from a service. The handler finds both figures in the record store a
   the lines counts it twice.
 - **An answer's facts are of no single state of the store.** The handler reads the sink, then the trace entries by one
   scan, then one operation row a line. No lock holds the three together.
-- **A reader joins a fact to its report by `key`.** Position serves for the lines that the file destination writes. A
-  foreign line of the text `{},{}` puts two elements into `reports` and one entry into `facts`.
+- **A reader joins a fact to its report by `key`.** Position serves where the file destination wrote every line of the
+  sink. A foreign line of the text `{},{}` puts two elements into `reports` and one entry into `facts`.
 - **An answer with no `facts` is an earlier build's,** and says that the figures are unknown. `v` is 1 in both.
-- **A figure above 2^53 - 1 needs a reader of 64-bit integers.** As a cost that is about nine million dollars.
+- **A figure above 2^53 - 1 needs a reader of unsigned 64-bit integers.** As a cost that is about nine million dollars.
 
 ## What the read costs the service
 
 - **One read scans every trace entry of the store.** An entry's row holds a reference to its bytes, so no body is read.
   An index of trace entries by task waits for a deployment whose reports read passes a stated time.
-- **The read uses the loop's record store handle.** The loop's calls wait for the scan, and a fault that the read meets
-  on the handle ends the host as the loop's own fault does. Damage in an old trace entry is such a fault: a start does
-  not read it, and each reports read over a sink with a line does. Entry
+- **The read uses the loop's record store handle.** The loop's calls wait for the scan. The listener holds eight
+  workers, so up to eight reads can stand ahead of one call of the loop, and while they do no other request is served.
+- **A fault that the read meets on the handle ends the host,** as the loop's own fault does. The read wakes no loop, so
+  the loop finds the fault behind its wait, at most one idle period of 5,000 ms later. Damage in an old trace entry is
+  such a fault: a start does not read it, and each reports read over a sink with a line does. Entry
   `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` says this of the operator's runner, and it now
   holds for the reports read too.
 - **The facts are built ahead of the answer's reservation.** The 503 for an answer that cannot be reserved covers the

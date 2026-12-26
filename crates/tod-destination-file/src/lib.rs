@@ -21,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -142,10 +142,23 @@ impl FileDestination {
     }
 
     pub fn repair(path: &Path) -> Result<(), OpenError> {
+        Self::repair_synced(path, File::sync_data)
+    }
+
+    fn repair_synced(
+        path: &Path,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), OpenError> {
         let file = Self::opened(path)?;
-        file.try_lock()
-            .map_err(|error| OpenError::Unrepaired(error.into()))?;
-        let cut = cut_partial_line(&file, File::sync_data);
+        let locked = file.try_lock().map_err(|error| match error {
+            TryLockError::Error(error) => error,
+            TryLockError::WouldBlock => {
+                let held = "another process holds the file's lock";
+                io::Error::new(io::ErrorKind::WouldBlock, held)
+            }
+        });
+        locked.map_err(OpenError::Unrepaired)?;
+        let cut = cut_partial_line(&file, sync);
         let released = file.unlock();
         cut.and(released).map_err(OpenError::Unrepaired)
     }
@@ -606,8 +619,8 @@ mod tests {
     };
 
     use super::{
-        Delivery, FileDestination, Found, append_all, append_once, append_synced, cut_partial_line,
-        find, key_prefix, receipt, settle,
+        Delivery, FileDestination, Found, append_all, append_once, append_synced, find, key_prefix,
+        receipt, settle,
     };
 
     /// A writer that answers each call with the next scripted answer: a count of accepted bytes or an error.
@@ -731,19 +744,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_is_synced_once_at_its_length_and_a_failed_sync_is_the_answer() {
+    fn a_cut_is_synced_once_at_its_length_under_the_lock_and_a_failed_sync_is_the_answer() {
         let scratch = Scratch::new("cut-sync");
-        let file = File::options().read(true).write(true).open(&scratch.file);
-        let file = file.expect("open the file");
-        for (bytes, synced) in [("{}\n{", Some(3)), ("{}\n", None), ("", None)] {
+        for (bytes, synced) in [("{}\n{", Some((3, false))), ("{}\n", None)] {
             fs::write(&scratch.file, bytes).expect("write the row");
-            let mut at = None;
-            let cut = cut_partial_line(&file, |file| {
-                at = Some(file.metadata()?.len());
+            let mut found = None;
+            let repaired = FileDestination::repair_synced(&scratch.file, |file| {
+                found = Some((file.metadata()?.len(), lock_is_free(&scratch.file)));
                 Err(io::Error::from(ErrorKind::Other))
             });
-            assert_eq!(at, synced, "{bytes:?}");
-            assert_eq!(cut.is_err(), synced.is_some(), "{bytes:?}");
+            assert_eq!(found, synced, "{bytes:?}");
+            assert_eq!(repaired.is_err(), synced.is_some(), "{bytes:?}");
+            assert!(lock_is_free(&scratch.file), "{bytes:?}");
         }
         scratch.finish();
     }

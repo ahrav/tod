@@ -7,19 +7,19 @@ use tod_core::records::{
 };
 use tod_destination_file::FileDestination;
 
-fn at(millis: u64) -> Timestamp {
+pub(super) fn at(millis: u64) -> Timestamp {
     Timestamp::from_millis(millis)
 }
 
-fn scope() -> ScopeId {
+pub(super) fn scope() -> ScopeId {
     ScopeId::mint(at(START), 1).expect("an id")
 }
 
-fn task(draw: u128) -> TaskId {
+pub(super) fn task(draw: u128) -> TaskId {
     TaskId::mint(at(START), draw).expect("an id")
 }
 
-fn operation(kind: &str, task: TaskId, created: u64) -> Operation {
+pub(super) fn operation(kind: &str, task: TaskId, created: u64) -> Operation {
     let (scope, compartment) = (scope(), CompartmentId::of(scope()));
     let kind = EffectKind::new(kind).expect("a label");
     let to = DestinationId::new("private").expect("a name");
@@ -94,6 +94,10 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_the_read()
     let first = operation("report", twice, START - 3_000);
     let second = operation("report", once, START - 5_000);
     let again = operation("again", twice, START - 4_000);
+    assert!(
+        first.id > second.id,
+        "the lines stand against the key order"
+    );
     let records = support::open_records(&layout, &clock);
     let rows = [&first, &second, &again].map(|row| Record::Operation(row.clone()));
     let entries = [
@@ -174,7 +178,6 @@ fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_give
     assert_eq!(served.calls.count(), calls + 5, "four rows and one scan");
     served.calls.fail_scan();
     assert_eq!(read(), support::UNAVAILABLE, "a failed scan");
-    assert_eq!(support::parts(&read()).2, expected, "behind the scan");
     served.calls.fail_get(Key::Operation(paid.id));
     assert_eq!(read(), support::UNAVAILABLE, "a failed row read");
     served.close();

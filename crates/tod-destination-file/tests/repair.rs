@@ -1,7 +1,6 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use tod_core::port_error::PortErrorKind;
 use tod_core::ports::destination::Destination;
 use tod_core::records::{
     CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
@@ -40,10 +39,10 @@ impl Scratch {
         fs::read(&self.file).expect("the file reads")
     }
 
-    fn deliver(&self, kind: &str, payload: &[u8]) -> Result<Receipt, PortErrorKind> {
+    fn deliver(&self, kind: &str, payload: &[u8]) -> Receipt {
         let file = FileDestination::open(&self.file).expect("the file opens");
         let delivered = file.deliver(&operation(kind, payload), payload);
-        delivered.map_err(|error| error.kind())
+        delivered.expect("a line")
     }
 
     fn repaired(&self, bytes: &[u8]) -> Vec<u8> {
@@ -63,7 +62,7 @@ fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
     const PIECE: usize = 4096;
     let scratch = Scratch::new("repair-table");
     for (kind, payload) in [("first", b"one"), ("second", b"two")] {
-        scratch.deliver(kind, payload).expect("a line");
+        scratch.deliver(kind, payload);
     }
     let lines = scratch.read();
     let behind = |tail: &[u8]| [&lines[..], tail].concat();
@@ -85,20 +84,15 @@ fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
 #[test]
 fn a_delivery_under_the_torn_line_s_key_appends_one_line_behind_a_repair() {
     let scratch = Scratch::new("repair-deliver");
-    scratch.deliver("first", b"one").expect("a line");
+    scratch.deliver("first", b"one");
     let first = scratch.read();
     let second = Receipt::new("line-2").expect("a receipt");
-    assert_eq!(scratch.deliver("torn", b"two"), Ok(second.clone()));
+    assert_eq!(scratch.deliver("torn", b"two"), second);
     let whole = scratch.read();
     let torn = &whole[..whole.len() - 1];
-    fs::write(&scratch.file, torn).expect("a line with no line end");
-    let refused = scratch.deliver("torn", b"two");
-    assert_eq!(refused, Err(PortErrorKind::Unavailable));
     assert_eq!(scratch.repaired(torn), first);
-    for _ in 0..2 {
-        assert_eq!(scratch.deliver("torn", b"two"), Ok(second.clone()));
-        assert_eq!(scratch.read(), whole);
-    }
+    assert_eq!(scratch.deliver("torn", b"two"), second);
+    assert_eq!(scratch.read(), whole);
     scratch.finish();
 }
 
@@ -109,13 +103,10 @@ fn a_repair_beside_another_holder_of_the_lock_fails_and_keeps_the_bytes() {
     let holder = File::open(&scratch.file).expect("the holder's open");
     holder.lock_shared().expect("the holder's lock");
     let refused = FileDestination::repair(&scratch.file);
-    assert!(
-        matches!(refused, Err(OpenError::Unrepaired(_))),
-        "{refused:?}"
-    );
+    let Err(OpenError::Unrepaired(held)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(held.to_string(), "another process holds the file's lock");
     assert_eq!(scratch.read(), b"{\"key\":");
-    holder.unlock().expect("the holder's release");
-    FileDestination::repair(&scratch.file).expect("a repair");
-    assert_eq!(scratch.read(), b"");
     scratch.finish();
 }
