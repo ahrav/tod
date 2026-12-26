@@ -213,6 +213,8 @@ pub fn main_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(mains)
 }
 
+/// `drop_logs` requests cache eviction for each held store's main file, then its log; the kernel decides whether
+/// to evict the pages.
 pub fn drop_logs(
     mains: &[PathBuf],
     sole: fn(&Path) -> io::Result<Option<File>>,
