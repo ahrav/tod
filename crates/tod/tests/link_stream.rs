@@ -116,6 +116,22 @@ fn an_answer_that_repeats_a_member_the_maker_reads_gives_no_stream() {
 }
 
 #[test]
+fn a_block_of_any_type_that_repeats_a_member_the_maker_reads_gives_no_stream() {
+    for block in [
+        r#"{"type":"text","text":"a","input":{},"input":{}}"#,
+        r#"{"type":"text","text":"a","thinking":"b","thinking":"c"}"#,
+        r#"{"type":"tool_use","input":{},"text":"a","text":"b"}"#,
+        r#"{"type":"tool_use","input":{},"signature":"x","signature":"y"}"#,
+        r#"{"type":"thinking","thinking":"a","signature":"x","text":"b","text":"c"}"#,
+        r#"{"type":"redacted_thinking","data":"r","thinking":"a","thinking":"b"}"#,
+        r#"{"type":"server_tool_use","input":{"q":1},"input":{}}"#,
+    ] {
+        let answer = format!(r#"{{"content":[{block}],"usage":{{"output_tokens":1}}}}"#);
+        assert_eq!(events(answer.as_bytes()), None, "{block}");
+    }
+}
+
+#[test]
 fn a_text_that_is_no_text_stays_in_its_block_and_an_input_of_any_kind_is_a_delta() {
     let answer = r#"{"content":[{"type":"text","text":7},{"type":"tool_use","input":[1]}],
         "usage":{"output_tokens":1}}"#;
@@ -400,4 +416,26 @@ fn a_text_with_no_character_and_an_input_with_no_member_each_have_their_one_delt
         parts[5],
         delta(1, r#"{"type":"input_json_delta","partial_json":"{}"}"#)
     );
+}
+
+#[test]
+fn a_thinking_block_with_no_character_in_its_signature_or_in_both_texts_has_its_two_deltas() {
+    let answer = r#"{"content":[{"type":"thinking","thinking":"so","signature":""},{"type":"thinking","thinking":"","signature":""}],"usage":{"output_tokens":1}}"#;
+    let stream = events(answer.as_bytes()).expect("a message");
+    let parts: Vec<&str> = stream.split("\n\n").collect();
+    let delta = |at: usize, delta: &str| {
+        let data = format!(r#"{{"type":"content_block_delta","index":{at},"delta":{delta}}}"#);
+        format!("event: content_block_delta\ndata: {data}")
+    };
+    let signature = r#"{"type":"signature_delta","signature":""}"#;
+    let first = [
+        delta(0, r#"{"type":"thinking_delta","thinking":"so"}"#),
+        delta(0, signature),
+    ];
+    let second = [
+        delta(1, r#"{"type":"thinking_delta","thinking":""}"#),
+        delta(1, signature),
+    ];
+    assert_eq!(parts[2..4], first);
+    assert_eq!(parts[6..8], second);
 }
