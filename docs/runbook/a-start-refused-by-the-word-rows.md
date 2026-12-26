@@ -224,6 +224,15 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`registered_in`,
   `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused the health file reads `unhealthy` with the reason
   `spool`.
+- It is the line below, at this word: an older binary left the store short of a layout step, which the word refuses and a
+  start runs (`validate`, `crates/tod-store-sqlite/src/lib.rs`).
+
+      tod status: the stores did not open: stores: <data>: the record store's adapter refused the store: run the pending layout steps failed: other error, code 0
+
+  Start the service once and read it as started healthy (step 7), stop it by step 1, then run check 3 again and go on from
+  its result. At the same line again, stop. The store loses nothing at this refusal. This row rests on the landed case
+  `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was
+  not played on a host.
 - Any other line: stop.
 
 **Where steps 4 and 5 say stop,** the root stays stopped, with the copy aside. Where the end names a thing of the host, such
@@ -321,9 +330,15 @@ it refused the start and no such start came: go on by the statuses of the acts.
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0. The word compares each main file with its log (`judge`, `crates/tod/src/serve/setup.rs`), and a close
+Good end: status 0. The word compares each main file with its log (`judge_as_found` and `judge_by`,
+`crates/tod/src/serve/setup.rs`), and a close
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
-run check 1 of step 5, to its good end. At any other end of the two, stop the unit by step 1, lay the mark again by the
+run check 1 of step 5, to its good end. Where the word ends at the line of step 5 that names the pending layout steps, the
+act of that row and its last two sentences hold here too: start the service once and read it as started healthy (step 7),
+stop it by step 1, then run this word again and go on from its result. Take that act only where the store was not paused
+at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead of the pause and the
+cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or you cannot tell, that
+line counts as any other end. At any other end of the two, stop the unit by step 1, lay the mark again by the
 command of act 1, and stop, with every directory kept. A copy that lacks keys passes both.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,

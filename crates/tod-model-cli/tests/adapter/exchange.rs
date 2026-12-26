@@ -411,6 +411,70 @@ fn a_call_skips_tool_input_when_joining_answer_text() {
 }
 
 #[test]
+fn a_call_joins_the_parts_typed_text_of_the_member_content_alone() {
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    let part = |kind: &str, text: &str| format!(r#"{{"type":"{kind}","text":"{text}"}}"#);
+    let (a, b) = (part("text", "a"), part("text", "b"));
+    let no = |kind: &str| part(kind, "no");
+    let decoy = format!("[{0},{0}]", no("text"));
+    let rows = [
+        (
+            format!(
+                r#""content":[{},{a},{},{},{},{b},{}]"#,
+                no("Text"),
+                no("TEXT"),
+                no("texts"),
+                no(" text"),
+                no("text "),
+            ),
+            "ab",
+        ),
+        (
+            format!(
+                r#""contents":{decoy},"Content":{decoy},"content":[{a},{b}]," content":{decoy},"content ":{decoy}"#
+            ),
+            "ab",
+        ),
+        (
+            format!(r#""scale":1e400,"content":[{a},{b}],"scales":[1e400,{{"scale":-1e400}}]"#),
+            "ab",
+        ),
+        (
+            r#""content":[{"type":"tool_use","id":"u","name":"n","input":{}}]"#.to_owned(),
+            "",
+        ),
+        (r#""content":[]"#.to_owned(), ""),
+    ];
+    for (draw, (members, want)) in (1..).zip(rows) {
+        let output = format!(
+            r#"{{{members},"stop_reason":"end_turn","usage":{{"input_tokens":2,"output_tokens":5}}}}"#
+        );
+        client.ends(answered(&output));
+        let read = called(&adapter, draw, b"data", &[]).expect(&members);
+        assert_eq!(read.output, want.as_bytes(), "{members}");
+    }
+}
+
+#[test]
+fn a_call_takes_no_part_written_as_a_list_of_its_fields() {
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    let with = |part: &str| ANSWER.replace("[{", &format!("[{part},{{"));
+    client.ends(answered(with(r#"{"type":"thinking"}"#)));
+    let control = called(&adapter, 1, b"data", &[]).expect("the control");
+    assert_eq!(control.output, b"ok");
+    for (draw, part) in (2..).zip([r#"["thinking"]"#, r#"["tool_use"]"#, r#"["text"]"#]) {
+        let output = with(part);
+        client.ends(answered(&output));
+        let error = called(&adapter, draw, b"data", &[]).expect_err(part);
+        assert_eq!(error.fault(), ModelFault::Unknown, "{part}");
+        let read = forward(&adapter, draw + 100, NEEDED.as_bytes()).expect(part);
+        assert_eq!(read.output, output.as_bytes(), "{part}");
+    }
+}
+
+#[test]
 fn a_call_with_a_limit_of_zero_is_sent() {
     let client = Scripted::new();
     let adapter = adapter(&client, &REGIONS);
@@ -495,6 +559,39 @@ fn a_truncated_service_error_cannot_release_the_hold() {
         };
         assert_eq!(got.fault().charge(hold).billionths(), charged);
     }
+}
+
+#[test]
+fn an_ending_reads_the_same_with_no_error_text_as_with_an_empty_one() {
+    use Ending::{Exited, Killed, NotStarted};
+    for (ending, fault) in [
+        (NotStarted, Some(ModelFault::Invalid)),
+        (Exited(252), Some(ModelFault::Invalid)),
+        (Exited(253), Some(ModelFault::Unauthorized)),
+        (Exited(254), Some(ModelFault::Server)),
+        (Exited(255), Some(ModelFault::Unknown)),
+        (Killed, Some(ModelFault::Unknown)),
+        (Exited(0), None),
+    ] {
+        let ended = |error: Option<Vec<u8>>| {
+            forwarded(Exchange {
+                ending,
+                output: ANSWER.as_bytes().to_vec(),
+                error,
+            })
+        };
+        let read = ended(None);
+        let class = read.as_ref().err().map(ModelError::fault);
+        assert_eq!(class, fault, "{ending:?}");
+        assert_eq!(read, ended(Some(Vec::new())), "{ending:?}");
+    }
+    let client = Scripted::new();
+    client.ends(Exchange {
+        error: None,
+        ..answered(ANSWER)
+    });
+    let read = called(&adapter(&client, &REGIONS), 1, b"data", &[]).expect("an answer");
+    assert_eq!(read.output, b"ok");
 }
 
 #[test]
