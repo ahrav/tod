@@ -1,6 +1,6 @@
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -24,6 +24,11 @@ pub fn job(draw: u128) -> CorrelationId {
 
 pub fn kind_of<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
     answer.map_err(|error| error.kind())
+}
+
+pub fn make_private(dir: &Path) {
+    let made = DirBuilder::new().mode(0o700).create(dir);
+    made.expect("make a private directory");
 }
 
 pub fn provisioned(name: &str) -> (Case, UnitDirectory, Instance) {
@@ -52,7 +57,7 @@ impl Case {
             })
             .expect("one of 16 names is free");
         let case = Self { dir };
-        fs::create_dir(case.root()).expect("make the root");
+        make_private(&case.root());
         case
     }
 

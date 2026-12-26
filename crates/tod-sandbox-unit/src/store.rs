@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, FileType};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -112,10 +112,9 @@ pub(crate) fn line(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `File::create_new` returns `AlreadyExists` if the entry named by `name` is a symlink.
 pub(crate) fn mark(dir: &Path, name: &str) -> Result<(), PortError> {
     let path = dir.join(name);
-    let made = match File::create_new(&path) {
+    let made = match create_private(&path) {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => regular(&path),
         made => made,
     };
@@ -130,28 +129,56 @@ fn run_user() -> io::Result<u32> {
     Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
 }
 
-fn open_parts(root: &Path) -> io::Result<()> {
+/// `open` returns `AlreadyExists` when `path` names a symlink.
+fn create_private(path: &Path) -> io::Result<File> {
+    let mut private = File::options();
+    private.write(true).create_new(true).mode(0o600).open(path)
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)
+}
+
+fn check_private_dir(path: &Path, user: u32) -> io::Result<()> {
+    let found = fs::symlink_metadata(path)?;
+    if found.is_dir() && found.uid() == user && found.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    let open = "no directory that this user alone reaches";
+    Err(io::Error::new(ErrorKind::PermissionDenied, open))
+}
+
+fn open_parts(root: &Path, flags: Option<i32>) -> io::Result<()> {
+    let of =
+        |name: &str, error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
+    flags.ok_or(ErrorKind::Unsupported)?;
+    let user = run_user()?;
+    check_private_dir(root, user).map_err(|error| of("the root", error))?;
+    let issued = match fs::read_dir(root.join(INSTANCES)) {
+        Ok(mut listed) => listed.next().is_some(),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(of(INSTANCES, error)),
+    };
     let mut later = None;
     for name in PARTS.into_iter().rev() {
-        let stands = root.join(name).try_exists()?;
-        if let (Some(later), false) = (later, stands) {
+        if name == JOBS && issued {
+            later = Some("an issued instance");
+        }
+        let stands = root.join(name).try_exists();
+        if stands.map_err(|error| of(name, error))? {
+            later = Some(name);
+        } else if let Some(later) = later {
             let lost = format!("{name} is absent beside {later}");
             return Err(io::Error::new(ErrorKind::NotFound, lost));
         }
-        later = stands.then_some(name);
     }
-    let user = run_user()?;
     for name in PARTS {
         let part = root.join(name);
-        match DirBuilder::new().mode(0o700).create(&part) {
-            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
-            _ => {}
-        }
-        let found = fs::symlink_metadata(&part)?;
-        if !found.is_dir() || found.uid() != user || found.mode() & 0o077 != 0 {
-            let open = format!("{name} is no directory that this user alone reaches");
-            return Err(io::Error::new(ErrorKind::PermissionDenied, open));
-        }
+        let made = match create_private_dir(&part) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+            _ => check_private_dir(&part, user),
+        };
+        made.map_err(|error| of(name, error))?;
     }
     Ok(())
 }
@@ -170,8 +197,9 @@ fn parse_record(line: &[u8]) -> Option<(TaskId, Timestamp)> {
 
 impl UnitDirectory {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PortError> {
-        let root = root.into();
-        open_parts(&root).map_err(|error| unavailable("open the directory", &error))?;
+        let given = root.into();
+        let root: PathBuf = given.components().collect();
+        open_parts(&root, READ_FLAGS).map_err(|error| unavailable("open the directory", &error))?;
         Ok(Self { root })
     }
 
@@ -233,8 +261,11 @@ impl UnitDirectory {
         let record = record_text(owner, until);
         let last = self.instances()?.last().copied().unwrap_or(0);
         for number in last.saturating_add(1)..=u64::MAX {
+            let what = format!("instance {number}");
             let target = self.instance(number);
-            if self.put(RECORD, record.as_bytes(), |made| fs::rename(made, target))? {
+            if self.put(&what, RECORD, record.as_bytes(), |made| {
+                fs::rename(made, target)
+            })? {
                 return Ok(number);
             }
         }
@@ -248,11 +279,13 @@ impl UnitDirectory {
         command: &[u8],
     ) -> Result<bool, PortError> {
         let job = [&number.to_be_bytes(), command].concat();
-        self.put(JOB, &job, |made| fs::rename(made, self.job(id)))
+        let what = format!("job {id}");
+        self.put(&what, JOB, &job, |made| fs::rename(made, self.job(id)))
     }
 
     pub(crate) fn put_result(&self, id: CorrelationId, line: &[u8]) -> Result<(), PortError> {
-        self.put(RESULT, line, |made| {
+        let what = format!("the result of job {id}");
+        self.put(&what, RESULT, line, |made| {
             fs::hard_link(made.join(RESULT), self.job(id).join(RESULT))?;
             let _inert = fs::remove_dir_all(made);
             Ok(())
@@ -265,18 +298,19 @@ impl UnitDirectory {
     /// `made`, so `put` removes `made` only when a step fails.
     fn put(
         &self,
+        what: &str,
         file: &str,
         bytes: &[u8],
         place: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<bool, PortError> {
-        let failed = |error| unavailable("put a name in place", &error);
-        let made = self.scratch().map_err(failed)?;
-        let written = fs::write(made.join(file), bytes).map_err(failed);
-        let landed = written.and_then(|()| match place(&made) {
+        let staged = |error| unavailable(format_args!("write {what} under {SCRATCH}"), &error);
+        let made = self.scratch().map_err(staged)?;
+        let written = create_private(&made.join(file)).and_then(|mut made| made.write_all(bytes));
+        let landed = written.map_err(staged).and_then(|()| match place(&made) {
             Ok(()) => Ok(true),
             Err(error) => match error.kind() {
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => Ok(false),
-                _ => Err(failed(error)),
+                _ => Err(unavailable(format_args!("put {what} in place"), &error)),
             },
         });
         if landed != Ok(true) {
@@ -293,10 +327,14 @@ impl UnitDirectory {
             let count = COUNT.fetch_add(1, Ordering::Relaxed);
             let name = format!("{}-{count}", process::id());
             let made = self.root.join(SCRATCH).join(name);
-            match fs::create_dir(&made) {
+            match create_private_dir(&made) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 answer => return answer.map(|()| made),
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/store_unit.rs"]
+mod tests;

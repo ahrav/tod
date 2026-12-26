@@ -1,15 +1,15 @@
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod support;
 
-use std::fs::{self, DirBuilder, File, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::compute::{Compute, Instance};
 use tod_core::ports::sandbox::{Presence, ResourceHandle, Sandbox, Submitted};
 use tod_sandbox_unit::UnitDirectory;
 
-use support::{Case, EARLY, UNTIL, V1, job, kind_of, provisioned, task};
+use support::{Case, EARLY, UNTIL, V1, job, kind_of, make_private, provisioned, task};
 
 const PARTS: [&str; 3] = ["instances", "jobs", "scratch"];
 const UNAVAILABLE: Result<(), PortErrorKind> = Err(PortErrorKind::Unavailable);
@@ -106,10 +106,45 @@ fn open_refuses_a_standing_part_that_is_no_private_directory() {
         File::create(&part).expect("put a file in the place of the part");
         fs::set_permissions(&part, Permissions::from_mode(0o600)).expect("close the file");
         assert_eq!(opened(&case), UNAVAILABLE, "{name} as a file");
+        let error = UnitDirectory::open(case.root()).expect_err("a file is refused");
+        assert!(error.detail().contains(name), "{error:?} names {name}");
         fs::remove_file(&part).expect("remove the file");
         fs::rename(target, &part).expect("move the part back");
         assert_eq!(opened(&case), Ok(()), "{name} as it was made");
     }
+    case.finish();
+}
+
+#[test]
+fn open_refuses_a_root_that_is_no_private_directory() {
+    let case = Case::new("root");
+    let root = case.root();
+    let loosened = |bits: u32| {
+        let mode = Permissions::from_mode(0o700 | bits);
+        fs::set_permissions(&root, mode)
+    };
+    for bits in [0o020, 0o002, 0o010, 0o001] {
+        loosened(bits).expect("loosen the root");
+        assert_eq!(opened(&case), UNAVAILABLE, "{bits:o}");
+        let made = fs::read_dir(&root).expect("list the root").count();
+        assert_eq!(made, 0, "a refused root gains no part");
+    }
+    loosened(0).expect("close the root");
+    case.open();
+    for bits in [0o020, 0o002] {
+        loosened(bits).expect("loosen the root of three private parts");
+        assert_eq!(opened(&case), UNAVAILABLE, "{bits:o}");
+    }
+    loosened(0).expect("close the root");
+
+    let target = case.move_behind_a_link(&root);
+    let slashed = format!("{}/", root.display());
+    assert_eq!(opened(&case), UNAVAILABLE, "a link");
+    let through = kind_of(UnitDirectory::open(slashed.as_str())).map(drop);
+    assert_eq!(through, UNAVAILABLE, "a link and a separator");
+    fs::remove_file(&root).expect("remove the link");
+    fs::rename(target, &root).expect("move the root back");
+    UnitDirectory::open(slashed).expect("a separator behind a private root");
     case.finish();
 }
 
@@ -124,17 +159,31 @@ fn open_makes_no_lost_part_again_and_completes_a_root_that_a_kill_left() {
         assert!(!part.exists(), "open makes no second {name}");
         case.reach_of(&part, true);
     }
+    let [jobs, scratch] = ["jobs", "scratch"].map(|name| case.root().join(name));
+    fs::remove_dir(&scratch).expect("scratch is empty behind a call");
+    case.reach_of(&jobs, false);
+    assert_eq!(opened(&case), UNAVAILABLE, "an instance tells the loss");
+    assert!(!jobs.exists() && !scratch.exists(), "open makes neither");
+    case.reach_of(&jobs, true);
     let fresh = case.open();
+    assert!(scratch.exists(), "scratch alone is made again");
     assert_eq!(fresh.submit(instance, job(1), V1), Ok(Submitted::Duplicate));
     assert_eq!(fresh.provision(task(1), UNTIL), Ok(Instance::new(2)));
     case.finish();
 
+    for alone in ["jobs", "scratch"] {
+        let case = Case::new("alone");
+        make_private(&case.root().join(alone));
+        assert_eq!(opened(&case), UNAVAILABLE, "{alone} alone");
+        let made = fs::read_dir(case.root()).expect("list the root").count();
+        assert_eq!(made, 1, "open makes no part beside {alone}");
+        case.finish();
+    }
+
     for made in 0..PARTS.len() {
         let case = Case::new("partly");
         for name in &PARTS[..made] {
-            let mut private = DirBuilder::new();
-            let part = private.mode(0o700).create(case.root().join(name));
-            part.expect("make a part");
+            make_private(&case.root().join(name));
         }
         let unit = case.open();
         assert_eq!(unit.provision(task(1), UNTIL), Ok(Instance::new(1)));

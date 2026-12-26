@@ -61,6 +61,7 @@ fn a_pass_closes_each_job_with_one_result_and_hands_it_over_until_sent() {
         assert_eq!(unit.probe(ResourceHandle::Job(id)), Presence::Live);
         assert_eq!(unit.log(id, 0, 1), Ok(empty.clone()), "a closed job reads");
         assert_eq!(unit.sent(id), Ok(()));
+        assert!(case.job_file(id, "sent").is_file(), "sent leaves its mark");
     }
     assert_eq!(restarted.sweep(EARLY), Ok(vec![]));
     for &(id, _) in &jobs {
@@ -101,6 +102,11 @@ fn a_standing_result_past_its_bound_fails_the_pass_and_names_its_job() {
     let (case, unit, instance) = provisioned("bound");
     assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
     let result = case.job_file(job(1), "result");
+    for standing in [&b""[..], b"exited 3\n", b"\xff"] {
+        fs::write(&result, standing).expect("write a result");
+        let whole = in_memory_arrival(job(1), standing);
+        assert_eq!(unit.sweep(EARLY), Ok(vec![whole]), "{standing:?}");
+    }
     fs::write(&result, [b'a'; 64]).expect("write a result");
     let whole = in_memory_arrival(job(1), &[b'a'; 64]);
     assert_eq!(unit.sweep(EARLY), Ok(vec![whole]));
@@ -158,6 +164,22 @@ fn a_stop_ahead_of_sent_repeats_the_arrival_and_one_behind_it_repeats_none() {
 }
 
 #[test]
+fn a_pass_closes_a_job_whose_instance_was_released_ahead_of_it() {
+    let (case, unit, instance) = provisioned("ended");
+    assert_eq!(unit.submit(instance, job(1), V1), Ok(Submitted::New));
+    assert_eq!(unit.release(instance), Ok(()));
+    assert!(!case.job_file(job(1), "result").exists());
+    let closed = Ok(vec![in_memory_arrival(job(1), CLOSED)]);
+    assert_eq!(
+        [unit.sweep(EARLY), case.open().sweep(EARLY)],
+        [closed.clone(), closed]
+    );
+    assert_eq!(unit.sent(job(1)), Ok(()));
+    assert_eq!(case.open().sweep(EARLY), Ok(vec![]));
+    case.finish();
+}
+
+#[test]
 fn a_pass_ends_an_instance_when_the_handed_time_reaches_its_limit() {
     let (case, unit, first) = provisioned("limit");
     let last = Timestamp::from_millis(u64::MAX);
@@ -165,7 +187,7 @@ fn a_pass_ends_an_instance_when_the_handed_time_reaches_its_limit() {
         instance: first,
         until: UNTIL,
     }];
-    for until in [last, UNTIL] {
+    for until in [Timestamp::from_millis(u64::MAX - 1), UNTIL] {
         let instance = unit.provision(task(1), until).expect("provision answers");
         held.push(LiveInstance { instance, until });
     }
@@ -178,7 +200,8 @@ fn a_pass_ends_an_instance_when_the_handed_time_reaches_its_limit() {
     assert_eq!(unit.sweep(UNTIL), Ok(closed.to_vec()), "at the limit");
     assert_eq!(unit.held(task(1)), Ok(vec![held[1]]));
     assert_eq!(unit.sent(job(1)), Ok(()), "a job of an ended instance");
-    unit.sweep(last).expect("a pass");
+    let second = Ok(vec![closed[1].clone()]);
+    assert_eq!(unit.sweep(last), second, "1 ms behind the limit");
     assert_eq!(unit.held(task(1)), Ok(vec![]), "ahead of the host's clock");
     let next = unit.provision(task(1), UNTIL);
     assert_eq!(next, Ok(Instance::new(4)), "an ended number stands");
