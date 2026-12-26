@@ -81,8 +81,12 @@ and the sentence is a row of the documents list.
   They do not show a real power cut of the host, a disk that loses confirmed writes, a torn sector or the second region.
 - On a disk that reports a lost write as done, an accepted event of 512 bytes that was answered 202 was absent behind a kill
   inside the sync of a log and a start, in 3 of 3 runs, while the service read healthy. With five events of 1 MB, each start
-  refused until the volume was mounted anew, in 9 of 9. The stores' full durability rests on the sync's answer, and no conduct
-  at a restart keeps what a device dropped behind its own answer.
+  was refused until the volume was mounted anew in 11 of 12 runs. In 6 of those 12 runs events handled ahead of the fault were
+  damaged, and one such run opened healthy at its first start. The cause as measured: at a start the service drops the
+  cached pages of each log and keeps those of its main file, so on such a disk it pairs a main file of the cache with a log of
+  the volume. With the main files' cached pages dropped too, 0 of 3 runs were refused and 0 of 3 had earlier events damaged,
+  with the events of the fault absent in each. The loss of the events of the fault rests on the sync's answer. The refusals
+  and the damage of earlier events are the start's own pairing, which a later ticket changes.
 - In a harsher model, where a refused sync of a directory loses the names that waited on it while later syncs pass, one
   cell loses: behind a clean stop, with the root's sync refused at the first put of the next start and the process ended
   inside that call, the restart answers arrivals whose payloads a power loss then takes, with the service healthy. That
