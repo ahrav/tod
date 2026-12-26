@@ -9658,7 +9658,7 @@ mod cq_17_a_root_has_one_owning_process {
                 .collect()
         };
         let marks = at("tod::serve::setup::restoring(root)");
-        let (locks, opens) = (at("stores::lock(root)"), at("stores::open(root)"));
+        let (locks, opens) = (at("stores::lock(root)"), at("stores::open_as_found(root)"));
         matches!(
             (&marks[..], &locks[..], &opens[..]),
             ([2, second], [lock], [open]) if lock < second && second < open
@@ -9676,7 +9676,7 @@ mod cq_17_a_root_has_one_owning_process {
         let second = main.rfind(read).expect("the second read");
         let removed = format!("{}{}", &main[..second], &main[second + read.len()..]);
         assert!(!twice(&removed), "the second read removed");
-        let open = "    let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;\n";
+        let open = "    let stores = stores::open_as_found(root).map_err(|error| Unopened::Failed(Some(error)))?;\n";
         let behind = removed.replacen(open, &format!("{open}{read}"), 1);
         assert!(!twice(&behind), "the second read behind the open");
         let lock = "    let lease = stores::lock(root)";
@@ -9714,7 +9714,7 @@ mod cq_17_a_root_has_one_owning_process {
         let word = [
             "tod::serve::setup::restoring(root)",
             guard,
-            "stores::open(root)",
+            "stores::open_as_found(root)",
         ];
         let discarded = main.replace(guard, "let _ = lease.stands(root);");
         assert!(
@@ -9943,9 +9943,13 @@ mod the_status_judges_a_root_as_a_start_does {
     use support::Ran;
     use tod::serve::health::{Reason, Refusal};
     use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
-    use tod_core::records::{CompartmentId, Key, Position, SourceCursor, SourceId};
+    use tod_core::records::{
+        CancelRule, CompartmentId, CorrelationId, Key, Position, ScopeId, Serves, SourceCursor,
+        SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
+    };
 
     const FAILED: &str = "tod status: the stores did not open: ";
+    const OWN: u64 = tod_core::records::FORM_LEVEL.get();
 
     pub(super) fn word(word: &str, root: &Path, task: Option<&str>) -> Ran {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
@@ -10176,6 +10180,152 @@ mod the_status_judges_a_root_as_a_start_does {
             (line(0, 0, "ended"), store),
             "a root at its end"
         );
+        case.finish();
+    }
+
+    fn records_file(root: &Path) -> rusqlite::Connection {
+        let main = root.join("records").join(tod_store_sqlite::FILE_NAME);
+        rusqlite::Connection::open(main).expect("the record store's file")
+    }
+
+    fn level(root: &Path) -> u64 {
+        let statement = "SELECT form_level FROM meta WHERE id = 1";
+        let read = records_file(root).query_row(statement, [], |row| row.get::<_, i64>(0));
+        read.expect("the meta row").cast_unsigned()
+    }
+
+    fn lower(root: &Path) {
+        let statement = "UPDATE meta SET form_level = 1 WHERE id = 1";
+        let lowered = records_file(root).execute(statement, []);
+        assert_eq!(lowered.expect("one statement"), 1, "the meta row");
+    }
+
+    fn versions(root: &Path) -> Vec<(u8, i64)> {
+        let connection = records_file(root);
+        let mut rows = connection
+            .prepare("SELECT kind, version FROM record ORDER BY kind, key")
+            .expect("the rows' statement");
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.and_then(Iterator::collect).expect("the rows")
+    }
+
+    fn twins(name: &str, records: impl Fn(ScopeId) -> Vec<Record>) -> [Case; 2] {
+        [OWN, 1].map(|form_level| {
+            let case = Case::new(&format!("{name}-{form_level}"));
+            assert_eq!(start(&case), 0);
+            support::append(&case.layout(), &["a"]);
+            assert_eq!(start(&case), 0);
+            let store = support::open_records(&case.layout(), &StoreClock::at(START));
+            for record in records(support::registered(&store)) {
+                let put = Transaction::new().put(record, Expect::Absent);
+                store.commit(put).expect("a record of the case");
+            }
+            drop(store);
+            if form_level == 1 {
+                lower(case.layout().data());
+            }
+            assert_eq!(level(case.layout().data()), form_level);
+            case
+        })
+    }
+
+    fn ended_alike(twins: &[Case; 2], name: &str, task: Option<&str>) -> String {
+        const VARIES: [&str; 2] = ["last_behind", "retired"];
+        let word_shown = |word: &str| match word.split_once('=') {
+            Some((key, value))
+                if value != "-" && (key.ends_with("_ms") || VARIES.contains(&key)) =>
+            {
+                key.to_owned()
+            }
+            _ => word.to_owned(),
+        };
+        let line_shown = |line: &str| {
+            let words: Vec<String> = line.split(' ').map(word_shown).collect();
+            words.join(" ")
+        };
+        let ended = |case: &Case| {
+            let ran = word(name, case.layout().data(), task);
+            assert_eq!((ran.status.code(), stderr(&ran)), (Some(0), String::new()));
+            let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+            let lines: Vec<String> = out.lines().map(line_shown).collect();
+            (lines.join("\n"), versions(case.layout().data()), out)
+        };
+        let [(raised, rows, _), (lowered, found, out)] = twins.each_ref().map(ended);
+        let store = |form_level: u64| format!("\nstore form_level={form_level} layout=4\n");
+        let raised = raised.replace(&store(OWN), &store(1));
+        assert_eq!(lowered, raised, "{name}: the printed words");
+        assert_eq!(found, rows, "{name}: the rows' versions");
+        let levels = twins.each_ref().map(|case| level(case.layout().data()));
+        assert_eq!(levels, [OWN, 1], "{name}: the form levels behind the word");
+        out
+    }
+
+    #[test]
+    fn l3_status_and_replace_spool_end_alike_and_leave_the_form_level_they_find() {
+        let twins = twins("status-judged-found", |_| Vec::new());
+        let data = twins[1].layout().data().to_path_buf();
+        let note = (RecordKind::Note.code(), 1);
+        assert!(!versions(&data).contains(&note), "ahead of the status");
+        let status = ended_alike(&twins, "status", None);
+        let store = "store form_level=1 layout=4";
+        assert!(status.lines().any(|line| line == store), "{status}");
+        assert!(versions(&data).contains(&note), "the alert's note");
+        let replaced = ended_alike(&twins, "replace-spool", None);
+        let head = "spool source=intake left_ahead=1048575 left_behind=1048576 ";
+        assert!(replaced.starts_with(head), "{replaced}");
+        twins.into_iter().for_each(Case::finish);
+    }
+
+    #[test]
+    fn l4_pause_resume_and_cancel_end_alike_and_leave_the_form_level_they_find() {
+        let at = Timestamp::from_millis(START);
+        let id = TaskId::mint(at, 0x527).expect("a task id");
+        let twins = twins("status-judged-found-words", |scope| {
+            let compartment = CompartmentId::of(scope);
+            let mut task = Task::new(id, Serves::Goal, scope, compartment, at);
+            task.state = TaskState::Waiting;
+            let wait = Wait::new(
+                CorrelationId::mint(at, 0x527).expect("a correlation id"),
+                id,
+                Trigger::CompletionEvent,
+                Timestamp::from_millis(START + 3_600_000),
+                CancelRule::WithTask,
+                scope,
+                compartment,
+                at,
+            );
+            vec![Record::Task(task), Record::Wait(wait)]
+        });
+        let data = twins[1].layout().data().to_path_buf();
+        let paused = ended_alike(&twins, "pause", None);
+        assert!(paused.contains(" paused=yes "), "{paused}");
+        let resumed = ended_alike(&twins, "resume", None);
+        assert!(resumed.contains(" paused=no "), "{resumed}");
+        let id = id.to_string();
+        let cancelled = ended_alike(&twins, "cancel", Some(&id));
+        assert_eq!(cancelled, format!("task id={id} state=cancelled\n"));
+        let wait = (RecordKind::Wait.code(), 2);
+        assert!(versions(&data).contains(&wait), "the wait is put again");
+
+        let bare = twins[1].root().join("bare");
+        drop(tod::stores::create(&bare).expect("a root of two stores"));
+        lower(&bare);
+        let ran = word("status", &bare, None);
+        assert_eq!((ran.status.code(), stderr(&ran)), (Some(0), String::new()));
+        assert_eq!(level(&bare), 1, "the status of a root of two stores");
+        twins.into_iter().for_each(Case::finish);
+    }
+
+    #[test]
+    fn l5_a_start_raises_a_store_below_the_binary_s_form_level_and_the_status_prints_it() {
+        let case = Case::new("status-judged-raised");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower(&data);
+        assert_eq!(level(&data), 1, "ahead of the start");
+        assert_eq!(start(&case), 0);
+        assert_eq!(level(&data), OWN, "behind the start");
+        assert_eq!(lines(&case).1, format!("store form_level={OWN} layout=4"));
         case.finish();
     }
 

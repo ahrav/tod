@@ -6,9 +6,10 @@
 //! A caller takes an exclusive advisory lock on a directory through `lock` or `lock_within`; `create` and `open`
 //! leave every lock to their caller.
 //!
-//! The caller holds the root's lock while it runs `drop_logs` before `open` or `open_on`.
+//! The caller holds the root's lock while running `drop_logs` before calling `open`, `open_on`, `open_as_found` or
+//! `open_as_found_on`.
 //!
-//! Callers run `HostFns::read_pairs` before `open` or `open_on`.
+//! Callers run `HostFns::read_pairs` before `open`, `open_on`, `open_as_found` or `open_as_found_on`.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
@@ -157,16 +158,37 @@ fn create_with(
 /// can write; `OneOfTwo` when exactly one store path exists; `NotFull` for a blob store of another durability;
 /// and `Quarantined` when the record store's handle holds a fault, with both handles dropped. `open` wraps
 /// adapter errors in `Records` or `Blobs`.
+///
+/// `open` raises the record store's form level if it is below this binary's level.
 pub fn open(root: &Path) -> Result<Stores, Error> {
     open_on(root, Arc::new(system_clock))
 }
 
+/// `open_as_found` preserves the store's existing form level.
+pub fn open_as_found(root: &Path) -> Result<Stores, Error> {
+    open_as_found_on(root, Arc::new(system_clock))
+}
+
 /// `open_on` is `open` with `clock` as the record store's clock.
+/// `open_on` raises the record store's form level if it is below this binary's level.
 ///
 /// # Errors
 ///
 /// The errors of `open`.
 pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    open_by(root, clock, SqliteStore::open)
+}
+
+/// `open_as_found_on` preserves the record store's existing form level.
+pub fn open_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    open_by(root, clock, SqliteStore::open_as_found)
+}
+
+fn open_by(
+    root: &Path,
+    clock: HostClock,
+    open: fn(&Path, HostClock) -> Result<SqliteStore, tod_store_sqlite::OpenError>,
+) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     check_private_root(&root).map_err(root_error)?;
     one_of_two(&root)?;
@@ -174,7 +196,7 @@ pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
     if blobs.durability() != Durability::Full {
         return Err(Error::NotFull(blobs.durability()));
     }
-    let records = SqliteStore::open(&root.join(RECORDS), clock).map_err(Error::Records)?;
+    let records = open(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     Ok(Stores { records, blobs })
 }
