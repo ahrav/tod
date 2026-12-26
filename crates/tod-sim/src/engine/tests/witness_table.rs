@@ -639,6 +639,7 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
                 assert_eq!(held.state, TaskState::Running, "{put:?}");
                 assert!(claimant.is_some() && held.lease_holder != claimant);
                 held.fencing_token = later(stored, 1);
+                held.grants_since_step += 1;
                 held.lease_expires_at = Some(Timestamp::from_millis(now + LEASE_TERM_MS));
                 match put {
                     Nested::KeepsHolder
@@ -1236,6 +1237,7 @@ fn kept_first_holder(oracle: Oracle) -> Shown {
         let first_holder = held.lease_holder;
         let expiry = Timestamp::from_millis(run.world.store_time().as_millis() + LEASE_TERM_MS);
         held.fencing_token = later(held.fencing_token, 1);
+        held.grants_since_step += 1;
         held.lease_expires_at = Some(expiry);
         let store = run.world.host().record_store();
         let version = store

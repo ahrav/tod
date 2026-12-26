@@ -120,6 +120,7 @@ mod sim {
         graded!(a_step_over_the_bound_is_refused_under_its_lease);
         graded!(a_worker_runs_the_plan_s_rows);
         graded!(a_worker_runs_the_plan_s_rows_by_pages_of_two);
+        graded!(a_worker_runs_a_task_at_the_restart_bound_behind_its_rest);
     }
     mod i11 {
         graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
@@ -839,6 +840,7 @@ mod witness {
     use tod_sim::faults::{KIND_FIRED, Profile};
     use tod_sim::plan_tasks::Shape;
     use tod_sim::report::{Case, Decision, Oracle, sweep};
+    use tod_sim::roles::restarts::witness as restarts;
     use tod_sim::roles::tasks::witness as roles;
     use tod_sim::roles::waits::witness as waits;
     use tod_sim::roles::worker::witness as worker;
@@ -846,7 +848,7 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 54] = [
+    const WITNESSES: [(&str, Option<&str>); 55] = [
         (engine::ROW_2, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
@@ -901,6 +903,7 @@ mod witness {
         (engine::RESUME_OWED, Some(wait_cases::I6_WORKER)),
         (engine::BIND_OWED, Some(wait_cases::I6_WORKER)),
         (engine::TAKE_IN_OWED, Some(wait_cases::I6_WORKER)),
+        (restarts::BOUND, Some(wait_cases::I6_RESTED)),
     ];
 
     /// The sweep uses `ORACLE_SEED` to compare `Oracle::On` with `Oracle::Off` and check the expected premises.
@@ -1068,7 +1071,7 @@ mod witness {
 
     /// Each tuple names a wait case. The first list identifies oracle functions that must record a premise for
     /// every seed in `0..64`; the second list identifies those that must record one for one seed at least.
-    const JUDGED: [(&str, &[&str], &[&str]); 6] = [
+    const JUDGED: [(&str, &[&str], &[&str]); 7] = [
         (
             wait_cases::I3,
             &["i3_c", "end_waits", "commit_step", "end_work"],
@@ -1098,6 +1101,11 @@ mod witness {
             wait_cases::I6_PAGED,
             &["pass_fence", "i6_c", "end_work"],
             &[],
+        ),
+        (
+            wait_cases::I6_RESTED,
+            &["pass_fence", "i6_c", "end_work"],
+            &["rests"],
         ),
     ];
 
