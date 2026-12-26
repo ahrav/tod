@@ -1562,6 +1562,37 @@ mod tests {
             .expect("the case's names are removed");
     }
 
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[test]
+    fn a_failed_advice_of_the_log_alone_answers_log_with_the_main_file_and_reads_no_lease_back() {
+        let case = scratch("failed-log-advice");
+        let [main, log] = ["a.db", "a.db-wal"].map(|name| case.path().join(name));
+        fs::write(&main, "").expect("a main file");
+        fs::write(&log, "x").expect("a log of one byte");
+        let [main_file, log_file] = [&main, &log].map(|file| told(fs::metadata(file)));
+        let files = || TOLD.lock().expect("the log and the advised files");
+        files().push(log_file.clone());
+        let answer = super::drop_logs(
+            std::slice::from_ref(&main),
+            |path| File::open(path).map(Some),
+            |file| {
+                let mut files = TOLD.lock().expect("the log and the advised files");
+                files.push(told(file.metadata()));
+                match files.last() == files.first() {
+                    true => Err(ErrorKind::TimedOut.into()),
+                    false => Ok(true),
+                }
+            },
+            |_| panic!("a lease is read back behind the log's failed advice"),
+        );
+        assert_eq!(answer, Err(Error::Log(main.clone(), ErrorKind::TimedOut)));
+        let advised = files().split_off(1);
+        assert_eq!(advised, [main_file, log_file], "the main file first");
+        case.remove(&[log, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
     #[test]
     fn main_files_judges_ahead_of_its_listing_and_answers_the_compartments_by_name() {
         let case = scratch("mains-order");
