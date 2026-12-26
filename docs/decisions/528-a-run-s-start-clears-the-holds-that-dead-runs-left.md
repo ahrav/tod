@@ -41,8 +41,11 @@ the entries at its position:
   `acceptance_p5_model.rs`, start no run through `tod_kernel::Worker`. A change that lets it watch such a start admits, for
   a cleared hold, exactly one `Guard::Fence` of the starting lease's task and token, and keeps the rule for every other
   settle.
-- **A failed pass ends no wake.** The pass ends at its first failed read or commit. What it cleared stays cleared, the
-  worker drops the error and the run starts. The next start of the scope runs the pass again.
+- **A failed pass ends no wake.** The pass ends at the first of these: a refused lease check ahead of the first hold; a
+  read that the store fails; a settle's commit that fails, that the fence refuses or that still conflicts at the last
+  attempt; and a settle whose sum passes the range of the row's settled spend. A hold of limit 8 is none of them: it stands
+  and the pass goes on to the next hold. What the pass cleared stays cleared, the worker drops the error and the run starts.
+  The next start of the scope runs the pass again.
 - **The cap of a settle-lost charge.** An answer costs at most its quote, so the cap changes no charge where the entry is
   the call's own. It binds in the fourth limit below.
 
@@ -75,8 +78,11 @@ reading of the clock.
    (`241-with-two-workers-a-long-provider-call-is-paid-twice.md`).
 8. A hold whose run has no checkpoint entry stands, since nothing names its task. `provider_call` requires that entry
    ahead of its reservation, so only a damaged or edited store holds such a hold. A hold stands too where the entry at the
-   checkpoint's id names another run or holds another kind. An entry with the right run and kind whose task alone was edited
-   is trusted.
+   checkpoint's id names another run or holds another kind. A checkpoint entry with the right run and kind whose task alone
+   was edited is trusted. Two more shapes stand: a hold whose checkpoint names a task with no row, and a hold where an entry
+   that the pass reads at the call's position names another task or run or holds another kind. No verb removes a task's row,
+   so only a damaged or edited store holds either. The pass settles no hold of this limit, at any charge, and each counts
+   against the cap until its rows are repaired.
 9. A hold whose correlation id a second hold of the row shares stands. `Spend::admit` keeps the ids of a row distinct, so
    only a damaged or edited store holds such a row.
 
@@ -162,6 +168,12 @@ The same module holds three cases from the first review round, each red on the c
 alone. `a_dead_hold_whose_id_a_second_hold_shares_stands_alone` and
 `a_hold_whose_checkpoint_id_holds_another_entry_stands_alone` hold limits 9 and 8 over a row and an entry written past the
 kernel.
+
+Two more cases of the module hold the two further shapes of limit 8. Each places a valid dead hold behind the damaged one,
+asserts that the valid one alone is settled in the same pass, and is red on the code ahead of the change:
+`a_hold_whose_owner_task_has_no_row_stands_alone` answers the reads of the owner task as absent, and
+`a_hold_whose_call_s_entry_names_another_task_run_or_kind_stands_alone` writes the damaged entry past the kernel, at each of
+the ids of the `request`, `output`, `fault` and `late-output` entries in turn.
 
 The modules `dead_holds` and `dead_holds_plants` stand outside every judged prefix, by the ruling of the campaign's lead on
 26 December 2026. The per-seed command of issue 239, whose filter is `acceptance::p5::`, selects none of their cases. This

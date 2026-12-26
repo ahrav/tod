@@ -2540,6 +2540,74 @@ mod dead_holds {
             assert_eq!(spent(&world), (price(&bodies[1]), standing), "{leg}");
         }
     }
+
+    fn two_ended_calls(
+        world: &World,
+        policy: &ProviderPolicy,
+        bodies: &[Vec<u8>; 2],
+        kill: u64,
+    ) -> [(TaskId, RunId); 2] {
+        let calls = [("damaged", kill, &bodies[0]), ("whole", 4, &bodies[1])];
+        let owners = calls.map(|(key, kill, body)| {
+            let task = world.task(key);
+            let mut hand = started(world, policy, std::slice::from_ref(body));
+            dies_in_its_call(&mut hand, kill);
+            world.rig.kernel.cancel_task(task).unwrap();
+            (task, run_of(world, task))
+        });
+        world.at(START + 60_000);
+        world.task("starts");
+        owners
+    }
+
+    #[test]
+    fn a_hold_whose_owner_task_has_no_row_stands_alone() {
+        let name = "a_hold_whose_owner_task_has_no_row_stands_alone";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+        let [(owner, run), _] = two_ended_calls(&world, &policy, &bodies, 4);
+        let mut hand = caller(&world, &policy, &[]);
+        hand.store.answer_absent(Some(Key::Task(owner)));
+        hand.start();
+        let stands = (quote(&bodies[0]), START, Some((run, 0)));
+        assert_eq!(spent(&world), (price(&bodies[1]), vec![stands]));
+    }
+
+    #[test]
+    fn a_hold_whose_call_s_entry_names_another_task_run_or_kind_stands_alone() {
+        let name = "a_hold_whose_call_s_entry_names_another_task_run_or_kind_stands_alone";
+        let mut draws = Stream::new(tod_seed(), name);
+        for label in [
+            TraceLabel::Request,
+            TraceLabel::Output,
+            TraceLabel::Fault,
+            TraceLabel::LateOutput,
+        ] {
+            for field in ["task", "run", "kind"] {
+                let policy = provider_policy(&mut draws);
+                let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+                let world = World::new();
+                world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+                let [(owner, run), (task, other)] = two_ended_calls(&world, &policy, &bodies, 3);
+                let mut planted = entries(&world, owner, TraceLabel::Request).remove(0);
+                planted.id = run_entry_id(run, label, 0);
+                planted.kind = label.kind();
+                match field {
+                    "task" => planted.task = task,
+                    "run" => planted.run = other,
+                    _ => planted.kind = TraceLabel::Input.kind(),
+                }
+                world.rig.put(Record::TraceEntry(planted));
+                let _hand = started(&world, &policy, &[]);
+                let stands = (quote(&bodies[0]), START, Some((run, 0)));
+                let want = (price(&bodies[1]), vec![stands]);
+                assert_eq!(spent(&world), want, "{label:?}, another {field}");
+            }
+        }
+    }
 }
 
 mod acceptance {

@@ -214,7 +214,8 @@ impl Kernel {
     }
 
     /// `run` is the run that starts under `lease`. A failed read or commit ends the pass, and each hold settled ahead
-    /// of it stays settled. For the dead-hold settlement rules, see
+    /// of it stays settled. A hold for which `dead_charge` returns `NotFound(Key::Task(_))` or `WrongTask` stays
+    /// reserved, and the pass goes on to the next hold. For the dead-hold settlement rules, see
     /// `docs/decisions/528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`.
     pub(crate) fn clear_dead_holds(&self, lease: &Lease, run: RunId) -> Result<(), KernelError> {
         let (task, _) = self.running(lease)?;
@@ -222,7 +223,11 @@ impl Kernel {
             return Ok(());
         };
         for hold in row.holds {
-            if let Some(charge) = self.dead_charge(task.id, run, &hold)? {
+            let charge = match self.dead_charge(task.id, run, &hold) {
+                Err(KernelError::NotFound(Key::Task(_)) | KernelError::WrongTask) => None,
+                judged => judged?,
+            };
+            if let Some(charge) = charge {
                 self.settle_applied(task.scope, hold.correlation, charge, Some((lease, &hold)))?;
             }
         }
