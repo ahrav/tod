@@ -10503,6 +10503,96 @@ mod directory_sync {
             remove(&dir);
         }
 
+        fn synced(dir: &Path, handle: &File) -> std::io::Result<String> {
+            let found = handle.metadata()?;
+            let same = |path: &Path| {
+                fs::metadata(path)
+                    .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()))
+            };
+            Ok(if same(&log(dir)) {
+                format!("the log at {}", found.len())
+            } else if same(dir) {
+                "the directory".to_owned()
+            } else {
+                "another file".to_owned()
+            })
+        }
+
+        #[test]
+        fn a_raise_beside_a_log_that_holds_no_byte_takes_one_write_lock_and_syncs_the_log_once() {
+            let dir = closed_store("raise-beside-no-byte");
+            let set = connect(&dir).execute("UPDATE meta SET form_level = 2", []);
+            assert_eq!(set, Ok(1), "the meta row takes level 2");
+            assert_eq!(len(&dir), None, "no log stands behind the lowering");
+            let begun = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&begun);
+            let mut marked = false;
+            let hook = move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Pragma {
+                        pragma_name: "journal_mode",
+                        ..
+                    } => marked = true,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } if marked => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            };
+            let mut connection = connect(&dir);
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let syncs = std::cell::RefCell::new(Vec::new());
+            let sync = |handle: &File| {
+                syncs.borrow_mut().push(synced(&dir, handle)?);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let store = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+            let store = store.expect("the raising call");
+            assert_eq!(
+                syncs.into_inner(),
+                ["the log at 0", "the directory"],
+                "the gate's sync of the empty log, then the directory"
+            );
+            let begun = begun.load(Ordering::SeqCst);
+            assert_eq!(begun, 1, "the raise's BEGIN alone behind the checks");
+            assert_eq!(store.form_level(), 3, "the handle's level");
+            whole(&store, subject(1));
+            drop(store);
+            assert_eq!(stored_level(&dir), 3, "the meta row's level");
+            remove(&dir);
+        }
+
+        #[test]
+        fn an_open_as_found_beside_a_log_at_level_2_compares_and_empties_the_log_once() {
+            let dir = logged_at(2);
+            let syncs = std::cell::RefCell::new(Vec::new());
+            let sync = |handle: &File| {
+                syncs.borrow_mut().push(synced(&dir, handle)?);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let as_found = crate::Older::AsFound;
+            let store = SqliteStore::enter_by(&dir, clock(), as_found, &open, &sync);
+            let store = store.expect("the open as found");
+            assert_eq!(
+                syncs.into_inner(),
+                ["the log at 8272", "the log at 0", "the directory"],
+                "one comparison and one emptying"
+            );
+            assert_eq!(store.form_level(), 2, "the handle's level");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
+            assert_eq!(stored_level(&dir), 2, "the meta row's level");
+            remove(&dir);
+        }
+
         fn entry(dir: &Path) -> Option<(usize, bool)> {
             let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
             let key = (found.dev(), found.ino());
