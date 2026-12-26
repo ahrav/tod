@@ -17,7 +17,7 @@ use tod_runner_child::Launch;
 use crate::PART;
 use crate::agent::{self, Act, Report};
 use crate::peer::identity::Identity;
-use crate::peer::{self, GRACE, Part};
+use crate::peer::{self, GRACE, Part, guarded};
 use crate::peer_loop::{NO_FIFO, QUIET, Sessions, VARIABLE};
 use crate::world::{Wired, World};
 
