@@ -2437,6 +2437,109 @@ mod dead_holds {
         answers(&mut third, 1);
         assert_eq!(spent(&world), (price(&bodies[1]), vec![]));
     }
+
+    #[test]
+    fn a_live_hold_placed_again_under_a_judged_hold_s_id_stands() {
+        let name = "a_live_hold_placed_again_under_a_judged_hold_s_id_stands";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let room = draws.between(1, 900);
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + room);
+        let task = world.task("dead");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 4);
+        let id = world.spend().expect("a spend row").holds[0].correlation;
+        let run = run_of(&world, task);
+
+        past_the_lease(&world, task);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let (peer, _, _) = world.second();
+        let lease = peer.claim(world.task("live")).unwrap();
+        let scope = world.rig.scope;
+        let output = Key::TraceEntry(run_entry_id(run, TraceLabel::Output, 0));
+        let nothing = Cost::from_billionths(0);
+        second.store.after_get(output, move || {
+            peer.settle_spend(scope, id, nothing).unwrap();
+            let amount = Cost::from_billionths(room);
+            peer.reserve_spend(&lease, id, amount).unwrap();
+        });
+        let now = world.expiry(task) - 30_000;
+        assert_eq!(second.did(), PassKind::Started);
+        assert_eq!(spent(&world), (0, vec![(room, now, None)]));
+    }
+
+    #[test]
+    fn a_dead_hold_whose_id_a_second_hold_shares_stands_alone() {
+        use tod_core::records::Hold;
+        let name = "a_dead_hold_whose_id_a_second_hold_shares_stands_alone";
+        let mut draws = Stream::new(tod_seed(), name);
+        for (at, leg) in ["ahead", "behind"].into_iter().enumerate() {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+            let task = world.task("shared id");
+            let mut first = started(&world, &policy, &bodies[..1]);
+            dies_in_its_call(&mut first, 3);
+            past_the_lease(&world, task);
+            let mut second = started(&world, &policy, &bodies[1..]);
+            dies_in_its_call(&mut second, 4);
+
+            let mut row = world.spend().expect("a spend row");
+            let small = Cost::from_billionths(draws.between(1, 900));
+            let twin = Hold::new(row.holds[0].correlation, small, row.holds[0].reserved_at);
+            row.holds.insert(at, twin);
+            world.rig.put(Record::Spend(row));
+            let (_, planted) = spent(&world);
+            assert_eq!((planted.len(), planted[at].2), (3, None), "{leg}");
+            for start in ["the next start", "a repeated start"] {
+                past_the_lease(&world, task);
+                let _hand = started(&world, &policy, &[]);
+                let now = world.expiry(task) - 30_000;
+                assert!(now >= START + 60_000, "{leg}, {start}: past the bound");
+                let standing = (price(&bodies[1]), planted[..2].to_vec());
+                assert_eq!(spent(&world), standing, "{leg}, {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hold_whose_checkpoint_id_holds_another_entry_stands_alone() {
+        let name = "a_hold_whose_checkpoint_id_holds_another_entry_stands_alone";
+        let mut draws = Stream::new(tod_seed(), name);
+        for leg in ["another run", "another kind"] {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+            let held = world.task("held");
+            let mut first = started(&world, &policy, &bodies[..1]);
+            dies_in_its_call(&mut first, 2);
+            let starts = world.task("starts");
+            let mut second = started(&world, &policy, &bodies[1..]);
+            dies_in_its_call(&mut second, 4);
+            let (_, holds) = spent(&world);
+            assert_eq!(holds.len(), 2, "{leg}");
+
+            world.at(START + 40_000);
+            let (peer, _, _) = world.second();
+            peer.claim(held).unwrap();
+            let mut planted = entries(&world, held, TraceLabel::Checkpoint).remove(0);
+            assert_eq!(planted.run, run_of(&world, held));
+            planted.task = starts;
+            match leg {
+                "another run" => planted.run = run_of(&world, starts),
+                _ => planted.kind = TraceLabel::Request.kind(),
+            }
+            world.rig.put(Record::TraceEntry(planted));
+            let _third = started(&world, &policy, &[]);
+            let standing = holds[..1].to_vec();
+            assert_eq!(spent(&world), (price(&bodies[1]), standing), "{leg}");
+        }
+    }
 }
 
 mod acceptance {

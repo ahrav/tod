@@ -20,6 +20,9 @@ planted build that passed every case of `tod-kernel` before it.
   takes a failed commit of a settle as no settle and goes on to the next hold. Row H6 refuses the last hold's commit,
   and the case of the failed reads fails a read.
 
+The module stands outside every judged prefix.
+`528-a-run-s-start-clears-the-holds-that-dead-runs-left.md` gives the ruling and the command that runs its cases at a seed.
+
 **Two planted builds read as equal.** Each passes every case of `tod-kernel`, and the configuration takes no entry
 and no skip attribute for it, by "Report equivalent mutants in the raw count".
 

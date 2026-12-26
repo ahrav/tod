@@ -179,25 +179,32 @@ impl Kernel {
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
     /// matching hold is missing.
     ///
-    /// With `Some(lease)`, `settle_applied` commits under that lease's fence.
+    /// With `Some((lease, judged))`, `settle_applied` commits under that lease's fence, and it returns `Ok(false)`
+    /// unless `judged` is the only hold of the row under `correlation`.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
         correlation: CorrelationId,
         charge: Cost,
-        fence: Option<&Lease>,
+        dead: Option<(&Lease, &Hold)>,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
                 return Ok(Plan::Done(false));
             };
+            if let Some((_, judged)) = dead {
+                let named = row.holds.iter().filter(|h| h.correlation == correlation);
+                if named.ne([judged]) {
+                    return Ok(Plan::Done(false));
+                }
+            }
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
                     let mut put =
                         Transaction::new().put(Record::Spend(next), Expect::Version(version));
-                    if let Some(lease) = fence {
+                    if let Some((lease, _)) = dead {
                         put = put.fence(lease.task, lease.token);
                     }
                     Ok(Plan::Commit(put, true))
@@ -216,7 +223,7 @@ impl Kernel {
         };
         for hold in row.holds {
             if let Some(charge) = self.dead_charge(task.id, run, &hold)? {
-                self.settle_applied(task.scope, hold.correlation, charge, Some(lease))?;
+                self.settle_applied(task.scope, hold.correlation, charge, Some((lease, &hold)))?;
             }
         }
         Ok(())
@@ -237,8 +244,12 @@ impl Kernel {
             .as_millis()
             .saturating_sub(hold.reserved_at.as_millis());
         let at_bound = age >= CALL_BOUND_MS;
-        let checkpoint = Key::TraceEntry(run_entry_id(run, TraceLabel::Checkpoint, 0));
-        let Some((checkpoint, _)) = self.load::<TraceEntry>(&checkpoint)? else {
+        let label = TraceLabel::Checkpoint;
+        let checkpoint = Key::TraceEntry(run_entry_id(run, label, 0));
+        let checkpoint = self.load::<TraceEntry>(&checkpoint)?;
+        let Some((checkpoint, _)) = checkpoint
+            .filter(|(entry, _)| entry.run == run && entry.kind.as_str() == label.as_str())
+        else {
             return Ok(None);
         };
         let (owner, _) = self.fetch::<Task>(Key::Task(checkpoint.task))?;

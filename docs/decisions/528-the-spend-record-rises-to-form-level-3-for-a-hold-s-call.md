@@ -96,7 +96,15 @@ In the other files:
 - `190-a-put-s-schema-version-follows-its-kind-s-level.md`: "2 for `Event` and `TraceEntry`, 1 for every other kind".
 - `190-what-the-level-2-fields-of-event-and-traceentry-mean.md`: "2 for `Event` and `TraceEntry`, 1 for the others".
 - `190-the-store-s-form-level-is-raised-at-open.md`: "a put of each of the ten other kinds writes level 1". A put of `Spend`
-  writes level 3.
+  writes level 3. The same file: "the highest level of any record kind, 2 in this change", which is 3; "a failed call leaves
+  the store whole at level 1 or at level 2", where a failed call now leaves the level the store had, 1 or 2, or 3; and of the
+  kill case's sites 2 and 3, "a peer reads level 2", where it reads level 3.
+- `364-the-record-store-s-third-layout-step-puts-pending-events-in.md`: "A new store's `meta` row holds `(1, 3, 2, 0)`", for
+  its third cell alone. The form level of a new store is 3.
+- `190-a-meta-table-with-a-second-row-is-refused-at-open.md`: "in a store at form level 1 and in one at form level 2". The two
+  cases also plant the second row in a store at form level 3.
+- `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: the example line of `tod version`, "form_level=2".
+  `tod version` prints `form_level=3`.
 - `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`: "A `Hold` holds `correlation: CorrelationId`, `amount: Cost` and
   `reserved_at: Timestamp`", and "The stored form stays at level 1".
 - `34-the-rules-that-keep-stored-bytes-stable.md`: "A record gains a field only at its end, after every existing field", and "a

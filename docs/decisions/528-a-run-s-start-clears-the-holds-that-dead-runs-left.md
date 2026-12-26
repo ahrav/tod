@@ -31,6 +31,16 @@ the entries at its position:
   later claim of the task therefore refuses the commit. A row that moved is read again and the settle is planned again,
   as `settle_spend` does, so a peer's hold on the row stands. A death inside the pass leaves each hold cleared or
   standing.
+- **The settled hold is the judged one.** A settle reads the row again and takes a hold by its correlation id. It settles
+  only where the row holds one hold under that id and that hold equals the one the pass classed. Otherwise the pass makes no
+  commit for it and goes on. `reserve_spend` admits an id again once its hold is settled, so a peer that settles the dead
+  hold between the two reads can place a live hold under the same id, and that hold stands.
+- **The fence and the judge of package 5.** A settle of the pass carries one guard, the starting lease's fence. A call's own
+  settle and `settle_spend` carry none, and the `Observer` of `crates/tod-kernel/tests/support/p5.rs` asserts "a settle
+  carries no guard" of every settle it sees. The two files that use that `Observer`, `acceptance_p5_cap.rs` and
+  `acceptance_p5_model.rs`, start no run through `tod_kernel::Worker`. A change that lets it watch such a start admits, for
+  a cleared hold, exactly one `Guard::Fence` of the starting lease's task and token, and keeps the rule for every other
+  settle.
 - **A failed pass ends no wake.** The pass ends at its first failed read or commit. What it cleared stays cleared, the
   worker drops the error and the run starts. The next start of the scope runs the pass again.
 - **The cap of a settle-lost charge.** An answer costs at most its quote, so the cap changes no charge where the entry is
@@ -64,7 +74,11 @@ reading of the clock.
    as a late output, and with two workers a long call is still paid twice
    (`241-with-two-workers-a-long-provider-call-is-paid-twice.md`).
 8. A hold whose run has no checkpoint entry stands, since nothing names its task. `provider_call` requires that entry
-   ahead of its reservation, so only a damaged or edited store holds such a hold.
+   ahead of its reservation, so only a damaged or edited store holds such a hold. A hold stands too where the entry at the
+   checkpoint's id names another run or holds another kind. An entry with the right run and kind whose task alone was edited
+   is read as it stands.
+9. A hold whose correlation id a second hold of the row shares stands. `Spend::admit` keeps the ids of a row distinct, so
+   only a damaged or edited store holds such a row.
 
 ## The sentences this file replaces
 
@@ -108,9 +122,10 @@ states it". A provider call's hold stays until a start clears it.
 
 In `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`: "`liveness::PER_WAKE`, 26" and "26 is a pass
 that starts a run: its clock read and the 25 calls of the worker's preparation of the run". The figure is 28: the pass
-reads the task and the spend row, so the preparation makes 27 calls. Each dead hold adds the reads of its class and its
-settle, and no run of the simulation makes a provider call. The largest credits that the file reports for one phase, 750
-and 516, were read with the term at 26.
+reads the task and the spend row, so the preparation makes 27 calls. By the code, each hold that names another run adds a
+reading of the clock and the reads of its class, also where it then stands, and each settle adds a read of the row and a
+commit. No run of the simulation makes a provider call, so `PER_WAKE` counts a start beside no such hold. The largest
+credits that the file reports for one phase, 750 and 516, were read with the term at 26.
 
 ## Weighed and not built
 
@@ -127,9 +142,12 @@ and 516, were read with the term at 26.
 
 Ten cases of `acceptance::p5` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` drive the pass through workers: one
 for each class, one for rule 2 with each class, one for the fence and the row's version, one for a failed pass, one for a
-failure at each read of the pass, one for the cap of limit 4, one for limit 8 and one for the first half of
-limit 2. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case holds the second half
-of limit 2, and none holds that a hold of the run that starts stands, since that run has made no call when the pass runs.
+failure at each of seven reads of the pass, one for the cap of limit 4, one for limit 8 and one for the first half of
+limit 2. The seven reads are the spend row, the clock, the old checkpoint, that checkpoint's task, the `request` entry, the
+`output` entry and the settle's read of the row. No case fails the read of the lease's task, of a `fault` entry or of a
+`late-output` entry. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case holds the
+second half of limit 2, and none holds that a hold of the run that starts stands, since that run has made no call when the
+pass runs.
 
 The module `dead_holds` of the same file holds six more cases, from the ticket's probe:
 `a_hold_s_age_runs_from_its_reservation_on_a_row_made_earlier` ages a hold from its own `reserved_at`,
@@ -138,6 +156,20 @@ The module `dead_holds` of the same file holds six more cases, from the ticket's
 `a_dead_call_behind_an_answered_one_that_was_never_sent_is_settled_at_nothing` classes a second call by its own position,
 `a_pass_makes_no_commit_behind_its_first_refused_one` ends a pass at its first refused commit, and
 `a_dead_hold_that_stands_refuses_another_run_of_its_scope` counts a standing dead hold against the cap.
+
+The same module holds three cases from the first review round, each red on the code ahead of its fix:
+`a_live_hold_placed_again_under_a_judged_hold_s_id_stands` reaches its state through `settle_spend` and `reserve_spend`
+alone. `a_dead_hold_whose_id_a_second_hold_shares_stands_alone` and
+`a_hold_whose_checkpoint_id_holds_another_entry_stands_alone` hold limits 9 and 8 over a row and an entry written past the
+kernel.
+
+The modules `dead_holds` and `dead_holds_plants` stand outside every judged prefix, by the ruling of the campaign's lead on
+26 December 2026. The per-seed command of issue 239, whose filter is `acceptance::p5::`, selects none of their cases. This
+command runs both modules at one seed of that set, 0 to 63, 4294967296 and 18446744073709551615:
+
+```text
+TOD_SEED=<n> cargo test -p tod-kernel --test acceptance_p5_takeover -- dead_holds
+```
 
 ## Rustdoc that this entry holds
 
