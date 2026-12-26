@@ -122,9 +122,21 @@ impl<'de> Visitor<'de> for Place {
                     map.next_value_seed(Self::Content)?;
                 }
                 (Self::Block | Self::Tool, "type") => kind = Some(map.next_value::<String>()?),
-                _ => {
+                (
+                    Self::Body { .. },
+                    "tool_choice" | "stop_sequences" | "temperature" | "top_p" | "top_k"
+                    | "thinking",
+                )
+                | (Self::Turn, "role")
+                | (
+                    Self::Block,
+                    "text" | "cache_control" | "citations" | "id" | "name" | "input"
+                    | "tool_use_id" | "is_error" | "thinking" | "signature" | "data",
+                )
+                | (Self::Tool, "name" | "input_schema" | "description" | "cache_control") => {
                     map.next_value::<IgnoredAny>()?;
                 }
+                _ => return ensure(false),
             }
             ensure(keys.insert(key))?;
         }
@@ -137,3 +149,6 @@ impl<'de> Visitor<'de> for Place {
         ensure(whole && keys.iter().all(listed))
     }
 }
+
+#[cfg(test)]
+mod tests;

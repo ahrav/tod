@@ -41,7 +41,9 @@ nothing inside one is judged: an address inside an `input_schema` is one such va
    type `file`. None of these stands in the table.
 2. The table is a closed list. A list of what to refuse misses each member that the form gains later. The cost of the
    closed list is a body that the service would take and the adapter refuses. The list grows by a decision file on a
-   measured body. A member that the table lists and `Place::visit_map` gives no arm is a free part.
+   measured body. A listed member is a free part only where an arm of `Place::visit_map` names it, and a key with no arm
+   is refused where it is read. A block's `type` can stand behind its other members, so a block's key is read against
+   the five kinds together, and the row of its own kind is checked where the block closes.
 3. A key that stands twice is refused in each object the check reads (the body, a turn, a block, a tool entry),
    whatever its values, and is unread inside a free part.
 
@@ -103,4 +105,5 @@ bound under the assumptions below. It leaves out the members that the ticket cou
 - The reader stops at 127 open objects and lists on the places it reads, so a body whose tool results nest deeper is
   refused. A free part has no such bound.
 - No case observes the time or the memory of the check. It reads a body twice, once for UTF-8 and once for the form,
-  and keeps the keys of the objects open at that point.
+  and keeps the keys of the objects open at that point. For one open object it keeps at most the names that its place
+  lists, 13 for a block.
