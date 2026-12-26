@@ -141,7 +141,23 @@ fn parameter(variable: &str) -> Result<Vec<u8>, Fault> {
     let (name, token) = (setting(variable)?, setting("AWS_SESSION_TOKEN")?);
     let mut reader = dialed("localhost:2773", Some(READER))
         .map_err(|fault| format!("{variable} does not read: {fault}"))?;
-    stored(&mut reader, variable, &name, &token)
+    held(&mut reader, variable, &name, &token)
+}
+
+fn held(
+    reader: &mut (impl Read + Write),
+    variable: &str,
+    name: &str,
+    token: &str,
+) -> Result<Vec<u8>, Fault> {
+    if variable != "TOD_FRONT_KEY" {
+        return stored(reader, variable, name, token);
+    }
+    let (sealed, value) = typed(reader, variable, name, token)?;
+    if !sealed {
+        return Err(format!("{variable} is no sealed parameter").into());
+    }
+    Ok(value)
 }
 
 fn stored(
@@ -150,6 +166,15 @@ fn stored(
     name: &str,
     token: &str,
 ) -> Result<Vec<u8>, Fault> {
+    typed(reader, variable, name, token).map(|(_, value)| value)
+}
+
+fn typed(
+    reader: &mut (impl Read + Write),
+    variable: &str,
+    name: &str,
+    token: &str,
+) -> Result<(bool, Vec<u8>), Fault> {
     let head = format!(
         "GET /systemsmanager/parameters/get?withDecryption=true&name={} HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: {token}\r\n\r\n",
         name.replace('/', "%2F"),
@@ -161,7 +186,11 @@ fn stored(
     }
     serde_json::from_slice(&answer.body)
         .ok()
-        .and_then(|value: Value| Some(value["Parameter"]["Value"].as_str()?.into()))
+        .and_then(|value: Value| {
+            let parameter = &value["Parameter"];
+            let sealed = parameter["Type"] == "SecureString";
+            Some((sealed, parameter["Value"].as_str()?.into()))
+        })
         .ok_or_else(|| format!("{variable} reads as no value").into())
 }
 
@@ -190,6 +219,14 @@ fn nested(text: &str) -> bool {
     false
 }
 
+fn marked(text: &[u8], label: &str, read: usize) -> bool {
+    ["-----BEGIN ", "-----END "].iter().all(|mark| {
+        let mark = format!("{mark}{label}");
+        let at = text.windows(mark.len());
+        at.filter(|at| *at == mark.as_bytes()).count() == read
+    })
+}
+
 fn certificates(name: &str, text: &[u8]) -> Result<Vec<CertificateDer<'static>>, Fault> {
     if std::str::from_utf8(text).map_or(true, nested) {
         return Err(bad(name));
@@ -197,7 +234,7 @@ fn certificates(name: &str, text: &[u8]) -> Result<Vec<CertificateDer<'static>>,
     let all: Vec<_> = CertificateDer::pem_slice_iter(text)
         .collect::<Result<_, _>>()
         .map_err(|_| bad(name))?;
-    if all.is_empty() {
+    if all.is_empty() || !marked(text, "CERTIFICATE-----", all.len()) {
         Err(bad(name))
     } else {
         Ok(all)
@@ -206,7 +243,8 @@ fn certificates(name: &str, text: &[u8]) -> Result<Vec<CertificateDer<'static>>,
 
 fn roots(text: &[u8]) -> Result<RootCertStore, Fault> {
     let all = certificates("TOD_FRONT_ROOT", text)?;
-    if all.len() > ROOTS {
+    let twice = (1..all.len()).any(|at| all[..at].contains(&all[at]));
+    if all.len() > ROOTS || twice || !marked(text, "", all.len()) {
         return Err(bad("TOD_FRONT_ROOT"));
     }
     let mut roots = RootCertStore::empty();
@@ -635,6 +673,37 @@ mod tests {
         let cut = Peer(b"HTTP/1.1 200 OK\r\n".to_vec(), 0, Vec::new(), 1000);
         let says = "TOD_FRONT_KEY does not read: the connection ended with no answer";
         assert_eq!(ask(cut), Err(says.to_owned()));
+    }
+
+    #[test]
+    fn the_key_alone_is_a_fault_where_its_parameter_is_not_sealed() {
+        let (certificate, key) = identity();
+        let ask = |variable: &str, kind: &str, value: &str| {
+            let value = json!(value);
+            let body = format!(r#"{{"Parameter":{{{kind}"Value":{value}}}}}"#);
+            let mut reader = answered("200 OK", "", &body);
+            let read = held(&mut reader, variable, "a-name", "a-token");
+            read.map_err(|fault| fault.to_string())
+        };
+        let sealed = r#""Type":"SecureString","#;
+        let read = ask("TOD_FRONT_KEY", sealed, &key);
+        assert_eq!(read, Ok(key.clone().into_bytes()));
+        for kind in [
+            r#""Type":"String","#,
+            r#""Type":"StringList","#,
+            r#""Type":"securestring","#,
+            r#""Type":["SecureString"],"#,
+            r#""Type":true,"#,
+            r#""Type":null,"#,
+            "",
+        ] {
+            let says = "TOD_FRONT_KEY is no sealed parameter";
+            assert_eq!(ask("TOD_FRONT_KEY", kind, &key), Err(says.to_owned()));
+            for variable in ["TOD_FRONT_ROOT", "TOD_FRONT_CERT"] {
+                let read = ask(variable, kind, &certificate);
+                assert_eq!(read, Ok(certificate.clone().into_bytes()), "{kind}");
+            }
+        }
     }
 
     /// The tuple contains the turn result, the log, and the requests sent to `next` and `posted`, in that order.
@@ -1118,12 +1187,72 @@ mod tests {
             .map(|_| ())
             .map_err(|fault| fault.to_string())
         };
-        assert_eq!(made(&closed, &closed), Ok(()));
+        let refused = Err(bad("TOD_FRONT_ROOT").to_string());
+        assert_eq!(made(&closed, &first), refused);
+        assert_eq!(made(&first, &closed), Ok(()));
         for inside in [&inside, &inside.replace('\n', "\r")] {
             let says = |variable| Err(format!("{variable} holds no value of its form"));
             assert_eq!(made(inside, &first), says("TOD_FRONT_ROOT"));
             assert_eq!(made(&first, inside), says("TOD_FRONT_CERT"));
         }
+    }
+
+    fn made(root: &str, key: &str, chain: &str) -> Result<(), String> {
+        way_of(root, key, chain, "")
+            .map(|_| ())
+            .map_err(|fault| fault.to_string())
+    }
+
+    #[test]
+    fn a_damaged_certificate_beside_a_whole_one_is_a_fault_of_each_value() {
+        let ((first, key), (second, _)) = (identity(), identity());
+        let (begin, rest) = second.split_once('\n').unwrap();
+        let indented = second.replace("-----BEGIN", " -----BEGIN");
+        let indented = indented.replace("-----END", " -----END");
+        let cut = indented.split_once(" -----END").unwrap().0;
+        let says = |variable| Err(format!("{variable} holds no value of its form"));
+        for (form, damaged) in [
+            ("no begin line", format!("{first}{rest}")),
+            (
+                "a cut begin line",
+                format!("{first}{}\n{rest}", &begin[1..]),
+            ),
+            ("no line end ahead", format!("{}{second}", first.trim_end())),
+            ("both lines indented", format!("{first}{indented}")),
+            ("indented, no end line", format!("{first}{cut}")),
+        ] {
+            let read = CertificateDer::pem_slice_iter(damaged.as_bytes());
+            let read = read.map(|one| one.is_ok()).collect::<Vec<_>>();
+            assert_eq!(read, [true], "the library's reader: {form}");
+            let as_root = made(&damaged, &key, &first);
+            assert_eq!(as_root, says("TOD_FRONT_ROOT"), "{form}");
+            let as_chain = made(&first, &key, &damaged);
+            assert_eq!(as_chain, says("TOD_FRONT_CERT"), "{form}");
+        }
+        let noted = format!("subject: one\n{first}\nsubject: two\n{second}");
+        assert_eq!(made(&noted, &key, &noted), Ok(()), "text outside a block");
+    }
+
+    #[test]
+    fn a_root_under_another_label_or_given_twice_is_a_fault_and_a_chain_carries_both() {
+        let ((first, key), (second, _)) = (identity(), identity());
+        let relabeled = second.replace(" CERTIFICATE-", " X509 CERTIFICATE-");
+        for (form, value) in [
+            ("another label", format!("{first}{relabeled}")),
+            ("another label ahead", format!("{relabeled}{first}")),
+            ("a key's block", format!("{first}{key}")),
+            ("one root twice", format!("{first}{first}")),
+            (
+                "one root twice, its line ends changed",
+                format!("{first}{}", first.replace('\n', "\r\n")),
+            ),
+        ] {
+            let refused = Err(bad("TOD_FRONT_ROOT").to_string());
+            assert_eq!(made(&value, &key, &first), refused, "{form}");
+            assert_eq!(made(&first, &key, &value), Ok(()), "{form}");
+        }
+        let two = format!("{first}{second}");
+        assert_eq!(made(&two, &key, &first), Ok(()));
     }
 
     #[test]

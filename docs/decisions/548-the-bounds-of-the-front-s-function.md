@@ -16,11 +16,12 @@ Of the reply to an answer's post the function reads the head alone.
   body as the host sends it. The JSON document that carries the body back is longer by its escapes, and no bound of the
   function holds it.
 - **The roots, `ROOTS`: one certificate in the value that `TOD_FRONT_ROOT` names, or two while a root is replaced.** A
-  value of none, and one of three or more, reads the fault of that variable. The function trusts each root of the value
-  for the host's name, so each further root is a further party that can stand in for the host. A replacement needs the
-  old root and the new one at once and no third, in the order that `548-the-repository-builds-the-front-s-function.md`
-  gives. The three PEM texts have no bound of their own, where the listener holds a chain or an anchor to 16 KiB: they
-  arrive in an answer of the parameter reader, so `ANSWER_BYTES` bounds each.
+  value of none, and one of three or more, reads the fault of that variable, and so does one certificate written twice.
+  The function trusts each root of the value for the host's name, so each further root is a further party that can stand
+  in for the host. A replacement needs the old root and the new one at once and no third, in the order that
+  `548-the-repository-builds-the-front-s-function.md` gives. The three PEM texts have no bound of their own, where the
+  listener holds a chain or an anchor to 16 KiB: they arrive in an answer of the parameter reader, so `ANSWER_BYTES`
+  bounds each.
 - **The connect, `CONNECT`: 5 seconds,** the measured source's figure and a working figure. It stands well under the
   gateway's 29 seconds, so that a caller of a host that takes no connection reads the 502 early. The first deployment's
   readings of the connect replace it. It bounds one attempt at the first address that `TOD_FRONT_HOST` gives. The value

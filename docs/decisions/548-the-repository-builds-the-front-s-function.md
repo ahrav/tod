@@ -43,6 +43,13 @@ of pinned leaves in any order. The function's value is one ordered chain: its fi
 `TOD_FRONT_KEY` and equals a leaf of the host's set, and any further certificate is an intermediate. One parameter can
 serve both while it holds one leaf alone.
 
+The parameter of `TOD_FRONT_KEY` has the type `SecureString`. A key whose answer states another type, or none, reads the
+fault `TOD_FRONT_KEY is no sealed parameter`, as the host's own reader refuses the host's key. The key alone takes this
+rule, because it alone of the three is a secret: whoever holds it can present the certificate under which the host takes
+any caller's name. A root and a certificate chain are public, so each is read under any type, as the host reads its own
+chain and anchor. The rule reads the type that the store reports at the time of the read. It does not show that the key
+was never held in clear.
+
 **What the function trusts.** The TLS client's root store starts empty and takes the certificates of the value that
 `TOD_FRONT_ROOT` names. The host's certificate has to verify under them for the name in `TOD_FRONT_HOST_NAME`.
 Session resumption is off, so each connection runs each of these checks. The values come from the platform's
@@ -68,11 +75,27 @@ The values of the root and of the certificate pass the listener's rule on PEM te
 text in which a `-----BEGIN ` line stands inside an open block is refused with the fault of its variable. From such a
 text that reader can return a certificate that no block encodes, as
 `218-the-listener-s-seam-gains-the-trust-anchor-and-the-principal.md` states. The rule, `nested`, stands in this crate
-as a copy, since the crate depends on no crate of the workspace. A block that lost its `-----BEGIN ` line, a closed
-block of another label, and a block whose `-----BEGIN ` mark shares a line with the end of the block ahead of it are
-text outside the blocks for that reader. Each can drop a certificate from a value with no fault, and none adds a root. A
-value left with no certificate is refused. The listener also refuses a chain whose later certificate does not parse. The
-function parses its first certificate alone, and the host's verifier judges the rest.
+as a copy, since the crate depends on no crate of the workspace.
+
+The reader passes over text outside a block, and a damaged block can be such text, so the function also counts marks. The
+count reads a mark wherever it stands in the text, so a line of a note that holds no mark is taken. Two rules follow:
+
+- Each of the two values. The marks `-----BEGIN CERTIFICATE-----` and `-----END CERTIFICATE-----` each stand as often as
+  the reader gives a certificate, or the value is refused with the fault of its variable. This refuses a certificate that
+  lost its first line, two that are joined with no line end between them, and one whose two mark lines are indented.
+- The roots alone. The value holds a block of no other label, and no certificate twice by its decoded bytes. A deployment
+  that replaces a root writes two for a time, and a value that loads as one root would show only when the host changes its
+  certificate. The chain of `TOD_FRONT_CERT` takes neither rule: a key's block or a note beside its certificates is
+  carried and not judged.
+
+This is stricter than the listener's rule. The listener counts no marks, and it takes a closed block of another label in
+its own values.
+
+What the count does not see: a certificate that lost both of its marks, or holds both damaged, is dropped with no fault,
+from the roots and from the chain. So is one of the chain that stands under another label. None of these adds a root. A
+root that was never written reads as a value of one root, and the function cannot tell that a root is the one the
+deployment meant. A value left with no certificate is refused. The listener also refuses a chain whose later certificate
+does not parse. The function parses its first certificate alone, and the host's verifier judges the rest.
 
 **What a fault says.** A fault behind the read of an event's id gives the caller status 502 with no body and the log
 one line, `front: <id>: <fault>`. An event whose body is over its bound is such a fault. A fault of the runtime
@@ -97,6 +120,7 @@ from the operator who reads them:
   `TOD_FRONT_KEY does not read: 400`. The variable's own text stays out, since a deployment that sets the key itself
   there, in the place of its name, would else find the key in the log. A connection to that reader that fails or passes
   its limit is named in the same way, and an answer of status 200 with no value reads `TOD_FRONT_KEY reads as no value`.
+  Neither that text nor `TOD_FRONT_KEY is no sealed parameter` holds a byte of the answer.
 - A value of `TOD_FRONT_CERT` whose first `CERTIFICATE` section holds no certificate is named by that variable. A key
   that belongs to another certificate reads as the fault of `TOD_FRONT_KEY`.
 - A value of `TOD_FRONT_HOST_NAME` that is no name, and one of `TOD_FRONT_HOST` that gives no address, are named by
