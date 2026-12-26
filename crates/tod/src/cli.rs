@@ -94,7 +94,7 @@ pub const DRILL_USAGE: &str =
 
 pub const HOLDER: &str = "drill-holder";
 
-const LIMIT: &str = "=output-limit=";
+const LIMIT: &str = "--output-limit";
 
 fn hold(words: &[OsString]) -> Option<Hold> {
     let [dir, at, seed] = words else {
@@ -128,11 +128,9 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
         .map(|word| word.to_str().map(str::to_owned))
         .collect::<Option<_>>()?;
     let at = rest.iter().position(|word| word == "--")?;
-    let (limit, pairs) = match rest[..at].split_first() {
-        Some((word, pairs)) if word.starts_with(LIMIT) => {
-            (Some(limit(&word[LIMIT.len()..])?), pairs)
-        }
-        _ => (None, &rest[..at]),
+    let (limit, pairs) = match &rest[..at] {
+        [name, text, pairs @ ..] if name == LIMIT => (Some(limit(text)?), pairs),
+        pairs => (None, pairs),
     };
     let pair = |word: &String| {
         let (name, value) = word.split_once('=')?;

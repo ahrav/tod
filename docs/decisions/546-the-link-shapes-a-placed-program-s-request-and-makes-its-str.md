@@ -2,7 +2,7 @@
 Area: Sessions
 
 A placed agent program names its own model and output limit and asks a stream on every request. Given the policy's
-output limit as one word, `tod link` rewrites each request body into the model service's form ahead of the call frame,
+output limit as one option, `tod link` rewrites each request body into the model service's form ahead of the call frame,
 and for a request that asked a stream it answers the provider's event stream, made from the whole answer. The forms are
 those of sections 2.7 and 2.8 of the companion of #533 (`docs/properties/triage-agent-deployment.md`), as #546 reads
 them. `tod::link::shape` holds the shaping and `tod::link::stream` the stream's maker.
@@ -28,20 +28,19 @@ values are skipped with no recursion, so nesting has no bound but the body's len
 and its form lists neither `model` nor `stream`. What a body may ask beyond the four members is the model access
 adapter's check, which stays the guard for every body: the link stands on the program's side of the trust line.
 
-**The limit word** is `=output-limit=<tokens>`, with the tokens in decimal digits, from 1 to 4,294,967,295, with no
-sign and no leading zero. It stands directly behind the working place, ahead of the first pair:
+**The limit word** is the option `--output-limit <tokens>`, two words of the line. The tokens stand in decimal digits,
+from 1 to 4,294,967,295, with no sign and no leading zero. The option stands ahead of the first pair:
 
-`tod link <session directory> <working place> =output-limit=2000 [<name>=<value>]... -- <program> [<word>]...`
+`tod link <session directory> <working place> [--output-limit <tokens>] [<name>=<value>]... -- <program> [<word>]...`
 
-A pair's name is never empty, so every word that opens with `=` was refused until now: the form takes no pair away from
-a configuration. It is the form for every later setting of a session, `=<name>=<value>`. The limit word stands first,
-and a later setting stands between it and the first pair; the ticket that adds a setting says where it stands among the
-later ones, whether it may repeat, and whether the peer hands it to the link. The value is all that follows the second
-`=`, so a port or a wrapper word that itself holds `=` fits beside this word with no change of it. A limit word out of
-its form, a second one, and one behind a pair read the word's usage text. `tod peer` parses the words by the same reader
-and hands them to the link as given. The launch that writes the word is a later ticket's. The two usage texts keep their
-bytes: host code alone writes the word, and the case that compares `LINK_USAGE` whole changes by the one member `limit`
-of its literal.
+This is the form that the ticket of the session's unit (#545) states for new words: an option `--<name>` and its value,
+behind the two directories and ahead of the first pair. `--<name>` holds no `=`, so every such line was refused until
+now, and no line that parsed before changes its meaning: `--output-limit=2000` in one word stays a pair. Beside that
+ticket's words the option stands directly behind the place of the link's `--port`, and on a line of `tod peer` behind
+the peer's own options, with no change of a word placed here. A limit out of its form, a second one, and one behind a
+pair read the word's usage text. `tod peer` parses the words by the same reader and hands them to the link as given. The
+launch that writes the option is a later ticket's. The two usage texts keep their bytes: host code alone writes the
+option, and the case that compares `LINK_USAGE` whole changes by the one member `limit` of its literal.
 
 **Without the word** the link shapes nothing and answers as before, so the cases of #512 and #513 keep their bytes.
 `http::serve` keeps its four parameters for those cases and calls `serve_within`, which the word's run calls with the
@@ -78,14 +77,14 @@ Of #509 and the decision files of #512:
 | the same file | "`HTTP/1.1 200 OK`, `HTTP/1.1 400 Bad Request` or `HTTP/1.1 413 Content Too Large`, then `Content-Length`, `Content-Type: application/json` and `Connection: close`, in the order and letter case of the listener crate's own answer and on every answer, one of 0 bytes included." | a stream's answer holds `Content-Type: text/event-stream` |
 | the same file | "A 200 carries the answer frame's bytes whole." | a stream's answer carries the events made from them |
 | `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md` | the call frame's body is "the provider request's body" | with the word, that body as shaped |
-| `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md` | "Each pair and each word behind the two directories is UTF-8 text, a name is not empty, and a line out of that form reads the word's own usage text, `LINK_USAGE`, as an error of `cli::line`." | the limit word stands ahead of the pairs and is none of them; a pair's name is still not empty |
+| `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md` | "Each pair and each word behind the two directories is UTF-8 text, a name is not empty, and a line out of that form reads the word's own usage text, `LINK_USAGE`, as an error of `cli::line`." | ahead of the pairs stands the limit's option, which is no pair; a pair's name is still not empty |
 
 Of #533 and its companion, as #546 replaces them:
 
 | Where | The sentence | Now |
 |---|---|---|
 | DD8 | "The link shapes each body: the policy's model, an output limit from 1 to the policy's, no stream." | no model, an output limit from 1 to the policy's, no stream, and the form's version member |
-| DD8 | "The launch writes the model and the limit into the link's words from the worker's one policy value; without them the link shapes nothing." | the limit alone, as one word |
+| DD8 | "The launch writes the model and the limit into the link's words from the worker's one policy value; without them the link shapes nothing." | the limit alone, as one option |
 | DV10 | "The link shapes those three members and no other, and the model access adapter's check stays the guard for every body; its refusal of a body that has the model service act for it is a row of that adapter's ticket (OQ-B6)" | four members: the version member joins them |
 | the acceptance line of B-PR7 | "A body that names another model, a limit above the policy's and a stream reaches the port with the policy's model, a limit from 1 to the policy's and no stream, every other member byte for byte in its place (cases 7.1, 7.2)." | it reaches the port with no model member and with the version member |
 | section 2.7 | "The launch writes both into the link's words from the one policy value that the worker holds." | the limit alone |

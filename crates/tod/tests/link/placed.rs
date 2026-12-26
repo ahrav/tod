@@ -10,7 +10,7 @@ use super::{
     place, placed, post, within,
 };
 
-const LIMIT: [&str; 1] = ["=output-limit=2000"];
+const LIMIT: [&str; 2] = ["--output-limit", "2000"];
 const ASKED: &str = r#"{"model":"other","max_tokens":2001,"stream":true,"messages":[]}"#;
 const SHAPED: &str =
     r#"{"max_tokens":2000,"messages":[],"anthropic_version":"bedrock-2023-05-31"}"#;

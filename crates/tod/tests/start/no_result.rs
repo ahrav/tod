@@ -111,7 +111,7 @@ fn the_built_peer_hands_the_limit_on_and_writes_the_one_line_with_no_byte_of_its
         sessions.settings.program[2].insert_str(0, &written);
         let mut words = sessions.words(task());
         let place = std::path::PathBuf::from(&words[2]);
-        words.insert(3, "=output-limit=2000".into());
+        words.splice(3..3, ["--output-limit", "2000"].map(Into::into));
         let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
             .args(words)
             .env_clear()

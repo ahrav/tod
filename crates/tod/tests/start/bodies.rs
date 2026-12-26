@@ -10,7 +10,7 @@ use crate::world::{Wired, World};
 
 const SEED: u64 = 0;
 const MOST: u32 = 64;
-const LIMIT: &str = "=output-limit=64";
+const LIMIT: [&str; 2] = ["--output-limit", "64"];
 const POSTED: [&str; 3] = [
     r#"{"model":"other","max_tokens":9000,"stream":true,"messages":["one"]}"#,
     r#"{"model":"other","max_tokens":9000,"stream":true,"messages":["one","and two"]}"#,
@@ -53,7 +53,7 @@ fn the_port_is_handed_the_shaped_bodies_and_the_figure_of_each_consecutive_pair_
     acts.push(Act::End("end_turn".to_owned()));
     let sessions = Sessions::new("bodies", &acts);
     let mut words = sessions.words(world.tasks[0].1);
-    words.insert(3, LIMIT.into());
+    words.splice(3..3, LIMIT.map(Into::into));
     let launch = Launch::new(env!("CARGO_BIN_EXE_tod")).env(VARIABLE, "1");
     let mut wired = Wired::new(world, words.into_iter().fold(launch, Launch::arg));
     let did = wired.drive(|_, did| matches!(did, PassKind::Ended(_)));

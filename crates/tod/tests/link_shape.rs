@@ -110,52 +110,40 @@ fn a_body_that_is_no_one_object_or_holds_one_of_the_four_twice_is_refused() {
     assert_eq!(shape(b"{\"a\":\"\xff\"}"), None, "no UTF-8");
 }
 
+const OPTION: &str = "--output-limit";
+
 fn words(word: &str, set: &[&str]) -> Vec<OsString> {
-    let line = [&[word, "s", "w"], set, &["--", "/bin/p", "=output-limit=7"]].concat();
+    let line = [&[word, "s", "w"], set, &["--", "/bin/p", OPTION, "7"]].concat();
     line.into_iter().map(OsString::from).collect()
 }
 
 #[test]
-fn the_limit_word_stands_between_the_working_place_and_the_first_pair() {
-    let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-        let owned = pairs.iter().copied();
-        owned
-            .map(|(name, value)| (name.into(), value.into()))
-            .collect()
-    };
-    for (set, limit, expected) in [
-        (
-            &["=output-limit=2000", "A=1"][..],
-            Some(2000),
-            pairs(&[("A", "1")]),
-        ),
-        (
-            &["output-limit=2000"],
-            None,
-            pairs(&[("output-limit", "2000")]),
-        ),
+fn the_limit_option_stands_between_the_working_place_and_the_first_pair() {
+    for (set, limit, pair) in [
+        (&[OPTION, "2000", "A=1"][..], Some(2000), ("A", "1")),
+        (&["--output-limit=2000"], None, (OPTION, "2000")),
     ] {
         let Ok(Line::Link(link)) = line(words("link", set)) else {
             panic!("{set:?} is refused");
         };
         assert_eq!(link.limit.map(NonZeroU32::get), limit, "{set:?}");
-        assert_eq!(link.pairs, expected, "{set:?}");
-        assert_eq!(link.words, ["=output-limit=7"], "{set:?}");
+        assert_eq!(link.pairs, [(pair.0.into(), pair.1.into())], "{set:?}");
+        assert_eq!(link.words, [OPTION, "7"], "{set:?}");
         let given = words("peer", set);
         assert_eq!(line(given.clone()), Ok(Line::Peer(given[1..].to_vec())));
     }
 }
 
 #[test]
-fn a_limit_word_out_of_its_form_or_its_place_is_refused() {
-    let limit = "=output-limit=2000";
+fn a_limit_option_out_of_its_form_or_its_place_is_refused() {
     for set in [
-        &["=output-limit=0"][..],
-        &["=output-limit=+5"],
-        &["=output-limit=02000"],
-        &["=output-limit=4294967296"],
-        &[limit, limit],
-        &["A=1", limit],
+        &[OPTION, "0"][..],
+        &[OPTION, "+5"],
+        &[OPTION, "02000"],
+        &[OPTION, "4294967296"],
+        &[OPTION],
+        &[OPTION, "2000", OPTION, "2000"],
+        &["A=1", OPTION, "2000"],
     ] {
         assert_eq!(line(words("link", set)), Err(LINK_USAGE), "{set:?}");
         assert_eq!(line(words("peer", set)), Err(PEER_USAGE), "{set:?}");
