@@ -36,16 +36,16 @@ version 2.38.0:
   file's content as the `--model-id`.
 - A word that opens with `-` is an option. With `--version` as the model the client printed its version, ended with
   status 0 and sent nothing.
-- `fips-` and `-fips` leave a region's name by the client's source, and the call goes to the base region. One region
-  under two names would have two budgets.
+- `fips-` and `-fips` leave a region's name by the client's source, and the call goes to the base region. So two names
+  of one region would have two budgets.
 - An empty region gives an invalid endpoint, and the client sends nothing.
 
 Two functions of `child.rs` judge the two values:
 
 - `fits_region`: 1 to 63 bytes, each a lowercase ASCII letter, a digit or a hyphen, no hyphen at either end, and neither
   `fips-` nor `-fips` at any place.
-- `fits_model`: not empty, no `-` at its start, and no `://` at any place. A name with dots, colons, slashes and hyphens,
-  such as an inference profile's or a resource's, passes.
+- `fits_model`: not empty, no `-` at its start, and no `://` at any place. A name with dots, colons, slashes and
+  hyphens, such as an inference profile's or a resource's, passes.
 
 They stand in two places. `ModelCli` judges the request's model and then every given region, ahead of the budget. Where
 one fails, `forward` and `call` answer `Invalid`, the budget records nothing, no child starts and the correlation id
@@ -77,10 +77,17 @@ attempt ends with the child's status once the child has exited, the body's write
 ended. Where the clock reads the deadline or more past the first reading, the attempt ends `Killed`. So does a child
 that a signal ended, a failed write of the body, a failed read of standard output, a failed wait, and a thread that
 could not start. The adapter's table reads `Killed` as `Unknown`, which charges the hold. On every way out, a panic of
-the clock among them, the child is killed where it still runs and then polled for its exit every millisecond, at most
-1,000 times. So an attempt can outlast its deadline by the start and by the reap, and the ticket that constructs the
-adapter leaves room for both under the kernel's bound. The reap's bound counts polls: it is about one second on an idle
-host and longer on a loaded one. No case observes that bound.
+the clock among them, the child's state is read, the child is killed where it still runs, and its exit is then polled
+every millisecond, at most 1,000 times. Behind a refused kill nothing is polled. So an attempt can outlast its deadline
+by the start and by the reap, and the ticket that constructs the adapter leaves room for both under the kernel's bound.
+The reap's bound counts polls: it is about one second on an idle host and longer on a loaded one. No case observes that
+bound.
+
+**The kill follows a reading of the child's state.** Where the wait failed because the system holds no such child, the
+reading fails again and no signal goes out. No case observes that, nor the return behind a refused kill: a case would
+have to count the signals or refuse one, which takes a new seam. A trace of the system calls under an ignored `SIGCHLD`
+read it once: no kill behind the failed wait. Two cases observe that a child that still runs is killed, at the deadline
+and behind a panic of the clock.
 
 **A client that does not take the body whole gives no answer.** Where it closes its standard input ahead of the body's
 end, the write fails, and the attempt reads `Unknown` whatever the client printed and whatever its status, 252 to 254
@@ -150,10 +157,11 @@ comes back with a third crate that starts the client or a change of the environm
   client's own status was read. Such a process also keeps the thread of the pipe that it holds, the input's thread with
   its copy of the body among them. Nothing counts what such attempts leave, so their processes, threads, descriptors and
   buffers add up across calls with no bound.
-- A child that the system holds in an uninterruptible wait past the reap's last poll is reaped by nobody until the host
-  process ends.
+- A child that the system holds in an uninterruptible wait past the reap's last poll, or whose kill was refused, is
+  reaped by nobody until the host process ends.
 - The host keeps the default action of `SIGCHLD` and collects no child of this adapter, as `tod-runner-child` also asks.
-  Under an ignored `SIGCHLD` each answered call reads `Unknown`, and the kill can name a process id that is free again.
+  Under an ignored `SIGCHLD` each answered call reads `Unknown`. A child can then still end between the reading of its
+  state and the kill, and in that gap the kill can name a process id that is free again.
 - The host ignores `SIGPIPE`, as the Rust runtime sets before `main`. Under its default action, a client that ends ahead
   of its input's end would end the host process with it.
 - The child inherits each descriptor of the host that is open across a start. The standard library opens each of its own

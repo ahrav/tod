@@ -73,12 +73,14 @@ pub struct ChildClient {
     pub clock: Arc<dyn Clock>,
 }
 
-/// `Started::drop` kills the child, then polls its exit up to `REAPS` times.
+/// `Started::drop` attempts to terminate the child and polls for its exit up to `REAPS` times.
 struct Started(Child);
 
 impl Drop for Started {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        if !matches!(self.0.try_wait(), Ok(None)) || self.0.kill().is_err() {
+            return;
+        }
         for _ in 0..REAPS {
             if !matches!(self.0.try_wait(), Ok(None)) {
                 return;

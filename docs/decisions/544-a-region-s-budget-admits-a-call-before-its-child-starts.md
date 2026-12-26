@@ -16,9 +16,9 @@ exchange. A call that fits no region starts no child.
   takes the budget's clock as well.
 - The same entry: "Four given values, none a secret." `Values` now holds six, none a secret.
 - The same entry: "A refusal ahead of the exchange (a spent id, a body outside the form, a prompt that is no text, no
-  region) is `Invalid`." The four named refusals stay `Invalid`. Three more stand there as `Invalid`: a model outside its
-  form, a given region outside its form, and a call above a region's whole budget. A full budget is refused there too,
-  as `Overloaded`.
+  region) is `Invalid`." The four named refusals stay `Invalid`. Three more stand there as `Invalid`: a model outside
+  its form, a given region outside its form, and a call above a region's whole budget. A full budget is refused there
+  too, as `Overloaded`.
 - The same entry: "One region serves. The regions behind the first are held for the adapter's second ticket." Each
   given region now serves.
 - The same entry: "Each case runs over a scripted client." Cases now also run over a child that plays the client.
