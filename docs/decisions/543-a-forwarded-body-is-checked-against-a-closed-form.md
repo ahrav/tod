@@ -19,7 +19,8 @@ The stand-in still checks no form.
 
 **The closed form.** A body passes where it is one JSON object in UTF-8 with JSON whitespace alone around it, and
 every member at a place the check reads stands in this table. Needed members are marked `*`. Keys are compared as a
-JSON reader decodes them, so a key written with an escape is the key it decodes to.
+JSON reader decodes them, so a key written with an escape is the key it decodes to. At most 127 checked objects and
+lists may be open at once; containers within free parts do not count toward this bound.
 
 | Place | Members | Rule |
 |---|---|---|

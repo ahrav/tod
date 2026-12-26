@@ -46,9 +46,9 @@ pub struct Exchange {
     /// A client that stops reading early must keep at least `MAX_ANSWER_LEN + 1` bytes, so `ended::answer`
     /// refuses the cut output.
     pub output: Vec<u8>,
-    /// A `Client` implementation must bound `error` while reading because `service_fault` passes the full slice to
-    /// `object` for `Ending::Exited(254)`.
-    pub error: Vec<u8>,
+    /// Identifying a zero-charge service refusal from stderr requires a complete read within the client's read bound.
+    /// Truncated or failed reads must yield `None`.
+    pub error: Option<Vec<u8>>,
 }
 
 /// How the client ended in one `Client::attempt`. `ended::fault` maps an `Ending` and its error text to a `ModelFault`.
@@ -134,7 +134,12 @@ impl ModelCli {
             Ending::Exited(0) => ended::answer(exchange.output, model, cost),
             _ => None,
         }
-        .ok_or_else(|| ended::fault(exchange.ending, &exchange.error))
+        .ok_or_else(|| {
+            ended::fault(
+                exchange.ending,
+                exchange.error.as_deref().unwrap_or_default(),
+            )
+        })
     }
 }
 
@@ -188,12 +193,8 @@ impl ModelAccess for ModelCli {
             .ok_or_else(|| unsent("a part of the prompt is no UTF-8 text"))?;
         let quote = self.quote(model, prompt.len() as u64, max_output);
         let (mut answer, parts) = self.exchange::<Object<Part>>(model, &body, quote)?;
-        answer.output.clear();
-        for part in parts {
-            if let Object(Part::Text { text }) = part {
-                answer.output.extend_from_slice(text.as_bytes());
-            }
-        }
+        answer.output = ended::joined(&answer.output, &parts)
+            .ok_or_else(|| ended::fault(Ending::Exited(0), &[]))?;
         Ok(answer)
     }
 

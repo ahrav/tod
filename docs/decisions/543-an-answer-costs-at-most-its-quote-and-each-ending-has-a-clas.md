@@ -44,7 +44,9 @@ shows against the service's bill alone. A `framing` set too low shows where the 
 the body's length.
 
 **The class of each other ending.** The client's structured error is one JSON object on its error output, over several
-lines, with the texts `Code` and `Message` and further members that the reader passes over.
+lines, with the texts `Code` and `Message` and further members that the reader passes over. `Exchange::error` is
+`Some(bytes)` only for complete stderr within the client's bound. A truncated or failed read yields `None`; at status
+254 this returns `Server` and charges the hold, even if the retained prefix alone looks like a service refusal.
 
 | The exchange ended | Class |
 |---|---|
@@ -77,7 +79,7 @@ prompt where `max_output` is at least 1, and takes `forward`'s road from the exc
   since the form takes no empty turn (an assumption).
 - The body holds the version member, `max_tokens` at the request's `max_output`, the turn and the `system` text, and
   no `model`. The request's instruction version is not sent. The body built is not run through the check, so a
-  `max_output` of 0 is sent.
+  `max_output` of 0 is sent. This is an exception for `call` alone: `forward` refuses the same body without sending it.
 - A part outside UTF-8, a first cut inside a character among them, is `Invalid` with no exchange, and its id is spent.
 - Its `output` is the texts of the answer's `text` parts, joined in order. A part of another `type`, such as
   `thinking`, is passed over. `call` answers `Unknown` where an entry of `content` is no object, where its `type` is

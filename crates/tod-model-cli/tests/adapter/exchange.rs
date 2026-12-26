@@ -133,7 +133,7 @@ fn each_ending_without_an_answer_has_its_class_and_fixed_words() {
         client.ends(Exchange {
             ending,
             output: output.as_bytes().to_vec(),
-            error: error.into_bytes(),
+            error: Some(error.into_bytes()),
         });
         let adapter = adapter(&client, &REGIONS);
         let got = forward(&adapter, 1, body.as_bytes()).expect_err(&shown);
@@ -398,6 +398,19 @@ fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
 }
 
 #[test]
+fn a_call_skips_tool_input_when_joining_answer_text() {
+    let client = Scripted::new();
+    let tool = r#"{"id":"u","name":"n","input":{"value":1e400},"type":"tool_use"}"#;
+    let output = ANSWER.replace(
+        r#"{"type": "text", "text": "ok"}"#,
+        &format!(r#"{tool},{{"text":"ok","type":"text"}}"#),
+    );
+    client.ends(answered(output));
+    let adapter = adapter(&client, &REGIONS);
+    assert_eq!(called(&adapter, 1, b"data", &[]).unwrap().output, b"ok");
+}
+
+#[test]
 fn a_call_with_a_limit_of_zero_is_sent() {
     let client = Scripted::new();
     let adapter = adapter(&client, &REGIONS);
@@ -439,7 +452,7 @@ fn an_error_object_out_of_its_form_or_with_a_longer_code_reads_server() {
         let exchange = Exchange {
             ending: Ending::Exited(254),
             output: Vec::new(),
-            error: error.as_bytes().to_vec(),
+            error: Some(error.as_bytes().to_vec()),
         };
         forwarded(exchange).expect_err(error).fault()
     };
@@ -453,6 +466,34 @@ fn an_error_object_out_of_its_form_or_with_a_longer_code_reads_server() {
         format!("a line ahead\n{object}"),
     ] {
         assert_eq!(failed(&error), ModelFault::Server, "{error}");
+    }
+}
+
+#[test]
+fn a_truncated_service_error_cannot_release_the_hold() {
+    let prefix = br#"{"Code":"ThrottlingException","Message":"m"}"#;
+    let hold = tod_core::records::Cost::from_billionths(123);
+    for (error, expected) in [
+        (Some(prefix.to_vec()), ModelFault::Throttled),
+        (
+            Some([prefix.as_slice(), b" diagnostic"].concat()),
+            ModelFault::Server,
+        ),
+        (None, ModelFault::Server),
+    ] {
+        let got = forwarded(Exchange {
+            ending: Ending::Exited(254),
+            output: Vec::new(),
+            error,
+        })
+        .unwrap_err();
+        assert_eq!(got.fault(), expected);
+        let charged = if expected == ModelFault::Server {
+            123
+        } else {
+            0
+        };
+        assert_eq!(got.fault().charge(hold).billionths(), charged);
     }
 }
 
@@ -480,7 +521,7 @@ fn an_id_stays_spent_behind_a_fault_of_each_class() {
         client.ends(Exchange {
             ending,
             output: Vec::new(),
-            error,
+            error: Some(error),
         });
         let shown = format!("{ending:?}, {fault:?}");
         let first = forward(&adapter, 1, NEEDED.as_bytes()).expect_err(&shown);

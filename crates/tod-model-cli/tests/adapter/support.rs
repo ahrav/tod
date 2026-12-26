@@ -74,7 +74,7 @@ pub fn answered(output: impl AsRef<[u8]>) -> Exchange {
     Exchange {
         ending: Ending::Exited(0),
         output: output.as_ref().to_vec(),
-        error: Vec::new(),
+        error: Some(Vec::new()),
     }
 }
 

@@ -2,10 +2,10 @@ mod model_access {
     use std::sync::{Arc, Mutex};
 
     use tod_core::ports::model_access::{
-        ModelFault, ModelRequest, ProviderRequest, conformance, conformance_calls,
+        ModelAccess, ModelFault, ModelRequest, ProviderRequest, conformance, conformance_calls,
         conformance_forward, conformance_offsets,
     };
-    use tod_core::records::InstructionVersion;
+    use tod_core::records::{InstructionVersion, ModelVersion};
 
     use crate::support::{ANSWER, LIMIT, NEEDED, REGIONS, Scripted, Sent, adapter, forward, model};
 
@@ -126,6 +126,26 @@ mod model_access {
             assert_eq!(last, Some(want));
         }
         assert_eq!(client.sent().len(), 3);
+    }
+
+    #[test]
+    fn each_request_uses_its_model_and_the_first_configured_region() {
+        let client = Scripted::new();
+        let adapter = adapter(&client, &["region-b", "region-a"]);
+        for (draw, name) in [(1, "model-2"), (2, "model-3")] {
+            let request = ProviderRequest {
+                body: NEEDED.as_bytes(),
+                model: &ModelVersion::new(name).unwrap(),
+                max_output: LIMIT,
+            };
+            assert!(adapter.forward(crate::support::id(draw), &request).is_ok());
+        }
+        let sent = client.sent();
+        let routes: Vec<_> = sent
+            .iter()
+            .map(|s| (s.region.as_str(), s.model.as_str()))
+            .collect();
+        assert_eq!(routes, [("region-b", "model-2"), ("region-b", "model-3")]);
     }
 
     #[test]
