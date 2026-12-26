@@ -7,6 +7,7 @@ use crate::link::TurnEnd;
 pub enum Act {
     New(Option<Statement>),
     Quiet,
+    Replay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +37,8 @@ pub fn check(end: TurnEnd, bytes: &[u8]) -> Result<Act, Refusal> {
     match (act.as_str(), cause) {
         ("new", cause) => cause.map(claim).transpose().map(Act::New),
         ("quiet", None) => Ok(Act::Quiet),
-        ("quiet", Some(_)) => Err(Refusal::Parts),
+        ("replay", None) => Ok(Act::Replay),
+        ("quiet" | "replay", Some(_)) => Err(Refusal::Parts),
         _ => Err(Refusal::Act),
     }
 }
@@ -173,6 +175,21 @@ mod tests {
             (r#"{"act":"post","cause":"c"}"#, Refusal::Act),
             (r#"{"act":"quiet","cause":"c"}"#, Refusal::Parts),
             (r#"{"act":"quiet","cause":""}"#, Refusal::Parts),
+        ] {
+            reads(document, Err(refusal));
+        }
+    }
+
+    #[test]
+    fn a_replay_document_holds_the_act_alone() {
+        for document in [r#"{"act":"replay"}"#, "\n{ \"act\" : \"replay\" }\t"] {
+            reads(document, Ok(Act::Replay));
+        }
+        for (document, refusal) in [
+            (r#"{"act":"replay","build":"b"}"#, Refusal::Form),
+            (r#"{"act":"replay","command":"b 7"}"#, Refusal::Form),
+            (r#"{"act":"replay","cause":"c"}"#, Refusal::Parts),
+            (r#"{"act":"replay","cause":""}"#, Refusal::Parts),
         ] {
             reads(document, Err(refusal));
         }

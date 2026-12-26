@@ -1,13 +1,20 @@
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::failure_bundles::finding;
-use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore, Versioned};
-use tod_core::records::{CompartmentId, Event, Key, Serves, SubjectId, Task, TaskId};
+use tod_core::ports::record_store::{
+    IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
+};
+use tod_core::records::{
+    CompartmentId, Event, EventStatus, Key, Operation, OperationId, OperationState, Serves,
+    SubjectId, Task, TaskId, Wait, WaitState,
+};
 
 use super::envelope::{Typed, decode};
-use super::judgment::{Delivery, Observed};
+use super::judgment::{Delivery, Observed, Replay, own};
+use super::replay::{RESULT_LINE_MAX, exit};
 
 pub const ENVELOPE_MAX: u64 = 1_048_576;
+pub const JUDGMENT_BYTES_MAX: u64 = 32_768;
 
 const TWO: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
@@ -26,7 +33,112 @@ pub struct Bundle {
 
 pub type Inputs = Option<Delivered>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Exited(Replay),
+    Untyped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub delivered: Inputs,
+    pub intended: Option<(OperationId, Vec<u8>)>,
+    pub replay: Option<Outcome>,
+}
+
+impl From<Inputs> for Snapshot {
+    fn from(delivered: Inputs) -> Self {
+        Self {
+            delivered,
+            intended: None,
+            replay: None,
+        }
+    }
+}
+
 type Read = Result<Inputs, PortError>;
+
+pub(super) fn snapshot(
+    records: &dyn RecordStore,
+    blobs: &dyn BlobStore,
+    task: TaskId,
+) -> Result<Snapshot, PortError> {
+    let mut read = Snapshot::from(delivered(records, blobs, task)?);
+    let task = records.get(&Key::Task(task))?.map(Versioned::into_record);
+    if let Some(Record::Task(task)) = task {
+        read.intended = intended(records, blobs, &task)?;
+        read.replay = replayed(records, blobs, &task)?;
+    }
+    Ok(read)
+}
+
+fn intended(
+    records: &dyn RecordStore,
+    blobs: &dyn BlobStore,
+    task: &Task,
+) -> Result<Option<(OperationId, Vec<u8>)>, PortError> {
+    let rows = records.records_with(&IndexEntry::OperationTask(task.id), None, TWO)?;
+    let stored = rows.iter().find_map(|row| match row.record() {
+        Record::Operation(row) if row.state == OperationState::Intended => Some(row),
+        _ => None,
+    });
+    stored.map_or(Ok(None), |row| judgment(blobs, task, row))
+}
+
+fn judgment(
+    blobs: &dyn BlobStore,
+    task: &Task,
+    row: &Operation,
+) -> Result<Option<(OperationId, Vec<u8>)>, PortError> {
+    if !own(task, &row.destination).contains(&row.id)
+        || !owns(task, Some(row.task), row.compartment)
+    {
+        return Ok(None);
+    }
+    let payload = blobs.get_within(task.compartment, &row.payload_hash, JUDGMENT_BYTES_MAX)?;
+    Ok(match payload {
+        BoundedBlob::Within(payload) => Some((row.id, payload)),
+        _ => None,
+    })
+}
+
+fn replayed(
+    records: &dyn RecordStore,
+    blobs: &dyn BlobStore,
+    task: &Task,
+) -> Result<Option<Outcome>, PortError> {
+    let rows = records.records_with(&IndexEntry::WaitTask(task.id), None, TWO)?;
+    let completed = rows.iter().find_map(|row| match row.record() {
+        Record::Wait(wait) if wait.state == WaitState::Completed => Some(wait),
+        _ => None,
+    });
+    let Some(wait) = completed else {
+        return Ok(None);
+    };
+    let events = records.scan(RecordKind::Event)?;
+    let mut answers = events.iter().filter_map(|row| match row.record() {
+        Record::Event(event) if answers(task, wait, event) => Some(event),
+        _ => None,
+    });
+    let (Some(event), None) = (answers.next(), answers.next()) else {
+        return Ok(Some(Outcome::Untyped));
+    };
+    let line = blobs.get_within(task.compartment, &event.payload_hash, RESULT_LINE_MAX)?;
+    let exit = match line {
+        BoundedBlob::Within(line) => exit(&line),
+        _ => None,
+    };
+    Ok(Some(exit.map_or(Outcome::Untyped, |exit| {
+        let (job, event) = (wait.correlation_id, event.id);
+        Outcome::Exited(Replay { job, event, exit })
+    })))
+}
+
+fn answers(task: &Task, wait: &Wait, event: &Event) -> bool {
+    event.correlation_id == Some(wait.correlation_id)
+        && event.status == EventStatus::Handled
+        && owns(task, event.task, event.compartment)
+}
 
 /// `delivered` propagates store errors. It reads the payload only when the pending-event lookup yields a single
 /// event whose `task` and `compartment` match the task record.
@@ -102,6 +214,13 @@ mod tests {
         CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, Versioned,
     };
     use tod_core::records::{CorrelationId, Key};
+
+    use super::{Outcome, intended, judgment, replayed, snapshot};
+    use crate::triage::judgment::{Replay, id, report, verdict};
+    use tod_core::records::{
+        CancelRule, DestinationId, EffectKind, EventStatus, Operation, OperationId, OperationState,
+        Trigger, Wait, WaitState,
+    };
 
     const AT: Timestamp = Timestamp::from_millis(5);
     const BUNDLE: &str =
@@ -445,5 +564,255 @@ mod tests {
         };
         let read = delivered(&records, &stores.blobs, stores.task.id);
         assert_eq!(read, Ok(None));
+    }
+
+    fn stored(
+        stores: &Stores,
+        state: OperationState,
+        kind: &EffectKind,
+        payload: &[u8],
+    ) -> Operation {
+        let (task, to) = (&stores.task, DestinationId::new("reports").unwrap());
+        let hash = stores.blobs.put(task.compartment, payload).unwrap();
+        let (id, home) = (id(task, kind, &to), task.compartment);
+        let mut row = Operation::new(id, task.id, hash, to, task.scope, home, AT);
+        row.state = state;
+        row
+    }
+
+    fn keep(stores: &Stores, record: Record) {
+        let row = Transaction::new().put(record, Expect::Absent);
+        stores.records.commit(row).unwrap();
+    }
+
+    #[track_caller]
+    fn resumes(stores: &Stores, expected: Option<(OperationId, Vec<u8>)>) {
+        let records = stores.records.worker();
+        let read = snapshot(&records, &Bounded(Some(&stores.blobs)), stores.task.id).unwrap();
+        assert_eq!(read.intended, expected);
+        assert_eq!(records.commits(), 0);
+    }
+
+    #[test]
+    fn a_stored_intent_of_the_task_is_read_with_its_payload() {
+        for kind in [report(), verdict(TaskId::mint(AT, 7).unwrap())] {
+            let stores = Stores::new(found());
+            let row = stored(&stores, OperationState::Intended, &kind, b"judged");
+            keep(&stores, Record::Operation(row.clone()));
+            resumes(&stores, Some((row.id, b"judged".to_vec())));
+        }
+        let stores = Stores::new(found());
+        let own = verdict(stores.task.id);
+        for (state, kind) in [
+            (OperationState::Confirmed, report()),
+            (OperationState::Intended, own),
+        ] {
+            let row = stored(&stores, state, &kind, kind.as_str().as_bytes());
+            keep(&stores, Record::Operation(row));
+        }
+        let (_, payload) = snapshot(&stores.records, &stores.blobs, stores.task.id)
+            .unwrap()
+            .intended
+            .unwrap();
+        assert_eq!(payload, verdict(stores.task.id).as_str().as_bytes());
+    }
+
+    #[test]
+    fn an_operation_that_is_no_stored_intent_of_the_tasks_judgment_gives_no_payload() {
+        let stores = Stores::new(found());
+        resumes(&stores, None);
+        for state in [
+            OperationState::Dispatched,
+            OperationState::Confirmed,
+            OperationState::Failed,
+            OperationState::Unknown,
+        ] {
+            let stores = Stores::new(found());
+            let row = stored(&stores, state, &report(), b"judged");
+            keep(&stores, Record::Operation(row));
+            resumes(&stores, None);
+        }
+        let note = EffectKind::new("note").unwrap();
+        let row = stored(&stores, OperationState::Intended, &note, b"noted");
+        keep(&stores, Record::Operation(row));
+        resumes(&stores, None);
+    }
+
+    #[test]
+    fn an_intent_of_another_task_or_another_compartment_gives_no_payload_and_reads_no_blob() {
+        let (theirs, away) = (Stores::new(found()), Stores::new(found()));
+        let report = |stores: &Stores| stored(stores, OperationState::Intended, &report(), b"r");
+        let mut row = report(&theirs);
+        row.task = TaskId::mint(AT, 8).unwrap();
+        assert_eq!(judgment(&Bounded(None), &theirs.task, &row), Ok(None));
+        keep(&theirs, Record::Operation(row));
+        resumes(&theirs, None);
+        let mut row = report(&away);
+        row.compartment = CompartmentId::of(scope(2));
+        away.blobs.put(row.compartment, b"r").unwrap();
+        assert_eq!(judgment(&Bounded(None), &away.task, &row), Ok(None));
+        keep(&away, Record::Operation(row));
+        resumes(&away, None);
+    }
+
+    #[test]
+    fn a_stored_payload_is_read_at_its_bound_and_not_one_byte_past_it() {
+        for (length, read) in [(32_768, true), (32_769, false)] {
+            let stores = Stores::new(found());
+            let payload = vec![b'j'; length];
+            let row = stored(&stores, OperationState::Intended, &report(), &payload);
+            keep(&stores, Record::Operation(row.clone()));
+            resumes(&stores, read.then_some((row.id, payload)));
+        }
+    }
+
+    fn job(draw: u128) -> CorrelationId {
+        CorrelationId::mint(AT, draw).unwrap()
+    }
+
+    fn waited(state: WaitState) -> Stores {
+        let stores = Stores::new(found());
+        let (task, to) = (&stores.task, Timestamp::from_millis(9));
+        let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let (scope, home) = (task.scope, task.compartment);
+        let mut wait = Wait::new(job(1), task.id, on, to, rule, scope, home, AT);
+        wait.state = state;
+        keep(&stores, Record::Wait(wait));
+        stores
+    }
+
+    fn answer(stores: &Stores, draw: u128, line: &[u8]) -> Event {
+        let mut event = stores.event(draw, line);
+        event.status = EventStatus::Handled;
+        event.correlation_id = Some(job(1));
+        event
+    }
+
+    #[track_caller]
+    fn replays(stores: &Stores, blobs: &dyn BlobStore, expected: Option<Outcome>) {
+        let records = stores.records.worker();
+        assert_eq!(replayed(&records, blobs, &stores.task), Ok(expected));
+        assert_eq!(records.commits(), 0);
+    }
+
+    #[test]
+    fn the_result_of_the_completed_wait_is_read_as_its_exit_code() {
+        for (line, exit) in [("exited 0", 0), ("exited 1", 1), ("exited 255", 255)] {
+            let stores = waited(WaitState::Completed);
+            let event = answer(&stores, 1, line.as_bytes());
+            keep(&stores, Record::Event(event.clone()));
+            let mut other = answer(&stores, 2, b"exited 7");
+            other.correlation_id = Some(job(2));
+            keep(&stores, Record::Event(other));
+            let (job, event) = (job(1), event.id);
+            let expected = Some(Outcome::Exited(Replay { job, event, exit }));
+            replays(&stores, &Bounded(Some(&stores.blobs)), expected.clone());
+            let read = snapshot(&stores.records, &stores.blobs, stores.task.id).unwrap();
+            assert_eq!(read.replay, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_task_with_no_completed_wait_gives_no_result() {
+        replays(&Stores::new(found()), &Bounded(None), None);
+        for state in [WaitState::Open, WaitState::TimedOut, WaitState::Cancelled] {
+            let stores = waited(state);
+            let event = answer(&stores, 1, b"exited 1");
+            keep(&stores, Record::Event(event));
+            replays(&stores, &Bounded(None), None);
+        }
+    }
+
+    #[test]
+    fn a_completed_wait_with_no_one_event_of_its_own_reads_untyped_and_opens_no_blob() {
+        let plain = |_: &Stores, _: &mut Event| {};
+        let theirs = |_: &Stores, event: &mut Event| event.task = TaskId::mint(AT, 8);
+        let unbound = |_: &Stores, event: &mut Event| event.task = None;
+        let away = |stores: &Stores, event: &mut Event| {
+            event.compartment = CompartmentId::of(scope(2));
+            stores.blobs.put(event.compartment, b"exited 1").unwrap();
+        };
+        let other = |_: &Stores, event: &mut Event| event.correlation_id = Some(job(2));
+        let uncorrelated = |_: &Stores, event: &mut Event| event.correlation_id = None;
+        let pending = |_: &Stores, event: &mut Event| event.status = EventStatus::Pending;
+        type Change = dyn Fn(&Stores, &mut Event);
+        let changes: [&[&Change]; 8] = [
+            &[],
+            &[&theirs],
+            &[&unbound],
+            &[&away],
+            &[&other],
+            &[&uncorrelated],
+            &[&pending],
+            &[&plain, &plain],
+        ];
+        for (nth, changes) in changes.into_iter().enumerate() {
+            let stores = waited(WaitState::Completed);
+            for (draw, change) in (1..).zip(changes) {
+                let mut event = answer(&stores, draw, b"exited 1");
+                change(&stores, &mut event);
+                keep(&stores, Record::Event(event));
+            }
+            let records = stores.records.worker();
+            let read = replayed(&records, &Bounded(None), &stores.task);
+            assert_eq!(read, Ok(Some(Outcome::Untyped)), "row {nth}");
+            assert_eq!(records.commits(), 0);
+        }
+    }
+
+    #[test]
+    fn a_result_that_does_not_type_reads_untyped() {
+        for line in [
+            "lost",
+            "timed out",
+            "exited 1\n",
+            "exited 256",
+            "exited 1         ",
+        ] {
+            let stores = waited(WaitState::Completed);
+            let event = answer(&stores, 1, line.as_bytes());
+            keep(&stores, Record::Event(event));
+            let blobs = Bounded(Some(&stores.blobs));
+            replays(&stores, &blobs, Some(Outcome::Untyped));
+        }
+        let stores = waited(WaitState::Completed);
+        let mut event = answer(&stores, 1, b"exited 1");
+        event.payload_hash = ContentHash::of(b"never put");
+        keep(&stores, Record::Event(event));
+        replays(&stores, &stores.blobs, Some(Outcome::Untyped));
+    }
+
+    struct Down;
+
+    impl BlobStore for Down {
+        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
+            Err(away())
+        }
+
+        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+            Err(away())
+        }
+    }
+
+    #[test]
+    fn a_failed_read_behind_the_delivery_is_an_error_and_no_absent_value() {
+        let stores = waited(WaitState::Completed);
+        let event = answer(&stores, 1, b"exited 1");
+        keep(&stores, Record::Event(event));
+        assert_eq!(replayed(&stores.records, &Down, &stores.task), Err(away()));
+        let row = stored(&stores, OperationState::Intended, &report(), b"judged");
+        keep(&stores, Record::Operation(row));
+        assert_eq!(intended(&stores.records, &Down, &stores.task), Err(away()));
+        let records = Away {
+            rows: stores.records.worker(),
+            task: false,
+            pending: Err(away()),
+        };
+        assert_eq!(replayed(&records, &stores.blobs, &stores.task), Err(away()));
+        assert_eq!(intended(&records, &stores.blobs, &stores.task), Err(away()));
+        assert_eq!(
+            snapshot(&stores.records, &Down, stores.task.id),
+            Err(away())
+        );
     }
 }

@@ -1,0 +1,71 @@
+# A killed run is finished from the task's own rows
+Area: Triage
+
+Decisions B17, B19 and B22 of the specification in issue 517. The course keeps no state between wakes. A run that was
+killed at any commit is taken up by a fresh run from the wake context and from three host reads of the task's own records.
+Ticket 522 brought read (a), the typed delivery. This ticket brings the other two, `intended` and `replayed` in
+`crates/tod/src/triage/inputs.rs`.
+
+| Read | What it gives | Bound |
+|---|---|---|
+| (c) | the stored payload of the task's own `Intended` judgment, with the operation's id; none for every other operation | `JUDGMENT_BYTES_MAX`, 32,768 bytes |
+| (d) | the replay's outcome: an exit code with the ids of its job and its completion event; "untyped"; or nothing, where the task holds no `Completed` wait | `RESULT_LINE_MAX`, 16 bytes |
+
+**Both call the shared check ahead of any blob access.** `owns` judges that the row names the task and stands in the
+task's compartment. Each blob is read under the task's own compartment. Neither read commits.
+
+**Read (c)** lists the task's operations by their index and takes the first that stands `Intended`. It gives the payload
+only where the row's id is one of the two ids that the task's judgments have at the row's destination.
+
+**Read (d)** gives an exit code only where exactly one event carries the wait's correlation id, names the task, stands in
+its compartment and is `Handled`, and where its line types. Every other case with a `Completed` wait is "untyped", and no
+blob of a foreign event is read. The two values "untyped" and "nothing" stay apart because the course treats them
+apart. An untyped result was read, so the task is judged without a reproduction. A result that was not read ends the run,
+and the next launch reads again.
+
+**The scan of read (d) has no bound.** The store has no link from a settled wait to its completion event, so the read scans
+the event rows. An index would be a changed stored form. A deployment measures the scan at a pilot's size.
+
+**A job's log does not take the place of read (d).** The sandbox port's `log` returns the job's own output, and the exit is
+the payload of the completion's arrival, which no run request reads. A reproduction typed from the log would take its exit
+from bytes that the replayed build writes. The log is also refused once the instance has ended.
+
+**The arms that finish a killed run.** At a wake with no open wait, the first operation in the context's order that is not
+`Confirmed` decides:
+
+| The task's own operation | Move |
+|---|---|
+| `Intended`, with the bytes of read (c) for that id | the same kind is requested again with those bytes, as read |
+| `Intended`, with no such bytes | the run ends with no step |
+| `Dispatched` | the same kind is requested with an empty payload |
+
+Behind `Confirmed` the course finishes the task and lists the context's pending events. `Failed` and `Unknown`, and an
+operation outside the two ids, end the run ahead of these rows.
+
+**Why the stored bytes.** The kernel replaces the payload of an `Intended` row with the bytes of the request and compares
+nothing. A fresh session could choose another act, and the kernel refuses a finish while a second operation is not
+`Confirmed`. So the stored judgment is sent again as it stands, with no session. The kernel reads no byte of a request
+over a row past `Intended` and sends the stored bytes, so the payload there is empty.
+
+**What a restart pays.** No session where the task's own judgment stands, one where its wait stands and no judgment, and
+two otherwise.
+
+**`Snapshot` holds the three reads.** `launch` in `crates/tod/src/triage/session.rs` returns it, and `Triage::new` takes a
+`Snapshot` or an `Inputs`, which stands for a task with neither a stored judgment nor a replay.
+`522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` says "`Inputs` is an alias of `Option<Delivered>`,
+where `None` is a delivery that the course cannot use. The next ticket joins two more reads to it, and the two signatures
+that take it then keep their lines." The first sentence stands. The second ends: a type of its own holds the joined reads,
+so the unit rows that build an `Inputs` keep their lines.
+
+**The kill sweep's fault.** The case `a_kill_at_each_commit_ends_in_the_unkilled_runs_records` stops the worker's store
+handle behind each commit of the unkilled run and keeps every other port. That is a crash at a commit boundary. It is no
+power loss, no torn write and no failed read, and it stops no port call behind a landed commit. The sweep never places a
+kill between the mark that stores `Dispatched` and the send with the write absent, so a unit row alone holds the arm for
+such a row. A second leg stops the handle inside the sandbox's submit, ahead of the job.
+
+**The sentences of ticket 522 that this decision ends,** from
+`522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`, which keeps its bytes:
+
+- The row W5: "an operation outside the task's two derived ids, or one that is not `Confirmed`", with the move `Exit`. It
+  stands for an operation outside the two ids, and for `Failed` and `Unknown`.
+- "An operation of the task that is not `Confirmed` ends each run with no step." It stands for `Failed` and `Unknown`.

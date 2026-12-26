@@ -54,6 +54,7 @@ pub enum Event {
     Reply(RunReply),
     Ended(TurnEnd, Vec<u8>),
     Refused(RunRefusal),
+    Cut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +74,10 @@ pub(crate) fn finish(pending: Vec<EventId>) -> Move {
 
 pub trait Course {
     fn next(&mut self, event: Event) -> Move;
+
+    fn call_cap(&self) -> Option<u32> {
+        None
+    }
 }
 
 enum State<H: Hosting> {
@@ -81,6 +86,7 @@ enum State<H: Hosting> {
     InCall(Session<H>, Asked),
     EndTaken(Session<H>, TurnEnd, Vec<u8>),
     Broken,
+    Cut,
     AwaitReply,
     Exit(Ended),
 }
@@ -130,6 +136,7 @@ pub fn run_course<H: Hosting>(
                 }
             }
             State::Broken => shell.hand(&mut host, Event::Ended(TurnEnd::Failed, Vec::new())),
+            State::Cut => shell.hand(&mut host, Event::Cut),
             State::AwaitReply => shell.settle(&mut host),
             State::Exit(ended) => return ended,
         };
@@ -140,6 +147,7 @@ struct Session<H: Hosting> {
     input: H::Input,
     output: H::Output,
     child: H::Child,
+    calls_left: Option<u32>,
 }
 
 impl<H: Hosting> Session<H> {
@@ -153,7 +161,12 @@ impl<H: Hosting> Session<H> {
         }
     }
 
-    fn call(self, host: &mut impl HostSide, call: Asked) -> State<H> {
+    fn call(mut self, host: &mut impl HostSide, call: Asked) -> State<H> {
+        if self.calls_left == Some(0) {
+            self.end();
+            return State::Cut;
+        }
+        self.calls_left = self.calls_left.map(|left| left - 1);
         match host.send(&call.request) {
             Ok(()) => State::InCall(self, call),
             Err(_) => self.close(),
@@ -264,6 +277,7 @@ impl<H: Hosting> Shell<'_, H> {
                 input,
                 output,
                 child,
+                calls_left: self.course.call_cap(),
             }),
             Err(_) => State::Exit(Ended::NoStep),
         }

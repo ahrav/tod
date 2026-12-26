@@ -2,7 +2,8 @@ use std::fmt::Display;
 
 use serde::{Serialize, Serializer};
 use tod_core::records::{
-    ContentHash, DeliveryKey, EffectKind, EventId, OperationId, Statement, SubjectId, TaskId,
+    ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind, EventId, OperationId,
+    Statement, SubjectId, Task, TaskId,
 };
 
 pub(super) const FORM: u8 = 1;
@@ -21,6 +22,15 @@ pub struct Observed {
     pub build: String,
     pub seed: u64,
     pub invariant: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Replay {
+    #[serde(serialize_with = "text")]
+    pub job: CorrelationId,
+    #[serde(serialize_with = "text")]
+    pub event: EventId,
+    pub exit: u8,
 }
 
 #[derive(Serialize)]
@@ -49,7 +59,7 @@ pub(super) enum Judgment {
         #[serde(serialize_with = "text")]
         finding: SubjectId,
         observed: Observed,
-        reproduction: Option<()>,
+        reproduction: Option<Replay>,
         suspected_cause: Option<Statement>,
     },
     Repeat {
@@ -88,6 +98,14 @@ pub(super) fn verdict(task: TaskId) -> EffectKind {
     EffectKind::new(&format!("verdict.{task}")).expect("a label of 40 bytes")
 }
 
+pub(super) fn own(task: &Task, to: &DestinationId) -> [OperationId; 2] {
+    [report(), verdict(task.id)].map(|kind| id(task, &kind, to))
+}
+
+pub(super) fn id(task: &Task, kind: &EffectKind, to: &DestinationId) -> OperationId {
+    OperationId::derive(task.compartment, task.id, task.serves, kind, to)
+}
+
 fn text<S: Serializer>(id: &impl Display, to: S) -> Result<S::Ok, S::Error> {
     to.collect_str(id)
 }
@@ -113,6 +131,9 @@ mod tests {
     };
 
     use super::{Delivery, FORM, Ground, Judgment, Observed, Repeats, report, verdict};
+
+    use super::Replay;
+    use tod_core::records::CorrelationId;
 
     const FINDING: &str = "000000000000000000000000000000f1";
     const DELIVERY: &str = concat!(
@@ -231,5 +252,25 @@ mod tests {
         assert_eq!(verdict(task()).as_str(), own);
         assert_eq!(new("b", 1, None).kind(task()), report());
         assert_eq!(quiet(Ground::Judged).kind(task()).as_str(), own);
+    }
+
+    #[test]
+    fn a_reproduction_is_the_job_its_completion_and_the_exit_code() {
+        let at = Timestamp::from_millis(5);
+        let mut report = new("atlas-41", 7, Some("a timer"));
+        let Judgment::New { reproduction, .. } = &mut report else {
+            panic!("a report")
+        };
+        *reproduction = Some(Replay {
+            job: CorrelationId::mint(at, 0xc1).unwrap(),
+            event: EventId::mint(at, 0xe2).unwrap(),
+            exit: 1,
+        });
+        writes(
+            &report,
+            &format!(
+                r#"{{"verdict":"new","v":1,{DELIVERY},"finding":"{FINDING}","observed":{{"build":"atlas-41","seed":7,"invariant":"login_times_out"}},"reproduction":{{"job":"000000000005000000000000000000c1","event":"000000000005000000000000000000e2","exit":1}},"suspected_cause":"a timer"}}"#
+            ),
+        );
     }
 }

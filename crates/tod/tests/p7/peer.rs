@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tod::peer::{Ended, HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
 use tod::triage::course::Triage;
-use tod::triage::inputs::Inputs;
+use tod::triage::inputs::{Inputs, Snapshot};
 use tod::triage::session::{Unlaunched, launch};
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::Ports;
@@ -55,6 +55,10 @@ impl Sessions {
     }
 
     pub fn launch(&self, ports: &Ports, task: TaskId) -> Inputs {
+        self.snapshot(ports, task).delivered
+    }
+
+    pub fn snapshot(&self, ports: &Ports, task: TaskId) -> Snapshot {
         let (records, blobs) = (&*ports.record_store, &*ports.blob_store);
         let launched = launch(&self.settings, records, blobs, task);
         let (words, inputs) = launched.expect("a launch");
@@ -150,7 +154,7 @@ impl Looped {
         task: TaskId,
         script: Option<Script>,
     ) -> Self {
-        let mut course = Triage::new(destination, sessions.launch(ports, task));
+        let mut course = Triage::new(destination, sessions.snapshot(ports, task));
         let (asks, asked) = channel();
         let (answers, replies) = channel();
         let owed = false;

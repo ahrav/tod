@@ -914,3 +914,67 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
     let found = log.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert_eq!((ended, found), (Ended::Stepped, expected));
 }
+
+#[test]
+fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
+    use tod::peer::{Course, Event, Move, Plain, run_course};
+    use tod::triage::course::Triage;
+    use tod_core::records::DestinationId;
+
+    struct Hosted<C> {
+        course: C,
+        hosting: bool,
+        behind: Vec<Event>,
+    }
+
+    impl<C: Course> Course for Hosted<C> {
+        fn next(&mut self, event: Event) -> Move {
+            if !std::mem::replace(&mut self.hosting, true) {
+                return Move::Session;
+            }
+            self.behind.push(event.clone());
+            self.course.next(event)
+        }
+
+        fn call_cap(&self) -> Option<u32> {
+            self.course.call_cap()
+        }
+    }
+
+    fn hosts(course: impl Course + Send + 'static, frames: Vec<u8>) -> (Vec<Event>, Vec<Entry>) {
+        let log = Log::default();
+        let answers = (0..33).map(|_| model(b"a"));
+        let replies: Vec<_> = [context()].into_iter().chain(answers).collect();
+        let host = faulty(&log, None, &replies);
+        let link = ScriptedLink {
+            log: log.clone(),
+            written: frames,
+            behind: Behind::OutputClosed,
+        };
+        let mut course = Hosted {
+            course,
+            hosting: false,
+            behind: vec![],
+        };
+        let (ended, behind) = guarded("the peer's loop", move || {
+            (run_course(host, Some(link), &mut course), course.behind)
+        });
+        assert_eq!(ended, Ended::NoStep);
+        let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (behind, log.clone())
+    }
+
+    let triage = || Triage::new(DestinationId::new("reports").expect("a text"), None);
+    let calls = |count| call(b"x").repeat(count);
+    let turns = |count| {
+        let turns = (0..count).flat_map(|_| [asked(b"x"), answered(b"a")]);
+        hosted(&turns.chain([Entry::Ended]).collect::<Vec<_>>())
+    };
+    let failed = [calls(32), end(TurnEnd::Failed)].concat();
+    let ended = Event::Ended(TurnEnd::Failed, QUIET.into());
+    assert_eq!(hosts(triage(), calls(33)), (vec![Event::Cut], turns(32)));
+    assert_eq!(hosts(triage(), failed), (vec![ended], turns(32)));
+    let broken = Event::Ended(TurnEnd::Failed, vec![]);
+    let relayed = hosts(Plain::default(), calls(33));
+    assert_eq!(relayed, (vec![broken], turns(33)));
+}
