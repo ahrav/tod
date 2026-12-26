@@ -314,6 +314,36 @@ fn folding_a_stream_gives_the_answer() {
 }
 
 #[test]
+fn a_stop_member_is_null_at_the_start_and_answered_in_the_delta_only_where_the_answer_holds_it() {
+    let forms = [None, Some("null"), Some(r#""a""#)];
+    for reason in forms {
+        for sequence in forms {
+            let (mut answered, mut reset, mut delta) = (String::new(), String::new(), Vec::new());
+            for (name, held) in [("stop_reason", reason), ("stop_sequence", sequence)] {
+                let Some(held) = held else { continue };
+                answered += &format!(r#""{name}":{held},"#);
+                reset += &format!(r#""{name}":null,"#);
+                delta.push(format!(r#""{name}":{held}"#));
+            }
+            let usage = |tokens: u8| format!(r#""usage":{{"output_tokens":{tokens}}}"#);
+            let answer = format!(r#"{{{answered}"content":[],{}}}"#, usage(7));
+            let start = format!(r#"{{{reset}"content":[],{}}}"#, usage(1));
+            let start = format!(r#"{{"type":"message_start","message":{start}}}"#);
+            let end = format!(r#""delta":{{{}}},{}"#, delta.join(","), usage(7));
+            let end = format!(r#"{{"type":"message_delta",{end}}}"#);
+            let event = |name: &str, data: &str| format!("event: {name}\ndata: {data}\n\n");
+            let expected = [
+                event("message_start", &start),
+                event("message_delta", &end),
+                event("message_stop", r#"{"type":"message_stop"}"#),
+            ];
+            let stream = events(answer.as_bytes()).expect("a message");
+            assert_eq!(stream, expected.concat(), "{answer}");
+        }
+    }
+}
+
+#[test]
 fn a_reader_of_the_deltas_alone_rebuilds_signed_thinking_beside_a_tool_call() {
     let answer = json!({
         "content": [
