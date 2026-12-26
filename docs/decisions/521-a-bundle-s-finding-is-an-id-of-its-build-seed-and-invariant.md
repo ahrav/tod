@@ -1,0 +1,61 @@
+# A bundle's finding is an id of its build, seed and invariant
+Area: Ports
+
+Decisions B1 and B30 of the specification in issue 517. `crates/tod-core/src/ports/failure_bundles.rs` gains one public
+function, `finding(build: &str, seed: u64, invariant: &str) -> Result<SubjectId, BundleError>`, and its private constant
+`FINDING_ENCODING`, the version byte 1. Two deliveries of one failure have one finding: the signature takes no delivery
+key and no artifact.
+
+**The derivation, in order.**
+
+1. The build's byte length and then the invariant's pass the landed `check_len`, so a text of 0 bytes is `Malformed` and
+   one past 256 bytes is `TooLong`, as `FailureBundle::encode` answers.
+2. The hash is `ContentHasher::default()`: BLAKE3 with no key and no domain text.
+3. The hashed bytes are the one byte `FINDING_ENCODING`; the build's length in bytes as 8 little-endian bytes; the
+   build's UTF-8 bytes; the seed as 8 little-endian bytes; the invariant's length in bytes as 8 little-endian bytes; the
+   invariant's UTF-8 bytes.
+4. The draw is the digest's first 16 bytes read as one big-endian number.
+5. The id is `SubjectId::mint(Timestamp::from_millis(0), draw)`, which keeps the draw's low 80 bits. The id's 16 bytes,
+   most significant first, are six zero bytes and then the digest's bytes 6 to 15 in their order.
+
+**The framing and the read of the draw are two facts.** The framing is little-endian: each length stands ahead of its
+text as 8 little-endian bytes, as `3-the-operation-id-hashes-four-inputs-and-nothing-else.md` has it for the operation
+id, so `ab`, `c` and `a`, `bc` are two findings at every seed. The read of the draw is big-endian, as the four landed
+ids that draw from a digest take it: `call_note_id` in `verbs.rs`, `Alert::id`, `trace::run_entry_id` and the kernel's
+`entries::derive`.
+
+**Two known answers,** each the id's `Display` form. The build `b`, the seed 1 and the invariant `i` give
+`00000000000054f99d4d7da291ef1360`. The build `build-7`, the seed 300 and the invariant `i2` give
+`000000000000be7d2180a04044e4c087`.
+
+**A stored identity.** The id stands in three stored places: an event's subjects, a task's `serves`, and inside the
+digest of the id of every operation whose task serves a finding. The version byte is hashed first and cannot be read back
+from the id. Three rules hold from the first deployed store on:
+
+1. The hashed bytes of version 1 and the two known answers are fixed values. They are never edited, and the derivation
+   never changes without a new version byte.
+2. The identity is the triple as the envelope's typing gives it: the build and the invariant as their UTF-8 bytes
+   unchanged, with no trim, case fold or normalization, and the seed as a `u64`. A change of the typing that gives
+   another triple for bytes that typed as a bundle before is a change of the finding.
+3. The accepted values never narrow: a build and an invariant of 1 to 256 bytes keep their ids.
+
+The first two follow the rule on a later encoding version in the operation id's entry, cited above, and the third
+follows `34-the-rules-that-keep-stored-bytes-stable.md`: "The values a stored identity accepts, the key identities and
+`DeliveryId` among them, never narrow".
+
+**The width.** An id holds 80 digest bits. A sender that wants to suppress another sender's bundle needs a second bundle
+of the same id, about 2^80 digests. Two bundles of one id from one sender cost about 2^40 digests and suppress that
+sender's own bundle.
+
+**The port.** The file gains the function, the constant, one import and a second test module, and no line of it changes.
+`66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` added items the same way: "The provisional port gains items
+and none is redefined". The trait `FailureBundles`, its in-memory adapter, its suite, form 1 and `arrival` stay as they
+are.
+
+**Weighed.** The core's file of ids is a proof subject with a digest record, and a function that reads a port's bounds
+would bring that proof stage to each change of it. A method of `FailureBundle` would make each caller build a bundle
+under a key that takes no part in the id. A function of the package `tod` would leave the identity outside the core,
+where the port's bounds and its error stand.
+
+`finding_tests` in the port's file holds the two known answers, each field changed alone with bits 32 and 63 of the seed
+among them, the two splits at the seed 7089336938131513954, whose eight bytes are all `b`, and the bounds of both texts.
