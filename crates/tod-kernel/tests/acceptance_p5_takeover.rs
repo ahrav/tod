@@ -8766,5 +8766,87 @@ mod acceptance {
             assert_eq!(hand.answered(2), RunReply::Correlation(wait.correlation_id));
             assert_eq!(world.submitted().len(), 1, "the served call submits once");
         }
+
+        #[track_caller]
+        fn edited_behind_the_send(
+            world: &World,
+            hand: &mut Hand,
+            task: TaskId,
+            (seq, charge): (u64, u64),
+        ) {
+            let leased = world.rig.task(task).0;
+            let mut raised = leased.clone();
+            raised.fencing_token = raised.fencing_token.successor().unwrap();
+            let puts = [&leased, &raised, &leased];
+            let puts = puts.map(|row| peer_put(&world.rig, Record::Task(row.clone())));
+            let (puts, store) = (Mutex::new(Some(puts)), Arc::downgrade(&hand.store));
+            let stand_in = world.rig.ports.model_access();
+            stand_in.on_call(Box::new(move || {
+                let [rewrite, raise, lower] = locked(&puts).take().expect("one send");
+                rewrite();
+                let commits = store.clone();
+                let at_the_lease_read = move || {
+                    raise();
+                    commits.upgrade().unwrap().before_commit(lower);
+                };
+                let gets = store.upgrade().unwrap();
+                gets.before_get(Key::Task(task), at_the_lease_read);
+            }));
+            let tried = hand.store.commit_attempts().len();
+            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::OutcomeUnknown));
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(seq), unknown);
+            let moved = Err(CommitError::Conflict(Key::Task(task)));
+            let attempts = [Ok(()), Ok(()), Ok(()), Ok(()), moved.clone(), moved];
+            assert_eq!(
+                hand.store.commit_attempts()[tried..],
+                attempts,
+                "the hold, the request, the output, the settle, the release check and the lease read"
+            );
+            assert_eq!(world.rig.task(task).0, leased, "the lease's token is back");
+            assert_eq!(stand_in.forwards().len(), 1, "one send");
+            one_entry(world, task, TraceLabel::Request);
+            let output = one_entry(world, task, TraceLabel::Output);
+            assert_eq!(output.cost.billionths(), charge);
+            settled(world, charge);
+        }
+
+        #[test]
+        fn a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown() {
+            let name = "a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = [provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let task = world.task("edited");
+            let wait = wait_on(world.rig.correlation(), START + LONG);
+            let store_wait = Step::Ask(RunRequest::RegisterWait(wait));
+            let run = vec![store_wait, asks(&bodies[0]), asks(&bodies[1])];
+            let mut hand = provider_hand(&world, &policy, vec![run]);
+            let wait_budget = Cost::from_billionths(400_000);
+            hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+            edited_behind_the_send(&world, &mut hand, task, (2, 228_000));
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let quiet = RunReply::Refused(RunRefusal::Quiet);
+            let rule = "the run goes on, and its wait budget holds the unknown call's charge";
+            assert_eq!(hand.answered(3), quiet, "{rule}");
+            forwarded(&world, &policy, &bodies[..1]);
+        }
+
+        #[test]
+        fn a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown() {
+            let name =
+                "a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown";
+            let mut policy = provider_policy(&mut Stream::new(tod_seed(), name));
+            policy.max_output = 0;
+            let world = World::new();
+            let task = world.task("free");
+            let mut hand = provider_hand(&world, &policy, vec![vec![asks(&[])]]);
+            hand.start();
+            edited_behind_the_send(&world, &mut hand, task, (1, 0));
+        }
     }
 }
