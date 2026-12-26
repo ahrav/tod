@@ -60,9 +60,11 @@ pub struct Values {
     /// The most input tokens the service counts beyond a body's bytes.
     pub framing: u64,
     pub regions: Vec<String>,
-    /// Each region can use up to `budget` units per `window`.
+    /// Each region admits up to `budget` units per `window`. A call's units are the bytes of its prompt (`call`) or its
+    /// body (`forward`), plus `framing` and its output limit.
     pub budget: u64,
-    /// Milliseconds.
+    /// A call's units count against its region's `budget` until the clock passed to `ModelCli::new` reads at least
+    /// `window` milliseconds past admission.
     pub window: NonZeroU64,
 }
 

@@ -67,6 +67,8 @@ polls: it is about one second on an idle host and longer on a loaded one. No cas
 **The bytes held.** Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one
 byte that shows a longer answer. Of standard error at most 16,385 are held, a working figure for one structured error
 until a host run records the longest. Bytes past a bound are read and dropped, so a full pipe never blocks a child.
+Both figures are lengths of one attempt. The buffer behind a length grows by doubling, so its capacity can be about
+twice as large, and attempts that overlap each hold their own.
 
 **No credential passes through the adapter.** The client reads the host's role and signs by itself. No code of the
 workspace reads a credential for a model call, so the core's port `Secrets` keeps no caller. A credential could leak in
@@ -91,10 +93,11 @@ builder ran `ChildClient` over a wrapper that adds an address and a made-up key 
 **Unread against the model service:** the service's codes and messages, the longest error text, and the credential with
 which the client signs on a host. Three of these can move a charge. The class table charges zero for
 `ValidationException`, and the service could answer it behind work that it bills, as under a filter on its output. A
-code that the table does not list charges the hold. So does an error text past 16,385 bytes, since the cut text is no
-JSON object.
+code that the table does not list charges the hold. An error text past 16,385 bytes is cut with no mark. The cut text
+is no JSON object and charges the hold, with one exception: where the held bytes are one whole object and white space,
+the adapter reads that object's code, which can charge zero.
 
-**Three facts that no case observes.** Each is a line of a deployment's host run.
+**Four facts that no case observes.** Each is a line of a deployment's host run.
 
 1. `AWS_MAX_ATTEMPTS=1` keeps the client to one send. On loopback, behind an answer of status 500, the client sent once
    with the variable and three times without it.
@@ -102,6 +105,9 @@ JSON object.
    with the variable, and the client wrote `.aws/cli/cache/session.db` without it.
 3. How a later version of the client reads its standard input. Where it reads otherwise, `ChildClient::start` and its
    case change, by a decision file.
+4. The ending behind one missed read of the host's role. The run holds a valid role as the only credential and fails the
+   request for the role's name or for its credential once. By the client's source at version 2.38.0 the status is 253
+   and nothing is sent.
 
 The cases hold the first two variables as pairs of the environment alone.
 
@@ -113,7 +119,8 @@ comes back with a third crate that starts the client or a change of the environm
 
 - The kill reaches the client alone. A process that the client started and that holds an output pipe keeps the attempt
   until the deadline, and the attempt then ends `Killed` although the client's own status was read. Such a process also
-  keeps the thread of the pipe that it holds, the input's thread with its copy of the body among them.
+  keeps the thread of the pipe that it holds, the input's thread with its copy of the body among them. Nothing counts
+  what such attempts leave, so their processes, threads, descriptors and buffers add up across calls with no bound.
 - A child that the system holds in an uninterruptible wait past the reap's last poll is reaped by nobody until the host
   process ends.
 - The host keeps the default action of `SIGCHLD` and collects no child of this adapter, as `tod-runner-child` also asks.
@@ -123,10 +130,18 @@ comes back with a third crate that starts the client or a change of the environm
 - The child inherits each descriptor of the host that is open across a start. The standard library opens each of its own
   as closed at a start.
 - The start itself runs on the calling thread with no bound.
+- A start that fails for a passing shortage of the host, such as too few processes, descriptors or memory, ends
+  `NotStarted`. It reads `Invalid`, whose recovery is `Stop`, as a start that can never succeed does.
+- Each call's client reads the host's role anew, with one attempt and a timeout of one second, by the pairs that entry
+  218 chose for a reader at a start alone. One missed read ends the client with status 253, as on a host with no role.
+  The call then reads `Unauthorized`, whose recovery is `Stop`, although the role is valid.
+- `Unknown` reads the same for a deadline, a signal, a failed read, status 255 and an answer that does not parse. Tod's
+  trace stores the class alone, so it does not show how many calls the deadline ended.
 - A host process that ends inside an attempt leaves its client running until the client ends by itself.
 - The deadline is as good as the given clock. Under a wall clock a step forward ends an attempt early as `Unknown`. The
   clock of `tod-host-os` stands still behind a step back until the wall clock has caught up, so the deadline then comes
   late by the length of the step. The ticket that constructs the adapter chooses the clock's source.
 - The home is judged by nobody here, where entry 218's start judges its home ahead of each child. The client reads
-  command aliases and service models under its home. A relative home is taken as given.
+  command aliases and service models under its home. A relative home is taken as given. The child runs in it and
+  resolves `HOME` from there, so `HOME` then names another directory than the working directory.
 - No case starts the platform's client. Each case over a child runs a script in its place.

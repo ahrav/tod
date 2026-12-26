@@ -2,7 +2,8 @@
 Area: Model access adapter
 
 Ticket 544. `crates/tod-model-cli/src/budget.rs` holds the adapter's budget a region. `forward` and `call` ask it
-behind the spent id and the check of the body, and ahead of the exchange. A call that fits no region starts no child.
+behind the spent id, the check of the body and the refusal of a model that holds `://`, and ahead of the exchange. A
+call that fits no region starts no child.
 
 **What this ends.** These sentences of ticket 543's entries.
 
@@ -15,7 +16,9 @@ behind the spent id and the check of the body, and ahead of the exchange. A call
   takes the budget's clock as well.
 - The same entry: "Four given values, none a secret." `Values` now holds six, none a secret.
 - The same entry: "A refusal ahead of the exchange (a spent id, a body outside the form, a prompt that is no text, no
-  region) is `Invalid`." The four named refusals stay `Invalid`. A full budget is refused there too, as `Overloaded`.
+  region) is `Invalid`." The four named refusals stay `Invalid`. Three more stand there as `Invalid`: a model that holds
+  `://`, a picked region that holds it, and a call above a region's whole budget. A full budget is refused there too,
+  as `Overloaded`.
 - The same entry: "One region serves. The regions behind the first are held for the adapter's second ticket." Each
   given region now serves.
 - The same entry: "Each case runs over a scripted client." Cases now also run over a child that plays the client.
@@ -41,12 +44,15 @@ them.
 2. Each record leaves whose time plus the window is at or before that reading.
 3. The region with the most room is taken, the first of the given order among equals. With no region given the call is
    `Invalid`, as before.
-4. Units above one region's whole budget are `Invalid`. Such a call can never be sent, and
+4. Where the taken region holds `://`, the call is `Invalid`. No other region is tried, nothing is recorded, no child
+   starts and the correlation id stays spent. `544-a-model-call-starts-the-platform-s-client-as-one-child.md` gives the
+   reason.
+5. Units above one region's whole budget are `Invalid`. Such a call can never be sent, and
    `80-the-model-access-port-after-its-first-caller.md` says: "A request that the adapter rejects permanently before it
    leaves, such as one it can never send, is `Invalid`".
-5. Units above the region's room are `Overloaded`: nothing is recorded, no child starts, and the call charges zero. The
+6. Units above the region's room are `Overloaded`: nothing is recorded, no child starts, and the call charges zero. The
    correlation id stays spent, so a later attempt takes a fresh id.
-6. Otherwise the call is recorded at that reading with its units.
+7. Otherwise the call is recorded at that reading with its units.
 
 The lock is released before the exchange, so calls to the service overlap. Two calls that ask at the same time are
 admitted one after the other, and the second sees the first one's record.
@@ -72,5 +78,10 @@ Room is counted by a region's name, so a region that stands twice in the given l
 - An admission walks each record of the window. A forwarded body has at least one unit, so the budget bounds their
   count. A `call` with an empty prompt, a limit of 0 and a `framing` of 0 has no unit and passes every budget. The
   configured service never uses `call`.
-- `Overloaded` reads the same for a full budget here and for a service that is not ready. The fault's detail tells them
-  apart: "no region has room for the call".
+- `Overloaded` reads the same for a full budget here and for a service that is not ready. The fault's detail, "no region
+  has room for the call", tells them apart to the port's caller alone. Tod's trace stores the class and no detail, and
+  the adapter keeps no count, so neither shows how many calls the budget refused.
+- The budget bounds the units admitted in a window and keeps no count of attempts in flight. A call that outlasts its
+  window loses its record while its child still runs, and a new call can take that room. The attempts in flight are the
+  callers inside `call` and `forward`, and each holds its caller's thread, one client process and up to three threads.
+  The ticket that constructs the adapter sets any limit on callers at the same time.

@@ -1,5 +1,3 @@
-use std::fs;
-use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,10 +5,11 @@ use std::sync::Arc;
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::model_access::{ModelAccess, ModelFault, ModelRequest, ProviderRequest};
 use tod_core::records::{InstructionVersion, ModelVersion, Timestamp};
-use tod_model_cli::{ChildClient, Client, Ending, ModelCli, Values};
+use tod_model_cli::{ChildClient, Client, Ending, ModelCli};
 
+use crate::budget::{FRAMING, full, limited, refused};
 use crate::home::{Home, LONG, Stepped, over, started};
-use crate::support::{ANSWER, LIMIT, NEEDED, forward, id, model, values};
+use crate::support::{ANSWER, LIMIT, NEEDED, forward, id, model};
 
 fn fault(client: ChildClient) -> ModelFault {
     let adapter = over(client);
@@ -65,9 +64,16 @@ fn a_path_with_no_file_or_a_path_that_is_not_absolute_starts_nothing() {
     for path in paths {
         let (client, _) = home.client("/bin/cat answer", LONG);
         let shown = path.display().to_string();
-        let client = ChildClient { path, ..client };
+        let clock = Arc::new(InMemoryClock::ticking(Timestamp::from_millis(1)));
+        let client = ChildClient {
+            path,
+            clock: clock.clone(),
+            ..client
+        };
         let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
         assert_eq!(exchange.ending, Ending::NotStarted, "{shown}");
+        let next = clock.now();
+        assert_eq!(next, Timestamp::from_millis(2), "one reading: {shown}");
         assert_eq!(fault(client), ModelFault::Invalid, "{shown}");
     }
     assert_eq!(home.starts(), 0);
@@ -80,14 +86,8 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
     let home = Home::new("addresses");
     let one_call = |regions: &[&str]| {
         let (client, _) = home.client("/bin/cat answer", LONG);
-        let values = values(regions);
-        let values = Values {
-            budget: NEEDED.len() as u64 + values.framing + u64::from(LIMIT),
-            window: NonZeroU64::MAX,
-            ..values
-        };
-        let clock = InMemoryClock::ticking(Timestamp::from_millis(1));
-        ModelCli::new(values, Box::new(client), Arc::new(clock))
+        let units = NEEDED.len() as u64 + FRAMING + u64::from(LIMIT);
+        limited(regions, units, Box::new(client)).0
     };
     let both = |adapter: &ModelCli, draw: u128, model: &str| {
         let model = &ModelVersion::new(model).expect("a valid label");
@@ -107,18 +107,14 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
             adapter.forward(id(draw), &forwarded),
             adapter.call(id(draw + 1), &called),
         ];
-        outcomes.map(|outcome| {
-            outcome.map(drop).map_err(|error| {
-                let detail = error.detail().to_owned();
-                (error.fault(), detail)
-            })
-        })
+        outcomes.map(|outcome| outcome.map(drop).map_err(|error| refused(Err(error))))
     };
     let invalid = |detail: &str| Err((ModelFault::Invalid, detail.to_owned()));
 
     let region = invalid("the region has the form of an address");
     let adapter = one_call(&["file:///dev/null", "region-a"]);
-    assert_eq!(both(&adapter, 1, PLATFORMS), [region.clone(), region]);
+    let outcomes = both(&adapter, 1, PLATFORMS);
+    assert_eq!(outcomes, [region.clone(), region.clone()]);
     assert_eq!(home.starts(), 0);
 
     let reference = invalid("the model reference has the form of an address");
@@ -134,10 +130,19 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
     assert_eq!(home.starts(), 0);
     let spent = invalid("the correlation id is spent");
     assert_eq!(both(&adapter, 1, PLATFORMS), [spent.clone(), spent]);
-    let full = "no region has room for the call".to_owned();
-    let whole = [Ok(()), Err((ModelFault::Overloaded, full))];
-    assert_eq!(both(&adapter, 7, PLATFORMS), whole);
+    assert_eq!(both(&adapter, 7, PLATFORMS), [Ok(()), Err(full())]);
+    let outcomes = both(&adapter, 9, "file:///dev/null");
+    assert_eq!(outcomes, [reference.clone(), reference]);
     assert_eq!(home.starts(), 1);
+
+    for (starts, address) in [(2, "fileb:///dev/null"), (3, "region-b://0")] {
+        let adapter = one_call(&["region-a", address]);
+        let outcomes = both(&adapter, 1, PLATFORMS);
+        assert_eq!(outcomes, [Ok(()), region.clone()], "{address}");
+        let outcomes = both(&adapter, 3, PLATFORMS);
+        assert_eq!(outcomes, [region.clone(), region.clone()], "{address}");
+        assert_eq!(home.starts(), starts, "{address}");
+    }
 }
 
 #[test]
@@ -184,11 +189,17 @@ fn a_pipe_held_past_the_childs_exit_keeps_the_attempt_until_it_ends_or_the_deadl
     let adapter = over(client);
     let answer = forward(&adapter, 1, NEEDED.as_bytes()).expect("an answer");
     assert_eq!(answer.output, ANSWER.as_bytes());
-    fs::remove_file(home.0.join("pid")).expect("the first child's id");
-    let (client, clock) = home.client("( read -r line < hold ) & exit 252", DEADLINE);
-    clock.holds(home.hold());
-    assert_eq!(fault(client), ModelFault::Unknown);
-    assert_eq!(clock.passed(), DEADLINE);
+    for (case, holder) in [
+        ("held-both", "( read -r line < hold )"),
+        ("held-output", "( read -r line < hold ) 2>/dev/null"),
+        ("held-error", "( read -r line < hold ) >/dev/null"),
+    ] {
+        let home = Home::new(case);
+        let (client, clock) = home.client(&format!("{holder} & exit 252"), DEADLINE);
+        clock.holds(home.hold());
+        assert_eq!(fault(client), ModelFault::Unknown, "{case}");
+        assert_eq!(clock.passed(), DEADLINE, "{case}");
+    }
 }
 
 #[test]

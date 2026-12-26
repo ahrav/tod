@@ -55,3 +55,42 @@ impl Budget {
         Ok(region)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, TryLockError, Weak};
+
+    use tod_core::ports::clock::Clock;
+    use tod_core::records::Timestamp;
+
+    use super::Budget;
+    use crate::Values;
+
+    struct Probe(Weak<Budget>);
+
+    impl Clock for Probe {
+        fn now(&self) -> Timestamp {
+            let budget = self.0.upgrade().expect("the budget stands");
+            let held = matches!(budget.starts.try_lock(), Err(TryLockError::WouldBlock));
+            assert!(held, "the clock is read under the budget's lock");
+            Timestamp::from_millis(7)
+        }
+    }
+
+    #[test]
+    fn the_clock_is_read_under_the_budgets_lock() {
+        let budget = Arc::new_cyclic(|budget| Budget::new(Arc::new(Probe(budget.clone()))));
+        let values = Values {
+            price_in: NonZeroU64::MIN,
+            price_out: NonZeroU64::MIN,
+            framing: 0,
+            regions: vec!["region-a".to_owned()],
+            budget: 1,
+            window: NonZeroU64::MIN,
+        };
+        assert_eq!(budget.admit(&values, 1), Ok("region-a"));
+        let starts = budget.starts.lock().expect("the lock is free again");
+        assert_eq!(starts.iter().map(|start| start.at).collect::<Vec<_>>(), [7]);
+    }
+}

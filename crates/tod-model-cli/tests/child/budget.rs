@@ -14,14 +14,15 @@ const WINDOW: u64 = 1_000;
 const EMPTY: &str = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[]}"#;
 /// A body or a prompt of 76 bytes, a framing of 8 and a limit of 16 make a call of 100 units.
 const LEN: usize = 76;
+pub const FRAMING: u64 = 8;
 
-fn limited(
+pub fn limited(
     regions: &[&str],
     budget: u64,
     client: Box<dyn Client>,
 ) -> (Arc<ModelCli>, Arc<InMemoryClock>) {
     let values = Values {
-        framing: 8,
+        framing: FRAMING,
         budget,
         window: NonZeroU64::new(WINDOW).expect("a window"),
         ..values(regions)
@@ -55,12 +56,12 @@ fn called(adapter: &ModelCli, draw: u128) -> Result<(), ModelError> {
     prompted(adapter, draw, b'p')
 }
 
-fn refused(outcome: Result<(), ModelError>) -> (ModelFault, String) {
+pub fn refused(outcome: Result<(), ModelError>) -> (ModelFault, String) {
     let error = outcome.expect_err("no answer");
     (error.fault(), error.detail().to_owned())
 }
 
-fn full() -> (ModelFault, String) {
+pub fn full() -> (ModelFault, String) {
     let detail = "no region has room for the call";
     (ModelFault::Overloaded, detail.to_owned())
 }
@@ -192,6 +193,16 @@ fn a_call_above_a_regions_whole_budget_is_invalid_and_one_at_it_is_sent() {
         assert_eq!(send(&adapter, 1), Ok(()));
         assert_eq!(client.sent().len(), 1);
     }
+
+    let above = (ModelFault::Invalid, above);
+    let client = Scripted::new();
+    let (adapter, _) = limited(&["region-a"], 199, Box::new(client.clone()));
+    assert_eq!(refused(sized(&adapter, 1, LEN + 100)), above);
+    assert_eq!(forwarded(&adapter, 2), Ok(()));
+    assert_eq!(refused(sized(&adapter, 3, LEN + 100)), above);
+    assert_eq!(client.sent().len(), 1);
+    assert_eq!(sized(&adapter, 4, LEN - 1), Ok(()));
+    assert_eq!(client.sent().len(), 2);
 }
 
 #[test]

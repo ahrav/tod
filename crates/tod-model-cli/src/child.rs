@@ -46,12 +46,14 @@ const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
 
 const ERROR_HELD: usize = 16 * 1024 + 1;
 
+/// `ChildClient` requires the host to keep the default `SIGCHLD` action so `try_wait` can read the child's exit status.
 pub struct ChildClient {
     /// `start` returns `None` when `path` is relative.
     pub path: PathBuf,
     /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
     pub home: PathBuf,
-    /// `wait` ends the attempt when `clock` reads `deadline` milliseconds or more past the attempt's first reading.
+    /// `ChildClient::attempt` ends an unfinished attempt with `Ending::Killed` once `clock` reads at least `deadline`
+    /// milliseconds past its reading before the child's start.
     pub deadline: u64,
     pub clock: Arc<dyn Clock>,
 }
