@@ -1000,3 +1000,98 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
     let relayed = hosts(Plain::default(), calls(33), &answers);
     assert_eq!(relayed, (vec![broken], turns(33)));
 }
+
+#[test]
+fn the_triage_launch_reads_each_blob_ahead_of_the_session_directory() {
+    use std::path::PathBuf;
+
+    use tod::triage::inputs::Outcome;
+    use tod::triage::judgment::Replay;
+    use tod::triage::session::launch;
+    use tod_core::port_error::PortError;
+    use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
+    use tod_core::ports::record_store::{
+        Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
+    };
+    use tod_core::records::{
+        CancelRule, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
+        Event, EventKind, EventStatus, Operation, OperationId, SourceId, Trigger, Wait, WaitState,
+    };
+
+    struct Noted {
+        blobs: InMemoryBlobStore,
+        session: PathBuf,
+        behind: Mutex<Vec<bool>>,
+    }
+
+    impl BlobStore for Noted {
+        fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            self.blobs.put(home, bytes)
+        }
+
+        fn get(
+            &self,
+            home: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+            behind.push(self.session.exists());
+            self.blobs.get(home, hash)
+        }
+    }
+
+    let sessions = Sessions::new("triage-launch-reads", &[]);
+    let at = Timestamp::from_millis(5);
+    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
+    let home = CompartmentId::of(scope);
+    let blobs = Noted {
+        blobs: InMemoryBlobStore::new(),
+        session: sessions.settings.sessions.join(task().to_string()),
+        behind: Mutex::default(),
+    };
+    let stored = |bytes: &[u8]| blobs.put(home, bytes).expect("a stored blob");
+    let event = |draw: usize, key: &str, payload: &[u8]| {
+        let source = SourceId::new("triage").expect("a text");
+        let id = DeliveryId::new(source, DeliveryKey::new(key).expect("a text"));
+        let kind = EventKind::new("feed.dst").expect("a label");
+        let mut event = Event::new(events()[draw], id, kind, stored(payload), scope, home, at);
+        event.task = Some(task());
+        event
+    };
+    let job = CorrelationId::mint(at, 1).expect("a time inside the id range");
+    let mut completion = event(1, "job", b"exited 1");
+    (completion.correlation_id, completion.status) = (Some(job), EventStatus::Handled);
+    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(job, task(), on, at, rule, scope, home, at);
+    wait.state = WaitState::Completed;
+    let to = DestinationId::new("reports").expect("a text");
+    let report = EffectKind::new("report").expect("a label");
+    let id = OperationId::derive(home, task(), Serves::Goal, &report, &to);
+    let intent = Operation::new(id, task(), stored(b"stored"), to, scope, home, at);
+    let row = Task::new(task(), Serves::Goal, scope, home, at);
+    let rows = Transaction::new()
+        .put(Record::Task(row), Expect::Absent)
+        .put(Record::Event(event(0, "bundle", b"{}")), Expect::Absent)
+        .put(Record::Event(completion.clone()), Expect::Absent)
+        .put(Record::Wait(wait), Expect::Absent)
+        .put(Record::Operation(intent), Expect::Absent);
+    let records = InMemoryRecordStore::new();
+    records.commit(rows).expect("the rows");
+
+    let (_, read) = launch(&sessions.settings, &records, &blobs, task()).expect("a launch");
+    assert!(
+        blobs.session.exists(),
+        "the launch made no session directory"
+    );
+    assert_eq!(read.intended, Some((id, b"stored".to_vec())));
+    let (event, exit) = (completion.id, 1);
+    let exited = Outcome::Exited(Replay { job, event, exit });
+    assert_eq!(read.replay, Some(exited));
+    let behind = blobs.behind.into_inner();
+    let behind = behind.unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(
+        behind, [false; 3],
+        "a blob read behind the session directory"
+    );
+    sessions.finish();
+}

@@ -215,4 +215,11 @@ mod tests {
         assert_eq!(cut, Err(Refusal::Turn));
         reads(r#"{"act":"post","cause":""}"#, Err(Refusal::Act));
     }
+
+    #[test]
+    fn the_case_of_a_letter_counts_in_the_act_replay() {
+        for act in ["Replay", "REPLAY", "replaY"] {
+            reads(&format!(r#"{{"act":"{act}"}}"#), Err(Refusal::Act));
+        }
+    }
 }
