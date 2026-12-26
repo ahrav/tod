@@ -357,7 +357,7 @@ fn turn<S: Read + Write>(
         "POST /2018-06-01/runtime/invocation/{id}/response HTTP/1.0\r\nHost: {runtime}\r\nContent-Length: {}\r\n\r\n",
         answer.len()
     );
-    let status = exchange(&mut dial(Some(WAIT))?, &head, answer.as_bytes())?.status;
+    let status = opened(&mut dial(Some(WAIT))?, &head, answer.as_bytes())?.status;
     let says = format!("front: {id}: the runtime interface answers {status}");
     match status {
         202 => Ok(()),
@@ -369,19 +369,25 @@ fn turn<S: Read + Write>(
     }
 }
 
+fn served(
+    ready: &mut Option<Arc<ClientConfig>>,
+    value: impl Fn(&str) -> Result<Vec<u8>, Fault>,
+    event: &[u8],
+) -> Result<Value, Fault> {
+    // The values are read at the first request, since their reader answers from then on.
+    let way = match ready {
+        Some(way) => way,
+        None => ready.insert(way(value)?),
+    };
+    forward(way, &serde_json::from_slice(event)?)
+}
+
 fn main() -> Result<(), Fault> {
     let runtime = setting("AWS_LAMBDA_RUNTIME_API")?;
     let mut ready = None;
     loop {
-        let serve = |event: &[u8]| {
-            // The values are read at the first request, since their reader answers from then on.
-            let way = match &ready {
-                Some(way) => way,
-                None => ready.insert(way(parameter)?),
-            };
-            forward(way, &serde_json::from_slice(event)?)
-        };
         let dial = |wait| dialed(&runtime, wait);
+        let serve = |event: &[u8]| served(&mut ready, parameter, event);
         turn(&runtime, dial, serve, |line| println!("{line}"))?;
     }
 }
@@ -648,6 +654,10 @@ mod tests {
         let line = |status| format!("front: an-id: the runtime interface answers {status}");
         assert_eq!(posted("413 Too Large"), (Ok(()), vec![line(413)]));
         assert_eq!(posted("500 Error"), (Err(line(500)), vec![]));
+        let next = answered("200 OK", ID, "{}");
+        let taken = answered("202 Accepted", "Transfer-Encoding: chunked\r\n", "");
+        let (done, log, _) = turned(next, taken, served);
+        assert_eq!((done, log), (Ok(()), vec![]), "the status alone is read");
         let none = || Peer(Vec::new(), 0, Vec::new(), 1);
         for (next, says) in [
             (
@@ -943,6 +953,43 @@ mod tests {
         ] {
             let fault = made(root, key, chain).unwrap_err().to_string();
             assert_eq!(fault, format!("{named} holds no value of its form"));
+        }
+    }
+
+    #[test]
+    fn a_client_is_made_at_the_first_whole_values_and_kept() {
+        let (certificate, key) = identity();
+        let reads = std::cell::Cell::new(0);
+        let value = |variable: &str| {
+            reads.set(reads.get() + 1);
+            match (reads.get(), variable) {
+                (1, _) => Err("no value yet".into()),
+                (_, "TOD_FRONT_KEY") => Ok(key.as_bytes().to_vec()),
+                _ => Ok(certificate.as_bytes().to_vec()),
+            }
+        };
+        let event = json!({
+            "httpMethod": "POST", "body": "",
+            "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+        })
+        .to_string();
+        let large = "a".repeat(usize::try_from(ANSWER_BYTES).unwrap() + 1);
+        let sent = "TOD_FRONT_HOST_NAME is not set";
+        let over = "the answer states 4194305 bytes";
+        let mut ready = None;
+        for (event, says, read) in [
+            (event.as_str(), "no value yet", 1),
+            (large.as_str(), over, 1),
+            (event.as_str(), sent, 4),
+            (large.as_str(), over, 4),
+            ("{}", "the gateway names no caller", 4),
+            (event.as_str(), sent, 4),
+        ] {
+            let next = answered("200 OK", ID, event);
+            let serve = |event: &[u8]| served(&mut ready, value, event);
+            let (done, log, _) = turned(next, answered("202 Accepted", "", ""), serve);
+            assert_eq!((done, log), (Ok(()), vec![format!("front: an-id: {says}")]));
+            assert_eq!((reads.get(), ready.is_some()), (read, read == 4), "{says}");
         }
     }
 

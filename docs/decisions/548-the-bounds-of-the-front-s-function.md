@@ -4,6 +4,7 @@ Area: Listener and gate
 Each bound of the crate `tod-front` stands below with its ground, and a working figure with what replaces it. The two
 bounds on an answer hold for the host's answers and for those of the platform's two programs on loopback, the runtime
 interface and the parameter reader, since the same two functions read all three: `opened` the head and `whole` the body.
+Of the reply to an answer's post the function reads the head alone.
 
 - **An answer's head, `HEAD_BYTES`: 16 KiB, its closing empty line included, and `HEADERS`: 64 header lines.** An answer
   whose head is not complete within that many bytes is refused ahead of any further read. `opened` gives each read of the
