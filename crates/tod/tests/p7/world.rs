@@ -151,3 +151,94 @@ fn home(ports: &InMemoryPorts, name: &str, authority: Authority) -> Home {
         compartment,
     }
 }
+
+#[path = "../../../tod-kernel/tests/support/script.rs"]
+mod script;
+
+#[test]
+fn each_scope_stores_its_grants_and_spend_cap() {
+    use tod_core::records::Key;
+
+    let world = World::new(0);
+    for (home, publish) in [(&world.triage, true), (&world.held, false)] {
+        let key = Key::Scope(home.compartment.scope());
+        let row = world.ports.record_store().get(&key).unwrap().unwrap();
+        let Record::Scope(scope) = row.into_record() else {
+            panic!("expected scope at {key:?}");
+        };
+        let mut grants = Authority::empty().with_read(home.compartment);
+        if publish {
+            grants = grants.with_publish(DestinationId::new("triage-reports").unwrap());
+        }
+        assert_eq!(scope.authority, grants);
+        assert_eq!(scope.budget.cap().billionths(), 1 << 50);
+    }
+}
+
+#[test]
+fn the_worker_quotes_64_output_bytes_and_refuses_one_billionth_under_a_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tod_core::port_error::PortError;
+    use tod_core::ports::model_access::{
+        ModelAccess, ModelAnswer, ModelError, ModelRequest, ProviderRequest, Submitted,
+    };
+    use tod_core::ports::runner::RunEvent;
+    use tod_core::records::{CorrelationId, WaitState};
+    use tod_core::run::{RunRefusal, RunRequest};
+
+    #[derive(Default)]
+    struct OneBillionth(AtomicUsize);
+
+    impl ModelAccess for OneBillionth {
+        fn quote(&self, model: &ModelVersion, _: u64, max_output: u32) -> Cost {
+            assert_eq!((model.as_str(), max_output), ("model-1", 64));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Cost::from_billionths(1)
+        }
+
+        fn forward(
+            &self,
+            _: CorrelationId,
+            _: &ProviderRequest,
+        ) -> Result<ModelAnswer, ModelError> {
+            panic!("the wait budget cannot cover one billionth")
+        }
+
+        fn call(&self, _: CorrelationId, _: &ModelRequest) -> Result<ModelAnswer, ModelError> {
+            panic!("expected a provider request")
+        }
+
+        fn submit(&self, _: CorrelationId, _: &[u8]) -> Result<Submitted, PortError> {
+            panic!("expected a provider request")
+        }
+    }
+
+    let mut world = World::new(0);
+    let mut ports = world.ports.worker().ports();
+    let model = Arc::new(OneBillionth::default());
+    ports.model_access = model.clone();
+    let runner = Arc::new(InMemoryRunner::default());
+    runner.on_submit(Box::new(|_| {
+        let steps = vec![
+            script::Step::Wait {
+                deadline: Timestamp::from_millis(START.as_millis() + 10_000),
+                in_step: false,
+            },
+            script::Step::Ask(RunRequest::ProviderCall(b"{}".to_vec())),
+        ];
+        script::peer(script::Role::once(steps), 0)
+    }));
+    world.worker = worker(ports, runner.clone(), &world.triage.source);
+    world.push(
+        tod::triage::route::route(br#"{"v":1,"feed":"dst","id":"probe","body":null}"#).unwrap(),
+    );
+    world.step_to_idle();
+    let runs = runner.runs();
+    let [run] = runs[..] else {
+        panic!("expected one run: {runs:?}")
+    };
+    let log = runner.log(run);
+    assert!(log.contains(&RunEvent::Answered(1, RunReply::Wait(WaitState::Open))));
+    assert!(log.contains(&RunEvent::Answered(2, RunReply::Refused(RunRefusal::Quiet))));
+    assert_eq!(model.0.load(Ordering::Relaxed), 1);
+}

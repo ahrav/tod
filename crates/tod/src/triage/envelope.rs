@@ -170,7 +170,7 @@ mod tests {
         ("build", r#""build-7""#),
         ("seed", "9007199254740993"),
         ("invariant", r#""no reply is lost""#),
-        ("artifacts", r#"["runs/7/log","runs/7/trace"]"#),
+        ("artifacts", r#"["runs/7/trace","runs/7/log"]"#),
     ];
 
     fn object(members: &[(&str, &str)]) -> String {
@@ -209,7 +209,7 @@ mod tests {
     }
 
     fn artifacts() -> Vec<Locator> {
-        vec![locator("runs/7/log"), locator("runs/7/trace")]
+        vec![locator("runs/7/trace"), locator("runs/7/log")]
     }
 
     fn invented(seed: u64) -> Typed {
@@ -341,6 +341,14 @@ mod tests {
             ("body", &body),
         ];
         types(&object(&members), &invented(SEED));
+    }
+
+    #[test]
+    fn a_stored_bundle_can_exceed_the_intake_body_limit() {
+        let padding = "x".repeat(1_048_576);
+        let body = object(&FIELDS);
+        let payload = format!(r#"{{"padding":"{padding}","v":1,"feed":"dst","body":{body}}}"#);
+        assert_eq!(decode(payload.as_bytes()), invented(SEED));
     }
 
     #[test]
