@@ -23,21 +23,28 @@ not change in place.
   scope's row.
 - **The store.** A new SQLite store's `meta` row holds form level 3, and `open` and `from_connection` raise a store at
   level 1 or 2 to 3, as `190-the-store-s-form-level-is-raised-at-open.md` states.
-- **What ends.** Clause (b) of entry 190's end event lets the level 1 shapes of the kinds at level 1 change in place. For
-  `Spend` that leave ends here: its level 1 shape, its two level 1 golden constants and what a level 1 body fills to are
-  frozen. The level 3 shape of `Spend` stands under clause (b) in the place of its level 1 shape.
+- **What ends.** Clause (b) of entry 190 lets the shape of a kind change in place until the first store that outlives a test
+  run. No entry has recorded that event yet, and a store of a deployment already holds level 1 spend rows. So for `Spend`
+  that leave ends here, for both shapes. Its level 1 shape, its two level 1 golden constants and what a level 1 body fills to
+  are frozen. Its level 3 shape and its two level 3 golden constants are frozen from the landing of this change: a later
+  change to a hold or to the row takes the next level. The leave of every other kind stands as entry 190 has it.
 - **One limit.** A level 1 row of `h` holds is `h` bytes longer at level 3. A level 1 row within `h` bytes of `MAX_BODY_LEN`
-  reads, and the next put of it is `Invalid`. A hold of the kernel takes at least 18 bytes, so such a row needs tens of
-  thousands of standing holds.
+  reads, and the next put of it is `Invalid`. A level 1 hold takes at most 36 bytes, so such a row needs at least
+  29,000 standing holds.
 
 ## The class of the change
 
 The edit is backward compatible only: this reader takes level 1 and level 3 bodies, and an earlier reader refuses tag 3
-with `NewerThanReader`. Reader and writer land in one change, as clause (a) of entry 190 allows. A rollback of the binary
-across this change is not safe, since no binary lowers a level. Once this binary has raised a store, an earlier binary
-refuses it with `NewerFormLevel { found: 3, known: 2 }`, whether or not a level 3 body was written. A copy of the store
-taken ahead of the raise takes the earlier binary back. A handle of the earlier binary that was open when the raise ran is
-quarantined at its first commit that compares the `meta` row.
+with `NewerThanReader`. Readers come first. One change can hold both the reader and the writer, because a store meets no reader of the earlier
+binary behind its first level 3 body: a service's data directory has one owning process
+(`305-a-root-has-one-owning-process.md`), and an open commits the raise before it returns a handle. A handle of the earlier
+binary that was open when the raise ran is quarantined at its first commit that compares the `meta` row.
+
+A rollback of the binary across this change is not safe, since no binary lowers a level. Once this binary has raised a store,
+an earlier binary refuses it with `NewerFormLevel { found: 3, known: 2 }`, whether or not a level 3 body was written. Only a
+copy taken ahead of the raise takes the earlier binary back: a copy of the whole data directory, taken with the service
+stopped and every connection to the store closed. Everything committed behind the copy is lost with the rollback. A copy of
+the record store alone is not enough, since a start compares the stored cursor with the spool.
 
 ## The golden constants after this change
 
@@ -50,23 +57,42 @@ that names none. `spend_golden_by_hand` states both levels field by field, with 
 
 The cases of entry 190 run over `Spend` at both levels. The oracle for a raised spend body puts one `00` byte behind each
 hold's `reserved_at`, since the fill stands inside the list and not at the body's end. `a_spend_body_tagged_2_is_malformed`
-reads the four goldens under tag 2, with their own version and with version 2. `a_hold_s_call_of_zero_bytes_stays_set`
-keeps a call of a zero run id at position 0 apart from no call.
+reads the four goldens under tag 2, with their own version and with version 2. `an_option_holding_zero_bytes_stays_set`
+gains a call of a zero run id at position 0, and the helper `shape` counts a hold's call as an option of the row. In the
+SQLite adapter, `a_store_at_level_2_opens_raised_and_its_level_1_spend_row_takes_a_call` opens a store at level 2 that holds
+the full level 1 golden, reads it with no call, puts it with a call and reads that back. The two cases of a `meta` table with
+a second row run at the levels 1, 2 and 3.
 
-## The clauses of entry 190 this file replaces
+## The sentences this file replaces
+
+In `190-each-record-kind-has-its-own-stored-form-level.md`:
 
 - "`RecordKind::level` gives each kind its level: 2 for `Event` and `TraceEntry`, 1 for every other kind".
 - "the next raise of any kind takes 3".
 - "A compile-time assertion beside `FORM_LEVEL` holds `Event` and `TraceEntry` at level 2 and every other kind at level 1,
   since `decode` reads every tag below a kind's level through the level 1 copies of those two kinds".
+- "A tag below the level selects a private frozen copy of that level's shape, `EventLevel1` or `TraceEntryLevel1`". A spend
+  body's tag 1 selects `SpendLevel1`, and its tag 2 selects none.
 - "A new SQLite store's `meta` row holds form level 2".
 - "The frozen reader's table holds four", and of its list of constants that may change until the end event, the two of
   `Spend`.
+
+In the other files:
+
+- `190-a-put-s-schema-version-follows-its-kind-s-level.md`: "2 for `Event` and `TraceEntry`, 1 for every other kind".
+- `190-what-the-level-2-fields-of-event-and-traceentry-mean.md`: "2 for `Event` and `TraceEntry`, 1 for the others".
+- `190-the-store-s-form-level-is-raised-at-open.md`: "a put of each of the ten other kinds writes level 1". A put of `Spend`
+  writes level 3.
+- `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`: "A `Hold` holds `correlation: CorrelationId`, `amount: Cost` and
+  `reserved_at: Timestamp`", and "The stored form stays at level 1".
+- `34-the-rules-that-keep-stored-bytes-stable.md`: "a field added later stands after `schema_version`". The later field of
+  `Spend` stands at the end of each hold, inside the list, and `schema_version` stays the row's last field.
 
 ## Rustdoc that this entry holds
 
 The builders' comment check refused three wordings of each of two sentences, so both keep their earlier text. The rustdoc of
 `decode` names `Event` and `TraceEntry` alone among the kinds it reads below their level: it also reads a `Spend` with tag 1
-through `level_1::spend`, and answers `Malformed` for a `Spend` with tag 2. A test's doc in
+through `level_1::spend`, and answers `Malformed` for a `Spend` with tag 2, a cause that the doc of `FormError::Malformed` does
+not list. A test's doc in
 `crates/tod-store-sqlite/tests/store_file.rs` says that `open` commits "the change to level 2" on a store at form level 1:
 `open` raises it to `FORM_LEVEL`, which is 3.

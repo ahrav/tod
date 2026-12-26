@@ -318,3 +318,58 @@ fn a_repeated_open_of_a_raised_store_changes_no_byte() {
     );
     case.remove();
 }
+
+/// `SPEND_FULL` matches the `Spend` entry with two holds of `LEVEL_1_GOLDENS` in
+/// `crates/tod-core/src/records/form/tests.rs`.
+const SPEND_FULL: &str = "\
+    010902436f7272656c6174696f6e203030303805d804436f7272656c6174696f6e203030313807d90453636f706520696420\
+    30303030303031436f6d706172746d656e742030303033c80101";
+
+#[test]
+fn a_store_at_level_2_opens_raised_and_its_level_1_spend_row_takes_a_call() {
+    let mut case = case("old-store-spend");
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, level_1::clock()).expect("create the store"));
+    let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+    let old = level_1::hex(SPEND_FULL);
+    let key = decode(RecordKind::Spend, &old)
+        .expect("the level 1 golden decodes")
+        .key();
+    peer.execute(
+        "INSERT INTO record (kind, key, version, body) VALUES (?1, ?2, 1, ?3)",
+        (key.kind().code(), key.to_bytes(), &old),
+    )
+    .expect("plant the level 1 row");
+    peer.execute_batch("UPDATE meta SET form_level = 2")
+        .expect("lower the store to level 2");
+
+    let store = SqliteStore::open(&dir, level_1::clock()).expect("the level 2 store opens");
+    assert_eq!(level_1::form_level(&peer), 3, "the open raises the store");
+    assert_eq!(body(&peer, &key), old, "the open keeps the body");
+    let row = store.get(&key).expect("a get").expect("the spend row");
+    let Record::Spend(mut spend) = row.into_record() else {
+        panic!("a spend row stands under a spend key");
+    };
+    let held: Vec<_> = spend
+        .holds
+        .iter()
+        .map(|hold| (hold.amount.billionths(), hold.call))
+        .collect();
+    assert_eq!(held, [(5, None), (7, None)]);
+
+    let run = RunId::mint(Timestamp::from_millis(level_1::CREATED_AT), 3).expect("a run id");
+    spend.holds[1].call = Some((run, 300));
+    let spend = Record::Spend(spend);
+    let put = Transaction::new().put(spend.clone(), Expect::Version(1));
+    store.commit(put).expect("the row with a call lands");
+    drop(store);
+    assert_eq!(body(&peer, &key)[0], 3, "the put writes level 3");
+    let store = SqliteStore::open(&dir, level_1::clock()).expect("the raised store opens");
+    let read = store.get(&key).expect("a get");
+    assert_eq!(read, Some(Versioned::new(spend, 2)));
+    drop(store);
+    peer.close()
+        .map_err(|(_, error)| error)
+        .expect("close the peer");
+    case.remove();
+}

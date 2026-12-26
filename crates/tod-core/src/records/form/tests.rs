@@ -635,7 +635,7 @@ fn with_fill(mut record: Record) -> Record {
     record
 }
 
-fn fill_bytes(kind: RecordKind) -> Vec<u8> {
+fn trailing_fill(kind: RecordKind) -> Vec<u8> {
     match kind {
         RecordKind::Event => vec![0],
         RecordKind::TraceEntry => vec![0; 7],
@@ -647,16 +647,16 @@ fn fill_bytes(kind: RecordKind) -> Vec<u8> {
 /// `refilled` returns `fields`, the `Spend` fields ahead of `schema_version`, with the `old` bytes behind each
 /// hold's `reserved_at` replaced by `new`.
 fn refilled(fields: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
-    let varint = |at: usize| {
+    let past_varint = |at: usize| {
         let len = fields[at..].iter().position(|byte| byte & 0x80 == 0);
         at + len.expect("a varint ends") + 1
     };
-    let holds_at = varint(0);
-    let mut at = varint(holds_at);
+    let holds_at = past_varint(0);
+    let mut at = past_varint(holds_at);
     let count: u64 = whole(&fields[holds_at..at]).expect("a count of holds");
     let mut out = fields[..at].to_vec();
     for _ in 0..count {
-        let end = varint(varint(at + 16));
+        let end = past_varint(past_varint(at + 16));
         out.extend_from_slice(&fields[at..end]);
         at = end + old.len();
         assert_eq!(fields[end..at], *old, "the bytes behind a hold's time");
@@ -672,7 +672,7 @@ fn raised(kind: RecordKind, body: &[u8]) -> Vec<u8> {
     if kind == RecordKind::Spend {
         fields = refilled(&fields, &[], &[0]);
     }
-    [&[level][..], &fields, &[level], &fill_bytes(kind)].concat()
+    [&[level][..], &fields, &[level], &trailing_fill(kind)].concat()
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn a_level_1_body_is_judged_at_level_1() {
             Err(FormError::NotCanonical),
             "a padded created_at, {kind:?} {shape}"
         );
-        let level_2 = encode(&filled(kind, shape)).expect("a filled record encodes");
+        let current = encode(&filled(kind, shape)).expect("a filled record encodes");
         let (later, under_2) = match (kind, shape) {
             (RecordKind::Spend, "plain") => {
                 let body = 3;
@@ -782,7 +782,7 @@ fn a_level_1_body_is_judged_at_level_1() {
             _ => (FormError::TrailingBytes, FormError::Truncated),
         };
         assert_eq!(
-            decode(kind, &replaced(&level_2, 0, &[1])),
+            decode(kind, &replaced(&current, 0, &[1])),
             Err(later),
             "a body of the kind's level under tag 1, {kind:?} {shape}"
         );
@@ -1050,17 +1050,18 @@ fn event_golden_by_hand() {
 
 #[test]
 fn spend_golden_by_hand() {
-    let level_1: [&[u8]; 14] = [
+    let level_1: [&[u8]; 15] = [
         &[1],                // tag
         &[9],                // settled
         &[2],                // holds: a list of 2
         b"Correlation 0008", // the first hold's correlation
         &[5],                // its amount
         &[0xd8, 0x04],       // its reserved_at: 600
+        &[],                 // its call: level 1 holds none
         b"Correlation 0018", // the second hold's correlation
         &[7],                // its amount
         &[0xd9, 0x04],       // its reserved_at: 601
-        &[],
+        &[],                 // its call
         b"Scope id 0000001", // scope
         b"Compartment 0003", // compartment
         &[0xc8, 0x01],       // created_at
@@ -1073,12 +1074,11 @@ fn spend_golden_by_hand() {
     );
     let linked = [&[1][..], b"Run id 000000010", &[4]].concat();
     for (record, call) in [(unlinked, &[0][..]), (full(RecordKind::Spend), &linked)] {
-        let first = [&[0xd8, 0x04][..], call].concat();
         let mut level_3 = level_1;
         level_3[0] = &[3];
-        level_3[5] = &first;
-        level_3[9] = &[0];
-        level_3[13] = &[3];
+        level_3[6] = call;
+        level_3[10] = &[0];
+        level_3[14] = &[3];
         assert_eq!(encode(&record), Ok(level_3.concat()));
         assert_eq!(
             decode(RecordKind::Spend, &level_3.concat()).as_ref(),
@@ -1107,18 +1107,6 @@ fn a_spend_body_tagged_2_is_malformed() {
     for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
         assert_eq!(decode(kind, bytes), Err(FormError::Malformed));
     }
-}
-
-#[test]
-fn a_hold_s_call_of_zero_bytes_stays_set() {
-    let Record::Spend(mut spend) = full(RecordKind::Spend) else {
-        unreachable!("full(Spend) is a spend row");
-    };
-    spend.holds[0].call = Some((RunId::from_bytes([0; 16]), 0));
-    let record = Record::Spend(spend);
-    let body = encode(&record).expect("a record at the level encodes");
-    assert!(holds(&body, &[&[0xd8, 0x04, 1][..], &[0; 17]].concat()));
-    assert_eq!(decode(RecordKind::Spend, &body), Ok(record));
 }
 
 #[test]
@@ -1984,7 +1972,10 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (vec![], vec![holds.len()]),
+        }) => {
+            let linked = holds.iter().any(|hold| hold.call.is_some());
+            (vec![linked], vec![holds.len()])
+        }
         Record::Connection(Connection {
             id: _,
             connector: _,
@@ -2025,7 +2016,7 @@ fn seeded_records_round_trip() {
 }
 
 fn lowered(kind: RecordKind, current: &[u8]) -> Vec<u8> {
-    let fill = fill_bytes(kind);
+    let fill = trailing_fill(kind);
     let end = current.len() - fill.len();
     assert_eq!(current[end..], fill, "{kind:?} ends in the fill's bytes");
     let level = if kind == RecordKind::Spend { 3 } else { 2 };
@@ -2052,10 +2043,10 @@ fn seeded_level_1_bodies_read_through_the_fill() {
         for seed in SEEDS {
             naming(&format!("{kind:?} seed {seed}"), || {
                 let record = with_fill(seeded(kind, seed));
-                let level_2 = encode(&record).expect("a seeded record with the fill encodes");
-                let level_1 = lowered(kind, &level_2);
+                let current = encode(&record).expect("a seeded record with the fill encodes");
+                let level_1 = lowered(kind, &current);
                 assert_eq!(decode(kind, &level_1).as_ref(), Ok(&record));
-                assert_eq!(raised(kind, &level_1), level_2);
+                assert_eq!(raised(kind, &level_1), current);
                 match &record {
                     Record::Event(event) => {
                         times += usize::from(event.created_at.as_millis() > u64::from(u32::MAX));
@@ -2277,14 +2268,19 @@ fn an_option_holding_zero_bytes_stays_set() {
             Record::Connection(connection) => {
                 connection.definition = Some(hash_of_bytes([0; 32]));
             }
+            Record::Spend(spend) => {
+                spend.holds = vec![Hold {
+                    call: Some((RunId::from_bytes([0; 16]), 0)),
+                    ..Hold::new(correlation(), Cost::from_billionths(0), zero)
+                }];
+            }
             // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
             Record::Wait(_)
             | Record::Operation(_)
             | Record::Subject(_)
             | Record::Link(_)
             | Record::Claim(_)
-            | Record::Note(_)
-            | Record::Spend(_) => continue,
+            | Record::Note(_) => continue,
         }
         let (options, _) = shape(&record);
         assert!(options.iter().all(|set| *set), "{kind:?}");
@@ -2294,9 +2290,9 @@ fn an_option_holding_zero_bytes_stays_set() {
     }
     assert_eq!(
         checked,
-        11 + 7 + 1,
+        11 + 7 + 1 + 1,
         "the ten optional ids, times and failures, a purpose of one space, the seven options of a trace \
-         entry, and a connection's definition"
+         entry, a connection's definition and a hold's call"
     );
 }
 

@@ -1694,7 +1694,7 @@ fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteSto
     let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case);
     case.store("base");
     let base = base_store(case.path());
-    for (level, second) in [(1, 0), (1, 2), (3, 0), (3, 2)] {
+    for (level, second) in [(1, 0), (1, 2), (2, 0), (2, 2), (3, 0), (3, 2)] {
         let name = format!("level_{level}_row_{second}");
         let dir = case.store(&name);
         owner_store(&dir, &base);

@@ -178,6 +178,8 @@ impl Kernel {
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
     /// matching hold is missing.
+    ///
+    /// With `Some(lease)`, `settle_applied` commits under that lease's fence.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
@@ -193,10 +195,11 @@ impl Kernel {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
-                    let fenced = fence.map_or_else(Transaction::new, |lease| {
-                        Transaction::new().fence(lease.task, lease.token)
-                    });
-                    let put = fenced.put(Record::Spend(next), Expect::Version(version));
+                    let mut put =
+                        Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                    if let Some(lease) = fence {
+                        put = put.fence(lease.task, lease.token);
+                    }
                     Ok(Plan::Commit(put, true))
                 }
             }
@@ -212,10 +215,7 @@ impl Kernel {
             return Ok(());
         };
         for hold in row.holds {
-            if let Some(call) = hold.call
-                && call.0 != run
-                && let Some(charge) = self.dead_charge(task.id, call, &hold)?
-            {
+            if let Some(charge) = self.dead_charge(task.id, run, &hold)? {
                 self.settle_applied(task.scope, hold.correlation, charge, Some(lease))?;
             }
         }
@@ -226,9 +226,12 @@ impl Kernel {
     fn dead_charge(
         &self,
         task: TaskId,
-        (run, position): (RunId, u64),
+        starting: RunId,
         hold: &Hold,
     ) -> Result<Option<Cost>, KernelError> {
+        let Some((run, position)) = hold.call.filter(|(run, _)| *run != starting) else {
+            return Ok(None);
+        };
         let age = self
             .now()?
             .as_millis()

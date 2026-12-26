@@ -39,18 +39,25 @@ the entries at its position:
 **The call bound.** `tod_kernel::CALL_BOUND_MS` is 60,000 ms, a working figure with no measurement behind it. It stands
 as its own number and is no expression of the lease term. The rule for an adapter: no `forward` outlasts it. The change
 that brings the first real adapter sets that adapter's deadline on one call at or under it, or moves the constant with its
-cases, and settles whether the kernel is given the value.
+cases, and settles whether the kernel is given the value. A hold's age runs from `reserved_at`, so it also spans the puts
+of the body's parts, the `request` commit and the commit of the end entry. An adapter whose deadline leaves no room for
+those meets limit 2. The pass reads the clock ahead of the trace, so it sees every end entry that was committed before its
+reading of the clock.
 
 ## Limits
 
 1. A hold charged whole never passes the cap, and it can stand above what the provider billed.
 2. A first worker that settles behind the bound finds no hold and changes nothing. Where its answer cost less than the
-   quote, the scope has paid the quote, once. With one worker a store no worker settles behind its own death, so this
-   limit binds the change that lets two workers serve one store.
+   quote, the scope has paid the quote, once. A first worker that lost its task between its end entry and its settle also
+   finds no hold, at any age, and the row holds the entry's cost. In both, that worker's call reports the whole hold as its
+   charge. With one worker a store no worker settles behind its own death, so this limit binds the change that lets two
+   workers serve one store.
 3. A death between the `request` commit and the send reads as end unknown, so a call that was never sent is charged whole
    at the bound.
-4. A call refused ahead of its `request` commit whose settle at nothing also fails leaves a linked hold at a position that
-   the run's next call takes. The pass charges that hold by the next call's end entry, at most the hold's own amount.
+4. Two paths leave a linked hold at a position that the run's next call takes: a call refused ahead of its `request` commit
+   whose settle at nothing also fails, and a commit of the hold that applied and whose reply was lost, which returns ahead of
+   any settle. The pass charges that hold by the next call's end entry, at most the hold's own amount. Where the next call
+   left a `request` entry alone, both holds are charged whole at the bound. So a call that was never sent can be charged.
 5. A hold is cleared at a run's start alone. A scope with no later start keeps an end-unknown hold of a finished task.
 6. A hold with no call stands: one stored ahead of this change, one of a model turn and one of `reserve_spend`.
 7. Until a start clears it, a dead hold still counts and can refuse another run of its scope. A late answer is still stored
@@ -69,13 +76,32 @@ In `241-a-dead-run-s-hold-is-left-standing.md`, whose table of what each kill le
   `Kernel::provider_call` itself, since neither verb clears a hold. A successor that the worker starts is answered.
 - "The change that fixes it is the ticket that clears dead holds or the first verb that moves a task between scopes,
   whichever comes first. That change moves the judge of a guarded spend put with it." The first verb that moves a task
-  between scopes owes that fix. The pass reads the row of the task's own scope, so it reaches a hold on the task's old
-  scope by rule 2 alone, from a start of another task there. The reservation's commit and its judge stay as they were.
+  between scopes owes that fix, since no verb of the kernel changes a task's scope today and a foreign writer alone reaches
+  the state. The pass reads the row of the task's own scope, so it reaches a hold on the task's old scope by rule 2 alone,
+  from a start of another task there. The reservation's commit and its judge stay as they were.
 - "**No stored record pairs a hold with its call.** A hold holds a correlation id, an amount and a time, and a trace entry
   holds no correlation id. So a reader classes a dead call from the trace alone". A provider call's hold names its run and
   position. The sentence stands for a hold with no call.
 - "The rule that clears such a hold is a later ticket's, due ahead of the first real provider. It must tell a hold whose
   call was never sent from one whose call may have been billed." This file is that rule.
+
+In `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`:
+
+- "A hold whose run died stays a hold and counts against the cap; a rule that clears a dead run's hold is OQ5's and a later
+  ticket's." This file is that rule for a provider call. The first half stands for a model turn's hold and for a hold that no
+  start has cleared.
+- "A charge above its hold is recorded whole". That stays true of `settle_spend` and of a call's own settle. The pass charges
+  at most the hold.
+
+In `79-what-a-verb-puts-notes-trace-entries-and-the-spend-row-and-n.md`: "and the spend row (`reserve_spend` and
+`settle_spend`)". The pass puts the spend row too, and it puts no other record.
+
+In `274-the-waking-pass-repeats-a-contended-read.md`, as `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md` amends
+it: the list of a waking pass's calls that ends "`jobs` and `begin_run`". `clear_dead_holds` stands behind `begin_run` and
+runs once.
+
+In `337-the-limits-of-a-stand-that-ends-by-time.md`: "a hold that a dead run placed stays against its scope's cap, as #72
+states it". A provider call's hold stays until a start clears it.
 
 In `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`: "`liveness::PER_WAKE`, 26" and "26 is a pass
 that starts a run: its clock read and the 25 calls of the worker's preparation of the run". The figure is 28: the pass
@@ -86,8 +112,8 @@ settle, and no run of the simulation makes a provider call.
 
 - **The link as a record of its own** beside the hold, keyed by the hold's correlation id. It leaves the spend record at
   level 1. By an estimate from the core's files, with no build behind it, it takes 100 to 150 changed production lines. It
-  moves no judged literal only if the new kind enters at level 1, which
-  `190-each-record-kind-has-its-own-stored-form-level.md` leaves to the decision panel. It loses the one row of a hold with
+  moves no judged literal only if the new kind enters at level 1. By `190-each-record-kind-has-its-own-stored-form-level.md`
+  the level of the first kind added behind that entry's end event is the decision panel's. It loses the one row of a hold with
   its call: each call leaves a row that no verb removes, and an earlier binary opens a store with rows it cannot read.
 - **A clear inside `begin_run` or `provider_call`.** The case
   `acceptance::p5::provider_call_survives_a_kill_ahead_of_each_commit` holds that a successor under these two verbs leaves
@@ -95,6 +121,14 @@ settle, and no run of the simulation makes a provider call.
 
 ## The cases
 
-Seven cases of `acceptance::p5` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` drive the pass through workers: one
-for each class, one for rule 2, one for the fence and the row's version, one for a failed pass and one for the cap of
-limit 4. A kill is the store's refusal at a commit boundary, and the clock is the fixture's.
+Nine cases of `acceptance::p5` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` drive the pass through workers: one
+for each class, one for rule 2 with each class, one for the fence and the row's version, one for a failed pass, one for the
+cap of limit 4, one for limit 8 and one for the first half of limit 2. A kill is the store's refusal at a commit boundary,
+and the clock is the fixture's.
+
+## Rustdoc that this entry holds
+
+The builders' comment check refused three wordings of two doc comments, so this entry holds what they leave out. The doc of
+`CALL_BOUND_MS` says how the kernel uses the figure; the rule that binds an adapter stands above, under "The call bound". The
+doc of `Hold::call` says that the position identifies the call within its run; limit 4 is the exception, where two holds of
+one run name one position.
