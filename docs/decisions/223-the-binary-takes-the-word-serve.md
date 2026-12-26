@@ -101,7 +101,8 @@ release of standard output.
   health file while the child lives, and finds the child's id and the word `live`.
 - `line_hands_every_word_behind_serve_on`, a unit case of `crates/tod/src/cli.rs`.
 - The closed list of `the_sources_read_the_environment_by_the_closed_list_alone`, in `crates/tod/tests/serve.rs` and
-  `crates/tod/tests/serve_parts.rs`, gains the three names and holds seven reads of `src/main.rs`.
+  `crates/tod/tests/serve_parts.rs`, gains the reads of `TOD_TLS_KEY`, `TOD_TLS_CERT` and `TOD_FRONT_CERT` in `src/main.rs`.
+  `223-the-sentences-that-the-word-serve-ends.md` gives the command that lists the names of that file's reads.
 - `the_four_forms_read_200_and_every_other_form_reads_400_with_no_store_call` lists the binary's words `load`, `drill`,
   `drill-holder` and `serve` as `OTHER_WORDS`. The operator endpoint reads 400 for each.
 - The guards that held the deployment's line at status 2 leave `usage_errors_print_nothing`, `every_other_line_is_usage` and

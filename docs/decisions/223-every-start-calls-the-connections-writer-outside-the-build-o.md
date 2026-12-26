@@ -170,8 +170,8 @@ Each quoted text keeps its bytes where it stands.
   call of the connections writer of #189". The set-up's registration already puts the blob of no bytes in the
   compartment of the scope of `intake`, which is the compartment of both connections, so the call adds no put of it.
 - `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "judges the root as the next start judges it",
-  and "The word leaves out three steps that a start takes beside the judgment". A start takes a fourth, the writer's call.
-  `tod status` does not call the writer, so it can read a root whose next start ends with `connections`.
+  and "The word leaves out three steps that a start takes beside the judgment". A start also takes the writer's call as a step
+  beside the judgment. `tod status` does not call the writer, so it can read a root whose next start ends with `connections`.
 - `192-a-writer-stores-the-two-connections-and-their-manifests.md`: "No case drives a commit that answers `Conflict` or a
   commit that applies and answers `Unavailable`". The second case above drives the conflict. The rest of the sentence
   stands.

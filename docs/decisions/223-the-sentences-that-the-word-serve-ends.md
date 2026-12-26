@@ -31,8 +31,9 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   reads the usage line of `serve`.
 - `222-the-sentences-of-the-drill-decisions-that-kill-after-accept.md`: "every line whose first word is none of `load`,
   `drill` and `drill-holder` goes to `cli::parse`", which `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`
-  narrowed to "`cli::line` answers the first word `version` itself and routes a line to one of five arms". The arms are seven,
-  with `replace-spool` and `serve`. The section on the take of the default branch gives the command of the count.
+  narrowed to "`cli::line` answers the first word `version` itself and routes a line to one of five arms". This ticket adds
+  the variant `Serve` with its arm, beside `replace-spool` of issue 491. The section on the take of the default branch gives
+  the command of the count.
 - `71-the-command-line-its-exit-statuses-and-its-lines.md`: "The binary takes `tod status <root>`, `tod pause <root>`,
   `tod resume <root>` and `tod cancel <root> <task id>`" gains the word `serve`, as `load`, `drill` and `version` joined.
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "`main` reads the three names from the environment
@@ -41,9 +42,10 @@ These landed passages turn false with the word `serve`. Each is quoted and ends 
   `main` passes from PR8 on" and of the
   client's path "which PR8's `main` passes". `Host::system` sets the first and `serve::start` passes the second.
 - `220-a-load-s-directory-under-tmpdir-or-var-tmp.md`: "`main` reads one name from the environment, `TMPDIR`", which
-  `381-a-command-on-a-held-root-goes-through-the-named-front.md` narrowed to "`main` reads four names". `main` reads seven:
-  those four and the three references, for `serve` alone. The latter file's "the closed list holds four reads in
-  `src/main.rs`" reads seven in the same way.
+  `381-a-command-on-a-held-root-goes-through-the-named-front.md` narrowed to "`main` reads four names". This ticket
+  adds three names that `main` reads, for `serve` alone: `TOD_TLS_KEY`, `TOD_TLS_CERT` and `TOD_FRONT_CERT`. The latter file's
+  "the closed list holds four reads in `src/main.rs`" gains a read of each. The names that `main` reads are the answer of
+  `grep -oE 'env::var_os\("[A-Z_]+"\)' crates/tod/src/main.rs`.
 - `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "or `root` for the four places ahead of the first
   health file". The core dumps that cannot be ended are a fifth and the stop signals that cannot be set up a sixth.
   "Two functions print" gains `serve::start`, which prints both lines through `serve::said`.
@@ -109,17 +111,16 @@ each pass.
 
 `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`:
 
-- "Narrowed: `cli::line` answers `version` and `replace-spool` itself and routes a line to one of six arms." The arms are seven,
-  one for each variant of `cli::Line`: `Operator`, `Load`, `Drill`, `Hold`, `Version`, `ReplaceSpool` and `Serve`. The count is
-  the answer of `sed -n '/^pub enum Line {/,/^}/p' crates/tod/src/cli.rs | grep -cE '^    [A-Z]'`.
+- "Narrowed: `cli::line` answers `version` and `replace-spool` itself and routes a line to one of six arms." This ticket adds
+  the variant `Serve` of `cli::Line` with its arm. The arms are one for each variant, and the count is the
+  answer of `sed -n '/^pub enum Line {/,/^}/p' crates/tod/src/cli.rs | grep -cE '^    [A-Z]'`.
 - "Narrowed: `crates/tod-host-os/src/exchange.rs` holds one block too, so four library files of the workspace hold `unsafe`, three
-  of them modules of the host adapter." Six library files hold `unsafe`, and five of them are modules of the host adapter:
-  `cache.rs`, `dumps.rs`, `exchange.rs`, `nowait.rs` and `signals.rs`. The sixth is `crates/tod-runner-child/src/status.rs`.
-  `git grep -lE '^[^/]*\bunsafe *\{' -- 'crates/*/src/*.rs'` lists the six, and with `'crates/tod-host-os/src/*.rs'` in the place
-  of its last word it lists the five.
+  of them modules of the host adapter." This ticket adds two such modules, `dumps.rs` and `signals.rs`.
+  `git grep -lE '^[^/]*\bunsafe *\{' -- 'crates/*/src/*.rs'` lists the library files that hold `unsafe`, and with
+  `'crates/tod-host-os/src/*.rs'` in the place of its last word it lists the modules of the host adapter among them.
 - "The four words on a stopped root are five, a root can hold retired spools and other spool left-overs beside its four parts, the
   adapter has three modules that allow `unsafe`, and each rule that an entry gives `leased` for the four words holds for the
-  fifth." The modules that allow it are the five above. The other clauses hold.
+  fifth." The modules that allow it gain the same two, `dumps.rs` and `signals.rs`. The other clauses hold.
 
 ## What is measured of a stop on the merged loop
 
