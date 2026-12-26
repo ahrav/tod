@@ -19,13 +19,16 @@ pub mod footprint;
     feature = "listener-https"
 ))]
 pub mod forward;
+pub mod link;
 pub mod load;
 pub mod mix;
 pub mod operator;
+pub mod peer;
 pub mod recovery;
 mod render;
 #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub mod serve;
+pub mod session;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 pub mod triage;
