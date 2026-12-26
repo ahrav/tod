@@ -15,6 +15,12 @@ use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
 
+pub(crate) enum Settlement<'a> {
+    Correlation(CorrelationId),
+    Reserved(&'a Hold),
+    Dead(&'a Hold, &'a Lease),
+}
+
 /// `dead_charge` treats a hold as having reached the bound when its age on the record store's clock is at least
 /// `CALL_BOUND_MS`.
 pub const CALL_BOUND_MS: u64 = 60_000;
@@ -54,7 +60,7 @@ impl Kernel {
         amount: Cost,
         quoted: Option<(ScopeId, CompartmentId)>,
         call: Option<(RunId, u64)>,
-    ) -> Result<ScopeId, KernelError> {
+    ) -> Result<(ScopeId, Hold), KernelError> {
         self.attempt(|| {
             let task_key = Key::Task(lease.task);
             let held = self.fetch::<Task>(task_key.clone())?;
@@ -102,7 +108,7 @@ impl Kernel {
                 call,
                 ..Hold::new(correlation, amount, now)
             };
-            let refusal = match row.admit(scope.budget.cap(), hold) {
+            let refusal = match row.admit(scope.budget.cap(), hold.clone()) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
                     // The put takes one store version of the row, and each hold's settle takes one more.
@@ -116,7 +122,7 @@ impl Kernel {
                             return Ok(Plan::Retry);
                         }
                         let put = fenced.put(Record::Spend(grown), expect);
-                        return Ok(Plan::Commit(put, Ok(scope_id)));
+                        return Ok(Plan::Commit(put, Ok((scope_id, hold))));
                     }
                     KernelError::OutOfRange
                 }
@@ -172,39 +178,44 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
-        self.settle_applied(scope, correlation, charge, None)
+        self.settle_applied(scope, Settlement::Correlation(correlation), charge)
             .map(|_| ())
     }
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
     /// matching hold is missing.
-    ///
-    /// With `Some((lease, judged))`, `settle_applied` commits under that lease's fence, and it returns `Ok(false)`
-    /// unless `judged` is the only hold of the row under `correlation`.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
-        correlation: CorrelationId,
+        target: Settlement<'_>,
         charge: Cost,
-        dead: Option<(&Lease, &Hold)>,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
                 return Ok(Plan::Done(false));
             };
-            if let Some((_, judged)) = dead {
-                let named = row.holds.iter().filter(|h| h.correlation == correlation);
-                if named.ne([judged]) {
-                    return Ok(Plan::Done(false));
+            let correlation = match target {
+                Settlement::Correlation(id) => id,
+                Settlement::Reserved(hold) | Settlement::Dead(hold, _) => {
+                    let mut named = row
+                        .holds
+                        .iter()
+                        .filter(|h| h.correlation == hold.correlation);
+                    if named.next() != Some(hold)
+                        || (matches!(target, Settlement::Dead(..)) && named.next().is_some())
+                    {
+                        return Ok(Plan::Done(false));
+                    }
+                    hold.correlation
                 }
-            }
+            };
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
                     let mut put =
                         Transaction::new().put(Record::Spend(next), Expect::Version(version));
-                    if let Some((lease, _)) = dead {
+                    if let Settlement::Dead(_, lease) = target {
                         put = put.fence(lease.task, lease.token);
                     }
                     Ok(Plan::Commit(put, true))
@@ -228,7 +239,7 @@ impl Kernel {
                 judged => judged?,
             };
             if let Some(charge) = charge {
-                self.settle_applied(task.scope, hold.correlation, charge, Some((lease, &hold)))?;
+                self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
             }
         }
         Ok(())

@@ -2439,6 +2439,88 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_late_provider_settlement_preserves_a_reused_correlation() {
+        let mut draws = Stream::new(
+            tod_seed(),
+            "a_late_provider_settlement_preserves_a_reused_correlation",
+        );
+        for commit in [4, 2] {
+            let policy = provider_policy(&mut draws);
+            let bodies = [drawn_bytes(&mut draws, 1, 400)];
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + 1);
+            let task = world.task("old");
+            let mut first = started(&world, &policy, &bodies);
+            let (peer, _, _) = world.second();
+            world.at(START + 5);
+            let live = peer.claim(world.task("peer")).unwrap();
+            let mut successor = caller(&world, &policy, &[]);
+            let store = world.rig.worker_store();
+            let at = Timestamp::from_millis(world.expiry(task) + 1);
+            let scope = world.rig.scope;
+            let expected = Arc::new(Mutex::new(None));
+            let snapshot = expected.clone();
+            before_commit_number(&first, commit, move || {
+                let read = || match store
+                    .get(&Key::Spend(scope))
+                    .unwrap()
+                    .unwrap()
+                    .into_record()
+                {
+                    Record::Spend(row) => row,
+                    _ => unreachable!(),
+                };
+                let id = read().holds[0].correlation;
+                store.set(at);
+                successor.start();
+                assert!(read().holds.is_empty());
+                peer.reserve_spend(&live, id, Cost::from_billionths(1))
+                    .unwrap();
+                *locked(&snapshot) = Some(read());
+            });
+            first.did();
+            assert_eq!(first.store.ran().before_commit, commit);
+            assert_eq!(world.spend(), *locked(&expected), "commit {commit}");
+        }
+    }
+
+    #[test]
+    fn a_lost_reservation_reply_leaves_a_hold_at_the_next_calls_position() {
+        let mut draws = Stream::new(
+            tod_seed(),
+            "a_lost_reservation_reply_leaves_a_hold_at_the_next_calls_position",
+        );
+        let policy = provider_policy(&mut draws);
+        let bodies = [
+            drawn_bytes(&mut draws, 1, 200),
+            drawn_bytes(&mut draws, 329, 500),
+        ];
+        let world = World::new();
+        let held = quote(&bodies[0]);
+        let paid = price(&bodies[1]);
+        assert!(paid > held);
+        world.set_cap(held + quote(&bodies[1]));
+        let task = world.task("lost reservation reply");
+        let mut first = started(&world, &policy, &bodies);
+        let run = run_of(&world, task);
+        first.store.lose_commit_reply_after(0);
+        let refused = turn(first.did(), RequestKind::ProviderCall).refused;
+        assert_eq!(refused, Some(KernelError::Unavailable));
+        let dead = vec![(held, START, Some((run, 0)))];
+        assert_eq!(spent(&world), (0, dead.clone()));
+        let model = world.rig.ports.model_access();
+        assert!(model.forwards().is_empty());
+        assert_eq!(turn(first.did(), RequestKind::ProviderCall).refused, None);
+        let forwarded = model.forwards();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].body, bodies[1]);
+        assert_eq!(spent(&world), (paid, dead));
+        past_the_lease(&world, task);
+        let _next = started(&world, &policy, &[]);
+        assert_eq!(spent(&world), (paid + held, vec![]));
+    }
+
+    #[test]
     fn a_live_hold_placed_again_under_a_judged_hold_s_id_stands() {
         let name = "a_live_hold_placed_again_under_a_judged_hold_s_id_stands";
         let mut draws = Stream::new(tod_seed(), name);

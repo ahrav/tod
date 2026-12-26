@@ -60,11 +60,13 @@ reading of the clock.
 ## Limits
 
 1. A hold charged whole never passes the cap, and it can stand above what the provider billed.
-2. A first worker that settles behind the bound finds no hold and changes nothing. Where its answer cost less than the
-   quote, the scope has paid the quote, once. A first worker that lost its task between its end entry and its settle also
-   finds no hold, at any age, and the row holds the entry's cost. In both, that worker's call reports the whole hold as its
-   charge. With one worker a store no worker settles behind its own death, so this limit binds the change that lets two
-   workers serve one store.
+2. A first worker that settles behind the bound finds no matching hold and changes nothing. A turn keeps the hold its
+   reservation committed. Both its pre-send cleanup and its final settlement compare that hold with the spend row, including
+   on a version-conflict retry. A later reservation under the same id therefore survives a returning provider call.
+   Where its answer cost less than the quote, the scope has paid the quote once. A first worker that lost its task between
+   its end entry and its settle also finds no matching hold, at any age, and the row holds the entry's cost. In both cases
+   that worker's call reports the whole hold as its charge. With one worker a store no worker settles behind its own death,
+   so this limit binds the change that lets two workers serve one store.
 3. A death between the `request` commit and the send reads as end unknown, so a call that was never sent is charged whole
    at the bound.
 4. Two paths leave a linked hold at a position that the run's next call takes: a call refused ahead of its `request` commit
@@ -151,9 +153,8 @@ for each class, one for rule 2 with each class, one for the fence and the row's 
 failure at each of seven reads of the pass, one for the cap of limit 4, one for limit 8 and one for the first half of
 limit 2. The seven reads are the spend row, the clock, the old checkpoint, that checkpoint's task, the `request` entry, the
 `output` entry and the settle's read of the row. No case fails the read of the lease's task, of a `fault` entry or of a
-`late-output` entry. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case holds the
-second half of limit 2, and none holds that a hold of the run that starts stands, since that run has made no call when the
-pass runs.
+`late-output` entry. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case checks
+a hold of the starting run, since that run has made no call when the pass runs.
 
 The module `dead_holds` of the same file holds six more cases, from the ticket's probe:
 `a_hold_s_age_runs_from_its_reservation_on_a_row_made_earlier` ages a hold from its own `reserved_at`,

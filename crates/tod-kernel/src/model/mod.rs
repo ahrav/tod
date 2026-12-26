@@ -5,8 +5,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{CommitError, Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
-    Task, TaskState, TraceEntry, TraceId,
+    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Hold, Key, PayloadRef, RunId,
+    ScopeId, Task, TaskState, TraceEntry, TraceId,
 };
 use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::trace::{
@@ -15,6 +15,7 @@ use tod_core::trace::{
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
 
 use crate::gate::chain_reads;
+use crate::spend::Settlement;
 use crate::trace::{Written, kind_only, stored_hash};
 use crate::{ATTEMPTS, DenialKind, Kernel, KernelError, commit_error};
 
@@ -322,7 +323,7 @@ impl Kernel {
         let hash = hasher.finish();
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
-        let scope = self.reserve_placed(lease, correlation, hold, placed, None)?;
+        let (scope, hold) = self.reserve_placed(lease, correlation, hold, placed, None)?;
         let turn = Turn {
             kernel: self,
             lease,
@@ -330,7 +331,6 @@ impl Kernel {
             run,
             policy,
             position: history.position,
-            correlation,
             scope,
             hold,
         };
@@ -348,9 +348,8 @@ struct Turn<'a> {
     run: RunId,
     policy: &'a ModelPolicy,
     position: u64,
-    correlation: CorrelationId,
     scope: ScopeId,
-    hold: Cost,
+    hold: Hold,
 }
 
 impl Turn<'_> {
@@ -510,7 +509,7 @@ impl Turn<'_> {
             instructions: &policy.instructions,
             max_output: policy.max_output,
         };
-        Ok(kernel.ports.model_access.call(self.correlation, &sent))
+        Ok(kernel.ports.model_access.call(self.hold.correlation, &sent))
     }
 
     /// The caller passes an outer `Err` in `sent` only for a failure ahead of the model port's call. `close` then
@@ -525,9 +524,11 @@ impl Turn<'_> {
         match sent {
             Ok(sent) => self.settle(sent, admission, charged),
             Err(error) => {
-                let _ = self
-                    .kernel
-                    .settle_spend(self.scope, self.correlation, NOTHING);
+                let _ = self.kernel.settle_applied(
+                    self.scope,
+                    Settlement::Reserved(&self.hold),
+                    NOTHING,
+                );
                 Err(error)
             }
         }
@@ -551,7 +552,7 @@ impl Turn<'_> {
             }
             Err(error) => {
                 let fault = error.fault();
-                let context = self.context(fault.charge(self.hold));
+                let context = self.context(fault.charge(self.hold.amount));
                 (TraceLabel::Fault, context, fault.as_str().as_bytes())
             }
         };
@@ -575,11 +576,11 @@ impl Turn<'_> {
             write(label, &[output, late])
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
-        let settled = kernel.settle_applied(self.scope, self.correlation, asked, None);
+        let settled = kernel.settle_applied(self.scope, Settlement::Reserved(&self.hold), asked);
         let charge = if matches!(settled, Ok(true)) {
             asked
         } else {
-            self.hold
+            self.hold.amount
         };
         *charged = charge;
         match wrote.map_err(kind_only)? {

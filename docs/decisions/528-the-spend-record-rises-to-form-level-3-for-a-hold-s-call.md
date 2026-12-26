@@ -30,7 +30,10 @@ rows, so the shape does not change in place.
   change to a hold or to the row takes the next level. The leave of every other kind stands as entry 190 has it.
 - **One limit.** A level 1 row of `h` holds is `h` bytes longer at level 3. A level 1 row within `h` bytes of `MAX_BODY_LEN`
   reads, and the next put of it is `Invalid`. A level 1 hold takes at most 36 bytes, so such a row needs at least
-  28,000 standing holds.
+  28,000 standing holds. If removing one hold still leaves the new body above the limit, no single-hold settlement can
+  commit. Before upgrading such a store, drain reservations on the earlier binary until every spend row fits with one
+  additional byte per remaining hold. Opening the store on the new binary commits the level raise even for an oversized
+  replacement; it does not perform this check.
 
 ## The class of the change
 
