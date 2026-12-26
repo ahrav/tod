@@ -259,7 +259,7 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
     let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
     let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
     let fns = super::host::HostFns::system();
-    let opened = super::setup::judge(&data, uid, &clock, lease, fns)?;
+    let opened = super::setup::judge_as_found(&data, uid, &clock, lease, fns)?;
     registered_in(&data, &opened, &Publish::new(), None)?;
     Ok(opened)
 }
