@@ -26,7 +26,7 @@ use tod_core::records::{
     Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
 use tod_core::verbs::RESTART_BOUND;
-use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
+use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, Phase, SqliteStore};
 
 use crate::scratch::Scratch;
 
@@ -1400,6 +1400,43 @@ fn memory_at(rows: &[(Record, u64)]) -> InMemoryRecordStore {
         }
     }
     memory
+}
+
+#[test]
+fn l2_an_as_found_open_refuses_a_store_one_layout_step_short_and_keeps_its_bytes() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-as-found");
+    let task = Mint::new().task(None, TaskState::Pending, at(AT));
+    for (name, logged) in [("closed", false), ("beside-a-log", true)] {
+        let dir = case.store(name);
+        older_layout(&dir, 3, &[(Record::Task(task.clone()), 1)]);
+        let (main, log) = (dir.join(FILE_NAME), dir.join("store.db-wal"));
+        if logged {
+            let writer = Connection::open(&main).expect("open a writer");
+            let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+            writer.set_db_config(held, true).expect("hold the close");
+            let raised = writer.execute("UPDATE meta SET clock_mark = 1", []);
+            assert_eq!(raised.expect("a commit in the log"), 1);
+        }
+        let files = || [&main, &log].map(|path| std::fs::read(path).ok());
+        let before = files();
+        let frames = before[1].as_ref().is_some_and(|log| log.len() > 32);
+        assert_eq!(frames, logged, "{name}: a log with frames");
+        let refused = SqliteStore::open_as_found(&dir, fixed(AT)).expect_err("a pending step");
+        let short = OpenError::Failed {
+            step: "run the pending layout steps",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        assert_eq!(refused, short, "{name}");
+        assert_eq!(files(), before, "{name}: the main file and its log");
+        assert_eq!(layout_number(&dir), (3, 3), "{name}");
+
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open runs the fourth step");
+        assert_eq!(layout_number(&dir), (4, 4), "{name}");
+        let read = store.get(&Key::Task(task.id)).expect("a get");
+        assert_eq!(read, Some(Versioned::new(Record::Task(task.clone()), 1)));
+    }
+    case.remove();
 }
 
 #[test]

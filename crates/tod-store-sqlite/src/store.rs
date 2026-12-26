@@ -744,7 +744,7 @@ fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option
 /// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock
 /// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a
 /// task row that `checked` refuses as damage, also a body above its kind's level, since the `meta` row read
-/// in this transaction holds the binary's form level. A schema change made through `connection` that leaves
+/// in this transaction holds the handle's form level. A schema change made through `connection` that leaves
 /// `DATA_VERSION` and `SCHEMA_VERSION` equal to the pair in `passed` reaches `layout::holds_kept` within
 /// `PASSES + 1` later commits.
 fn judge<'a>(
@@ -1108,6 +1108,7 @@ impl RecordStore for SqliteStore {
     /// precedence over an out-of-range last reading.
     /// A last reading above `i64::MAX` makes every later valid commit on the handle `Unavailable` with no fault, since
     /// the handle's readings never decrease.
+    /// `commit` returns `CommitError::Invalid` if any put's key kind has a level above the handle's `form_level()`.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.raw();
         if inner.fault.is_none() {
@@ -1121,6 +1122,11 @@ impl RecordStore for SqliteStore {
         }
         let encoded = transaction.puts().iter().map(Encoded::of);
         let encoded = encoded.collect::<Result<Vec<_>, _>>()?;
+        let level = inner.meta.level.cast_unsigned();
+        let above = |put: &Encoded| put.key.kind().level().get() > level;
+        if encoded.iter().any(above) {
+            return Err(CommitError::Invalid);
+        }
         let mark = i64::try_from(inner.last).map_err(|_| CommitError::Unavailable)?;
         let length = inner.log_length();
         if length >= inner.bound {
