@@ -5,9 +5,12 @@ A wrapped agent program writes `result.json` into its working place, ahead of it
 it once and hands its bytes to the parent in the end frame, and the parent checks them (KTD16 of #509). This file holds
 the whole decision. The read is built here; the check is built with `tod peer`, a later ticket's word.
 
-**The read, inside.** Behind the prompt's response the link ends the program, waits for it and then reads the file
-with `tod::link::run::result`. It reads because it has the program's authority, and the parent opens no path under the
-working place. Behind a failed turn it reads nothing.
+**The read, inside.** Behind the prompt's response the link kills the program and waits for it. It then reads the file
+with `tod::link::run::result` where the end that it is to write is a stop reason. It reads because it has the
+program's authority, and the parent opens no path under the working place. Behind a failed turn it reads nothing. Where
+the kill fails, only a status check that returns the child's exit status permits the stop reason to stand. A failed
+status check or wait makes the turn failed and the link reads no document. The decision on the peer and the program
+states that end.
 
 - The file is opened read-only with the package's no-follow and no-block open flags, `SINK_FLAGS` of the service's
   set-up module, which this change makes visible to the crate. A symbolic link does not open, and a FIFO with no
@@ -43,6 +46,7 @@ is granted again at the restart bound's pace.
 process of the host's user, a descendant of an ended program among them.
 
 **A precondition of the start.** The working place holds no `result.json` when `tod link` starts. The link neither
-looks for one nor removes one, so behind a stop reason it hands over a file that stood there before the program started.
+looks for one nor removes one, so where its end frame holds a stop reason it hands over a file that stood there before
+the program started and that passes the judgment above.
 The launch of the later ticket makes the place new for each session (R15 of #509), and a test that starts the link
 itself owes the same. A new place keeps an earlier session's file out. It does not show who wrote a later one.

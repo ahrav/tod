@@ -1,7 +1,7 @@
 //! [`OsClock`] returns the greatest source reading seen so far. [`OsEntropy`] reads each draw as 16 bytes of a
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw. On Linux, [`exchange::names`]
 //! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
-//! without waiting.
+//! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD`.
 
 #![deny(unsafe_code)]
 
@@ -11,6 +11,8 @@ pub mod cache;
 pub mod exchange;
 #[allow(unsafe_code)]
 pub mod nowait;
+#[allow(unsafe_code)]
+pub mod sigchld;
 
 use std::fmt;
 use std::fs::File;

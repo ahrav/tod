@@ -83,7 +83,7 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
-pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
 
@@ -335,7 +335,10 @@ mod tests {
         ] {
             assert_eq!(line(words.clone()), Err(LINK_USAGE), "{words:?}");
         }
-        assert!(LINK_USAGE.starts_with("usage: tod link <session directory> "));
+        assert_eq!(
+            LINK_USAGE,
+            "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]..."
+        );
     }
 
     #[test]
@@ -344,7 +347,13 @@ mod tests {
 
         let good = ["s", "w", "A=1", "--", "/bin/p", "C=2", "--", "x"];
         let words = |words: &[&str]| args(&[&["peer"], words].concat());
-        assert_eq!(line(words(&good)), Ok(Line::Peer(args(&good))));
+        let Ok(Line::Peer(forwarded)) = line(words(&good)) else {
+            panic!("expected the peer's words");
+        };
+        assert_eq!(forwarded, args(&good));
+        let parsed = super::link(&forwarded).expect("the link accepts the forwarded words");
+        assert_eq!(parsed.pairs, [("A".into(), "1".into())]);
+        assert_eq!(parsed.words, ["C=2", "--", "x"]);
         for refused in [
             &["s", "w", "A=1", "/bin/p"][..],
             &["s", "w", "A=1", "--"],

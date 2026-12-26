@@ -8,7 +8,7 @@ in-memory stores, so both outlive each kill.
 
 KTD23 says of this method: "It is a test method and owes no decision file: it stands in the module doc of the wired
 cases' file and in T2's description." The comment check refused three wordings of that doc, so this file takes its
-place.
+place. Scope item 9 of #513 names three decision files for this ticket, and this is a fourth.
 
 | Kill | Who receives it | The point of the exchange | Who sends it |
 |---|---|---|---|
@@ -18,8 +18,9 @@ place.
 
 **How a process is named.** The scripted program writes a report ahead of its first post. It holds the process id and
 the start time of the program's parent and of that parent's parent. The hook sends the signal only where the landed
-`Identity` finds a process of both, counts itself and returns. It waits for nothing, since the runner reaps the peer
-from the worker's own thread.
+`Identity` finds a process of both, counts itself and returns. Ahead of the signal it reads the named process's parents
+from `/proc`: the peer stands one step below the case's own process and the link two steps, and any other place fails
+the case. It waits for nothing, since the runner reaps the peer from the worker's own thread.
 
 **What a case reads at the end of the killed run.** The link's kill ends the run as `PeerGone` behind 2 relayed
 requests, and the kill ahead of the step as `PeerGone` behind 4. The peer's kill has two ends, `AnswerFailed` behind 2

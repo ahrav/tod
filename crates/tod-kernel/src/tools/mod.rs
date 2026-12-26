@@ -5,8 +5,8 @@ use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
 use tod_core::records::{
-    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId,
-    TaskState, Timestamp, Trigger, Wait, WaitState,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, ScopeId, Task,
+    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
@@ -97,6 +97,7 @@ impl Kernel {
         if request.input.first() != Some(&COMMAND_V1) || request.input.len() > MAX_FRAME_BODY_LEN {
             return Err(KernelError::Refused);
         }
+        let store = self.unpaused_store()?;
         let now = self.now()?;
         let limit = call_deadline(now, SANDBOX_TERM_MS)?;
         let instance = self.sandbox_of(task.id, now, limit)?;
@@ -108,12 +109,12 @@ impl Kernel {
             .map_err(unavailable)?;
         let correlation = self.mint(CorrelationId::mint)?;
         let id = call_note_id(CallKind::Tool, correlation, now).ok_or(KernelError::OutOfRange)?;
-        let mut read = Some((task, version));
-        let committed = self.attempt(|| {
-            let (mut task, version) = match read.take() {
+        let mut read = Some((task, version, store));
+        let plan = || {
+            let (mut task, version, store) = match read.take() {
                 Some(first) => first,
                 None => match self.replanned(lease, compartment)? {
-                    Some(fresh) => fresh,
+                    Some((task, version)) => (task, version, self.unpaused_store()?),
                     None => return Ok(Plan::Retry),
                 },
             };
@@ -122,10 +123,20 @@ impl Kernel {
             task.exposed = true;
             let transaction = Transaction::new()
                 .fence(lease.task, lease.token)
+                .check(Key::Scope(ScopeId::STORE), store)
                 .put(Record::Task(task), Expect::Version(version))
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);
             Ok(Plan::Commit(transaction, ()))
+        };
+        let committed = self.attempt_with_conflict(plan, |key| {
+            if key == Key::Scope(ScopeId::STORE) {
+                self.unpaused_store()
+                    .err()
+                    .unwrap_or(KernelError::Contended)
+            } else {
+                KernelError::Contended
+            }
         });
         self.after_contention(lease, committed)?;
         let submitted = self
