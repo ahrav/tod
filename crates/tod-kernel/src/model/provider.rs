@@ -2,7 +2,9 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
 use tod_core::ports::record_store::Transaction;
-use tod_core::records::{ContentHash, CorrelationId, Cost, EvidenceRef, RunId, Task};
+use tod_core::records::{
+    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, RunId, Task,
+};
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel, run_entry_id,
 };
@@ -24,6 +26,7 @@ type Classed = (ModelOutcome, Option<ModelFault>);
 pub(crate) struct Kept {
     next_request: u64,
     stored_parts: Vec<ContentHash>,
+    hashed_parts: Option<(usize, ContentHasher)>,
 }
 
 impl Kept {
@@ -31,6 +34,7 @@ impl Kept {
         Self {
             next_request: 0,
             stored_parts: Vec::new(),
+            hashed_parts: None,
         }
     }
 }
@@ -112,7 +116,7 @@ impl Kernel {
             scope,
             hold,
         };
-        let recorded = turn.record_body(&mut admission, body, &mut kept.stored_parts);
+        let recorded = turn.record_body(&mut admission, body, kept);
         let sent = recorded.map(|()| {
             kept.next_request = position.saturating_add(1);
             let request = ProviderRequest {
@@ -158,14 +162,24 @@ impl Turn<'_> {
         &self,
         admission: &mut Transaction,
         body: &[u8],
-        kept: &mut Vec<ContentHash>,
+        kept: &mut Kept,
     ) -> Result<(), KernelError> {
         let (kernel, home) = (self.kernel, self.task.compartment);
         manifest_fits(body.len()).map_err(malformed)?;
         let parts: Vec<&[u8]> = body.chunks(PART_LEN).collect();
         let hashes: Vec<_> = parts.iter().map(|part| ContentHash::of(part)).collect();
-        let listed = |index: usize| kept.get(index) == Some(&hashes[index]);
-        let hash = ContentHash::of(body);
+        let listed = |index: usize| kept.stored_parts.get(index) == Some(&hashes[index]);
+        let shared = (0..parts.len()).take_while(|&index| listed(index)).count();
+        let hashed = kept.hashed_parts.as_ref();
+        let hashed = hashed.filter(|(count, _)| *count <= shared).cloned();
+        let (count, mut hasher) = hashed.unwrap_or_default();
+        let last = count.max(parts.len().saturating_sub(1));
+        parts[count..last]
+            .iter()
+            .for_each(|part| hasher.update(part));
+        let hashed = (last, hasher.clone());
+        parts[last..].iter().for_each(|part| hasher.update(part));
+        let hash = hasher.finish();
         let refs = hashes.iter().copied().map(EvidenceRef::Blob).collect();
         let manifest =
             Manifest::new(refs, Vec::new(), body.len() as u64, hash).map_err(malformed)?;
@@ -189,7 +203,7 @@ impl Turn<'_> {
             answer => answer,
         };
         check_parts(&manifest, mended).map_err(kind_only)?;
-        *kept = hashes;
+        (kept.stored_parts, kept.hashed_parts) = (hashes, Some(hashed));
         let expected = ContentHash::of(&listing);
         if stored.last() != Some(&expected) {
             return Err(KernelError::Contended);

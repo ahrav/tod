@@ -464,6 +464,43 @@ fn a_refused_batch_of_parts_sends_nothing_and_leaves_no_hold() {
     relay.holds(&[body]);
 }
 
+#[test]
+fn a_body_s_whole_hash_holds_as_bodies_grow_shrink_and_change() {
+    let part = 8_192;
+    let whole: Vec<u8> = (0..=250).cycle().take(5 * part + 100).collect();
+    let changed = |at: usize, len: usize| {
+        let mut body = whole[..len].to_vec();
+        body[at] ^= 1;
+        body
+    };
+    let bodies = vec![
+        whole[..2 * part + 700].to_vec(),
+        changed(2 * part + 699, 2 * part + 701),
+        whole[..4 * part].to_vec(),
+        whole[..4 * part + 1].to_vec(),
+        whole[..3 * part].to_vec(),
+        whole[..2 * part].to_vec(),
+        whole.clone(),
+        changed(0, whole.len()),
+        changed(4 * part, whole.len()),
+        vec![],
+        whole[..1].to_vec(),
+        whole.clone(),
+        whole.clone(),
+    ];
+    let requests = bodies.iter().cloned().map(RunRequest::ProviderCall);
+    let mut relay = Relay::started(requests.collect());
+    for _ in &bodies {
+        relay.answered(0);
+    }
+    relay.holds(&bodies);
+    for (position, body) in (0..).zip(&bodies) {
+        let id = run_entry_id(relay.run(), TraceLabel::Request, position);
+        let prompt = relay.rig.kernel.rebuild_prompt(id).unwrap();
+        assert_eq!(prompt.bytes(), body, "position {position}");
+    }
+}
+
 fn port_error(kind: PortErrorKind) -> KernelError {
     KernelError::Trace(TraceError::Port(PortError::new(kind, "")))
 }
