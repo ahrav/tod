@@ -10406,6 +10406,42 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn a_start_refuses_a_changed_log_header_with_the_status_s_line_and_leaves_the_store_at_level_2()
+    {
+        use rusqlite::config::DbConfig;
+
+        let case = Case::new("status-judged-two-header");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower_to(&data, 2);
+        let writer = records_file(&data);
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the close checkpoint");
+        let marked = writer.execute("UPDATE meta SET clock_mark = clock_mark + 1", []);
+        assert_eq!(marked, Ok(1), "a commit in the log");
+        drop(writer);
+        let records = data.join("records");
+        let main = records.join(tod_store_sqlite::FILE_NAME);
+        let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the store"));
+        let [_, mut changed] = files();
+        assert!(changed.len() > 32, "a log with frames");
+        changed[27] ^= 0xff;
+        fs::write(&log, &changed).expect("the changed header");
+        let before = files();
+        let line = format!(
+            "stores: {}: the record store's adapter refused the store: compare the log with the engine's \
+             index failed: other error, code 0",
+            data.display()
+        );
+        assert_eq!(refused(&case, "stores"), line);
+        assert!(files() == before, "the store file and the log");
+        assert_eq!(level(&data), 2, "behind the word and two starts");
+        case.finish();
+    }
+
+    #[test]
     fn a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step() {
         let case = Case::new("status-judged-short");
         assert_eq!(start(&case), 0);

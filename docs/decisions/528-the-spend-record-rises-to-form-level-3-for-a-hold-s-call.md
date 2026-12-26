@@ -27,8 +27,9 @@ rows, so the shape does not change in place.
   `cancel` or `replace-spool`) opens a store at level 2 as it finds it and leaves it at 2, by
   `527-an-operator-s-word-opens-the-record-store-at-the-form-level.md`. No word puts a spend row, the one kind whose put
   through a handle at level 2 is `Invalid`. An earlier binary's reopen of a raised store is held by the persisted level,
-  which that binary refuses with `NewerFormLevel`, and by no run of that binary in this repository's cases. Three cases of
-  `crates/tod/tests/serve.rs` read the persisted level of a store at level 2 behind the words and behind a start.
+  which that binary refuses with `NewerFormLevel`, and by no run of that binary in this repository's cases. Four cases of
+  `crates/tod/tests/serve.rs` read the persisted level of a store at level 2: behind the words, behind a start that raises it
+  and behind a start that refuses its log.
 - **What ends.** Clause (b) of entry 190 lets the shape of a kind change in place until the first store that outlives a test
   run. No entry has recorded that event yet. For `Spend` that leave ends here, for both shapes, so that no store's spend rows
   depend on when the event is recorded. Its level 1 shape, its two level 1 golden constants and what a level 1 body fills to
@@ -70,6 +71,39 @@ an earlier binary refuses it with `NewerFormLevel { found: 3, known: 2 }`, wheth
 copy taken ahead of the raise takes the earlier binary back: a copy of the whole data directory, taken with the service
 stopped and every connection to the store closed. Everything committed behind the copy is lost with the rollback. A copy of
 the record store alone is not enough, since a start compares the stored cursor with the spool.
+
+## The comparison ahead of the raise
+
+`455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` says under "What waits" of a comparison that runs ahead
+of the migration's commit: "That comparison is the first Scope line of the first ticket that adds a layout step or raises the
+form level, and no part of this rule." This raise is that ticket's, so this change carries the comparison.
+
+Where the log beside a store holds a byte and the `meta` row's form level is below this binary's, `validate` in
+`crates/tod-store-sqlite/src/lib.rs` runs the comparison of entry 455 ahead of the migration's commit. A log header that
+fails its sum is refused there at "compare the log with the engine's index". The main file, the log and the level stay as the
+open found them.
+
+- **At layout 2 or above** the whole first-use step runs ahead: the comparison, the checkpoint that empties the log and the
+  sync. The migration then writes its frames, one where the raise alone is pending, and the step runs again over them. The
+  second run stays, since an admitted open returns beside an empty log. A refusal behind the first run leaves the log's
+  commits in the main file, as the table of `364-the-record-store-s-third-layout-step-puts-pending-events-in.md` has it for
+  the third layout step.
+- **At layout 1** the comparison runs alone and the log keeps its frames, since the migration refuses a store of layout 1 that
+  holds a record and keeps both files' bytes.
+
+The order was found by the campaign's outside seat, which built none of this change. On 26 December 2026 it laid the
+production lines of `7654aa8c` on `63383398` and changed one byte of the log's header, the byte at offset 27, on roots at
+level 2 that a kill had left with logs. The first start raised each store and read as healthy, with the log's frames gone. On
+five bases 62, 62, 63, 63 and 0 of 560 tasks and 74, 74, 74, 74 and 42 trace entries of the base's dump were absent. The seat
+made that header by hand: none of its 3,260 kills left one.
+
+A start that is refused behind the record store's open, at the spool, the blob root or the listener, or that is killed behind
+the raise's commit, has raised the store, so the copy of the data directory is taken ahead of the first start attempt.
+
+Four cases of the SQLite adapter's `src/tests.rs` hold the order: a changed header at level 2 beside the same header at level
+3, at level 1, and at layout 1, and a sound log at level 2, whose syncs show the comparison ahead of the raise and whose
+records all read. One case of `crates/tod/tests/serve.rs` holds that a start refuses such a root with the line of
+`tod status` and leaves it at level 2.
 
 ## The ruling
 
@@ -141,6 +175,15 @@ In the other files:
   `Invalid` and writes nothing." So is a put of `Spend` through a handle at level 1 or 2. "Every store that a service of the
   default branch made stands at level 2, so the first store that this keeps is one that meets the next raise." This raise
   is that one.
+- `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md`: "a record store that owes the form-level raise:
+  `validate` commits it ahead of the step and writes the log's header anew over one that is not whole." The comparison now
+  stands ahead of that commit.
+- `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`: "Behind the checks, with every pending layout step and
+  the raise of a lower form level committed, and ahead of the handle's making, the call reads the log's entry by its name
+  again". Where a raise is pending beside a log that holds a byte, the call also does so ahead of the raise.
+- `190-the-store-s-form-level-is-raised-at-open.md`: "Where that policy gives up under a peer's held write lock, the call fails
+  with that step text and the class `Busy` and writes nothing." Beside a log that holds a byte the comparison asks for the
+  write lock first, so a lock held then answers `Busy` at "empty the store's log".
 
 In this file's own text ahead of the join with the change of issue 527:
 
