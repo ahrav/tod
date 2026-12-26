@@ -10361,6 +10361,7 @@ mod the_status_judges_a_root_as_a_start_does {
             let stepped = records_file(root).execute_batch(back);
             stepped.expect("the fourth step taken back");
         }
+        lower(&data);
         let at = Timestamp::from_millis(START);
         let id = TaskId::mint(at, 0x527).expect("a task id").to_string();
         let words = [
@@ -10378,6 +10379,11 @@ mod the_status_judges_a_root_as_a_start_does {
             let head = format!("tod {name}: the stores did not open: ");
             assert_eq!((ran.status.code(), &*out), (Some(1), ""), "{name}: {said}");
             assert!(said.starts_with(&head), "{name}: {said}");
+            let step = "run the pending layout steps";
+            assert!(said.contains(step), "{name}: the step: {said}");
+            let line = said.strip_suffix('\n');
+            let one = line.is_some_and(|line| !line.contains('\n'));
+            assert!(one, "{name}: one line: {said:?}");
             assert_eq!(layout(root), 3, "{name}: the layout behind the word");
         }
         assert_eq!(start(&case), 0);
@@ -10386,6 +10392,8 @@ mod the_status_judges_a_root_as_a_start_does {
             tod_store_sqlite::LAYOUT,
             "the start runs the step"
         );
+        assert_eq!(level(&data), OWN, "the start raises the level");
+        assert_eq!(layout(&bare), 3, "the start leaves a root of two stores");
         case.finish();
     }
 

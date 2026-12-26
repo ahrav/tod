@@ -333,7 +333,7 @@ fn an_as_found_open_of_a_closed_old_store_writes_no_frame_and_changes_no_byte() 
 }
 
 #[test]
-fn an_as_found_open_of_an_old_store_under_a_held_write_lock_opens_and_reads() {
+fn an_as_found_open_of_an_old_store_beside_an_empty_log_under_a_held_write_lock_opens_and_reads() {
     let mut case = case("old-store-as-found-held-lock");
     let dir = case.store("store");
     let fixture = level_1::build(&dir);
@@ -342,8 +342,10 @@ fn an_as_found_open_of_an_old_store_under_a_held_write_lock_opens_and_reads() {
     writer
         .execute_batch("BEGIN IMMEDIATE")
         .expect("hold the write lock");
+    let log = fs::metadata(dir.join("store.db-wal")).expect("the writer keeps the log's name");
+    assert_eq!(log.len(), 0, "the log holds no byte ahead of the open");
     let store = SqliteStore::open_as_found(&dir, level_1::clock())
-        .expect("the as-found open takes no write lock");
+        .expect("an as-found open beside an empty log takes no write lock");
     assert_eq!((store.form_level(), store.fault()), (1, None));
     let read = store.get(&Key::Task(fixture.task.id)).expect("a get");
     let task = Record::Task(fixture.task.clone());
@@ -361,6 +363,33 @@ fn an_as_found_open_of_an_old_store_under_a_held_write_lock_opens_and_reads() {
         .close()
         .map_err(|(_, error)| error)
         .expect("close the writer");
+    case.remove();
+}
+
+#[test]
+fn an_as_found_open_of_an_old_store_beside_a_filled_log_under_a_held_write_lock_fails_busy() {
+    let mut case = case("old-store-as-found-filled-log");
+    let dir = case.store("store");
+    level_1::build(&dir);
+    let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+    let marked = writer.execute("UPDATE meta SET clock_mark = clock_mark + 1", []);
+    assert_eq!(marked.expect("a commit in the log"), 1);
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let log = || fs::read(dir.join("store.db-wal")).expect("read the log");
+    let before = log();
+    assert!(before.len() > 32, "a log with frames");
+    let refused = SqliteStore::open_as_found(&dir, level_1::clock())
+        .expect_err("the emptying of a filled log needs the write lock");
+    let busy = OpenError::Failed {
+        step: "empty the store's log",
+        class: ErrorClass::Busy,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    assert_eq!(refused, busy);
+    assert_eq!(log(), before, "the refused open keeps the log's bytes");
+    drop(writer);
     case.remove();
 }
 
