@@ -4,11 +4,11 @@ use std::thread;
 
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault, ModelRequest};
-use tod_core::records::{InstructionVersion, Timestamp};
+use tod_core::records::{Cost, InstructionVersion, Timestamp};
 use tod_model_cli::{Client, Ending, Exchange, ModelCli, Values};
 
 use crate::home::{Home, LONG};
-use crate::support::{LIMIT, REGIONS, Scripted, forward, id, model, values};
+use crate::support::{ANSWER, LIMIT, REGIONS, Scripted, answered, forward, id, model, values};
 
 const WINDOW: u64 = 1_000;
 const EMPTY: &str = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[]}"#;
@@ -281,4 +281,33 @@ fn units_and_room_do_not_wrap_at_the_greatest_count() {
     assert_eq!(forwarded(&adapter, 1), Ok(()));
     assert_eq!(refused(called(&adapter, 2)), full());
     assert_eq!(client.sent().len(), 1);
+}
+
+#[test]
+fn a_call_whose_second_pass_fails_keeps_its_quotes_units_until_the_window_has_passed() {
+    let textless = ANSWER.replace(r#", "text": "ok""#, "");
+    assert_ne!(textless, ANSWER);
+    let client = Scripted::new();
+    client.ends(answered(&textless));
+    let (adapter, clock) = limited(&["region-a"], 199, Box::new(client.clone()));
+    let during = Arc::new(Mutex::new(None));
+    let (inner, kept) = (Arc::downgrade(&adapter), during.clone());
+    client.during_next(Box::new(move || {
+        let adapter = inner.upgrade().expect("the adapter stands");
+        *kept.lock().unwrap() = Some(forwarded(&adapter, 2));
+    }));
+    let (class, _) = refused(called(&adapter, 1));
+    assert_eq!(class, ModelFault::Unknown);
+    let hold = adapter.quote(&model(), LEN as u64, LIMIT);
+    assert_eq!(hold, Cost::from_billionths(15_000 * 84 + 75_000 * 16));
+    assert_eq!(class.charge(hold), hold);
+    let during = during.lock().unwrap().take();
+    assert_eq!(refused(during.expect("a call inside the first")), full());
+    assert_eq!(refused(forwarded(&adapter, 3)), full());
+    let first_pass = sized(&adapter, 4, LEN - 1);
+    assert_eq!(first_pass, Ok(()), "99 units have room beside 100");
+    clock.advance(WINDOW - 1);
+    assert_eq!(refused(forwarded(&adapter, 5)), full());
+    clock.advance(1);
+    assert_eq!(forwarded(&adapter, 6), Ok(()));
 }

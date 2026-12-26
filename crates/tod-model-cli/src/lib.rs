@@ -79,8 +79,8 @@ pub struct Values {
     pub price_out: NonZeroU64,
     /// The most input tokens the service counts beyond a body's bytes.
     pub framing: u64,
-    /// The first entry in `regions` selects the request region. An empty `regions` list causes `exchange` to return
-    /// `unsent("no region is given")` before attempting the request.
+    /// `Budget::admit` picks the first entry of `regions` with the smallest `held(region)`. An empty `regions` makes
+    /// `Budget::admit` return `unsent("no region is given")`.
     pub regions: Vec<String>,
     /// Each region admits up to `budget` units per `window_ms`. A call's units are the bytes of its prompt (`call`) or
     /// its body (`forward`), plus `framing` and its output limit.

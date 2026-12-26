@@ -127,10 +127,10 @@ code that the table does not list charges the hold. An error text past 16,384 by
 whatever its code.
 
 **The error text is given whole or not at all.** `Exchange::error` is `Some` where standard error was read to its end
-and holds at most 16,384 bytes. It is `None` where the text is longer, where its read failed, and where the attempt
-ended `Killed` or `NotStarted` with no text read. The adapter reads `None` as an empty text, so a cut text is never read
-as a structured error. A failed read of standard error leaves the client's status and its answer as they are. No case
-observes such a failed read.
+and holds at most 16,384 bytes. It is `None` where the hold of the text reached 16,385 bytes, where its read failed, and
+where the attempt ended `Killed` or `NotStarted` with no text read. The adapter reads `None` as an empty text, so 16,384
+bytes is the longest error text that is read as a structured error. A failed read of standard error leaves the client's
+status and its answer as they are. No case observes such a failed read.
 
 **Four facts that no case observes.** Each is a line of a deployment's host run.
 
