@@ -309,12 +309,15 @@ fn a_path_admits_ascii_letters_digits_and_six_marks_alone_and_no_word_out_of_utf
 
     let wrap = words(&["/usr/bin/unshare"]);
     let spelled = |path: &Path, field: usize| {
-        let (seen, mut unit) = ([path], unit(&wrap));
+        let (seen, below, mut unit) = ([path], path.join("work"), unit(&wrap));
         match field {
             0 => unit.hidden = path,
-            1 => unit.cover = path,
+            1 => (unit.cover, unit.place) = (path, &below),
             2 => unit.seen = &seen,
-            _ => unit.place = path,
+            _ => {
+                (unit.hidden, unit.cover) = (Path::new("/srv/data"), Path::new("/srv/tod"));
+                unit.place = path;
+            }
         }
         unit.words().is_some()
     };

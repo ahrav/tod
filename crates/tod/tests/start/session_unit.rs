@@ -493,7 +493,7 @@ fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
     let root = scripted.scratch.path().to_str().expect("a UTF-8 path");
     let session = format!("{root}/agent/sessions/{NAME}");
     let place = format!("{root}/agent/work/0123");
-    let (hide, cover) = (format!("{root}/data"), format!("{root}/agent"));
+    let (hide, cover) = ("/srv/tod/data", format!("{root}/agent"));
     let line = [
         "peer",
         &session,
@@ -501,7 +501,7 @@ fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
         "--wrap",
         "/usr/bin/unshare",
         "--hide",
-        &hide,
+        hide,
         "--cover",
         &cover,
         "A=1",
