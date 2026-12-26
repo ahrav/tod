@@ -15,6 +15,7 @@ use crate::serve::setup::SINK_FLAGS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unstarted {
+    Processes,
     Unadmitted,
     Prompt,
     Listener,
@@ -25,6 +26,7 @@ impl Unstarted {
     #[must_use]
     pub const fn line(self) -> &'static str {
         match self {
+            Self::Processes => "tod link: /proc did not read as the link's own process table",
             Self::Unadmitted => "tod link: the peer admitted no session",
             Self::Prompt => "tod link: the prompt did not read",
             Self::Listener => "tod link: the listener did not bind",
@@ -34,8 +36,9 @@ impl Unstarted {
 }
 
 pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
-    if !test && !admitted() {
-        return Err(Unstarted::Unadmitted);
+    if !test {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        admitted(&status, &mut io::stdout(), &mut io::stdin())?;
     }
     let prompt = fs::read_to_string(link.session.join("prompt.md"));
     let prompt = prompt.map_err(|_| Unstarted::Prompt)?;
@@ -63,9 +66,15 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     session.end_by_turn(end, Some(input))
 }
 
-fn admitted() -> bool {
-    let reported = names::own().and_then(|own| write_names(&mut io::stdout(), &own));
-    reported.is_ok() && read_answer(&mut io::stdin()).is_ok_and(|answer| answer.is_empty())
+fn admitted(status: &str, output: &mut impl Write, input: &mut impl Read) -> Result<(), Unstarted> {
+    if !names::own_table(status) {
+        return Err(Unstarted::Processes);
+    }
+    let reported = names::own().and_then(|own| write_names(output, &own));
+    if reported.is_ok() && read_answer(input).is_ok_and(|answer| answer.is_empty()) {
+        return Ok(());
+    }
+    Err(Unstarted::Unadmitted)
 }
 
 fn started(link: &Link, port: u16) -> io::Result<Child> {
@@ -150,6 +159,10 @@ impl Session {
         process::exit(Exit::Failed as i32)
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "run/admission_tests.rs"]
+mod admission_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "run/terminal_tests.rs"]

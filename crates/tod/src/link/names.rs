@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 
 const KINDS: [&str; 4] = ["user", "mnt", "net", "pid"];
 
@@ -19,6 +20,16 @@ pub fn own() -> io::Result<Vec<u8>> {
 pub fn all_differ(own: &[u8], other: &[u8]) -> bool {
     let pairs = numbers(own).zip(numbers(other));
     pairs.is_some_and(|(own, other)| own.iter().zip(other).all(|(own, other)| *own != other))
+}
+
+/// In `/proc/self/status` the `NStgid` line holds the reader's process id in each process namespace from that of the
+/// procfs down to the reader's own, so one value means that the procfs belongs to the reader's own namespace.
+#[must_use]
+pub fn own_table(status: &str) -> bool {
+    let line = status.lines().find_map(|line| line.strip_prefix("NStgid:"));
+    let mut ids = line.unwrap_or_default().split_whitespace();
+    let first = ids.next().map(str::parse::<NonZeroU32>);
+    matches!(first, Some(Ok(_))) && ids.next().is_none()
 }
 
 fn numbers(names: &[u8]) -> Option<[u64; 4]> {

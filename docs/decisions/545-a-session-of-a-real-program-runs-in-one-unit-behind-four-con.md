@@ -46,13 +46,29 @@ starting, and the session then ends with no step.
 starts one. The spelling was read against the manual alone. The host-run lines DH-2 to DH-5 of #533 show each control,
 and they try neither a message queue nor a System V segment nor a control group's file; the ticket that runs them is
 owed those three attempts. DH-5 is owed one more: a process inside the unit aborts and no core file of it stands on the
-host, beside a control unit without `LimitCORE=0`. Where a line shows a control unmet, the list changes by a decision
-file.
+host, beside a control unit without `LimitCORE=0`. DH-2 is owed one more too: a write to the service's `oom_score_adj`
+from inside. Where a line shows a control unmet, the list changes by a decision file.
 
 **The unit's command** is `/usr/bin/env -i`, the wrapper words, and then `tod link` with the session's words. The
 companion's list also holds "the unit's pairs" behind `env -i`. This unit hands over none: the link's own words carry
 the configured pairs, and the link gives them to the program alone. So the link's environment is what the wrapper
 leaves, and a pair that is named like the test variable cannot switch the check off inside the unit.
+
+**The process table.** The wrapper has a duty beside the process namespace that it makes: it mounts a procfs of that
+namespace. A wrapper that only unshares the process namespace, such as `unshare --pid --kill-child` with no
+`--mount-proc`, starts no session. Behind one the four names differ and the host's process table stays in view, and a
+program could then write the entries that the kernel guards by the file's owner alone, such as the `oom_score_adj` of
+the service.
+
+So a live link reads `/proc/self/status` ahead of its `names` frame. The `NStgid` line there holds one value where the
+procfs belongs to the link's own process namespace, and one more for each level that this namespace stands below that of
+the procfs. The link goes on behind exactly one value. At any other count, at a missing line and at one that does not
+read, it writes `tod link: /proc did not read as the link's own process table` and exits with the failed status: it
+writes no frame, binds nothing and starts nothing. The link under the test variable reads no such file.
+
+The check reads what is mounted at `/proc` when the link starts, and nothing later or elsewhere. It does not show that
+no other procfs stands at another path. Where a wrapper leaves the program authority over the mounts, the program could
+still uncover the host's table.
 
 **The new words.** #509's grammar holds the two directories, the pairs, `--` and the program. A new word is an option of
 two words, `--<name>` and its value, directly behind the two directories. Every line with one was refused before, since
@@ -105,7 +121,7 @@ The reasons were read in the source of the manager's release 252 (`src/core/name
 | the test variable at `1` | #513's hosting, whatever unit settings its words hold; no `names` frame is written or expected |
 | any other value or none, and no unit settings | the fixed line `tod peer: no session runs outside a test`, as before |
 | unit settings, and the unit does not start | no step |
-| a first frame other than `names`, a name out of its form on either side, or one of the four names equal | the child ended, no step |
+| no first frame, one other than `names`, a name out of its form on either side, or one of the four names equal | the child ended, no step |
 | four names that all differ | one answer frame of 0 bytes, then the session |
 
 **What the compare rests on.** A unit that the manager leaves in its own namespaces differs from the peer only where the
@@ -136,9 +152,9 @@ another.
   `tod_host_os::sigchld::restore_default`." A live link does so behind the peer's empty answer.
 - The same file: "Without it `tod link` writes
   `tod link: no session runs outside a test` to its standard error and exits with the failed status, ahead of every other
-  act: it reads no file, binds nothing and starts nothing." A live link reports its names and waits. Where no empty
-  answer comes, it writes `tod link: the peer admitted no session` and exits with the failed status; until the answer
-  it opens no prompt, binds nothing and starts nothing.
+  act: it reads no file, binds nothing and starts nothing." A live link reads `/proc/self/status`, reports its names and
+  waits. Where no empty answer comes, it writes `tod link: the peer admitted no session` and exits with the failed
+  status; until the answer it opens no prompt, binds nothing and starts nothing.
 - The same file: "Under it alone the peer hosts a link, and it hands the link the variable as the one pair of its
   environment." A live peer hosts a link in a unit and hands it no variable.
 - The same file: "A failure ahead of the turn writes one fixed line (the prompt did not read, the listener did not bind,
@@ -165,8 +181,8 @@ another.
   `a_refused_link_opens_no_prompt_that_would_block_it` read one `names` frame and the new line in place of no frame and
   the old line.
 - `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` leaves with its file
-  `crates/tod/tests/link_unstarted.rs`. A live link's first act now writes to a descriptor it holds, and
-  `crates/tod/tests/link/live.rs` holds what follows it.
+  `crates/tod/tests/link_unstarted.rs`. A live link's first acts now open `/proc/self/status` and write to a descriptor
+  it holds, and `crates/tod/tests/link/live.rs` holds what follows them.
 - `the_word_link_takes_two_directories_the_pairs_and_the_programs_words` gains `--port` in its line, in the value it
   reads, in its refused lines and in the usage text.
 

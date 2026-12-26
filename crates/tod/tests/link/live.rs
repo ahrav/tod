@@ -181,6 +181,51 @@ fn a_live_link_takes_no_empty_frame_of_another_kind_as_its_answer() {
     });
 }
 
+const NAMESPACES: [&str; 5] = [
+    "--user",
+    "--map-root-user",
+    "--pid",
+    "--fork",
+    "--kill-child",
+];
+
+#[test]
+fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone() {
+    let mounted = [&NAMESPACES[..], &["--mount-proc"]].concat();
+    let probe = Command::new("unshare").args(&mounted).arg("true").output();
+    if !probe.is_ok_and(|probe| probe.status.success()) {
+        eprintln!(
+            "this host gives the process no user and process namespace with a procfs of its own, so the case asserts nothing"
+        );
+        return;
+    }
+    within(move || {
+        let behind = |name: &str, wrapper: &[&str]| {
+            let case = Case::new(name);
+            let mut link = placed(&case);
+            link.args(agent::pairs()).arg("--").args(staying());
+            let mut wrapped = Command::new("unshare");
+            wrapped.args(wrapper).arg(link.get_program());
+            wrapped.args(link.get_args()).env_remove(VARIABLE);
+            Live::of(case, wrapped)
+        };
+        let outer = behind("live-outer-procfs", &NAMESPACES);
+        outer.refused("tod link: /proc did not read as the link's own process table");
+        let mut live = behind("live-own-procfs", &mounted);
+        let names = read_names(&mut live.frames).expect("the link's first frame");
+        let names = String::from_utf8(names).expect("four names");
+        let lines: Vec<&str> = names.lines().collect();
+        assert_eq!(lines.len(), 4, "{names:?}");
+        let kinds = [("user", true), ("mnt", true), ("net", false), ("pid", true)];
+        for ((kind, made), line) in kinds.into_iter().zip(lines) {
+            let own = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
+            assert!(line.starts_with(&format!("{kind}:[")), "{names:?}");
+            assert_eq!(Path::new(line) != own, made, "{kind}: {names:?}");
+        }
+        live.refused(UNADMITTED);
+    });
+}
+
 fn live_under(value: &str, port: u16) -> Live {
     let case = Case::new("live-value");
     let [session, place] = ["session", "place"].map(|at| case.root().join(at));

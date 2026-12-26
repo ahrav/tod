@@ -1,6 +1,33 @@
+use tod::link::names::own_table;
 use tod::link::{FrameFault, read_names, write_answer, write_call, write_names};
 
 const NAMES: &[u8] = b"user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\n";
+
+#[test]
+fn a_process_table_is_the_readers_own_where_its_line_of_group_ids_holds_one_value() {
+    let status = |line: &str| format!("Name:\ttod\nTgid:\t7\n{line}NSpid:\t7\n");
+    for line in ["NStgid:\t7\n", "NStgid:\t4711\n"] {
+        assert!(own_table(&status(line)), "{line:?}");
+    }
+    for line in [
+        "NStgid:\t4711\t7\n",
+        "NStgid:\t7\t7\n",
+        "NStgid:\t4711\t9\t7\n",
+        "NStgid:\t7\tx\n",
+        "NStgid:\tx\t7\n",
+        "NStgid:\tx\n",
+        "NStgid:\t7x\n",
+        "NStgid:\t-7\n",
+        "NStgid:\t0\n",
+        "NStgid:\t\n",
+        "NStgid:\n",
+        "NStgid\t7\n",
+        "",
+    ] {
+        assert!(!own_table(&status(line)), "{line:?}");
+    }
+    assert!(!own_table(""), "a status that did not read");
+}
 
 #[test]
 fn a_names_frame_reads_back_whole_inside_its_bound_and_from_the_link_alone() {
