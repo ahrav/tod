@@ -10343,6 +10343,26 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn judge_raises_a_store_below_the_binary_s_form_level_and_leaves_a_torn_sink_its_bytes() {
+        let case = Case::new("status-judged-judge");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let sink = data.join(tod::serve::layout::SINK);
+        let torn = b"{\"complete\":1}\n{\"key\":\"torn";
+        fs::write(&sink, torn).expect("a torn sink");
+        lower(&data);
+        let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+        let fns = tod::serve::host::HostFns::system();
+        let lease = tod::stores::lock(&data).expect("the root's lease");
+        let judged = tod::serve::setup::judge(&data, user(&case), &clock, lease, fns);
+        assert_eq!(judged.map(drop), Ok(()), "the judged root");
+        assert_eq!(level(&data), OWN, "judge raises the level");
+        let found = fs::read(&sink).expect("the sink");
+        assert_eq!(found, torn, "judge cuts nothing");
+        case.finish();
+    }
+
+    #[test]
     fn a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step() {
         let case = Case::new("status-judged-short");
         assert_eq!(start(&case), 0);
