@@ -33,13 +33,8 @@ They count what is handed to `put_batch` and say nothing of a log's size or a lo
   length, or refused as damaged, the verb puts it and reads it once more. The call is then answered, as it is where every
   part is put first. Any other failed read refuses the call at once. A store that refuses one read of a sound part and
   serves the next one is answered too, where a put of every part would have read once and refused. The local store
-  refuses a read for the bytes that stand, so it gives that answer on neither way.
-- **A damaged cell that the repair passes by.** Limit 7 of
-  `313-the-blob-store-port-reads-within-a-bound-and-the-trace-path.md` says that a null cell, or a text or integer cell
-  within the bound, answers `Unavailable` to a bounded read. The table's `STRICT` text keeps such a cell out of every
-  write of the store, so it takes damage to the file or an edit from outside. A relayed call that shares the part is then
-  refused, and so is each later call of the run that shares it. A put of every part repairs the row first. The next run
-  puts every part and repairs it.
+  refuses a read for the bytes that stand, so a call behind a refused read ends the same on both ways there. A row whose
+  cell is no blob is refused too, as `242-a-bounded-read-refuses-a-row-whose-cell-is-no-blob.md` says.
 - **The public verb** starts with nothing kept, so it puts every part.
 - **What a kill leaves.** The local store keeps all of a batch's new payloads or none. Another store may keep the first
   few. Either way they are blobs that no entry names, as before.
