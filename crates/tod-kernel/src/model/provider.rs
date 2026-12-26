@@ -53,6 +53,9 @@ impl Kernel {
     ///
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
+    ///
+    /// `model_call`, `provider_call`, and `run_tool` return `KernelError::Paused` when a read of the store scope finds
+    /// `paused_at` set: `docs/decisions/243-model-call-provider-call-and-run-tool-refuse-under-the-store.md`.
     pub fn provider_call(
         &self,
         lease: &Lease,
@@ -91,7 +94,7 @@ impl Kernel {
         limit: Option<Cost>,
         (charged, kept): (&mut Cost, &mut Kept),
     ) -> Result<Classed, KernelError> {
-        let (task, mut admission, _) = self.begun(lease, run)?;
+        let (task, mut admission, store, _) = self.begun(lease, run)?;
         let position = self.request_position(&task, run, kept.next_request)?;
         kept.next_request = position;
         let model = &self.ports.model_access;
@@ -114,6 +117,7 @@ impl Kernel {
                 policy.max_output,
             ),
             position,
+            store,
             correlation,
             scope,
             hold,
