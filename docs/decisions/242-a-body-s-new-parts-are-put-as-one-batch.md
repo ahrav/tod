@@ -6,9 +6,11 @@ call of its own, as the specification counts them" and "One call makes 2n + 2 bl
 body go through one `BlobStore::put_batch`, ahead of their read-back. On the local blob store in its full mode the
 parts of a new body then take one synced commit together, where each part took its own.
 
-- **A relayed call leaves out the parts that stand.** `Kept::parts` holds the part hashes of the run's last recorded
-  body in the worker's memory, 32 bytes a part and at most 4,128 bytes at the frame's bound. A part whose own hash
-  stands there at the same index is not put again. The kernel still hashes every part of the handed bytes.
+- **A relayed call leaves out the parts that stand.** `Kept::stored_parts` holds the part hashes of the run's last
+  recorded body in the worker's memory, 32 bytes a part and at most 4,128 bytes at the frame's bound. A part whose own
+  hash stands there at the same index is not put again. A relayed call hashes the parts from the first that differs on,
+  as `242-the-worker-keeps-a-run-s-last-provider-body.md` says. The public verb starts with nothing kept and hashes every
+  part.
 - **Why a batch of the new parts alone.** The local store's batch that holds one new payload probes each payload of the
   call twice. Bodies of one run share their leading parts, so a batch of all parts would pay for the shared ones.
 - **Every part is still read back** ahead of the send, in the manifest's order. The verb holds the body, so it compares

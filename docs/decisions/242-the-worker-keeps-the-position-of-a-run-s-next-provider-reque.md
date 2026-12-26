@@ -6,7 +6,7 @@ run's first positions reads those k rows. That sentence now holds for the public
 that comes through the relay starts its walk at a position that `Rule` of `crates/tod-kernel/src/worker/relay.rs` keeps
 for the run, so each call of a run reads as many rows as its first.
 
-- **What is kept.** `Rule::next_request` is a number in the worker's memory. It starts at 0 for a new run. A call sets it
+- **What is kept.** `Kept::next_request` is a number in the worker's memory. It starts at 0 for a new run. A call sets it
   to the position it took, and to the one behind once its `request` commit answered `Ok`. A refused call, a call past its
   limit and a commit whose reply was lost leave it at the position taken.
 - **Why the answer is the walk's from 0.** Each position below the kept one held a `request` entry of the run when a call
