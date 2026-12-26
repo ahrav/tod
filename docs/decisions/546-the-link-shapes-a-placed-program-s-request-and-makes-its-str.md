@@ -5,7 +5,9 @@ A placed agent program names its own model and output limit and asks a stream on
 output limit as one option, `tod link` rewrites each request body into the model service's form ahead of the call frame,
 and for a request that asked a stream it answers the provider's event stream, made from the whole answer. The forms are
 those of sections 2.7 and 2.8 of the companion of #533 (`docs/properties/triage-agent-deployment.md`), as #546 reads
-them. `tod::link::shape` holds the shaping and `tod::link::stream` the stream's maker.
+them. `tod::link::shape` holds the shaping and `tod::link::stream` the stream's maker. The private module
+`link::members` holds the one reader and writer of JSON members that both use, so a change to how it writes an object,
+or to where it appends an absent member, changes the shaped request and the stream's `message_start` alike.
 
 **The shaping,** over a body that passed the listener's checks of the head and the length:
 

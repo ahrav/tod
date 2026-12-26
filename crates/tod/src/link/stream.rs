@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::shape::{elements, members, object, repeats, value};
+use super::members::{elements, members, object, repeats, value};
 
 const REBUILT: [&str; 4] = ["content", "stop_reason", "stop_sequence", "usage"];
 const READ: [&str; 5] = ["type", "text", "input", "thinking", "signature"];

@@ -9,6 +9,7 @@ mod frame;
     feature = "listener-https"
 ))]
 pub mod http;
+mod members;
 #[cfg(all(
     feature = "intake-spool",
     feature = "host-os",
