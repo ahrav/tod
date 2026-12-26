@@ -12,8 +12,8 @@ body was not written whole, now also ends `Killed`, where the client's status ma
 
 **Four given values.** `path` is the client's file, `home` the client's home, `deadline` the milliseconds of one
 attempt and `clock` a `Clock` of the core. The adapter reads the path from no environment variable, no configuration
-file and no search path. A relative path starts nothing and ends `NotStarted`, and a caller hands a constant. The
-caller makes the home and judges it.
+file and no search path. A relative path or a relative home starts nothing and ends `NotStarted`. The caller hands a
+constant path, and it makes the home and judges it.
 
 **The deadline's value is the caller's.** No call of an adapter may outlast the kernel's bound on one call's time. Issue
 528 adds that bound, with 60,000 ms as its working figure, and has not landed. This crate fixes no deadline. The ticket
@@ -29,15 +29,32 @@ application/json --accept application/json --output off --no-cli-pager --cli-err
   answer. The client keeps its own connect timeout, 60 seconds by default.
 - The command's priced options, `--service-tier` and `--performance-config-latency` among them, are never passed.
 
-**A model or a region in the form of an address is refused.** The client reads a value that opens with `file://` or
-`fileb://` as the content of the file it names. On loopback it sent a file's content as the `--model-id`. So `forward`
-and `call` answer `Invalid` where the request's `model` holds `://`, and where the region that the budget picks holds
-it. The model is checked ahead of the budget, and the region behind the pick and ahead of the record. The correlation id
-stays spent, the budget records nothing and no child starts. A name with dots, colons, slashes and hyphens, such as an
-inference profile's or a resource's, holds no `://` and passes. A given region that holds `://` takes no record, so it
-keeps the most room and each call that picks it is refused. The refusal does not cover a value that the client reads
-otherwise, or a caller that hands `ChildClient` its values without the adapter. It also does not cover the body, whose
-word `fileb:///dev/stdin` is the adapter's own literal.
+**A model or a region outside its form is refused.** The client reads some values otherwise than as a name. Read with
+version 2.38.0:
+
+- A value that opens with `file://` or `fileb://` is the content of the file it names. On loopback the client sent a
+  file's content as the `--model-id`.
+- A word that opens with `-` is an option. With `--version` as the model the client printed its version, ended with
+  status 0 and sent nothing.
+- `fips-` and `-fips` leave a region's name by the client's source, and the call goes to the base region. One region
+  under two names would have two budgets.
+- An empty region gives an invalid endpoint, and the client sends nothing.
+
+Two functions of `child.rs` judge the two values:
+
+- `fits_region`: 1 to 63 bytes, each a lowercase ASCII letter, a digit or a hyphen, no hyphen at either end, and neither
+  `fips-` nor `-fips` at any place.
+- `fits_model`: not empty, no `-` at its start, and no `://` at any place. A name with dots, colons, slashes and hyphens,
+  such as an inference profile's or a resource's, passes.
+
+They stand in two places. `ModelCli` judges the request's model and then every given region, ahead of the budget. Where
+one fails, `forward` and `call` answer `Invalid`, the budget records nothing, no child starts and the correlation id
+stays spent. So a region of a wrong form refuses each call, whatever the list's order and the window's records.
+`ChildClient` judges the region and the model of its attempt, and where one fails it starts nothing and ends
+`NotStarted`.
+
+A region of the right form can still be no region of the service. The body's word `fileb:///dev/stdin` is the adapter's
+own literal, and neither function judges it.
 
 **The child's environment** is cleared and then holds eight pairs. Seven are those of
 `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md` for the same client: `AWS_CONFIG_FILE`,
@@ -58,12 +75,12 @@ serve the pipes, so a child that writes before it reads blocks nothing.
 **The wait.** The clock is read once ahead of the start. The child and then the clock are read every millisecond. An
 attempt ends with the child's status once the child has exited, the body's write has ended and both output pipes have
 ended. Where the clock reads the deadline or more past the first reading, the attempt ends `Killed`. So does a child
-that a signal ended, a failed write of the body, a failed read of standard output, a failed wait, and a thread that could
-not start. The adapter's table reads `Killed` as `Unknown`, which charges the hold. On every way out, a panic of the
-clock among them, the child is killed where it still runs and then polled for its exit every millisecond, at most 1,000
-times. So an attempt can outlast its deadline by the start and by the reap, and the ticket that constructs the adapter
-leaves room for both under the kernel's bound. The reap's bound counts polls: it is about one second on an idle host and
-longer on a loaded one. No case observes that bound.
+that a signal ended, a failed write of the body, a failed read of standard output, a failed wait, and a thread that
+could not start. The adapter's table reads `Killed` as `Unknown`, which charges the hold. On every way out, a panic of
+the clock among them, the child is killed where it still runs and then polled for its exit every millisecond, at most
+1,000 times. So an attempt can outlast its deadline by the start and by the reap, and the ticket that constructs the
+adapter leaves room for both under the kernel's bound. The reap's bound counts polls: it is about one second on an idle
+host and longer on a loaded one. No case observes that bound.
 
 **A client that does not take the body whole gives no answer.** Where it closes its standard input ahead of the body's
 end, the write fails, and the attempt reads `Unknown` whatever the client printed and whatever its status, 252 to 254
@@ -154,7 +171,7 @@ comes back with a third crate that starts the client or a change of the environm
 - The deadline is as good as the given clock. Under a wall clock a step forward ends an attempt early as `Unknown`. The
   clock of `tod-host-os` stands still behind a step back until the wall clock has caught up, so the deadline then comes
   late by the length of the step. The ticket that constructs the adapter chooses the clock's source.
-- The home is judged by nobody here, where entry 218's start judges its home ahead of each child. The client reads
-  command aliases and service models under its home. A relative home is taken as given. The child runs in it and
-  resolves `HOME` from there, so `HOME` then names another directory than the working directory.
+- One thing is judged of the home here, that it is absolute, where entry 218's start judges its home ahead of each
+  child. The client reads command aliases and service models under its home. An absolute home that runs through a link
+  of each process, such as `/proc/self`, can name another directory in the child than its working directory.
 - No case starts the platform's client. Each case over a child runs a script in its place.

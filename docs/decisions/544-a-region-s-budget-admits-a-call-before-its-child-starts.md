@@ -2,8 +2,8 @@
 Area: Model access adapter
 
 Ticket 544. `crates/tod-model-cli/src/budget.rs` holds the adapter's budget a region. `forward` and `call` ask it
-behind the spent id, the check of the body and the refusal of a model that holds `://`, and ahead of the exchange. A
-call that fits no region starts no child.
+behind the spent id, the check of the body and the check of the model's and the regions' forms, and ahead of the
+exchange. A call that fits no region starts no child.
 
 **What this ends.** These sentences of ticket 543's entries.
 
@@ -16,8 +16,8 @@ call that fits no region starts no child.
   takes the budget's clock as well.
 - The same entry: "Four given values, none a secret." `Values` now holds six, none a secret.
 - The same entry: "A refusal ahead of the exchange (a spent id, a body outside the form, a prompt that is no text, no
-  region) is `Invalid`." The four named refusals stay `Invalid`. Three more stand there as `Invalid`: a model that holds
-  `://`, a picked region that holds it, and a call above a region's whole budget. A full budget is refused there too,
+  region) is `Invalid`." The four named refusals stay `Invalid`. Three more stand there as `Invalid`: a model outside its
+  form, a given region outside its form, and a call above a region's whole budget. A full budget is refused there too,
   as `Overloaded`.
 - The same entry: "One region serves. The regions behind the first are held for the adapter's second ticket." Each
   given region now serves.
@@ -38,21 +38,23 @@ units bound that sum from above where a token covers at least one byte and `fram
 beyond. Ticket 543's entry on the form states both as assumptions, with the evidence against the first. A host run reads
 them.
 
+**A region of a wrong form refuses every call.** The adapter judges the whole given list ahead of the budget. While one
+region of it is outside its form, each call is `Invalid`: the budget is not asked, nothing is recorded, no child starts
+and the correlation id stays spent. `544-a-model-call-starts-the-platform-s-client-as-one-child.md` gives the form and
+its reasons.
+
 **The admission,** under the budget's one lock:
 
 1. The clock is read.
 2. Each record leaves whose time plus the window is at or before that reading.
 3. The region with the most room is taken, the first of the given order among equals. With no region given the call is
    `Invalid`, as before.
-4. Where the taken region holds `://`, the call is `Invalid`. No other region is tried, nothing is recorded, no child
-   starts and the correlation id stays spent. `544-a-model-call-starts-the-platform-s-client-as-one-child.md` gives the
-   reason.
-5. Units above one region's whole budget are `Invalid`. Such a call can never be sent, and
+4. Units above one region's whole budget are `Invalid`. Such a call can never be sent, and
    `80-the-model-access-port-after-its-first-caller.md` says: "A request that the adapter rejects permanently before it
    leaves, such as one it can never send, is `Invalid`".
-6. Units above the region's room are `Overloaded`: nothing is recorded, no child starts, and the call charges zero. The
+5. Units above the region's room are `Overloaded`: nothing is recorded, no child starts, and the call charges zero. The
    correlation id stays spent, so a later attempt takes a fresh id.
-7. Otherwise the call is recorded at that reading with its units.
+6. Otherwise the call is recorded at that reading with its units.
 
 The lock is released before the exchange, so calls to the service overlap. Two calls that ask at the same time are
 admitted one after the other, and the second sees the first one's record.
@@ -60,7 +62,8 @@ admitted one after the other, and the second sees the first one's record.
 A record is never lowered to the usage that an answer measures, and it leaves by time alone. So a call that ended early
 or was refused by the service keeps its units until its window has passed.
 
-Room is counted by a region's name, so a region that stands twice in the given list has one budget.
+Room is counted by a region's name, so a region that stands twice in the given list has one budget. The form of a
+region's name keeps out the `fips` names, by which the client reaches the same region under a second name.
 
 **Limits.**
 

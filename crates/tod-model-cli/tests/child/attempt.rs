@@ -113,18 +113,20 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
     };
     let invalid = |detail: &str| Err((ModelFault::Invalid, detail.to_owned()));
 
-    let region = invalid("the region has the form of an address");
+    let region = invalid("a given region is outside its form");
     let adapter = one_call(&["file:///dev/null", "region-a"]);
     let outcomes = both(&adapter, 1, PLATFORMS);
     assert_eq!(outcomes, [region.clone(), region.clone()]);
     assert_eq!(home.starts(), 0);
 
-    let reference = invalid("the model reference has the form of an address");
+    let reference = invalid("the model reference is outside its form");
     let adapter = one_call(&["region-a"]);
     for (draw, model) in [
         (1, "file:///dev/null"),
         (3, "fileb:///dev/null"),
         (5, "global.model-1://0"),
+        (11, "--version"),
+        (13, "-model-1"),
     ] {
         let outcomes = both(&adapter, draw, model);
         assert_eq!(outcomes, [reference.clone(), reference.clone()], "{model}");
@@ -137,14 +139,72 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
     assert_eq!(outcomes, [reference.clone(), reference]);
     assert_eq!(home.starts(), 1);
 
-    for (starts, address) in [(2, "fileb:///dev/null"), (3, "region-b://0")] {
-        let adapter = one_call(&["region-a", address]);
-        let outcomes = both(&adapter, 1, PLATFORMS);
-        assert_eq!(outcomes, [Ok(()), region.clone()], "{address}");
-        let outcomes = both(&adapter, 3, PLATFORMS);
-        assert_eq!(outcomes, [region.clone(), region.clone()], "{address}");
-        assert_eq!(home.starts(), starts, "{address}");
+    let past = "r".repeat(64);
+    for wrong in [
+        "fileb:///dev/null",
+        "region-b://0",
+        "",
+        &past,
+        "region-a-fips",
+        "region-a-fipsb",
+        "fips-region-a",
+        "region-afips-b",
+        "-region-b",
+        "--debug",
+        "region-b-",
+        "Region-b",
+        "region.b",
+    ] {
+        for regions in [["region-a", wrong], [wrong, "region-a"]] {
+            let (client, _) = home.client("/bin/cat answer", LONG);
+            let (adapter, _) = limited(&regions, u64::MAX, Box::new(client));
+            for draw in [1, 3] {
+                let outcomes = both(&adapter, draw, PLATFORMS);
+                assert_eq!(outcomes, [region.clone(), region.clone()], "{regions:?}");
+            }
+            let outcomes = both(&adapter, 3, PLATFORMS);
+            let spent = invalid("the correlation id is spent");
+            assert_eq!(outcomes, [spent.clone(), spent], "{regions:?}");
+        }
     }
+    assert_eq!(home.starts(), 1);
+    let adapter = one_call(&[&past[1..], "r", "region-1"]);
+    assert_eq!(both(&adapter, 1, PLATFORMS), [Ok(()), Ok(())]);
+    assert_eq!(home.starts(), 3);
+}
+
+#[test]
+fn a_direct_attempt_outside_a_form_or_with_a_relative_home_starts_nothing() {
+    let home = Home::new("direct");
+    let (client, _) = home.client("/bin/cat answer", LONG);
+    let ending = |client: &ChildClient, region: &str, model: &str| {
+        let model = ModelVersion::new(model).expect("a valid label");
+        client.attempt(region, &model, NEEDED.as_bytes()).ending
+    };
+    for (region, model) in [
+        ("region-a", "file:///dev/null"),
+        ("region-a", "fileb:///dev/null"),
+        ("region-a", "--version"),
+        ("region-b://0", "model-1"),
+        ("region-a-fips", "model-1"),
+    ] {
+        let ending = ending(&client, region, model);
+        assert_eq!(ending, Ending::NotStarted, "{region} {model}");
+    }
+    assert_eq!(home.starts(), 0);
+    let named = "arn:aws:bedrock:region-a::inference-profile/global.model-1:0";
+    assert_eq!(ending(&client, "region-a", named), Ending::Exited(0));
+    assert_eq!(home.starts(), 1);
+    let own = std::env::current_dir().expect("the case's own directory");
+    let up: PathBuf = own.components().skip(1).map(|_| "..").collect();
+    let client = ChildClient {
+        home: up.join(home.0.strip_prefix("/").expect("an absolute home")),
+        ..client
+    };
+    assert!(client.home.join("starts").exists(), "the same directory");
+    let relative = ending(&client, "region-a", "model-1");
+    assert_eq!(relative, Ending::NotStarted);
+    assert_eq!(home.starts(), 1);
 }
 
 #[test]

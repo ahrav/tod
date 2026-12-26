@@ -132,8 +132,12 @@ impl ModelCli {
     }
 
     fn admit(&self, model: &ModelVersion, len: u64, max_output: u32) -> Result<&str, ModelError> {
-        if model.as_str().contains("://") {
-            return Err(unsent("the model reference has the form of an address"));
+        if !child::fits_model(model.as_str()) {
+            return Err(unsent("the model reference is outside its form"));
+        }
+        let mut regions = self.values.regions.iter();
+        if !regions.all(|region| child::fits_region(region)) {
+            return Err(unsent("a given region is outside its form"));
         }
         let input = len.saturating_add(self.values.framing);
         let units = input.saturating_add(u64::from(max_output));

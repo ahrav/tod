@@ -46,9 +46,24 @@ const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
 
 const ERROR_HELD: usize = 16 * 1024 + 1;
 
+pub(crate) fn fits_region(text: &str) -> bool {
+    let label = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    (1..=63).contains(&text.len())
+        && text.bytes().all(label)
+        && !text.starts_with('-')
+        && !text.ends_with('-')
+        && !text.contains("fips-")
+        && !text.contains("-fips")
+}
+
+pub(crate) fn fits_model(text: &str) -> bool {
+    !text.is_empty() && !text.starts_with('-') && !text.contains("://")
+}
+
 /// `ChildClient` requires the host to keep the default `SIGCHLD` action so `try_wait` can read the child's exit status.
 pub struct ChildClient {
-    /// `start` returns `None` when `path` is relative.
+    /// `start` returns `None` when `path` or `home` is relative, `fits_region(region)` or `fits_model(model.as_str())`
+    /// is `false`, or `spawn` fails.
     pub path: PathBuf,
     /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
     pub home: PathBuf,
@@ -75,7 +90,8 @@ impl Drop for Started {
 
 impl ChildClient {
     fn start(&self, region: &str, model: &ModelVersion) -> Option<Started> {
-        if !self.path.is_absolute() {
+        let absolute = self.path.is_absolute() && self.home.is_absolute();
+        if !absolute || !fits_region(region) || !fits_model(model.as_str()) {
             return None;
         }
         let child = Command::new(&self.path)

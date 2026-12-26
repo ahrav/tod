@@ -37,9 +37,6 @@ impl Budget {
             .iter()
             .min_by_key(|region| held(region))
             .ok_or_else(|| unsent("no region is given"))?;
-        if region.contains("://") {
-            return Err(unsent("the region has the form of an address"));
-        }
         if units > values.budget {
             return Err(unsent("the call is above a region's whole budget"));
         }
