@@ -56,7 +56,8 @@ calls, already answers `OutcomeUnknown` there, since the turn's `input` entry st
 - `a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown` plants it through the relay behind an
   answer that costs nothing.
 - `contention_alone_reads_outcome_unknown_behind_a_provider_send` calls the public verb. The schedule reads
-  `OutcomeUnknown`, a cancel inside the send `TaskCancelled`, and a holder cleared there under its token `NotLeased`.
+  `OutcomeUnknown`, a cancel inside the send `TaskCancelled`, a holder cleared there under its token `NotLeased`, and a
+  task that waits there under its token `IllegalTransition`.
 
 The landed cases of `crates/tod-kernel/tests/acceptance_p5_model.rs` hold the other side: `Contended` ahead of a send.
 

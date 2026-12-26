@@ -8790,18 +8790,29 @@ mod acceptance {
             }));
         }
 
+        fn once_behind_the_send(world: &World, edit: impl FnOnce() + Send + 'static) {
+            let edit = Mutex::new(Some(edit));
+            let hook = move || locked(&edit).take().expect("one send")();
+            world.rig.ports.model_access().on_call(Box::new(hook));
+        }
+
         fn cancel_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
             let peer = world.rig.other_worker();
-            let cancel = move || assert_eq!(peer.cancel_task(task), Ok(()));
-            world.rig.ports.model_access().on_call(Box::new(cancel));
+            once_behind_the_send(world, move || {
+                assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
+            });
         }
 
         fn leave_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
             let mut left = world.rig.task(task).0;
             (left.lease_holder, left.lease_expires_at) = (None, None);
-            let leave = Mutex::new(Some(peer_put(&world.rig, Record::Task(left))));
-            let leave = move || locked(&leave).take().expect("one send")();
-            world.rig.ports.model_access().on_call(Box::new(leave));
+            once_behind_the_send(world, peer_put(&world.rig, Record::Task(left)));
+        }
+
+        fn park_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
+            let mut parked = world.rig.task(task).0;
+            parked.state = TaskState::Waiting;
+            once_behind_the_send(world, peer_put(&world.rig, Record::Task(parked)));
         }
 
         #[test]
@@ -8810,10 +8821,11 @@ mod acceptance {
             let name = "contention_alone_reads_outcome_unknown_behind_a_provider_send";
             let mut draws = Stream::new(tod_seed(), name);
             let (policy, body) = (provider_policy(&mut draws), provider_body(&mut draws));
-            let edits: [(Edit, KernelError); 3] = [
+            let edits: [(Edit, KernelError); 4] = [
                 (contend_behind_the_send, KernelError::OutcomeUnknown),
                 (cancel_behind_the_send, KernelError::TaskCancelled),
                 (leave_behind_the_send, KernelError::NotLeased),
+                (park_behind_the_send, KernelError::IllegalTransition),
             ];
             for (edit, want) in edits {
                 let world = World::new();

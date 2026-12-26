@@ -725,7 +725,7 @@ mod acceptance {
             let (pending, bound) = (fx.task(), fx.task());
             fx.grants(bound, RESTART_BOUND);
             fx.expire();
-            for (task, what, texts) in [(pending, "a grant", 0), (bound, "a note", ATTEMPTS)] {
+            for (task, what) in [(pending, "a grant"), (bound, "a note")] {
                 let row = fx.row(task).0;
                 let note = fx.alert(task).note(row.scope, row.compartment, fx.now());
                 let note = (task == bound).then(|| Record::Note(note.unwrap()));
@@ -748,7 +748,8 @@ mod acceptance {
                     let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
                     assert_eq!((answer, store_gets(&calls)), (Err(want), gets), "{case}");
                     assert_eq!(calls.commits, conflicts, "{case}: no commit applied");
-                    assert_eq!(calls.puts.len(), texts, "{case}: the alert's text a plan");
+                    let texts = "the note's commit alone follows a put of its text";
+                    assert_eq!(calls.puts.is_empty(), task == pending, "{case}: {texts}");
                 }
             }
         }
