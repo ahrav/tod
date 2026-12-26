@@ -60,13 +60,23 @@ reading of the clock.
 ## Limits
 
 1. A hold charged whole never passes the cap, and it can stand above what the provider billed.
-2. A first worker that settles behind the bound finds no matching hold and changes nothing. A turn keeps the hold its
-   reservation committed. Both its pre-send cleanup and its final settlement compare that hold with the spend row, including
-   on a version-conflict retry. A later reservation under the same id therefore survives a returning provider call.
-   Where its answer cost less than the quote, the scope has paid the quote once. A first worker that lost its task between
-   its end entry and its settle also finds no matching hold, at any age, and the row holds the entry's cost. In both cases
-   that worker's call reports the whole hold as its charge. With one worker a store no worker settles behind its own death,
-   so this limit binds the change that lets two workers serve one store.
+2. A returning call settles a hold only where the first hold of the spend row under the call's id equals the hold that the
+   call's own reservation committed. Its pre-send cleanup and its final settlement both make that comparison, and make it
+   again on a version-conflict retry. A model turn settles by the same comparison. A later reservation under the same id
+   therefore survives a returning provider call.
+   A first worker that settles behind the bound finds no matching hold and changes nothing. Where its answer cost less than
+   the quote, the scope has paid the quote once. A first worker that lost its task between its end entry and its settle
+   also finds no matching hold, at any age, and the row holds the entry's cost. In both cases that worker's call reports
+   the whole hold as its charge. With one worker a store no worker settles behind its own death, so this limit binds the
+   change that lets two workers serve one store.
+   The kernel writes no row in which another hold under the same id stands ahead of the call's own: the holds of a row
+   come from `Spend::admit`, which refuses an id that the row holds, and `Spend::settle`, which removes one hold. Such a
+   row takes a write past the kernel. In that order the call's own hold is skipped and stands until a run's start judges
+   it, and a start settles it only once the other hold has left the row (limit 9). No case holds that order for a returning
+   call; `a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id` holds the order with its own hold first.
+   The decision panel bound when the missing leg is owed: ahead of the ready mark of the first change that touches
+   `settle_applied` or `Spend::settle`, or that adds a production put of a spend row whose holds came from neither
+   `Spend::admit` nor `Spend::settle`.
 3. A death between the `request` commit and the send reads as end unknown, so a call that was never sent is charged whole
    at the bound.
 4. Two paths leave a linked hold at a position that the run's next call takes: a call refused ahead of its `request` commit
@@ -85,8 +95,10 @@ reading of the clock.
    that the pass reads at the call's position names another task or run or holds another kind. No verb removes a task's row,
    so only a damaged or edited store holds either. The pass settles no hold of this limit, at any charge, and each counts
    against the cap until its rows are repaired.
-9. A hold whose correlation id a second hold of the row shares stands. `Spend::admit` keeps the ids of a row distinct, so
-   only a damaged or edited store holds such a row.
+9. A run's start settles no hold whose correlation id a second hold of the row shares, and a returning call settles a hold
+   there only where the first hold under the id equals the one that its own reservation committed (limit 2). `Spend::admit`
+   keeps the ids of a row distinct and `Spend::settle` adds no hold, so no path of the kernel writes such a row: only a
+   damaged or edited store holds one.
 
 ## The sentences this file replaces
 
@@ -150,11 +162,11 @@ beside no such hold. The largest credits that the file reports for one phase, 75
 
 Ten cases of `acceptance::p5` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` drive the pass through workers: one
 for each class, one for rule 2 with each class, one for the fence and the row's version, one for a failed pass, one for a
-failure at each of seven reads of the pass, one for the cap of limit 4, one for limit 8 and one for the first half of
-limit 2. The seven reads are the spend row, the clock, the old checkpoint, that checkpoint's task, the `request` entry, the
-`output` entry and the settle's read of the row. No case fails the read of the lease's task, of a `fault` entry or of a
-`late-output` entry. A kill is the store's refusal at a commit boundary, and the clock is the fixture's. No case checks
-a hold of the starting run, since that run has made no call when the pass runs.
+failure at each of seven reads of the pass, one for the cap of limit 4, one for limit 8 and one for the first worker of
+limit 2 that settles behind the bound. The seven reads are the spend row, the clock, the old checkpoint, that
+checkpoint's task, the `request` entry, the `output` entry and the settle's read of the row. No case fails the read of
+the lease's task, of a `fault` entry or of a `late-output` entry. A kill is the store's refusal at a commit boundary, and
+the clock is the fixture's. No case checks a hold of the starting run, since that run has made no call when the pass runs.
 
 The module `dead_holds` of the same file holds six more cases, from the ticket's probe:
 `a_hold_s_age_runs_from_its_reservation_on_a_row_made_earlier` ages a hold from its own `reserved_at`,
@@ -175,6 +187,13 @@ asserts that the valid one alone is settled in the same pass, and is red on the 
 `a_hold_whose_owner_task_has_no_row_stands_alone` answers the reads of the owner task as absent, and
 `a_hold_whose_call_s_entry_names_another_task_run_or_kind_stands_alone` writes the damaged entry past the kernel, at each of
 the ids of the `request`, `output`, `fault` and `late-output` entries in turn.
+
+The second review's two cases stand in the same module. `a_late_provider_settlement_preserves_a_reused_correlation` holds
+limit 2 where a successor's start cleared the call's hold and a peer reserved again under its id: the peer's hold stands
+behind the call's pre-send cleanup in one leg, and behind its final settlement, on a version-conflict retry, in the other.
+`a_lost_reservation_reply_leaves_a_hold_at_the_next_calls_position` walks the second path of limit 4. The commit of a hold
+applies and its reply is lost, the run's next call takes the same position and is answered at a cost above that hold, and
+the next start charges the hold its own amount.
 
 The modules `dead_holds` and `dead_holds_plants` stand outside every judged prefix, by the ruling of the campaign's lead on
 26 December 2026. The per-seed command of issue 239, whose filter is `acceptance::p5::`, selects none of their cases. This
