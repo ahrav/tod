@@ -1961,7 +1961,7 @@ fn peer_arrival(
     }
 }
 
-mod dead_holds {
+mod dead_holds_plants {
     use super::*;
     use tod_core::verbs::ProviderPolicy;
 

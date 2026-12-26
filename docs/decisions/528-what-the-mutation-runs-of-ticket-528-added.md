@@ -7,7 +7,7 @@ its own package. Of 32 mutants, 21 are caught, none is missed, none times out an
 the cases this stage added. The run figures stand in the pull request's text. This entry records those cases, the three
 planted builds read as equal to the code, and what the tool generates no mutant for.
 
-**The cases the stage added.** Both stand in the module `dead_holds` of
+**The cases the stage added.** Both stand in the module `dead_holds_plants` of
 `crates/tod-kernel/tests/acceptance_p5_takeover.rs`, over one run that leaves two dead holds. Each fails under one
 planted build that passed every case of `tod-kernel` before it.
 
