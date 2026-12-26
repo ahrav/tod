@@ -203,6 +203,7 @@ mod body_form {
         serializer.serialize_bytes(body)
     }
 
+    /// The deserializer must lend the body bytes.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
@@ -221,8 +222,11 @@ mod record_form {
     use crate::ports::record_store::Record;
     use crate::records;
 
-    #[derive(Serialize, Deserialize)]
-    struct Stored(u8, #[serde(with = "body_form")] Vec<u8>);
+    #[derive(Serialize)]
+    struct Stored(
+        u8,
+        #[serde(serialize_with = "body_form::serialize")] Vec<u8>,
+    );
 
     pub(super) fn serialize<S: Serializer>(
         record: &Record,
@@ -235,9 +239,9 @@ mod record_form {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Record, D::Error> {
-        let Stored(code, body) = Stored::deserialize(deserializer)?;
+        let (code, body) = <(u8, &[u8])>::deserialize(deserializer)?;
         let kind = kind_of(code).ok_or_else(|| D::Error::custom("no record kind has this code"))?;
-        records::decode(kind, &body).map_err(D::Error::custom)
+        records::decode(kind, body).map_err(D::Error::custom)
     }
 }
 
@@ -722,6 +726,67 @@ mod tests {
             let writes = writes.expect("the reply encodes");
             let whole = writes.contains(&len);
             assert!(whole, "{len} bytes in {} writes", writes.len());
+        }
+    }
+
+    struct Reads<'de> {
+        rest: &'de [u8],
+        taken: Vec<usize>,
+    }
+
+    impl<'de> postcard::de_flavors::Flavor<'de> for Reads<'de> {
+        type Remainder = Vec<usize>;
+        type Source = &'de [u8];
+
+        fn pop(&mut self) -> postcard::Result<u8> {
+            self.try_take_n(1).map(|bytes| bytes[0])
+        }
+
+        fn try_take_n(&mut self, count: usize) -> postcard::Result<&'de [u8]> {
+            let end = postcard::Error::DeserializeUnexpectedEnd;
+            let (bytes, rest) = self.rest.split_at_checked(count).ok_or(end)?;
+            self.rest = rest;
+            self.taken.push(count);
+            Ok(bytes)
+        }
+
+        fn finalize(self) -> postcard::Result<Vec<usize>> {
+            Ok(self.taken)
+        }
+    }
+
+    fn reads<'de, T: serde::Deserialize<'de>>(frame: &'de [u8]) -> Vec<usize> {
+        let reads = Reads {
+            rest: frame,
+            taken: vec![],
+        };
+        let mut decoder = postcard::Deserializer::from_flavor(reads);
+        T::deserialize(&mut decoder).expect("the frame decodes");
+        decoder.finalize().expect("the reads are counted")
+    }
+
+    #[test]
+    fn a_body_leaves_the_decoder_as_one_read() {
+        let len = 70_000;
+        for request in [RunRequest::ModelCall, RunRequest::ProviderCall] {
+            let request = request(vec![7; len]);
+            let frame = postcard::to_allocvec(&request).expect("the request encodes");
+            assert!(reads::<RunRequest>(&frame).contains(&len), "{:?}", frame[0]);
+        }
+        let record = Record::Task(task());
+        let stored = encode(&record).expect("the record encodes").len();
+        let log = RunReply::JobLog {
+            bytes: vec![7; len],
+            next: 300,
+        };
+        let replies = [
+            (RunReply::Model(vec![7; len]), len),
+            (log, len),
+            (RunReply::Record(record), stored),
+        ];
+        for (reply, len) in replies {
+            let frame = postcard::to_allocvec(&reply).expect("the reply encodes");
+            assert!(reads::<RunReply>(&frame).contains(&len), "{:?}", frame[0]);
         }
     }
 

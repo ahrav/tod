@@ -23,21 +23,54 @@ const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 /// outcome.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
-pub(crate) struct Kept {
+/// `KeptRun` carries state between provider calls for one run in host memory.
+pub(crate) struct KeptRun {
+    run: RunId,
+    retains: bool,
     next_request: u64,
     body: Vec<u8>,
     stored_parts: Vec<ContentHash>,
     hashed_parts: Option<(usize, ContentHasher)>,
 }
 
-impl Kept {
-    pub(crate) const fn new() -> Self {
+impl KeptRun {
+    pub(crate) const fn of(run: RunId) -> Self {
         Self {
+            run,
+            retains: true,
             next_request: 0,
             body: Vec::new(),
             stored_parts: Vec::new(),
             hashed_parts: None,
         }
+    }
+
+    fn for_one_call(run: RunId) -> Self {
+        Self {
+            retains: false,
+            ..Self::of(run)
+        }
+    }
+
+    pub(crate) const fn run(&self) -> RunId {
+        self.run
+    }
+
+    fn keep(
+        &mut self,
+        body: &[u8],
+        shared: usize,
+        stored_parts: Vec<ContentHash>,
+        hashed_parts: Option<(usize, ContentHasher)>,
+    ) {
+        if !self.retains {
+            return;
+        }
+        (self.stored_parts, self.hashed_parts) = (stored_parts, hashed_parts);
+        self.body.truncate(shared * PART_LEN);
+        self.body.extend_from_slice(&body[self.body.len()..]);
+        debug_assert!(self.body == body, "the kept bytes are the body's");
+        debug_assert_eq!(self.stored_parts.len(), body.len().div_ceil(PART_LEN));
     }
 }
 
@@ -64,36 +97,34 @@ impl Kernel {
         body: &[u8],
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
-        let (outcome, _) =
-            self.charged_provider_call(lease, run, policy, body, Some(limit), &mut Kept::new());
+        let kept = &mut KeptRun::for_one_call(run);
+        let (outcome, _) = self.charged_provider_call(lease, policy, body, Some(limit), kept);
         outcome.map(|(outcome, _)| outcome)
     }
 
-    /// `kept` belongs to `run` alone: the first call of a run passes `Kept::new()`.
     pub(crate) fn charged_provider_call(
         &self,
         lease: &Lease,
-        run: RunId,
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-        kept: &mut Kept,
+        kept: &mut KeptRun,
     ) -> (Result<Classed, KernelError>, Cost) {
         let mut charged = NOTHING;
-        let told = (&mut charged, kept);
-        let outcome = self.provider_turn(lease, run, policy, body, limit, told);
+        let outcome = self.provider_turn(lease, policy, body, limit, &mut charged, kept);
         (outcome, charged)
     }
 
     fn provider_turn(
         &self,
         lease: &Lease,
-        run: RunId,
         policy: &ProviderPolicy,
         body: &[u8],
         limit: Option<Cost>,
-        (charged, kept): (&mut Cost, &mut Kept),
+        charged: &mut Cost,
+        kept: &mut KeptRun,
     ) -> Result<Classed, KernelError> {
+        let run = kept.run;
         let (task, mut admission, store, _) = self.begun(lease, run)?;
         let position = self.request_position(&task, run, kept.next_request)?;
         kept.next_request = position;
@@ -168,7 +199,7 @@ impl Turn<'_> {
         &self,
         admission: &mut Transaction,
         body: &[u8],
-        kept: &mut Kept,
+        kept: &mut KeptRun,
     ) -> Result<(), KernelError> {
         let (kernel, home) = (self.kernel, self.task.compartment);
         manifest_fits(body.len()).map_err(malformed)?;
@@ -188,9 +219,10 @@ impl Turn<'_> {
         parts[count..last]
             .iter()
             .for_each(|part| hasher.update(part));
-        let hashed = (last, hasher.clone());
+        let hashed = kept.retains.then(|| (last, hasher.clone()));
         parts[last..].iter().for_each(|part| hasher.update(part));
         let hash = hasher.finish();
+        debug_assert_eq!(hash, ContentHash::of(body), "the resumed hash of the body");
         let refs = hashes.iter().copied().map(EvidenceRef::Blob).collect();
         let manifest =
             Manifest::new(refs, Vec::new(), body.len() as u64, hash).map_err(malformed)?;
@@ -215,9 +247,7 @@ impl Turn<'_> {
             read(index, bound)
         };
         check_parts(&manifest, mended).map_err(kind_only)?;
-        (kept.stored_parts, kept.hashed_parts) = (hashes, Some(hashed));
-        kept.body.clear();
-        kept.body.extend_from_slice(body);
+        kept.keep(body, shared, hashes, hashed);
         let expected = ContentHash::of(&listing);
         if stored.last() != Some(&expected) {
             return Err(KernelError::Contended);
@@ -255,10 +285,45 @@ fn bounded(answer: ModelAnswer) -> Result<ModelAnswer, ModelError> {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::records::{ContentHash, EvidenceRef};
+    use tod_core::records::{ContentHash, EvidenceRef, RunId, Timestamp};
     use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
 
-    use super::{MOST_BODY_PARTS, manifest_fits};
+    use super::{KeptRun, MOST_BODY_PARTS, PART_LEN, manifest_fits};
+
+    fn run() -> RunId {
+        RunId::mint(Timestamp::from_millis(1), 1).expect("a time inside the id range")
+    }
+
+    #[test]
+    fn keep_holds_the_whole_body_behind_any_count_of_shared_parts() {
+        let whole: Vec<u8> = (0..=250).cycle().take(3 * PART_LEN + 7).collect();
+        let mut changed = whole.clone();
+        changed[2 * PART_LEN] ^= 1;
+        let bodies = [
+            (&whole[..], 0),
+            (&whole[..], 4),
+            (&changed[..], 2),
+            (&whole[..2 * PART_LEN], 2),
+            (&[], 0),
+            (&whole[..9], 0),
+        ];
+        let mut kept = KeptRun::of(run());
+        for (body, shared) in bodies {
+            let parts: Vec<_> = body.chunks(PART_LEN).map(ContentHash::of).collect();
+            kept.keep(body, shared, parts.clone(), None);
+            assert_eq!(kept.body, body, "{shared} shared parts");
+            assert_eq!(kept.stored_parts, parts, "{shared} shared parts");
+        }
+    }
+
+    #[test]
+    fn keep_holds_no_byte_of_a_body_for_one_call() {
+        let mut kept = KeptRun::for_one_call(run());
+        let body = [7; PART_LEN];
+        kept.keep(&body, 0, vec![ContentHash::of(&body)], None);
+        assert_eq!((kept.run(), kept.body.capacity()), (run(), 0));
+        assert!(kept.stored_parts.is_empty() && kept.hashed_parts.is_none());
+    }
 
     #[test]
     fn the_most_body_parts_fill_the_manifest_bound_at_every_length() {
