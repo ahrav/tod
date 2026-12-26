@@ -29,7 +29,9 @@ holds, counted with `cargo tree -e normal,build` and checked with `cargo deny ch
 | `serde_json` 1.0 with `alloc` | reads the gateway's event and the parameter reader's answer, writes the answer's form | 4 | MIT OR Apache-2.0 | the line of five manifests |
 | dev: `rcgen` 0.14 with `crypto`, `pem`, `ring` | makes the certificates of the cases | none in the built program | MIT OR Apache-2.0 | the listener's dev-dependency |
 
-The lock file gains the crate's own entry and no other package.
+The lock file gains the crate's own entry and no other package. The listener's case
+`each_manifest_names_ring_alone_and_the_built_listener_installs_it` counts the manifests that name `rustls`: it read two
+and now reads three.
 
 **The decoder of an encoded body stands in the crate.** The gateway marks a body that it encoded, and the function
 decodes it with one function, `decoded`: the standard alphabet of RFC 4648 with padding, whole or refused. It was

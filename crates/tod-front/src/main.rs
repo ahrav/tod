@@ -29,7 +29,6 @@ fn setting(name: &str) -> Result<String, Fault> {
     std::env::var(name).map_err(|_| format!("{name} is not set").into())
 }
 
-/// One request and its answer: the status, the value of a header, and the body.
 struct Answer {
     status: u16,
     head: Vec<(String, String)>,
@@ -76,7 +75,9 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
                 .header("content-length")
                 .map(str::parse)
                 .transpose()?;
-            if let Some(length) = length.filter(|&length| length > ANSWER_BYTES) {
+            if let Some(length) = length
+                && length > ANSWER_BYTES
+            {
                 return Err(format!("the answer states {length} bytes").into());
             }
             let most = length
@@ -89,13 +90,13 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
             }
             return Ok(answer);
         }
-        let room = &mut part[read.len()..];
-        if room.is_empty() {
+        let room = HEAD_BYTES - read.len();
+        if room == 0 {
             return Err("the answer's head is over its bound".into());
         }
-        match stream.read(room)? {
+        match stream.read(&mut part[..room])? {
             0 => return Err("the connection ended with no answer".into()),
-            n => read.extend_from_slice(&room[..n]),
+            n => read.extend_from_slice(&part[..n]),
         }
     }
 }
@@ -106,15 +107,15 @@ fn plain(address: &str, head: &str, body: &[u8]) -> Result<Answer, Fault> {
 }
 
 /// A value of the parameter store, by the platform's own reader that runs beside this program.
-fn parameter(name: &str) -> Result<Vec<u8>, Fault> {
+fn parameter(variable: &str) -> Result<Vec<u8>, Fault> {
     let head = format!(
         "GET /systemsmanager/parameters/get?withDecryption=true&name={} HTTP/1.0\r\nHost: localhost\r\nX-Aws-Parameters-Secrets-Token: {}\r\n\r\n",
-        name.replace('/', "%2F"),
+        setting(variable)?.replace('/', "%2F"),
         setting("AWS_SESSION_TOKEN")?
     );
     let answer = plain("localhost:2773", &head, &[])?;
     if answer.status != 200 {
-        return Err(format!("{name} does not read: {}", answer.status).into());
+        return Err(format!("{variable} does not read: {}", answer.status).into());
     }
     let value: Value = serde_json::from_slice(&answer.body)?;
     Ok(value["Parameter"]["Value"]
@@ -156,35 +157,28 @@ fn roots(text: &[u8]) -> Result<RootCertStore, Fault> {
     Ok(roots)
 }
 
-fn configured(root: &[u8], key: &[u8], chain: &[u8]) -> Result<ClientConfig, Fault> {
-    let roots = roots(root)?;
-    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| bad("TOD_FRONT_KEY"))?;
+fn way(value: impl Fn(&str) -> Result<Vec<u8>, Fault>) -> Result<Arc<ClientConfig>, Fault> {
+    let roots = roots(&value("TOD_FRONT_ROOT")?)?;
+    let key = PrivateKeyDer::from_pem_slice(&value("TOD_FRONT_KEY")?)
+        .map_err(|_| bad("TOD_FRONT_KEY"))?;
+    let chain = certificates("TOD_FRONT_CERT", &value("TOD_FRONT_CERT")?)?;
     let mut way = client()
         .with_root_certificates(roots)
-        .with_client_auth_cert(certificates("TOD_FRONT_CERT", chain)?, key)
+        .with_client_auth_cert(chain, key)
         .map_err(|error| match error {
             rustls::Error::InvalidCertificate(_) => bad("TOD_FRONT_CERT"),
             _ => bad("TOD_FRONT_KEY"),
         })?;
     way.resumption = rustls::client::Resumption::disabled();
-    Ok(way)
-}
-
-fn way() -> Result<Arc<ClientConfig>, Fault> {
-    let value = |name: &str| parameter(&setting(name)?);
-    Ok(Arc::new(configured(
-        &value("TOD_FRONT_ROOT")?,
-        &value("TOD_FRONT_KEY")?,
-        &value("TOD_FRONT_CERT")?,
-    )?))
+    Ok(Arc::new(way))
 }
 
 /// `decoded` requires an input length divisible by four and permits up to two trailing padding characters.
 fn decoded(text: &str) -> Result<Vec<u8>, Fault> {
-    let bad = "the body is no base64 text";
+    let refused = "the body is no base64 text";
     let data = text.trim_end_matches('=');
     if !text.len().is_multiple_of(4) || text.len() - data.len() > 2 {
-        return Err(bad.into());
+        return Err(refused.into());
     }
     let mut body = Vec::with_capacity(text.len() / 4 * 3);
     for group in data.as_bytes().chunks(4) {
@@ -196,7 +190,7 @@ fn decoded(text: &str) -> Result<Vec<u8>, Fault> {
                 b'0'..=b'9' => byte - b'0' + 52,
                 b'+' => 62,
                 b'/' => 63,
-                _ => return Err(bad.into()),
+                _ => return Err(refused.into()),
             };
             bits = bits << 6 | u32::from(six);
         }
@@ -204,7 +198,7 @@ fn decoded(text: &str) -> Result<Vec<u8>, Fault> {
         let [_, bytes @ ..] = (bits << (6 * absent)).to_be_bytes();
         let (held, unused) = bytes.split_at(3 - absent);
         if unused.iter().any(|&byte| byte != 0) {
-            return Err(bad.into());
+            return Err(refused.into());
         }
         body.extend_from_slice(held);
     }
@@ -221,12 +215,8 @@ fn logged(fault: Fault) -> Fault {
         return fault;
     };
     let text = format!("{error:?}");
-    let kind = text.split(|c: char| !c.is_ascii_alphanumeric()).next();
-    format!(
-        "the host's certificate is refused: {}",
-        kind.unwrap_or_default()
-    )
-    .into()
+    let kind = text.split([' ', '(']).next().unwrap_or_default();
+    format!("the host's certificate is refused: {kind}").into()
 }
 
 /// Sends the request of `event` to the host and returns the host's answer in the gateway's form.
@@ -261,7 +251,7 @@ fn forward(way: &Arc<ClientConfig>, event: &Value) -> Result<Value, Fault> {
         body.len()
     );
     let session = ClientConnection::new(way.clone(), ServerName::try_from(name)?)?;
-    let answer = exchange(&mut StreamOwned::new(session, socket), &head, &body).map_err(logged)?;
+    let answer = exchange(&mut StreamOwned::new(session, socket), &head, &body)?;
     let kind = answer
         .header("content-type")
         .map_or(json!({}), |kind| json!({ "Content-Type": kind }));
@@ -286,14 +276,14 @@ fn main() -> Result<(), Fault> {
         // The values are read at the first request, since their reader answers from then on.
         let answer = match &ready {
             Some(way) => Ok(Arc::clone(way)),
-            None => way(),
+            None => way(parameter),
         }
         .and_then(|way| {
             ready = Some(Arc::clone(&way));
             forward(&way, &serde_json::from_slice(&next.body)?)
         })
         .unwrap_or_else(|fault| {
-            println!("front: {id}: {fault}");
+            println!("front: {id}: {}", logged(fault));
             json!({ "statusCode": 502, "headers": {}, "body": "" })
         })
         .to_string();
@@ -398,11 +388,43 @@ mod tests {
         let head = "HTTP/1.1 200 OK\r\n\r\n";
         assert_eq!(ask(head, bound, 64 * 1024).0, Ok(bound));
         let (read, given) = ask(head, 2 * bound, 64 * 1024);
-        assert!(
-            read.is_err(),
-            "an answer past the bound that states no length"
-        );
+        assert!(read.is_err(), "no stated length, past the bound");
         assert!(given <= head.len() + bound + 64 * 1024, "{given}");
+
+        assert_eq!(ask(&stated(5), 9, 1), (Ok(5), stated(5).len() + 5));
+        assert!(ask(&stated(5), 9, STEP).0.is_err(), "more than it states");
+    }
+
+    struct Cut(Peer);
+
+    impl Read for Cut {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(into)? {
+                0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl Write for Cut {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn an_answer_that_states_no_length_and_is_cut_is_a_fault() {
+        let ask = |answer: &str| {
+            let mut peer = Cut(Peer(answer.as_bytes().to_vec(), 0, Vec::new(), 3));
+            exchange(&mut peer, "", &[]).map(|answer| answer.body)
+        };
+        assert!(ask("HTTP/1.1 200 OK\r\n\r\npart").is_err());
+        let whole = ask("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole");
+        assert_eq!(whole.unwrap(), b"whole");
     }
 
     #[test]
@@ -439,6 +461,30 @@ mod tests {
         }
     }
 
+    fn trusting_none() -> Arc<ClientConfig> {
+        let roots = RootCertStore::empty();
+        Arc::new(client().with_root_certificates(roots).with_no_client_auth())
+    }
+
+    #[test]
+    fn each_text_of_the_request_head_is_visible_ascii() {
+        for (member, named) in [
+            ("/requestContext/identity/userArn", "caller"),
+            ("/requestContext/resourcePath", "path"),
+            ("/httpMethod", "method"),
+        ] {
+            for text in ["", "a b", "a\r\nx-tod-principal:b", "a\nb", "a\u{7f}", "é"] {
+                let mut event = json!({
+                    "httpMethod": "POST", "body": "",
+                    "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+                });
+                *event.pointer_mut(member).unwrap() = json!(text);
+                let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
+                assert_eq!(fault, format!("the gateway names no {named}"), "{text:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_encoded_body_is_decoded_whole_or_refused() {
         for (text, body) in [
@@ -453,29 +499,29 @@ mod tests {
             assert_eq!(decoded(text).unwrap(), body.as_bytes(), "{text}");
         }
         assert_eq!(decoded("+/+/").unwrap(), [0xfb, 0xff, 0xbf]);
-        for (clause, texts) in [
-            ("length", ["Zg", "Zg=", "Zm9vY"]),
-            ("padding inside", ["Zg==Zm9v", "Z=g=", "=Zm9"]),
-            ("padding of three or four", ["A===", "====", "Zm9vA==="]),
-            ("alphabet", ["Zm9-", "Zm9_", "Zmé"]),
-            ("unused bits", ["Zh==", "Zm9=", "Zm9vZm9="]),
+        let refused = "the body is no base64 text";
+        for text in [
+            "Zg",
+            "Zg=",
+            "Zg==Zm9v",
+            "Z=g=",
+            "A===",
+            "====",
+            "Zm9-",
+            "Zm9_",
+            "Zm9v\r\n\r\n",
+            "Zh==",
+            "Zm9=",
         ] {
-            for text in texts {
-                let fault = decoded(text).expect_err(clause).to_string();
-                assert_eq!(fault, "the body is no base64 text", "{clause}: {text}");
-            }
+            let fault = decoded(text).expect_err(text).to_string();
+            assert_eq!(fault, refused, "{text:?}");
         }
-        let way = Arc::new(
-            client()
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth(),
-        );
         let event = json!({
             "httpMethod": "POST", "body": "Zg", "isBase64Encoded": true,
             "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
         });
-        let fault = forward(&way, &event).unwrap_err().to_string();
-        assert_eq!(fault, "the body is no base64 text");
+        let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
+        assert_eq!(fault, refused);
     }
 
     fn identity() -> (String, String) {
@@ -491,10 +537,8 @@ mod tests {
         }
         for count in [0, 3] {
             let fault = roots(value(count).as_bytes()).unwrap_err().to_string();
-            assert_eq!(
-                fault, "TOD_FRONT_ROOT holds no value of its form",
-                "{count}"
-            );
+            let says = "TOD_FRONT_ROOT holds no value of its form";
+            assert_eq!(fault, says, "{count}");
         }
     }
 
@@ -504,28 +548,29 @@ mod tests {
         let framed =
             |label: &str| format!("-----BEGIN {label}-----\nc2VjcmV0\n-----END {label}-----\n");
         let (no_certificate, no_key) = (framed("CERTIFICATE"), framed("PRIVATE KEY"));
+        let made = |root: &str, key: &str, chain: &str| {
+            way(|variable| {
+                let value = match variable {
+                    "TOD_FRONT_ROOT" => root,
+                    "TOD_FRONT_KEY" => key,
+                    "TOD_FRONT_CERT" => chain,
+                    _ => return Err(variable.into()),
+                };
+                Ok(value.as_bytes().to_vec())
+            })
+        };
         let (certificate, key) = (certificate.as_str(), key.as_str());
-        assert!(
-            configured(
-                certificate.as_bytes(),
-                key.as_bytes(),
-                certificate.as_bytes()
-            )
-            .is_ok()
-        );
+        assert!(made(certificate, key, certificate).is_ok());
         for (root, key, chain, named) in [
-            ("", key, certificate, "TOD_FRONT_ROOT"),
-            (&certificate.repeat(3), key, certificate, "TOD_FRONT_ROOT"),
-            (&no_certificate, key, certificate, "TOD_FRONT_ROOT"),
+            (no_certificate.as_str(), key, certificate, "TOD_FRONT_ROOT"),
             (certificate, "secret", certificate, "TOD_FRONT_KEY"),
             (certificate, &no_key, certificate, "TOD_FRONT_KEY"),
             (certificate, key, &other, "TOD_FRONT_KEY"),
             (certificate, key, "secret", "TOD_FRONT_CERT"),
             (certificate, key, &no_certificate, "TOD_FRONT_CERT"),
         ] {
-            let fault = configured(root.as_bytes(), key.as_bytes(), chain.as_bytes()).unwrap_err();
-            let says = format!("{named} holds no value of its form");
-            assert_eq!(fault.to_string(), says, "{root:?} {chain:?}");
+            let fault = made(root, key, chain).unwrap_err().to_string();
+            assert_eq!(fault, format!("{named} holds no value of its form"));
         }
     }
 

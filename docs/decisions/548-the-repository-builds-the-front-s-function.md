@@ -10,7 +10,8 @@ stands.
 
 The reason. The gateway hands each admitted request to a function, so the function stands on the path of every
 caller, and it writes the line by which the host knows the caller. Its source stood outside the repository, where no
-case and no review of the repository read it. The crate starts from that measured source and keeps its behavior,
+case and no review of the repository read it. The crate starts from that measured source and keeps its behavior but for
+the bounds of `548-the-bounds-of-the-front-s-function.md`, its own decoder of an encoded body and the fault texts below,
 and the workspace's checks now read it at every head.
 
 The form has one limit: a party that may call the function directly, or change it, can name any caller to the host.
@@ -26,20 +27,29 @@ so a caller's own `x-tod-principal` reaches no host.
 `TOD_FRONT_ROOT` names. The host's certificate has to verify under them for the name in `TOD_FRONT_HOST_NAME`.
 Session resumption is off, so each connection runs each of these checks. The values come from the platform's
 parameter reader on loopback, which takes the function's own session token in a header. The token goes to that reader
-alone.
+alone. The function reads the three values until they make a client and then keeps that client, so a replaced root,
+certificate or key takes effect only where a new copy of the function starts. To end the trust in a root, the
+deployment also ends each running copy.
 
-**What a fault says.** A fault gives the caller status 502 with no body and the log one line. No fault's text holds a
-byte of a key, a certificate, the session token or a body, and two texts differ from the measured source for that
-rule and for the operator who reads the log:
+**What a fault says.** A fault behind the read of an event's id gives the caller status 502 with no body and the log
+one line, `front: <id>: <fault>`. A fault of the runtime interface itself ends the process, with the fault on standard
+error. No fault's text holds a byte of a key, a certificate, the session token or a body. Four texts follow from that
+rule, or from the operator who reads them:
 
-- The TLS library's text for a host whose certificate holds another name lists the names of the presented
-  certificate. The function logs the kind of the refusal alone, such as `NotValidForNameContext` or `UnknownIssuer`.
-- A value of `TOD_FRONT_CERT` that is framed as PEM and holds no certificate reads `TOD_FRONT_CERT holds no value of
-  its form`. The measured source named `TOD_FRONT_KEY` there. A key that belongs to another certificate still reads
-  as the fault of `TOD_FRONT_KEY`.
+- A host's certificate that the TLS library refuses is logged by the kind of the refusal alone, such as
+  `NotValidForNameContext` or `UnknownIssuer`. The library's own text for a wrong name lists the names of the
+  presented certificate.
+- An encoded body that does not decode reads `the body is no base64 text`, with no byte of the body and no place in
+  it.
+- A value that the parameter reader answers with a status other than 200 is named by its variable, as in
+  `TOD_FRONT_KEY does not read: 400`. The variable's own text stays out, since a deployment that sets the key itself
+  there, in the place of its name, would else find the key in the log.
+- A value of `TOD_FRONT_CERT` whose first `CERTIFICATE` section holds no certificate is named by that variable. A key
+  that belongs to another certificate reads as the fault of `TOD_FRONT_KEY`.
 
-**The provider.** This entry also amends the first sentence of `217-ring-is-the-tls-provider-and-nothing-else.md`:
-`ring` is from now on the provider of the listener's TLS and of the front's client, and holds no third role. The
-function takes the process-default provider through `ClientConfig::builder()`, as the listener does through
-`ServerConfig::builder()`, under a recorded expectation of the same deprecation warning at that one call. A build that
-enables a second provider feature of `rustls` panics there, and the crate's cases that build a client turn red.
+**The provider.** This entry also amends two entries on the TLS provider. The first sentence of
+`217-ring-is-the-tls-provider-and-nothing-else.md` gives `ring` the listener's TLS and no other role: `ring` is from
+now on the provider of the listener's TLS and of the front's client, and holds no third role. The sentence of
+`218-the-listener-s-seam-gains-the-trust-anchor-and-the-principal.md`, "a change of provider names it at both calls",
+now reads three calls: the third is `ClientConfig::builder()` of `tod-front`, under a recorded expectation of the same
+deprecation warning.
