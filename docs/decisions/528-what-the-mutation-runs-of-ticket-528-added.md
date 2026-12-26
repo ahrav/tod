@@ -17,13 +17,16 @@ planted build that passed every case of `tod-kernel` before it.
   takes a failed commit of a settle as no settle and goes on to the next hold. Row H6 refuses the last hold's commit,
   and the case of the failed reads fails a read.
 
-A third case stands in the module `dead_holds` of the same file:
+A third case and a fourth stand in the module `dead_holds` of the same file:
 
 - `a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id`: a row written past the kernel holds a
   second hold under the id of a returning call's own hold, behind it. One leg writes it ahead of the settlement's read
   and one between that read and its commit. `settle_applied` settles the hold of `Settlement::Reserved`, and the second
   hold stays reserved. The planted build refuses a `Settlement::Reserved` hold whose id a second hold shares, as
   `settle_applied` refuses a `Settlement::Dead` hold.
+- `a_pass_behind_a_later_claim_reads_no_spend_row`: a peer claims the task behind the commit of the starting run's
+  checkpoint entry. `clear_dead_holds` calls `running` first, `running` refuses the lease, and the pass reads no spend
+  row. The planted build fetches the task with no lease check and reads the spend row twice.
 
 Both modules stand outside every judged prefix.
 `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md` gives the ruling and the command that runs its cases at a seed.

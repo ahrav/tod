@@ -2399,6 +2399,41 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_pass_behind_a_later_claim_reads_no_spend_row() {
+        let name = "a_pass_behind_a_later_claim_reads_no_spend_row";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + draws.between(0, 1 << 20));
+        let task = world.task("dead");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 2);
+        let standing = spent(&world);
+        assert_eq!(standing.1.len(), 1);
+
+        past_the_lease(&world, task);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let mut claim = Some(later_claim(&world, task));
+        let checkpoint = TraceLabel::Checkpoint.kind();
+        second.store.record_commits(move |tx| {
+            let mut puts = tx.puts().iter().map(|put| put.record());
+            if puts.any(|put| matches!(put, Record::TraceEntry(entry) if entry.kind == checkpoint))
+            {
+                claim.take().expect("one run begins")();
+            }
+        });
+        let row = Key::Spend(world.rig.scope);
+        let read = second.store.reads(&row);
+        assert_eq!(second.did(), PassKind::Started);
+        let token = world.rig.task(task).0.fencing_token.get();
+        assert_eq!(token, 3, "the later claim behind the run's checkpoint");
+        assert_eq!(second.store.reads(&row), read, "the pass's reads");
+        assert_eq!(spent(&world), standing, "the hold stands");
+    }
+
+    #[test]
     fn a_dead_hold_that_stands_refuses_another_run_of_its_scope() {
         let name = "a_dead_hold_that_stands_refuses_another_run_of_its_scope";
         let mut draws = Stream::new(tod_seed(), name);
