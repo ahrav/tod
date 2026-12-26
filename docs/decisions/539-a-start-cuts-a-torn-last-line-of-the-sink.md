@@ -31,8 +31,9 @@ empty sink.
 ## The limits
 
 - **A tail torn in a running process,** by a write that a full volume cut, waits for the next start. Until then every
-  `deliver` whose key stands on no complete line answers `Unavailable`. The operation of that write is stored `Unknown`, which the ledger never sends
-  again. Where the commit of that outcome fails too, the row stays `Dispatched` and is sent again behind the next start.
+  `deliver` whose key stands on no complete line answers `Unavailable`. The operation of that write is stored `Unknown`,
+  which the ledger never sends again. Where the commit of that outcome fails too, the row stays `Dispatched` and is sent
+  again behind the next start.
 - **The repair judges the last byte alone.** A power cut can leave a damaged line that ends in a line end, and the repair
   keeps it. The service claims nothing for a power cut (`216-the-limits-of-the-service-and-its-loop.md`).
 - **An earlier build on a torn root** starts, lists the complete lines and refuses each new line, as before this change.
@@ -85,6 +86,8 @@ Each quoted text keeps its bytes where it stands.
   `setup::judge`" of `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, and "a start, `tod load
   concurrent` and `tod drill`: `setup::judge` reads each compartment file" of
   `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`. The checks they describe are the same.
+- `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md` ends the order of a start with "and the adapters'
+  opens". The repair stands among them, behind the spool's open and ahead of the sink's.
 - Four texts describe the sink's open in the set-up: `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`
   ("the sink with the file destination's `open` as it stands"),
   `222-the-file-destination-s-hooked-form-what-it-records-and-where.md` ("`serve::setup::set_up` opens the sink with
