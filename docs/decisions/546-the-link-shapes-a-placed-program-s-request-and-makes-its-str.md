@@ -34,12 +34,14 @@ sign and no leading zero. It stands directly behind the working place, ahead of 
 `tod link <session directory> <working place> =output-limit=2000 [<name>=<value>]... -- <program> [<word>]...`
 
 A pair's name is never empty, so every word that opens with `=` was refused until now: the form takes no pair away from
-a configuration. It is the form for every later setting of a session, `=<name>=<value>`, between the working place and
-the first pair. The value is all that follows the second `=`, so a port or a wrapper word that itself holds `=` fits
-beside this word with no change of it. A limit word out of its form, a second one, and one behind a pair read the word's
-usage text. `tod peer` parses the words by the same reader and hands them to the link as given. The launch that writes
-the word is a later ticket's. The two usage texts keep their bytes: host code alone writes the word, and the case that
-compares `LINK_USAGE` whole changes by the one member `limit` of its literal.
+a configuration. It is the form for every later setting of a session, `=<name>=<value>`. The limit word stands first,
+and a later setting stands between it and the first pair; the ticket that adds a setting says where it stands among the
+later ones, whether it may repeat, and whether the peer hands it to the link. The value is all that follows the second
+`=`, so a port or a wrapper word that itself holds `=` fits beside this word with no change of it. A limit word out of
+its form, a second one, and one behind a pair read the word's usage text. `tod peer` parses the words by the same reader
+and hands them to the link as given. The launch that writes the word is a later ticket's. The two usage texts keep their
+bytes: host code alone writes the word, and the case that compares `LINK_USAGE` whole changes by the one member `limit`
+of its literal.
 
 **Without the word** the link shapes nothing and answers as before, so the cases of #512 and #513 keep their bytes.
 `http::serve` keeps its four parameters for those cases and calls `serve_within`, which the word's run calls with the
@@ -52,7 +54,8 @@ text, so a number keeps its digits and a text its escapes. A line end between tw
 one would end the event's `data` line. A tool call's input goes out as the JSON text that the answer holds.
 
 - An absent `stop_reason` or `stop_sequence` reads as `null`.
-- A `text` block with no `text`, and a `tool_use` block with no `input`, go out whole as a block of another type does.
+- A `text` block whose `text` is absent or no text, and a `tool_use` block with no `input`, go out whole with no delta,
+  as a block of another type does.
 - An answer goes out whole, in the form of a request that asked no stream, where it is no JSON object in UTF-8, its
   `content` is no list, or a block is no object with a text `type`. This ticket adds one row: where the answer holds no
   object `usage` with `output_tokens`, since no event could give that answer back.
@@ -74,6 +77,7 @@ Of #509 and the decision files of #512:
 | the same file | "`HTTP/1.1 200 OK`, `HTTP/1.1 400 Bad Request` or `HTTP/1.1 413 Content Too Large`, then `Content-Length`, `Content-Type: application/json` and `Connection: close`, in the order and letter case of the listener crate's own answer and on every answer, one of 0 bytes included." | a stream's answer holds `Content-Type: text/event-stream` |
 | the same file | "A 200 carries the answer frame's bytes whole." | a stream's answer carries the events made from them |
 | `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md` | the call frame's body is "the provider request's body" | with the word, that body as shaped |
+| `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md` | "Each pair and each word behind the two directories is UTF-8 text, a name is not empty, and a line out of that form reads the word's own usage text, `LINK_USAGE`, as an error of `cli::line`." | the limit word stands ahead of the pairs and is none of them; a pair's name is still not empty |
 
 Of #533 and its companion, as #546 replaces them:
 
@@ -87,6 +91,8 @@ Of #533 and its companion, as #546 replaces them:
 | section 2.7 | "With neither word (the scripted sessions of #512's and #513's cases) the link shapes nothing and answers as #509 states, so those cases keep their bytes. One word without the other is refused with the link's usage line." | there is one word; without it the link shapes nothing |
 | section 2.7, the row of a body that "names any `model`, or none" | "sets `model` to the policy's model" | the member is removed |
 | section 2.7 | "The link reads no other member and judges no content: what a body may ask of the provider beyond these three members is the adapter's check." | beyond the four members |
+| section 2.8, row 3 | "one for a `text` or a `tool_use` block and none for another" | none for a `text` block with no text and for a `tool_use` block with no `input` either |
+| section 2.8 | "(no JSON object, no list `content`, a block that is no object with a text `type`)" | an answer with no object `usage` that holds `output_tokens` joins them |
 | LK-1 | "A shaped body names the policy's model, an output limit from 1 to the policy's, and no stream, whatever spelling a JSON reader takes for the three keys" | no model and no stream member, an output limit from 1 to the policy's, and the version member, for the four keys |
 | LK-2, LK-3 | "Every other member of a body keeps its bytes and its place"; "A body the link cannot shape is refused with 400 and nothing is framed" | kept; the version member twice is refused too |
 | LK-4 | "Without the policy's two words the link shapes nothing, and with one alone it does not start" | without the one word the link shapes nothing |

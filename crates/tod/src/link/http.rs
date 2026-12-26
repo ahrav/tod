@@ -89,13 +89,11 @@ fn exchange(
     let head = read_head(&mut reader).ok();
     let length = head.as_ref().and_then(|head| framing(head).ok());
     let asked = head.is_some_and(|head| head.method() == "POST" && head.target() == "/messages");
-    let mut unread = length.unwrap_or(u64::MAX);
-    let (status, document) = match (asked, length) {
+    let ((status, document), unread) = match (asked, length) {
         (true, Some(length @ 1..=BOUND)) => {
             let mut body = vec![0; length as usize];
             reader.read_exact(&mut body)?;
-            unread = 0;
-            match framed(body, limit) {
+            match admitted(body, limit) {
                 Ok(Shaped { body, streamed }) => {
                     let whole = call(&body)?;
                     let made = streamed.then(|| events(&whole)).flatten();
@@ -105,11 +103,11 @@ fn exchange(
                     };
                     return Ok(());
                 }
-                Err(refusal) => refusal,
+                Err(refusal) => (refusal, 0),
             }
         }
-        (true, Some(length)) if length > BOUND => TOO_LARGE,
-        _ => REFUSED,
+        (true, Some(length)) if length > BOUND => (TOO_LARGE, length),
+        _ => (REFUSED, length.unwrap_or(u64::MAX)),
     };
     let _ = answer(stream, status, WHOLE, document.as_bytes())
         .and_then(|()| stream.shutdown(Shutdown::Write))
@@ -117,7 +115,7 @@ fn exchange(
     Ok(())
 }
 
-fn framed(
+fn admitted(
     body: Vec<u8>,
     limit: Option<NonZeroU32>,
 ) -> Result<Shaped, (&'static str, &'static str)> {

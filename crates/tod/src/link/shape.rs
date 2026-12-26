@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 const VERSION: &str = r#""bedrock-2023-05-31""#;
+const REMOVED: [&str; 2] = ["model", "stream"];
 const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,20 +16,21 @@ pub struct Shaped {
 #[must_use]
 pub fn shaped(body: &[u8], limit: NonZeroU32) -> Option<Shaped> {
     let mut members = members(std::str::from_utf8(body).ok()?)?;
-    let twice = |name| members.iter().filter(|member| member.key == name).count() > 1;
-    if ["model", "stream", "max_tokens", "anthropic_version"]
-        .into_iter()
-        .any(twice)
-    {
-        return None;
-    }
     let most = limit.to_string();
     let within = |text: &&str| text.parse().is_ok_and(|asked: NonZeroU32| asked <= limit);
     let tokens = value(&members, "max_tokens").filter(within);
     let tokens = tokens.unwrap_or(&most);
-    let streamed = value(&members, "stream") == Some("true");
-    members.retain(|member| !["model", "stream"].contains(&&*member.key));
     let set = [("max_tokens", tokens), ("anthropic_version", VERSION)];
+    let twice = |name| members.iter().filter(|member| member.key == name).count() > 1;
+    if REMOVED
+        .into_iter()
+        .chain(set.map(|(name, _)| name))
+        .any(twice)
+    {
+        return None;
+    }
+    let streamed = value(&members, "stream") == Some("true");
+    members.retain(|member| !REMOVED.contains(&&*member.key));
     Some(Shaped {
         body: object(&members, &set).into_bytes(),
         streamed,
@@ -47,22 +49,19 @@ pub(super) fn members(text: &str) -> Option<Vec<Member<'_>>> {
         let (key, rest) = read(text)?;
         let rest = rest.trim_start_matches(SPACE).strip_prefix(':')?;
         let (value, tail) = element(rest)?;
-        let behind = tail.trim_start_matches(SPACE);
+        let next = tail.trim_start_matches(SPACE);
         let member = Member {
             key,
             ahead: &text[..text.len() - tail.len() - value.len()],
             value,
-            behind: &tail[..tail.len() - behind.len()],
+            behind: &tail[..tail.len() - next.len()],
         };
-        Some((member, behind))
+        Some((member, next))
     })
 }
 
 pub(super) fn elements(text: &str) -> Option<Vec<&str>> {
-    split(text, ['[', ']'], |text| {
-        let (value, tail) = element(text)?;
-        Some((value, tail.trim_start_matches(SPACE)))
-    })
+    split(text, ['[', ']'], element)
 }
 
 pub(super) fn value<'a>(members: &[Member<'a>], name: &str) -> Option<&'a str> {
@@ -95,12 +94,13 @@ fn split<'a, T>(
         return Some(items);
     }
     loop {
-        let (found, behind) = item(rest)?;
+        let (found, tail) = item(rest)?;
         items.push(found);
-        if behind.is_empty() {
+        let next = tail.trim_start_matches(SPACE);
+        if next.is_empty() {
             return Some(items);
         }
-        rest = behind.strip_prefix(',')?;
+        rest = next.strip_prefix(',')?;
     }
 }
 

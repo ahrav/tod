@@ -22,6 +22,9 @@ use crate::agent::{self, Act};
 use crate::peer::identity::Identity;
 use crate::peer::{guarded, task};
 
+#[path = "no_result.rs"]
+mod no_result;
+
 pub const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
 pub const QUIET: &str = r#"{"act":"quiet"}"#;
 pub const NO_FIFO: &str = "/dev/null";

@@ -48,7 +48,7 @@ fn block(text: &str) -> Option<(String, Option<String>)> {
     let members = members(text)?;
     let kind: String = serde_json::from_str(value(&members, "type")?).ok()?;
     let (name, empty, delta) = match (&*kind, value(&members, "text"), value(&members, "input")) {
-        ("text", Some(said), _) => {
+        ("text", Some(said), _) if said.starts_with('"') => {
             let delta = format!(r#"{{"type":"text_delta","text":{said}}}"#);
             ("text", r#""""#, delta)
         }

@@ -22,21 +22,10 @@ const HANDED: [&str; 3] = [
     r#"{"max_tokens":64,"messages":["one","and two","three"],"anthropic_version":"bedrock-2023-05-31"}"#,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Pair {
-    first: usize,
-    second: usize,
-    shared: usize,
-}
-
-fn consecutive(bodies: &[Vec<u8>]) -> Vec<Pair> {
+fn consecutive(bodies: &[Vec<u8>]) -> Vec<[usize; 3]> {
     let pair = |pair: &[Vec<u8>]| {
         let same = pair[0].iter().zip(&pair[1]).take_while(|(a, b)| a == b);
-        Pair {
-            first: pair[0].len(),
-            second: pair[1].len(),
-            shared: same.count(),
-        }
+        [pair[0].len(), pair[1].len(), same.count()]
     };
     bodies.windows(2).map(pair).collect()
 }
@@ -75,21 +64,12 @@ fn the_port_is_handed_the_shaped_bodies_and_the_figure_of_each_consecutive_pair_
     assert_eq!(bodies, HANDED.map(|body| body.as_bytes().to_vec()));
     let pairs = consecutive(&bodies);
     for (at, pair) in pairs.iter().enumerate() {
-        for (name, value) in [
-            ("first", pair.first),
-            ("second", pair.second),
-            ("shared", pair.shared),
-        ] {
+        for (name, value) in ["first", "second", "shared"].into_iter().zip(pair) {
             let name = format!("consecutive_bodies_{at}_{name}");
             println!(r#"tod-measure {{"measure": "{name}", "value": {value}}}"#);
         }
     }
-    let pair = |first, second, shared| Pair {
-        first,
-        second,
-        shared,
-    };
-    assert_eq!(pairs, [pair(77, 87, 34), pair(87, 95, 44)]);
+    assert_eq!(pairs, [[77, 87, 34], [87, 95, 44]]);
     drop(wired);
     sessions.finish();
 }

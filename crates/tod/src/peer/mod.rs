@@ -64,8 +64,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    #[must_use]
-    pub const fn word(self) -> &'static str {
+    const fn word(self) -> &'static str {
         match self {
             Self::Turn(TurnEnd::Failed) => "failed",
             Self::Turn(TurnEnd::MaxTokens) => "max_tokens",
@@ -220,7 +219,7 @@ impl Course {
     fn open<H: Hosting>(host: &mut impl HostSide, hosting: Option<H>) -> State<H> {
         match host.send(&RunRequest::WakeContext) {
             Ok(()) => State::AwaitContext(hosting),
-            Err(_) => State::NoResult(Cause::Host),
+            Err(_) => State::Exit(Ended::NoStep),
         }
     }
 
@@ -230,7 +229,7 @@ impl Course {
         hosting: Option<H>,
     ) -> State<H> {
         let Ok(Some(RunReply::WakeContext(context))) = host.reply() else {
-            return State::NoResult(Cause::Host);
+            return State::Exit(Ended::NoStep);
         };
         let Some(hosting) = hosting else {
             return State::Exit(Ended::OutsideTest);

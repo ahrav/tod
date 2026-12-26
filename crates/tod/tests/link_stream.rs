@@ -1,5 +1,6 @@
 use serde_json::{Map, Value, json};
 use tod::link::stream::events;
+use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 
 const ANSWER: &str = r#"{
   "id": "m1",
@@ -60,7 +61,7 @@ fn an_answer_that_is_no_message_gives_no_stream() {
     let usage = r#""usage":{"output_tokens":1}"#;
     for answer in [
         "[]".to_owned(),
-        r#"{"type":"error","error":{"type":"overloaded_error"}}"#.to_owned(),
+        format!("{{{usage}}}"),
         format!(r#"{{"content":{{}},{usage}}}"#),
         format!(r#"{{"content":["text"],{usage}}}"#),
         format!(r#"{{"content":[{{"text":"a"}}],{usage}}}"#),
@@ -72,18 +73,14 @@ fn an_answer_that_is_no_message_gives_no_stream() {
     }
 }
 
-struct Draws(u64);
+struct Draws(InMemoryEntropy);
 
 impl Draws {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % bound
+    fn below(&self, bound: u64) -> u64 {
+        self.0.next_u128() as u64 % bound
     }
 
-    fn text(&mut self) -> String {
+    fn text(&self) -> String {
         const PARTS: [&str; 12] = [
             "a", " ", "\"", "\\", "\n", "\r\n", "\n\n", "data: ", "\u{0}", "é", "\u{2028}", "}],",
         ];
@@ -92,7 +89,7 @@ impl Draws {
         parts.collect()
     }
 
-    fn value(&mut self, depth: u64) -> Value {
+    fn value(&self, depth: u64) -> Value {
         match self.below(4 + 2 * depth.min(1)) {
             0 => Value::Null,
             1 => json!(self.below(2) == 0),
@@ -103,22 +100,25 @@ impl Draws {
         }
     }
 
-    fn object(&mut self, depth: u64) -> Value {
+    fn object(&self, depth: u64) -> Value {
         let count = self.below(4);
         let members = (0..count).map(|_| (self.text(), self.value(depth)));
         Value::Object(members.collect())
     }
 
-    fn block(&mut self) -> Value {
-        match self.below(4) {
+    fn block(&self) -> Value {
+        match self.below(7) {
             0 => json!({"type": "text", "text": self.text(), "citations": self.value(1)}),
             1 => json!({"type": "tool_use", "id": self.text(), "input": self.object(3)}),
             2 => json!({"type": "thinking", "thinking": self.text(), "signature": self.text()}),
+            3 => json!({"type": "text"}),
+            4 => json!({"type": "text", "text": null}),
+            5 => json!({"type": "tool_use", "id": self.text()}),
             _ => json!({"type": self.text(), "text": self.value(1), "input": self.value(1)}),
         }
     }
 
-    fn answer(&mut self) -> Value {
+    fn answer(&self) -> Value {
         let content: Vec<Value> = (0..self.below(5)).map(|_| self.block()).collect();
         let sequence = (self.below(2) == 0).then(|| self.text());
         json!({
@@ -132,6 +132,10 @@ impl Draws {
 }
 
 fn data(event: &str) -> Value {
+    assert!(
+        !event.contains('\r'),
+        "a carriage return ends a line: {event:?}"
+    );
     let lines: Vec<&str> = event.split('\n').collect();
     let [name, data] = lines[..] else {
         panic!("an event of two lines: {event:?}");
@@ -153,7 +157,12 @@ fn folded(stream: &str) -> Value {
     for event in stream.split("\n\n").map(data) {
         let at = event["index"].as_u64().unwrap_or(0) as usize;
         match event["type"].as_str().expect("a type") {
-            "message_start" => message = event["message"].clone(),
+            "message_start" => {
+                message = event["message"].clone();
+                for name in ["stop_reason", "stop_sequence"] {
+                    assert_eq!(message.get(name), Some(&Value::Null), "{name} at the start");
+                }
+            }
             "content_block_start" => {
                 let content = message["content"].as_array_mut().expect("a list");
                 assert_eq!(content.len(), at, "the block's place");
@@ -187,13 +196,13 @@ fn folded(stream: &str) -> Value {
 #[test]
 fn folding_a_stream_gives_the_answer() {
     let seed = std::env::var("TOD_SEED").map_or(0, |text| text.parse().expect("a decimal seed"));
-    let mut draws = Draws(seed);
+    let draws = Draws(InMemoryEntropy::new(seed));
     for round in 0..512 {
         let answer = draws.answer();
-        let text = if draws.below(2) == 0 {
-            answer.to_string()
-        } else {
-            format!("{answer:#}")
+        let text = match draws.below(3) {
+            0 => answer.to_string(),
+            1 => format!("{answer:#}"),
+            _ => format!("{answer:#}").replace('\n', "\r\n"),
         };
         let stream = events(text.as_bytes()).expect("a message");
         assert_eq!(folded(&stream), answer, "TOD_SEED={seed}, round {round}");

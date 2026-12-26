@@ -10,6 +10,7 @@ use super::{
     place, placed, post, within,
 };
 
+const LIMIT: [&str; 1] = ["=output-limit=2000"];
 const ASKED: &str = r#"{"model":"other","max_tokens":2001,"stream":true,"messages":[]}"#;
 const SHAPED: &str =
     r#"{"max_tokens":2000,"messages":[],"anthropic_version":"bedrock-2023-05-31"}"#;
@@ -34,12 +35,11 @@ data: {"type":"message_stop"}
 
 "#;
 
-fn linked(name: &str, acts: &[Act]) -> Linked {
+fn linked(name: &str, limit: &[&str], acts: &[Act]) -> Linked {
     let case = Case::new(name);
     let mut link = placed(&case);
-    link.arg("=output-limit=2000").args(agent::pairs());
-    link.arg("--")
-        .args(agent::words("agent", &fifo(&case), acts));
+    link.args(limit).args(agent::pairs()).arg("--");
+    link.args(agent::words("agent", &fifo(&case), acts));
     Linked::of(case, link)
 }
 
@@ -54,24 +54,26 @@ fn whole(mut stream: TcpStream) -> String {
 }
 
 #[test]
-fn a_placed_programs_call_is_framed_shaped_and_its_stream_is_made_from_the_answer() {
-    let acts = [
-        Act::Post {
-            body: ASKED.to_owned(),
-            answer: STREAM.to_owned(),
-        },
-        Act::Result(DOCUMENT.to_owned()),
-        Act::End("end_turn".to_owned()),
-    ];
-    let mut linked = linked("link-placed", &acts);
-    let fifo = guarded("the program's start", &linked.fifo);
-    call(&linked, SHAPED);
-    write_answer(&mut linked.input, ANSWER.as_bytes()).expect("the answer frame");
-    assert_eq!(linked.frame(), expected_end(TurnEnd::EndTurn, DOCUMENT));
-    closed(&linked.frames);
-    Linked::gone(fifo);
-    assert_eq!(linked.child.ended().status.code(), Some(0));
-    linked.case.finish();
+fn a_call_is_shaped_and_streamed_with_the_limit_word_and_crosses_as_it_came_without_it() {
+    for (limit, framed, read) in [(&LIMIT[..], SHAPED, STREAM), (&[], ASKED, ANSWER)] {
+        let acts = [
+            Act::Post {
+                body: ASKED.to_owned(),
+                answer: read.to_owned(),
+            },
+            Act::Result(DOCUMENT.to_owned()),
+            Act::End("end_turn".to_owned()),
+        ];
+        let mut linked = linked("link-placed", limit, &acts);
+        let fifo = guarded("the program's start", &linked.fifo);
+        call(&linked, framed);
+        write_answer(&mut linked.input, ANSWER.as_bytes()).expect("the answer frame");
+        assert_eq!(linked.frame(), expected_end(TurnEnd::EndTurn, DOCUMENT));
+        closed(&linked.frames);
+        Linked::gone(fifo);
+        assert_eq!(linked.child.ended().status.code(), Some(0));
+        linked.case.finish();
+    }
 }
 
 struct Listening {
@@ -85,7 +87,7 @@ impl Listening {
             body: ASKED.to_owned(),
             answer: "first".to_owned(),
         };
-        let mut linked = linked(name, &[first, Act::Wait, Act::Hang]);
+        let mut linked = linked(name, &LIMIT, &[first, Act::Wait, Act::Hang]);
         call(&linked, SHAPED);
         let report = agent::read_report(&place(&linked.case));
         write_answer(&mut linked.input, b"first").expect("the answer frame");
@@ -151,19 +153,20 @@ fn a_stream_goes_to_the_request_that_asked_it_and_a_refused_call_closes_with_no_
 fn a_body_that_does_not_shape_reads_its_document_and_the_next_request_is_served() {
     within(|| {
         let mut listening = Listening::new("link-placed-refused");
-        let full = format!(r#"{{"a":"{}"}}"#, "x".repeat(BODY_MAX - 8));
-        assert_eq!(full.len(), BODY_MAX);
+        let end = r#","max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
+        let long = |more| format!(r#"{{"a":"{}""#, "x".repeat(BODY_MAX - 7 - end.len() + more));
+        let twice = r#"{"model":1,"model":1}"#.to_owned();
         let mut held = Vec::new();
         for (body, status, document) in [
-            (r#"["model"]"#, "400 Bad Request", REFUSED),
-            (r#"{"model":1,"model":1}"#, "400 Bad Request", REFUSED),
-            (&*full, "413 Content Too Large", TOO_LARGE),
+            (twice, "400 Bad Request", REFUSED),
+            (long(1) + "}", "413 Content Too Large", TOO_LARGE),
         ] {
-            let stream = listening.posted(body);
+            let stream = listening.posted(&body);
             assert_answer(&stream, status, document.as_bytes());
             held.push(stream);
-            let next = listening.posted(ASKED);
-            call(&listening.linked, SHAPED);
+            let next = listening.posted(&(long(0) + "}"));
+            let frame = listening.linked.frame();
+            assert!(frame == LinkFrame::Call((long(0) + end).into()), "{status}");
             listening.answer("next");
             assert_answer(&next, "200 OK", b"next");
         }

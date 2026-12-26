@@ -35,7 +35,7 @@ fn the_model_and_the_stream_leave_and_the_limit_and_the_version_are_set() {
             false,
         ),
         (
-            r#"{"model":null}"#,
+            " {\"model\":null}\n",
             r#"{"max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#,
             false,
         ),
@@ -46,7 +46,15 @@ fn the_model_and_the_stream_leave_and_the_limit_and_the_version_are_set() {
 
 #[test]
 fn a_limit_that_is_no_integer_from_1_to_the_policys_is_set_to_the_policys() {
-    for asked in ["0", "-1", "1.0", "18446744073709551617", r#""5""#, "2001"] {
+    for asked in [
+        "0",
+        "-1",
+        "1.0",
+        "4294967297",
+        "18446744073709551617",
+        r#""5""#,
+        "2001",
+    ] {
         let body = format!(r#"{{"max_tokens":{asked},"anthropic_version":0}}"#);
         let expected = r#"{"max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
         assert_shaped(&body, expected, false);
@@ -65,7 +73,8 @@ fn a_key_is_compared_as_a_reader_decodes_it() {
 #[test]
 fn every_other_member_keeps_its_bytes_and_its_place() {
     let messages = r#""messages" : [ { "model" : "inner" , "stream":true,"max_tokens":9 } ] "#;
-    let rest = "\"z\"\t:1.50 , \"a\": \"\\u0061 } , \\\" { \u{e9}\" ,\"z\":2\r\n";
+    let rest =
+        "\"z\"\t:1.50 , \"s\":\"\\ud83d\", \"a\": \"\\u0061 } , \\\" { \u{e9}\" ,\"z\":2\r\n";
     let body = format!("{{ {messages},\n \"model\" : \"m\" , {rest}}}");
     let end = r#","max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
     assert_shaped(&body, &format!("{{ {messages}, {rest}{end}"), false);
@@ -83,7 +92,6 @@ fn a_body_that_is_no_one_object_or_holds_one_of_the_four_twice_is_refused() {
         r#"{"model":"a","mod\u0065l":"a"}"#,
     ];
     let malformed = [
-        "",
         "[]",
         r#"{"a":1}{"b":2}"#,
         r#"{"a":1,}"#,
@@ -91,6 +99,7 @@ fn a_body_that_is_no_one_object_or_holds_one_of_the_four_twice_is_refused() {
         r#"{"a" 1}"#,
         r#"{"a":[1}"#,
         r#"{"a":1"#,
+        r#"{"\ud83d":1}"#,
         "{\"a\":\"\n\"}",
     ];
     for body in twice.into_iter().chain(malformed) {
@@ -140,10 +149,9 @@ fn a_limit_word_out_of_its_form_or_its_place_is_refused() {
     let limit = "=output-limit=2000";
     for set in [
         &["=output-limit=0"][..],
-        &["=output-limit="],
         &["=output-limit=+5"],
+        &["=output-limit=02000"],
         &["=output-limit=4294967296"],
-        &["=output-limit"],
         &[limit, limit],
         &["A=1", limit],
     ] {

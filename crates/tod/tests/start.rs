@@ -14,8 +14,6 @@ use tod::descriptors::{self, Refusal};
 mod agent;
 #[path = "start/bodies.rs"]
 mod bodies;
-#[path = "start/no_result.rs"]
-mod no_result;
 #[path = "../../tod-runner-child/tests/support/peer.rs"]
 mod peer;
 #[path = "start/peer_loop.rs"]

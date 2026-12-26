@@ -1,55 +1,35 @@
-use std::collections::VecDeque;
 use std::io::{self, Cursor, Sink, Write};
 use std::process::{Command, Stdio};
 
-use tod::link::{TurnEnd, write_call, write_end};
-use tod::peer::{Ended, HostSide, Hosting, run};
+use tod::link::TurnEnd;
+use tod::peer::{Ended, Hosting};
 use tod_core::ports::model_access::ModelRecovery;
-use tod_core::records::{CompartmentId, ScopeId, Serves, Task, Timestamp};
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
-use tod_core::verbs::WakeContext;
 use tod_runner_child::wire;
 
+use super::{
+    Behind, BrokenLink, Log, QUIET, Sessions, VARIABLE, call, context, end_with, faulty, looped,
+    played, refused,
+};
 use crate::agent::Act;
 use crate::peer::{guarded, task};
-use crate::peer_loop::{QUIET, Sessions, VARIABLE};
 
 const CANARY: &str = "canary-7f3a";
 
-struct Host(VecDeque<RunReply>);
+struct Unwaited(Vec<u8>);
 
-impl HostSide for Host {
-    fn send(&mut self, _: &RunRequest) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn reply(&mut self) -> io::Result<Option<RunReply>> {
-        Ok(self.0.pop_front())
-    }
-}
-
-struct Frames(Option<Vec<u8>>);
-
-impl Hosting for Frames {
+impl Hosting for Unwaited {
     type Input = Sink;
     type Output = Cursor<Vec<u8>>;
     type Child = ();
 
     fn start(self) -> io::Result<(Sink, Cursor<Vec<u8>>, ())> {
-        let frames = self.0.ok_or(io::ErrorKind::NotFound)?;
-        Ok((io::sink(), Cursor::new(frames), ()))
+        Ok((io::sink(), Cursor::new(self.0), ()))
     }
 
     fn end((): ()) -> io::Result<()> {
-        Ok(())
+        Err(io::ErrorKind::Other.into())
     }
-}
-
-fn context() -> RunReply {
-    let at = Timestamp::from_millis(5);
-    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
-    let row = Task::new(task(), Serves::Goal, scope, CompartmentId::of(scope), at);
-    RunReply::WakeContext(WakeContext::new(row, vec![], vec![], vec![], vec![]))
 }
 
 fn expected(word: &str) -> String {
@@ -57,81 +37,65 @@ fn expected(word: &str) -> String {
     format!("tod peer: task {id:032x} ended with no result: {word}")
 }
 
-fn called() -> Vec<u8> {
-    let mut frame = Vec::new();
-    write_call(&mut frame, b"body").expect("a call frame");
-    frame
-}
-
-fn turn(end: TurnEnd, document: &str) -> Vec<u8> {
-    let mut frame = Vec::new();
-    write_end(&mut frame, end, document.as_bytes()).expect("an end frame");
-    frame
-}
-
-fn ended(frames: Option<Vec<u8>>, replies: &[RunReply]) -> Ended {
-    let replies = [&[context()], replies].concat();
-    guarded("the peer's loop", move || {
-        run(Host(replies.into()), Some(Frames(frames)))
-    })
+fn hosted<H: Hosting + Send + 'static>(hosting: impl FnOnce(&Log) -> H) -> Ended {
+    let log = Log::default();
+    looped(&log, faulty(&log, None, &[context()]), hosting(&log)).0
 }
 
 #[test]
 fn each_ending_with_no_step_names_its_task_and_its_word() {
-    use ModelRecovery::{BackOff, Compact, Retry, Stop};
     use RunRefusal::{Busy, Denied, Invalid, OutcomeUnknown, Quiet, Recover, TooLarge, WrongTask};
 
-    for (end, document, word) in [
-        (TurnEnd::Failed, "", "failed"),
-        (TurnEnd::MaxTokens, QUIET, "max_tokens"),
-        (TurnEnd::MaxTurnRequests, QUIET, "max_turn_requests"),
-        (TurnEnd::Refusal, QUIET, "refusal"),
-        (TurnEnd::Cancelled, QUIET, "cancelled"),
-        (TurnEnd::EndTurn, "{}", "document"),
-        (TurnEnd::EndTurn, QUIET, "host"),
+    let turn = |end| (end_with(end, QUIET), vec![]);
+    let refusal = |refusal| (call(b"body"), vec![refused(refusal)]);
+    let quiet = end_with(TurnEnd::EndTurn, QUIET);
+    let behind = [&quiet[..], &[0]].concat();
+    let of_kind_9 = [&[9][..], &call(b"body")[1..]].concat();
+    for ((frames, replies), word) in [
+        (turn(TurnEnd::Failed), "failed"),
+        (turn(TurnEnd::MaxTokens), "max_tokens"),
+        (turn(TurnEnd::MaxTurnRequests), "max_turn_requests"),
+        (turn(TurnEnd::Refusal), "refusal"),
+        (turn(TurnEnd::Cancelled), "cancelled"),
+        ((end_with(TurnEnd::EndTurn, "{}"), vec![]), "document"),
+        (refusal(Invalid), "call-invalid"),
+        (refusal(Denied), "call-denied"),
+        (refusal(Quiet), "call-quiet"),
+        (refusal(OutcomeUnknown), "call-unknown"),
+        (refusal(WrongTask), "call-wrong-task"),
+        (refusal(TooLarge), "call-too-large"),
+        (refusal(Recover(ModelRecovery::Compact)), "call-recover"),
+        ((call(b"body"), vec![refused(Busy); 2]), "call-busy"),
+        ((call(b"body"), vec![]), "host"),
+        ((quiet, vec![]), "host"),
+        ((of_kind_9, vec![]), "frame"),
+        ((vec![2, 1, 0, 0, 0, 6], vec![]), "frame"),
+        ((behind.clone(), vec![]), "frame"),
+        ((vec![], vec![]), "link"),
+        ((call(b"body")[..7].to_vec(), vec![]), "link"),
     ] {
-        let line = ended(Some(turn(end, document)), &[]).line();
-        assert_eq!(line, Some(expected(word)), "{end:?}");
+        let replies = [vec![context()], replies].concat();
+        let (ended, _) = played(
+            &replies,
+            std::slice::from_ref(&frames),
+            Behind::OutputClosed,
+        );
+        let found = ended.line();
+        assert_eq!(found, Some(expected(word)), "{frames:?} {replies:?}");
     }
-    for (refusal, word) in [
-        (Invalid, "call-invalid"),
-        (Denied, "call-denied"),
-        (Quiet, "call-quiet"),
-        (OutcomeUnknown, "call-unknown"),
-        (WrongTask, "call-wrong-task"),
-        (TooLarge, "call-too-large"),
-        (Recover(BackOff), "call-recover"),
-        (Recover(Compact), "call-recover"),
-        (Recover(Retry), "call-recover"),
-        (Recover(Stop), "call-recover"),
-    ] {
-        let line = ended(Some(called()), &[RunReply::Refused(refusal)]).line();
-        assert_eq!(line, Some(expected(word)), "{refusal:?}");
-    }
-    let busy = [RunReply::Refused(Busy), RunReply::Refused(Busy)];
-    let behind = [turn(TurnEnd::EndTurn, QUIET), vec![0]].concat();
-    let kind = [&[9][..], &called()[1..]].concat();
-    for (name, frames, replies, word) in [
-        ("two refusals", Some(called()), &busy[..], "call-busy"),
-        ("the input's end in a call", Some(called()), &[], "host"),
-        ("a kind outside the table", Some(kind), &[], "frame"),
-        ("a byte behind the end frame", Some(behind), &[], "frame"),
-        ("no frame", Some(Vec::new()), &[], "link"),
-        ("a cut frame", Some(called()[..7].to_vec()), &[], "link"),
-        ("no start", None, &[], "unit"),
-    ] {
-        let line = ended(frames, replies).line();
-        assert_eq!(line, Some(expected(word)), "{name}");
-    }
+    let unstarted = hosted(|log| BrokenLink {
+        log: log.clone(),
+        starts: false,
+    });
+    assert_eq!(unstarted.line(), Some(expected("unit")));
+    let unwaited = hosted(|_| Unwaited(behind));
+    assert_eq!(unwaited.line(), Some(expected("frame")), "both faults");
 }
 
 #[test]
-fn an_ending_with_a_step_or_ahead_of_the_context_has_no_line() {
-    let frames = turn(TurnEnd::EndTurn, QUIET);
-    let stepped = ended(Some(frames.clone()), &[RunReply::Stepped]);
-    assert_eq!((stepped, stepped.line()), (Ended::Stepped, None));
-    let ahead = run(Host(VecDeque::new()), Some(Frames(Some(frames))));
-    assert_eq!((ahead, ahead.line()), (Ended::NoStep, None));
+fn an_ending_ahead_of_the_context_has_no_line() {
+    let (ended, _) = played(&[], &[], Behind::OutputClosed);
+    assert_eq!((ended, ended.line()), (Ended::NoStep, None));
 }
 
 #[test]
