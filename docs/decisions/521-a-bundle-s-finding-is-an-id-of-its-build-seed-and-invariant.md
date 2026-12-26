@@ -41,7 +41,8 @@ from the first deployed store on:
 3. The accepted values never narrow: a build and an invariant of 1 to 256 bytes keep their ids.
 
 `66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` lets a lower figure bind `FailureBundle::encode` alone. Such
-a figure does not bind `finding` or the envelope's typing: both keep taking 256 bytes.
+a figure does not bind `finding` or the envelope's typing: both keep taking 256 bytes. The three read one pair of
+constants today, so a lower figure for `encode` takes a constant of its own.
 
 `34-the-rules-that-keep-stored-bytes-stable.md` holds the ground of rules 1 and 3: "A golden constant is never edited."
 and "The values a stored identity accepts, the key identities and `DeliveryId` among them, never narrow". Rule 1 also
@@ -68,5 +69,5 @@ where the port's bounds and its error stand.
 
 `finding_tests` in the port's file holds the two known answers, each field changed alone with bits 32 and 63 of the seed
 among them, the two splits at the seed 7089336938131513954, whose eight bytes are all `b`, and the bounds of both texts.
-A further pinned id holds rule 2: the build `Build-7 ` with its space at the end, the seed 300 and an invariant of `E`
-and the combining accent U+0301 give `000000000000c5a99a188694ba3c9936`.
+A further pinned id holds rule 2: a build and an invariant that are each a space, `E`, the combining accent U+0301 and a
+space give `000000000000ae68bdb49d583696a062` at the seed 300.

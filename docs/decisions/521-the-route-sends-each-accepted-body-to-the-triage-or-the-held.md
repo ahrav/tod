@@ -26,9 +26,9 @@ delivery's task serves the goal.
 
 **The door's rule, repeated.** `route` returns none exactly where the reading of a body in
 `crates/tod/src/serve/endpoints/intake.rs` returns none. It repeats that function's reading of `v`, `feed` and `id`, with
-the same checks in the same order. A change of the door's rule changes both. A call of the door's private
-reading would need two visibility changes and would put the route behind the service's feature gates. The route checks no
-length: the listener's gate bounds a body ahead of the door.
+the same checks in the same order. The two are separate copies, so a change of the door's rule changes `route` in the
+same commit. A call of the door's private reading would need two visibility changes and would put the route behind the
+service's feature gates. The route checks no length: the listener's gate bounds a body ahead of the door.
 
 **`sort`** is `decode` and then `finding` over the bundle's three fields. It is public for a caller that holds a payload
 and no envelope key. For zero bytes `sort` answers `Empty`, where `route` gives none.

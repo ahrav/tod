@@ -23,8 +23,9 @@ struct Delivery {
 }
 
 impl Delivery {
-    fn routed(&self) -> Routed {
-        route(self.body.as_bytes()).unwrap_or_else(|| panic!("no route: {}", self.body))
+    fn routed(&self, at: &str) -> Routed {
+        let routed = route(self.body.as_bytes());
+        routed.unwrap_or_else(|| panic!("{at}: no route: {}", self.body))
     }
 }
 
@@ -104,7 +105,7 @@ mod acceptance {
                 };
 
                 for delivery in &deliveries {
-                    world.push(delivery.routed());
+                    world.push(delivery.routed(&at));
                 }
                 world.take_in_held();
                 world.step_to_idle();
@@ -143,7 +144,7 @@ mod acceptance {
                 );
 
                 for delivery in &deliveries {
-                    control.push_to(&control.triage, delivery.routed().arrival);
+                    control.push_to(&control.triage, delivery.routed(&at).arrival);
                 }
                 control.step_to_idle();
                 let bound: Vec<TaskId> = sorted(deliveries.iter().map(|delivery| {

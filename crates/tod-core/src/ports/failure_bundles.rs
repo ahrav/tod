@@ -762,8 +762,9 @@ mod finding_tests {
 
     #[test]
     fn the_texts_are_hashed_as_given() {
-        let found = finding("Build-7 ", 300, "E\u{301}").unwrap();
-        assert_eq!(found.to_string(), "000000000000c5a99a188694ba3c9936");
+        let text = " E\u{301} ";
+        let found = finding(text, 300, text).unwrap();
+        assert_eq!(found.to_string(), "000000000000ae68bdb49d583696a062");
     }
 
     #[test]

@@ -177,9 +177,12 @@ mod tests {
         }
     }
 
+    fn artifacts() -> Vec<Locator> {
+        vec![locator("runs/7/log"), locator("runs/7/trace")]
+    }
+
     fn invented(seed: u64) -> Typed {
-        let artifacts = vec![locator("runs/7/log"), locator("runs/7/trace")];
-        bundle("build-7", seed, "no reply is lost", artifacts)
+        bundle("build-7", seed, "no reply is lost", artifacts())
     }
 
     #[track_caller]
@@ -195,7 +198,6 @@ mod tests {
     #[test]
     fn a_text_is_given_as_it_was_sent() {
         let (sent, held) = (r#"" \u0045\u0301 ""#, " E\u{301} ");
-        let artifacts = || vec![locator("runs/7/log"), locator("runs/7/trace")];
         let build = bundle(held, SEED, "no reply is lost", artifacts());
         types(&with("build", sent), &build);
         let invariant = bundle("build-7", SEED, held, artifacts());
@@ -224,7 +226,6 @@ mod tests {
     #[test]
     fn a_text_outside_its_bound_is_neither() {
         let text = |len: usize| format!(r#""{}""#, "x".repeat(len));
-        let artifacts = || vec![locator("runs/7/log"), locator("runs/7/trace")];
         let build = "x".repeat(MAX_BUILD_LEN);
         types(
             &with("build", &text(MAX_BUILD_LEN)),
