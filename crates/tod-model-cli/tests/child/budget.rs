@@ -254,3 +254,31 @@ fn room_is_counted_in_units_and_a_failed_call_keeps_its_record() {
         assert_eq!(refused(forwarded(&adapter, 2)), full());
     }
 }
+
+#[test]
+fn units_and_room_do_not_wrap_at_the_greatest_count() {
+    let client = Scripted::new();
+    let over = |framing: u64, budget: u64| {
+        let values = Values {
+            framing,
+            budget,
+            window: NonZeroU64::new(WINDOW).expect("a window"),
+            ..values(&["region-a"])
+        };
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(5)));
+        ModelCli::new(values, Box::new(client.clone()), clock)
+    };
+    let above = "the call is above a region's whole budget".to_owned();
+    let adapter = over(u64::MAX, u64::MAX - 1);
+    for (send, draw) in [forwarded, called].into_iter().zip(1..) {
+        assert_eq!(
+            refused(send(&adapter, draw)),
+            (ModelFault::Invalid, above.clone())
+        );
+    }
+    assert_eq!(client.sent(), []);
+    let adapter = over(1 << 63, u64::MAX);
+    assert_eq!(forwarded(&adapter, 1), Ok(()));
+    assert_eq!(refused(called(&adapter, 2)), full());
+    assert_eq!(client.sent().len(), 1);
+}

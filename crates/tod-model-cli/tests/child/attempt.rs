@@ -239,3 +239,80 @@ fn a_cut_error_text_charges_the_hold_and_a_whole_one_reads_its_code() {
         assert_eq!(got, (class, charged), "{case}");
     }
 }
+
+#[test]
+fn each_child_gets_the_region_and_the_model_of_its_own_attempt() {
+    let home = Home::new("each");
+    let (client, _) = home.client(r#"printf '%s\n' "$@" > words"#, LONG);
+    let other = tod_core::records::ModelVersion::new("model-2").expect("a valid label");
+    for (region, model) in [("region-a", model()), ("region-b", other)] {
+        let exchange = client.attempt(region, &model, NEEDED.as_bytes());
+        assert_eq!(exchange.ending, Ending::Exited(0), "{region}");
+        let words = home.read("words");
+        let words: Vec<_> = words.lines().collect();
+        let named = ["--region", region, "--model-id", model.as_str()];
+        assert_eq!(words[15..19], named, "{words:?}");
+    }
+}
+
+#[test]
+fn a_body_as_long_as_a_frames_greatest_body_reaches_a_child_byte_for_byte() {
+    let home = Home::new("long");
+    let (client, _) = home.client("/bin/cat > body", LONG);
+    let mut body = vec![b' '; tod_core::run::MAX_FRAME_BODY_LEN];
+    body[..NEEDED.len()].copy_from_slice(NEEDED.as_bytes());
+    *body.last_mut().expect("a last byte") = b'\n';
+    let exchange = client.attempt("region-a", &model(), &body);
+    assert_eq!(exchange.ending, Ending::Exited(0));
+    let received = fs::read(home.0.join("body")).expect("the body's file");
+    assert!(received == body, "{} bytes received", received.len());
+}
+
+#[test]
+fn a_child_gets_no_variable_that_the_cases_own_process_holds_for_the_client() {
+    const INNER: &str = "TOD_MODEL_CLI_INNER_CASE";
+    const CASE: &str =
+        "attempt::a_child_gets_no_variable_that_the_cases_own_process_holds_for_the_client";
+    const HELD: [&str; 10] = [
+        "AWS_PROFILE",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SESSION_TOKEN",
+        "AWS_ENDPOINT_URL",
+        "AWS_MAX_ATTEMPTS",
+        "AWS_RETRY_MODE",
+        "AWS_PAGER",
+        "PAGER",
+    ];
+    let Some(ran) = std::env::var_os(INNER) else {
+        let home = Home::new("outer");
+        let ran = home.0.join("ran");
+        let inner = std::process::Command::new(std::env::current_exe().expect("the case's file"))
+            .args(["--exact", CASE, "--nocapture"])
+            .env(INNER, &ran)
+            .envs(HELD.map(|name| (name, "marker-41c9")))
+            .output()
+            .expect("the case's file runs");
+        let shown = String::from_utf8_lossy(&inner.stderr);
+        assert!(inner.status.success(), "{shown}");
+        assert!(ran.exists(), "the case ran in no process of its own");
+        return;
+    };
+    let home = started("inner", NEEDED);
+    let directory = home.0.to_str().expect("a UTF-8 path");
+    let mut environment = home.environment();
+    environment.sort();
+    let want = [
+        "AWS_CLI_SESSION_ID_DISABLED=true",
+        "AWS_CONFIG_FILE=/dev/null",
+        "AWS_MAX_ATTEMPTS=1",
+        "AWS_METADATA_SERVICE_NUM_ATTEMPTS=1",
+        "AWS_METADATA_SERVICE_TIMEOUT=1",
+        "AWS_SHARED_CREDENTIALS_FILE=/dev/null",
+        "BOTO_CONFIG=/dev/null",
+        &format!("HOME={directory}"),
+    ];
+    assert_eq!(environment, want);
+    fs::write(ran, "").expect("the outer case's file");
+}
