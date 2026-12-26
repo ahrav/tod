@@ -1,0 +1,102 @@
+# A model call starts the platform's client as one child
+Area: Model access adapter
+
+Ticket 544. `crates/tod-model-cli/src/child.rs` holds `ChildClient`, the one implementation of the crate's seam
+`Client` that starts a process. It starts the platform's command-line client once for each attempt.
+
+**What this ends.** `543-tod-model-cli-joins-the-workspace-fourteen-crates.md` says: "The crate starts no process and
+reads no environment variable, no file and no credential." The crate now starts a process, in `ChildClient` alone. The
+rest of that sentence stands.
+
+**Four given values.** `path` is the client's file, `home` the client's home, `deadline` the milliseconds of one
+attempt and `clock` a `Clock` of the core. The adapter reads the path from no environment variable, no configuration
+file and no search path. A relative path starts nothing and ends `NotStarted`, and a caller hands a constant. The
+caller makes the home and judges it.
+
+**The deadline's value is the caller's.** No call of an adapter may outlast the kernel's bound on one call's time. Issue
+528 adds that bound, with 60,000 ms as its working figure, and has not landed. This crate fixes no deadline. The ticket
+that constructs the adapter holds the deadline at or under the bound.
+
+**The child's arguments,** in order: `bedrock-runtime invoke-model --body fileb:///dev/stdin --content-type
+application/json --accept application/json --output off --no-cli-pager --cli-error-format json --cli-read-timeout 0
+--region <region> --model-id <model> /dev/stdout`.
+
+- The region is the one the adapter chose, and the model is the request's `model`. No byte of the body stands in an
+  argument.
+- `--cli-read-timeout 0` turns the client's own read timeout off, so the deadline is the one bound of an attempt.
+- The command's priced options, `--service-tier` and `--performance-config-latency` among them, are never passed.
+
+**The child's environment** is cleared and then holds eight pairs. Seven are those of
+`218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md` for the same client: `AWS_CONFIG_FILE`,
+`AWS_SHARED_CREDENTIALS_FILE` and `BOTO_CONFIG` at `/dev/null`, `AWS_METADATA_SERVICE_NUM_ATTEMPTS`,
+`AWS_METADATA_SERVICE_TIMEOUT` and `AWS_MAX_ATTEMPTS` at `1`, and `AWS_CLI_SESSION_ID_DISABLED` at `true`. The eighth is
+`HOME` at the home, which is also the working directory.
+
+**One attempt and no pager.** The class table of `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md`
+charges zero for status 253 and for ten codes at status 254. That is safe where no such ending can follow an attempt
+that the service billed. `AWS_MAX_ATTEMPTS=1` keeps the client to one attempt: the client's page of configuration
+variables counts the first attempt in that number and gives 3 as its default. `--no-cli-pager` keeps a pager from
+standing between the client and the pipe. The cleared environment holds neither `AWS_PAGER` nor `PAGER`. One case reads
+the child's start for each of the two settings.
+
+**The three streams** are pipes. The body goes to standard input unchanged, and the pipe is then closed. Three threads
+serve the pipes, so a child that writes before it reads blocks nothing.
+
+**The wait.** The clock is read once ahead of the start. The child and then the clock are read every millisecond. An
+attempt ends with the child's status once the child has exited and both output pipes have ended. Where the clock reads
+the deadline or more past the first reading, the attempt ends `Killed`. So does a child that a signal ended, a failed
+read or wait, and a thread that could not start. The adapter's table reads `Killed` as `Unknown`, which charges the
+hold. On every way out, the child is killed where it still runs, and reaped.
+
+**The bytes held.** Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one
+byte that shows a longer answer. Of standard error at most 16,385 are held, a working figure for one structured error
+until a host run records the longest. Bytes past a bound are read and dropped, so a full pipe never blocks a child.
+
+**No credential passes through the adapter.** The client reads the host's role and signs by itself. No code of the
+workspace reads a credential for a model call, so the core's port `Secrets` keeps no caller. A credential could leak in
+two places: the child's environment, which a case compares whole, and a fault's detail, which a case of ticket 543
+holds to fixed texts.
+
+**A sentence that stays true.** Requirement R12 of issue 209 says: "the reader of referenced values is the one member
+that reaches outward, at start alone". Nothing constructs this adapter at this head. The ticket that does restates the
+sentence.
+
+**Read on loopback** with the client at version 2.38.0, with a stand-in on the loopback in the service's place. The
+builder ran `ChildClient` over a wrapper that adds an address and a made-up key and passes each word through.
+
+- Bodies of 74 bytes and of 1,048,577 bytes reached the stand-in byte for byte, each in one send.
+- The answer's body reached the pipe byte for byte, with nothing beside it and nothing on standard error.
+- Behind an error answer the status was 254, standard output was empty, and standard error held one JSON object with
+  `Code` and `Message`.
+
+**Unread against the model service:** the service's codes and messages, the longest error text, and the credential with
+which the client signs on a host.
+
+**Three facts that no case observes.** Each is a line of a deployment's host run.
+
+1. `AWS_MAX_ATTEMPTS=1` keeps the client to one send. On loopback, behind an answer of status 500, the client sent once
+   with the variable and three times without it.
+2. `AWS_CLI_SESSION_ID_DISABLED=true` keeps the client from writing under its home. On loopback the home stayed empty
+   with the variable, and the client wrote `.aws/cli/cache/session.db` without it.
+3. How a later version of the client reads its standard input. Where it reads otherwise, `ChildClient::start` and its
+   case change, by a decision file.
+
+The cases hold the first two variables as pairs of the environment alone.
+
+**A start of its own,** weighed against the start in `crates/tod-reference-reader`. An adapter crate depends on no other
+adapter crate. That start also hands its child no standard input and reads no error text. One start for both crates
+comes back with a third use of the client or a change of the environment's list.
+
+**Limits.**
+
+- The kill reaches the client alone. A process that the client started and that holds an output pipe keeps the attempt
+  until the deadline, and keeps the thread that reads the pipe until the pipe ends.
+- The reap has no bound of its own. A child that the system holds in an uninterruptible wait keeps the call past its
+  deadline.
+- A host process that ends inside an attempt leaves its client running until the client ends by itself.
+- The clock is a wall clock on a host. A step forward ends an attempt early as `Unknown`.
+- The home is judged by nobody here, where entry 218's start judges its home ahead of each child. The client reads
+  command aliases and service models under its home.
+- The client reads an argument that opens with `file://` or `fileb://` as the content of the file it names. On loopback
+  it did so for `--model-id`. The model is the host policy's, so the policy is trusted with that.
+- No case starts the platform's client. Each case over a child runs a script in its place.

@@ -78,14 +78,17 @@ pub fn answered(output: impl AsRef<[u8]>) -> Exchange {
     }
 }
 
-pub fn adapter(client: &Scripted, regions: &[&str]) -> ModelCli {
-    let values = Values {
+pub fn values(regions: &[&str]) -> Values {
+    Values {
         price_in: NonZeroU64::new(15_000).expect("a price"),
         price_out: NonZeroU64::new(75_000).expect("a price"),
         framing: 64,
         regions: regions.iter().map(|&region| region.to_owned()).collect(),
-    };
-    ModelCli::new(values, Box::new(client.clone()))
+    }
+}
+
+pub fn adapter(client: &Scripted, regions: &[&str]) -> ModelCli {
+    ModelCli::new(values(regions), Box::new(client.clone()))
 }
 
 pub fn model() -> ModelVersion {

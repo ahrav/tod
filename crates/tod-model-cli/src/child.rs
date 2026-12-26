@@ -1,0 +1,139 @@
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use tod_core::ports::clock::Clock;
+use tod_core::records::{ModelVersion, Timestamp};
+
+use crate::{Client, Ending, Exchange, MAX_ANSWER_LEN};
+
+const ARGUMENTS: [&str; 15] = [
+    "bedrock-runtime",
+    "invoke-model",
+    "--body",
+    "fileb:///dev/stdin",
+    "--content-type",
+    "application/json",
+    "--accept",
+    "application/json",
+    "--output",
+    "off",
+    "--no-cli-pager",
+    "--cli-error-format",
+    "json",
+    "--cli-read-timeout",
+    "0",
+];
+
+const ENVIRONMENT: [(&str, &str); 7] = [
+    ("AWS_CONFIG_FILE", "/dev/null"),
+    ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+    ("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1"),
+    ("AWS_METADATA_SERVICE_TIMEOUT", "1"),
+    ("AWS_MAX_ATTEMPTS", "1"),
+    ("AWS_CLI_SESSION_ID_DISABLED", "true"),
+    ("BOTO_CONFIG", "/dev/null"),
+];
+
+const POLL: Duration = Duration::from_millis(1);
+
+const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
+
+const ERROR_HELD: usize = 16 * 1024 + 1;
+
+pub struct ChildClient {
+    /// `start` returns `None` when `path` is relative.
+    pub path: PathBuf,
+    /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
+    pub home: PathBuf,
+    /// `wait` ends the attempt when `clock` reads `deadline` milliseconds or more past the attempt's first reading.
+    pub deadline: u64,
+    pub clock: Arc<dyn Clock>,
+}
+
+struct Started(Child);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl ChildClient {
+    fn start(&self, region: &str, model: &ModelVersion) -> Option<Started> {
+        if !self.path.is_absolute() {
+            return None;
+        }
+        let child = Command::new(&self.path)
+            .args(ARGUMENTS)
+            .args(["--region", region, "--model-id", model.as_str()])
+            .arg("/dev/stdout")
+            .env_clear()
+            .envs(ENVIRONMENT)
+            .env("HOME", &self.home)
+            .current_dir(&self.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        child.ok().map(Started)
+    }
+
+    fn wait(&self, child: &mut Child, begun: Timestamp, body: &[u8]) -> Option<Exchange> {
+        let (mut input, body) = (child.stdin.take()?, body.to_vec());
+        let writing = move || input.write_all(&body);
+        thread::Builder::new().spawn(writing).ok()?;
+        let output = hold(child.stdout.take()?, OUTPUT_HELD)?;
+        let error = hold(child.stderr.take()?, ERROR_HELD)?;
+        loop {
+            if let Some(status) = child.try_wait().ok()?
+                && output.is_finished()
+                && error.is_finished()
+            {
+                return Some(Exchange {
+                    ending: status.code().map_or(Ending::Killed, Ending::Exited),
+                    output: output.join().ok()?.ok()?,
+                    error: error.join().ok()?.ok()?,
+                });
+            }
+            let now = self.clock.now().as_millis();
+            if now.saturating_sub(begun.as_millis()) >= self.deadline {
+                return None;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+fn hold(
+    mut pipe: impl Read + Send + 'static,
+    most: usize,
+) -> Option<JoinHandle<io::Result<Vec<u8>>>> {
+    let reading = move || {
+        let mut held = Vec::new();
+        pipe.by_ref().take(most as u64).read_to_end(&mut held)?;
+        io::copy(&mut pipe, &mut io::sink())?;
+        Ok(held)
+    };
+    thread::Builder::new().spawn(reading).ok()
+}
+
+impl Client for ChildClient {
+    fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange {
+        let bare = |ending| Exchange {
+            ending,
+            output: Vec::new(),
+            error: Vec::new(),
+        };
+        let begun = self.clock.now();
+        let Some(mut started) = self.start(region, model) else {
+            return bare(Ending::NotStarted);
+        };
+        let ended = self.wait(&mut started.0, begun, body);
+        ended.unwrap_or_else(|| bare(Ending::Killed))
+    }
+}

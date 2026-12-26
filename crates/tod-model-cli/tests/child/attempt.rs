@@ -1,0 +1,115 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tod_core::ports::model_access::ModelFault;
+use tod_model_cli::{ChildClient, Client, Ending, ModelCli};
+
+use crate::home::{Home, LONG, started};
+use crate::support::{ANSWER, NEEDED, REGIONS, forward, model, values};
+
+fn fault(client: ChildClient) -> ModelFault {
+    let adapter = ModelCli::new(values(&REGIONS), Box::new(client));
+    let answer = forward(&adapter, 1, NEEDED.as_bytes());
+    answer.expect_err("no answer").fault()
+}
+
+#[test]
+fn a_child_is_told_to_make_one_attempt() {
+    let environment = started("attempts", NEEDED).environment();
+    let attempts = |pair: &&String| pair.starts_with("AWS_MAX_ATTEMPTS=");
+    let attempts: Vec<_> = environment.iter().filter(attempts).collect();
+    assert_eq!(attempts, ["AWS_MAX_ATTEMPTS=1"]);
+}
+
+#[test]
+fn no_pager_stands_between_a_child_and_its_pipe() {
+    let home = started("pager", NEEDED);
+    let words = home.read("words");
+    assert!(words.lines().any(|word| word == "--no-cli-pager"));
+    let environment = home.environment();
+    assert!(!environment.iter().any(|pair| pair.contains("PAGER=")));
+    let descriptors = home.read("descriptors");
+    let pipes = descriptors.lines().filter(|end| end.starts_with("pipe:["));
+    assert_eq!(pipes.count(), 3, "{descriptors}");
+}
+
+#[test]
+fn each_end_of_a_child_has_its_ending_and_its_class() {
+    use Ending::{Exited, Killed};
+    use ModelFault::{Throttled, Unknown};
+    let throttled = r#"printf '{"Code":"ThrottlingException","Message":"m"}' >&2; exit 254"#;
+    for (case, script, ending, class) in [
+        ("throttled", throttled, Exited(254), Throttled),
+        ("status", "/bin/cat answer; exit 255", Exited(255), Unknown),
+        ("signal", "/bin/cat answer; kill -9 $$", Killed, Unknown),
+    ] {
+        let home = Home::new(case);
+        let (client, _) = home.client(script, LONG);
+        let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
+        assert_eq!(exchange.ending, ending, "{case}");
+        assert_eq!(fault(client), class, "{case}");
+    }
+}
+
+#[test]
+fn a_path_with_no_file_or_a_path_that_is_not_absolute_starts_nothing() {
+    let home = Home::new("paths");
+    let paths: [PathBuf; 3] = [home.0.join("absent"), "false".into(), "./client".into()];
+    for path in paths {
+        let (client, _) = home.client("/bin/cat answer", LONG);
+        let shown = path.display().to_string();
+        let client = ChildClient { path, ..client };
+        let exchange = client.attempt("region-a", &model(), NEEDED.as_bytes());
+        assert_eq!(exchange.ending, Ending::NotStarted, "{shown}");
+        assert_eq!(fault(client), ModelFault::Invalid, "{shown}");
+    }
+    assert_eq!(home.starts(), 0);
+}
+
+#[test]
+fn a_child_that_never_ends_is_killed_and_reaped_at_the_deadline() {
+    const DEADLINE: u64 = 50;
+    let home = Home::new("deadline");
+    let hold = home.hold();
+    let (client, clock) = home.client("read -r line < hold", DEADLINE);
+    clock.holds(hold);
+    assert_eq!(fault(client), ModelFault::Unknown);
+    assert_eq!(clock.passed(), DEADLINE);
+    let pid = home.read("pid");
+    let process = Path::new("/proc").join(pid.trim());
+    assert!(!process.exists(), "the child is gone");
+}
+
+#[test]
+fn a_pipe_held_past_the_childs_exit_keeps_the_attempt_until_it_ends_or_the_deadline() {
+    const DEADLINE: u64 = 50;
+    let home = Home::new("held");
+    let behind = "( while [ -d /proc/$$ ]; do :; done; /bin/cat answer ) &";
+    let (client, _) = home.client(behind, LONG);
+    let adapter = ModelCli::new(values(&REGIONS), Box::new(client));
+    let answer = forward(&adapter, 1, NEEDED.as_bytes()).expect("an answer");
+    assert_eq!(answer.output, ANSWER.as_bytes());
+    fs::remove_file(home.0.join("pid")).expect("the first child's id");
+    let _hold = home.hold();
+    let (client, clock) = home.client("( read -r line < hold ) &", DEADLINE);
+    assert_eq!(fault(client), ModelFault::Unknown);
+    assert_eq!(clock.passed(), DEADLINE);
+}
+
+#[test]
+fn bytes_past_each_bound_are_read_and_dropped() {
+    let home = Home::new("bounds");
+    let unread = vec![b' '; 1_048_577];
+    let flood = "printf a; /usr/bin/head -c 3145727 /dev/zero";
+    let (client, _) = home.client(flood, LONG);
+    let exchange = client.attempt("region-a", &model(), &unread);
+    assert_eq!(exchange.ending, Ending::Exited(0));
+    let held = (exchange.output.len(), exchange.output[0]);
+    assert_eq!(held, (1_048_578, b'a'));
+    let flood = "{ printf e; /usr/bin/head -c 1048575 /dev/zero; } >&2; exit 254";
+    let (client, _) = home.client(flood, LONG);
+    let exchange = client.attempt("region-a", &model(), &unread);
+    assert_eq!(exchange.ending, Ending::Exited(254));
+    let held = (exchange.error.len(), exchange.error[0]);
+    assert_eq!(held, (16_385, b'e'));
+}

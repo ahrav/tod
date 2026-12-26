@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod child;
 mod ended;
 mod form;
 
@@ -16,6 +17,7 @@ use tod_core::ports::model_access::{
 };
 use tod_core::records::{CorrelationId, Cost, ModelVersion};
 
+pub use child::ChildClient;
 pub use ended::MAX_ANSWER_LEN;
 use ended::{Object, Part};
 

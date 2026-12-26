@@ -1,0 +1,6 @@
+mod attempt;
+mod conformance;
+mod home;
+#[path = "../adapter/support.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the support")]
+mod support;
