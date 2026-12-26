@@ -15,7 +15,7 @@ wake from the context's waits and the inputs. No session is handed it.
 | none, and the build does not pass | | unavailable |
 | one `Completed` | an exit code of that wait's job | done, with the exit code |
 | one `Completed` | untyped | unavailable |
-| one `Completed` | nothing, or an exit code of another job | the run ends with no step |
+| one `Completed` | nothing, or an outcome of another job | the run ends with no step |
 | one `TimedOut` or `Cancelled`, or more than one wait | | unavailable |
 
 A `replay` is admitted under "allowed" alone, and else ends the run with no step. A report states a reproduction under

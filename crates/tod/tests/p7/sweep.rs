@@ -1,16 +1,13 @@
-use tod::triage::route::route;
 use tod_core::records::{
-    CorrelationId, DeliveryKey, Event, EventStatus, Operation, OperationId, OperationState, Task,
-    TaskState, Timestamp, Trigger, WaitState,
+    CorrelationId, EventStatus, Operation, OperationId, OperationState, Task, TaskState, Trigger,
+    WaitState,
 };
 use tod_kernel::PassKind;
 
 use crate::peer::Ended;
 
 use crate::draws::Drawn;
-use crate::world::World;
-
-const PASS_BOUND: usize = 1_000;
+use crate::world::{DRIVE_BOUND, World};
 
 /// The rows and the writes that a kill must leave as an unkilled run leaves them. A minted id in a payload reads as
 /// the row that it names.
@@ -30,18 +27,21 @@ pub struct Run<'a> {
     drawn: &'a Drawn,
 }
 
+pub type States = (Option<TaskState>, Option<WaitState>, Option<OperationState>);
+
 impl<'a> Run<'a> {
-    pub fn new(seed: u64, drawn: &'a Drawn) -> Self {
+    pub fn new(seed: u64, drawn: &'a Drawn, at: &str) -> Self {
         let mut world = World::new(seed);
+        world.at = at.into();
         world.hire();
         world.host_replays(drawn.script(), None);
-        world.push(route(drawn.envelope.as_bytes()).expect("a route"));
+        world.deliver(&drawn.envelope);
         Self { world, drawn }
     }
 
     /// Steps the worker until its store handle refuses a commit, or until it is idle with no job left to finish.
     pub fn drive(&mut self) {
-        for _ in 0..PASS_BOUND {
+        for _ in 0..DRIVE_BOUND {
             let idle = self.world.step() == PassKind::Idle;
             if self.world.store().killed() {
                 return;
@@ -54,14 +54,12 @@ impl<'a> Run<'a> {
                 _ => {}
             }
         }
-        panic!("the drive ends within {PASS_BOUND} passes");
+        panic!("the drive ends within {DRIVE_BOUND} passes");
     }
 
     pub fn restart(&mut self) {
-        let expiry = self.task().and_then(|task| task.lease_expires_at);
-        if let Some(expiry) = expiry {
-            let behind = Timestamp::from_millis(expiry.as_millis() + 1);
-            self.world.set_clock(behind);
+        if let Some(task) = self.task() {
+            self.world.past_the_lease(task.id);
         }
         let ends = Some(Ended::Stepped);
         self.world.host_replays(self.drawn.script(), ends);
@@ -69,14 +67,8 @@ impl<'a> Run<'a> {
         self.drive();
     }
 
-    fn stored(&self, key: &str) -> Option<Event> {
-        let key = DeliveryKey::new(key).expect("a key");
-        self.world.event(&self.world.triage, &key)
-    }
-
     pub fn task(&self) -> Option<Task> {
-        let task = self.stored(&self.drawn.key)?.task?;
-        self.world.tasks().into_iter().find(|row| row.id == task)
+        self.world.task(self.world.stored(&self.drawn.key)?.task?)
     }
 
     pub fn job(&self) -> Option<(CorrelationId, WaitState)> {
@@ -90,11 +82,17 @@ impl<'a> Run<'a> {
         self.world.operations().into_iter().next()
     }
 
+    pub fn states(&self) -> States {
+        let wait = self.job().map(|(_, state)| state);
+        let judgment = self.judgment().map(|row| row.state);
+        (self.task().map(|task| task.state), wait, judgment)
+    }
+
     pub fn outcome(&self) -> Outcome {
         let (world, task) = (&self.world, self.task().expect("a task"));
         let (job, _) = self.job().expect("a wait");
-        let bundle = self.stored(&self.drawn.key).expect("the bundle's event");
-        let completion = self.stored(&job.to_string()).expect("the completion");
+        let bundle = world.stored(&self.drawn.key).expect("the bundle's event");
+        let completion = world.stored(&job.to_string()).expect("the completion");
         let named = |payload: &[u8]| {
             let text = String::from_utf8(payload.to_vec()).expect("a text");
             text.replace(&bundle.id.to_string(), "the bundle's event")

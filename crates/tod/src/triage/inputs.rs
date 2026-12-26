@@ -1,3 +1,4 @@
+use tod_core::message::is_owner_bound;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::failure_bundles::finding;
@@ -5,8 +6,8 @@ use tod_core::ports::record_store::{
     IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
 };
 use tod_core::records::{
-    CompartmentId, Event, EventStatus, Key, Operation, OperationId, OperationState, Serves,
-    SubjectId, Task, TaskId, Wait, WaitState,
+    CompartmentId, CorrelationId, Event, EventStatus, Key, Operation, OperationId, OperationState,
+    Serves, SubjectId, Task, TaskId, Wait, WaitState,
 };
 
 use super::envelope::{Typed, decode};
@@ -43,9 +44,13 @@ pub type Inputs = Option<Delivered>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Exited(Replay),
-    Untyped,
+    /// `Untyped` carries `wait.correlation_id` when `answers` matches zero or multiple events for a `Completed` wait,
+    /// or when the unique match yields `None` for `exit`.
+    Untyped(CorrelationId),
 }
 
+/// When `intended` is `None`, `Triage::resend` returns `(State::Over, Move::Exit)` for an `Intended` row. When
+/// `replay` is `None`, `Standing::at` returns `None` for a single `Completed` wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub delivered: Inputs,
@@ -70,13 +75,15 @@ pub(super) fn snapshot(
     blobs: &dyn BlobStore,
     task: TaskId,
 ) -> Result<Snapshot, PortError> {
-    let mut read = Snapshot::from(delivered(records, blobs, task)?);
     let task = records.get(&Key::Task(task))?.map(Versioned::into_record);
-    if let Some(Record::Task(task)) = task {
-        read.intended = intended(records, blobs, &task)?;
-        read.replay = replayed(records, blobs, &task)?;
-    }
-    Ok(read)
+    let Some(Record::Task(task)) = task else {
+        return Ok(None.into());
+    };
+    Ok(Snapshot {
+        delivered: arrived(records, blobs, &task)?,
+        intended: intended(records, blobs, &task)?,
+        replay: replayed(records, blobs, &task)?,
+    })
 }
 
 fn intended(
@@ -97,7 +104,8 @@ fn judgment(
     task: &Task,
     row: &Operation,
 ) -> Result<Option<(OperationId, Vec<u8>)>, PortError> {
-    if !own_ids(task, &row.destination).contains(&row.id)
+    if is_owner_bound(&row.destination)
+        || !own_ids(task, &row.destination).contains(&row.id)
         || !owns(task, Some(row.task), row.compartment)
     {
         return Ok(None);
@@ -122,21 +130,22 @@ fn replayed(
     let Some(wait) = completed else {
         return Ok(None);
     };
+    let job = wait.correlation_id;
     let events = records.scan(RecordKind::Event)?;
     let mut answers = events.iter().filter_map(|row| match row.record() {
         Record::Event(event) if answers(task, wait, event) => Some(event),
         _ => None,
     });
     let (Some(event), None) = (answers.next(), answers.next()) else {
-        return Ok(Some(Outcome::Untyped));
+        return Ok(Some(Outcome::Untyped(job)));
     };
     let line = blobs.get_within(task.compartment, &event.payload_hash, RESULT_LINE_MAX)?;
     let exit = match line {
         BoundedBlob::Within(line) => exit(&line),
         _ => None,
     };
-    Ok(Some(exit.map_or(Outcome::Untyped, |exit| {
-        let (job, event) = (wait.correlation_id, event.id);
+    Ok(Some(exit.map_or(Outcome::Untyped(job), |exit| {
+        let event = event.id;
         Outcome::Exited(Replay { job, event, exit })
     })))
 }
@@ -147,18 +156,19 @@ fn answers(task: &Task, wait: &Wait, event: &Event) -> bool {
         && owns(task, event.task, event.compartment)
 }
 
-/// `delivered` propagates store errors. It reads the payload only when the pending-event lookup yields a single
+/// `arrived` propagates store errors. It reads the payload only when the pending-event lookup yields a single
 /// event whose `task` and `compartment` match the task record.
-pub(super) fn delivered(records: &dyn RecordStore, blobs: &dyn BlobStore, task: TaskId) -> Read {
-    let task = records.get(&Key::Task(task))?.map(Versioned::into_record);
-    let Some(Record::Task(task)) = task else {
-        return Ok(None);
-    };
+fn arrived(records: &dyn RecordStore, blobs: &dyn BlobStore, task: &Task) -> Read {
     let pending = records.records_with(&IndexEntry::PendingEventTask(task.id), None, TWO)?;
     match pending.first().map(Versioned::record) {
-        Some(Record::Event(event)) if pending.len() == 1 => typed(blobs, &task, event),
+        Some(Record::Event(event)) if pending.len() == 1 => typed(blobs, task, event),
         _ => Ok(None),
     }
+}
+
+#[cfg(test)]
+fn delivered(records: &dyn RecordStore, blobs: &dyn BlobStore, task: TaskId) -> Read {
+    snapshot(records, blobs, task).map(|read| read.delivered)
 }
 
 fn typed(blobs: &dyn BlobStore, task: &Task, event: &Event) -> Read {
@@ -224,6 +234,8 @@ mod tests {
 
     use super::{Outcome, intended, judgment, replayed, snapshot};
     use crate::triage::judgment::{Replay, operation_id, report, verdict};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tod_core::message::OWNER;
     use tod_core::records::{
         CancelRule, DestinationId, EffectKind, EventStatus, Operation, OperationId, OperationState,
         Trigger, Wait, WaitState,
@@ -643,6 +655,10 @@ mod tests {
         let row = stored(&stores, OperationState::Intended, &note, b"noted");
         keep(&stores, Record::Operation(row));
         resumes(&stores, None);
+        let mut row = stored(&stores, OperationState::Intended, &report(), b"envelope");
+        row.destination = DestinationId::new(OWNER).unwrap();
+        row.id = operation_id(&stores.task, &report(), &row.destination);
+        assert_eq!(judgment(&Bounded(None), &stores.task, &row), Ok(None));
     }
 
     #[test]
@@ -679,13 +695,17 @@ mod tests {
 
     fn waited(state: WaitState) -> Stores {
         let stores = Stores::new(found());
+        waits(&stores, 1, state);
+        stores
+    }
+
+    fn waits(stores: &Stores, draw: u128, state: WaitState) {
         let (task, to) = (&stores.task, Timestamp::from_millis(9));
         let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
         let (scope, home) = (task.scope, task.compartment);
-        let mut wait = Wait::new(job(1), task.id, on, to, rule, scope, home, AT);
+        let mut wait = Wait::new(job(draw), task.id, on, to, rule, scope, home, AT);
         wait.state = state;
-        keep(&stores, Record::Wait(wait));
-        stores
+        keep(stores, Record::Wait(wait));
     }
 
     fn answer(stores: &Stores, draw: u128, line: &[u8]) -> Event {
@@ -711,6 +731,18 @@ mod tests {
             let mut other = answer(&stores, 2, b"exited 7");
             other.correlation_id = Some(job(2));
             keep(&stores, Record::Event(other));
+            let mut theirs = answer(&stores, 3, b"exited 9");
+            theirs.task = TaskId::mint(AT, 8);
+            keep(&stores, Record::Event(theirs));
+            let mut elsewhere = answer(&stores, 4, b"exited 8");
+            elsewhere.compartment = CompartmentId::of(scope(2));
+            let put = stores.blobs.put(elsewhere.compartment, b"exited 8");
+            assert_eq!(put, Ok(elsewhere.payload_hash));
+            keep(&stores, Record::Event(elsewhere));
+            let mut pending = answer(&stores, 5, b"exited 6");
+            pending.status = EventStatus::Pending;
+            keep(&stores, Record::Event(pending));
+            waits(&stores, 0, WaitState::TimedOut);
             let (job, event) = (job(1), event.id);
             let expected = Some(Outcome::Exited(Replay { job, event, exit }));
             replays(&stores, &Bounded(Some(&stores.blobs)), expected.clone());
@@ -762,7 +794,7 @@ mod tests {
             }
             let records = stores.records.worker();
             let read = replayed(&records, &Bounded(None), &stores.task);
-            assert_eq!(read, Ok(Some(Outcome::Untyped)), "row {nth}");
+            assert_eq!(read, Ok(Some(Outcome::Untyped(job(1)))), "row {nth}");
             assert_eq!(records.commits(), 0);
         }
     }
@@ -774,13 +806,13 @@ mod tests {
             let event = answer(&stores, 1, line.as_bytes());
             keep(&stores, Record::Event(event));
             let blobs = Bounded(Some(&stores.blobs));
-            replays(&stores, &blobs, Some(Outcome::Untyped));
+            replays(&stores, &blobs, Some(Outcome::Untyped(job(1))));
         }
         let stores = waited(WaitState::Completed);
         let mut event = answer(&stores, 1, b"exited 1");
         event.payload_hash = ContentHash::of(b"never put");
         keep(&stores, Record::Event(event));
-        replays(&stores, &stores.blobs, Some(Outcome::Untyped));
+        replays(&stores, &stores.blobs, Some(Outcome::Untyped(job(1))));
     }
 
     struct Down;
@@ -815,5 +847,111 @@ mod tests {
             snapshot(&stores.records, &Down, stores.task.id),
             Err(away())
         );
+    }
+
+    struct Unscanned {
+        rows: InMemoryRecordStore,
+        gets: AtomicUsize,
+    }
+
+    impl RecordStore for Unscanned {
+        fn max_version(&self) -> u64 {
+            self.rows.max_version()
+        }
+
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.rows.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.rows.get(key)
+        }
+
+        fn scan(&self, _: RecordKind) -> Rows {
+            Err(away())
+        }
+
+        fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.rows.event_by_delivery(id)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.rows.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Rows {
+            let rows = &self.rows;
+            rows.pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Rows {
+            self.rows.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Rows {
+            self.rows.records_with(entry, after, limit)
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Rows {
+            self.rows.records_due(index, through, after, limit)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.rows.commit(transaction)
+        }
+    }
+
+    #[test]
+    fn each_read_that_fails_alone_is_the_snapshots_error() {
+        let waited = waited(WaitState::Completed);
+        keep(&waited, Record::Event(answer(&waited, 1, b"exited 1")));
+        let unscanned = Unscanned {
+            rows: waited.records.worker(),
+            gets: AtomicUsize::new(0),
+        };
+        let (blobs, task) = (&waited.blobs, &waited.task);
+        assert_eq!(replayed(&unscanned, blobs, task), Err(away()));
+        assert_eq!(snapshot(&unscanned, blobs, task.id), Err(away()));
+        assert_eq!(snapshot(&waited.records, &Down, task.id), Err(away()));
+        let judged = Stores::new(found());
+        let row = stored(&judged, OperationState::Intended, &report(), b"judged");
+        keep(&judged, Record::Operation(row));
+        let read = snapshot(&judged.records, &Down, judged.task.id);
+        assert_eq!(read, Err(away()));
+    }
+
+    #[test]
+    fn a_snapshot_gets_the_tasks_row_once() {
+        let stores = Stores::new(found());
+        let event = stores.event(1, BUNDLE.as_bytes());
+        stores.pend(event.clone());
+        let row = stored(&stores, OperationState::Intended, &report(), b"judged");
+        keep(&stores, Record::Operation(row.clone()));
+        let records = Unscanned {
+            rows: stores.records.worker(),
+            gets: AtomicUsize::new(0),
+        };
+        let read = snapshot(&records, &stores.blobs, stores.task.id).unwrap();
+        let arrived = read.delivered.map(|read| read.delivery);
+        assert_eq!(arrived, Some(delivery(&event)));
+        assert_eq!(read.intended, Some((row.id, b"judged".to_vec())));
+        assert_eq!(records.gets.load(Ordering::Relaxed), 1);
     }
 }

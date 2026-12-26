@@ -49,6 +49,19 @@ mod tests {
     }
 
     #[test]
+    fn a_command_admits_the_named_bytes_alone_at_the_first_place_and_behind_it() {
+        const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        for byte in 0..=0x7f_u8 {
+            let text = char::from(byte);
+            let first = FIRST.contains(&byte);
+            let behind = first || b"._-".contains(&byte);
+            let admitted = |build: String| command(&build, 7).is_some();
+            assert_eq!(admitted(format!("{text}a")), first, "{text:?} first");
+            assert_eq!(admitted(format!("a{text}")), behind, "{text:?} behind");
+        }
+    }
+
+    #[test]
     fn a_result_types_only_as_an_exit_of_0_to_255() {
         for (line, code) in [("exited 0", 0), ("exited 1", 1), ("exited 255", 255)] {
             assert_eq!(exit(line.as_bytes()), Some(code), "{line}");

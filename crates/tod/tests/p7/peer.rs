@@ -203,7 +203,9 @@ impl ScriptedPeer for Looped {
             Ok(request) => PeerMove::Ask(request),
             Err(RecvTimeoutError::Disconnected) => {
                 let ended = self.join();
-                assert!(self.ends.is_none() || ended == self.ends, "{ended:?}");
+                if self.ends.is_some() {
+                    assert_eq!(ended, self.ends, "the loop's end");
+                }
                 PeerMove::Exit
             }
             Err(RecvTimeoutError::Timeout) => {

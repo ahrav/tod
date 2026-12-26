@@ -1,14 +1,15 @@
 use std::mem;
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    DestinationId, EffectKind, EventId, Key, Operation, OperationId, OperationState, Serves, Task,
-    Wait, WaitState,
+    ContentHash, DestinationId, EffectKind, EventId, Key, Operation, OperationId, OperationState,
+    Serves, Task, Wait, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest, WakeContext};
 
-use super::inputs::{Bundle, Delivered, Outcome, Snapshot};
+use super::inputs::{Bundle, Delivered, JUDGMENT_BYTES_MAX, Outcome, Snapshot};
 use super::judgment::{
     Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, operation_id, own_ids, report,
     verdict,
@@ -17,6 +18,8 @@ use super::replay::command;
 use crate::peer::document::{Act, Refusal, check};
 use crate::peer::{Course, Event, Move, finish};
 
+/// `calls_left` starts at `SESSION_CALLS_MAX` when `course.call_cap()` returns `Some(SESSION_CALLS_MAX)`. Each
+/// `host.send` in `Session::call` takes one, the retry after `RunRefusal::Busy` included.
 pub const SESSION_CALLS_MAX: u32 = 32;
 
 /// An unexpected pair of state and event makes `next` enter `State::Over` and return `Move::Exit`.
@@ -27,7 +30,7 @@ pub struct Triage {
 
 enum State {
     Waking(Snapshot),
-    Reading(Case, Bundle, Standing),
+    Reading(OperationId, Case, Bundle, Standing),
     InSession(Case, Bundle, Standing),
     Calling,
     Judging(OperationId, Vec<EventId>),
@@ -52,21 +55,35 @@ impl Standing {
                 let command = command(&observed.build, observed.seed);
                 command.map_or(Self::Unavailable, Self::Allowed)
             }
-            [wait] if wait.state == WaitState::Completed => match replay? {
-                Outcome::Exited(replay) if replay.job != wait.correlation_id => return None,
-                Outcome::Exited(replay) => Self::Done(replay),
-                Outcome::Untyped => Self::Unavailable,
+            [wait] => match wait.state {
+                WaitState::Completed => match replay? {
+                    Outcome::Exited(Replay { job, .. }) | Outcome::Untyped(job)
+                        if job != wait.correlation_id =>
+                    {
+                        return None;
+                    }
+                    Outcome::Exited(replay) => Self::Done(replay),
+                    Outcome::Untyped(_) => Self::Unavailable,
+                },
+                WaitState::Open | WaitState::TimedOut | WaitState::Cancelled => Self::Unavailable,
             },
-            _ => Self::Unavailable,
+            [_, _, ..] => Self::Unavailable,
         })
     }
 
     fn reproduction(self) -> Option<Replay> {
         match self {
-            Self::Done(replay) if replay.exit != 0 => Some(replay),
-            _ => None,
+            Self::Done(replay) => (replay.exit != 0).then_some(replay),
+            Self::Allowed(_) | Self::Unavailable => None,
         }
     }
+}
+
+/// The kernel's `run_view` sets `payload_hash` to `ContentHash::of(&[])` when `is_owner_bound(&row.destination)`.
+fn holds(row: &Operation, bytes: &[u8]) -> bool {
+    !is_owner_bound(&row.destination)
+        && u64::try_from(bytes.len()).is_ok_and(|length| length <= JUDGMENT_BYTES_MAX)
+        && ContentHash::of(bytes) == row.payload_hash
 }
 
 fn park() -> Move {
@@ -89,7 +106,7 @@ impl Triage {
             return (State::Over, park());
         }
         let task = context.task;
-        let own @ [report, _] = own_ids(&task, &self.destination);
+        let own @ [report_id, _] = own_ids(&task, &self.destination);
         let bars = |row: &Operation| {
             let stuck = matches!(row.state, OperationState::Failed | OperationState::Unknown);
             stuck || !own.contains(&row.id)
@@ -100,7 +117,12 @@ impl Triage {
         let pending = context.pending_events;
         let unsettled = |row: &&Operation| row.state != OperationState::Confirmed;
         if let Some(row) = context.operations.iter().find(unsettled) {
-            return self.resend(&task, row, inputs.intended, pending);
+            let kind = if row.id == report_id {
+                report()
+            } else {
+                verdict(task.id)
+            };
+            return self.resend(row, kind, inputs.intended, pending);
         }
         if !context.operations.is_empty() {
             return (State::Over, finish(pending));
@@ -120,8 +142,9 @@ impl Triage {
             {
                 match Standing::at(&bundle.observed, &context.waits, inputs.replay) {
                     Some(standing) => {
-                        let read = RunRequest::Read(Key::Operation(report));
-                        (State::Reading(case, bundle, standing), Move::Ask(read))
+                        let read = RunRequest::Read(Key::Operation(report_id));
+                        let reading = State::Reading(report_id, case, bundle, standing);
+                        (reading, Move::Ask(read))
                     }
                     None => (State::Over, Move::Exit),
                 }
@@ -132,35 +155,36 @@ impl Triage {
 
     fn resend(
         &self,
-        task: &Task,
         row: &Operation,
+        kind: EffectKind,
         stored: Option<(OperationId, Vec<u8>)>,
         pending: Vec<EventId>,
     ) -> (State, Move) {
-        let payload = match (row.state, stored) {
-            (OperationState::Dispatched, _) => Vec::new(),
-            (OperationState::Intended, Some((id, payload))) if id == row.id => payload,
-            _ => return (State::Over, Move::Exit),
+        let payload = match row.state {
+            OperationState::Dispatched => Some(Vec::new()),
+            OperationState::Intended => stored
+                .filter(|(id, bytes)| *id == row.id && holds(row, bytes))
+                .map(|(_, bytes)| bytes),
+            OperationState::Confirmed | OperationState::Failed | OperationState::Unknown => None,
         };
-        let asked = |kind: &EffectKind| operation_id(task, kind, &self.destination) == row.id;
-        let Some(kind) = [report(), verdict(task.id)].into_iter().find(asked) else {
-            return (State::Over, Move::Exit);
-        };
-        self.request(task, kind, payload, pending)
+        match payload {
+            Some(payload) => self.request(row.id, kind, payload, pending),
+            None => (State::Over, Move::Exit),
+        }
     }
 
     fn held(
         &self,
+        asked: OperationId,
         case: Case,
         bundle: Bundle,
         standing: Standing,
         reply: RunReply,
     ) -> (State, Move) {
         let finding = bundle.finding;
-        let report = operation_id(&case.task, &report(), &self.destination);
         match reply {
             RunReply::Record(Record::Operation(row))
-                if row.id == report && row.state == OperationState::Confirmed =>
+                if row.id == asked && row.state == OperationState::Confirmed =>
             {
                 let operation = row.id;
                 self.judge(case, |delivery| Judgment::Repeat {
@@ -201,7 +225,9 @@ impl Triage {
                 })
             }
             (Ok(Act::Quiet), _) => self.quiet(case, Ground::Judged),
-            _ => (State::Over, Move::Exit),
+            (Ok(Act::Replay), Standing::Done(_) | Standing::Unavailable) | (Err(_), _) => {
+                (State::Over, Move::Exit)
+            }
         }
     }
 
@@ -217,17 +243,18 @@ impl Triage {
         let Case { task, delivery } = case;
         let pending = vec![delivery.event];
         let judgment = judgment(delivery);
-        self.request(&task, judgment.kind(task.id), judgment.payload(), pending)
+        let kind = judgment.kind(task.id);
+        let id = operation_id(&task, &kind, &self.destination);
+        self.request(id, kind, judgment.payload(), pending)
     }
 
     fn request(
         &self,
-        task: &Task,
+        id: OperationId,
         kind: EffectKind,
         payload: Vec<u8>,
         pending: Vec<EventId>,
     ) -> (State, Move) {
-        let id = operation_id(task, &kind, &self.destination);
         let effect = EffectRequest::new(kind, self.destination.clone(), payload);
         let request = RunRequest::RequestEffect(effect);
         (State::Judging(id, pending), Move::Ask(request))
@@ -238,8 +265,8 @@ impl Course for Triage {
     fn next(&mut self, event: Event) -> Move {
         let (state, step) = match (mem::replace(&mut self.state, State::Over), event) {
             (State::Waking(inputs), Event::Context(context)) => self.wake(context, inputs),
-            (State::Reading(case, bundle, standing), Event::Reply(reply)) => {
-                self.held(case, bundle, standing, reply)
+            (State::Reading(asked, case, bundle, standing), Event::Reply(reply)) => {
+                self.held(asked, case, bundle, standing, reply)
             }
             (State::InSession(case, bundle, standing), Event::Ended(end, document)) => {
                 self.judged(case, bundle, standing, check(end, &document))
@@ -277,8 +304,9 @@ mod tests {
     use crate::triage::inputs::{Bundle, Delivered, Inputs};
     use crate::triage::judgment::{Delivery, FORM, Ground, Judgment, Observed, Repeats};
 
-    use crate::triage::inputs::{Outcome, Snapshot};
-    use crate::triage::judgment::Replay;
+    use crate::triage::inputs::{JUDGMENT_BYTES_MAX, Outcome, Snapshot};
+    use crate::triage::judgment::{Replay, operation_id, report};
+    use tod_core::message::OWNER;
     use tod_core::ports::sandbox::COMMAND_V1;
     use tod_core::records::{CancelRule, CorrelationId, Trigger, Wait, WaitState};
     use tod_core::verbs::ToolRequest;
@@ -767,11 +795,21 @@ mod tests {
         }
     }
 
-    fn intended(row: &Operation) -> Snapshot {
+    fn intent(kind: &str) -> Operation {
+        let mut row = row(kind, task_id(7), OperationState::Intended);
+        row.payload_hash = ContentHash::of(b"stored");
+        row
+    }
+
+    fn beside(id: OperationId, bytes: &[u8]) -> Snapshot {
         Snapshot {
-            intended: Some((row.id, b"stored".to_vec())),
+            intended: Some((id, bytes.to_vec())),
             ..bundle().into()
         }
+    }
+
+    fn intended(row: &Operation) -> Snapshot {
+        beside(row.id, b"stored")
     }
 
     fn woken_beside(
@@ -836,7 +874,11 @@ mod tests {
                 vec![wait(1, WaitState::Open)],
                 vec![wait(1, WaitState::TimedOut), wait(2, WaitState::Open)],
             ] {
-                for behind in [RunReply::Stepped, RunReply::Refused(RunRefusal::Invalid)] {
+                for behind in [
+                    RunReply::Stepped,
+                    RunReply::Refused(RunRefusal::Invalid),
+                    RunReply::Refused(RunRefusal::Busy),
+                ] {
                     let inputs = intended(&own(OperationState::Intended));
                     let (mut course, step) = woken_beside(inputs, &rows, &waits, &[event(1)]);
                     assert_eq!(step, park(), "{rows:?} {waits:?}");
@@ -849,14 +891,15 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_intent_is_requested_again_with_its_stored_bytes_under_its_own_kind() {
+    fn an_unsettled_judgment_is_requested_again_under_its_own_kind_with_its_bytes_where_intended() {
         let pending = [event(1), event(2)];
         for kind in ["report", &verdict()] {
             for (state, payload) in [
                 (OperationState::Intended, &b"stored"[..]),
                 (OperationState::Dispatched, b""),
             ] {
-                let own = row(kind, task_id(7), state);
+                let mut own = intent(kind);
+                own.state = state;
                 let asked =
                     || woken_beside(intended(&own), std::slice::from_ref(&own), &[], &pending);
                 let (mut course, step) = asked();
@@ -874,19 +917,44 @@ mod tests {
     }
 
     #[test]
-    fn an_intent_whose_bytes_were_not_read_ends_the_run() {
-        let own = row("report", task_id(7), OperationState::Intended);
-        let other = row(&verdict(), task_id(7), OperationState::Intended);
-        for inputs in [bundle().into(), intended(&other)] {
-            let step = woken_beside(inputs, std::slice::from_ref(&own), &[], &[event(1)]).1;
+    fn an_intent_whose_stored_bytes_were_not_read_ends_the_run() {
+        let own = intent("report");
+        let too_long = vec![b'j'; usize::try_from(JUDGMENT_BYTES_MAX).unwrap() + 1];
+        let mut longer = own.clone();
+        longer.payload_hash = ContentHash::of(&too_long);
+        for (row, inputs) in [
+            (&own, bundle().into()),
+            (&own, intended(&intent(&verdict()))),
+            (&own, beside(own.id, b"other")),
+            (&own, beside(own.id, b"")),
+            (&longer, beside(own.id, &too_long)),
+        ] {
+            let (mut course, step) =
+                woken_beside(inputs, std::slice::from_ref(row), &[], &[event(1)]);
             assert_eq!(step, Move::Exit);
+            assert_eq!(course.next(refused(RunRefusal::Denied)), Move::Exit);
+        }
+    }
+
+    #[test]
+    fn an_intent_bound_for_the_owner_ends_the_run_whatever_bytes_were_read() {
+        let to = DestinationId::new(OWNER).unwrap();
+        let task = task(Serves::Finding(finding()));
+        let mut own = row("report", task_id(7), OperationState::Intended);
+        own.id = operation_id(&task, &report(), &to);
+        own.destination = to.clone();
+        for bytes in [&b""[..], b"envelope"] {
+            let (task, rows) = (task.clone(), vec![own.clone()]);
+            let context = WakeContext::new(task, vec![], rows, vec![], vec![event(1)]);
+            let mut course = Triage::new(to.clone(), beside(own.id, bytes));
+            assert_eq!(course.next(Event::Context(context)), Move::Exit);
         }
     }
 
     #[test]
     fn an_unsettled_judgment_is_requested_only_where_no_row_bars_it() {
         let own = |kind: &str, state| row(kind, task_id(7), state);
-        let stored = own(&verdict(), OperationState::Intended);
+        let stored = intent(&verdict());
         let confirmed = own("report", OperationState::Confirmed);
         for (beside, expected) in [
             (confirmed, sent(&verdict(), b"stored")),
@@ -921,7 +989,11 @@ mod tests {
             assert_eq!(step, call);
             course
         };
-        for behind in [RunReply::Stepped, RunReply::Refused(RunRefusal::Invalid)] {
+        for behind in [
+            RunReply::Stepped,
+            RunReply::Refused(RunRefusal::Invalid),
+            RunReply::Refused(RunRefusal::Busy),
+        ] {
             let mut course = asked();
             let stored = reply(RunReply::Correlation(job(1)));
             assert_eq!(course.next(stored), park());
@@ -937,11 +1009,12 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_is_refused_and_a_report_states_no_reproduction_where_none_is_allowed_or_done() {
+    fn a_replay_is_refused_behind_any_wait_and_a_report_states_no_reproduction_without_a_failed_exit()
+     {
         let done = wait(1, WaitState::Completed);
         for (replay, waits) in [
             (exited(0), vec![done.clone()]),
-            (Some(Outcome::Untyped), vec![done.clone()]),
+            (Some(Outcome::Untyped(job(1))), vec![done.clone()]),
             (None, vec![wait(1, WaitState::TimedOut)]),
             (None, vec![wait(1, WaitState::Cancelled)]),
             (exited(1), vec![done, wait(2, WaitState::TimedOut)]),
@@ -1010,7 +1083,7 @@ mod tests {
     #[test]
     fn a_completed_wait_whose_result_was_not_read_ends_the_run_ahead_of_the_report() {
         let waits = [wait(2, WaitState::Completed)];
-        for replay in [None, exited(1)] {
+        for replay in [None, exited(1), Some(Outcome::Untyped(job(1)))] {
             let (mut course, step) = woken_beside(replayed(replay), &[], &waits, &[event(1)]);
             assert_eq!(step, Move::Exit);
             assert_eq!(course.next(refused(RunRefusal::Denied)), Move::Exit);
@@ -1021,6 +1094,12 @@ mod tests {
     fn a_session_cut_at_the_call_cap_ends_the_run_and_plain_has_no_cap() {
         assert_eq!(behind_a_session(Event::Cut).1, Move::Exit);
         assert_eq!(reading().call_cap(), Some(32));
+        let turns = super::SESSION_CALLS_MAX + 4;
+        let most = crate::serve::run::LIMITS.turns;
+        assert!(
+            turns <= most,
+            "the calls, a context, a read, a judgment and a finish"
+        );
         let mut plain = Plain::default();
         assert_eq!(plain.call_cap(), None);
         let wake = context(Serves::Goal, &[], &[event(1)]);
@@ -1039,7 +1118,7 @@ mod tests {
             let answer = reply(RunReply::Effect(other.id, OperationState::Confirmed));
             assert_eq!(course.next(answer), Move::Exit, "{document}");
         }
-        let own = row("report", task_id(7), OperationState::Intended);
+        let own = intent("report");
         let mut course =
             woken_beside(intended(&own), std::slice::from_ref(&own), &[], &[event(1)]).0;
         let answer = reply(RunReply::Effect(suppression.id, OperationState::Confirmed));

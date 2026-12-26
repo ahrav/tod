@@ -926,6 +926,7 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         course: C,
         hosting: bool,
         behind: Vec<Event>,
+        log: Log,
     }
 
     impl<C: Course> Course for Hosted<C> {
@@ -933,6 +934,9 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
             if !std::mem::replace(&mut self.hosting, true) {
                 return Move::Session;
             }
+            let log = self.log.0.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(log.last(), Some(&Entry::Ended), "ahead of {event:?}");
+            drop(log);
             self.behind.push(event.clone());
             self.course.next(event)
         }
@@ -942,6 +946,7 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         }
     }
 
+    #[track_caller]
     fn hosts(
         course: impl Course + Send + 'static,
         frames: Vec<u8>,
@@ -959,11 +964,12 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
             course,
             hosting: false,
             behind: vec![],
+            log: log.clone(),
         };
         let (ended, behind) = guarded("the peer's loop", move || {
             (run_course(host, Some(link), &mut course), course.behind)
         });
-        assert_eq!(ended, Ended::NoStep);
+        assert_eq!(ended, Ended::NoStep, "{} answers", answers.len());
         let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
         (behind, log.clone())
     }
@@ -987,7 +993,8 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         assert_eq!(behind, [Event::Cut], "Busy behind {ahead} answers");
         let sends = log.iter().filter(|entry| **entry == asked(b"x"));
         assert_eq!(sends.count(), 32, "Busy behind {ahead} answers");
-        assert_eq!(log.last(), Some(&Entry::Ended));
+        let last = log.last();
+        assert_eq!(last, Some(&Entry::Ended), "Busy behind {ahead} answers");
     }
     let broken = Event::Ended(TurnEnd::Failed, vec![]);
     let relayed = hosts(Plain::default(), calls(33), &answers);

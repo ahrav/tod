@@ -15,7 +15,8 @@ Ticket 522 brought read (a), the typed delivery. This ticket brings the other tw
 task's compartment. Each blob is read under the task's own compartment. Neither read commits.
 
 **Read (c)** lists the task's operations by their index and takes the first that stands `Intended`. It gives the payload
-only where the row's id is one of the two ids that the task's judgments have at the row's destination.
+only where the row's id is one of the two ids that the task's judgments have at the row's destination. A row bound for the
+owner gives none: the kernel stores its own envelope there, and a request with those bytes would be wrapped again.
 
 **Read (d)** gives an exit code only where exactly one event carries the wait's correlation id, names the task, stands in
 its compartment and is `Handled`, and where its line types. Every other case with a `Completed` wait is "untyped", and no
@@ -38,9 +39,14 @@ from bytes that the replayed build writes. The log is also refused once the inst
 
 | The task's own operation | Move |
 |---|---|
-| `Intended`, with the bytes of read (c) for that id | the same kind is requested again with those bytes, as read |
+| `Intended`, with the bytes of read (c) for that id, and their hash is the row's | the same kind is requested again with those bytes, as read |
 | `Intended`, with no such bytes | the run ends with no step |
 | `Dispatched` | the same kind is requested with an empty payload |
+
+The course compares the bytes with the `payload_hash` of the row in the wake context, and refuses bytes past
+`JUDGMENT_BYTES_MAX` and a row bound for the owner, whose hash the context blanks. The fields of `Snapshot` are public, so
+a caller could else finish the task with bytes that no run judged, and the kernel would store their hash over the row's.
+The compare is with the context's row and not with a later state of the store.
 
 Behind an answer that reads `Confirmed` the course finishes the task and lists the context's pending events. `Failed` and `Unknown`, and an
 operation outside the two ids, end the run ahead of these rows.

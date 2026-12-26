@@ -362,7 +362,6 @@ mod acceptance {
             use crate::draws::{Drawn, Failure};
             use crate::jobs::Submit;
             use crate::peer::Ended;
-            use crate::route;
             use crate::seed::{Stream, tod_seed};
             use crate::sweep::Run;
             use crate::world::{World, private_destination};
@@ -384,6 +383,7 @@ mod acceptance {
                 let mut world = World::new(stream.draw());
                 world.hire();
                 let at = format!("TOD_SEED={seed}");
+                world.at.clone_from(&at);
                 (Case { at, world }, stream)
             }
 
@@ -395,27 +395,21 @@ mod acceptance {
                 fn unrelated(&mut self, stream: &mut Stream) {
                     for drawn in Drawn::unrelated(stream) {
                         self.world.host(drawn.script.clone());
-                        self.push(&drawn);
+                        self.world.deliver(&drawn.envelope);
                         self.world.step_to_idle();
                     }
                 }
 
-                fn push(&self, drawn: &Drawn) {
-                    let routed = route(drawn.envelope.as_bytes()).expect("a route");
-                    self.world.push(routed);
-                }
-
                 #[track_caller]
                 fn stored(&self, key: &str) -> tod_core::records::Event {
-                    let key = tod_core::records::DeliveryKey::new(key).expect("a key");
-                    let event = self.world.event(&self.world.triage, &key);
+                    let event = self.world.stored(key);
                     event.unwrap_or_else(|| panic!("{}: no event of {key:?}", self.at))
                 }
 
                 #[track_caller]
                 fn asks_a_replay(&mut self, drawn: &Drawn, ends: Ended) -> Parked {
                     self.world.host_replays(drawn.script(), Some(ends));
-                    self.push(drawn);
+                    self.world.deliver(&drawn.envelope);
                     let relayed = |pass: &PassKind| matches!(pass, PassKind::Relayed(turn) if turn.request == RequestKind::RunTool);
                     self.world.step_until(relayed);
                     let event = self.stored(&drawn.key);
@@ -467,13 +461,16 @@ mod acceptance {
                     let posted = self.world.posted();
                     let twice = [&bodies[..], bodies].concat();
                     assert!(posted.ends_with(&twice), "{}", self.at);
+                    let runs = self.world.run_tasks().into_iter();
+                    let runs = runs.filter(|task| *task == parked.task).count();
+                    assert_eq!(runs, 2, "{}: one run asks and one judges", self.at);
                     id
                 }
 
                 #[track_caller]
                 fn judged(&self, task: TaskId, id: OperationId, payload: &str) {
                     let (at, world) = (&self.at, &self.world);
-                    let row = world.tasks().into_iter().find(|row| row.id == task);
+                    let row = world.task(task);
                     assert_eq!(row.map(|row| row.state), Some(TaskState::Done), "{at}");
                     let rows = world.operations();
                     let own = rows.iter().filter(|row| row.task == task);
@@ -519,15 +516,13 @@ mod acceptance {
                     self.settled(parked, WaitState::Completed);
                     let completion = self.stored(key.as_str());
                     let handled = (completion.status, completion.task);
-                    assert_eq!(handled, (EventStatus::Handled, Some(parked.task)));
+                    assert_eq!(
+                        handled,
+                        (EventStatus::Handled, Some(parked.task)),
+                        "{}",
+                        self.at
+                    );
                     completion.id
-                }
-
-                fn past_the_lease(&self, task: TaskId) {
-                    let row = self.world.tasks().into_iter().find(|row| row.id == task);
-                    let expiry = row.and_then(|row| row.lease_expires_at);
-                    let expiry = expiry.expect("a lease").as_millis();
-                    self.world.set_clock(Timestamp::from_millis(expiry + 1));
                 }
             }
 
@@ -571,9 +566,10 @@ mod acceptance {
                 assert_eq!(asked, [(RequestKind::CommitStep, true)], "{}", case.at);
                 let gone = PassKind::Ended(EndCause::PeerGone);
                 assert_eq!(passes.last(), Some(&gone), "{}", case.at);
-                assert_eq!(case.stored(&new.key).status, EventStatus::Pending);
+                let status = case.stored(&new.key).status;
+                assert_eq!(status, EventStatus::Pending, "{}", case.at);
                 case.world.host_replays(new.script(), Some(Ended::Stepped));
-                case.past_the_lease(parked.task);
+                assert!(case.world.past_the_lease(parked.task), "{}", case.at);
                 case.world.step_to_idle();
                 let replay = (parked.job, case.stored(key.as_str()).id, 1);
                 let payload = new.reproduced(parked.event, replay);
@@ -609,7 +605,7 @@ mod acceptance {
                 case.finishes(&parked, "not started: no checkout");
                 let report = case.reported(&new, &parked, &new.report(parked.event));
                 let posted = case.world.posted();
-                case.push(&near);
+                case.world.deliver(&near.envelope);
                 case.world.step_to_idle();
                 case.repeats(&near, report);
                 case.submitted_once(&new, parked.job);
@@ -626,7 +622,7 @@ mod acceptance {
                 case.unrelated(&mut draw);
                 let parked = case.parks(&first);
                 case.world.host(second.script.clone());
-                case.push(&second);
+                case.world.deliver(&second.envelope);
                 case.world.step_to_idle();
                 let event = case.stored(&second.key);
                 let task = event.task.expect("a bound event");
@@ -649,7 +645,7 @@ mod acceptance {
                 let mut new = Drawn::said_new(&mut draw, &failure);
                 new.script.as_mut().expect("a script").bodies.truncate(1);
                 let body = &new.script().bodies[0];
-                let mut clean = Run::new(world, &new);
+                let mut clean = Run::new(world, &new, &at);
                 clean.drive();
                 let (sites, expected) = (clean.world.store().commits(), clean.outcome());
                 assert_eq!(clean.world.posted(), [body.clone(), body.clone()], "{at}");
@@ -668,21 +664,47 @@ mod acceptance {
                     assert_eq!(gained, owed, "{at}: the bodies behind the restart");
                 };
                 let (mut reached, mut marked) = (Vec::new(), None);
+                let mut left = Vec::new();
                 for site in 0..sites {
                     let at = format!("{at}: a kill behind {site} of {sites} commits");
-                    let mut run = Run::new(world, &new);
+                    let mut run = Run::new(world, &new, &at);
                     run.world.store().kill_after(site);
                     run.drive();
                     reached.push(run.world.store().commits());
+                    left.push(run.states());
                     if run.judgment().is_some_and(dispatched) {
                         marked = Some(site);
                     }
                     recovers(&mut run, &at);
                 }
                 assert_eq!(reached, (0..sites).collect::<Vec<_>>(), "{at}");
+                let (open, completed) = (Some(WaitState::Open), Some(WaitState::Completed));
+                for (task, wait, judgment) in [
+                    (TaskState::Running, open, None),
+                    (TaskState::Waiting, open, None),
+                    (TaskState::Running, completed, None),
+                    (
+                        TaskState::Running,
+                        completed,
+                        Some(OperationState::Intended),
+                    ),
+                    (
+                        TaskState::Running,
+                        completed,
+                        Some(OperationState::Dispatched),
+                    ),
+                    (
+                        TaskState::Running,
+                        completed,
+                        Some(OperationState::Confirmed),
+                    ),
+                ] {
+                    let states = (Some(task), wait, judgment);
+                    assert!(left.contains(&states), "{at}: no kill left {states:?}");
+                }
 
                 let at_submit = format!("{at}: a kill inside the submit");
-                let mut run = Run::new(world, &new);
+                let mut run = Run::new(world, &new, &at_submit);
                 run.world.jobs().die_inside_the_next_submit();
                 run.drive();
                 assert_eq!(run.world.submits().len(), 1, "{at_submit}");
@@ -696,11 +718,10 @@ mod acceptance {
                 assert_eq!(run.world.posted(), clean.world.posted(), "{at_submit}");
 
                 let at_send = format!("{at}: a kill behind the mark with no write");
-                let mut run = Run::new(world, &new);
+                let mut run = Run::new(world, &new, &at_send);
                 run.world.drop_next_send();
-                run.world
-                    .store()
-                    .kill_after(marked.expect("a site behind the mark"));
+                let marked = marked.unwrap_or_else(|| panic!("{at_send}: no site"));
+                run.world.store().kill_after(marked);
                 run.drive();
                 assert!(run.judgment().is_some_and(dispatched), "{at_send}");
                 assert!(run.world.writes().is_empty(), "{at_send}");

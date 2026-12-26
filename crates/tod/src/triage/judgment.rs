@@ -273,4 +273,45 @@ mod tests {
             ),
         );
     }
+
+    #[test]
+    fn the_longest_report_fits_the_bound_of_its_read() {
+        use crate::link::TurnEnd;
+        use crate::peer::document::{Act, check};
+        use crate::triage::inputs::JUDGMENT_BYTES_MAX;
+        use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
+
+        let at = Timestamp::from_millis(5);
+        let control = |length| "\u{1}".repeat(length);
+        let cause = r#"\""#.repeat(Statement::MAX_LEN);
+        let document = format!(r#"{{"act":"new","cause":"{cause}"}}"#);
+        let Ok(Act::New(suspected_cause)) = check(TurnEnd::EndTurn, document.as_bytes()) else {
+            panic!("a cause of quotes")
+        };
+        assert!(suspected_cause.is_some());
+        let report = Judgment::New {
+            v: FORM,
+            delivery: Delivery {
+                key: DeliveryKey::new(&control(DeliveryKey::MAX_LEN)).unwrap(),
+                ..delivery()
+            },
+            finding: finding(),
+            observed: Observed {
+                build: control(MAX_BUILD_LEN),
+                seed: u64::MAX,
+                invariant: control(MAX_INVARIANT_LEN),
+            },
+            reproduction: Some(Replay {
+                job: CorrelationId::mint(at, 0xc1).unwrap(),
+                event: EventId::mint(at, 0xe2).unwrap(),
+                exit: u8::MAX,
+            }),
+            suspected_cause,
+        };
+        let length = u64::try_from(report.payload().len()).unwrap();
+        let texts = 6 * (DeliveryKey::MAX_LEN + MAX_BUILD_LEN + MAX_INVARIANT_LEN);
+        let escaped = u64::try_from(texts + 2 * Statement::MAX_LEN).unwrap();
+        assert!(length > escaped, "{length}");
+        assert!(length <= JUDGMENT_BYTES_MAX, "{length}");
+    }
 }

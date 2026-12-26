@@ -49,7 +49,18 @@ pub struct World {
     sessions: OnceLock<Arc<Sessions>>,
     submits: Submits,
     hired: Option<(Arc<InMemoryPorts>, Arc<Jobs>)>,
+    pub at: String,
 }
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("a world of the failed case: {}", self.at);
+        }
+    }
+}
+
+pub const DRIVE_BOUND: usize = PASS_BOUND;
 
 struct Exits;
 
@@ -94,6 +105,7 @@ impl World {
             sessions: OnceLock::new(),
             submits: Submits::default(),
             hired: None,
+            at: String::new(),
         }
     }
 
@@ -212,9 +224,11 @@ impl World {
     /// `script`. The peer's loop of each later run ends as `ends` names it, or in any way for `None`.
     pub fn host_replays(&self, script: &Script, ends: Option<Ended>) {
         let sessions = self.sessions.get_or_init(|| Arc::new(Sessions::new()));
-        let (ports, sessions) = (self.ports(), sessions.clone());
-        let script = script.clone();
+        let (ports, sessions) = (self.ports.ports(), sessions.clone());
+        let (script, submitted) = (script.clone(), self.run_tasks.clone());
         self.runner.on_submit(Box::new(move |task| {
+            let mut tasks = submitted.lock().unwrap_or_else(PoisonError::into_inner);
+            tasks.push(task);
             let to = private_destination();
             let mut script = script.clone();
             if waits(&*ports.record_store, task).is_empty() {
@@ -259,7 +273,31 @@ impl World {
     }
 
     pub fn waits(&self, task: TaskId) -> Vec<(Wait, u64)> {
-        waits(&*self.ports().record_store, task)
+        waits(self.ports.record_store(), task)
+    }
+
+    pub fn task(&self, id: TaskId) -> Option<Task> {
+        self.tasks().into_iter().find(|row| row.id == id)
+    }
+
+    pub fn stored(&self, key: &str) -> Option<Event> {
+        let key = DeliveryKey::new(key).expect("a key");
+        self.event(&self.triage, &key)
+    }
+
+    pub fn deliver(&self, envelope: &str) {
+        let routed = tod::triage::route::route(envelope.as_bytes());
+        self.push(routed.expect("a route"));
+    }
+
+    /// When `task` has a recorded lease expiry, `past_the_lease` sets the clock to one millisecond after expiry and
+    /// returns `true`. Otherwise, it preserves the clock and returns `false`.
+    pub fn past_the_lease(&self, task: TaskId) -> bool {
+        let expiry = self.task(task).and_then(|row| row.lease_expires_at);
+        if let Some(expiry) = expiry {
+            self.set_clock(Timestamp::from_millis(expiry.as_millis() + 1));
+        }
+        expiry.is_some()
     }
 }
 
