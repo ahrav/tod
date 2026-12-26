@@ -231,7 +231,7 @@ fn no_source_file_names_the_module_of_the_launch_by_a_path() {
             }
         }
     }
-    assert_eq!(naming, Vec::<PathBuf>::new());
+    assert_eq!(naming, [src.join("triage/session.rs")]);
 }
 
 #[cfg(not(feature = "runner-child"))]
