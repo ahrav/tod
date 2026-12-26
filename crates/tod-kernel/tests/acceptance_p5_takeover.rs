@@ -1964,6 +1964,8 @@ fn peer_arrival(
 mod acceptance {
     mod p5 {
         use super::super::*;
+        use tod_core::records::TraceEntry;
+        use tod_core::verbs::ProviderPolicy;
 
         fn planned<const N: usize>(draws: &mut Stream, outputs: [u32; N]) -> [ModelPolicy; N] {
             outputs.map(|max_output| {
@@ -1982,6 +1984,20 @@ mod acceptance {
             });
             hand.start();
             (hand, task)
+        }
+
+        fn provider_policy(draws: &mut Stream) -> ProviderPolicy {
+            let base = policy(draws);
+            ProviderPolicy::new(base.model, base.instructions, 64)
+        }
+
+        fn provider_hand(world: &World, policy: &ProviderPolicy, runs: Vec<Vec<Step>>) -> Hand {
+            world.set_cap(ROOMY);
+            let mut hand = world.hand(64, None, |store| store);
+            let wait_budget = Cost::from_billionths(0);
+            hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
+            hand.play(tod_seed(), move |run| Role::once(runs[run].clone()));
+            hand
         }
 
         fn handoff(world: &World, task: TaskId) -> impl FnOnce() + Send + 'static {
@@ -8202,6 +8218,553 @@ mod acceptance {
                 assert_eq!(world.submitted().len(), 1, "{leg}");
                 assert_eq!(world.rig.wait(job).state, WaitState::Open, "{leg}");
             }
+        }
+
+        /// The leading `0xff` makes every 100-byte provider body invalid UTF-8.
+        fn provider_body(draws: &mut Stream) -> Vec<u8> {
+            let mut body = drawn_bytes(draws, 100, 100);
+            body[0] = 0xff;
+            body
+        }
+
+        fn asks(body: &[u8]) -> Step {
+            Step::Ask(RunRequest::ProviderCall(body.to_vec()))
+        }
+
+        #[track_caller]
+        fn forwarded(world: &World, policy: &ProviderPolicy, bodies: &[Vec<u8>]) {
+            let stand_in = world.rig.ports.model_access();
+            let sent = stand_in.forwards().into_iter();
+            let sent: Vec<_> = sent.map(|f| (f.model, f.max_output, f.body)).collect();
+            let want = bodies.iter().cloned();
+            let want: Vec<_> = want.map(|body| (policy.model.clone(), 64, body)).collect();
+            assert_eq!(sent, want, "each body reached the port once, as asked");
+            assert!(stand_in.calls().is_empty(), "no `call` was sent");
+        }
+
+        #[track_caller]
+        fn settled(world: &World, billionths: u64) {
+            let spend = world.spend().expect("a spend row");
+            assert!(spend.holds.is_empty(), "no hold stands");
+            assert_eq!(spend.settled.billionths(), billionths);
+        }
+
+        fn entries(world: &World, task: TaskId, label: TraceLabel) -> Vec<TraceEntry> {
+            let mut found = world.rig.trace_entries();
+            found.retain(|entry| entry.task == task && entry.kind == label.kind());
+            found
+        }
+
+        #[track_caller]
+        fn one_entry(world: &World, task: TaskId, label: TraceLabel) -> TraceEntry {
+            let mut found = entries(world, task, label);
+            assert_eq!(found.len(), 1, "one entry of the label: {found:?}");
+            found.remove(0)
+        }
+
+        fn held(world: &World, task: TaskId) -> (TaskState, Option<WorkerId>, u64) {
+            let row = world.rig.task(task).0;
+            (row.state, row.lease_holder, row.fencing_token.get())
+        }
+
+        #[test]
+        fn a_malformed_body_ends_no_run_and_the_next_task_is_served() {
+            let name = "a_malformed_body_ends_no_run_and_the_next_task_is_served";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = vec![provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let faulted = world.task("one");
+            let wake = Step::Ask(RunRequest::WakeContext);
+            let first = vec![asks(&bodies[0]), wake, Step::Handle(StepEnd::Finish)];
+            let runs = vec![first, vec![asks(&bodies[1])]];
+            let mut hand = provider_hand(&world, &policy, runs);
+            hand.start();
+            let served = world.task("other");
+            let stand_in = world.rig.ports.model_access();
+            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Invalid));
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(hand.stops(), 0, "the run goes on behind the fault");
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = hand.answered(1);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            forwarded(&world, &policy, &bodies);
+            for (task, end) in [(faulted, TraceLabel::Fault), (served, TraceLabel::Output)] {
+                let request = one_entry(&world, task, TraceLabel::Request);
+                assert_eq!(request.run, one_entry(&world, task, end).run, "{end:?}");
+            }
+        }
+
+        #[test]
+        fn a_model_call_that_faults_invalid_still_ends_its_run() {
+            let seed = tod_seed();
+            let name = "a_model_call_that_faults_invalid_still_ends_its_run";
+            let policy = policy(&mut Stream::new(seed, name));
+            let world = World::new();
+            let (mut hand, _) = model_hand(&world, seed, &policy);
+            let stand_in = world.rig.ports.model_access();
+            stand_in.fail_next(ModelError::new(ModelFault::Invalid, "an armed fault"));
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelStop));
+            assert_eq!(hand.reply(1), None, "the stopped request has no answer");
+            assert_eq!(stand_in.calls().len(), 1, "the faulted call was sent");
+        }
+
+        #[test]
+        fn a_provider_call_is_answered_by_its_outcome() {
+            let name = "a_provider_call_is_answered_by_its_outcome";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies: Vec<_> = (0..8).map(|_| provider_body(&mut draws)).collect();
+            let world = World::new();
+            let task = world.task("provider");
+            let first = bodies[..7].iter().map(|body| asks(body)).collect();
+            let runs = vec![first, vec![asks(&bodies[7])]];
+            let mut hand = provider_hand(&world, &policy, runs);
+            hand.start();
+            let lease = held(&world, task);
+            assert_eq!(lease.0, TaskState::Running);
+            let stand_in = world.rig.ports.model_access();
+            let recover = |recovery| Some(RunRefusal::Recover(recovery));
+            let (back_off, compact, retry) = (
+                recover(ModelRecovery::BackOff),
+                recover(ModelRecovery::Compact),
+                recover(ModelRecovery::Retry),
+            );
+            let invalid = Some(RunRefusal::Invalid);
+            let table = [
+                (ModelFault::Throttled, "throttled", 0, back_off),
+                (ModelFault::Overloaded, "overloaded", 0, back_off),
+                (ModelFault::TooLong, "too-long", 0, compact),
+                (ModelFault::Server, "server", 356_000, retry),
+                (ModelFault::Unknown, "unknown", 356_000, retry),
+                (ModelFault::Invalid, "invalid", 0, invalid),
+                (ModelFault::Unauthorized, "unauthorized", 0, None),
+            ];
+            assert_eq!(ModelFault::ALL, table.map(|(class, ..)| class));
+            let mut charged = 0;
+            for (at, (class, name, charge, refusal)) in table.into_iter().enumerate() {
+                stand_in.fail_next(ModelError::new(class, "an armed fault"));
+                let did = hand.did();
+                if refusal.is_some() {
+                    let refused = turn(did, RequestKind::ProviderCall).refused;
+                    assert_eq!(refused, None, "{name}");
+                } else {
+                    assert_eq!(did, PassKind::Ended(EndCause::ModelStop), "{name}");
+                }
+                let reply = hand.reply(at as u64 + 1);
+                assert_eq!(reply, refusal.map(RunReply::Refused), "{name}");
+                assert_eq!(hand.stops(), usize::from(refusal.is_none()), "{name}");
+                assert_eq!(held(&world, task), lease, "{name}: the lease stands");
+                forwarded(&world, &policy, &bodies[..=at]);
+                charged += charge;
+                settled(&world, charged);
+                let faults = entries(&world, task, TraceLabel::Fault);
+                assert_eq!(faults.len(), at + 1, "{name}: one fault entry a call");
+                let id = run_entry_id(faults[0].run, TraceLabel::Fault, at as u64);
+                let fault = faults.iter().find(|entry| entry.id == id);
+                let fault = fault.unwrap_or_else(|| panic!("{name}: no fault at position {at}"));
+                assert_eq!(fault.cost.billionths(), charge, "{name}");
+                let class = PayloadRef::Stored(ContentHash::of(name.as_bytes()));
+                assert_eq!(fault.payload_ref, class, "{name}");
+            }
+
+            world.at(world.expiry(task) + 1);
+            hand.start();
+            let lease = held(&world, task);
+            stand_in.shape_next(AnswerShape {
+                stop: Some(StopReason::Refused),
+                ..AnswerShape::default()
+            });
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::ModelRefused));
+            let output = payloads(&world, task, TraceLabel::Output).pop();
+            let output = output.expect("the refused answer is stored");
+            assert_eq!(hand.answered(1), RunReply::Model(output));
+            assert_eq!(hand.stops(), 1);
+            assert_eq!(held(&world, task), lease, "the lease stands");
+            forwarded(&world, &policy, &bodies);
+        }
+
+        #[test]
+        fn a_run_is_served_the_kind_of_its_policy_alone() {
+            let name = "a_run_is_served_the_kind_of_its_policy_alone";
+            let mut draws = Stream::new(tod_seed(), name);
+            let (model, provider) = (policy(&mut draws), provider_policy(&mut draws));
+            let body = provider_body(&mut draws);
+            let call = (RequestKind::ModelCall, RunRequest::ModelCall(body.clone()));
+            let forward = (RequestKind::ProviderCall, RunRequest::ProviderCall(body));
+            for (under_model, (kind, request)) in [(false, call), (true, forward)] {
+                let world = World::new();
+                world.task("kind");
+                let runs = vec![vec![Step::Ask(request)]];
+                let mut hand = provider_hand(&world, &provider, runs);
+                if under_model {
+                    let wait_budget = Cost::from_billionths(0);
+                    hand.worker = hand.worker.with_model(model.clone(), wait_budget);
+                }
+                hand.start();
+                refused_with_nothing_read(&world, &mut hand, kind);
+            }
+        }
+
+        #[track_caller]
+        fn refused_with_nothing_read(world: &World, hand: &mut Hand, kind: RequestKind) {
+            refused_at(world, hand, kind, 1);
+        }
+
+        #[track_caller]
+        fn refused_at(world: &World, hand: &mut Hand, kind: RequestKind, seq: u64) {
+            let stand_in = world.rig.ports.model_access();
+            let seen = |hand: &Hand| {
+                let sent = (stand_in.calls().len(), stand_in.forwards().len());
+                let rows = snapshot(world.rig.observer());
+                let blobs = (hand.puts(), hand.puts.gets(), hand.puts.withins());
+                let reads = (
+                    hand.store.gets(),
+                    hand.store.page_reads(),
+                    hand.store.due_read_indexes(),
+                    hand.store.lookups(),
+                    hand.store.wait_limits(),
+                );
+                (rows, hand.commits(), blobs, reads, sent)
+            };
+            let before = seen(hand);
+            assert_eq!(turn(hand.did(), kind).refused, None);
+            let reply = hand.answered(seq);
+            assert_eq!(reply, RunReply::Refused(RunRefusal::Invalid));
+            assert_eq!(seen(hand), before, "{kind:?} reads and writes nothing");
+        }
+
+        #[test]
+        fn the_other_kind_is_refused_behind_a_served_call_and_a_stored_wait() {
+            let name = "the_other_kind_is_refused_behind_a_served_call_and_a_stored_wait";
+            let mut draws = Stream::new(tod_seed(), name);
+            let (model, provider) = (policy(&mut draws), provider_policy(&mut draws));
+            let body = provider_body(&mut draws);
+            let call = (RequestKind::ModelCall, RunRequest::ModelCall(body.clone()));
+            let forward = (RequestKind::ProviderCall, RunRequest::ProviderCall(body));
+            let legs = [
+                (false, forward.clone(), call.clone()),
+                (true, call, forward),
+            ];
+            for (under_model, served, refused) in legs {
+                let world = World::new();
+                world.task("kind");
+                let wait = wait_on(world.rig.correlation(), START + LONG);
+                let store = RunRequest::RegisterWait(wait);
+                let asked = [served.1, store, refused.1].map(Step::Ask);
+                let effect = Step::Effect {
+                    kind: EffectKind::new("report").unwrap(),
+                    destination: tracker(),
+                };
+                let runs = vec![asked.into_iter().chain([effect]).collect()];
+                let mut hand = provider_hand(&world, &provider, runs);
+                if under_model {
+                    let wait_budget = Cost::from_billionths(0);
+                    hand.worker = hand.worker.with_model(model.clone(), wait_budget);
+                }
+                hand.start();
+                assert_eq!(turn(hand.did(), served.0).refused, None);
+                let answer = hand.answered(1);
+                assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+                assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                assert_eq!(hand.answered(2), RunReply::Wait(WaitState::Open));
+                refused_at(&world, &mut hand, refused.0, 3);
+                assert_eq!(turn(hand.did(), RequestKind::RequestEffect).refused, None);
+                let reply = hand.answered(4);
+                let confirmed = matches!(reply, RunReply::Effect(_, OperationState::Confirmed));
+                assert!(
+                    confirmed,
+                    "the refused request starts no read and plan: {reply:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_provider_call_under_no_policy_is_refused_with_nothing_read() {
+            let name = "a_provider_call_under_no_policy_is_refused_with_nothing_read";
+            let body = provider_body(&mut Stream::new(tod_seed(), name));
+            let world = World::new();
+            world.task("bare");
+            world.set_cap(ROOMY);
+            let mut hand = world.hand(64, None, |store| store);
+            hand.play(tod_seed(), move |_| Role::once(vec![asks(&body)]));
+            hand.start();
+            refused_with_nothing_read(&world, &mut hand, RequestKind::ProviderCall);
+        }
+
+        #[test]
+        fn an_empty_body_and_a_spaced_one_are_forwarded_as_asked() {
+            let name = "an_empty_body_and_a_spaced_one_are_forwarded_as_asked";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let inner = provider_body(&mut draws);
+            let spaced = [b" \t\n\x0c\r", &inner[..], b"\r\x0c\n\t "].concat();
+            let zeroed = [&[0][..], &inner[..], &[0][..]].concat();
+            let bodies = vec![Vec::new(), spaced, zeroed, b" \n".to_vec()];
+            let world = World::new();
+            world.task("bodies");
+            let runs = vec![bodies.iter().map(|body| asks(body)).collect()];
+            let mut hand = provider_hand(&world, &policy, runs);
+            hand.start();
+            for at in 1..=bodies.len() as u64 {
+                assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+                let answer = hand.answered(at);
+                assert!(
+                    matches!(answer, RunReply::Model(_)),
+                    "body {at}: {answer:?}"
+                );
+            }
+            forwarded(&world, &policy, &bodies);
+        }
+
+        fn past_the_term(world: &World) -> impl Fn() + Send + Sync + 'static {
+            let observer = world.rig.worker_store();
+            move || observer.advance(31_000)
+        }
+
+        #[test]
+        fn a_provider_call_past_the_lease_s_term_is_answered_under_one_worker() {
+            let name = "a_provider_call_past_the_lease_s_term_is_answered_under_one_worker";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = vec![provider_body(&mut draws)];
+            let mut world = World::new();
+            let returned = world.keep_answers();
+            let task = world.task("long");
+            let wake = Step::Ask(RunRequest::WakeContext);
+            let runs = vec![vec![asks(&bodies[0]), wake]];
+            let mut hand = provider_hand(&world, &policy, runs);
+            hand.start();
+            let stand_in = world.rig.ports.model_access();
+            stand_in.on_call(Box::new(past_the_term(&world)));
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = returned.one();
+            assert_eq!(answer.output.len(), 32);
+            assert_eq!(hand.answered(1), RunReply::Model(answer.output.clone()));
+            forwarded(&world, &policy, &bodies);
+            settled(&world, 228_000);
+            let run = one_entry(&world, task, TraceLabel::Checkpoint).run;
+            for label in [TraceLabel::Request, TraceLabel::Output] {
+                assert_eq!(one_entry(&world, task, label).run, run, "{label:?}");
+            }
+            assert_eq!(payloads(&world, task, TraceLabel::Output), [answer.output]);
+            let now = || world.rig.observer().now().unwrap().as_millis();
+            assert!(now() > world.expiry(task), "the call outlasted the lease");
+            let pass = hand.worker.pass();
+            assert!(pass.renewed, "the next pass renews");
+            assert_eq!(turn(pass.did, RequestKind::WakeContext).refused, None);
+            let (_, _, token) = held(&world, task);
+            assert_eq!((token, world.expiry(task)), (1, now() + 30_000));
+        }
+
+        #[test]
+        fn a_provider_call_past_the_term_is_paid_twice_under_two_workers() {
+            let name = "a_provider_call_past_the_term_is_paid_twice_under_two_workers";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = vec![provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let task = world.task("shared");
+            let effect = Step::Effect {
+                kind: EffectKind::new("report").unwrap(),
+                destination: tracker(),
+            };
+            let hand = |body| {
+                let runs = vec![vec![asks(body), effect.clone()]];
+                provider_hand(&world, &policy, runs)
+            };
+            let (mut first, second) = (hand(&bodies[0]), hand(&bodies[1]));
+            first.start();
+            let first_run = one_entry(&world, task, TraceLabel::Checkpoint).run;
+            let second = Arc::new(Mutex::new(second));
+            let (rival, late) = (Mutex::new(Some(second.clone())), past_the_term(&world));
+            let stand_in = world.rig.ports.model_access();
+            stand_in.on_call(Box::new(move || {
+                let rival = locked(&rival).take();
+                if let Some(rival) = rival {
+                    late();
+                    locked(&rival).start();
+                }
+            }));
+            assert_eq!(first.did(), PassKind::Ended(EndCause::LeaseLost));
+            assert_eq!(first.reply(1), None, "the first run reads no answer");
+            assert_eq!(first.stops(), 1);
+            let (_, _, token) = held(&world, task);
+            assert_eq!(token, 2, "the second worker claimed inside the call");
+            let output = one_entry(&world, task, TraceLabel::Output);
+            assert_eq!(output.run, first_run);
+            assert_eq!(output.cost.billionths(), 228_000);
+            settled(&world, 228_000);
+
+            let mut second = locked(&second);
+            assert_eq!(turn(second.did(), RequestKind::ProviderCall).refused, None);
+            let answer = second.answered(1);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            forwarded(&world, &policy, &bodies);
+            settled(&world, 456_000);
+            assert_eq!(turn(second.did(), RequestKind::RequestEffect).refused, None);
+            let reply = second.answered(2);
+            let RunReply::Effect(id, OperationState::Confirmed) = reply else {
+                panic!("the effect is confirmed: {reply:?}");
+            };
+            let rows = world.rig.observer().scan(RecordKind::Operation).unwrap();
+            let rows: Vec<_> = rows.iter().map(|row| row.record().key()).collect();
+            assert_eq!(rows, [Key::Operation(id)], "one ledger operation");
+            assert_eq!(world.rig.operation(id).task, task);
+            let destination = world.rig.ports.destination();
+            assert_eq!(destination.sends(&tracker()), [id], "dispatched once");
+            assert_eq!(destination.writes(&tracker()).len(), 1);
+        }
+
+        #[test]
+        fn a_model_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let seed = tod_seed();
+            let name = "a_model_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let world = World::new();
+            world.set_cap(ROOMY);
+            world.task("paused");
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            hand.play(seed, |_| {
+                Role::once(vec![Step::Ask(RunRequest::ModelCall(b"turn".to_vec())); 2])
+            });
+            hand.start();
+            world.rig.pause();
+            let spend = world.spend();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::ModelCall).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            let stand_in = world.rig.ports.model_access();
+            let sent = || (stand_in.calls().len(), stand_in.forwards().len());
+            assert_eq!(sent(), (0, 0), "the paused call sends nothing");
+            assert_eq!(world.spend(), spend, "the paused call holds nothing");
+            assert_eq!(snapshot(world.rig.observer()), before);
+            world.rig.resume();
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            assert!(matches!(hand.answered(2), RunReply::Model(_)));
+            assert_eq!(sent(), (1, 0), "the run's next call is served");
+        }
+
+        fn paused_behind_the_input(name: &str, resumed: bool) {
+            let seed = tod_seed();
+            let [policy] = planned(&mut Stream::new(seed, name), [16]);
+            let world = World::new();
+            let (mut hand, task) = model_hand(&world, seed, &policy);
+            let resume = resumed.then(|| peer_put(&world.rig, world.rig.store_scope(None)));
+            let mut moves = Some((world.rig.pause_hook(), resume));
+            hand.store.record_commits(move |tx| {
+                let mut puts = tx.puts().iter().map(|put| put.record());
+                let input = TraceLabel::Input.kind();
+                if puts.any(|put| matches!(put, Record::TraceEntry(entry) if entry.kind == input)) {
+                    let (pause, resume) = moves.take().expect("one input commit");
+                    pause();
+                    if let Some(resume) = resume {
+                        resume();
+                    }
+                }
+            });
+            let tried = hand.store.commit_attempts().len();
+            let refused = turn(hand.did(), RequestKind::ModelCall).refused;
+            assert_eq!(refused, Some(KernelError::OutcomeUnknown));
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(1), unknown);
+            let conflict = Err(CommitError::Conflict(Key::Scope(ScopeId::STORE)));
+            assert_eq!(
+                hand.store.commit_attempts()[tried..],
+                [Ok(()), Ok(()), conflict, Ok(())],
+                "the hold, the input, the refused request and the settle"
+            );
+            assert_eq!(payloads(&world, task, TraceLabel::Input), [b"turn"]);
+            assert!(payloads(&world, task, TraceLabel::Request).is_empty());
+            let spend = world.spend().unwrap();
+            assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
+            let stand_in = world.rig.ports.model_access();
+            assert_eq!((stand_in.calls().len(), stand_in.forwards().len()), (0, 0));
+            let store = world.rig.row(&Key::Scope(ScopeId::STORE));
+            let paused =
+                matches!(store.record(), Record::Scope(scope) if scope.paused_at.is_some());
+            let moved = if resumed { (false, 2) } else { (true, 1) };
+            assert_eq!((paused, store.version()), moved, "the store's row");
+        }
+
+        #[test]
+        fn a_pause_behind_a_model_turn_s_input_reads_outcome_unknown_and_the_input_stands() {
+            let name =
+                "a_pause_behind_a_model_turn_s_input_reads_outcome_unknown_and_the_input_stands";
+            paused_behind_the_input(name, false);
+        }
+
+        #[test]
+        fn a_pause_and_its_resume_behind_a_model_turn_s_input_read_outcome_unknown() {
+            let name = "a_pause_and_its_resume_behind_a_model_turn_s_input_read_outcome_unknown";
+            paused_behind_the_input(name, true);
+        }
+
+        #[test]
+        fn a_provider_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let name = "a_provider_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = [provider_body(&mut draws), provider_body(&mut draws)];
+            let world = World::new();
+            let task = world.task("paused");
+            let run = bodies.iter().map(|body| asks(body)).collect();
+            let mut hand = provider_hand(&world, &policy, vec![run]);
+            hand.start();
+            world.rig.pause();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            forwarded(&world, &policy, &[]);
+            let after = snapshot(world.rig.observer());
+            assert_eq!(after, before, "no entry and no hold stands");
+            world.rig.resume();
+            assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+            let answer = hand.answered(2);
+            assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+            forwarded(&world, &policy, &bodies[1..]);
+            one_entry(&world, task, TraceLabel::Request);
+            settled(&world, 228_000);
+        }
+
+        #[test]
+        fn a_tool_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on() {
+            let seed = tod_seed();
+            let name = "a_tool_call_under_the_store_s_pause_reads_denied_and_its_run_goes_on";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let world = World::new();
+            let task = world.task("paused");
+            let mut hand = world.plain(64);
+            hand.play(seed, move |_| {
+                Role::once(vec![Step::Ask(RunRequest::RunTool(input.clone())); 2])
+            });
+            hand.start();
+            world.rig.pause();
+            let before = snapshot(world.rig.observer());
+            let refused = turn(hand.did(), RequestKind::RunTool).refused;
+            assert_eq!(refused, Some(KernelError::Paused));
+            assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
+            assert_eq!(snapshot(world.rig.observer()), before, "no wait is stored");
+            assert_eq!((world.live(), world.submitted()), (vec![], vec![]));
+            world.rig.resume();
+            let gets = hand.store.gets().len();
+            assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+            let gets = hand.store.gets().split_off(gets);
+            let waits = gets.iter().filter(|key| matches!(key, Key::Wait(_)));
+            assert_eq!(waits.count(), 0, "the relay reloads no wait: {gets:?}");
+            let waits = world.waits_of(task);
+            let [wait] = &waits[..] else {
+                panic!("one wait of the served call: {waits:?}");
+            };
+            assert_eq!(wait.state, WaitState::Open);
+            assert_eq!(hand.answered(2), RunReply::Correlation(wait.correlation_id));
+            assert_eq!(world.submitted().len(), 1, "the served call submits once");
         }
     }
 }

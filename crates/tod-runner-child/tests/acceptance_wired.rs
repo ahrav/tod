@@ -33,6 +33,7 @@ mod acceptance {
         use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest};
         use tod_kernel::{EndCause, KernelError, PassKind, RequestKind};
         use tod_runner_child::Launch;
+        use tod_runner_child::wire;
 
         use crate::peer::{self, Draws, GRACE, Hook, Part, Peer};
         use crate::world::{self, Bare, TASK_ROLE, Wired, World};
@@ -56,6 +57,8 @@ mod acceptance {
         const PAGING_ROLE: &str = "paging";
         const MIXED: &str = "child_pages_rows_of_other_states_in_key_order";
         const PAGING_MIXED_ROLE: &str = "paging-mixed";
+        const FORWARDED: &str = "a_provider_body_at_the_frame_bound_crosses_a_child_frame";
+        const PROVIDER_ROLE: &str = "provider";
         const STRICT: &str = "unarmed_comparison_fails_at_a_lost_peer";
         /// In `marked-kill-<k>`, `k` counts the replies the peer reads before SIGKILL.
         const MARKED_KILL_ROLE: &str = "marked-kill-";
@@ -84,6 +87,7 @@ mod acceptance {
                     Part::Script(Box::new(ExitBehindReport { script, calls: 0 }), hook)
                 }
                 PAGING_ROLE => Part::script(PagingPeer::default()),
+                PROVIDER_ROLE => Part::script(ProviderPeer(seed)),
                 PAGING_MIXED_ROLE => Part::script(PagingPeer {
                     small: true,
                     ..PagingPeer::default()
@@ -1249,6 +1253,78 @@ mod acceptance {
                 peer::gone(pid),
                 "the peer {pid} is reaped once the adapter drops"
             );
+        }
+
+        fn widest_body(seed: u64) -> Vec<u8> {
+            Draws::new(seed).bytes(1_048_577)
+        }
+
+        struct ProviderPeer(u64);
+
+        impl ScriptedPeer for ProviderPeer {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                PeerMove::Ask(match reply {
+                    None => RunRequest::ProviderCall(widest_body(self.0)),
+                    Some(RunReply::Model(answer)) => {
+                        let payload = [&world::effect_payload(self.0)[..], answer].concat();
+                        let (kind, tracker) = (world::comment(), world::tracker());
+                        RunRequest::RequestEffect(EffectRequest::new(kind, tracker, payload))
+                    }
+                    Some(_) => return PeerMove::Exit,
+                })
+            }
+        }
+
+        #[test]
+        fn a_provider_body_at_the_frame_bound_crosses_a_child_frame() {
+            peer::play(roles);
+            let seed = peer::seed();
+            let mut world = World::new(seed, &["provider-task".to_owned()]);
+            let (model, rules) = (
+                world.policy.model.clone(),
+                world.policy.instructions.clone(),
+            );
+            let policy = tod_core::verbs::ProviderPolicy::new(model.clone(), rules, 64);
+            world.provider = Some(policy);
+            let mut wired = Wired::new(world, launch(FORWARDED, PROVIDER_ROLE, seed));
+            let mut turns = Vec::new();
+            let end = wired.drive(|_, did| {
+                if let PassKind::Relayed(turn) = did {
+                    turns.push((turn.request, turn.refused.clone()));
+                }
+                matches!(did, PassKind::Ended(_))
+            });
+            assert_eq!(end, PassKind::Ended(EndCause::PeerGone), "{turns:?}");
+            let relayed = [RequestKind::ProviderCall, RequestKind::RequestEffect];
+            assert_eq!(turns, relayed.map(|kind| (kind, None)));
+            let stand_in = wired.world.ports.model_access();
+            assert!(stand_in.calls().is_empty(), "no `call` was sent");
+            let forwards = stand_in.forwards();
+            let [sent] = &forwards[..] else {
+                panic!("one forward: {}", forwards.len());
+            };
+            assert_eq!((&sent.model, sent.max_output), (&model, 64));
+            let same = sent.body == widest_body(seed);
+            assert!(same, "the port read the child's body byte for byte");
+            let echoes = wired.world.echoes();
+            let [(_, said, returned)] = &echoes[..] else {
+                panic!("one task: {echoes:?}");
+            };
+            assert_eq!(said.len(), 32);
+            assert_eq!(
+                std::slice::from_ref(said),
+                &returned[..],
+                "the peer read the answer"
+            );
+        }
+
+        #[test]
+        fn a_provider_call_one_byte_past_the_frame_bound_is_not_encoded() {
+            let widest = RunRequest::ProviderCall(vec![0; 1_048_577]);
+            let frame = wire::request_frame(&widest).expect("a body at the bound encodes");
+            assert!(wire::read_request(&mut &frame[..]) == Ok(Some(widest)));
+            let over = RunRequest::ProviderCall(vec![0; 1_048_578]);
+            assert!(wire::request_frame(&over) == Err(wire::Fault::Encode));
         }
     }
 }

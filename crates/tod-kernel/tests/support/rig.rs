@@ -149,6 +149,31 @@ impl Rig {
         assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
     }
 
+    pub fn store_scope(&self, paused_at: Option<Timestamp>) -> Record {
+        let mut store = Scope::store(self.at());
+        store.paused_at = paused_at;
+        Record::Scope(store)
+    }
+
+    pub fn bent_store_scope(&self, paused_at: Option<Timestamp>) -> Record {
+        let mut store = Scope::store(self.at());
+        store.authority = store.authority.with_publish(tracker());
+        store.paused_at = paused_at;
+        Record::Scope(store)
+    }
+
+    pub fn pause(&self) {
+        self.put(self.store_scope(Some(self.at())));
+    }
+
+    pub fn resume(&self) {
+        self.put(self.store_scope(None));
+    }
+
+    pub fn pause_hook(&self) -> impl FnOnce() + Send + 'static {
+        peer_put(self, self.store_scope(Some(self.at())))
+    }
+
     pub fn row(&self, key: &Key) -> Versioned {
         self.observer().get(key).unwrap().expect("a stored record")
     }
