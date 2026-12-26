@@ -92,9 +92,11 @@ Eight limits stand:
   A process of the service's own user, or one that can write a directory above the root, can put another name in
   place behind a check. The caller keeps what stands above the root from other users, and leaves the root's mode.
 - `open` sees the loss of `instances/` or of `jobs/` by a later part that stands, and that of `jobs/` also by an
-  issued instance. A root that lost all three parts reads as a first `open` that a kill cut, and is completed. A
-  loss of the host's unsynced writes that keeps a later part alone is refused, and an operator then decides on the
-  root.
+  issued instance. A root that lost all three parts reads as a first `open` that a kill cut, and is completed. So
+  does a root with no issued instance that lost `jobs/` and `scratch/` together. A later part that is a link with
+  no target counts as standing, so `open` refuses the loss beside it. An operator who removes that link behind the
+  refusal can reach either of the two states, so the rule holds the root up to that act. A loss of the host's
+  unsynced writes that keeps a later part alone is refused, and an operator then decides on the root.
 - A failed step leaves the name free on a local file system. Over a network file system a `rename`, a `link` or an
   exclusive create that answers an error can have applied, and `Unavailable` is then false. So the caller gives a
   root whose three parts stand on one local file system that holds hard links, and `open` does not check it. A device

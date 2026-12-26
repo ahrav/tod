@@ -170,8 +170,12 @@ fn open_parts(root: &Path, flags: Option<i32>) -> io::Result<()> {
         if name == JOBS && issued {
             later = Some("an issued instance");
         }
-        let stands = root.join(name).try_exists();
-        if stands.map_err(|error| of(name, error))? {
+        let stands = match fs::symlink_metadata(root.join(name)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(of(name, error)),
+        };
+        if stands {
             later = Some(name);
         } else if let Some(later) = later {
             let lost = format!("{name} is absent beside {later}");

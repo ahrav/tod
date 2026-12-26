@@ -7,6 +7,16 @@ This entry narrows one sentence of `288-a-stored-tool-call-whose-job-is-gone-is-
 "So a cancel cannot race a first submit that a stalled earlier holder still has under way: that submit names the
 lost instance and is refused."
 
+The adapter also ends what another sentence of that entry says of the workspace:
+
+"A task can park while the sandbox holds no job for its call: the workspace ships the compute and sandbox ports in
+memory alone, so a host restart loses each job and each instance, and a first submit answered with an unknown
+outcome that accepted nothing leaves the same state with no restart."
+
+The workspace now ships the two ports over a directory as well, and a process that opens that directory again reads
+each job and each instance. The service of the package `tod` still wires the in-memory adapters, so there a restart
+loses both. The rest of the sentence stands.
+
 Every other sentence of that entry stands. The code is cited as it reads at `9094d492`; the measured row keeps its
 own revision, `4a701fc1`.
 

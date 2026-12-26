@@ -196,6 +196,33 @@ fn open_makes_no_lost_part_again_and_completes_a_root_that_a_kill_left() {
 }
 
 #[test]
+fn open_makes_no_lost_jobs_again_beside_a_scratch_that_links_to_no_target() {
+    let case = Case::new("lost-jobs");
+    case.open();
+    let [jobs, scratch] = ["jobs", "scratch"].map(|name| case.root().join(name));
+    fs::remove_dir(&jobs).expect("jobs is empty behind a first open");
+    fs::remove_dir(&scratch).expect("scratch is empty behind a first open");
+    symlink(case.root().join("absent"), &scratch).expect("link scratch to no target");
+    assert_eq!(opened(&case), UNAVAILABLE);
+    assert!(!jobs.exists(), "open makes no second jobs");
+    case.finish();
+}
+
+#[test]
+fn open_makes_no_lost_instances_again_beside_a_jobs_that_links_to_no_target() {
+    let case = Case::new("lost-instances");
+    case.open();
+    let [instances, jobs, scratch] = PARTS.map(|name| case.root().join(name));
+    for part in [&instances, &jobs, &scratch] {
+        fs::remove_dir(part).expect("each part is empty behind a first open");
+    }
+    symlink(case.root().join("absent"), &jobs).expect("link jobs to no target");
+    assert_eq!(opened(&case), UNAVAILABLE);
+    assert!(!instances.exists(), "open makes no second instances");
+    case.finish();
+}
+
+#[test]
 fn open_refuses_each_bit_of_a_group_or_of_others_on_the_root_and_on_each_part() {
     let case = Case::new("bits");
     case.open();
