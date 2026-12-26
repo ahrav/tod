@@ -1877,7 +1877,7 @@ mod one_tls_provider {
             assert_eq!(faults(&text), Vec::<&str>::new(), "{}", manifest.display());
             naming += usize::from(text.lines().any(names_the_library));
         }
-        assert_eq!(naming, 2, "the listener's crate and the package `tod`");
+        assert_eq!(naming, 3, "the listener, `tod-front` and the package `tod`");
         let own = std::fs::read_to_string(crate_dir().join("Cargo.toml")).expect("the manifest");
         let line = own.lines().find(|line| names_the_library(line));
         let line = line.expect("the listener's line for the TLS library");
