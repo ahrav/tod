@@ -11015,11 +11015,15 @@ mod the_status_judges_a_root_as_a_start_does {
             }
         }
 
-        fn judged(case: &Case, fns: HostFns) -> Result<setup::Opened, Refusal> {
+        fn judged_by(case: &Case, fns: HostFns) -> Result<setup::Opened, Refusal> {
             let data = case.layout().data().to_path_buf();
             let lease = tod::stores::lock(&data).expect("the root's lease");
             let clock = StoreClock::at(START).host();
             setup::judge(&data, user(case), &clock, lease, fns)
+        }
+
+        fn judged(case: &Case) -> Result<setup::Opened, Refusal> {
+            judged_by(case, fns())
         }
 
         /// `pass` copies every frame of the log through a second connection beside the store's handle.
@@ -11096,17 +11100,21 @@ mod the_status_judges_a_root_as_a_start_does {
             events.filter(stands).collect()
         }
 
-        fn refused_with(case: Case, main: &Path, index: &[u8], found: &str) {
+        fn refuses(case: &Case, fns: HostFns, main: &Path, index: &[u8], found: &str) {
             let refusal = Refusal::new(Reason::Stores, main.display(), found);
-            assert_eq!(judged(&case, fns()).map(drop), Err(refusal));
+            assert_eq!(judged_by(case, fns).map(drop), Err(refusal));
             let kept = fs::read(beside(main, "-shm")).expect("the index");
             assert!(kept == index, "the refusal changed the index");
+        }
+
+        fn refused_with(case: Case, main: &Path, index: &[u8], found: &str, at_the_next: &str) {
+            refuses(&case, fns(), main, index, found);
+            refuses(&case, fns(), main, index, at_the_next);
             case.finish();
         }
 
-        #[test]
-        fn s10_a_start_over_lost_last_writes_reads_each_event_ahead_of_the_loss() {
-            let records = Records::new("lost-writes-last");
+        fn lost_last_writes(name: &str) -> (Case, PathBuf, Image, Image) {
+            let records = Records::new(name);
             records.commit(0..12);
             pass(&records.main);
             records.commit(12..15);
@@ -11117,10 +11125,52 @@ mod the_status_judges_a_root_as_a_start_does {
             let (case, main, cached) = records.killed();
             assert!(moment.0[1][..32] != cached.0[1][..32], "a log anew");
             holds(&main, &moment.0[0], &moment.0[1]);
-            let opened = judged(&case, fns()).expect("the start comes up");
+            (case, main, moment, cached)
+        }
+
+        #[test]
+        fn s10_a_start_over_lost_last_writes_reads_each_event_ahead_of_the_loss() {
+            let (case, ..) = lost_last_writes("lost-writes-last");
+            let opened = judged(&case).expect("the start comes up");
             let ahead: Vec<u64> = (0..15).collect();
             assert_eq!(present(&opened, 0..63), ahead);
             drop(opened);
+            case.finish();
+        }
+
+        #[test]
+        fn s10_a_main_file_that_left_the_cache_ahead_of_the_first_read_is_refused_at_each_start() {
+            let (case, main, moment, cached) = lost_last_writes("lost-writes-reclaimed");
+            let mut stands = moment.0[0].clone();
+            stands.resize(cached.0[0].len(), 0);
+            assert!(stands != cached.0[0], "the second pass wrote the main file");
+            fs::write(&main, &stands).expect("the volume's main file at its cached length");
+            let unadvised = HostFns {
+                advise: |file| panic!("an advice on {file:?}"),
+                ..fns()
+            };
+            for _ in 0..2 {
+                refuses(&case, unadvised, &main, &cached.0[2], TAIL);
+            }
+            case.finish();
+        }
+
+        #[test]
+        fn s10_a_start_behind_an_advice_that_failed_on_the_log_is_refused_by_tail() {
+            let (case, main, _, cached) = lost_last_writes("lost-writes-last-advice");
+            let failing = HostFns {
+                advise: |file| {
+                    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                    match path.to_string_lossy().ends_with("-wal") {
+                        true => Err(io::ErrorKind::TimedOut.into()),
+                        false => from_the_volume(file),
+                    }
+                },
+                ..fns()
+            };
+            let found = format!("the advice on the log of {}: timed out", main.display());
+            refuses(&case, failing, &main, &cached.0[2], &found);
+            refuses(&case, fns(), &main, &cached.0[2], TAIL);
             case.finish();
         }
 
@@ -11142,7 +11192,7 @@ mod the_status_judges_a_root_as_a_start_does {
                  directory of one copy",
                 main.display()
             );
-            refused_with(case, &main, &cached.0[2], &found);
+            refused_with(case, &main, &cached.0[2], &found, INDEX);
         }
 
         #[test]
@@ -11156,10 +11206,30 @@ mod the_status_judges_a_root_as_a_start_does {
             let (case, main, cached) = records.killed();
             assert!(before.0[0] != cached.0[0], "the pass wrote the main file");
             holds(&main, &before.0[0], &cached.0[1]);
-            let opened = judged(&case, fns()).expect("the start comes up");
+            let opened = judged(&case).expect("the start comes up");
             let every: Vec<u64> = (0..20).collect();
             assert_eq!(present(&opened, 0..20), every);
             drop(opened);
+            case.finish();
+        }
+
+        #[test]
+        fn s12_a_start_behind_a_lease_that_was_lost_ahead_of_the_cut_is_refused_by_index() {
+            let records = Records::new("lost-writes-pass-lease");
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..20);
+            let before = records.image();
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            holds(&main, &before.0[0], &cached.0[1]);
+            let unleased = HostFns {
+                leased: |_| Ok(false),
+                ..fns()
+            };
+            let found = format!("no sole lease stood on {} or its log", main.display());
+            refuses(&case, unleased, &main, &cached.0[2], &found);
+            refuses(&case, fns(), &main, &cached.0[2], INDEX);
             case.finish();
         }
 
@@ -11176,7 +11246,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 let (case, main, cached) = records.killed();
                 assert!(before.0[1][..32] != cached.0[1][..32], "a log anew");
                 holds(&main, &before.0[0], &cached.0[1]);
-                refused_with(case, &main, &cached.0[2], TAIL);
+                refused_with(case, &main, &cached.0[2], TAIL, TAIL);
             }
         }
 
@@ -11231,7 +11301,7 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!(fns().read_pairs(&mains), None);
             let index = fs::metadata(beside(&main, "-shm")).expect("the index");
             assert_eq!(index.len(), 3, "the cut");
-            let opened = judged(&case, fns()).expect("the start comes up");
+            let opened = judged(&case).expect("the start comes up");
             reads_every_spooled(&opened);
             drop(opened);
             case.finish();
@@ -11244,7 +11314,10 @@ mod the_status_judges_a_root_as_a_start_does {
             let index = beside(&main, "-shm");
             mode(&index, 0o400);
             if File::options().write(true).open(&index).is_ok() {
-                eprintln!("passed over: this process writes a file of mode 0400");
+                support::waived(
+                    "uncut-index",
+                    "s14_a_failed_cut_refuses_the_start_with_the_store_s_reason_and_its_main_file: this process writes a file of mode 0400",
+                );
                 case.finish();
                 return;
             }
@@ -11253,7 +11326,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 main.display()
             );
             let refusal = Refusal::new(Reason::Spool, main.display(), found);
-            assert_eq!(judged(&case, fns()).map(drop), Err(refusal));
+            assert_eq!(judged(&case).map(drop), Err(refusal));
             assert!(fs::read(&index).expect("the index") == cached.0[2]);
             case.finish();
         }
@@ -11276,6 +11349,35 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(bytes_under(&data) == laid, "the word changed a file");
                 case.finish();
             }
+        }
+
+        #[test]
+        fn s15_pause_behind_a_step_that_proves_nothing_is_refused_by_the_reads_in_their_order() {
+            let (case, main, before, _) = spooled("lost-writes-pause-unproven", &["u", "v"]);
+            fs::write(&main, &before.0[0]).expect("the volume's main file");
+            let data = case.layout().data().to_path_buf();
+            let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&records);
+            let compartment = data.join("blobs").join(format!("{}.db", "0".repeat(32)));
+            fs::write(&compartment, "").expect("a compartment's main file");
+            let laid = bytes_under(&data);
+            let link = log_of(&compartment);
+            std::os::unix::fs::symlink(&main, &link).expect("a link at its log's name");
+            let mains = setup::every_main_file(&data).expect("the word's list");
+            assert_eq!(mains[0], compartment);
+            let proven = HostFns::system().drop_logs(&mains);
+            assert_eq!(proven, Ok(()), "a step that proves nothing");
+            let ran = word("pause", &data, None);
+            fs::remove_file(&link).expect("the link is removed");
+            let line = format!(
+                "tod pause: the stores did not open: stores: {}: the main file and its log are not \
+                 of one life (cover); lay the whole directory of one copy\n",
+                records.display()
+            );
+            assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            assert!(bytes_under(&data) == laid, "the word changed a file");
+            case.finish();
         }
 
         #[test]

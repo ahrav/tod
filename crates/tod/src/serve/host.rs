@@ -52,6 +52,8 @@ impl HostFns {
         }
     }
 
+    /// The caller must close all connections to files in `mains` across all threads in its process before calling
+    /// `drop_logs`: closing a descriptor drops the process's record locks on that file.
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
         let read = tod_store_sqlite::read_held;
         stores::drop_logs(mains, self.sole, self.advise, self.leased, read)

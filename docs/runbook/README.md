@@ -6,7 +6,8 @@ one procedure:
 - `a-start-refused-by-the-word-rows.md`: a start or `tod status` is refused because a main file and its log are not of
   one life: `rows` on the record store, `cover` or `tail` on a file of any store, or `index` on a file of any store where
   files were put back from copies. Where no file was laid by hand and no earlier refusal said that the store's log does not
-  stand on the volume, a refusal by `index` names its own act.
+  stand on the volume, a refusal by `index` names its own act. Every other refusal by `index` takes that file's steps 1, 3,
+  6 and 7.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 

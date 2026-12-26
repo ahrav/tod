@@ -113,7 +113,8 @@ const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const PAIR_FRAMES: u64 = 1 << 20;
-const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+/// `READ_FLAGS` combines `O_NOFOLLOW` and `O_NONBLOCK` on the listed Linux architectures and equals `0` elsewhere.
+pub const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
     0
 } else if cfg!(any(
     target_arch = "arm",
@@ -1416,6 +1417,11 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
 
 /// `main` and `log` identify open files. `path` is the main file's path; `read_held` finds the index at that path with
 /// `-shm` appended.
+///
+/// `read_held` returns `None` if a clone, open, or read fails.
+///
+/// The caller must close all connections to the store across all threads in its process before calling `read_held`:
+/// closing a descriptor drops the process's record locks on that file.
 #[must_use]
 pub fn read_held(main: &File, log: &File, path: &Path) -> Option<&'static str> {
     let index = sidecar(path, "-shm");

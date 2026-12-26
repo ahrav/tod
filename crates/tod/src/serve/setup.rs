@@ -493,7 +493,12 @@ fn judge_by(
         | stores::Error::Told(main, _)
         | stores::Error::Moved(main)
         | stores::Error::Uncut(main, _) => Refusal::new(reason(main), main.display(), &error),
-        _ => Refusal::new(Reason::Stores, data.display(), &error),
+        stores::Error::Records(_)
+        | stores::Error::Blobs(_)
+        | stores::Error::OneOfTwo
+        | stores::Error::NotFull(_)
+        | stores::Error::Root(_)
+        | stores::Error::Quarantined(_) => Refusal::new(Reason::Stores, data.display(), &error),
     })?;
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));

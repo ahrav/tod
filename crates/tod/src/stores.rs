@@ -16,7 +16,7 @@ use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,11 +24,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
-use tod_store_sqlite::{HostClock, SqliteStore, system_clock};
+use tod_store_sqlite::{HostClock, READ_FLAGS, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
 const PIECE: usize = 1 << 20;
+/// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
 
 #[derive(Debug)]
@@ -351,16 +352,26 @@ fn digest(log: &File) -> io::Result<u64> {
 /// path is missing or the entry is non-regular, has multiple links, or is at most `CUT` bytes long.
 fn cut_index(main: &Path) -> io::Result<()> {
     let index = beside(main, "-shm");
-    let named = match fs::symlink_metadata(&index) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        named => named?,
-    };
-    if !named.is_file() || named.nlink() > 1 || named.len() <= CUT {
+    match fs::symlink_metadata(&index) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        named => cut_named(&index, &named?),
+    }
+}
+
+fn cut_named(index: &Path, named: &Metadata) -> io::Result<()> {
+    let left = |one: &Metadata| !one.is_file() || one.nlink() > 1 || one.len() <= CUT;
+    if left(named) {
         return Ok(());
     }
-    let file = File::options().write(true).open(&index)?;
-    if !Lock::matches_identity(&file.metadata()?, (named.dev(), named.ino())) {
+    let mut options = File::options();
+    let options = options.write(true).custom_flags(READ_FLAGS);
+    let file = options.open(index)?;
+    let found = file.metadata()?;
+    if !Lock::matches_identity(&found, (named.dev(), named.ino())) {
         return Err(ErrorKind::NotFound.into());
+    }
+    if left(&found) {
+        return Ok(());
     }
     file.set_len(CUT)
 }
@@ -1597,15 +1608,19 @@ mod tests {
         );
         let answer = super::drop_logs(
             &[proven.clone(), long.clone()],
-            |path| Ok(File::open(path).ok()),
+            |path| Ok(File::options().write(true).open(path).ok()),
             |_| {
                 ADVISED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(true)
             },
             |_| Ok(true),
-            |_, _, _| None,
+            |_, _, path| panic!("a read of {path:?}"),
         );
-        assert_eq!(answer, Ok(()));
+        assert_eq!(
+            answer,
+            Ok(()),
+            "no digest of a log that opened to write alone"
+        );
         assert_eq!(ADVISED.load(std::sync::atomic::Ordering::Relaxed), 0);
         case.remove(&[proven, proven_log, long], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
@@ -1622,12 +1637,13 @@ mod tests {
         words: [Option<&'static str>; 2],
         changed_at: Option<&'static str>,
         failed_at: Option<&'static str>,
-        lost: bool,
+        lost: Option<&'static str>,
     }
 
     thread_local! {
         static PLAN: std::cell::Cell<Plan> = std::cell::Cell::default();
         static SHORT: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+        static NEXT: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
     }
 
     fn planned(call: &str) {
@@ -1639,10 +1655,21 @@ mod tests {
     }
 
     fn part(file: &File) -> &'static str {
-        match file.metadata().expect("a held file").len() {
-            0 => "main",
-            _ => "log",
-        }
+        let (short, next) = (
+            SHORT.with_borrow(Clone::clone),
+            NEXT.with_borrow(Clone::clone),
+        );
+        let named = [
+            ("main", short.clone()),
+            ("log", super::beside(&short, "-wal")),
+            ("next main", next.clone()),
+            ("next log", super::beside(&next, "-wal")),
+        ];
+        let entry = |found: fs::Metadata| (found.dev(), found.ino());
+        let held = entry(file.metadata().expect("a held file"));
+        let stands = |path: &Path| fs::symlink_metadata(path).is_ok_and(|one| entry(one) == held);
+        let found = named.iter().find(|(_, path)| stands(path));
+        found.expect("a file of the two stores").0
     }
 
     #[test]
@@ -1657,6 +1684,7 @@ mod tests {
         fs::write(log(&empty), "").expect("a log that holds no byte");
         fs::write(log(&next), "z").expect("a log of another byte");
         SHORT.set(short.clone());
+        NEXT.set(next.clone());
         let index = super::beside(&short, "-shm");
         let sole: fn(&Path) -> std::io::Result<Option<File>> = |path| {
             called(format!("sole {}", path.display()));
@@ -1666,7 +1694,7 @@ mod tests {
             let index = SHORT.with_borrow(|main| super::beside(main, "-shm"));
             let length = fs::metadata(index).map_or(0, |found| found.len());
             called(format!("leased {} {length}", part(file)));
-            Ok(!PLAN.get().lost)
+            Ok(PLAN.get().lost != Some(part(file)))
         };
         let advise: fn(&File) -> std::io::Result<bool> = |file| {
             let call = format!("advise {}", part(file));
@@ -1677,9 +1705,14 @@ mod tests {
             }
         };
         let read: fn(&File, &File, &Path) -> Option<&'static str> = |main, log, path| {
-            assert_eq!([part(main), part(log)], ["main", "log"], "{path:?}");
             let mut plan = PLAN.get();
-            if SHORT.with_borrow(|short| path == short) {
+            let of_short = SHORT.with_borrow(|short| path == short);
+            let parts = match of_short {
+                true => ["main", "log"],
+                false => ["next main", "next log"],
+            };
+            assert_eq!([part(main), part(log)], parts, "{path:?}");
+            if of_short {
                 planned("read");
                 let [word, next] = plan.words;
                 plan.words = [next, None];
@@ -1724,6 +1757,7 @@ mod tests {
         let kept = |leg: &str| {
             let length = fs::metadata(&index).expect("the index").len();
             assert_eq!(length, 200, "{leg}: the index keeps its bytes");
+            fs::write(&index, [7; 200]).expect("an index for the next leg");
         };
         kept("another word than index");
 
@@ -1764,14 +1798,20 @@ mod tests {
             kept(changed_at);
         }
 
-        let lost = Plan {
-            lost: true,
-            ..second("index")
-        };
-        let (answer, calls) = step(one, lost);
-        assert_eq!(answer, Err(Error::Held(short.clone())), "a lost lease");
-        assert_eq!(calls, behind(&[&read_twice[..], &backs[..1]].concat()));
-        kept("a lost lease");
+        for (part, count) in [("main", 1), ("log", 2)] {
+            let lost = Plan {
+                lost: Some(part),
+                ..second("index")
+            };
+            let (answer, calls) = step(one, lost);
+            assert_eq!(answer, Err(Error::Held(short.clone())), "{part}: lost");
+            assert_eq!(calls, behind(&[&read_twice[..], &backs[..count]].concat()));
+            kept("a lost lease");
+            let mains = [next.clone(), short.clone()];
+            let (answer, _) = step(&mains, lost);
+            assert_eq!(answer, Err(Error::Held(short.clone())), "{part}: of two");
+            kept("a lost lease of the second store");
+        }
 
         fs::set_permissions(&index, Permissions::from_mode(0o400)).expect("no write bit");
         let bound = File::options().write(true).open(&index).is_err();
@@ -1794,22 +1834,25 @@ mod tests {
         assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
 
         let of_short = [&read_twice[1..], &backs].concat();
-        let of_next = ["advise main", "advise log", "read the next"];
+        let of_next = ["advise next main", "advise next log", "read the next"];
+        let next_cut = ["leased next main 3", "leased next log 3"];
         let turns = [
             (
                 [&short, &next],
                 [&["read", "read the next"][..], &of_short, &of_next],
+                [cut, next_cut],
             ),
             (
                 [&next, &short],
                 [&["read the next", "read"][..], &of_next, &of_short],
+                [next_cut, cut],
             ),
         ];
-        for (mains, turns) in turns {
+        for (mains, turns, backs) in turns {
             fs::write(&index, [7; 200]).expect("an index");
             let (answer, calls) = step(&mains.map(Clone::clone), second("index"));
             assert_eq!(answer, Ok(()), "{mains:?}: two held stores");
-            let calls_of = [&turns.concat()[..], &cut, &cut].concat();
+            let calls_of = [turns.concat(), backs.concat()].concat();
             let calls_of = calls_of.into_iter().map(str::to_owned);
             let soles = mains.into_iter().flat_map(|main| soles(main));
             let every: Vec<String> = soles.chain(calls_of).collect();
@@ -1823,6 +1866,7 @@ mod tests {
             let found = fs::metadata(&index).map(|found| found.len()).ok();
             assert_eq!(found, Some(length).filter(|length| *length > 0), "{leg}");
         };
+        fs::write(&index, [7; 3]).expect("an index of three bytes");
         left("an index of three bytes", 3);
         fs::write(&index, [7; 2]).expect("a short index");
         left("an index of two bytes", 2);
@@ -1858,6 +1902,47 @@ mod tests {
         let logs = [log(&empty), log(&short), log(&next)];
         let files = [&logs[..], &[absent, empty, short, next, other]].concat();
         case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_cut_writes_the_index_that_it_looked_at_and_no_other_entry_at_its_name() {
+        let case = scratch("cut-names");
+        let [index, moved, other] = ["a-shm", "moved", "other"].map(|name| case.path().join(name));
+        fs::write(&index, [7; 200]).expect("an index");
+        fs::write(&other, [8; 200]).expect("another file");
+        let named = fs::symlink_metadata(&index).expect("the look at the index");
+        let cut = || super::cut_named(&index, &named).map_err(|error| error.kind());
+        let whole = |leg: &str| {
+            assert_eq!(fs::read(&moved).expect("the index"), [7; 200], "{leg}");
+            assert_eq!(fs::read(&other).expect("the other"), [8; 200], "{leg}");
+        };
+        fs::rename(&index, &moved).expect("the index leaves its name");
+        for target in [&moved, &other] {
+            symlink(target, &index).expect("a link at the index's name");
+            assert!(cut().is_err(), "a link to {target:?}");
+            whole("a link");
+            fs::remove_file(&index).expect("the link is removed");
+        }
+        fs::rename(&other, &index).expect("the other file at the index's name");
+        assert_eq!(cut(), Err(ErrorKind::NotFound), "another file");
+        fs::rename(&index, &other).expect("the other file leaves");
+        whole("another file");
+        let made = std::process::Command::new("mkfifo").arg(&index).status();
+        assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        assert!(cut().is_err(), "a pipe with no reader");
+        fs::remove_file(&index).expect("the pipe is removed");
+        fs::hard_link(&moved, &index).expect("a second name");
+        assert_eq!(cut(), Ok(()), "a second link behind the look");
+        whole("a second link behind the look");
+        fs::remove_file(&moved).expect("the second name is removed");
+        fs::write(&index, [7; 2]).expect("a shorter index");
+        assert_eq!(cut(), Ok(()), "a shorter index behind the look");
+        assert_eq!(fs::read(&index).expect("the index"), [7; 2]);
+        fs::write(&index, [7; 200]).expect("the index at its length");
+        assert_eq!(cut(), Ok(()), "the index that was looked at");
+        assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
+        case.remove(&[index, other], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
