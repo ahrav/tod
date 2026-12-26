@@ -9,7 +9,7 @@ use tod_core::trace::{
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, ProviderPolicy};
 
 use super::{ENDS, MAX_ANSWER_LEN, NOTHING, Turn, malformed};
-use crate::trace::kind_only;
+use crate::trace::{check_parts, kind_only};
 use crate::{Kernel, KernelError};
 
 const PART_LEN: usize = 8_192;
@@ -21,18 +21,16 @@ const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 /// outcome.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
-/// Each position of the run below `next` holds a `TraceLabel::Request` entry. `parts` lists the part hashes of the
-/// run's last body that `request_blob` accepted.
 pub(crate) struct Kept {
-    next: u64,
-    parts: Vec<ContentHash>,
+    next_request: u64,
+    stored_parts: Vec<ContentHash>,
 }
 
 impl Kept {
     pub(crate) const fn new() -> Self {
         Self {
-            next: 0,
-            parts: Vec::new(),
+            next_request: 0,
+            stored_parts: Vec::new(),
         }
     }
 }
@@ -88,8 +86,8 @@ impl Kernel {
         (charged, kept): (&mut Cost, &mut Kept),
     ) -> Result<Classed, KernelError> {
         let (task, mut admission, _) = self.begun(lease, run)?;
-        let position = self.request_position(&task, run, kept.next)?;
-        kept.next = position;
+        let position = self.request_position(&task, run, kept.next_request)?;
+        kept.next_request = position;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
         if limit.is_none_or(|limit| hold > limit) {
@@ -114,9 +112,9 @@ impl Kernel {
             scope,
             hold,
         };
-        let recorded = turn.record_body(&mut admission, body, &mut kept.parts);
+        let recorded = turn.record_body(&mut admission, body, &mut kept.stored_parts);
         let sent = recorded.map(|()| {
-            kept.next = position.saturating_add(1);
+            kept.next_request = position.saturating_add(1);
             let request = ProviderRequest {
                 body,
                 model: &policy.model,
@@ -154,7 +152,8 @@ impl Kernel {
 }
 
 impl Turn<'_> {
-    /// A matching hash in `kept` skips the batch write for that index; `request_blob` still checks every part.
+    /// A matching hash in `kept` skips the batch write for that index; `check_parts` still reads every part.
+    /// `record_body` updates `kept` after `check_parts` succeeds, even if the subsequent listing hash check fails.
     fn record_body(
         &self,
         admission: &mut Transaction,
@@ -166,11 +165,16 @@ impl Turn<'_> {
         let parts: Vec<&[u8]> = body.chunks(PART_LEN).collect();
         let hashes: Vec<_> = parts.iter().map(|part| ContentHash::of(part)).collect();
         let listed = |index: usize| kept.get(index) == Some(&hashes[index]);
+        let hash = ContentHash::of(body);
+        let refs = hashes.iter().copied().map(EvidenceRef::Blob).collect();
+        let manifest =
+            Manifest::new(refs, Vec::new(), body.len() as u64, hash).map_err(malformed)?;
+        let listing = manifest.to_bytes().map_err(malformed)?;
         let fresh = (0..parts.len()).filter(|&index| !listed(index));
-        let fresh: Vec<&[u8]> = fresh.map(|index| parts[index]).collect();
+        let fresh = fresh.map(|index| parts[index]).chain([&listing[..]]);
         let blobs = &kernel.ports.blob_store;
-        let put = blobs.put_batch(home, &fresh);
-        put.map_err(|error| kind_only(error.into()))?;
+        let stored = blobs.put_batch(home, &fresh.collect::<Vec<_>>());
+        let stored = stored.map_err(|error| kind_only(error.into()))?;
         let read = |index: usize, bound| match kernel.read_within(home, &hashes[index], bound)? {
             BoundedBlob::Absent => Err(TraceError::MissingPart(index)),
             BoundedBlob::Within(bytes) if bytes == parts[index] => Ok(bytes.len() as u64),
@@ -184,18 +188,13 @@ impl Turn<'_> {
             }
             answer => answer,
         };
-        let hash = ContentHash::of(body);
-        let refs = hashes.iter().copied().map(EvidenceRef::Blob).collect();
-        let manifest =
-            Manifest::new(refs, Vec::new(), body.len() as u64, hash).map_err(malformed)?;
-        let context = self.context(NOTHING);
-        let (stored, expected) = kernel
-            .request_blob(&context, &manifest, mended)
-            .map_err(kind_only)?;
+        check_parts(&manifest, mended).map_err(kind_only)?;
         *kept = hashes;
-        if stored != expected {
+        let expected = ContentHash::of(&listing);
+        if stored.last() != Some(&expected) {
             return Err(KernelError::Contended);
         }
+        let context = self.context(NOTHING);
         let absent = ENDS.map(|label| self.id(label));
         self.admit(admission, TraceLabel::Request, &context, expected, &absent)
     }

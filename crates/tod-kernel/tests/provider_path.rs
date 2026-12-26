@@ -9,13 +9,13 @@ use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::records::{
-    Budget, CompartmentId, ContentHash, Cost, InstructionVersion, Key, ModelVersion, PayloadRef,
-    RunId, TaskId, WaitState,
+    Budget, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, ModelVersion,
+    PayloadRef, RunId, TaskId, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
-use tod_core::trace::{Manifest, TraceLabel, run_entry_id};
+use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ProviderPolicy};
-use tod_kernel::{PassKind, RunLimits, Worker};
+use tod_kernel::{KernelError, PassKind, RunLimits, Worker};
 
 const ROOMY: u64 = 1 << 50;
 
@@ -54,7 +54,9 @@ impl Blobs {
         match locked(&self.refused).take_if(|chosen| *chosen == hash) {
             Some(_) => Err(PortError::new(PortErrorKind::Refused, "an armed refusal")),
             None => {
-                locked(&self.harmed).take_if(|(chosen, _)| *chosen == hash);
+                let mended = |harm| harm != Harm::Unread;
+                let armed = &mut locked(&self.harmed);
+                armed.take_if(|(chosen, harm)| *chosen == hash && mended(*harm));
                 Ok(())
             }
         }
@@ -89,7 +91,10 @@ impl BlobStore for Blobs {
             None => self.inner.get(home, hash),
             Some(Harm::Lost) => Ok(None),
             Some(Harm::Damaged) => failed(PortErrorKind::Refused),
-            Some(Harm::Swapped) => Ok(Some(b"other bytes".to_vec())),
+            Some(Harm::Swapped) => {
+                let stored = self.inner.get(home, hash)?;
+                Ok(stored.map(|bytes| bytes.into_iter().rev().collect()))
+            }
             Some(Harm::Unread) => failed(PortErrorKind::Unavailable),
         }
     }
@@ -200,6 +205,23 @@ impl Relay {
         let from = locked(&self.blobs.calls).len();
         self.answered(0);
         locked(&self.blobs.calls)[from..].to_vec()
+    }
+
+    #[track_caller]
+    fn refused(&mut self) -> KernelError {
+        let did = self.did();
+        let PassKind::Relayed(turn) = did else {
+            panic!("{did:?}")
+        };
+        turn.refused.expect("a verb refused the request")
+    }
+
+    fn spent(&self) -> (usize, u64) {
+        let row = self.rig.row(&Key::Spend(self.rig.scope)).into_record();
+        let Record::Spend(spend) = row else {
+            panic!("a spend row")
+        };
+        (spend.holds.len(), spend.settled.billionths())
     }
 
     fn run(&self) -> RunId {
@@ -340,15 +362,25 @@ fn long_body() -> (Vec<u8>, Vec<ContentHash>) {
     (body, parts)
 }
 
+fn listing(body: &[u8]) -> ContentHash {
+    let parts = body.chunks(8_192).map(ContentHash::of);
+    let parts = parts.map(EvidenceRef::Blob).collect();
+    let manifest = Manifest::new(parts, vec![], body.len() as u64, ContentHash::of(body));
+    ContentHash::of(&manifest.unwrap().to_bytes().unwrap())
+}
+
+fn batch(parts: &[ContentHash], body: &[u8]) -> BlobCall {
+    BlobCall::Batch([parts, &[listing(body)]].concat())
+}
+
 fn read_back(parts: &[ContentHash]) -> impl Iterator<Item = BlobCall> {
     parts.iter().copied().map(BlobCall::Get)
 }
 
 #[track_caller]
-fn puts_two_more(calls: &[BlobCall]) {
-    let rest = "the manifest and the answer are each a put of their own";
-    let two = matches!(calls, [BlobCall::Put(_), BlobCall::Put(_)]);
-    assert!(two, "{rest}: {calls:?}");
+fn puts_the_answer(calls: &[BlobCall]) {
+    let one = matches!(calls, [BlobCall::Put(_)]);
+    assert!(one, "the answer alone is put behind the send: {calls:?}");
 }
 
 #[test]
@@ -365,12 +397,12 @@ fn a_body_puts_as_one_batch_the_parts_that_the_run_s_last_body_lacks() {
         (vec![parts[1], tail], vec![parts[1], tail]),
     ];
     let mut relay = Relay::started(bodies.clone().map(RunRequest::ProviderCall).to_vec());
-    for (put, read) in listed {
+    for (body, (put, read)) in bodies.iter().zip(listed) {
         let calls = relay.blob_calls();
-        let mut want = vec![BlobCall::Batch(put)];
+        let mut want = vec![batch(&put, body)];
         want.extend(read_back(&read));
         assert_eq!(calls[..want.len()], want);
-        puts_two_more(&calls[want.len()..]);
+        puts_the_answer(&calls[want.len()..]);
     }
     relay.holds(&bodies);
 }
@@ -384,12 +416,12 @@ fn a_shared_part_that_the_store_lost_or_damaged_is_put_again() {
         relay.answered(0);
         *locked(&relay.blobs.harmed) = Some((parts[1], harm));
         let calls = relay.blob_calls();
-        let mut want = vec![BlobCall::Batch(vec![])];
+        let mut want = vec![batch(&[], &body)];
         want.extend(read_back(&parts[..2]));
         want.push(BlobCall::Put(parts[1]));
         want.extend(read_back(&parts[1..]));
         assert_eq!(calls[..want.len()], want, "{harm:?}");
-        puts_two_more(&calls[want.len()..]);
+        puts_the_answer(&calls[want.len()..]);
         relay.holds(&[body.clone(), body]);
     }
 }
@@ -405,7 +437,7 @@ fn a_shared_part_whose_read_fails_refuses_the_call_ahead_of_its_send() {
     let refused = RunReply::Refused(RunRefusal::Invalid);
     assert_eq!(relay.relayed().1, refused);
     let calls = locked(&relay.blobs.calls)[from..].to_vec();
-    let mut want = vec![BlobCall::Batch(vec![])];
+    let mut want = vec![batch(&[], &body)];
     want.extend(read_back(&parts[..2]));
     assert_eq!(calls, want);
     assert_eq!(relay.rig.ports.model_access().forwards().len(), 1);
@@ -424,14 +456,55 @@ fn a_refused_batch_of_parts_sends_nothing_and_leaves_no_hold() {
     let answer = RunReply::Refused(RunRefusal::Invalid);
     assert_eq!(relay.relayed().1, answer);
     let calls = locked(&relay.blobs.calls)[from..].to_vec();
-    assert_eq!(calls, [BlobCall::Batch(parts)]);
+    assert_eq!(calls, [batch(&parts, &body)]);
     assert!(relay.rig.ports.model_access().forwards().is_empty());
-    let spend = relay.rig.row(&Key::Spend(relay.rig.scope)).into_record();
-    let Record::Spend(spend) = spend else {
-        panic!("a spend row")
-    };
-    assert_eq!((spend.holds.len(), spend.settled.billionths()), (0, 0));
+    assert_eq!(relay.spent(), (0, 0));
     relay.holds(&[]);
     relay.answered(0);
+    relay.holds(&[body]);
+}
+
+fn port_error(kind: PortErrorKind) -> KernelError {
+    KernelError::Trace(TraceError::Port(PortError::new(kind, "")))
+}
+
+#[test]
+fn a_failed_batch_answers_ahead_of_a_read_back_that_would_fail() {
+    let (body, parts) = long_body();
+    let mut relay = Relay::started(vec![RunRequest::ProviderCall(body.clone())]);
+    *locked(&relay.blobs.refused) = Some(listing(&body));
+    *locked(&relay.blobs.harmed) = Some((parts[1], Harm::Unread));
+    let from = locked(&relay.blobs.calls).len();
+    let put = port_error(PortErrorKind::Refused);
+    assert_eq!(relay.refused(), put, "the put's kind, and not the read's");
+    let calls = locked(&relay.blobs.calls)[from..].to_vec();
+    assert_eq!(calls, [batch(&parts, &body)]);
+    assert!(relay.rig.ports.model_access().forwards().is_empty());
+    assert_eq!(relay.spent(), (0, 0));
+    relay.holds(&[]);
+}
+
+#[test]
+fn a_manifest_ahead_of_a_failed_read_back_is_named_by_no_entry() {
+    let (body, parts) = long_body();
+    let request = RunRequest::ProviderCall(body.clone());
+    let mut relay = Relay::started(vec![request.clone(), request]);
+    *locked(&relay.blobs.harmed) = Some((parts[1], Harm::Unread));
+    assert_eq!(relay.refused(), port_error(PortErrorKind::Unavailable));
+    let home = CompartmentId::of(relay.rig.scope);
+    let blobs = relay.rig.ports.ports().blob_store;
+    let stands = blobs.get(home, &listing(&body)).unwrap().is_some();
+    assert!(stands, "the batch stored the manifest behind its parts");
+    assert!(relay.rig.ports.model_access().forwards().is_empty());
+    assert_eq!(relay.spent(), (0, 0));
+    relay.holds(&[]);
+    *locked(&relay.blobs.harmed) = None;
+    let calls = relay.blob_calls();
+    let mut want = vec![batch(&parts, &body)];
+    want.extend(read_back(&parts));
+    assert_eq!(calls[..4], want, "the next call puts and reads each part");
+    puts_the_answer(&calls[4..]);
+    let (holds, settled) = relay.spent();
+    assert_eq!((holds, settled > 0), (0, true));
     relay.holds(&[body]);
 }

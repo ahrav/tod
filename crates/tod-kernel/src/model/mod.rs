@@ -466,7 +466,7 @@ impl Turn<'_> {
         hash: ContentHash,
         committed: &mut bool,
     ) -> Result<Reply, KernelError> {
-        let (kernel, policy, task) = (self.kernel, self.policy, self.task);
+        let (kernel, policy) = (self.kernel, self.policy);
         let instructions = self.put(&policy.instruction_text)?;
         let (input, context) = (self.id(TraceLabel::Input), self.context(NOTHING));
         let stored = self.put(append)?;
@@ -485,10 +485,11 @@ impl Turn<'_> {
         let manifest = Manifest::new(parts, vec![1, count], len, hash).map_err(malformed)?;
         let request = self.id(TraceLabel::Request);
         let (payload, stored) = kernel
-            .request_blob(&context, &manifest, kernel.part_lens(task.compartment))
+            .request_blob(&context, &manifest)
             .map_err(kind_only)?;
         self.admit(admission, TraceLabel::Request, &context, payload, &[])?;
         let entry = kernel.trace_entry(request).map_err(kind_only)?;
+        let task = self.task;
         let own = entry.task == task.id
             && entry.run == self.run
             && entry.compartment == task.compartment

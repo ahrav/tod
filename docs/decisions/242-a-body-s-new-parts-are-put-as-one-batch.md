@@ -11,9 +11,9 @@ parts of a new body then take one synced commit together, where each part took i
   stands there at the same index is not put again. The kernel still hashes every part of the handed bytes.
 - **Why a batch of the new parts alone.** The local store's batch that holds one new payload probes each payload of the
   call twice. Bodies of one run share their leading parts, so a batch of all parts would pay for the shared ones.
-- **Every part is still read back** ahead of the send, in the manifest's order, and the manifest is put behind that. The
-  verb holds the body, so it compares the stored bytes with the body's and takes no second hash of them: equal bytes
-  have the hash that the kernel took of the part. Other bytes are `PartMismatch` at the same index, as before.
+- **Every part is still read back** ahead of the send, in the manifest's order. The verb holds the body, so it compares
+  the stored bytes with the body's and takes no second hash of them: equal bytes have the hash that the kernel took of
+  the part. Other bytes are `PartMismatch` at the same index, as before.
 - **A part that was left out and does not stand.** Where its read-back finds it absent, with other bytes, or refused as
   damaged, the verb puts it and reads it once more. The call is then answered, as it is where every part is put first.
   Any other failed read refuses the call at once.
