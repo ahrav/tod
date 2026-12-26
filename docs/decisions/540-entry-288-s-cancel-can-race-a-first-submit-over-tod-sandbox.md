@@ -1,0 +1,51 @@
+# Entry 288's cancel can race a first submit over tod-sandbox-unit
+Area: Ports
+
+This entry narrows one sentence of `288-a-stored-tool-call-whose-job-is-gone-is-served-again.md` over
+`UnitDirectory` of `tod-sandbox-unit`, an adapter that starts no program:
+
+"So a cancel cannot race a first submit that a stalled earlier holder still has under way: that submit names the
+lost instance and is refused."
+
+Every other sentence of that entry stands. The code is cited as it reads at `4a701fc1`.
+
+**The narrowing.** `submit` in `crates/tod-sandbox-unit/src/lib.rs` reads the instance, then the accepted ids, and
+then puts the job in place, in steps and under no lock. Where the instance ends behind the first read, the submit
+can still answer `New` and leave its job on an ended instance, and the cancel of the call's wait can commit ahead
+of that put. Two overlapping submits of one id around that end can answer `New` and `Refused`, which the in-memory
+adapter's lock excludes.
+
+Such a job starts nothing, since the adapter starts no program. `holds` in `crates/tod-sandbox-unit/src/store.rs`
+judges a job by the `ended` mark of its instance, so `probe` answers `Gone` for it and `log` answers `Refused`. The
+next pass of `sweep` gives it the one result `not started: no command`. The kernel settles a wait at most once:
+`settle_under` in `crates/tod-kernel/src/tasks/mod.rs` commits a completion offered to a settled wait in the event
+alone, so this result changes no cancelled wait.
+
+**Why the window is narrow as built.** Three readings of the code bound it:
+
+- The adapter ends an instance in two places: a pass whose handed time has reached the instance's `until`
+  (`crates/tod-sandbox-unit/src/sweep.rs`), and `release` (`crates/tod-sandbox-unit/src/lib.rs`).
+- `run_tool` in `crates/tod-kernel/src/tools/mod.rs` opens a tool call's wait with the instance's `until` as its
+  deadline.
+- No line under `crates/tod-kernel/src/` or `crates/tod/src/` calls `Compute::release`. Its callers are the port's
+  suite, test code and the adapter's own pass.
+
+So the sentence is given up only for a first submit that straddles its own wait's deadline, as the time handed to
+`sweep` reads it. No crate calls `sweep` yet; by
+`540-one-directory-answers-the-sandbox-and-compute-ports-and-clos.md` its caller hands it the clock that times the
+wait. An operator who writes an `ended` file by hand, the repair which that file names for a record that does not
+read, ends an instance outside this reading. The port guarantees none of it: `Compute::release` ends an instance
+for any caller at any time.
+
+**What ends the narrowing.** Each of these brings the form back to the decision panel:
+
+1. An adapter of these ports that starts a program. A job accepted behind its instance's end would then run, so the
+   first such form of `tod-sandbox-unit` takes one lock in `submit`, in `release` and in the pass's end of an
+   instance.
+2. The first caller of `Compute::release` in the kernel or the service.
+3. A change of what `submit` reads ahead of its put.
+4. A measured row of the interleaving that reads otherwise than `New` on the submit, one result at the next pass,
+   `Gone` on `probe` and `Refused` on `log`.
+
+**The measured row.** A probe measures the interleaving, in a session that built none of the ticket. The row is
+recorded with its result when it stands, and this entry states no result of it.
