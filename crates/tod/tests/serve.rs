@@ -10385,6 +10385,8 @@ mod the_status_judges_a_root_as_a_start_does {
             let one = line.is_some_and(|line| !line.contains('\n'));
             assert!(one, "{name}: one line: {said:?}");
             assert_eq!(layout(root), 3, "{name}: the layout behind the word");
+            let expected = if root == &data { 1 } else { OWN };
+            assert_eq!(level(root), expected, "{name}: the level behind the word");
         }
         assert_eq!(start(&case), 0);
         assert_eq!(

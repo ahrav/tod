@@ -160,5 +160,6 @@ Of `37-one-contract-transaction-is-one-sql-transaction.md`:
 - The refusal of a pending layout step prints the adapter's own error. A text of its own comes with the next change
   that adds a layout step.
 - A start and a word take the lease of the data directory, so neither opens a store that the other holds. A program
-  that opens the store beside them and raises the level moves the `meta` row off a word's handle, and that handle's
-  next commit quarantines it, as a landed handle's does.
+  that opens the store beside them and raises the level changes the `meta` row. A commit on the older handle
+  quarantines it when it compares that row with the handle's level. A put above the handle's level returns `Invalid`
+  before the comparison and leaves the handle usable.

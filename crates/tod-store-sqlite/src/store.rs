@@ -1104,11 +1104,9 @@ impl RecordStore for SqliteStore {
     }
 
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.
-    /// An invalid transaction or a put that `encode` refuses yields `CommitError::Invalid`, which takes
-    /// precedence over an out-of-range last reading.
-    /// A last reading above `i64::MAX` makes every later valid commit on the handle `Unavailable` with no fault, since
-    /// the handle's readings never decrease.
-    /// `commit` returns `CommitError::Invalid` if any put's key kind has a level above the handle's `form_level()`.
+    /// An invalid transaction, a put that `encode` refuses, or a put whose kind exceeds the handle's form level
+    /// yields `CommitError::Invalid`. After these checks, a last reading above `i64::MAX` yields
+    /// `CommitError::Unavailable` and leaves the handle's fault state unchanged.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.raw();
         if inner.fault.is_none() {
