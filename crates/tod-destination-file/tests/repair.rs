@@ -63,6 +63,26 @@ fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
 }
 
 #[test]
+fn a_repair_judges_each_byte_of_a_file_around_the_length_of_a_piece() {
+    const PIECE: usize = 4096;
+    let scratch = Scratch::new("repair-pieces");
+    let lines = b"{\"a\":1}\n{\"b\":2}\n";
+    for length in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 2 * PIECE + 1] {
+        let mut whole = lines.to_vec();
+        whole.resize(length - 1, b'x');
+        whole.push(b'\n');
+        let kept = scratch.repaired(&whole) == whole;
+        assert!(kept, "complete lines of {length} bytes");
+        let torn = [&lines[..], &vec![b'x'; length]].concat();
+        let cut = scratch.repaired(&torn) == lines;
+        assert!(cut, "two lines and a partial line of {length} bytes");
+        let emptied = scratch.repaired(&vec![b'x'; length]).is_empty();
+        assert!(emptied, "one partial line of {length} bytes");
+    }
+    scratch.finish();
+}
+
+#[test]
 fn a_delivery_under_the_torn_line_s_key_appends_one_line_behind_a_repair() {
     let scratch = Scratch::new("repair-deliver");
     scratch.deliver("first", b"one");

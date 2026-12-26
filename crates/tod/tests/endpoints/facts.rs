@@ -278,3 +278,34 @@ fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_give
     served.close();
     case.finish();
 }
+
+#[test]
+fn a_foreign_line_keeps_its_bytes_and_a_key_of_another_form_gives_three_nulls() {
+    let case = Case::new("ep-13-facts-foreign");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let paid = operation("report", task(2), START - 3);
+    let records = &served.opened.as_ref().expect("the stores").records;
+    put(&**records, [Record::Operation(paid.clone())]);
+    let held = key(&paid);
+    let foreign = [
+        format!(r#"{{"key":"{}","later":1}}"#, &held[..63]),
+        format!(r#"{{"key":"{held}"}}"#),
+        format!(r#" {{"key":"{held}","later":1}} "#),
+        format!("{{\"key\":\"{held}\",\"later\":1}}\r"),
+    ];
+    let sink = served.layout.data().join(SINK);
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&sink)
+        .expect("the sink");
+    for line in &foreign {
+        writeln!(writer, "{line}").expect("a foreign line");
+    }
+    let sink = std::fs::read(sink).expect("the sink");
+    let read = fact(&paid, 0);
+    let facts = [NULLS, NULLS, NULLS, &read];
+    let answer = served.exchange(&get("/v1/reports"));
+    assert_eq!(support::parts(&answer).2, listed(&lines(&sink), &facts));
+    served.close();
+    case.finish();
+}
