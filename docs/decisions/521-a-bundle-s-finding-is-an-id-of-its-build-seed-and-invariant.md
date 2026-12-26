@@ -56,6 +56,10 @@ whose eight little-endian bytes are 1 to 8, and the invariant `i2` give `0000000
 the seeds 1 and 300, so a build that writes the seed's bytes 2 to 7 in another order gives the five and not the sixth.
 The BLAKE3 command-line tool gave the sixth from bytes written with `printf`.
 
+**A payload that loses its finding.** Rule 2 speaks of another triple. A change of the typing after which bytes that
+typed as a bundle type as `Neither` gives them no triple, and from the first deployed store on it is a change of the
+finding too. `521-a-stored-envelope-types-once-as-a-bundle-an-empty-delivery-o.md` says what a later reader keeps.
+
 `66-a-failure-bundle-s-form-1-its-error-and-its-arrival.md` lets a lower figure bind `FailureBundle::encode` alone. Such
 a figure does not bind `finding` or the envelope's typing: both keep taking 256 bytes. The three read one pair of
 constants today, so a lower figure for `encode` takes a constant of its own.
@@ -97,4 +101,5 @@ among them, the two splits at the seed 7089336938131513954, whose eight bytes ar
 A further pinned id holds rule 2: a build and an invariant that are each a space, `E`, the combining accent U+0301 and a
 space give `000000000000ae68bdb49d583696a062` at the seed 300. The other pinned ids have cases of their own. Further
 cases hold that a bound counts bytes, that the build is judged first where both texts are refused, and that a build whose
-last eight bytes read as a seed is another finding than the shorter build under that seed.
+last eight bytes read as a seed is another finding than the shorter build under that seed. One more case states the 256
+bytes of `000000000000fb11c1872a81a8af969c` as a number: a raised bound leaves it green and a lowered one turns it red.

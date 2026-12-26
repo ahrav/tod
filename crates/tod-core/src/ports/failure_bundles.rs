@@ -777,6 +777,12 @@ mod finding_tests {
     }
 
     #[test]
+    fn a_build_and_an_invariant_of_256_bytes_keep_their_id() {
+        let found = finding(&"b".repeat(256), 1, &"i".repeat(256)).unwrap();
+        assert_eq!(found.to_string(), "000000000000fb11c1872a81a8af969c");
+    }
+
+    #[test]
     fn two_splits_of_one_text_are_two_findings() {
         let all_b = 7_089_336_938_131_513_954;
         let (one, two) = (finding("ab", all_b, "c"), finding("a", all_b, "bc"));

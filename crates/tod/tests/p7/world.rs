@@ -155,6 +155,12 @@ fn home(ports: &InMemoryPorts, name: &str, authority: Authority) -> Home {
 #[path = "../../../tod-kernel/tests/support/script.rs"]
 mod script;
 
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+#[test]
+fn the_worker_runs_under_the_service_s_run_limits() {
+    assert_eq!(LIMITS, tod::serve::run::LIMITS);
+}
+
 #[test]
 fn each_scope_stores_its_grants_and_spend_cap() {
     use tod_core::records::Key;

@@ -35,6 +35,8 @@ struct Event {
 
 /// `route` must check `v`, `feed` and `id` in the same order as `arrival` in
 /// `crates/tod/src/serve/endpoints/intake.rs`.
+///
+/// `route` must return `None` exactly when `arrival` returns `None` for the same body.
 #[must_use]
 pub fn route(body: &[u8]) -> Option<Routed> {
     let event: Event = object(body)?;
@@ -52,6 +54,7 @@ pub fn route(body: &[u8]) -> Option<Routed> {
     Some(Routed { source, arrival })
 }
 
+/// `sort` returns `Sorted::Empty` for an empty payload.
 #[must_use]
 pub fn sort(payload: &[u8]) -> Sorted {
     match decode(payload) {
@@ -105,6 +108,35 @@ mod tests {
     }
 
     #[test]
+    fn the_sender_s_whole_form_is_stored_to_its_last_byte() {
+        let twice = BUNDLE.replacen(r#""host":7"#, r#""host":7,"host":[8]"#, 1);
+        let members = r#""v":1,"port":"p","source":"s","at":1,"at":"t""#;
+        let whole = envelope("dst", "run-7/1", &twice).replacen(r#""v":1"#, members, 1);
+        let sent = whole + " \t\r\n";
+        routes(&sent, Source::Triage, "run-7/1", "feed.dst", &[found()]);
+    }
+
+    #[test]
+    fn the_key_is_the_id_as_it_was_sent() {
+        let body = envelope("dst", r" Run\u002d7\/1 E\u0301 \u00c9 ", "null");
+        let key = " Run-7/1 E\u{301} \u{c9} ";
+        routes(&body, Source::Triage, key, "feed.dst", &[]);
+    }
+
+    #[test]
+    fn a_value_nested_100_000_deep_changes_no_route() {
+        for depth in [129, 100_000] {
+            let deep = "[".repeat(depth) + &"]".repeat(depth);
+            let source = |body: &str| route(body.as_bytes()).map(|routed| routed.source);
+            let sent = format!(r#""v":1,"sent":{deep}"#);
+            let whole = envelope("dst", "run-7/1", BUNDLE).replacen(r#""v":1"#, &sent, 1);
+            assert_eq!(source(&whole), Some(Source::Triage), "{depth}");
+            let other = envelope("issue", "run-7/1", &deep);
+            assert_eq!(source(&other), Some(Source::Held), "{depth}");
+        }
+    }
+
+    #[test]
     fn two_deliveries_of_one_finding_keep_their_own_keys() {
         for key in ["run-7/1", "run-7/2"] {
             let body = envelope("dst", key, BUNDLE);
@@ -126,6 +158,10 @@ mod tests {
         routes(bodiless, Source::Held, "run-7/1", "feed.dst", &[]);
         let issue = envelope("issue", "run-7/1", BUNDLE);
         routes(&issue, Source::Held, "run-7/1", "feed.issue", &[]);
+        for value in [r#""build-7""#, "7", "true", "[]"] {
+            let body = envelope("dst", "run-7/1", value);
+            routes(&body, Source::Held, "run-7/1", "feed.dst", &[]);
+        }
     }
 
     #[test]

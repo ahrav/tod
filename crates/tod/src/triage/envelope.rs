@@ -163,7 +163,7 @@ mod tests {
     use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
     use tod_core::records::Locator;
 
-    use super::{Typed, artifacts as read_artifacts, decode};
+    use super::{Envelope, Typed, artifacts as read_artifacts, decode};
 
     const SEED: u64 = 9_007_199_254_740_993;
     const FIELDS: [(&str, &str); 4] = [
@@ -233,6 +233,8 @@ mod tests {
         types(&with("build", sent), &build);
         let invariant = bundle("build-7", SEED, held, artifacts());
         types(&with("invariant", sent), &invariant);
+        let artifact = bundle("build-7", SEED, "no reply is lost", vec![locator(held)]);
+        types(&with("artifacts", &format!("[{sent}]")), &artifact);
     }
 
     #[test]
@@ -278,6 +280,16 @@ mod tests {
     }
 
     #[test]
+    fn a_build_and_an_invariant_of_256_bytes_are_given_whole() {
+        let held = "x".repeat(256);
+        let sent = format!(r#""{held}""#);
+        let build = bundle(&held, SEED, "no reply is lost", artifacts());
+        types(&with("build", &sent), &build);
+        let invariant = bundle("build-7", SEED, &held, artifacts());
+        types(&with("invariant", &sent), &invariant);
+    }
+
+    #[test]
     fn an_artifact_past_a_bound_makes_the_whole_payload_neither() {
         let list = |len: usize, text: &str| {
             let artifacts = vec![format!(r#""{text}""#); len];
@@ -304,6 +316,18 @@ mod tests {
         let list = SeqDeserializer::<_, value::Error>::new(sent);
         assert!(read_artifacts(list).is_err());
         assert_eq!(read, MAX_ARTIFACTS + 1);
+    }
+
+    #[test]
+    fn the_envelope_s_reader_refuses_a_long_list_ahead_of_its_end() {
+        for (name, item) in [("artifacts", r#""a""#), ("seed", "300")] {
+            let list = vec![item; 1_000].join(",");
+            let payload = with(name, &format!("[{list}]"));
+            let Err(error) = serde_json::from_str::<Envelope>(&payload) else {
+                panic!("{name} is refused");
+            };
+            assert!(error.column() < payload.len() / 2, "{name}: {error}");
+        }
     }
 
     #[test]
@@ -344,6 +368,46 @@ mod tests {
     }
 
     #[test]
+    fn the_sender_s_whole_form_is_a_bundle_with_white_space_behind_it() {
+        let body = object(&[&FIELDS[..], &[("host", "1"), ("host", "[2]")]].concat());
+        let payload = object(&[
+            ("v", "1"),
+            ("feed", r#""dst""#),
+            ("port", r#""p""#),
+            ("source", r#""s""#),
+            ("id", r#""run-7/1""#),
+            ("at", "1"),
+            ("at", r#""t""#),
+            ("body", &body),
+        ]);
+        types(&payload, &invented(SEED));
+        types(&format!("{payload} \t\r\n"), &invented(SEED));
+    }
+
+    #[test]
+    fn an_unknown_member_nested_100_000_deep_is_ignored() {
+        let whole = object(&FIELDS);
+        for depth in [129, 100_000] {
+            let deep = "[".repeat(depth) + &"]".repeat(depth);
+            let body = object(&[&FIELDS[..], &[("host", &*deep)]].concat());
+            assert!(decode(envelope("dst", &body).as_bytes()) == invented(SEED));
+            let members = [
+                ("sent", &*deep),
+                ("v", "1"),
+                ("feed", r#""dst""#),
+                ("body", &*whole),
+            ];
+            assert!(decode(object(&members).as_bytes()) == invented(SEED));
+        }
+    }
+
+    #[cfg(feature = "listener-https")]
+    #[test]
+    fn the_listener_takes_an_intake_body_of_at_most_1_048_576_bytes() {
+        assert_eq!(tod_listener_https::Action::Intake.bound(), 1_048_576);
+    }
+
+    #[test]
     fn a_stored_bundle_can_exceed_the_intake_body_limit() {
         let padding = "x".repeat(1_048_576);
         let body = object(&FIELDS);
@@ -356,7 +420,7 @@ mod tests {
         for feed in ["issue", "pull", "ticket", "alarm", "review", "oncall"] {
             types(&envelope(feed, "null"), &Typed::Neither);
         }
-        for feed in ["dst2", "dst-notes", "DST", "ds", "st", ""] {
+        for feed in ["dst2", "dst-notes", "notes-dst", "DST", "ds", "st", ""] {
             types(&envelope(feed, &object(&FIELDS)), &Typed::Neither);
             types(&envelope(feed, "null"), &Typed::Neither);
         }
@@ -378,6 +442,35 @@ mod tests {
         let at = bytes.windows(7).position(|text| text == b"run-7/1");
         bytes[at.unwrap()] = 0xff;
         assert_eq!(decode(&bytes), Typed::Neither);
+    }
+
+    #[test]
+    fn a_member_of_another_json_type_is_neither() {
+        let whole = envelope("dst", &object(&FIELDS));
+        for v in [r#""1""#, "1.0", "true", "null"] {
+            let versioned = whole.replacen(r#""v":1"#, &format!(r#""v":{v}"#), 1);
+            types(&versioned, &Typed::Neither);
+        }
+        let quoted = serde_json::to_string(&object(&FIELDS)).unwrap();
+        for body in [&*quoted, r#""""#, "7", "true", "false"] {
+            types(&envelope("dst", body), &Typed::Neither);
+        }
+        let lists = [
+            "null",
+            r#""runs/7/trace""#,
+            "{}",
+            r#"{"0":"runs/7/trace"}"#,
+            "[7]",
+            "[null]",
+        ];
+        for list in lists {
+            types(&with("artifacts", list), &Typed::Neither);
+        }
+        for name in ["build", "invariant"] {
+            for value in ["7", "null", "true", r#"["x"]"#] {
+                types(&with(name, value), &Typed::Neither);
+            }
+        }
     }
 
     #[test]

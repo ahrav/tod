@@ -51,7 +51,15 @@ differ.
 the door does not call the route: a served root's record store holds one source cursor and an empty publish set, and a
 start refuses another count. That ticket brings the door's call, the equality of the door's refused bodies with the
 route's row by row, the second source and the second scope at a start, a worker that lists the triage source alone, the
-caller that takes the held source in, and the count of held `dst` bodies in the health document.
+caller that takes the held source in, the count of held `dst` bodies in the health document, and the row that a body over
+the listener's bound reaches no route.
+
+**No measure reads the route's work.** `route` reads a body twice, once for its own members and once in `decode`, and
+copies it once. The door's reading reads it once and keeps the caller's bytes. The clock of `burst_intake` starts behind
+the appends, and `tod load concurrent` appends to the spool with no door, so equal figures of the six measures say
+nothing of the route. A reading takes a clock around the route's conversion and the door's, over equal bodies that each
+is handed in the same way. The route's time then holds the finding of a bundle too, so it does not tell the second read
+from the copy. The ticket that wires the route has the first caller to read, and this text states no figure.
 
 **The held source's limit.** Nothing of this change takes a held event further. Once a caller takes the source in, each
 new delivery key adds one event that stands `Pending` and its stored bytes, with no bound and no retirement. A cursor
