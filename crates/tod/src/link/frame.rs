@@ -5,10 +5,12 @@ use super::TurnEnd;
 
 pub const BODY_MAX: usize = tod_core::run::MAX_FRAME_BODY_LEN - 4;
 pub const DOCUMENT_MAX: usize = 65_536;
+pub const NAMES_MAX: usize = 256;
 
 const CALL: u8 = 1;
 const END: u8 = 2;
 const ANSWER: u8 = 3;
+const NAMES: u8 = 4;
 
 const ENDS: [TurnEnd; 6] = [
     TurnEnd::Failed,
@@ -76,6 +78,15 @@ pub(super) fn write_end_prefix(
 
 pub fn write_answer(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
     write(output, ANSWER, body)
+}
+
+pub fn write_names(output: &mut impl Write, names: &[u8]) -> io::Result<()> {
+    write(output, NAMES, names)
+}
+
+pub fn read_names(input: &mut impl Read) -> Result<Vec<u8>, FrameFault> {
+    let bounds = |kind| (kind == NAMES).then_some(1..=NAMES_MAX);
+    read(input, bounds).map(|(_, names)| names)
 }
 
 pub fn read_link(input: &mut impl Read) -> Result<LinkFrame, FrameFault> {

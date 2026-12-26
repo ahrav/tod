@@ -1,0 +1,47 @@
+# The unit's network namespace authenticates the caller of the link's listener
+Area: Sessions
+
+**The ruling.** Not recorded yet. The decision panel rules on the unit as built. Until its ruling stands here with its
+date, the pull request stays a draft, no line of it lands and no session of a real program starts.
+
+**The question.** #509 left it open as OQ-C5: "whether the namespace is the caller's authentication in the policy's
+sense is a decision of its own, recorded before any code path starts a session outside a test". The project's security
+policy says "Every endpoint of Tod authenticates its caller.", and the link's listener reads no credential.
+
+**The decision.** In a live launch the network namespace of the session's unit is the caller's authentication of the
+link's listener, in the sense of the policy's rules `anonymous-refused` and `gate-fail-closed`.
+
+- *What it verifies.* The listener binds `127.0.0.1` inside the unit's own network namespace. A connection to a loopback
+  address stays in the namespace it starts in, so its caller is a process of that namespace. The unit's processes are
+  the wrapper, the link, the program and what the program starts: the callers the listener is for.
+- *Whose mechanism it is.* The kernel's, asked of the manager by `PrivateNetwork=yes` with `PrivateUsers=yes`. The policy
+  asks for "the platform's mechanisms", and Tod mints no secret here. A secret handed to the program would name the same
+  processes, since each of them can read it.
+- *What fails closed.* The manager's word is not enough: it can accept a property that has no effect. So the link binds
+  nothing until the peer has read the link's four namespace names, compared each with its own and answered. An equal
+  name, a name out of its form on either side, a failed read, another first frame or a unit that did not start ends the
+  link with no listener bound. The peer stands outside the unit, and no byte of the program reaches the compare, since
+  the program starts behind it.
+
+**What it does not verify.** The compare shows that the link's network namespace is not the peer's. It does not show
+that no third process stands in it. A process with authority over the user's processes can enter a namespace, and it can
+also read and signal the link and the peer themselves. The compare rests on the service's process standing in the four
+namespaces of the user's manager, which only a host shows (DH-6 of #533). DH-3 of #533 reads the listener's half: a
+connection from a process outside the unit fails.
+
+**Under the test variable** nothing changes. No unit stands, the listener has no caller check, and the test bypass of
+`512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md` is its one ground. No production path sets the
+variable.
+
+**The sentences this decision narrows.** Each published text and each file keeps its bytes.
+
+- #509, KTD14: "The listener has no caller check of its own and stands under the test bypass (KTD13); the check that is
+  owed is the session unit's network namespace." In a live launch the check stands.
+- `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`: "By the third the listener stands only where
+  `TOD_SESSION_TEST_NO_UNIT` holds `1`." It also stands in a unit whose four names the peer admitted.
+- The same file: "The check that is owed is the network namespace of the session's sandbox unit, a mechanism of the
+  platform as the last asks, which a later increment builds." It is built here.
+
+**What was weighed.** A token in the program's words or pairs would stand on a command line or in a file, which the
+policy keeps secrets out of, and it would admit no fewer processes. A listener on a socket file needs a program that
+takes one, and the placed program takes an address. A check of the peer's credentials on a TCP socket does not exist.

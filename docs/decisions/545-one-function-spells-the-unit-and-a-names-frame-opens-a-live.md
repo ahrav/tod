@@ -1,0 +1,54 @@
+# One function spells the unit and a names frame opens a live session
+Area: Sessions
+
+These are the other choices of the ticket of the session's unit. The unit itself, the caller's authentication and the
+link's port each have a file of their own.
+
+**One function spells a unit.** `tod_sandbox_unit::unit::Unit::words` goes from a typed description to the argument
+vector of the manager's client, whose absolute path is the constant `CLIENT` beside it. Each word is a literal of the
+function or a word of the description. The package `tod` calls it for the session's unit and holds no second list. The
+crate starts no program: `tod` starts the client.
+
+- The function answers `None` for a description it cannot spell. The manager splits a property's value at white space
+  and `:`, reads quotes and backslashes in it and expands `%`. So each path is absolute and made of ASCII letters,
+  digits and `/._-+@`, or no unit starts.
+- `/usr/bin/env -i` reads a leading `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first
+  wrapper word is an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
+- The manager expands `$NAME` in a command's words from the unit's environment, and reads `$$` as one `$`. So each `$`
+  behind `--` is doubled, and the link reads its words as they were configured.
+
+**The client's process.** Its environment is `XDG_RUNTIME_DIR=/run/user/<id>` alone, where `<id>` is the owner of
+`/proc/self`. The package reads no further name of its environment. Its standard error is the null device, which
+`--pipe` hands on to the unit. The image is resolved ahead of the start, since `/proc/self/exe` would name another
+program inside the unit. The user's id, the peer's names and the client's path are members of `SessionUnit`, which a
+case replaces by a value.
+
+**The fourth frame.** One row joins the table of `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`,
+and one row gains a second use.
+
+| Direction | Kind byte | Kind | Body | Length in bytes |
+|---|---|---|---|---|
+| link to parent | 4 | names | the link's user, mount, network and process namespaces, in that order | 1 to `NAMES_MAX` |
+| parent to link | 3 | an answer | 0 bytes behind a `names` frame | 0 |
+
+`NAMES_MAX` is 256. A name is the text of one link under `/proc/self/ns`: the kind's word (`user`, `mnt`, `net`, `pid`),
+`:[`, a number, `]`, and here one line end. `names::all_differ` reads both texts to that form and compares the numbers.
+So `user:[01]` is out of the form, and no spelling makes an equal number read as another.
+
+`read_names` is a reader of its own. The reader of the link's other frames keeps refusing kind 4, so a second `names`
+frame, or one behind a call, ends the session as any other frame out of its order does.
+
+**The seam in the peer's loop.** `Hosting` gains `own_names`, whose default is `None`: a hosting under the test variable
+expects no `names` frame. A live hosting that kept the default would end each session at its first frame, since that
+frame is of kind 4.
+
+**The sentences this decision narrows.** The file keeps its bytes.
+
+- `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`, its title: "The link and its parent speak three
+  kinds of frame with no version". They speak four.
+- The same file: "The frames are private to the package `tod`, and `tod::link` holds a writer and a bounded reader of
+  each direction (section 2.3 of the companion of #509)." The direction from the link has two readers, by kind.
+
+**The feature.** `sandbox-unit` of the package `tod` names the adapter's crate, and `runner-child` names `sandbox-unit`.
+It also names `intake-spool` and `destination-file`, since the unit's run limit is the service's constant and the
+service compiles under those two. No default feature reaches it.

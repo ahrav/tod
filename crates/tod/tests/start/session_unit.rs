@@ -1,0 +1,251 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use tod::cli::{self, Line};
+use tod::drill::kill;
+use tod::peer::Hosting;
+use tod::peer::unit::SessionUnit;
+use tod::stores::Scratch;
+use tod_core::records::{CompartmentId, ScopeId, Serves, Task, Timestamp};
+use tod_core::run::{RunReply, RunRequest};
+use tod_core::verbs::WakeContext;
+use tod_runner_child::wire;
+use tod_sandbox_unit::unit::Unit;
+
+use crate::agent::{self, Act};
+use crate::peer::{guarded, task};
+use crate::peer_loop::{QUIET, Sessions, VARIABLE};
+
+const NAME: &str = "0123456789abcdef0123456789abcdef";
+const CLIENT: &str = r#"#!/bin/sh
+printf '%s\n' "$@" >"$0.words"
+cat /proc/$$/environ >"$0.environment"
+readlink /proc/$$/fd/2 >"$0.errors"
+"#;
+const SETTINGS: [&str; 12] = [
+    "--wrap",
+    "/usr/bin/unshare",
+    "--wrap",
+    "--pid",
+    "--hide",
+    "/srv/tod/data",
+    "--cover",
+    "/srv/tod/agent",
+    "--show",
+    "/opt/program",
+    "--show",
+    "/etc/program",
+];
+
+fn words(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
+fn unit(session: &str, settings: &[&str]) -> SessionUnit {
+    let places = ["peer", session, "/srv/tod/agent/work/0123"];
+    let program = ["A=1", "B={port}", "--", "/opt/program", "word"];
+    let line = cli::line(words(&[&places[..], settings, &program].concat()));
+    let Ok(Line::PeerInUnit(words, unit)) = line else {
+        panic!("the words of a peer with a unit's settings: {line:?}");
+    };
+    SessionUnit::new(kill::image(), words, unit)
+}
+
+struct Scripted {
+    scratch: Scratch,
+    client: PathBuf,
+}
+
+impl Scripted {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let scratch = Scratch::new(root, name).expect("a scratch directory");
+        let client = scratch.path().join("client");
+        fs::write(&client, CLIENT).expect("the client's script");
+        let mode = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(&client, mode).expect("the script's mode");
+        Self { scratch, client }
+    }
+
+    fn start(&self, unit: SessionUnit) -> io::Result<()> {
+        let unit = SessionUnit {
+            client: self.client.clone(),
+            user: || Ok(4242),
+            ..unit
+        };
+        guarded("the scripted client", move || {
+            let (input, mut output, client) = unit.start()?;
+            drop(input);
+            output.read_to_end(&mut Vec::new())?;
+            SessionUnit::end(client)
+        })
+    }
+
+    fn wrote(&self, what: &str) -> Option<String> {
+        fs::read_to_string(self.client.with_extension(what)).ok()
+    }
+
+    fn finish(self) {
+        fs::remove_dir_all(self.scratch.path()).expect("the scratch directory is removed");
+    }
+}
+
+#[test]
+fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_variable() {
+    let session = format!("/srv/tod/agent/sessions/{NAME}");
+    let hosting = unit(&session, &SETTINGS);
+    assert_eq!(hosting.client, Path::new("/usr/bin/systemd-run"));
+    let scripted = Scripted::new("unit-client");
+    scripted.start(hosting).expect("the client runs");
+    let image = fs::read_link("/proc/self/exe").expect("the image's path");
+    let image = image.to_str().expect("a UTF-8 path");
+    let name = format!("tod-session-{NAME}");
+    let place = "/srv/tod/agent/work/0123";
+    let properties = [
+        "NoNewPrivileges=yes",
+        "ProtectControlGroups=yes",
+        "PrivateUsers=yes",
+        "PrivateNetwork=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=tmpfs",
+        "InaccessiblePaths=/srv/tod/data",
+        "TemporaryFileSystem=/srv/tod/agent:ro",
+        &format!("BindReadOnlyPaths={session}"),
+        &format!("BindReadOnlyPaths={image}"),
+        "BindReadOnlyPaths=/opt/program",
+        "BindReadOnlyPaths=/etc/program",
+        "TemporaryFileSystem=/run:ro",
+        "TemporaryFileSystem=/tmp:ro",
+        "TemporaryFileSystem=/var/tmp:ro",
+        "TemporaryFileSystem=/dev/shm:ro",
+        "TemporaryFileSystem=/dev/mqueue:ro",
+        "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
+        "WorkingDirectory=/srv/tod/agent/work/0123",
+        "RuntimeMaxSec=600000ms",
+        "MemoryMax=4294967296",
+        "TasksMax=256",
+    ]
+    .map(|property| format!("--property\n{property}\n"));
+    let command = [
+        image,
+        "link",
+        &session,
+        place,
+        "A=1",
+        "B={port}",
+        "--",
+        "/opt/program",
+        "word",
+    ];
+    let expected = format!(
+        "--user\n--quiet\n--unit={name}\n--wait\n--pipe\n--collect\n{}--\n/usr/bin/env\n-i\n/usr/bin/unshare\n--pid\n{}\n",
+        properties.concat(),
+        command.join("\n"),
+    );
+    assert_eq!(scripted.wrote("words"), Some(expected.clone()));
+    let seen = [&*session, image, "/opt/program", "/etc/program"].map(Path::new);
+    let spelled = Unit {
+        name: &name,
+        run_max_ms: 600_000,
+        hidden: Path::new("/srv/tod/data"),
+        cover: Path::new("/srv/tod/agent"),
+        seen: &seen,
+        place: Path::new(place),
+        wrap: &words(&["/usr/bin/unshare", "--pid"]),
+        command: &words(&command),
+    };
+    let spelled = spelled.words().expect("the adapter spells the unit");
+    let spelled = spelled
+        .iter()
+        .map(|word| format!("{}\n", word.to_str().expect("a text")));
+    assert_eq!(spelled.collect::<String>(), expected);
+    let environment = Some("XDG_RUNTIME_DIR=/run/user/4242\0".to_owned());
+    assert_eq!(scripted.wrote("environment"), environment);
+    assert_eq!(scripted.wrote("errors"), Some("/dev/null\n".to_owned()));
+    scripted.finish();
+}
+
+#[test]
+fn a_unit_with_no_task_in_its_name_or_no_whole_wrapper_starts_no_client() {
+    let scripted = Scripted::new("unit-refused");
+    let session = format!("/srv/tod/agent/sessions/{NAME}");
+    let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
+    for refused in [
+        unit("/srv/tod/agent/sessions/other", &SETTINGS),
+        unit(&session, &relative),
+    ] {
+        let found = scripted.start(refused).map_err(|error| error.kind());
+        assert_eq!(found, Err(ErrorKind::InvalidInput));
+    }
+    assert_eq!(scripted.wrote("words"), None, "no client ran");
+    scripted.finish();
+}
+
+#[test]
+fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
+    let scripted = Scripted::new("unit-facts");
+    let unit = unit("/srv/session", &SETTINGS);
+    let made = fs::metadata(&scripted.client).expect("a file of this process");
+    assert_eq!((unit.user)().expect("the user's id"), made.uid());
+    let names = ["user", "mnt", "net", "pid"].map(|kind| {
+        let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
+        format!("{}\n", name.display())
+    });
+    let own = unit.own_names().expect("a live launch").expect("the names");
+    assert_eq!(String::from_utf8(own), Ok(names.concat()));
+    scripted.finish();
+}
+
+fn context() -> RunReply {
+    let at = Timestamp::from_millis(5);
+    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
+    let row = Task::new(task(), Serves::Goal, scope, CompartmentId::of(scope), at);
+    RunReply::WakeContext(WakeContext::new(row, vec![], vec![], vec![], vec![]))
+}
+
+#[test]
+fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_unit_starts() {
+    for (value, status) in [(Some("1"), 0), (None, 1)] {
+        guarded("the built peer", move || {
+            let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+            let sessions = Sessions::new("peer-unit", &acts);
+            let mut line = sessions.words(task());
+            let place = PathBuf::from(&line[2]);
+            let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
+            line.splice(3..3, words(&relative));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
+                .args(line)
+                .env_clear()
+                .envs(value.map(|value| (VARIABLE, value)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the built peer starts");
+            let mut input = child.stdin.take().expect("a piped input");
+            let mut output = child.stdout.take().expect("a piped output");
+            let first = wire::read_request(&mut output);
+            assert_eq!(first, Ok(Some(RunRequest::WakeContext)), "{value:?}");
+            let reply = wire::reply_frame(&context()).expect("the context encodes");
+            input.write_all(&reply).expect("the peer reads its context");
+            let step = wire::read_request(&mut output).expect("a whole frame");
+            assert_eq!(
+                matches!(step, Some(RunRequest::CommitStep(_))),
+                status == 0,
+                "{value:?}: {step:?}"
+            );
+            let reply = wire::reply_frame(&RunReply::Stepped).expect("the reply encodes");
+            let _ = input.write_all(&reply);
+            let ran = child.wait_with_output().expect("the peer's exit");
+            assert_eq!(ran.stderr, b"", "{value:?}");
+            assert_eq!(ran.status.code(), Some(status), "{value:?}");
+            let report = place.join(agent::REPORT).exists();
+            assert_eq!(report, status == 0, "the program's report");
+            sessions.finish();
+        });
+    }
+}

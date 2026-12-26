@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +26,22 @@ fn parent() -> PathBuf {
 
 fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
+}
+
+fn hosted(words: Vec<OsString>, unit: Option<cli::Unit>, err: &mut dyn Write) -> Exit {
+    let image = drill::kill::image();
+    let ended = if in_test() {
+        peer::host::run(Some(LinkProcess { image, words }))
+    } else {
+        peer::host::live(image, words, unit)
+    };
+    if let Some(line) = ended.line() {
+        let _ = writeln!(err, "{line}");
+    }
+    match ended {
+        Ended::Stepped => Exit::Ran,
+        Ended::NoStep | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+    }
 }
 
 fn main() -> ExitCode {
@@ -80,15 +97,11 @@ fn main() -> ExitCode {
         }
         Ok(Line::Peer(words)) => {
             drop(out);
-            let image = drill::kill::image();
-            let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
-            if let Some(line) = ended.line() {
-                let _ = writeln!(err, "{line}");
-            }
-            match ended {
-                Ended::Stepped => Exit::Ran,
-                Ended::NoStep | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
-            }
+            hosted(words, None, &mut err)
+        }
+        Ok(Line::PeerInUnit(words, unit)) => {
+            drop(out);
+            hosted(words, Some(unit), &mut err)
         }
         Ok(Line::Version) => {
             let line = format!(

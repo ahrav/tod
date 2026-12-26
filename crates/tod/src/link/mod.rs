@@ -9,6 +9,7 @@ mod frame;
     feature = "listener-https"
 ))]
 pub mod http;
+pub mod names;
 #[cfg(all(
     feature = "intake-spool",
     feature = "host-os",
@@ -18,8 +19,8 @@ pub mod http;
 pub mod run;
 
 pub use frame::{
-    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, write_answer,
-    write_call, write_end,
+    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, NAMES_MAX, read_answer, read_link, read_names,
+    write_answer, write_call, write_end, write_names,
 };
 
 /// How a turn ended: `Failed`, or one of the Agent Client Protocol's five stop reasons.

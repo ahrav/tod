@@ -16,6 +16,7 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
+    PeerInUnit(Vec<OsString>, Unit),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,14 @@ pub struct Link {
     pub pairs: Vec<(String, String)>,
     pub program: String,
     pub words: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub wrap: Vec<OsString>,
+    pub hide: PathBuf,
+    pub cover: PathBuf,
+    pub show: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +94,7 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [--wrap <word>... --hide <directory> --cover <directory> [--show <path>]...] [<name>=<value>]... -- <program> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -134,6 +143,37 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     })
 }
 
+fn peer(args: &[OsString]) -> Option<Line> {
+    let (places, mut rest) = args.split_at_checked(2)?;
+    let (mut wrap, mut show) = (Vec::new(), Vec::new());
+    let (mut hide, mut cover) = (None, None);
+    while let [name, value, behind @ ..] = rest {
+        match name.to_str() {
+            Some("--wrap") => wrap.push(value.clone()),
+            Some("--hide") if hide.is_none() => hide = Some(value.into()),
+            Some("--cover") if cover.is_none() => cover = Some(value.into()),
+            Some("--show") => show.push(value.into()),
+            _ => break,
+        }
+        rest = behind;
+    }
+    let words = [places, rest].concat();
+    link(&words)?;
+    match (hide, cover) {
+        (None, None) if wrap.is_empty() && show.is_empty() => Some(Line::Peer(words)),
+        (Some(hide), Some(cover)) if !wrap.is_empty() => {
+            let unit = Unit {
+                wrap,
+                hide,
+                cover,
+                show,
+            };
+            Some(Line::PeerInUnit(words, unit))
+        }
+        _ => None,
+    }
+}
+
 /// `line` expects the arguments after the program name.
 ///
 /// # Errors
@@ -163,9 +203,7 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
         return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
     }
     if args.first().is_some_and(|word| word == "peer") {
-        return link(&args[1..])
-            .map(|_| Line::Peer(args[1..].to_vec()))
-            .ok_or(PEER_USAGE);
+        return peer(&args[1..]).ok_or(PEER_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -363,6 +401,40 @@ mod tests {
             assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
         }
         assert!(PEER_USAGE.starts_with("usage: tod peer <session directory> "));
+    }
+
+    #[test]
+    fn the_word_peer_takes_a_units_settings_whole_and_hands_the_link_none_of_them() {
+        use super::{Line, PEER_USAGE, Unit, line};
+
+        let behind = ["A=1", "--", "/bin/p", "--wrap", "x"];
+        let words = |settings: &[&str]| args(&[&["peer", "s", "w"], settings, &behind].concat());
+        let whole = [
+            "--cover", "c", "--wrap", "/w", "--show", "p", "--wrap", "--", "--hide", "h", "--show",
+            "q",
+        ];
+        let unit = Unit {
+            wrap: args(&["/w", "--"]),
+            hide: PathBuf::from("h"),
+            cover: PathBuf::from("c"),
+            show: ["p", "q"].map(PathBuf::from).into(),
+        };
+        let link = args(&[&["s", "w"], &behind[..]].concat());
+        assert_eq!(line(words(&whole)), Ok(Line::PeerInUnit(link, unit)));
+        for refused in [
+            &["--hide", "h", "--cover", "c"][..],
+            &["--wrap", "/w", "--cover", "c"],
+            &["--wrap", "/w", "--hide", "h"],
+            &["--show", "p"],
+            &["--wrap", "/w", "--hide", "h", "--cover", "c", "--hide", "x"],
+            &[
+                "--wrap", "/w", "--hide", "h", "--cover", "c", "--cover", "x",
+            ],
+            &["--port", "7"],
+        ] {
+            assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
+        }
+        assert_eq!(line(args(&["peer", "s"])), Err(PEER_USAGE));
     }
 
     #[test]

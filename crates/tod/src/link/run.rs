@@ -8,14 +8,14 @@ use std::process::{self, Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use super::{DOCUMENT_MAX, TurnEnd, acp, http, write_end};
+use super::{DOCUMENT_MAX, TurnEnd, acp, http, names, read_answer, write_end, write_names};
 use crate::cli::Link;
 use crate::operator::Exit;
 use crate::serve::setup::SINK_FLAGS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unstarted {
-    OutsideTest,
+    Unadmitted,
     Prompt,
     Listener,
     Program,
@@ -25,7 +25,7 @@ impl Unstarted {
     #[must_use]
     pub const fn line(self) -> &'static str {
         match self {
-            Self::OutsideTest => "tod link: no session runs outside a test",
+            Self::Unadmitted => "tod link: the peer admitted no session",
             Self::Prompt => "tod link: the prompt did not read",
             Self::Listener => "tod link: the listener did not bind",
             Self::Program => "tod link: the program did not start",
@@ -34,8 +34,8 @@ impl Unstarted {
 }
 
 pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
-    if !test {
-        return Err(Unstarted::OutsideTest);
+    if !test && !admitted() {
+        return Err(Unstarted::Unadmitted);
     }
     let prompt = fs::read_to_string(link.session.join("prompt.md"));
     let prompt = prompt.map_err(|_| Unstarted::Prompt)?;
@@ -61,6 +61,11 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         acp::turn(&mut lines, &mut input, &session.place, &prompt)
     });
     session.end_by_turn(end, Some(input))
+}
+
+fn admitted() -> bool {
+    let reported = names::own().and_then(|own| write_names(&mut io::stdout(), &own));
+    reported.is_ok() && read_answer(&mut io::stdin()).is_ok_and(|answer| answer.is_empty())
 }
 
 fn started(link: &Link, port: u16) -> io::Result<Child> {

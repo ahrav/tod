@@ -1,5 +1,7 @@
 pub mod document;
 pub mod host;
+#[cfg(feature = "sandbox-unit")]
+pub mod unit;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
@@ -10,7 +12,7 @@ use tod_core::records::EventId;
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd};
 
-use crate::link::{LinkFrame, TurnEnd, read_link, write_answer};
+use crate::link::{LinkFrame, TurnEnd, names, read_link, read_names, write_answer};
 use document::{Act, check};
 
 pub trait HostSide {
@@ -23,6 +25,12 @@ pub trait Hosting {
     type Input: Write;
     type Output: Read;
     type Child;
+
+    /// Returns the read of the peer's namespace names when the link opens with a `names` frame. `None` selects direct
+    /// entry into `State::Serving`.
+    fn own_names(&self) -> Option<io::Result<Vec<u8>>> {
+        None
+    }
 
     fn start(self) -> io::Result<(Self::Input, Self::Output, Self::Child)>;
     /// `end` waits for the child's exit. The caller drops `Input` and `Output` first.
@@ -50,6 +58,7 @@ impl Ended {
 
 enum State<H: Hosting> {
     AwaitContext(Option<H>),
+    AwaitNames(Session<H>, io::Result<Vec<u8>>),
     Serving(Session<H>),
     InCall(Session<H>, Asked),
     EndTaken(Session<H>, TurnEnd, Vec<u8>),
@@ -82,6 +91,7 @@ pub fn run<H: Hosting>(mut host: impl HostSide, hosting: Option<H>) -> Ended {
     loop {
         state = match state {
             State::AwaitContext(hosting) => course.take_context(&mut host, hosting),
+            State::AwaitNames(session, own) => session.admit(own),
             State::Serving(session) => session.serve(&mut host),
             State::InCall(session, call) => session
                 .answer(&mut host, call)
@@ -106,6 +116,17 @@ struct Session<H: Hosting> {
 }
 
 impl<H: Hosting> Session<H> {
+    fn admit(mut self, own: io::Result<Vec<u8>>) -> State<H> {
+        let differ = own.is_ok_and(|own| {
+            read_names(&mut self.output).is_ok_and(|link| names::all_differ(&own, &link))
+        });
+        if differ && write_answer(&mut self.input, &[]).is_ok() {
+            State::Serving(self)
+        } else {
+            self.close()
+        }
+    }
+
     fn serve(mut self, host: &mut impl HostSide) -> State<H> {
         match read_link(&mut self.output) {
             Ok(LinkFrame::Call(body)) => {
@@ -188,12 +209,19 @@ impl Course {
             return State::Exit(Ended::OutsideTest);
         };
         self.pending = context.pending_events;
+        let own = hosting.own_names();
         match hosting.start() {
-            Ok((input, output, child)) => State::Serving(Session {
-                input,
-                output,
-                child,
-            }),
+            Ok((input, output, child)) => {
+                let session = Session {
+                    input,
+                    output,
+                    child,
+                };
+                match own {
+                    Some(own) => State::AwaitNames(session, own),
+                    None => State::Serving(session),
+                }
+            }
             Err(_) => State::Exit(Ended::NoStep),
         }
     }
@@ -248,21 +276,23 @@ impl Hosting for LinkProcess {
     type Child = Child;
 
     fn start(self) -> io::Result<(ChildStdin, ChildStdout, Child)> {
-        let mut link = Command::new(self.image)
-            .arg("link")
-            .args(self.words)
-            .env_clear()
-            .env("TOD_SESSION_TEST_NO_UNIT", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let input = link.stdin.take().expect("a piped input");
-        let output = link.stdout.take().expect("a piped output");
-        Ok((input, output, link))
+        let mut link = Command::new(self.image);
+        link.arg("link").args(self.words).env_clear();
+        piped(link.env("TOD_SESSION_TEST_NO_UNIT", "1"))
     }
 
     fn end(mut link: Child) -> io::Result<()> {
         link.wait().map(drop)
     }
+}
+
+fn piped(command: &mut Command) -> io::Result<(ChildStdin, ChildStdout, Child)> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let input = child.stdin.take().expect("a piped input");
+    let output = child.stdout.take().expect("a piped output");
+    Ok((input, output, child))
 }
