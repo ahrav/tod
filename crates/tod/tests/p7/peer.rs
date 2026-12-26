@@ -6,9 +6,9 @@ use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tod::peer::{Ended, HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
@@ -22,6 +22,8 @@ use tod_core::run::{RunReply, RunRequest};
 
 use crate::hosting::Script;
 
+const GUARD: Duration = Duration::from_secs(60);
+const HANGS: &str = "the peer's loop hangs";
 pub const RELATIVE_ROOT: Unlaunched = Unlaunched::Session(session::Unlaunched::WorkingRoot);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -136,6 +138,7 @@ impl HostSide for Turns {
 pub struct Looped {
     asked: Receiver<RunRequest>,
     replies: Option<Sender<RunReply>>,
+    over: Receiver<()>,
     thread: Option<JoinHandle<Ended>>,
 }
 
@@ -156,18 +159,26 @@ impl Looped {
             replies,
             owed,
         };
-        let thread = thread::spawn(move || run_course(host, script, &mut course));
+        let (running, over) = channel();
+        let thread = thread::spawn(move || {
+            let _running: Sender<()> = running;
+            run_course(host, script, &mut course)
+        });
         Self {
             asked,
             replies: Some(answers),
+            over,
             thread: Some(thread),
         }
     }
 
     fn join(&mut self) -> Option<Ended> {
         self.replies = None;
-        let joined = self.thread.take().map(JoinHandle::join);
-        joined.map(|ended| ended.unwrap_or_else(|panic| resume_unwind(panic)))
+        let thread = self.thread.take()?;
+        let over = self.over.recv_timeout(GUARD);
+        assert_eq!(over, Err(RecvTimeoutError::Disconnected), "{HANGS}");
+        let ended = thread.join();
+        Some(ended.unwrap_or_else(|panic| resume_unwind(panic)))
     }
 }
 
@@ -176,11 +187,17 @@ impl ScriptedPeer for Looped {
         if let (Some(reply), Some(replies)) = (reply, &self.replies) {
             let _ = replies.send(reply.clone());
         }
-        if let Ok(request) = self.asked.recv() {
-            return PeerMove::Ask(request);
+        match self.asked.recv_timeout(GUARD) {
+            Ok(request) => PeerMove::Ask(request),
+            Err(RecvTimeoutError::Disconnected) => {
+                assert_eq!(self.join(), Some(Ended::Stepped), "the loop's end");
+                PeerMove::Exit
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.thread = None;
+                panic!("{HANGS}")
+            }
         }
-        assert_eq!(self.join(), Some(Ended::Stepped), "the loop's end");
-        PeerMove::Exit
     }
 }
 

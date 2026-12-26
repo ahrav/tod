@@ -313,6 +313,9 @@ mod tests {
     use std::cell::Cell;
     use std::io::{self, Cursor, ErrorKind, Read, Sink};
     use std::rc::Rc;
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::Duration;
 
     use tod_core::records::{CompartmentId, ScopeId, Serves, Task, TaskId, Timestamp};
     use tod_core::run::{RunRefusal, RunReply, RunRequest};
@@ -326,6 +329,15 @@ mod tests {
         let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).unwrap());
         let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
         WakeContext::new(row, vec![], vec![], vec![], vec![])
+    }
+
+    fn guarded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, ended) = channel();
+        thread::spawn(move || done.send(run()));
+        let ended = ended.recv_timeout(Duration::from_secs(60));
+        ended.unwrap_or_else(|error| {
+            panic!("the peer's loop returns inside the hang guard: {error}")
+        })
     }
 
     struct Answers(Vec<RunReply>);
@@ -354,7 +366,8 @@ mod tests {
         let ended = |replies: &[RunReply], moves: &[Move]| {
             let replies = [replies, &[RunReply::WakeContext(context())]].concat();
             let none: Option<LinkProcess> = None;
-            run_course(Answers(replies), none, &mut Moves(moves.to_vec()))
+            let mut course = Moves(moves.to_vec());
+            guarded(move || run_course(Answers(replies), none, &mut course))
         };
         assert_eq!(ended(&[], &[]), Ended::NoStep);
         assert_eq!(ended(&[RunReply::Model(vec![])], &asked), Ended::NoStep);
@@ -364,7 +377,7 @@ mod tests {
         assert_eq!(ended(&[], &[Move::Session]), Ended::OutsideTest);
     }
 
-    struct Frames {
+    struct Scripted {
         written: Vec<u8>,
         behind: Option<ErrorKind>,
         waited: Option<ErrorKind>,
@@ -382,7 +395,7 @@ mod tests {
         }
     }
 
-    impl Hosting for Frames {
+    impl Hosting for Scripted {
         type Input = Sink;
         type Output = Output;
         type Child = (Option<ErrorKind>, Rc<Cell<bool>>);
@@ -412,19 +425,23 @@ mod tests {
     #[test]
     fn every_end_of_a_session_reaches_the_course_behind_the_wait_for_the_child() {
         let seen = |written: &[u8], behind, waited, reply: Option<RunReply>| {
-            let ended = Rc::new(Cell::new(false));
-            let frames = Frames {
-                written: written.to_vec(),
-                behind,
-                waited,
-                ended: ended.clone(),
-            };
-            let mut replies: Vec<_> = reply.into_iter().collect();
-            replies.push(RunReply::WakeContext(context()));
-            let mut course = Seen(ended, vec![]);
-            let run = run_course(Answers(replies), Some(frames), &mut course);
+            let written = written.to_vec();
+            let (run, mut events) = guarded(move || {
+                let ended = Rc::new(Cell::new(false));
+                let hosting = Scripted {
+                    written,
+                    behind,
+                    waited,
+                    ended: ended.clone(),
+                };
+                let mut replies: Vec<_> = reply.into_iter().collect();
+                replies.push(RunReply::WakeContext(context()));
+                let mut course = Seen(ended, vec![]);
+                let run = run_course(Answers(replies), Some(hosting), &mut course);
+                (run, course.1)
+            });
             assert_eq!(run, Ended::NoStep);
-            course.1.split_off(1)
+            events.split_off(1)
         };
         let (mut end, mut call) = (vec![], vec![]);
         write_end(&mut end, TurnEnd::EndTurn, b"{}").unwrap();

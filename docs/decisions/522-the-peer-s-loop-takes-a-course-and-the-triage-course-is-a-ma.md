@@ -59,13 +59,17 @@ would need a world. As a machine each arm is one unit row, and a kill is one row
 **What this ticket leaves open.** The course reads no wait, makes no tool call and holds no call cap. A session that never
 ends its turn ends by the run's turn cap where it keeps calling, and by the run's deadline where it is silent.
 
-**No clock in the judged cases' adapter.** The specification asks for "one guard that fails a hung case after 60 s" in the
-adapter of the cases under `acceptance::p7::`. A ruling for this ticket admits no wall-clock bound in a new test, so that
-adapter, `Turns` in `crates/tod/tests/p7/peer.rs`, counts the one reply that each request earns. A request ahead of a
-reply, and a reply read with no request, fail the case at once, where a clock would fail it a minute later. The count
-judges the order of the turns and gives no guarantee of progress: a loop that stays alive and never calls its host hangs
-the case, and no setting of `.config/nextest.toml` ends it. The ruling is for this adapter. The case of the triage course
-in `crates/tod/tests/start/peer_loop.rs` runs under the 20 s guard that #513's rig holds.
+**One hang guard in the judged cases' adapter.** Section 2.12 of the specification's companion asks for "one guard that
+fails a hung case after 60 s" in the adapter of the cases under `acceptance::p7::`. `Looped` in
+`crates/tod/tests/p7/peer.rs` holds that guard. It asserts no time, and no result of a passing case rests on it. Where the
+loop asks nothing and does not end for 60 s, `Looped::next` fails the case with the words "the peer's loop hangs".
+`Looped::join` waits as long for the end of the loop's thread and fails in the same words. A case that the guard failed
+joins no thread. The guard stands in the adapter, so it holds under plain `cargo test` as under nextest.
+
+The count of turns stands beside it. `Turns` counts the one reply that each request earns. A request ahead of a reply, and
+a reply read with no request, fail the case at once. The count judges the order of the turns, and the guard ends a loop
+that makes no progress. The case of the triage course in `crates/tod/tests/start/peer_loop.rs` runs under the 20 s guard
+that #513's rig holds.
 
 An operation of the task that is not `Confirmed` ends each run with no step. Where it is the report, each later task of
 its finding ends the same way.
