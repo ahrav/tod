@@ -1316,6 +1316,35 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
 }
 
 #[test]
+fn a_grant_inside_the_rest_or_off_the_count_fails_the_run_outside_a_pass() {
+    let rows = [
+        (300_000, 1, Some("rest.early"), 1),
+        (300_001, 1, None, 1),
+        (300_001, 0, Some("rest.count"), 0),
+    ];
+    for row @ (behind, adds, rule, premises) in rows {
+        let report = judged(move |stage| {
+            let (_, mut lease) = stage.claim();
+            for _ in 1..8 {
+                lease = stage.kernel.claim(lease.task).expect("a claim");
+            }
+            stage.run.move_store(after(lease.expires_at, behind));
+            let mut task = stage.run.world.task(lease.task).expect("the held task");
+            assert_eq!(task.grants_since_step, 8);
+            task.grants_since_step += adds;
+            task.fencing_token = lease.token.successor().expect("a later token");
+            task.lease_expires_at = Some(after(stage.run.world.store_time(), 30_000));
+            let held = stage.ctx.world().stored(&Key::Task(task.id));
+            let expect = Expect::Version(held.expect("the task").version());
+            let put = Transaction::new().put(Record::Task(task), expect);
+            stage.ctx.store().commit(put).expect("the commit applies");
+        });
+        ends(&report, &row, rule, &[]);
+        assert_eq!(report.premises.get("rests"), Some(&premises), "{row:?}");
+    }
+}
+
+#[test]
 fn a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_place() {
     use Act::{Cancel, ClaimOutside, Hire, LostClaim};
     #[derive(Debug, Clone, Copy)]

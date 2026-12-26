@@ -3058,6 +3058,16 @@ mod tests {
         }
 
         #[test]
+        fn the_rig_s_figures_of_a_rest_equal_the_core_s_at_the_bound() {
+            use tod_core::verbs::{LEASE_TERM_MS, REST_TERMS, RESTART_BOUND, rest_ms};
+
+            use super::super::{REST_BOUND, REST_LEASE_MS, REST_LEASES};
+            let rig = (REST_BOUND, REST_LEASE_MS, REST_LEASES);
+            assert_eq!(rig, (RESTART_BOUND, LEASE_TERM_MS, REST_TERMS));
+            assert_eq!(REST_LEASES * REST_LEASE_MS, rest_ms(REST_BOUND));
+        }
+
+        #[test]
         fn rests_fails_a_grant_at_the_bound_up_to_ten_lease_terms_past_the_earlier_expiry() {
             use tod_core::records::Timestamp;
 

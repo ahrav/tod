@@ -251,7 +251,7 @@ mod tests {
     use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
     use crate::world::testing::{A, Rig, START, arrival, rig, to};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-    use tod_core::predicates::PlannedTask;
+    use tod_core::predicates::{ExpectedWork, PlannedTask};
     use tod_core::records::{EffectKind, OperationId, Serves, Timestamp, WorkerId};
     use tod_core::verbs::{LEASE_TERM_MS, SettleOutcome, Settlement};
     use tod_kernel::Kernel;
@@ -488,23 +488,26 @@ mod tests {
                 expected: work,
                 ..plan
             }));
-            stage.wait(LEASE_TERM_MS + 1);
             let start = PER_WAKE + unknowns * PER_UNKNOWN;
             let rows = [
                 (witness::CLAIMED, PER_SEEK + PER_GRANT),
                 (witness::STARTED, start),
                 (witness::ENDED, PER_END),
             ];
-            let sent = rows.map(|(kind, calls)| {
-                let first = before_calls(&stage.rig, A);
-                assert_eq!(stage.step().1, calls, "{kind}, {unknowns} unknown");
-                assert_eq!(stage.count(kind), 1, "{kind}, {unknowns} unknown");
-                methods_since(&stage.rig, A, first).collect::<Vec<_>>()
-            });
-            assert!(sent[0].ends_with(&[Get, Get, Now, Commit]), "{sent:?}");
-            let lookups = sent[1].iter().filter(|method| **method == Lookup);
-            assert_eq!(u32::try_from(lookups.count()), Ok(unknowns), "{sent:?}");
-            assert_eq!(sent[2], [Now]);
+            for nth in 1..=3 {
+                stage.wait(LEASE_TERM_MS + 1);
+                let sent = rows.map(|(kind, calls)| {
+                    let leg = format!("{kind}, {unknowns} unknown, claim {nth}");
+                    let first = before_calls(&stage.rig, A);
+                    assert_eq!(stage.step().1, calls, "{leg}");
+                    assert_eq!(stage.count(kind), nth, "{leg}");
+                    methods_since(&stage.rig, A, first).collect::<Vec<_>>()
+                });
+                assert!(sent[0].ends_with(&[Get, Get, Now, Commit]), "{sent:?}");
+                let lookups = sent[1].iter().filter(|method| **method == Lookup);
+                assert_eq!(u32::try_from(lookups.count()), Ok(unknowns), "{sent:?}");
+                assert_eq!(sent[2], [Now]);
+            }
             stage.rig.engine.release();
         }
     }
@@ -683,6 +686,8 @@ mod tests {
         step(Vec::new(), Vec::new(), StepEnd::Finish);
         let state = world.task(task).map(|task| task.state);
         assert_eq!(state, Some(TaskState::Done));
+        let work = ExpectedWork::new(vec![planned.clone()]);
+        assert_eq!(passed_unknowns(world, task, &work), None, "closed rows");
     }
 
     #[test]

@@ -16,7 +16,9 @@ use tod_core::records::{
 use tod_core::verbs::Lease;
 
 use crate::faults::FencedVerb;
-use crate::ports::{Call, Completion, Keys, Method, OperationPut, Outcome, TaskPut, Verb, WaitPut};
+use crate::ports::{
+    Call, Completion, Keys, Leased, Method, OperationPut, Outcome, TaskPut, Verb, WaitPut,
+};
 use crate::slot::Mark;
 use crate::world::World;
 
@@ -254,6 +256,7 @@ pub(crate) struct Ahead {
     live: bool,
     free: Vec<DestinationId>,
     positions: Vec<(SourceId, u64)>,
+    lone_put: Option<Leased>,
 }
 
 impl Ahead {
@@ -283,6 +286,10 @@ impl Ahead {
                 _ => None,
             })
             .collect();
+        if let [put] = call.tasks.as_slice() {
+            let held = world.task(put.id);
+            ahead.lone_put = held.map(|held| (held.id, held.fencing_token));
+        }
         let Some(mark) = mark else {
             return ahead;
         };
@@ -312,6 +319,11 @@ impl Ahead {
     /// `ack`.
     pub(crate) fn positions(&self) -> &[(SourceId, u64)] {
         &self.positions
+    }
+
+    /// The task that a commit puts alone, with its token as stored ahead of the commit.
+    pub(crate) const fn lone_put(&self) -> Option<Leased> {
+        self.lone_put
     }
 }
 

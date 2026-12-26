@@ -222,7 +222,6 @@ struct CurrentPass {
     faulted: bool,
     read_intake: bool,
     seek_credited: bool,
-    before_task_put: Option<Leased>,
     claimed: Option<TaskId>,
     reading: Option<Timestamp>,
     lease: Option<Leased>,
@@ -1931,17 +1930,7 @@ impl Engine for Run {
         }
         let mut core = self.core();
         Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
-        if let Some(Passes {
-            current, passing, ..
-        }) = core.passes.get_mut(&slot)
-        {
-            current.before_task_put = match call.tasks.as_slice() {
-                [put] if *passing != Passing::Outside => self
-                    .world
-                    .task(put.id)
-                    .map(|task| (task.id, task.fencing_token)),
-                _ => None,
-            };
+        if let Some(Passes { current, .. }) = core.passes.get_mut(&slot) {
             current.faulted |= answer.grant != Grant::Proceed;
             current.read_intake |= call.method == Method::Read;
             current.reading = current.reading.or(reading);
@@ -2013,6 +2002,15 @@ impl Engine for Run {
         } else {
             (0, false)
         };
+        let put = ahead.lone_put().filter(|_| passing && applied);
+        let claimed = put.and_then(|(id, token)| {
+            let task = self.world.task(id)?;
+            let hired = task
+                .lease_holder
+                .is_some_and(|holder| Some(holder) != worker);
+            let granted = task.state == TaskState::Running && task.fencing_token > token;
+            (granted && hired).then_some(id)
+        });
         let intake_host = self.world.host().intake();
         let facts: Vec<_> = ahead
             .positions()
@@ -2055,17 +2053,7 @@ impl Engine for Run {
                 core.changed();
                 if let Some(passes) = core.passes.get_mut(&slot).filter(|_| passing) {
                     passes.own = passes.own.wrapping_add(1);
-                    if applied
-                        && let Some((id, token)) = passes.current.before_task_put.take()
-                        && let Some(task) = self.world.task(id)
-                        && task.state == TaskState::Running
-                        && task.fencing_token > token
-                        && task
-                            .lease_holder
-                            .is_some_and(|holder| Some(holder) != worker)
-                    {
-                        passes.current.claimed = Some(id);
-                    }
+                    passes.current.claimed = claimed.or(passes.current.claimed);
                 }
                 if core.stack.len() > 1 {
                     core.plan.land(Word::Reorder);

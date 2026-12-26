@@ -223,7 +223,13 @@ mod tests {
         let expiry = held.lease_expires_at.expect("a live lease");
         for at in [expiry, past(expiry)] {
             rig.shared.world.move_store(at);
-            for (state, open) in [(TaskState::Pending, true), (TaskState::Waiting, false)] {
+            for (state, open) in [
+                (TaskState::Pending, true),
+                (TaskState::Running, true),
+                (TaskState::Waiting, false),
+                (TaskState::Done, false),
+                (TaskState::Cancelled, false),
+            ] {
                 let row = Task {
                     state,
                     ..held.clone()
