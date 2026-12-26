@@ -450,6 +450,42 @@ mod tests {
     }
 
     #[test]
+    fn a_length_or_a_status_out_of_its_form_is_a_fault() {
+        let ask = |head: &str, step: usize| {
+            let answer = format!("HTTP/1.1 {head}\r\n\r\n0123456789");
+            let mut peer = Peer(answer.into_bytes(), 0, Vec::new(), step);
+            exchange(&mut peer, "", &[]).map(|answer| (answer.status, answer.body.len()))
+        };
+        for step in [3, 1000] {
+            let whole = ask("200 OK\r\nContent-Length: 10", step).unwrap();
+            assert_eq!(whole, (200, 10));
+            for length in ["1 0", "10.0", "1e1", "-10", "0x0a", "ten", ""] {
+                let head = format!("200 OK\r\nContent-Length: {length}");
+                assert!(ask(&head, step).is_err(), "{length:?}");
+            }
+            for status in ["20", "2000", "2 0", "OK"] {
+                let head = format!("{status} OK\r\nContent-Length: 10");
+                assert!(ask(&head, step).is_err(), "{status:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_that_differs_from_the_bytes_read_is_named_by_its_counts_alone() {
+        let ask = |answer: &str, step: usize| {
+            let mut peer = Peer(answer.as_bytes().to_vec(), 0, Vec::new(), step);
+            let read = exchange(&mut peer, "", &[]).map(|answer| answer.body);
+            read.map_err(|fault| fault.to_string())
+        };
+        let cut = ask("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello", 3);
+        let says = "the answer has 5 bytes and states Some(9)";
+        assert_eq!(cut, Err(says.to_owned()));
+        let more = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello and more";
+        let says = "the answer has 14 bytes and states Some(5)";
+        assert_eq!(ask(more, 1000), Err(says.to_owned()));
+    }
+
+    #[test]
     fn an_answer_past_a_bound_is_refused_at_the_bound() {
         const STEP: usize = 1000;
         let ask = |head: &str, body: usize, step: usize| {
@@ -745,6 +781,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_caller_and_a_path_come_from_their_own_members_alone() {
+        let event = json!({
+            "httpMethod": "POST", "body": "", "path": "/v1/intake",
+            "requestContext": {
+                "resourcePath": "/v1/intake", "path": "/v1/intake",
+                "identity": {
+                    "userArn": "arn:a", "caller": "arn:a", "user": "arn:a",
+                    "accountId": "arn:a", "cognitoIdentityId": "arn:a",
+                },
+            },
+        });
+        for (member, named) in [
+            ("/requestContext/identity/userArn", "caller"),
+            ("/requestContext/resourcePath", "path"),
+        ] {
+            for absent in [Value::Null, json!(""), json!("a b")] {
+                let mut event = event.clone();
+                *event.pointer_mut(member).unwrap() = absent;
+                let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
+                assert_eq!(fault, format!("the gateway names no {named}"));
+            }
+        }
+    }
+
     fn trusting_none() -> Arc<ClientConfig> {
         let roots = RootCertStore::empty();
         Arc::new(client().with_root_certificates(roots).with_no_client_auth())
@@ -767,6 +828,27 @@ mod tests {
                 "a\r\nx-tod-principal:b",
                 "a\u{7f}",
                 "é",
+            ] {
+                let mut event = json!({
+                    "httpMethod": "POST", "body": "",
+                    "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+                });
+                *event.pointer_mut(member).unwrap() = json!(text);
+                let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
+                assert_eq!(fault, format!("the gateway names no {named}"), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_byte_in_a_text_of_the_request_head_is_refused() {
+        for (member, named) in [
+            ("/requestContext/identity/userArn", "caller"),
+            ("/requestContext/resourcePath", "path"),
+            ("/httpMethod", "method"),
+        ] {
+            for text in [
+                "a\tb", "\ta", "a\0b", "a\u{1}b", "a\u{b}b", "a\u{c}b", "a\u{1f}b",
             ] {
                 let mut event = json!({
                     "httpMethod": "POST", "body": "",
@@ -816,6 +898,40 @@ mod tests {
         });
         let fault = forward(&trusting_none(), &event).unwrap_err().to_string();
         assert_eq!(fault, refused);
+    }
+
+    #[test]
+    fn an_encoded_body_with_a_blank_or_a_tab_is_refused() {
+        for text in ["Zm9 ", "Zm 9", " Zm9", "Zm9\t", "Zm9v    ", "Zg= ", "Zg ="] {
+            let fault = decoded(text).expect_err(text).to_string();
+            assert_eq!(fault, "the body is no base64 text", "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_is_decoded_where_the_flag_is_true_alone() {
+        let reached = "TOD_FRONT_HOST_NAME is not set";
+        let set = std::env::var_os("TOD_FRONT_HOST_NAME");
+        assert_eq!(set, None, "this case reads the fault of the unset variable");
+        let asked = |flag: Value, body: Value| {
+            let event = json!({
+                "httpMethod": "POST", "body": body, "isBase64Encoded": flag,
+                "requestContext": { "resourcePath": "/v1/intake", "identity": { "userArn": "arn:a" } },
+            });
+            forward(&trusting_none(), &event).unwrap_err().to_string()
+        };
+        for flag in [
+            json!("true"),
+            json!(1),
+            json!("1"),
+            json!(false),
+            Value::Null,
+        ] {
+            assert_eq!(asked(flag.clone(), json!("Zg")), reached, "{flag}");
+        }
+        for body in [Value::Null, json!("")] {
+            assert_eq!(asked(json!(true), body.clone()), reached, "{body}");
+        }
     }
 
     #[test]
@@ -881,6 +997,68 @@ mod tests {
             let fault = roots(value(count).as_bytes()).unwrap_err().to_string();
             let says = "TOD_FRONT_ROOT holds no value of its form";
             assert_eq!(fault, says, "{count}");
+        }
+    }
+
+    fn way_of(
+        root: &str,
+        key: &str,
+        chain: &str,
+        unread: &str,
+    ) -> Result<Arc<ClientConfig>, Fault> {
+        way(|variable| {
+            if variable == unread {
+                return Err(format!("{variable} does not read: 500").into());
+            }
+            let value = match variable {
+                "TOD_FRONT_ROOT" => root,
+                "TOD_FRONT_KEY" => key,
+                "TOD_FRONT_CERT" => chain,
+                _ => return Err(variable.into()),
+            };
+            Ok(value.as_bytes().to_vec())
+        })
+    }
+
+    #[test]
+    fn a_fault_of_the_reader_is_the_fault_of_the_way() {
+        let (certificate, key) = identity();
+        assert!(way_of(&certificate, &key, &certificate, "").is_ok());
+        for variable in ["TOD_FRONT_ROOT", "TOD_FRONT_KEY", "TOD_FRONT_CERT"] {
+            let fault = way_of(&certificate, &key, &certificate, variable).unwrap_err();
+            assert_eq!(fault.to_string(), format!("{variable} does not read: 500"));
+        }
+    }
+
+    #[test]
+    fn a_pem_block_that_does_not_read_is_named_by_its_variable_alone() {
+        let (certificate, key) = identity();
+        let broken = "-----BEGIN CERTIFICATE-----\nc2Vj*cmV0\n-----END CERTIFICATE-----\n";
+        for (root, chain, named) in [
+            (broken, certificate.as_str(), "TOD_FRONT_ROOT"),
+            (certificate.as_str(), broken, "TOD_FRONT_CERT"),
+        ] {
+            let fault = way_of(root, &key, chain, "").unwrap_err().to_string();
+            assert_eq!(fault, format!("{named} holds no value of its form"));
+        }
+    }
+
+    #[test]
+    fn the_way_presents_its_certificate_trusts_its_roots_alone_and_resumes_no_session() {
+        let ((certificate, key), (other, _)) = (identity(), identity());
+        let (off, on) = (
+            rustls::client::Resumption::disabled(),
+            rustls::client::Resumption::default(),
+        );
+        assert_ne!(format!("{off:?}"), format!("{on:?}"));
+        let (one, two) = (certificate.clone(), format!("{certificate}{other}"));
+        let trusted = |value: &str| format!("{:?}", roots(value.as_bytes()).unwrap());
+        assert_ne!(trusted(&one), trusted(&two));
+        for value in [one, two] {
+            let made = way_of(&value, &key, &certificate, "").unwrap();
+            assert!(made.client_auth_cert_resolver.has_certs());
+            assert_eq!(format!("{:?}", made.resumption), format!("{off:?}"));
+            assert!(format!("{made:?}").contains(&trusted(&value)), "{value}");
         }
     }
 
