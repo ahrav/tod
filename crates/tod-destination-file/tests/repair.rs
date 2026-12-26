@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use fixture::{Scratch, operation};
+use piece::PIECE;
 use tod_core::ports::destination::Destination;
 use tod_core::records::Receipt;
 use tod_destination_file::{FileDestination, OpenError};
@@ -11,6 +12,8 @@ use tod_destination_file::{FileDestination, OpenError};
 mod common;
 #[path = "common/fixture.rs"]
 mod fixture;
+#[path = "../src/piece.rs"]
+mod piece;
 
 impl Scratch {
     fn new(case: &str) -> Self {
@@ -36,7 +39,6 @@ impl Scratch {
 
 #[test]
 fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
-    const PIECE: usize = 4096;
     let scratch = Scratch::new("repair-table");
     for (kind, payload) in [
         ("long", &[b'p'; PIECE][..]),
@@ -65,7 +67,6 @@ fn a_repair_cuts_a_partial_last_line_and_leaves_every_other_file() {
 
 #[test]
 fn a_repair_judges_each_byte_of_a_file_around_the_length_of_a_piece() {
-    const PIECE: usize = 4096;
     let scratch = Scratch::new("repair-pieces");
     let lines = b"{\"a\":1}\n{\"b\":2}\n";
     for length in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 2 * PIECE + 1] {

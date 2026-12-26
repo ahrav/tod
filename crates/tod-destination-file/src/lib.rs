@@ -20,6 +20,8 @@
 
 #![forbid(unsafe_code)]
 
+mod piece;
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -32,6 +34,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::destination::Destination;
 use tod_core::records::OperationId;
 use tod_core::records::{Operation, Receipt};
+
+use piece::PIECE;
 
 /// Handles opened on the same file share one destination store, and the file holds at most one line for each
 /// key.
@@ -194,7 +198,6 @@ fn named(failed: &'static str) -> impl FnOnce(io::Error) -> io::Error {
 }
 
 fn cut_partial_line(file: &File, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
-    const PIECE: usize = 4096;
     let found = file.metadata().map_err(named("the length read failed"))?;
     let length = found.len();
     let mut chunk = [0; PIECE];
