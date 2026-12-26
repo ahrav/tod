@@ -134,7 +134,9 @@ the line.
 A 502 of the function leaves open whether the host ran the request. The caller reads the same empty 502 for a fault ahead
 of the send, such as a host that cannot be reached or proven, and for one behind it: an answer that is late, cut, over
 `ANSWER_BYTES`, in a framing that is not read, or no UTF-8 text. Behind the second kind an append or a command can already
-stand, and the log line alone tells the two apart. The sender's rule of
+stand. The log line tells the two apart where its fault belongs to one kind alone. The text of a passed limit belongs to
+both, since a handshake that stalls and an answer that is late read alike, so the host may have run such a request too.
+The sender's rule of
 `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` holds for both: the event stays with its sender,
 which sends it again under the same `id` to the same deployment. The caller of a command reads the present state with the
 operator's `status`. That is no receipt for the command, and through the front its answer can pass `ANSWER_BYTES` too.

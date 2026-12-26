@@ -190,12 +190,18 @@ fn dialed(
     limited(TcpStream::connect(address)?, wait)
 }
 
-fn loopback(all: impl Iterator<Item = SocketAddr>) -> Result<Vec<SocketAddr>, Fault> {
-    let all: Vec<_> = all.filter(|address| address.ip().is_loopback()).collect();
-    if all.is_empty() {
-        return Err("localhost has no loopback address".into());
+fn near<S>(
+    all: impl Iterator<Item = SocketAddr>,
+    mut dial: impl FnMut(SocketAddr) -> Result<S, Fault>,
+) -> Result<S, Fault> {
+    let mut last = Err("localhost has no loopback address".into());
+    for address in all.filter(|address| address.ip().is_loopback()) {
+        last = dial(address);
+        if last.is_ok() {
+            break;
+        }
     }
-    Ok(all)
+    last
 }
 
 /// A value of the parameter store, by the platform's own reader that runs beside this program.
@@ -204,8 +210,7 @@ fn parameter(variable: &str) -> Result<Vec<u8>, Fault> {
     let mut reader = "localhost:2773"
         .to_socket_addrs()
         .map_err(Fault::from)
-        .and_then(loopback)
-        .and_then(|all| dialed(&all[..], Some(READER)))
+        .and_then(|all| near(all, |address| dialed(address, Some(READER))))
         .map_err(|fault| format!("{variable} does not read: {fault}"))?;
     held(&mut reader, variable, &name, &token)
 }
@@ -1018,18 +1023,30 @@ mod tests {
 
     #[test]
     fn the_reader_is_asked_at_a_loopback_address_alone() {
-        let kept = |all: &[&str]| {
+        let ask = |all: &[&str], taken: &str| {
             let all: Vec<SocketAddr> = all.iter().map(|one| one.parse().unwrap()).collect();
-            let kept = loopback(all.into_iter()).map_err(|fault| fault.to_string())?;
-            Ok(kept.iter().map(ToString::to_string).collect::<Vec<_>>())
+            let mut asked = Vec::new();
+            let dial = |address: SocketAddr| {
+                asked.push(address.to_string());
+                if address.to_string() != taken {
+                    return Err(format!("{address} is closed").into());
+                }
+                Ok(address.to_string())
+            };
+            let read = near(all.into_iter(), dial).map_err(|fault| fault.to_string());
+            (asked, read)
         };
         let (six, four) = ("[::1]:2773", "127.0.0.1:2773");
         let others = ["192.0.2.1:2773", "[2001:db8::1]:2773", "0.0.0.0:2773"];
-        let both = Ok(vec![six.to_owned(), four.to_owned()]);
-        assert_eq!(kept(&[others[0], six, others[1], four, others[2]]), both);
+        let all = [others[0], six, others[1], four, others[2]];
+        let both = vec![six.to_owned(), four.to_owned()];
+        assert_eq!(ask(&all, six), (both[..1].to_vec(), Ok(six.to_owned())));
+        assert_eq!(ask(&all, four), (both.clone(), Ok(four.to_owned())));
+        let closed = Err(format!("{four} is closed"));
+        assert_eq!(ask(&all, others[0]), (both, closed));
         let none = Err("localhost has no loopback address".to_owned());
-        assert_eq!(kept(&others), none);
-        assert_eq!(kept(&[]), none);
+        assert_eq!(ask(&others, others[0]), (vec![], none.clone()));
+        assert_eq!(ask(&[], six), (vec![], none));
     }
 
     #[test]
