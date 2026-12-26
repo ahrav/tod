@@ -5,7 +5,6 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND, rest_ms};
 
-use crate::gate::expect_of;
 use crate::{Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// A task version mismatch causes the lease's commit to conflict.
@@ -69,24 +68,10 @@ impl Kernel {
     /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
     /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim
     /// answers by the row that commit wrote.
-    ///
-    /// Each commit of `claim`, a grant's and a note's, checks the store's row at the version read, or as absent,
-    /// so a pause that commits inside the call fails the commit and the next attempt answers `Paused`; a call
-    /// whose last attempt fails so answers `Contended`. A row that changed and holds no pause commits on the next
-    /// attempt. `renew` and `commit_step` read no pause.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
-        self.attempt(|| {
-            let store = self.load_store_scope()?;
-            if store
-                .as_ref()
-                .is_some_and(|(scope, _)| scope.paused_at.is_some())
-            {
-                return Err(KernelError::Paused);
-            }
-            let unpaused = Transaction::new().check(
-                Key::Scope(ScopeId::STORE),
-                expect_of(store.map(|row| row.1)),
-            );
+        let plan = || {
+            let store = self.unpaused_store()?;
+            let unpaused = Transaction::new().check(Key::Scope(ScopeId::STORE), store);
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
             let state = machines::task(held.state, TaskState::Running, false)?;
             if !held.is_well_formed() {
@@ -117,7 +102,8 @@ impl Kernel {
             held.grants_since_step = held.grants_since_step.saturating_add(1);
             let put = unpaused.put(Record::Task(held), Expect::Version(version));
             Ok(Plan::Commit(put, Ok(Lease::new(task, token, expires_at))))
-        })?
+        };
+        self.attempt_with_conflict(plan, |key| self.last_conflict(key))?
     }
 
     fn refuse_at_restart_bound(
