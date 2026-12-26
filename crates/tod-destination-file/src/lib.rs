@@ -87,6 +87,8 @@ pub enum OpenError {
     Io(io::Error),
     /// The path names a directory, a device or another file that is no regular file.
     NotRegularFile,
+    /// `Unrepaired` carries an I/O error from `FileDestination::repair`.
+    Unrepaired(io::Error),
 }
 
 impl fmt::Display for OpenError {
@@ -94,6 +96,7 @@ impl fmt::Display for OpenError {
         f.write_str(match self {
             Self::Io(_) => "the destination file could not be opened",
             Self::NotRegularFile => "the destination path names no regular file",
+            Self::Unrepaired(_) => "the destination file could not be repaired",
         })
     }
 }
@@ -101,7 +104,7 @@ impl fmt::Display for OpenError {
 impl std::error::Error for OpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(source) => Some(source),
+            Self::Io(source) | Self::Unrepaired(source) => Some(source),
             Self::NotRegularFile => None,
         }
     }
@@ -117,6 +120,12 @@ impl FileDestination {
     /// [`OpenError::Io`] where reading the path's type or opening the file fails, as for an absent path, and
     /// [`OpenError::NotRegularFile`] where the path or the opened file is of another type than regular.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
+        Self::opened(path).map(|file| Self {
+            file: Mutex::new(Some(file)),
+        })
+    }
+
+    fn opened(path: &Path) -> Result<File, OpenError> {
         let regular = |found: fs::Metadata| {
             if found.is_file() {
                 Ok(())
@@ -128,15 +137,42 @@ impl FileDestination {
         let file = OpenOptions::new().read(true).append(true).open(path);
         let file = file.map_err(OpenError::Io)?;
         regular(file.metadata().map_err(OpenError::Io)?)?;
-        Ok(Self {
-            file: Mutex::new(Some(file)),
-        })
+        Ok(file)
+    }
+
+    pub fn repair(path: &Path) -> Result<(), OpenError> {
+        let file = Self::opened(path)?;
+        file.lock().map_err(OpenError::Unrepaired)?;
+        let cut = cut_partial_line(&file);
+        let released = file.unlock();
+        cut.and(released).map_err(OpenError::Unrepaired)
     }
 
     /// The handle's descriptor under its mutex, or `None` once a failed release retired the handle.
     fn handle(&self) -> MutexGuard<'_, Option<File>> {
         self.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn cut_partial_line(file: &File) -> io::Result<()> {
+    let length = file.metadata()?.len();
+    let mut chunk = [0; 4096];
+    let mut end = length;
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let piece = &mut chunk[..(end - start) as usize];
+        file.read_exact_at(piece, start)?;
+        if let Some(at) = piece.iter().rposition(|&byte| byte == b'\n') {
+            end = start + at as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    if end < length {
+        file.set_len(end)?;
+        file.sync_data()?;
+    }
+    Ok(())
 }
 
 fn retired() -> PortError {

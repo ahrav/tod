@@ -16,7 +16,7 @@ use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceCursor,
     SourceId,
 };
-use tod_destination_file::FileDestination;
+use tod_destination_file::{FileDestination, OpenError};
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
 
@@ -393,7 +393,8 @@ fn open(
     File::open(tod)
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(refused(Reason::Stores, tod.display()))?;
-    judge(layout.data(), layout.user(), store_clock, lease, fns)
+    let (data, uid) = (layout.data(), layout.user());
+    judge_with(data, uid, store_clock, lease, fns, FileDestination::repair)
 }
 
 /// `every_main_file` includes the spool's main file when its directory exists, after the compartment and record files.
@@ -423,6 +424,19 @@ pub fn judge(
     store_clock: &HostClock,
     lease: Lock,
     fns: HostFns,
+) -> Result<Opened, Refusal> {
+    judge_with(data, uid, store_clock, lease, fns, |_| Ok(()))
+}
+
+/// `judge_with` passes the pinned descriptor path to `repair` and opens the destination on that path only if
+/// `repair` succeeds.
+fn judge_with(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+    repair: fn(&Path) -> Result<(), OpenError>,
 ) -> Result<Opened, Refusal> {
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
@@ -495,7 +509,7 @@ pub fn judge(
         return Err(Refusal::new(Reason::Sink, sink.display(), state(&found)));
     }
     let pinned = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
-    let destination = FileDestination::open(&pinned);
+    let destination = repair(&pinned).and_then(|()| FileDestination::open(&pinned));
     let destination = destination.map_err(refused(Reason::Sink, sink.display()))?;
     Ok(Opened {
         records: Arc::new(opened.records),
