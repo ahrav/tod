@@ -10547,10 +10547,14 @@ mod the_status_judges_a_root_as_a_start_does {
         files.into_iter().map(read).collect()
     }
 
+    fn beside(main: &Path, suffix: &str) -> std::path::PathBuf {
+        let mut path = main.as_os_str().to_owned();
+        path.push(suffix);
+        path.into()
+    }
+
     fn log_of(main: &Path) -> std::path::PathBuf {
-        let mut log = main.as_os_str().to_owned();
-        log.push("-wal");
-        log.into()
+        beside(main, "-wal")
     }
 
     fn write_and_keep_the_log(main: &Path, sql: &str) {
@@ -10962,14 +10966,7 @@ mod the_status_judges_a_root_as_a_start_does {
             static ADVICES: Cell<usize> = const { Cell::new(0) };
         }
 
-        fn beside(main: &Path, suffix: &str) -> PathBuf {
-            let mut path = main.as_os_str().to_owned();
-            path.push(suffix);
-            path.into()
-        }
-
         /// The three files' bytes: the main file, the log and the index.
-        #[derive(Clone)]
         struct Image([Vec<u8>; 3]);
 
         impl Image {
@@ -10987,18 +10984,17 @@ mod the_status_judges_a_root_as_a_start_does {
             }
         }
 
-        fn holds(files: [(PathBuf, &Vec<u8>); 2]) {
-            VOLUME.set(files.map(|(path, bytes)| (path, bytes.clone())).to_vec());
+        fn holds(main: &Path, stands: &[u8], logged: &[u8]) {
+            let files = [(main.to_path_buf(), stands), (log_of(main), logged)];
+            VOLUME.set(files.map(|(path, bytes)| (path, bytes.to_vec())).to_vec());
         }
 
         fn from_the_volume(file: &File) -> io::Result<bool> {
-            ADVICES.set(ADVICES.get() + 1);
             let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
             let cached = usize::try_from(file.metadata()?.len()).expect("a length");
             VOLUME.with_borrow(|volume| {
-                let Some((_, kept)) = volume.iter().find(|(name, _)| *name == path) else {
-                    return Ok(true);
-                };
+                let kept = volume.iter().find(|(name, _)| *name == path);
+                let (_, kept) = kept.expect("a file whose volume's bytes the case names");
                 assert!(kept.len() <= cached, "{path:?}: {cached} cached bytes");
                 let mut bytes = kept.clone();
                 bytes.resize(cached, 0);
@@ -11053,16 +11049,13 @@ mod the_status_judges_a_root_as_a_start_does {
             fn new(name: &str) -> Self {
                 let case = Case::new(name);
                 assert_eq!(start(&case), 0);
-                let records = support::open_records(&case.layout(), &StoreClock::at(START));
-                let scope = support::registered(&records);
-                drop(records);
                 let dir = case.layout().data().join("records");
-                let store = SqliteStore::open(&dir, StoreClock::at(START).host());
+                let store = support::open_records(&case.layout(), &StoreClock::at(START));
                 Self {
                     main: dir.join(tod_store_sqlite::FILE_NAME),
-                    store: store.expect("the record store's handle"),
+                    scope: support::registered(&store),
+                    store,
                     case,
-                    scope,
                 }
             }
 
@@ -11123,10 +11116,7 @@ mod the_status_judges_a_root_as_a_start_does {
             records.commit(60..63);
             let (case, main, cached) = records.killed();
             assert!(moment.0[1][..32] != cached.0[1][..32], "a log anew");
-            holds([
-                (main.clone(), &moment.0[0]),
-                (beside(&main, "-wal"), &moment.0[1]),
-            ]);
+            holds(&main, &moment.0[0], &moment.0[1]);
             let opened = judged(&case, fns()).expect("the start comes up");
             let ahead: Vec<u64> = (0..15).collect();
             assert_eq!(present(&opened, 0..63), ahead);
@@ -11145,10 +11135,7 @@ mod the_status_judges_a_root_as_a_start_does {
             pass(&records.main);
             let (case, main, cached) = records.killed();
             assert!(moment.0[1][..32] == cached.0[1][..32], "one log");
-            holds([
-                (main.clone(), &moment.0[0]),
-                (beside(&main, "-wal"), &moment.0[1]),
-            ]);
+            holds(&main, &moment.0[0], &moment.0[1]);
             let found = format!(
                 "the log of {} does not stand on the volume as this start first read it; the volume lost \
                  writes, and events handled behind them may be absent from this volume; lay the whole \
@@ -11167,10 +11154,8 @@ mod the_status_judges_a_root_as_a_start_does {
             let before = records.image();
             pass(&records.main);
             let (case, main, cached) = records.killed();
-            holds([
-                (main.clone(), &before.0[0]),
-                (beside(&main, "-wal"), &cached.0[1]),
-            ]);
+            assert!(before.0[0] != cached.0[0], "the pass wrote the main file");
+            holds(&main, &before.0[0], &cached.0[1]);
             let opened = judged(&case, fns()).expect("the start comes up");
             let every: Vec<u64> = (0..20).collect();
             assert_eq!(present(&opened, 0..20), every);
@@ -11190,10 +11175,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 records.commit(20..20 + more);
                 let (case, main, cached) = records.killed();
                 assert!(before.0[1][..32] != cached.0[1][..32], "a log anew");
-                holds([
-                    (main.clone(), &before.0[0]),
-                    (beside(&main, "-wal"), &cached.0[1]),
-                ]);
+                holds(&main, &before.0[0], &cached.0[1]);
                 refused_with(case, &main, &cached.0[2], TAIL);
             }
         }
@@ -11243,10 +11225,7 @@ mod the_status_judges_a_root_as_a_start_does {
         #[test]
         fn s14_the_step_of_a_word_cuts_the_index_of_a_spool_that_the_word_does_not_open() {
             let (case, main, before, cached) = spooled("lost-writes-spool", &[]);
-            holds([
-                (main.clone(), &before.0[0]),
-                (beside(&main, "-wal"), &cached.0[1]),
-            ]);
+            holds(&main, &before.0[0], &cached.0[1]);
             let mains = setup::every_main_file(case.layout().data()).expect("the word's list");
             assert_eq!(fns().drop_logs(&mains), Ok(()));
             assert_eq!(fns().read_pairs(&mains), None);
@@ -11255,6 +11234,27 @@ mod the_status_judges_a_root_as_a_start_does {
             let opened = judged(&case, fns()).expect("the start comes up");
             reads_every_spooled(&opened);
             drop(opened);
+            case.finish();
+        }
+
+        #[test]
+        fn s14_a_failed_cut_refuses_the_start_with_the_store_s_reason_and_its_main_file() {
+            let (case, main, before, cached) = spooled("lost-writes-uncut", &[]);
+            holds(&main, &before.0[0], &cached.0[1]);
+            let index = beside(&main, "-shm");
+            mode(&index, 0o400);
+            if File::options().write(true).open(&index).is_ok() {
+                eprintln!("passed over: this process writes a file of mode 0400");
+                case.finish();
+                return;
+            }
+            let found = format!(
+                "the cut of the index of {}: permission denied",
+                main.display()
+            );
+            let refusal = Refusal::new(Reason::Spool, main.display(), found);
+            assert_eq!(judged(&case, fns()).map(drop), Err(refusal));
+            assert!(fs::read(&index).expect("the index") == cached.0[2]);
             case.finish();
         }
 

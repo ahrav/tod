@@ -1411,17 +1411,18 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if logged.len() <= LOG_HEADER {
         return None;
     }
-    judge(same_file(main, &named)?, same_file(&log, &logged)?, &index)
+    read_files(same_file(main, &named)?, same_file(&log, &logged)?, &index)
 }
 
-/// `main` and `log` identify open files; `path` supplies the name for the `-shm` index.
+/// `main` and `log` identify open files. `path` is the main file's path; `read_held` finds the index at that path with
+/// `-shm` appended.
 #[must_use]
 pub fn read_held(main: &File, log: &File, path: &Path) -> Option<&'static str> {
     let index = sidecar(path, "-shm");
-    judge(main.try_clone().ok()?, log.try_clone().ok()?, &index)
+    read_files(main.try_clone().ok()?, log.try_clone().ok()?, &index)
 }
 
-fn judge(main: File, log: File, index: &Path) -> Option<&'static str> {
+fn read_files(main: File, log: File, index: &Path) -> Option<&'static str> {
     let indexed = regular(index).ok()?;
     let held = main.metadata().ok()?.len();
     let mut header = [0; 100];

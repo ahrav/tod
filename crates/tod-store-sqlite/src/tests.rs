@@ -13667,6 +13667,7 @@ mod directory_sync {
                     (laid(&first.main, &passed), Some("index")),
                     (laid(&before.main, &anew), Some("tail")),
                     (laid(&seeded, &later), ROWS),
+                    (grown, None),
                     (passed, None),
                     (anew, None),
                     (later, None),

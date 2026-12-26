@@ -2,8 +2,8 @@
 
 ## The state
 
-A start of the service ended at status 1 with this line on standard error (`HostFns::read_pairs`,
-`crates/tod/src/serve/host.rs`):
+A start of the service ended at status 1 with this line on standard error (`stores::Error::Told`,
+`crates/tod/src/stores.rs`):
 
     tod serve: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy
 
@@ -16,9 +16,9 @@ A start's line stands in the unit's journal at the level of an information line,
 while each line of the plain form opens with the date, the host and the program's name (measured).
 
 With `cover` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take steps 1, 3,
-6 and 7. A refusal by `index`, whatever file it names, names its own act where no file was laid by hand, and those steps
-are for files put back from copies. Such a line can name a file of the blob store, or of the spool with `spool: ` for
-`stores: `.
+6 and 7. A refusal by `index`, whatever file it names, names its own act where no file was laid by hand and no earlier
+refusal said that this store's log does not stand on the volume, and those steps are for files put back from copies. Such
+a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
 
 ## Set the names
 

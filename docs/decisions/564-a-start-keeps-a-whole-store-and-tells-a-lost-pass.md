@@ -52,12 +52,12 @@ The states, measured outside the repository on a device that reports writes as d
 **The rule of the cut.** The step cuts at the word `index` behind its own drop, over a log whose bytes held, under both
 leases read back, and nowhere else. The cut sets the length of the regular file at the name `-shm` to three bytes. An
 index that is absent, is no regular file, has more than one link or holds at most three bytes is left. The cut writes to
-the file that it checked by device and inode, so a link at the name is never followed to another file. A failed cut ends
-the step with `Error::Uncut`, which holds the main file.
+the file that it checked by device and inode, so no byte is cut through a link that takes the name behind the check. A
+failed cut ends the step with `Error::Uncut`, which holds the main file.
 
 **The read.** `read_held` takes the open descriptors of a main file and its log with the main file's path. It opens
 neither file again, finds the index by name, and answers as `read_pair` does. Both hand their descriptors to one private
-function, `judge`, and `read_pair` keeps its answer for every pair. `HostFns` gains no member: `HostFns::drop_logs` hands
+function, `read_files`, and `read_pair` keeps its answer for every pair. `HostFns` gains no member: `HostFns::drop_logs` hands
 the adapter's function to the step.
 
 **The order of a start** stays the landed one on both roads: the step, `HostFns::read_pairs`, the open. Where the step
@@ -167,15 +167,18 @@ over copies of a store's files.
   advice drops a clean cached page that the volume lacks, so `rows` can refuse a record store whose log holds the frames.
 - **A read that fails** is silent, as in entry 482. Behind a first read that could not read, a second read's `index` over a
   log that held earns a cut over a pair that no read judged. The step of entry 386 comes up over such a pair behind one
-  failed read (read, not laid).
+  failed read (read, not laid). Where both reads fail, as at the process's limit of descriptors, the step drops both files'
+  pages with no judgment and no cut, and `read_pairs` then judges the volume's bytes: state 2 is refused by `index`, in the
+  text that names its act (read, not laid).
 - **The time of a start.** Each log that holds bytes is read once from the cache for its digest and walked three times, and
   its main file is read from the volume. The pull request's description holds the start's time on the base and on the
   head.
-- **An earlier build.** A build with the step of entry 386 that starts ahead of this one comes up over the cached pair of
-  states 2 and 3. Behind a refusal by this step, and with the files unchanged, its reads meet the volume's bytes and
-  answer `tail` or `index`, but for a page that the advice left cached. A build from before entry 482 has no such read. So
-  behind a refusal by `tail` or for a log that moved, no word and no start of a build older than the one that refused
-  runs on that root.
+- **An earlier build.** A build with the step of entry 386 and the four reads that starts ahead of this one comes up over
+  the cached pair of states 2 and 3. The same holds behind a refusal of this step ahead of a store's two advices, since
+  the cached pair then stands. Behind a refusal by `tail` or for a log that moved the pages are dropped, so with the files
+  unchanged that build meets the same bytes and refuses by `tail` or by `index`. A build from before entry 482 has no such
+  read. So behind a refusal by `tail` or for a log that moved, no word and no start of a build older than the one that
+  refused runs on that root.
 
 ## The forms not taken
 
@@ -185,7 +188,8 @@ over copies of a store's files.
 | A drop of both files' pages with no read ahead of it and no cut, the first built form of #529 | State 2 of the table: a whole store refused at every start in 12 of 12 |
 | A cut at `index` whatever the log holds | The 72 layings of "A log that moved": 6 healthy with two ages and 24 a whole older store with no line |
 | A cut at another word than `index` | State 3: 1,167 of 6,305 earlier events absent from the volume, with the count of the index the one thing that a cut takes away |
-| A cut ahead of the leases, or without the read back | The case S16: the index of a store that a second handle holds would be cut |
+| A cut ahead of the leases | The case S16: the index of a store that a second handle holds would be cut |
+| A cut without the read back ahead of it | The leg of a lost lease in `a_log_of_one_byte_...`: the index would be cut where an open met a lease |
 | The read by the main file's and the log's names | The read's own opens break the step's leases, so the read back refuses each start whose log holds bytes: the cases S8 and `alone_behind_a_kill_...` |
 
 A stored mark of what a pass recorded, a repair of a lost pass from the page cache, and the runbook's steps for the act of
@@ -227,6 +231,10 @@ Each sentence stands whole, with what holds now. The three files keep their byte
 - Lines 51 to 53: "If the starting process stalls past the break timeout, a waiting reader can enter before an advice.
   Readback then prevents Tod from opening the stores; it cannot undo advice already issued." Nor can it undo a cut. The
   read back ahead of each cut leaves the time between the two calls.
+- Lines 49 to 51: "The read back behind the last advice ends the start with the store's reason where any open met a lease
+  during the step, and where the break time passed and the kernel removed or downgraded a lease." It holds where the step
+  reaches that read back. A first word, a failed read or advice, a log that moved and a failed cut end the step ahead of
+  it, each with a refusal of its own.
 - Line 58: "The order is lease, advice, read back, release, open." The order is lease, digest, read, then for each store
   advice, read and the cut where it is due, then read back, release, `read_pairs`, open.
 - Lines 67 to 69: "The engine's index (`-shm`) is left out: it adds no engine connection, and behind a kill its lease is
@@ -240,12 +248,18 @@ Each sentence stands whole, with what holds now. The three files keep their byte
 - Lines 124 to 126: "Behind any conflicting open of a leased main file or log between the grant of its lease and its read
   back, by any process and the start's own among them, a nonblocking open that failed included: the read back then answers
   no write lease, and the start ends behind its advices." A start with a cut due reads that store's leases back ahead of
-  it, so such an open ahead of that read back leaves that store's index as it stood.
+  it, so such an open ahead of that read back leaves that store's index as it stood. The time between grant and
+  read back now holds a read of every held log and the reads of every held pair, from the volume behind the advices, so it
+  grows with those files' bytes.
 - Lines 147 to 149: "On Linux the advice itself starts the writeback of the log's dirty pages and waits for none of it, and a
   page that is dirty, under writeback, locked or held elsewhere by the kernel when the drop reaches it stays cached." It
   holds for the main file's pages too.
 - Lines 150 and 151: "The step covers the kill inside or behind a refused sync, and no other." It also covers a pass whose
   writes to the main file the volume lost, where the log held.
+- Lines 170 and 171: "Where the process's limit of descriptors ends an open, nothing is proven and nothing is dropped." It
+  holds for the opens of `sole`. Each read of the step needs three descriptors more, for its clones of the two leased ones
+  and for the index. At a limit that leaves fewer, each read of the step is silent and the step drops the pages all the
+  same: see "A read that fails".
 
 **Entry 482, ended:**
 
@@ -287,19 +301,35 @@ Each sentence stands whole, with what holds now. The three files keep their byte
 - Lines 414 and 415: "On the roads of `setup::judge` and `leased` the step of issue 386 has just advised the system to drop
   those logs' cached pages, so the reads can come from the device; the drill's holder runs no such step." The main files'
   pages are advised too, and the step has run the reads twice over each held store by then.
+- Lines 415 to 417: "A compartment's log keeps its bytes until a call names the compartment, and the spool's until the next
+  start opens it, so each word on a stopped root can walk those logs again, and each start a compartment's, up to 256 MiB
+  for each such compartment." Each now reads such a log once for its digest and walks it three times. Line 263 says it for
+  one walk.
+- Lines 425 and 426: "`leased` runs the reads inside its hold of the data directory's lease, so a word on a stopped root holds
+  it longer by their time." It holds that lease for the digests and the step's own reads too. No hold of a word was
+  measured beside a start.
+- Lines 257 and 258: "Between the compartment files and the adapters' opens stand the step of issue 386 and then the three
+  reads." The reads stand inside the step too. Lines 284 to 286 state the same order for the words, and there too.
 
 **Entry 493, widened:**
 
+- Lines 26 and 27: "`HostFns::read_pairs` lays the refusal of issue 482 around the word, so every road that runs the three
+  reads runs this one ahead of the store's first open, and the line reads". `stores::Error::Told` now holds the text, for
+  `read_pairs` and for the step's first read.
 - Line 316: "An operator meets the refusal at each start, and it changes no file of the root." Line 344 says it again: "An
   operator meets the refusal at each start, and it changes no file of the root." So does line 361: "An operator meets the
   refusal at each start, and it changes no file of the root." Where the word comes from the step's first read, each
   stands. Where `rows` speaks behind the step's advices, the step can have cut the index of another store of the root.
+- Lines 356 to 358: "Where the device refuses one of them, the kernel can hold that page clean and drop it later, as
+  `347-the-first-use-step-compares-the-log-with-what-the-engine-adm.md` states of the log's pages." The step's own advice
+  on the main file now drops such a page at the start.
 
 ## The cases
 
-The cases of the states stand in `crates/tod/tests/serve.rs`, in the module `a_volume_that_loses_writes`. Each keeps the
-volume's bytes of an earlier moment for the files that it names. Its stand-in for `advise` writes them in place over the
-advised file, with zeros up to the cached length. A pass is `PRAGMA main.wal_checkpoint(FULL)` on a second connection, and a
+The cases of the states stand in `crates/tod/tests/serve.rs`, in the module `a_volume_that_loses_writes`. S10 to
+S14 each keep the volume's bytes of an earlier moment for the files that they name, and their stand-in for `advise` writes
+them in place over the advised file, with zeros up to the cached length. S15 lays the volume's main file ahead of the
+binary's run. No hand can write a leased file, so the stand-in of S16 lays the later index alone. A pass is `PRAGMA main.wal_checkpoint(FULL)` on a second connection, and a
 kill is an image of the three files, read while the store's handle stands and written back behind its drop. No case sleeps
 or reads a clock.
 
@@ -309,7 +339,7 @@ or reads a clock.
 | S11 | a log that moved: the start is refused with the text of `Moved`, whole, and the index keeps its bytes |
 | S12 | state 2: the start comes up and every event reads by key |
 | S13 | state 3, behind 1 commit and behind 3: the start is refused with the text of `tail`, whole, and the index keeps its bytes |
-| S14 | the spool in state 2: `HostFns::drop_logs` and `read_pairs` over a word's list answer nothing and leave an index of three bytes, and the start behind them reads every event |
+| S14, two cases | the spool in state 2: `HostFns::drop_logs` and `read_pairs` over a word's list answer nothing and leave an index of three bytes, and the start behind them reads every event. With an index that the process cannot write, the start is refused with the text of `Uncut`, the reason `spool` and the spool's main file |
 | S15 | `pause` of the binary over the spool's files as the volume holds them in states 2 and 3: status 1 with the text of `index` and of `tail`, whole, and no file changed |
 | S16 | with the system's `sole` and `leased`: while a second handle on the spool's main file stands, `Held`, no advice and every byte kept; behind its close the index is cut |
 | `a_log_of_one_byte_...` of `crates/tod/src/stores.rs` | the order of the step's calls, each of its ends, and each index that the cut leaves |
