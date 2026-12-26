@@ -76,7 +76,7 @@ reading of the clock.
 8. A hold whose run has no checkpoint entry stands, since nothing names its task. `provider_call` requires that entry
    ahead of its reservation, so only a damaged or edited store holds such a hold. A hold stands too where the entry at the
    checkpoint's id names another run or holds another kind. An entry with the right run and kind whose task alone was edited
-   is read as it stands.
+   is trusted.
 9. A hold whose correlation id a second hold of the row shares stands. `Spend::admit` keeps the ids of a row distinct, so
    only a damaged or edited store holds such a row.
 
@@ -123,9 +123,9 @@ states it". A provider call's hold stays until a start clears it.
 In `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`: "`liveness::PER_WAKE`, 26" and "26 is a pass
 that starts a run: its clock read and the 25 calls of the worker's preparation of the run". The figure is 28: the pass
 reads the task and the spend row, so the preparation makes 27 calls. By the code, each hold that names another run adds a
-reading of the clock and the reads of its class, also where it then stands, and each settle adds a read of the row and a
-commit. No run of the simulation makes a provider call, so `PER_WAKE` counts a start beside no such hold. The largest
-credits that the file reports for one phase, 750 and 516, were read with the term at 26.
+reading of the clock and the reads of its class, also where it then stands. A hold that the pass goes to settle adds a read
+of the row, and a commit where it is settled. No run of the simulation makes a provider call, so `PER_WAKE` counts a start
+beside no such hold. The largest credits that the file reports for one phase, 750 and 516, were read with the term at 26.
 
 ## Weighed and not built
 
