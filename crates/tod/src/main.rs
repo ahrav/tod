@@ -169,10 +169,12 @@ fn main() -> ExitCode {
             }
             Ok(Leased::Served(opened)) => {
                 let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
+                let mut spooled = status::read(&opened.spool, None, None);
+                spooled.form_level = opened.records.form_level();
                 let beside = operator::Beside {
                     host: Some(Box::new(|| OsClock::system().now())),
                     service: health::beside(command.root()),
-                    spooled: Some(status::read(&opened.spool, None, None)),
+                    spooled: Some(spooled),
                 };
                 operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
@@ -227,7 +229,7 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
         let refusal = Refusal::new(tod::serve::setup::reason(main), main.display(), found);
         return Err(Unopened::Refused(refusal));
     }
-    let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
+    let stores = stores::open_as_found(root).map_err(|error| Unopened::Failed(Some(error)))?;
     Ok(Leased::Stores(Box::new(stores), lease))
 }
 
