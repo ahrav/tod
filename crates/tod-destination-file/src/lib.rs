@@ -21,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -69,8 +69,9 @@ use tod_core::records::{Operation, Receipt};
 /// unknown. The adapter detects none of these.
 ///
 /// The contract covers an empty file and a file of complete lines of the form above whose last byte is a line
-/// end; a file whose last byte is no line end is outside it, and the adapter then answers as follows and repairs
-/// nothing. A key on a complete line keeps its receipt from both verbs. Every other `deliver` answers
+/// end. If the file ends in a partial line, `deliver` and `lookup` answer as follows and leave the file's bytes,
+/// and `repair` truncates the partial line. For a key on a complete line, `deliver` and `lookup` return its
+/// receipt. Every other `deliver` answers
 /// `Unavailable` and leaves the file's bytes. A `lookup` of a key whose field the partial line opens with, or
 /// stops inside, answers `Unavailable`, since the torn write can be that key's, and it does so on every call
 /// until the file is repaired; a `lookup` of any other key answers `None`.
@@ -87,6 +88,8 @@ pub enum OpenError {
     Io(io::Error),
     /// The path names a directory, a device or another file that is no regular file.
     NotRegularFile,
+    /// `Unrepaired` carries an I/O error from `FileDestination::repair`.
+    Unrepaired(io::Error),
 }
 
 impl fmt::Display for OpenError {
@@ -94,6 +97,7 @@ impl fmt::Display for OpenError {
         f.write_str(match self {
             Self::Io(_) => "the destination file could not be opened",
             Self::NotRegularFile => "the destination path names no regular file",
+            Self::Unrepaired(_) => "the destination file could not be repaired",
         })
     }
 }
@@ -101,7 +105,7 @@ impl fmt::Display for OpenError {
 impl std::error::Error for OpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(source) => Some(source),
+            Self::Io(source) | Self::Unrepaired(source) => Some(source),
             Self::NotRegularFile => None,
         }
     }
@@ -117,6 +121,12 @@ impl FileDestination {
     /// [`OpenError::Io`] where reading the path's type or opening the file fails, as for an absent path, and
     /// [`OpenError::NotRegularFile`] where the path or the opened file is of another type than regular.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
+        Self::opened(path).map(|file| Self {
+            file: Mutex::new(Some(file)),
+        })
+    }
+
+    fn opened(path: &Path) -> Result<File, OpenError> {
         let regular = |found: fs::Metadata| {
             if found.is_file() {
                 Ok(())
@@ -128,15 +138,82 @@ impl FileDestination {
         let file = OpenOptions::new().read(true).append(true).open(path);
         let file = file.map_err(OpenError::Io)?;
         regular(file.metadata().map_err(OpenError::Io)?)?;
-        Ok(Self {
-            file: Mutex::new(Some(file)),
-        })
+        Ok(file)
+    }
+
+    pub fn repair(path: &Path) -> Result<(), OpenError> {
+        Self::repair_synced(path, File::sync_data)
+    }
+
+    fn repair_synced(
+        path: &Path,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), OpenError> {
+        let file = Self::opened(path)?;
+        let locked = file.try_lock().map_err(|error| match error {
+            TryLockError::Error(error) => named("the lock call failed")(error),
+            TryLockError::WouldBlock => {
+                let held = "another process holds the file's lock";
+                io::Error::new(io::ErrorKind::WouldBlock, held)
+            }
+        });
+        locked.map_err(OpenError::Unrepaired)?;
+        let cut = cut_partial_line(&file, sync);
+        let released = file.unlock();
+        let released = released.map_err(named("the release of the lock failed"));
+        cut.and(released).map_err(OpenError::Unrepaired)
     }
 
     /// The handle's descriptor under its mutex, or `None` once a failed release retired the handle.
     fn handle(&self) -> MutexGuard<'_, Option<File>> {
         self.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+#[derive(Debug)]
+struct Step {
+    failed: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.failed)
+    }
+}
+
+impl std::error::Error for Step {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn named(failed: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |source| io::Error::new(source.kind(), Step { failed, source })
+}
+
+fn cut_partial_line(file: &File, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+    const PIECE: usize = 4096;
+    let found = file.metadata().map_err(named("the length read failed"))?;
+    let length = found.len();
+    let mut chunk = [0; PIECE];
+    let mut end = length;
+    while end > 0 {
+        let start = end.saturating_sub(PIECE as u64);
+        let piece = &mut chunk[..(end - start) as usize];
+        let read = file.read_exact_at(piece, start);
+        read.map_err(named("the read of the last line failed"))?;
+        if let Some(at) = piece.iter().rposition(|&byte| byte == b'\n') {
+            end = start + at as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    if end < length {
+        file.set_len(end).map_err(named("the cut failed"))?;
+        sync(file).map_err(named("the sync behind the cut failed"))?;
+    }
+    Ok(())
 }
 
 fn retired() -> PortError {
@@ -553,23 +630,26 @@ impl Destination for HookedDestination {
 mod common;
 
 #[cfg(test)]
+#[path = "../tests/common/fixture.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::error::Error;
     use std::fs::{self, File, TryLockError};
     use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::destination::Destination;
-    use tod_core::records::{
-        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
-        ScopeId, Serves, TaskId, Timestamp,
-    };
+    use tod_core::records::{Operation, Receipt};
 
+    use super::fixture::{Scratch, operation};
     use super::{
-        Delivery, FileDestination, Found, append_all, append_once, append_synced, find, key_prefix,
-        receipt, settle,
+        Delivery, FileDestination, Found, OpenError, append_all, append_once, append_synced, find,
+        key_prefix, receipt, settle,
     };
 
     /// A writer that answers each call with the next scripted answer: a count of accepted bytes or an error.
@@ -654,42 +734,46 @@ mod tests {
         assert_eq!(synced(Ok(())), (Ok(()), line));
     }
 
-    /// A new directory under the system's temporary directory with one empty file in it. `finish` removes
-    /// both by name.
-    struct Scratch {
-        dir: PathBuf,
-        file: PathBuf,
-    }
-
     impl Scratch {
         fn new(case: &str) -> Self {
-            let dir = super::common::scratch_dir(&std::env::temp_dir(), &format!("unit-{case}"));
-            let file = dir.join("destination.jsonl");
-            File::create_new(&file).expect("make the case's new file");
-            Self { dir, file }
+            Self::under(&std::env::temp_dir(), &format!("unit-{case}"))
         }
 
         fn open(&self) -> FileDestination {
             FileDestination::open(&self.file).expect("open the destination file")
         }
-
-        fn finish(self) {
-            fs::remove_file(&self.file).expect("remove the case's file");
-            fs::remove_dir(&self.dir).expect("remove the case's directory");
-        }
     }
 
-    fn operation(kind: &str, payload: &[u8]) -> Operation {
-        let at = Timestamp::from_millis(0);
-        let mint = "time 0 lies inside the id range";
-        let scope = ScopeId::mint(at, 1).expect(mint);
-        let compartment = CompartmentId::of(scope);
-        let task = TaskId::mint(at, 2).expect(mint);
-        let kind = EffectKind::new(kind).expect("a valid label");
-        let file = DestinationId::new("file").expect("a valid destination");
-        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &file);
-        let hash = ContentHash::of(payload);
-        Operation::new(id, task, hash, file, scope, compartment, at)
+    #[test]
+    fn a_cut_is_synced_once_at_its_length_under_the_lock_and_a_failed_sync_is_the_answer() {
+        let scratch = Scratch::new("cut-sync");
+        fs::write(&scratch.file, "{}\n{").expect("write a torn file");
+        let failed = [
+            "the sync behind the cut failed".to_owned(),
+            "the planted sync".to_owned(),
+        ];
+        for (row, synced, refused) in [
+            ("the cut", Some((3, false)), Some(failed)),
+            ("the next repair of the same file", None, None),
+        ] {
+            let mut found = None;
+            let repaired = FileDestination::repair_synced(&scratch.file, |file| {
+                found = Some((file.metadata()?.len(), lock_is_free(&scratch.file)));
+                Err(io::Error::other("the planted sync"))
+            });
+            let repaired = repaired.err().map(|error| match error {
+                OpenError::Unrepaired(step) => {
+                    let cause = step.source().expect("the step's cause").to_string();
+                    [step.to_string(), cause]
+                }
+                other => panic!("{row}: {other:?}"),
+            });
+            assert_eq!(found, synced, "{row}");
+            assert_eq!(repaired, refused, "{row}");
+            let bytes = fs::read(&scratch.file).expect("read the file");
+            assert_eq!(bytes, b"{}\n", "{row}");
+        }
+        scratch.finish();
     }
 
     fn failed_release() -> io::Result<()> {
