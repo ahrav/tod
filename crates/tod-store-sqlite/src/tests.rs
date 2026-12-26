@@ -5095,6 +5095,51 @@ mod directory_sync {
         remove(&dir);
     }
 
+    #[test]
+    fn an_as_found_open_syncs_the_handle_it_opened_before_the_log() {
+        let dir = closed_store("open-handle-as-found");
+        let (opens, syncs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let open = |path: &Path| -> Result<File> {
+            let handle = open_locked(path)?;
+            let canonical = fs::canonicalize(path)?;
+            opens
+                .borrow_mut()
+                .push((canonical, log(&dir).exists(), handle.as_raw_fd()));
+            Ok(handle)
+        };
+        let sync = |handle: &File| {
+            let found = handle.metadata()?;
+            let on_log = fs::metadata(log(&dir))
+                .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()));
+            let at = (handle.as_raw_fd(), log(&dir).exists(), locked(&dir), on_log);
+            syncs.borrow_mut().push(at);
+            handle.sync_all()
+        };
+        let as_found = crate::Older::AsFound;
+        let store = SqliteStore::enter_by(&dir, clock(), as_found, &open, &sync);
+        let store = store.expect("the store opens");
+        let opens = opens.into_inner();
+        let canonical = fs::canonicalize(&dir).expect("the directory's canonical path");
+        let fd = opens.first().map_or(-1, |entry| entry.2);
+        assert_eq!(
+            opens,
+            [(canonical, false, fd)],
+            "the handle opens before the log"
+        );
+        let synced = syncs.into_inner();
+        let entry = synced.first().map_or(-1, |at| at.0);
+        assert_eq!(
+            synced,
+            [(entry, true, true, true), (fd, true, true, false)],
+            "the log's empty entry, then that handle, still open, is synced beside the log"
+        );
+        let own = layout::FORM_LEVEL.cast_unsigned();
+        assert_eq!((store.form_level(), store.fault()), (own, None));
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        remove(&dir);
+    }
+
     mod open_syncs_the_handle_it_opened_before_the_log {
         #[test]
         fn open() {
