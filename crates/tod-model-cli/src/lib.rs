@@ -27,6 +27,8 @@ const EMPTY_TURN: &str = "(no data)";
 pub trait Client: Send + Sync {
     /// An implementation must send `body` unchanged, at most once, and must return `Ending::NotStarted` only where
     /// it sent nothing.
+    /// An implementation may return `Ending::Exited(252)` or `Ending::Exited(253)` only when it can show that its
+    /// client sent nothing and that the provider charged zero for the request.
     ///
     /// `ModelCli` waits for `attempt` to return, so an implementation must return within a deadline of its own and
     /// must report `Ending::Killed` if the implementation terminates the client at that deadline and receives no exit
