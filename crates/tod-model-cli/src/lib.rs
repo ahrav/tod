@@ -54,6 +54,8 @@ pub struct Values {
     pub price_out: NonZeroU64,
     /// The most input tokens the service counts beyond a body's bytes.
     pub framing: u64,
+    /// The first entry in `regions` selects the request region. An empty `regions` list causes `exchange` to return
+    /// `unsent("no region is given")` before attempting the request.
     pub regions: Vec<String>,
 }
 
@@ -165,7 +167,7 @@ impl ModelAccess for ModelCli {
         let body = prompt_body(prompt, breakpoints, max_output)
             .ok_or_else(|| unsent("a part of the prompt is no UTF-8 text"))?;
         let quote = self.quote(model, prompt.len() as u64, max_output);
-        let (mut answer, parts) = self.exchange(model, &body, quote)?;
+        let (mut answer, parts) = self.exchange::<Object<Part>>(model, &body, quote)?;
         answer.output.clear();
         for part in parts {
             if let Object(Part::Text { text }) = part {

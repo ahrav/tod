@@ -10,6 +10,8 @@ use tod_core::run::MAX_FRAME_BODY_LEN;
 
 use crate::Ending;
 
+/// `answer` returns `None` when `output.len() > MAX_ANSWER_LEN`. A `RunReply::Model` of `MAX_ANSWER_LEN` bytes
+/// encodes to `MAX_FRAME_BODY_LEN` bytes: 1 tag byte, 3 length bytes and the output.
 pub const MAX_ANSWER_LEN: usize = MAX_FRAME_BODY_LEN - 4;
 
 #[derive(Deserialize)]

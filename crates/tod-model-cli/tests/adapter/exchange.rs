@@ -3,7 +3,8 @@ use tod_core::ports::model_access::{
     ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest, StopReason, Usage,
 };
 use tod_core::records::InstructionVersion;
-use tod_model_cli::{Ending, Exchange, ModelCli};
+use tod_core::run::RunReply;
+use tod_model_cli::{Ending, Exchange, MAX_ANSWER_LEN, ModelCli};
 
 use crate::support::{
     ANSWER, LIMIT, NEEDED, REGIONS, Scripted, adapter, answered, forward, id, model,
@@ -25,15 +26,51 @@ fn called(
     prompt: &[u8],
     breakpoints: &[u64],
 ) -> Result<ModelAnswer, ModelError> {
+    called_with(adapter, draw, prompt, breakpoints, LIMIT)
+}
+
+fn called_with(
+    adapter: &ModelCli,
+    draw: u128,
+    prompt: &[u8],
+    breakpoints: &[u64],
+    max_output: u32,
+) -> Result<ModelAnswer, ModelError> {
     let instructions = InstructionVersion::new("instructions-1").expect("a valid label");
     let request = ModelRequest {
         prompt,
         breakpoints,
         model: &model(),
         instructions: &instructions,
-        max_output: LIMIT,
+        max_output,
     };
     adapter.call(id(draw), &request)
+}
+
+fn sent_whole(body: &str) {
+    let client = Scripted::new();
+    assert!(
+        forward(&adapter(&client, &REGIONS), 1, body.as_bytes()).is_ok(),
+        "{body}"
+    );
+    let sent: Vec<_> = client.sent().into_iter().map(|sent| sent.body).collect();
+    assert_eq!(sent, [body.as_bytes()], "{body}");
+}
+
+fn refused_unsent(body: &str) {
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    for (body, detail) in [
+        (body, "the body is outside the form"),
+        (NEEDED, "the correlation id is spent"),
+    ] {
+        let error = forward(&adapter, 1, body.as_bytes()).expect_err(body);
+        let read = (error.fault(), error.detail());
+        assert_eq!(read, (ModelFault::Invalid, detail), "{body}");
+    }
+    assert_eq!(client.sent(), [], "{body}");
+    assert!(forward(&adapter, 2, NEEDED.as_bytes()).is_ok());
+    assert_eq!(client.sent().len(), 1, "the control is sent");
 }
 
 fn answer(stop: &str, model: &str, usage: &str) -> Exchange {
@@ -98,15 +135,61 @@ fn each_ending_without_an_answer_has_its_class_and_fixed_words() {
             output: output.as_bytes().to_vec(),
             error: error.into_bytes(),
         });
-        let got = forward(&adapter(&client, &REGIONS), 1, body.as_bytes()).expect_err(&shown);
+        let adapter = adapter(&client, &REGIONS);
+        let got = forward(&adapter, 1, body.as_bytes()).expect_err(&shown);
         assert_eq!((got.fault(), got.detail()), (fault, detail), "{shown}");
+        assert_eq!(client.sent().len(), 1, "{shown}");
+
+        client.ends(answered(ANSWER));
+        let repeat = forward(&adapter, 1, NEEDED.as_bytes()).expect_err(&shown);
+        let spent = (F::Invalid, "the correlation id is spent");
+        assert_eq!((repeat.fault(), repeat.detail()), spent, "{shown}");
         assert_eq!(client.sent().len(), 1, "{shown}");
     }
 }
 
 #[test]
+fn a_fault_between_two_good_entries_of_a_list_is_refused() {
+    let turn = r#"{"role":"user","content":"hi"}"#;
+    let text = r#"{"type":"text","text":"t"}"#;
+    let tool = r#"{"name":"n","input_schema":{}}"#;
+    let in_body = |member: &str| NEEDED.replace(r#""messages""#, member);
+    let in_turn = |content: &str| NEEDED.replace(r#""hi""#, content);
+    let result = r#"[{"type":"tool_result","tool_use_id":"u","content":[@]}]"#;
+    for (body, good, faulty) in [
+        (NEEDED.replace(turn, "@"), turn, r#"{"role":"user"}"#),
+        (in_turn("[@]"), text, r#"{"type":"text"}"#),
+        (in_turn(result), text, r#"{"type":"text"}"#),
+        (
+            in_body(r#""system":[@],"messages""#),
+            text,
+            r#"{"type":"text"}"#,
+        ),
+        (
+            in_body(r#""tools":[@],"messages""#),
+            tool,
+            r#"{"name":"n"}"#,
+        ),
+    ] {
+        sent_whole(&body.replace('@', &[good; 3].join(",")));
+        refused_unsent(&body.replace('@', &[good, faulty, good].join(",")));
+    }
+}
+
+#[test]
+fn blocks_are_sent_up_to_the_readers_depth_and_refused_one_level_past_it() {
+    let nested = |levels: usize| {
+        let open = r#"{"type":"tool_result","tool_use_id":"u","content":["#.repeat(levels);
+        let blocks = format!("[{open}{}]", "]}".repeat(levels));
+        NEEDED.replace(r#""hi""#, &blocks)
+    };
+    sent_whole(&nested(61));
+    refused_unsent(&nested(62));
+}
+
+#[test]
 fn an_answer_counts_every_input_and_costs_at_most_its_quote() {
-    let counted = r#""input_tokens":2,"cache_read_input_tokens":6,"cache_creation_input_tokens":1,"output_tokens":5"#;
+    let counted = r#""input_tokens":2,"cache_read_input_tokens":6,"cache_creation_input_tokens":1,"output_tokens":5,"further":{"input_tokens":3,"output_tokens":7},"word":"x""#;
     let read = forwarded(answer("end_turn", "", counted)).expect("an answer");
     let usage = Usage {
         input: 9,
@@ -136,6 +219,17 @@ fn an_answer_counts_every_input_and_costs_at_most_its_quote() {
         (read.usage.input, read.cost.billionths()),
         (u64::MAX, quote)
     );
+
+    let output = u64::MAX / 75_000 + 1;
+    assert!(output.wrapping_mul(75_000) + 15_000 < quote);
+    let long = format!(r#""input_tokens":1,"output_tokens":{output}"#);
+    let read = forwarded(answer("end_turn", "", &long)).expect("an answer");
+    let usage = Usage {
+        input: 1,
+        cached: 0,
+        output,
+    };
+    assert_eq!((read.usage, read.cost.billionths()), (usage, quote));
 }
 
 #[test]
@@ -234,15 +328,18 @@ fn an_answer_at_the_bound_is_returned_and_one_byte_more_is_not() {
     assert_eq!(of(1_048_577), Ok(true));
     let error = of(1_048_578).expect_err("one byte past the bound");
     assert_eq!(error.fault(), ModelFault::Unknown);
+    let framed = |len: usize| RunReply::Model(vec![0; len]).fits_one_frame();
+    assert!(framed(MAX_ANSWER_LEN));
+    assert!(!framed(MAX_ANSWER_LEN + 1));
 }
 
 #[test]
 fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
     let client = Scripted::new();
-    let text = r#"{"content":[{"type":"text","text":"one "},{"type":"thinking","thinking":"no"},{"type":"text","text":"two"}],"stop_reason":"end_turn","usage":{"input_tokens":9999999,"output_tokens":1}}"#;
+    let text = r#"{"content":[{"type":"text","text":"one "},{"type":"thinking","thinking":"no","text":"no"},{"type":"text","text":"two"}],"stop_reason":"end_turn","usage":{"input_tokens":9999999,"output_tokens":1}}"#;
     client.ends(answered(text));
     let adapter = adapter(&client, &REGIONS);
-    let shapes: [(&str, &[u64], Option<&str>, &str); 10] = [
+    let shapes: [(&str, &[u64], Option<&str>, &str); 12] = [
         ("say \"é\"", &[], None, "say \"é\""),
         ("say \"é\"", &[1, 9], None, "say \"é\""),
         ("say \"é\"", &[8, 0], None, "say \"é\""),
@@ -250,6 +347,8 @@ fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
         ("say \"é\"", &[8, 8], Some("say \"é\""), "(no data)"),
         ("say \"é\"", &[0, 8], None, "say \"é\""),
         ("say \"é\"", &[4, 8], Some("say "), "\"é\""),
+        ("say \"é\"", &[4], Some("say "), "\"é\""),
+        ("say \"é\"", &[4, 7], Some("say "), "\"é\""),
         ("say \"é\"", &[4, 2, 8], None, "say \"é\""),
         ("", &[], None, "(no data)"),
         ("", &[0, 0], None, "(no data)"),
@@ -279,12 +378,34 @@ fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
         assert!(repeat.is_ok(), "the body built is of the form: {shown}");
     }
     assert_eq!(client.sent().len(), 2 * shapes.len());
-    client.ends(answered(text.replace(
-        r#"{"type":"thinking","thinking":"no"}"#,
+    for (draw, part) in (201..).zip([
         r#"["text","no"]"#,
-    )));
-    let listed = called(&adapter, 99, b"data", &[]).expect_err("a part is an object");
-    assert_eq!(listed.fault(), ModelFault::Unknown);
+        r#""no""#,
+        r#"{"text":"no"}"#,
+        r#"{"type":1,"text":"no"}"#,
+        r#"{"type":"thinking","type":"text","text":"no"}"#,
+        r#"{"type":"text"}"#,
+        r#"{"type":"text","text":1}"#,
+        r#"{"type":"text","text":"no","text":"no"}"#,
+    ]) {
+        let output = text.replace(r#"{"type":"thinking","thinking":"no","text":"no"}"#, part);
+        client.ends(answered(&output));
+        let error = called(&adapter, draw, b"data", &[]).expect_err(part);
+        assert_eq!(error.fault(), ModelFault::Unknown, "{part}");
+        let read = forward(&adapter, draw + 100, NEEDED.as_bytes()).expect(part);
+        assert_eq!(read.output, output.as_bytes(), "{part}");
+    }
+}
+
+#[test]
+fn a_call_with_a_limit_of_zero_is_sent() {
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    assert!(called_with(&adapter, 1, b"data", &[], 0).is_ok());
+    let sent = client.sent();
+    assert_eq!(sent.len(), 1);
+    let body: Value = serde_json::from_slice(&sent[0].body).expect("a JSON body");
+    assert_eq!(body["max_tokens"], json!(0));
 }
 
 #[test]

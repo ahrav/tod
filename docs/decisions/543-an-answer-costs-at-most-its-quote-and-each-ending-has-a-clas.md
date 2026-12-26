@@ -77,10 +77,11 @@ prompt where `max_output` is at least 1, and takes `forward`'s road from the exc
   no `model`. The request's instruction version is not sent. The body built is not run through the check, so a
   `max_output` of 0 is sent.
 - A part outside UTF-8, a first cut inside a character among them, is `Invalid` with no exchange, and its id is spent.
-- Its `output` is the answer's `text` parts joined, with no part of another type. A part is an object with a `type`,
-  and a text part holds one `text`. An answer with another part in its `content` is `Unknown` to `call` and an answer
-  to `forward`. Its quote reads the prompt's length, and its cost is held to that quote. The body's own members lie
-  beyond that length, so `framing` has to cover them too.
+- Its `output` is the texts of the answer's `text` parts, joined in order. A part of another `type`, such as
+  `thinking`, is passed over. `call` answers `Unknown` where an entry of `content` is no object, where its `type` is
+  absent, doubled or no text, and where the `text` of a `text` part is absent, doubled or no text. `forward` reads no
+  entry of `content`, so it returns such an answer. The quote of `call` reads the prompt's length, and its cost is held
+  to that quote. The body's own members lie beyond that length, so `framing` has to cover them too.
 
 **`submit`** keeps the repeat rule in a set of its own and starts no work. The port says: "`submit` sends `request` to
 the model under `correlation` and returns without waiting for the answer". The adapter departs from that sentence:
@@ -94,6 +95,8 @@ replaces this paragraph.
 - A failed start is `Invalid` whatever its cause, a passing one of the host among them.
 - The endings at status 254 that charge zero rest on the seam's contract of one attempt: a client that tries again
   behind a request that was billed could end with a code of the table that charges zero.
-- The adapter keeps each spent id for its life, as the port's third sentence asks, and forgets none.
+- The adapter keeps each spent id for its life, as the port's third sentence asks, and forgets none. The set of
+  `submit` keeps each of its ids too. Each set gains one entry for a distinct id, and an id is 16 bytes ahead of what
+  the set itself takes.
 - One region serves. The regions behind the first are held for the adapter's second ticket.
 - No case reads the service. Each case runs over a scripted client.
