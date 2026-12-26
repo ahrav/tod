@@ -43,12 +43,15 @@ impl Live {
 
     fn refused(mut self, line: &str) {
         drop(self.answers);
-        let mut errors = String::new();
-        let read = self.errors.read_to_string(&mut errors);
-        read.expect("the link's line");
+        self.child
+            .attach(support::OUT, self.frames, support::CAPTURE);
+        self.child
+            .attach(support::ERR, self.errors, support::CAPTURE);
+        let ran = self.child.ended();
+        let errors = String::from_utf8(ran.stderr).expect("the link's line");
         assert_eq!(errors, format!("{line}\n"));
-        assert_eq!(self.frames.read(&mut [0]).expect("the output's end"), 0);
-        assert_eq!(self.child.ended().status.code(), Some(1), "{line}");
+        assert_eq!(ran.stdout, b"", "the output's end");
+        assert_eq!(ran.status.code(), Some(1), "{line}");
         let place = place(&self.case);
         assert!(!runs_in(&place), "no program runs behind the link's exit");
         assert!(!place.join(agent::REPORT).exists(), "no report");
@@ -56,7 +59,9 @@ impl Live {
     }
 
     fn reported(&mut self) {
-        let names = read_names(&mut self.frames).expect("the link's first frame");
+        let mut frames = self.frames.try_clone().expect("the output's pipe");
+        let first = started(move || read_names(&mut frames));
+        let names = guarded("the link's first frame", &first).expect("the link's first frame");
         let own = ["user", "mnt", "net", "pid"].map(|kind| {
             let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
             format!("{}\n", name.display())

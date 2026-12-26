@@ -160,7 +160,6 @@ fn peer(args: &[OsString]) -> Option<Line> {
             Some("--hide") if hide.is_none() => hide = Some(value.into()),
             Some("--cover") if cover.is_none() => cover = Some(value.into()),
             Some("--show") => show.push(value.into()),
-            Some("--hide" | "--cover") => return None,
             _ => break,
         }
         rest = behind;

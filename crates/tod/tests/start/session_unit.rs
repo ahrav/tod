@@ -56,6 +56,15 @@ fn unit(session: &str, settings: &[&str]) -> SessionUnit {
     SessionUnit::new(kill::image(), words, unit)
 }
 
+fn assert_plain(path: &Path) {
+    let path = path.to_str().expect("a UTF-8 path");
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
+    assert!(
+        path.bytes().all(allowed),
+        "this case needs a target directory whose path holds ASCII letters, digits and /._-+@ alone: {path}"
+    );
+}
+
 struct Scripted {
     scratch: Scratch,
     client: PathBuf,
@@ -64,6 +73,8 @@ struct Scripted {
 impl Scripted {
     fn new(name: &str) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        assert_plain(root);
+        assert_plain(&kill::image());
         let scratch = Scratch::new(root, name).expect("a scratch directory");
         let client = scratch.path().join("client");
         fs::write(&client, CLIENT).expect("the client's script");
@@ -108,12 +119,8 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let hosting = unit(&session, &SETTINGS);
     assert_eq!(hosting.client, Path::new("/usr/bin/systemd-run"));
     let image = fs::read_link("/proc/self/exe").expect("the image's path");
+    assert_plain(&image);
     let image = image.to_str().expect("a UTF-8 path");
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
-    assert!(
-        image.bytes().all(allowed),
-        "this case needs a target directory whose path holds ASCII letters, digits and /._-+@ alone: {image}"
-    );
     let scripted = Scripted::new("unit-client");
     scripted.start(hosting).expect("the client runs");
     let name = format!("tod-session-{NAME}");
@@ -172,8 +179,8 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         run_max_ms: 600_000,
         hidden: Path::new("/srv/tod/data"),
         cover: Path::new("/srv/tod/agent"),
-        session: Some(Path::new(&session)),
-        image: Some(Path::new(image)),
+        session: Path::new(&session),
+        image: Path::new(image),
         seen: &seen,
         place: Path::new(place),
         wrap: &words(&["/usr/bin/unshare", "--pid"]),
@@ -279,6 +286,7 @@ fn a_unit_out_of_its_form_starts_no_client() {
     let scripted = Scripted::new("unit-refused");
     let session = format!("/srv/tod/agent/sessions/{NAME}");
     let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
+    let around = [&["--wrap", "/usr/../tmp/unshare"], &SETTINGS[4..]].concat();
     let narrow = |cover| [&SETTINGS[..7], &[cover], &SETTINGS[8..]].concat();
     let opened = |path| [&SETTINGS[..], &["--show", path]].concat();
     let hidden = |path| [&SETTINGS[..5], &[path], &SETTINGS[6..]].concat();
@@ -286,6 +294,7 @@ fn a_unit_out_of_its_form_starts_no_client() {
     let refused = [
         unit("/srv/tod/agent/sessions/other", &SETTINGS),
         unit(&session, &relative),
+        unit(&session, &around),
         unit(&session, &narrow("/srv/tod/agent/sessions")),
         unit(&session, &narrow("/srv/tod/agent/work")),
         unit(&format!("{place}/{NAME}"), &narrow(place)),
@@ -352,6 +361,13 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
         SessionUnit::new("/bin/cp".into(), words, unit)
     };
     let (sessions, work, linked) = ("agent/sessions", "agent/work", "agent/linked");
+    let covered = SessionUnit {
+        resolve: |path| {
+            let cover = path.ends_with("agent");
+            Ok(if cover { "/data".into() } else { path.into() })
+        },
+        ..unit(sessions, work, "agent", "/usr")
+    };
     let hidden = SessionUnit {
         resolve: |path| {
             let hidden = path == Path::new("/etc");
@@ -380,6 +396,7 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
             unit(sessions, work, "agent", &at("shown")),
             ErrorKind::InvalidInput,
         ),
+        (covered, ErrorKind::InvalidInput),
         (hidden, ErrorKind::InvalidInput),
         (shown, ErrorKind::InvalidInput),
         (

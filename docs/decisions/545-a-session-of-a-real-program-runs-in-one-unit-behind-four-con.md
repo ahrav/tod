@@ -19,7 +19,8 @@ The list also holds `NoNewPrivileges=yes`, `WorkingDirectory=` at the working pl
 `KillSignal=SIGKILL`, `MemoryMax=`, `TasksMax=` and `LimitCORE=0`. The run limit is the service's run deadline,
 `serve::run::LIMITS`. The 4 GiB of memory, 256 tasks and 1 GiB of capped place are the constants `MEMORY_MAX`,
 `TASKS_MAX` and `PLACE_MAX`: working figures with no measurement behind them, which the first deployment's reading
-replaces.
+replaces. The capped place is memory too: its resident pages count against the unit's 4 GiB, so a full place leaves
+about 3 GiB for the processes.
 
 **Five words the companion's table does not list.** Each closes a gap that a review of this ticket found by reading the
 manager's manual and the kernel's. None was tried on a manager. A property that a manager refuses keeps the unit from
@@ -47,7 +48,8 @@ starts one. The spelling was read against the manual alone. The host-run lines D
 and they try neither a message queue nor a System V segment nor a control group's file; the ticket that runs them is
 owed those three attempts. DH-5 is owed one more: a process inside the unit aborts and no core file of it stands on the
 host, beside a control unit without `LimitCORE=0`. DH-2 is owed one more too: a write to the service's `oom_score_adj`
-from inside. Where a line shows a control unmet, the list changes by a decision file.
+from inside, once as `/proc` stands and once behind an attempt to unmount it. Where a line shows a control unmet, the
+list changes by a decision file.
 
 **The unit's command** is `/usr/bin/env -i`, the wrapper words, `/usr/bin/env -i` once more, and then `tod link` with
 the session's words. The companion's list also holds "the unit's pairs" behind `env -i`. This unit hands over none: the
@@ -70,8 +72,9 @@ read, it writes `tod link: /proc did not read as the link's own process table` a
 writes no frame, binds nothing and starts nothing. The link under the test variable reads no such file.
 
 The check reads what is mounted at `/proc` when the link starts, and nothing later or elsewhere. It does not show that
-no other procfs stands at another path. Where a wrapper leaves the program authority over the mounts, the program could
-still uncover the host's table.
+no other procfs stands at another path. It reads no capability either. A wrapper that maps the user to root in a user
+namespace of its own, as `unshare --user --map-root-user` does, leaves the program authority over the mounts. The
+program could then unmount that procfs and uncover the host's table. This was read in the kernel's source and not run.
 
 **The new words.** #509's grammar holds the two directories, the pairs, `--` and the program. A new word is an option of
 two words, `--<name>` and its value, directly behind the two directories. Every line with one was refused before, since
@@ -99,12 +102,12 @@ The fixed covers are `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`; t
 
 | Path | Rule |
 |---|---|
-| the session directory, the working place, `--hide`, each `--show` | it stands, and it resolves to the text given, so no part of it is a symbolic link. So does the covered directory, since the session directory stands below it |
+| the session directory, the working place, `--hide`, `--cover`, each `--show` | it stands, and it resolves to the text given, so no part of it is a symbolic link |
 | the session directory and the working place | each stands below the covered directory, and they are two paths |
 | `--hide` | it stands outside the covered directory, the fixed covers and the homes, and the covered directory stands outside it |
 | `--show` | it is neither at, below nor above the covered directory, the hidden one or a fixed cover, and it is no home itself |
 | Tod's binary, by its resolved path | it stands outside the hidden directory |
-| the wrapper program, by the text of the first wrapper word | it stands outside the covered directory, the hidden one and the fixed covers, and outside the homes where no shown path holds it |
+| the wrapper program, by the text of the first wrapper word | it has the form of the other paths, so it holds no `..`; it stands outside the covered directory, the hidden one and the fixed covers, and outside the homes where no shown path holds it |
 
 The reasons were read in the source of the manager's release 252 (`src/core/namespace.c`). No unit was started for them.
 
@@ -202,8 +205,18 @@ another.
   the unit's command then fails.
 - `ProtectSystem=strict` leaves `/dev`, `/proc` and `/sys` out. A device node that the service's user may write stays
   writable, such as that user's own terminal.
-- In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. The
-  list bounds no swap and no processor time.
+- In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. A key
+  that one session adds there can outlive its unit, and a later session can read it where the key's permissions let the
+  user.
+- The list bounds no swap and no processor time.
+- The list filters no system call and does not keep the program from making further namespaces, so the four controls rest
+  on the host's kernel. A filter for the whole unit would also bind the wrapper, which makes its namespaces and mounts
+  its procfs inside.
+- Where the wrapper runs the link as the first process of its process namespace, as `unshare --pid --fork` does, the link
+  inherits each orphan of the program and waits for the program alone. An exited orphan then stays a zombie until the
+  session ends and counts against `TasksMax=`, so a program that leaves enough of them can start no further process. A
+  wrapper whose own first process reaps what it inherits has no such limit. The unit's `pids.current`, read on a host
+  while a session runs, shows the count.
 - The peer ends a unit by closing the link's input. The program runs as the link's user and could stop the link, and
   the unit then stands until its run limit. A task's next session cannot start while a unit of the same name still
   stands, and that start counts as a grant with no step.

@@ -16,8 +16,8 @@ pub struct Unit<'a> {
     pub run_max_ms: u64,
     pub hidden: &'a Path,
     pub cover: &'a Path,
-    pub session: Option<&'a Path>,
-    pub image: Option<&'a Path>,
+    pub session: &'a Path,
+    pub image: &'a Path,
     pub seen: &'a [&'a Path],
     pub place: &'a Path,
     pub wrap: &'a [OsString],
@@ -25,32 +25,30 @@ pub struct Unit<'a> {
 }
 
 impl Unit<'_> {
+    /// `words` compares `hidden`, `cover`, `session`, `image`, `seen` and `place` by text alone. The caller supplies
+    /// host-resolved paths. `words` returns `None` if `wrap` or `command` is empty or a `plain` check fails.
     #[must_use]
     pub fn words(&self) -> Option<Vec<OsString>> {
         let name = self.name;
         // `env -i` reads a leading `NAME=VALUE` as a pair.
-        let program = |word: &str| word.starts_with('/') && !word.contains('=');
-        let first = self.wrap.first()?.to_str()?;
-        let command = self.command.first().map(|word| word.to_str());
-        if !program(first) || !command.is_none_or(|word| word.is_some_and(program)) {
-            return None;
-        }
+        let first = plain(Path::new(self.wrap.first()?))?;
+        plain(Path::new(self.command.first()?))?;
         let (hidden, cover) = (plain(self.hidden)?, plain(self.cover)?);
-        let place = plain(self.place)?;
-        let session = plains(self.session.as_slice())?;
-        let image = plains(self.image.as_slice())?;
-        let seen = plains(self.seen)?;
+        let (place, session) = (plain(self.place)?, plain(self.session)?);
+        let image = plain(self.image)?;
+        let seen: Option<Vec<&str>> = self.seen.iter().copied().map(plain).collect();
+        let seen = seen?;
         let fixed = || COVERED.into_iter().chain(HOMES);
         if within(cover, hidden) || fixed().chain([cover]).any(|at| within(hidden, at)) {
             return None;
         }
-        let outside = |path: &&str| *path == cover || !within(path, cover);
-        if outside(&place) || session.iter().any(outside) {
+        let outside = |path: &str| path == cover || !within(path, cover);
+        if outside(place) || outside(session) {
             return None;
         }
         let masks = || COVERED.into_iter().chain([cover, hidden]);
         let crossed = |path: &&str| masks().any(|at| within(path, at) || within(at, path));
-        if image.iter().any(|path| within(path, hidden)) || seen.iter().any(crossed) {
+        if within(image, hidden) || seen.iter().any(crossed) {
             return None;
         }
         let shown = seen.iter().any(|path| within(first, path));
@@ -58,7 +56,7 @@ impl Unit<'_> {
         if masks().any(|at| within(first, at)) || (at_home && !shown) {
             return None;
         }
-        let binds = [session, image, seen].concat();
+        let binds = [&[session, image], &seen[..]].concat();
         let mounts = [&binds[..], &[cover, place]].concat();
         let twice = binds.contains(&cover) || binds.contains(&place);
         if twice || fixed().any(|at| mounts.contains(&at)) {
@@ -110,10 +108,6 @@ impl Unit<'_> {
 
 fn within(path: &str, at: &str) -> bool {
     Path::new(path).starts_with(at)
-}
-
-fn plains<'a>(paths: &[&'a Path]) -> Option<Vec<&'a str>> {
-    paths.iter().copied().map(plain).collect()
 }
 
 /// The manager splits a property's value at white space and `:`, reads quotes and backslashes in it and expands `%`.

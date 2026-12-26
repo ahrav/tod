@@ -53,7 +53,7 @@ impl SessionUnit {
         let seen: Vec<&Path> = show.iter().map(PathBuf::as_path).collect();
         // `Unit::words` checks containment by path text, so `client_words` requires each path to match its resolved
         // spelling.
-        for path in [session, place, hide].iter().chain(&seen) {
+        for path in [session, place, hide, cover].iter().chain(&seen) {
             if (self.resolve)(path)?.as_os_str() != path.as_os_str() {
                 return Err(ErrorKind::InvalidInput.into());
             }
@@ -70,8 +70,8 @@ impl SessionUnit {
             run_max_ms: LIMITS.deadline_ms,
             hidden: hide,
             cover,
-            session: Some(session),
-            image: Some(&image),
+            session,
+            image: &image,
             seen: &seen,
             place,
             wrap,

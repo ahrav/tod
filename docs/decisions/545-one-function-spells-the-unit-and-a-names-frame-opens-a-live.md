@@ -15,13 +15,14 @@ crate starts no program: `tod` starts the client.
   command outside UTF-8 is refused too. The unit's name and its run limit are written as the caller gives them.
 - The function also judges how the paths of one description stand to each other, by the table in the file on the
   session's unit. The session's directory and Tod's binary are members of their own, since a rule for a shown path would
-  refuse both: the first stands below the cover, and a build's binary can stand below a home. A description with neither
-  is spelled too.
+  refuse both: the first stands below the cover, and a build's binary can stand below a fixed cover, as
+  `/tmp/target/tod` does. A description holds both, and a command of at least one word.
 - Of a cover and a bind at one path the manager keeps the bind, so a bind at a covered path would cancel the cover. No
   bind, and neither the covered directory nor the working place, is a fixed cover or a home itself.
 - `/usr/bin/env -i` stands ahead of the wrapper words and again ahead of the command. It reads a leading
   `<name>=<value>` as a pair and a leading `-` as an option of its own. So the first wrapper word and the command's first
-  word are each an absolute path with no `=`. A description with no wrapper word is refused by the same rule.
+  word each have the form of a path above, which is absolute and holds no `=`. A description with no wrapper word or no
+  command is refused by the same rule.
 - The manager expands `$NAME` in a command's words from the unit's environment, and reads `$$` as one `$`. So each `$`
   behind `--` is doubled, and the link reads its words as they were configured.
 - The unit's description is its name. With no `--description` the client joins the command's words into one, which
@@ -62,6 +63,12 @@ frame is of kind 4. The table of `513-one-loop-reads-one-frame-at-a-time-and-one
 The wait in `AwaitNames` covers the start of the unit. It has no bound of its own, as the loop's other waits: the run's
 end from outside ends it.
 
+**The wait at an ending.** In a unit hosting `Hosting::end` waits for the manager's client and not for the link. The
+client waits for the unit, so while it lives its exit stands for the unit's end. Where the client left first, for one
+behind a signal, the wait returns at once, and the plain ending does not show that the unit ended. A link that reads its
+input's end still ends the unit, and the run limit ends it otherwise. The ending behind an end frame also reads the end
+of the link's output, which does not rest on the client.
+
 **The sentences this decision narrows.** Each file keeps its bytes.
 
 - `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`, its title: "The link and its parent speak three
@@ -80,6 +87,9 @@ end from outside ends it.
   starts it only where that is `true`.
 - `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`, row 2: "keeps the pending events, starts the
   link", next `Serving`. A live hosting goes to `AwaitNames`.
+- The same file: "The hosting starts the link and waits for its exit." A live hosting starts the manager's client and
+  waits for that client's exit. So where the file says "the link is reaped" and that the plain form "waits for the
+  exit", a live peer reaps the client.
 - The same file: "In `Serving`, `InCall` and `EndTaken` it ends the link, plain, and exits." So it does in `AwaitNames`.
 - The same file: "The peer does not read its host in `Serving` and `EndTaken`, so it does not see its input's end while
   it waits on a silent link." Nor does it in `AwaitNames`.
