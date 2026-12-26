@@ -15,8 +15,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObjec
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Value, json};
 
-/// The most bytes of an answer that are read.
+const HEAD_BYTES: usize = 16 * 1024;
+/// The greatest length of an answer's body in bytes.
 const ANSWER_BYTES: u64 = 4 << 20;
+/// `TOD_FRONT_ROOT` must contain one or two root certificates.
+const ROOTS: usize = 2;
 /// One second under the gateway's own limit of 29, so that the caller reads this program's answer.
 const WAIT: Duration = Duration::from_secs(28);
 
@@ -47,7 +50,7 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
     stream.write_all(body)?;
     stream.flush()?;
     let mut read = Vec::new();
-    let mut part = [0; 16 * 1024];
+    let mut part = [0; HEAD_BYTES];
     loop {
         let mut lines = [httparse::EMPTY_HEADER; 64];
         let mut answer = httparse::Response::new(&mut lines);
@@ -73,6 +76,9 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
                 .header("content-length")
                 .map(str::parse)
                 .transpose()?;
+            if let Some(length) = length.filter(|&length| length > ANSWER_BYTES) {
+                return Err(format!("the answer states {length} bytes").into());
+            }
             let most = length
                 .unwrap_or(ANSWER_BYTES + 1)
                 .saturating_sub(answer.body.len() as u64);
@@ -83,9 +89,13 @@ fn exchange(stream: &mut (impl Read + Write), head: &str, body: &[u8]) -> Result
             }
             return Ok(answer);
         }
-        match stream.read(&mut part)? {
+        let room = &mut part[read.len()..];
+        if room.is_empty() {
+            return Err("the answer's head is over its bound".into());
+        }
+        match stream.read(room)? {
             0 => return Err("the connection ended with no answer".into()),
-            n => read.extend_from_slice(&part[..n]),
+            n => read.extend_from_slice(&room[..n]),
         }
     }
 }
@@ -134,11 +144,20 @@ fn certificates(name: &str, text: &[u8]) -> Result<Vec<CertificateDer<'static>>,
     }
 }
 
-fn configured(root: &[u8], key: &[u8], chain: &[u8]) -> Result<ClientConfig, Fault> {
+fn roots(text: &[u8]) -> Result<RootCertStore, Fault> {
+    let all = certificates("TOD_FRONT_ROOT", text)?;
+    if all.len() > ROOTS {
+        return Err(bad("TOD_FRONT_ROOT"));
+    }
     let mut roots = RootCertStore::empty();
-    for root in certificates("TOD_FRONT_ROOT", root)? {
+    for root in all {
         roots.add(root).map_err(|_| bad("TOD_FRONT_ROOT"))?;
     }
+    Ok(roots)
+}
+
+fn configured(root: &[u8], key: &[u8], chain: &[u8]) -> Result<ClientConfig, Fault> {
+    let roots = roots(root)?;
     let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| bad("TOD_FRONT_KEY"))?;
     let mut way = client()
         .with_root_certificates(roots)
@@ -293,12 +312,12 @@ fn main() -> Result<(), Fault> {
 mod tests {
     use super::*;
 
-    /// A peer that gives its answer in pieces of three bytes and keeps what it was sent.
-    struct Peer(Vec<u8>, usize, Vec<u8>);
+    /// The peer yields `.0` from the offset `.1`, at most `.3` bytes a read, and keeps what it was sent in `.2`.
+    struct Peer(Vec<u8>, usize, Vec<u8>, usize);
 
     impl Read for Peer {
         fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-            let n = into.len().min(3).min(self.0.len() - self.1);
+            let n = into.len().min(self.3).min(self.0.len() - self.1);
             into[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
             self.1 += n;
             Ok(n)
@@ -319,7 +338,7 @@ mod tests {
     #[test]
     fn an_answer_is_read_whole_or_not_at_all() {
         let ask = |answer: &str| {
-            let mut peer = Peer(answer.as_bytes().to_vec(), 0, Vec::new());
+            let mut peer = Peer(answer.as_bytes().to_vec(), 0, Vec::new(), 3);
             let read = exchange(&mut peer, "POST /a HTTP/1.1\r\n\r\n", b"body")
                 .map(|a| (a.status, String::from_utf8(a.body).unwrap()))
                 .map_err(|f| f.to_string());
@@ -344,6 +363,46 @@ mod tests {
         );
         assert!(ask("HTTP/1.1 200 OK\r\nContent-Le").is_err(), "a cut head");
         assert!(ask("").is_err(), "no answer");
+    }
+
+    #[test]
+    fn an_answer_past_a_bound_is_refused_at_the_bound() {
+        const STEP: usize = 1000;
+        let ask = |head: &str, body: usize, step: usize| {
+            let answer = [head.as_bytes(), &vec![b'a'; body]].concat();
+            let mut peer = Peer(answer, 0, Vec::new(), step);
+            let read = exchange(&mut peer, "", &[]).map(|answer| answer.body.len());
+            (read.map_err(|fault| fault.to_string()), peer.1)
+        };
+        let bound = usize::try_from(ANSWER_BYTES).unwrap();
+        let stated = |length: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+
+        let long = Err("the answer's head is over its bound".to_owned());
+        let (read, given) = ask("HTTP/1.1 200 OK\r\nx: ", 4 * HEAD_BYTES, STEP);
+        assert_eq!(read, long, "a head with no end");
+        assert!((HEAD_BYTES..=HEAD_BYTES + STEP).contains(&given), "{given}");
+        let filled = |length: usize| {
+            let (start, end) = ("HTTP/1.1 200 OK\r\nx: ", "\r\nContent-Length: 0\r\n\r\n");
+            let value = "a".repeat(length - start.len() - end.len());
+            format!("{start}{value}{end}")
+        };
+        assert_eq!(ask(&filled(HEAD_BYTES), 0, STEP).0, Ok(0));
+        assert_eq!(ask(&filled(HEAD_BYTES + 1), 0, STEP).0, long);
+
+        let head = stated(bound + 1);
+        let (read, given) = ask(&head, bound + 1, STEP);
+        assert_eq!(read, Err(format!("the answer states {} bytes", bound + 1)));
+        assert!(given <= head.len() + STEP, "{given}");
+        assert_eq!(ask(&stated(bound), bound, 64 * 1024).0, Ok(bound));
+
+        let head = "HTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(ask(head, bound, 64 * 1024).0, Ok(bound));
+        let (read, given) = ask(head, 2 * bound, 64 * 1024);
+        assert!(
+            read.is_err(),
+            "an answer past the bound that states no length"
+        );
+        assert!(given <= head.len() + bound + 64 * 1024, "{given}");
     }
 
     #[test]
@@ -425,6 +484,21 @@ mod tests {
     }
 
     #[test]
+    fn one_root_or_two_are_trusted() {
+        let value = |count: usize| (0..count).map(|_| identity().0).collect::<String>();
+        for count in [1, 2] {
+            assert_eq!(roots(value(count).as_bytes()).unwrap().len(), count);
+        }
+        for count in [0, 3] {
+            let fault = roots(value(count).as_bytes()).unwrap_err().to_string();
+            assert_eq!(
+                fault, "TOD_FRONT_ROOT holds no value of its form",
+                "{count}"
+            );
+        }
+    }
+
+    #[test]
     fn a_value_out_of_its_form_is_named_by_its_variable_alone() {
         let ((certificate, key), (other, _)) = (identity(), identity());
         let framed =
@@ -441,6 +515,7 @@ mod tests {
         );
         for (root, key, chain, named) in [
             ("", key, certificate, "TOD_FRONT_ROOT"),
+            (&certificate.repeat(3), key, certificate, "TOD_FRONT_ROOT"),
             (&no_certificate, key, certificate, "TOD_FRONT_ROOT"),
             (certificate, "secret", certificate, "TOD_FRONT_KEY"),
             (certificate, &no_key, certificate, "TOD_FRONT_KEY"),
