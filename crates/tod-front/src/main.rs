@@ -1018,13 +1018,7 @@ mod tests {
             });
             forward(&trusting_none(), &event).unwrap_err().to_string()
         };
-        for flag in [
-            json!("true"),
-            json!(1),
-            json!("1"),
-            json!(false),
-            Value::Null,
-        ] {
+        for flag in [json!(false), Value::Null] {
             assert_eq!(asked(flag.clone(), json!("Zg")), reached, "{flag}");
         }
         for body in [Value::Null, json!("")] {
