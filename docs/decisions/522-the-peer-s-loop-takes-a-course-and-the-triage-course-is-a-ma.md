@@ -99,7 +99,8 @@ kernel's restart bound paces such a task and raises its alert.
   takes that unit's place later." The unit's reads and writes are now `Shell`, its decisions are `Plain`, and `Course` is
   the trait. The triage course stands beside `Plain` and does not replace it.
 - The states of that file's table moved with the unit. `Finishing` is now `AwaitReply`, the state behind every `Ask` of a
-  course, and it holds no request: `Plain` keeps what it needs to repeat its step. `AwaitContext` holds no hosting, which
+  course, and it holds the request that was sent, which `Shell::settle` matches against the reply; `Plain` keeps the
+  pending events' ids and the flag `repeated` to repeat its step. `AwaitContext` holds no hosting, which
   `Shell` keeps until `Session`. The new state `Broken` stands behind a session that ended out of its form, and hands over
   `Ended` with `TurnEnd::Failed` and no bytes. A refused provider call is handed over as `Refused` and passes no `Broken`.
 - The same file says that "a session finishes only where its calls and its `Busy` repeats are at most the cap less two."
