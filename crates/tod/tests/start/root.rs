@@ -226,6 +226,42 @@ fn a_configured_start_refuses_a_root_with_a_handled_delivery_whose_second_send_i
 }
 
 #[test]
+fn child_holding_a_descriptor() {
+    let Some((_, words)) = support::role() else {
+        return;
+    };
+    configured::close_inherited();
+    let null = std::fs::File::open("/dev/null").expect("the null device");
+    configured::across_exec(std::os::fd::AsRawFd::as_raw_fd(&null), true);
+    let dir = std::env::current_dir().expect("the child's working directory");
+    let (references, client) = support::given();
+    let wait = support::done_at_first_wait();
+    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    host.on_launch = configured::child("fixed");
+    let names = configured::names();
+    let status = tod::serve::entry(words, &dir, host, references, &client, names);
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn a_descriptor_open_across_exec_is_named_ahead_of_a_root_of_intake_alone() {
+    let case = Case::new("start-inherited-alone");
+    unconfigured(&case);
+    let before = support::versioned(&opened(&case));
+    let test = "root::child_holding_a_descriptor";
+    let ran = support::spawn(test, "configured", case.root(), &LINE);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let line = String::from_utf8_lossy(&ran.stderr);
+    let named = line.starts_with("tod serve: stores: the process's descriptors: ");
+    assert!(named, "{line}");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    assert_eq!(support::versioned(&opened(&case)), before);
+    refuses_a_root_of_intake_alone(&case);
+    case.finish();
+}
+
+#[test]
 fn a_second_configured_start_changes_nothing() {
     let case = Case::new("start-second");
     wired(&case);
@@ -445,6 +481,49 @@ fn a_triage_cursor_past_the_spool_s_last_position_ends_the_start() {
         "the stored cursor {above} stands past the last position {}",
         last.get()
     );
+    refuses_at(&case, "configured", ("spool", SPOOL), &found);
+    let words = judged(&case).expect_err("the words refuse the root");
+    assert!(words.ends_with(&found), "{words}");
+    case.finish();
+}
+
+#[test]
+fn a_triage_acknowledgement_above_the_stored_cursor_ends_the_start() {
+    use tod_core::ports::intake::Intake;
+    let case = Case::new("start-acked-above");
+    wired(&case);
+    let acked = delivered(&case, &["a"]);
+    wired(&case);
+    let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the case's handle");
+    let triage = SourceId::new("triage").expect("a source");
+    spool.ack(&triage, acked).expect("the acknowledgement");
+    drop(spool);
+    let before = support::versioned(&opened(&case));
+    let acked = acked.get();
+    let found = format!("the acknowledged position {acked} stands above the stored cursor 0");
+    refuses_at(&case, "configured", ("spool", SPOOL), &found);
+    assert_eq!(support::versioned(&opened(&case)), before);
+    let words = judged(&case).expect_err("the words refuse the root");
+    assert!(words.ends_with(&found), "{words}");
+    case.finish();
+}
+
+#[test]
+fn a_triage_delivery_under_the_stored_cursor_that_has_no_event_ends_the_start() {
+    let case = Case::new("start-no-event");
+    wired(&case);
+    let last = delivered(&case, &["a"]);
+    let records = opened(&case);
+    let (mut cursor, _) = configured::registered(&records, "triage");
+    cursor.position = last;
+    let row = records.get(&Key::SourceCursor(cursor.source.clone()));
+    let version = row.expect("a read").expect("the cursor").version();
+    let planted = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+    records.commit(planted).expect("the planted cursor");
+    drop(records);
+    let last = last.get();
+    let found =
+        format!("the delivery at position {last}, under the stored cursor {last}, has no event");
     refuses_at(&case, "configured", ("spool", SPOOL), &found);
     let words = judged(&case).expect_err("the words refuse the root");
     assert!(words.ends_with(&found), "{words}");
