@@ -3,10 +3,12 @@ Area: Service
 
 This entry corrects "A start drops the logs' cached pages under a sole write lease"
 (`386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`), "A start refuses a store whose main file and
-log are not of one life" (`482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`) and "A start refuses a
+log are not of one life" (`482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`), "A start refuses a
 record store whose log and main file hold rows of two lives"
-(`493-a-start-refuses-a-record-store-whose-log-and-main-file-hold.md`). "The sentences of landed files" quotes each
-sentence that it ends or widens. The three files keep their bytes, and the rest of each stands.
+(`493-a-start-refuses-a-record-store-whose-log-and-main-file-hold.md`) and one sentence of "Every start calls the
+connections writer, outside the build of data"
+(`223-every-start-calls-the-connections-writer-outside-the-build-o.md`). "The sentences of landed files" quotes each
+sentence that it ends or widens. The four files keep their bytes, and the rest of each stands.
 
 The words are entry 482's. *The step* is `stores::drop_logs`. *A held store* is one whose main file and log the step
 has leased. *A lost pass* is a pass whose writes to the main file the volume reported as done and lost, so that the page
@@ -267,6 +269,11 @@ over copies of a store's files.
   puts back an older main file alone is told by `cover`, `tail` or `rows`, or by none. Where that file is also older in a
   page that no valid frame names, at a kept size with no left-over frame, the engine makes a store of two ages and no read
   tells it (read, not laid).
+- **The lock and the cut on other systems.** `lock_index` does not compile on 32-bit MIPS with glibc, which is none of
+  the targets that the repository's guide names for its checks, and the later ticket on the index's lock holds a row for
+  it. Off Linux the cut opens the index with no flags, where no start reaches a cut, since `sole` answers `Ok(None)` off
+  Linux and without the feature `host-os`, while a caller that hands `stores::drop_logs` functions of its own could; the
+  same ticket holds a row for this.
 - **The advice** can leave pages that are dirty or under writeback. The start can still read such a main page beside
   a log from the volume. Two cached reads of a log can agree while the volume lacks a page of it, and the step then cuts
   the index over a log that the volume does not hold. This ticket builds no check of what the cache holds. The check is a
@@ -327,7 +334,14 @@ moved are no part of this change.
 
 ## The sentences of landed files
 
-Each sentence stands whole, with what holds now. The three files keep their bytes.
+Each sentence stands whole, with what holds now. The four files keep their bytes.
+
+**Entry 223, "Every start calls the connections writer, outside the build of data", ended:**
+
+- Lines 85 to 87: "The cause as measured: at a start the service drops the cached pages of each log and keeps those of its
+  main file, so on such a disk it pairs a main file of the cache with a log of the volume." A start now drops the cached
+  pages of both files of each store whose log holds bytes, where the first read gives no word, and this change is the
+  later ticket to which lines 88 and 89 leave the start's pairing.
 
 **Entry 386, ended:**
 
