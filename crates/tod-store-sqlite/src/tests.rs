@@ -12227,6 +12227,43 @@ mod directory_sync {
                 remove(&dir);
             }
 
+            fn inspected_beside_one_other_salt(name: &str, changed: usize) {
+                let (dir, share) = made_store(name);
+                let main = dir.join(FILE_NAME);
+                let (bytes, sums) = made(false, 536, "FPF");
+                fs::write(log(&dir), bytes).expect("write the log");
+                let file = File::open(log(&dir)).expect("open the log read-only");
+                let both = || [log(&dir), main.clone()].map(|path| fs::read(path).ok());
+                let laid = both();
+                let mut salts = SALTS;
+                salts[changed] ^= 1;
+                for count in [0, 1] {
+                    let index = admitting(count, salts, sums[count as usize]);
+                    fs::write(shm(&dir), index).expect("write the index");
+                    let answer = crate::inspect(&main, &file, 536);
+                    let expected = if count == 0 {
+                        Ok(None)
+                    } else {
+                        Err(OpenError::setting(COMPARE))
+                    };
+                    assert_eq!(answer, expected, "admitted frames: {count}");
+                    assert!(both() == laid, "both files' bytes at a count of {count}");
+                }
+                assert!(laid.iter().all(Option::is_some), "both files were read");
+                drop(share);
+                remove(&dir);
+            }
+
+            #[test]
+            fn inspection_refuses_a_first_salt_that_alone_differs_from_the_index() {
+                inspected_beside_one_other_salt("pending-first-salt", 0);
+            }
+
+            #[test]
+            fn inspection_refuses_a_second_salt_that_alone_differs_from_the_index() {
+                inspected_beside_one_other_salt("pending-second-salt", 4);
+            }
+
             #[test]
             fn numbered_reports_a_short_page_number_read_at_the_log_sync_step() {
                 let dir = fresh("short-page-number");
