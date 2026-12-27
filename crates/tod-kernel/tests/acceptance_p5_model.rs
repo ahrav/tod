@@ -6638,6 +6638,77 @@ mod acceptance {
         }
 
         #[test]
+        fn a_try_whose_clock_has_an_unknown_outcome_reads_a_matching_entry_back() {
+            let mut draws =
+                stream("a_try_whose_clock_has_an_unknown_outcome_reads_a_matching_entry_back");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let unknown = PortErrorKind::OutcomeUnknown;
+            for matching in [true, false] {
+                let leg = format!("a matching entry stands {matching}");
+                let case = Case::new(policy.clone(), ROOMY);
+                let (handle, peer) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let fault = ModelError::new(ModelFault::Throttled, "a placed fault");
+                case.stand_in().fail_next(fault);
+                let (store, kernel) = (case.rig.worker_store(), peer.worker.kernel.clone());
+                let (run, scope, seen) = (case.run, case.scope, Arc::new(Mutex::new(None)));
+                let (kept, end) = (seen.clone(), run_entry_id(run, TraceLabel::Fault, 0));
+                let clock = handle.worker.store.clone();
+                let lay = move || {
+                    if matching {
+                        let request = run_entry_id(run, TraceLabel::Request, 0);
+                        let mut entry = entry_at(&store, request).expect("the request stands");
+                        let name = ModelFault::Throttled.as_str().as_bytes();
+                        entry.payload_ref = PayloadRef::Stored(ContentHash::of(name));
+                        (entry.id, entry.kind) = (end, TraceLabel::Fault.kind());
+                        entry.cost = NOTHING;
+                        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                        assert_eq!(store.commit(put), Ok(()), "the matching entry lands");
+                    }
+                    let held = spend_in(&store, scope).holds.remove(0);
+                    let settled = kernel.settle_spend(scope, held.correlation, NOTHING);
+                    assert_eq!(settled, Ok(()), "the call's hold is settled at its charge");
+                    let rows = [Key::TraceEntry(end), Key::Spend(scope)];
+                    *kept.lock().unwrap() = Some(rows.map(|key| store.get(&key).unwrap()));
+                    clock.inner().fail_next_clock(unknown);
+                };
+                let planned = handle.worker.store.clone();
+                case.inside_the_send(move || planned.inner().after_get(Key::Spend(scope), lay));
+                let tried = handle.worker.hooked().commit_attempts().len();
+                let want = if matching {
+                    Ok(ModelOutcome::Faulted {
+                        recovery: ModelRecovery::BackOff,
+                        charge: Cost::from_billionths(356_000),
+                    })
+                } else {
+                    Err(kind_alone(unknown))
+                };
+                assert_eq!(
+                    handle.provide(&case, &lease, case.run, &body),
+                    want,
+                    "{leg}: the fault with the hold's amount, or the clock's error"
+                );
+                let faults = handle.worker.hooked().ran().clock_faults;
+                assert_eq!(faults, 1, "{leg}: the try's read of the clock failed");
+                assert_eq!(
+                    handle.worker.hooked().commit_attempts()[tried..],
+                    [Ok(()), Ok(())],
+                    "{leg}: the hold and the request, and no commit behind the failed clock"
+                );
+                let stands = case.entry(TraceLabel::Fault, 0).is_some();
+                assert_eq!(stands, matching, "{leg}: the end entry");
+                let rows = [Key::TraceEntry(end), Key::Spend(scope)];
+                let rows = rows.map(|key| case.rig.observer().get(&key).unwrap());
+                let seen = seen.lock().unwrap().take();
+                assert_eq!(seen, Some(rows), "{leg}: both rows as they stood");
+                case.spent(&[], 0);
+                case.forwarded_alone(1);
+            }
+        }
+
+        #[test]
         fn a_provider_body_of_two_equal_parts_lists_the_part_twice() {
             let mut draws = stream("a_provider_body_of_two_equal_parts_lists_the_part_twice");
             let policy = policy_at_64(&mut draws);

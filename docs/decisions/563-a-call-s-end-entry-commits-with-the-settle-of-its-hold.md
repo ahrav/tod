@@ -34,8 +34,11 @@ the outcome's cost and "the amount" for the hold's:
 | has an unknown outcome, and another entry stands at the id, or the call's own beside the turn's hold or an unread row | the settle alone, at the charge | the unknown error; as before at a first try |
 | fails in another way at a first try: an unknown outcome with no entry read at the id, or a definite refusal | the settle alone, at the charge | the try's error, as before |
 | fails in that way at a later try | the entry commits alone, and no settle follows | the outcome with the amount |
-| has no commit, since the first try's read of the store's clock failed | the settle alone, at the charge | the clock's error with the port's own kind, as before |
+| has no commit, since the first try's read of the store's clock failed: as `Unavailable` or `Refused`, or as `OutcomeUnknown` where the read-back finds no matching entry | the settle alone, at the charge | the clock's error with the port's own kind, as before |
 | has no commit, since a later try's read of the store's clock failed | the entry commits alone behind a second read of the clock, and no settle follows | the outcome with the amount |
+
+A read-back does not ask which call raised the unknown outcome: rows six and seven hold where the store's clock raised it too,
+at a first try and at a later one, and `a_try_whose_clock_has_an_unknown_outcome_reads_a_matching_entry_back` holds row six.
 
 "As before" is the answer that two commits gave. "The settle alone" is one attempt at the charge by `settle_applied`, under the
 rule on the first hold, so it charges no peer's hold.
