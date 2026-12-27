@@ -21,6 +21,12 @@ is the caller's authentication of the link's listener, with the four open points
   which changes no part of the form the panel read. A reader that built no line of that merge read its joined lines at
   `bf73eeae` and planted nine wrong builds, each of which turned a case red; it found that no turn runs ahead of the
   compare of the names and that the port word and the limit word both reach the link's one bind.
+  Behind this record the branch took the default branch again (`fb6339e4`) and issue 522's branch (`8c135d86`), the second by hand at four places of the peer's
+  module, with no production statement that neither parent held. One conduct differs from this record's head: the loop's own close ends a session refused at its
+  names and waits for the child, as before, and the course then hears one failed turn with no document. The plain and the triage course both exit on it, so the
+  run ends as before: no result, `Cause::Unit`, the line of the word `unit`, no step. A later course finds such a session among its failed turns, where the event
+  does not tell it from a cut link; the cause stands in the run's ending alone. The decision panel read the joined head on 27 December 2026 and admitted it, two of
+  two seats. A reader that built none of the join planted ten wrong builds there; two passed every standing case, and `0682d5fe` adds the case that turns both red.
 
 **The question.** #509 left it open as OQ-C5: "whether the namespace is the caller's authentication in the policy's
 sense is a decision of its own, recorded before any code path starts a session outside a test". The project's security
