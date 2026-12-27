@@ -20,16 +20,16 @@ use tod_core::records::{
     CorrelationId, EventId, EventStatus, Position, SourceId, TaskState, Timestamp, WaitState,
 };
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{LEASE_TERM_MS, Step, StepEnd, ToolRequest};
+use tod_core::verbs::{LEASE_TERM_MS, SANDBOX_TERM_MS, Step, StepEnd, ToolRequest};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{PassKind, RequestKind};
 
-use crate::configured::{self, Client, Door, Phase};
+use crate::configured::{self, Client, Phase};
 use crate::peer::{self, GRACE, Part, run_id, task};
 use crate::support::{self, Case, START, StoreClock};
 
 const PART: &str = "replay::part";
-const EMPTY: &[u8] = br#"{"v":1,"feed":"dst","id":"empty","body":null}"#;
+pub const EMPTY: &[u8] = br#"{"v":1,"feed":"dst","id":"empty","body":null}"#;
 const RESULT: &str = "not started: no command";
 const KILLED: i32 = 3;
 
@@ -78,6 +78,11 @@ fn job(sandbox: &Path) -> Vec<String> {
     names.into_iter().map(|(name, _)| name).collect()
 }
 
+fn instance(sandbox: &Path) -> Vec<String> {
+    let names = support::listing(&sandbox.join("instances/1"));
+    names.into_iter().map(|(name, _)| name).collect()
+}
+
 fn calls_the_tool(stepped: &Stepped) -> bool {
     let Stepped::Passed(pass) = stepped else {
         return false;
@@ -97,14 +102,10 @@ fn watched(sandbox: PathBuf, away: bool, then: impl Fn(&Path) + Send + Sync + 's
                 }
                 *passes = Some(0);
             }
-            (Stop::Stepped(_), Some(count)) => {
-                if away && *count == 0 {
-                    fs::rename(&aside, &sandbox).expect("the directory is back");
-                }
-                *count += 1;
-            }
+            (Stop::Stepped(_), Some(count)) => *count += 1,
             (Stop::Appended, Some(count)) => {
-                assert_eq!(*count, usize::from(away), "passes ahead of the result");
+                assert_eq!(*count > 0, away, "{count} passes ahead of the result");
+                assert_eq!(instance(&sandbox), ["record"], "by the store's time");
                 assert_eq!(job(&sandbox), ["job", "result"]);
                 then(&sandbox);
             }
@@ -113,17 +114,19 @@ fn watched(sandbox: PathBuf, away: bool, then: impl Fn(&Path) + Send + Sync + 's
     })
 }
 
-fn posted() -> Phase<'static> {
-    Box::new(|door: &Door| {
-        let answer = door.post("/v1/intake", EMPTY);
-        assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
-    })
+fn posts() -> Phase<'static> {
+    Box::new(|door| door.accept(EMPTY))
 }
 
-fn served(root: &Path, clock: &StoreClock, launch: OnLaunch, posts: usize, stops: Stops) -> i32 {
+fn served(
+    root: &Path,
+    clock: &StoreClock,
+    launch: OnLaunch,
+    phases: Vec<Phase<'static>>,
+    stops: Stops,
+) -> i32 {
     let keys = support::keys();
     let client = Client::new(&keys);
-    let phases = (0..posts).map(|_| posted()).collect();
     let mut host = support::host(clock, configured::wait(&keys, phases), stops);
     host.on_launch = launch;
     let status = configured::entry(root, host, &client.program(), configured::names());
@@ -170,7 +173,18 @@ fn a_tool_call_s_result_settles_its_wait_at_the_next_pass_that_reaches_the_direc
     for away in [false, true] {
         let (case, clock) = (Case::new("start-replay"), StoreClock::at(START));
         let stops = watched(sandbox(&case.layout()), away, |_| {});
-        assert_eq!(served(case.root(), &clock, on_launch(), 1, stops), 0);
+        let (dir, stepped) = (sandbox(&case.layout()), clock.clone());
+        let then: Phase<'static> = Box::new(move |_| match away {
+            true => fs::rename(dir.with_file_name("aside"), &dir).expect("the directory is back"),
+            false => stepped.advance(SANDBOX_TERM_MS),
+        });
+        let phases = vec![posts(), then];
+        assert_eq!(served(case.root(), &clock, on_launch(), phases, stops), 0);
+        let ended = instance(&sandbox(&case.layout())).contains(&"ended".to_owned());
+        assert_eq!(
+            ended, !away,
+            "the instance's limit is one hour of store time"
+        );
         assert_eq!(appended(&case.layout()), 2, "the delivery and the result");
         assert_settled_once(&case, &clock);
         case.finish();
@@ -190,7 +204,13 @@ fn stopped(end: &str) -> ! {
         },
     };
     let stops = watched(sandbox(&layout), false, then);
-    let status = served(&root, &StoreClock::at(START), on_launch(), 1, stops);
+    let status = served(
+        &root,
+        &StoreClock::at(START),
+        on_launch(),
+        vec![posts()],
+        stops,
+    );
     std::process::exit(status)
 }
 
@@ -218,7 +238,7 @@ fn a_result_appended_and_not_marked_is_appended_once_more_by_the_next_start_alon
             case.root(),
             &later,
             configured::child("fixed"),
-            0,
+            vec![Box::new(|_| {})],
             support::no_stops(),
         );
         assert_eq!(next, 0, "{end}");
@@ -238,10 +258,13 @@ fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next
     assert_eq!(made.permissions().mode() & 0o777, 0o700);
     let made = wired.agent.as_ref().expect("the site's values");
     let jobs = made.jobs.as_ref().expect("the adapter");
-    let (now, job): (_, CorrelationId) = (Timestamp::from_millis(START), run_id(1));
+    let (now, own): (_, [CorrelationId; 2]) = (Timestamp::from_millis(START), [1, 2].map(run_id));
     let instance = jobs.provision(task(), Timestamp::from_millis(START + 1));
-    let submitted = jobs.submit(instance.expect("an instance"), job, &[COMMAND_V1]);
-    submitted.expect("the job is recorded");
+    let instance = instance.expect("an instance");
+    for job in own {
+        let submitted = jobs.submit(instance, job, &[COMMAND_V1]);
+        submitted.expect("the job is recorded");
+    }
     let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
     let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
     let policy = Some(made.policy.clone());
@@ -273,12 +296,12 @@ fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next
     passed(0, "refused".into());
     let lifted = file.execute("DELETE FROM source WHERE name = ?1", [b"triage"]);
     assert_eq!(lifted, Ok(1), "the ceiling is lifted");
-    passed(1, Value::Null);
-    passed(1, Value::Null);
+    passed(2, Value::Null);
+    passed(2, Value::Null);
     let read = wired.opened.spool.read(&triage(), Position::START, 8);
     let read = read.expect("the deliveries");
     let ids = read.arrivals().iter().map(|one| one.correlation_id());
-    assert_eq!(ids.collect::<Vec<_>>(), [Some(job)]);
+    assert_eq!(ids.collect::<Vec<_>>(), own.map(Some));
     drop((board, stepper, file, wired));
     case.finish();
 }

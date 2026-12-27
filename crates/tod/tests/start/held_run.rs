@@ -12,11 +12,11 @@ use tod_runner_child::ChildRunner;
 
 use crate::configured::{self, Client, Door};
 use crate::peer::{self, GRACE, HANG_GUARD, Part, Peer, guarded, run_id, task};
+use crate::replay::EMPTY;
 use crate::support::{self, Case, Log, START, StoreClock};
 
 const PART: &str = "held_run::part";
 const TURNS: usize = 3;
-const EMPTY: &[u8] = br#"{"v":1,"feed":"dst","id":"empty","body":null}"#;
 
 #[test]
 fn part() {
@@ -30,8 +30,8 @@ fn part() {
                 peer.reply();
                 // SAFETY: `close` takes one integer, and this process reads its input no more.
                 assert_eq!(unsafe { libc::close(0) }, 0);
-                pass(&gate);
-                pass(&gate);
+                pass(&gate.with_extension("closed"));
+                peer.stall();
             }))
         }
         None => Part::script(Turns(role.into(), TURNS)),
@@ -54,8 +54,8 @@ impl ScriptedPeer for Turns {
     }
 }
 
-fn gate(case: &Case) -> PathBuf {
-    let gate = case.root().join("gate");
+fn gate(case: &Case, name: &str) -> PathBuf {
+    let gate = case.root().join(name);
     let made = Command::new("mkfifo").arg(&gate).status();
     assert!(made.expect("the program mkfifo").success());
     gate
@@ -80,7 +80,7 @@ fn the_loop_waits_while_a_held_run_has_nothing_ready_and_each_turn_ends_its_wait
     let (case, clock) = (Case::new("start-held"), StoreClock::at(START));
     let (keys, log) = (support::keys(), Log::default());
     let (client, door) = (Client::new(&keys), Door::new(&keys));
-    let (gate, words) = (gate(&case), Arc::new(AtomicUsize::new(0)));
+    let (gate, words) = (gate(&case, "gate"), Arc::new(AtomicUsize::new(0)));
     let (wake, woken) = mpsc::channel();
     let (seen, opened, mut waits) = (log.clone(), gate.clone(), 0);
     let wait = Box::new(move |_| {
@@ -88,10 +88,7 @@ fn the_loop_waits_while_a_held_run_has_nothing_ready_and_each_turn_ends_its_wait
         let relayed = count(&seen, |did| matches!(did, PassKind::Relayed(_)));
         assert_eq!(relayed, TURNS.min(waits.max(1) - 1), "wait {waits}");
         match waits {
-            0 => {
-                let answer = door.post("/v1/intake", EMPTY);
-                assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
-            }
+            0 => door.accept(EMPTY),
             turn if turn <= TURNS + 1 => open(&opened),
             _ => return Woke::Done,
         }
@@ -122,7 +119,7 @@ fn the_loop_waits_while_a_held_run_has_nothing_ready_and_each_turn_ends_its_wait
 #[test]
 fn the_runner_gives_a_word_once_a_reply_frees_the_next_request_and_once_a_reply_is_lost() {
     let case = Case::new("start-ahead");
-    let gate = gate(&case);
+    let [gate, closed] = ["gate", "gate.closed"].map(|name| gate(&case, name));
     let role = format!("ahead {}", gate.display());
     let runner = ChildRunner::new(peer::launch(PART, &role, 0, GRACE));
     let (ready, word) = mpsc::channel();
@@ -146,7 +143,7 @@ fn the_runner_gives_a_word_once_a_reply_frees_the_next_request_and_once_a_reply_
     assert_eq!(answered, Ok(()));
     open(&gate);
     asked(2);
-    open(&gate);
+    open(&closed);
     let unread = runner.answer(run_id(1), task(), 2, RunReply::Stepped);
     assert_eq!(unread, Ok(()), "the peer closed its input");
     assert_eq!(polled(), Ok(RunPoll::Ended(RunEnd::Exited)));

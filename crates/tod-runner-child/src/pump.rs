@@ -77,6 +77,10 @@ impl State {
             self.asked
         }
     }
+
+    fn ready(&self) -> bool {
+        self.written == self.asked && self.parked.is_some()
+    }
 }
 
 fn refused(detail: &str) -> PortError {
@@ -147,11 +151,17 @@ impl Run {
     }
 
     pub(crate) fn on_ready(&self, ready: Ready) {
+        let state = self.lock();
         let _ = self.ready.set(ready);
+        if state.end.is_some() || state.ready() {
+            self.call_ready(state);
+        }
     }
 
-    fn signal(&self) {
-        if let Some(ready) = self.ready.get() {
+    fn call_ready(&self, state: MutexGuard<'_, State>) {
+        let ready = self.ready.get();
+        drop(state);
+        if let Some(ready) = ready {
             ready();
         }
     }
@@ -202,7 +212,7 @@ impl Run {
                 request: request.clone(),
             });
         }
-        if state.written == state.asked
+        if state.ready()
             && let Some(request) = state.parked.take()
         {
             state.asked += 1;
@@ -402,15 +412,17 @@ impl Run {
 
     /// The reaper thread collected the run's child.
     pub(crate) fn collected(&self) {
-        self.lock().reaped = true;
+        let mut state = self.lock();
+        state.reaped = true;
         self.changed.notify_all();
-        self.signal();
+        self.call_ready(state);
     }
 
     /// `status` returned `Status::Stopped` for the child.
     pub(crate) fn stuck(&self) {
-        self.lock().unended = Some(stuck());
-        self.signal();
+        let mut state = self.lock();
+        state.unended = Some(stuck());
+        self.call_ready(state);
     }
 
     fn read(&self, mut output: ChildStdout) {
@@ -423,9 +435,8 @@ impl Run {
             let cause = match read {
                 Ok(Some(request)) => {
                     state.parked = Some(request);
-                    if state.written == state.asked {
-                        drop(state);
-                        self.signal();
+                    if state.ready() {
+                        self.call_ready(state);
                         state = self.lock();
                     }
                     while state.parked.is_some() && state.end.is_none() {
@@ -440,8 +451,7 @@ impl Run {
                 Err(_) => RunEnd::Broken,
             };
             self.record(&mut state, cause);
-            drop(state);
-            self.signal();
+            self.call_ready(state);
             return;
         }
     }
@@ -463,8 +473,7 @@ impl Run {
             let mut state = self.lock();
             if written.is_err() {
                 self.record(&mut state, RunEnd::Exited);
-                drop(state);
-                self.signal();
+                self.call_ready(state);
                 return;
             }
             state.written += 1;
@@ -472,10 +481,8 @@ impl Run {
                 return;
             }
             state.input = Some(input);
-            let ready = state.parked.is_some();
-            drop(state);
-            if ready {
-                self.signal();
+            if state.ready() {
+                self.call_ready(state);
             }
         }
     }

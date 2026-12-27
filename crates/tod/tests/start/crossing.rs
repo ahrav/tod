@@ -44,8 +44,7 @@ fn a_posted_bundle_crosses_every_process_to_one_report_line_with_its_time_and_it
     let phases: Vec<Phase<'static>> = vec![
         Box::new(|door: &Door| {
             for body in [HELD, BUNDLE] {
-                let answer = door.post("/v1/intake", body.as_bytes());
-                assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
+                door.accept(body.as_bytes());
             }
         }),
         Box::new(move |door: &Door| {

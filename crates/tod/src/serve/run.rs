@@ -398,6 +398,7 @@ pub fn run(
         if stop_asked() {
             return 0;
         }
+        #[cfg(feature = "agent")]
         if let Some(jobs) = &stepper.jobs
             && let Ok(now) = store.now()
             && let Err(error) = hand_over(jobs, now, &faults.producer, &board.shown, stops)
@@ -453,17 +454,6 @@ pub fn hand_over(
         }
     }
     Ok(())
-}
-
-#[cfg(not(feature = "agent"))]
-fn hand_over(
-    jobs: &UnitDirectory,
-    _: Timestamp,
-    _: &IntakeSpool,
-    _: &Shown,
-    _: &Stops,
-) -> Result<(), PortError> {
-    match *jobs {}
 }
 
 fn position(stepper: &Stepper) -> Option<Position> {

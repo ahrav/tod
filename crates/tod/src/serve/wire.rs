@@ -184,19 +184,14 @@ pub fn wire(
             });
             let made = made.transpose()?;
             capped(&layout, &opened)?;
-            if made.is_some() {
-                layout.make_agent().map_err(|(dir, error)| {
-                    let (entry, found) = setup::unmade(&dir, &error);
-                    Refusal::new(Reason::Stores, entry, found)
-                })?;
-            }
             #[cfg(feature = "agent")]
-            let made = made
-                .map(|made| {
-                    let jobs = Some(Arc::new(jobs(&layout)?));
-                    Ok(Made { jobs, ..made })
-                })
-                .transpose()?;
+            let made = match made {
+                Some(made) => Some(Made {
+                    jobs: Some(Arc::new(agent_dirs(&layout)?)),
+                    ..made
+                }),
+                None => None,
+            };
             Ok((opened, entropy, listener, producer, made))
         },
     );
@@ -223,12 +218,15 @@ pub fn wire(
 }
 
 #[cfg(all(feature = "listener-https", feature = "agent"))]
-fn jobs(layout: &Layout) -> Result<UnitDirectory, Refusal> {
-    let dir = layout.data().join(SANDBOX);
-    stores::make_owned_dir(&dir, layout.user()).map_err(|error| {
+fn agent_dirs(layout: &Layout) -> Result<UnitDirectory, Refusal> {
+    let unmade = |(dir, error): (std::path::PathBuf, std::io::Error)| {
         let (entry, found) = setup::unmade(&dir, &error);
         Refusal::new(Reason::Stores, entry, found)
-    })?;
+    };
+    layout.make_agent().map_err(unmade)?;
+    let dir = layout.data().join(SANDBOX);
+    let made = stores::make_owned_dir(&dir, layout.user());
+    made.map_err(|error| unmade((dir.clone(), error)))?;
     UnitDirectory::open(&dir).map_err(refused(Reason::Stores, dir.display()))
 }
 

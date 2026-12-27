@@ -171,8 +171,10 @@ impl Runner for ChildRunner {
         };
         let launch = (starts.launch)(task)?;
         let run = Run::start(&launch, reaper)?;
-        run.on_ready(Arc::clone(&starts.ready));
-        lock(&self.runs).insert(correlation, (task, run));
+        let ready = Arc::clone(&starts.ready);
+        lock(&self.runs).insert(correlation, (task, Arc::clone(&run)));
+        drop(starts);
+        run.on_ready(ready);
         Ok(Submitted::New)
     }
 
@@ -464,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reaper_s_collection_calls_the_function_of_on_ready() {
+    fn each_act_of_the_reaper_calls_the_function_of_on_ready() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
         let (ready, word) = mpsc::channel();
         runner.on_ready(move || {
@@ -476,15 +478,22 @@ mod tests {
         });
         assert_eq!(submitted, Ok(Submitted::New));
         let run = runner.run(id, task()).expect("the accepted run");
+        let ending = Arc::clone(&run);
         let ended = roles::guarded("the attempt", move || {
-            run.close(RunEnd::Stopped);
-            run.finish(Duration::ZERO, Duration::ZERO)
+            ending.close(RunEnd::Stopped);
+            ending.finish(Duration::ZERO, Duration::ZERO)
         });
         ended.expect_err("the attempt hands the killed child over");
         let collected = word.recv_timeout(roles::HANG_GUARD);
-        collected.expect("the reaper's word");
+        collected.expect("the reaper's word at the collection");
         let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
         assert_eq!(polled, Ok(RunPoll::Ended(RunEnd::Stopped)));
+        run.stuck();
+        assert_eq!(
+            word.try_recv(),
+            Ok(()),
+            "the word of a child that reads stopped"
+        );
     }
 
     #[test]
