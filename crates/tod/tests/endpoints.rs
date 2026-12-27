@@ -2601,12 +2601,12 @@ use support::orphan;
 
 mod figures_of_a_pass {
     use super::*;
-    use tod::serve::health::{Figures, Status};
+    use tod::serve::health::Figures;
+    use tod::serve::health::Status;
     use tod::serve::run::{Faults, GateCounts};
     use tod::serve::setup;
-    use tod_core::records::{
-        Alert, Budget, Cost, IntakeFailure, Scope, ScopeId, SourceCursor, WorkerId,
-    };
+    use tod_core::records::{Alert, IntakeFailure, SourceCursor, WorkerId};
+    use tod_core::records::{Budget, Cost, Scope, ScopeId};
 
     const BOUND: u64 = 20_000;
 
@@ -2669,9 +2669,50 @@ mod figures_of_a_pass {
     }
 
     fn settled_with(case: &Case, clock: &StoreClock, keys: &support::Keys) -> Wired {
-        let mut wired = support::wired_with(case.root(), clock, keys);
-        let written = wired.health.write(Status::Healthy);
-        written.expect("the settled write");
+        let layout = case.layout();
+        layout.make().expect("the service directory");
+        let lock = tod::stores::lock(layout.tod()).expect("the service lock");
+        let host = Arc::new(tod_host_os::OsClock::system());
+        let entropy = Arc::new(tod_host_os::OsEntropy::system().expect("the random device"));
+        let stops = support::no_stops();
+        let opened = setup::set_up_named(
+            &layout,
+            &clock.host(),
+            &Default::default(),
+            (&*host, &*entropy),
+            &stops,
+            support::fns(),
+        )
+        .expect("the service stores");
+        let producer = IntakeSpool::open_sole(&layout.data().join(SPOOL)).expect("the producer");
+        let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+        let mut health = HealthFile::new(&layout, args.region().clone(), host.clone(), stops);
+        health.write(Status::Starting).expect("the starting write");
+        health.write(Status::Healthy).expect("the settled write");
+        let gate = tod_listener_https::Gate::anchored(&keys.front_pem).expect("the front's anchor");
+        let listener = tod_listener_https::Listener::new(&keys.key_pem, &keys.chain_pem, gate)
+            .expect("the listener credentials")
+            .bind(args.bind().into(), args.port())
+            .expect("the loopback listener");
+        let reader = tod_reference_reader::Reader::new(
+            case.root().join("absent-client"),
+            args.region().as_str().to_owned(),
+            layout.client().to_owned(),
+            tod::serve::READ_DEADLINE,
+            support::guarded_read(),
+        );
+        let wired = Wired {
+            layout,
+            health,
+            producer: Arc::new(producer),
+            opened,
+            fixed: wire::Fixed::default(),
+            clock: host,
+            entropy,
+            reader,
+            listener,
+            lock,
+        };
         recursored(&wired, |cursor| cursor.pending_after_ms = BOUND);
         wired
     }
@@ -2947,6 +2988,7 @@ mod figures_of_a_pass {
         }
         let read = || {
             let read = stepper.figures(&wired.opened.spool, GateCounts::default());
+            still_healthy(&published(&wired, &read));
             (read.state, read.old_work)
         };
         assert_eq!(read(), ("quiet", Some(false)));
@@ -3095,6 +3137,14 @@ mod figures_of_a_pass {
         assert_eq!(read(), failed(age, None, None), "the cursor's scope");
         calls.fail_get(Key::SourceCursor(support::source()));
         assert_eq!(read(), failed(None, None, None), "the cursor");
+        rescoped(&wired, |scope| scope.parent = Some(ScopeId::STORE));
+        let document = published(&wired, &figures(&wired));
+        let source = still_healthy(&document);
+        assert_eq!(source["state"], "unreadable");
+        assert_eq!(source["oldest_pending_age_ms"], BOUND + 1);
+        assert!(null(source, "pending_after_ms"), "the scope has a parent");
+        assert!(null(source, "old_work"), "the scope has a parent");
+        rescoped(&wired, |scope| scope.parent = None);
         let connection = orphan(&wired.layout);
         let document = published(&wired, &figures(&wired));
         let source = still_healthy(&document);

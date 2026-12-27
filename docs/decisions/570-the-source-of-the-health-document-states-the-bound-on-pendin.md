@@ -35,9 +35,9 @@ rule, beside `paused` and the state `paused`.
 
 The verdict counts the store's time and is as old as the document that holds it:
 
-- While the store stands ahead of the host each age holds still, and the verdict with it. An event that was past the
-  bound ahead of that span still reads `true`, and one taken in over the span reads `false` however long it waits by the
-  host's clock.
+- While the store's clock stands still ahead of the host, each event's age stays the same. The verdict can still
+  change between passes: handling the last old event clears `old_work`, and changing the cursor's bound can change
+  the verdict for the same pending event.
 - The handler answers the last posted document, so the last verdict stands for as long as a pass does not end, and a
   pass's own time has no bound.
 
