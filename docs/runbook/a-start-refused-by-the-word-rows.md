@@ -244,8 +244,9 @@ and run the same command again. Any other end goes to whoever owns the deploymen
 This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
-since no read of a copy tells one that stopped ahead of its logs. `a-copy-of-the-data-directory.md` says how to take
-one. A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
+since no read of a copy tells one that stopped ahead of its logs. `a-copy-of-the-data-directory.md` says how to take the
+deployment's own copy.
+A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
 
