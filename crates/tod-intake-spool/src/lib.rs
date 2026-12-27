@@ -1583,7 +1583,8 @@ fn rewrite(
         return Err(OpenError::Failed { step: EMPTY, code });
     }
     let frame = 24 + page.unsigned_abs();
-    let sql = "SELECT rootpage, position, (SELECT coalesce(sum(last - position), 0) FROM main.source)
+    let sql = "SELECT rootpage, base.position,
+               (SELECT coalesce(sum(last - base.position), 0) FROM main.source)
                FROM main.sqlite_schema, main.base WHERE type = 'table' AND name = 'source' AND id = 1";
     let source = connection.query_row(sql, [], |row| {
         Ok(Source {
@@ -1594,8 +1595,9 @@ fn rewrite(
         })
     });
     let written = match source {
+        Ok(source) => compare(share, path, log, source, sync),
         Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
-        source => compare(share, path, log, source.unwrap_or(frame.into()), sync),
+        Err(_) => compare(share, path, log, frame, sync),
     };
     let ended = connection.execute_batch("ROLLBACK");
     written?;
@@ -1657,15 +1659,17 @@ fn compare(
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    let salted = header[16..24] == index[32..40];
-    if !whole_header(&header) || (frames > 0 && !salted) {
+    if !whole_header(&header) {
         return Err(MISMATCH);
+    }
+    if header[16..24] != index[32..40] {
+        return if frames == 0 { Ok(()) } else { Err(MISMATCH) };
     }
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
-    let admitted = (word(24), word(28));
-    let from = if frames == 0 { sum } else { admitted };
-    if salted && walk(log, end..length, &header, from, &source).map_err(&io)? {
+    let last = (word(24), word(28));
+    let from = if frames == 0 { sum } else { last };
+    if walk(log, end..length, &header, from, &source).map_err(&io)? {
         return Err(OpenError::CommitsBehindFailingFrame);
     }
     if frames == 0 {
@@ -1685,7 +1689,7 @@ fn compare(
         log.write_all_at(bytes, at).map_err(&io)?;
         at += bytes.len() as u64;
     }
-    if sum != admitted {
+    if sum != last {
         return Err(MISMATCH);
     }
     sync(log).map_err(&io)
@@ -1698,19 +1702,22 @@ fn walk(
     sum: (u32, u32),
     source: &Source,
 ) -> std::io::Result<bool> {
+    #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::unnoted::FileExt;
     let (big, frame) = (header[3] & 1 == 1, source.frame);
     let most = ((1 << 20) / frame).max(1) * frame;
-    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
     let end = behind.end - (behind.end - behind.start) % frame;
-    let (mut sums, mut more, mut answered, mut ended) = (vec![sum], 0, false, None);
-    let blank = vec![0; size(most.min(end - behind.start))];
+    let (mut sums, mut more, mut answered, mut own_ended) = (vec![sum], 0, false, None);
+    let blank = vec![0; size(end - behind.start)];
     let mut piece = blank.clone();
     for at in (behind.start..end).step_by(size(most)) {
         piece.truncate(size(end - at));
         log.read_exact_at(&mut piece, at)?;
         if piece == blank[..piece.len()] {
-            (sums, ended) = (vec![(0, 0)], Some(false));
+            (sums, own_ended) = (vec![(0, 0)], Some(false));
             continue;
         }
         for one in piece.chunks_exact(size(frame)) {
@@ -1719,19 +1726,20 @@ fn walk(
             let over: Vec<_> = sums.iter().map(|sum| continued(big, *sum, one)).collect();
             if page > 0 && one[8..16] == header[16..24] && over.contains(&stored) {
                 sums = vec![stored];
-                if page == source.root {
-                    let told = told(&one[24..], source.base).unwrap_or(source.admitted);
+                if page == source.root
+                    && let Some(told) = told(&one[24..], source.base)
+                {
                     more = more.max(told.saturating_sub(source.admitted));
                 }
             } else {
                 sums = std::iter::once(stored).chain(over).take(3).collect();
-                ended = Some(false);
+                own_ended = Some(false);
             }
-            if mark && let Some(later) = ended {
+            if mark && let Some(later) = own_ended {
                 if later && (answered || more > 1) {
                     return Ok(true);
                 }
-                (answered, ended) = (answered || more > 0, Some(true));
+                (answered, own_ended) = (answered || more > 0, Some(true));
             }
         }
     }
@@ -1742,7 +1750,8 @@ fn walk(
 /// returns `None`.
 fn told(page: &[u8], base: i64) -> Option<i64> {
     let short = |at| Some(u16::from_be_bytes(*page.get(at..)?.first_chunk()?).into());
-    let rows: usize = short(3).filter(|_| page[0] == 10)?;
+    page.first().filter(|kind| **kind == 10)?;
+    let rows: usize = short(3)?;
     let most = (page.len() - 12) * 64 / 255 - 23;
     let mut told = 0_i64;
     for row in 0..rows {
@@ -1751,10 +1760,10 @@ fn told(page: &[u8], base: i64) -> Option<i64> {
         let record = cell.get(..payload)?;
         let mut header = record;
         let mut next = || varint(&mut header);
-        let (length, name, last) = (next()?, next()?, next()?);
-        let width = *[1, 2, 3, 4, 6, 8].get(last.checked_sub(1)?)?;
-        let body = record.get(length + name.checked_sub(12)? / 2..)?;
-        let last = body.get(..width)?;
+        let (length, name_type, last_type) = (next()?, next()?, next()?);
+        let width = *[1, 2, 3, 4, 6, 8].get(last_type.checked_sub(1)?)?;
+        let name = name_type.checked_sub(12)? / 2;
+        let last = record.get(length + name..)?.get(..width)?;
         let sign = i64::from(last[0].cast_signed() >> 7);
         let value = |high, byte: &u8| high << 8 | i64::from(*byte);
         told = told.checked_add(last.iter().fold(sign, value).checked_sub(base)?)?;
@@ -1763,15 +1772,9 @@ fn told(page: &[u8], base: i64) -> Option<i64> {
 }
 
 fn varint(bytes: &mut &[u8]) -> Option<usize> {
-    let mut value = 0;
-    for _ in 0..3 {
-        let byte = *bytes.split_off_first()?;
-        value = value << 7 | usize::from(byte & 0x7f);
-        if byte < 0x80 {
-            return Some(value);
-        }
-    }
-    None
+    let end = bytes.iter().take(3).position(|byte| *byte < 0x80)?;
+    let value = |high, byte: &u8| high << 7 | usize::from(byte & 0x7f);
+    Some(bytes.split_off(..=end)?.iter().fold(0, value))
 }
 
 fn continued(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {

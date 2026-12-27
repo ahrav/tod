@@ -11088,7 +11088,7 @@ mod the_status_judges_a_root_as_a_start_does {
         }
         let image = [&main, &log].map(|file| fs::read(file).expect("a file of the image"));
         drop(handle);
-        assert!(ends[4] > ends[3], "the fifth delivery's frames: {ends:?}");
+        assert!(ends[4] >= ends[3] + 2 * FRAME, "the fifth: {ends:?}");
         let byte = usize::try_from(ends[3] + FRAME + 124).expect("a place");
         let mut changed = image[1].clone();
         changed[byte] ^= 1;

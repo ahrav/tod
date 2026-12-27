@@ -14,9 +14,9 @@ The code is `rewrite`, `compare`, `walk` and `told` of `crates/tod-intake-spool/
 
 The count is the admitted frame count of the engine's index header. A mark is a frame's bytes 4 to 7 above 0; the engine
 writes it in a commit's last frame alone. The positions' page is the root page of the table `source` where it is a leaf.
-A frame's told count is the sum, over the rows of a frame of that page, of `last` less the spool's base: the appends that
-the spool had answered when it wrote the frame's commit. The admitted count of appends is the same sum read through the
-step's connection.
+A frame's told count is the sum, over the rows of a frame of that page, of `last` less the spool's base: the appends up
+to that frame's commit, its own among them. The admitted count of appends is the same sum read through the step's
+connection.
 
 1. **The walk.** Under the step's `BEGIN IMMEDIATE`, behind the landed checks of the index header, the log's length and
    the log's header, and ahead of the step's first write of the log, the step reads the log's whole frames from the count
@@ -35,8 +35,9 @@ step's connection.
    base and the admitted count of appends. At each chained frame of that root page from the count on, the walk takes the
    frame's told count and keeps *told more*: the greatest told count less the admitted one, never under 0.
 6. **What tells nothing:** a failing frame; a failed read of the three values; a page whose first byte is not 10; a page
-   in which a second column's serial type is not 1 to 6, a cell's stated payload passes what the page holds of it, or a
-   pointer, a header or a field ends past the page. No such page fails the step.
+   in which a first column's serial type is under 12, a second column's is not 1 to 6, a cell's stated payload passes
+   what the page holds of it, a length takes more than 3 bytes, or a pointer, a header or a field ends past the page; and
+   a page whose sum passes 64 bits. No such page fails the step.
 7. **The refusal's condition.** The walk keeps one flag, *answered*: a commit that has ended told an append beyond the
    admitted ones. The flag is set, where told more is above 0, at a failing frame that holds a mark and at the chained
    mark of a failing frame's own commit. At a later commit's chained mark the open is refused where the flag is set or
@@ -67,7 +68,8 @@ reason `spool`. `tod pause`, `tod resume` and `tod cancel` open no spool and end
 - a failing frame with nothing chained behind it, or with its own commit's mark alone;
 - later commits that tell no append beyond the admitted prefix: acknowledgements, which the take-in makes again;
 - one append told by the last whole commit alone;
-- each landed refusal.
+- each landed refusal of a check ahead of the walk. The comparison of the running checksum stands behind the walk, so a
+  log that both refuse now answers this refusal.
 
 ## Why
 
@@ -78,11 +80,12 @@ no event was made.
 
 **The ground.** Every append commits at `synchronous=FULL`. The engine syncs its frames at its end, ahead of the next
 commit's first write, and that sync covers every frame of the file. An advancing acknowledgement of a handle of the sole
-mode commits at `NORMAL` (entry 420), where the engine syncs no commit. So a power cut can leave any part of the
-acknowledgements behind the last append and, inside the next append's sync, that append whole behind a missing
-acknowledgement. It leaves no whole commit behind an append that it did not hold whole. The record store's rule refuses
-at the first later mark, and here that would refuse those tails. The told count tells the two apart: an acknowledgement
-tells no append beyond the admitted ones, and one append that nothing follows may be the one in flight.
+mode that has synced a commit commits at `NORMAL` (entry 420), where the engine syncs no commit. So a power cut can
+leave any part of the acknowledgements behind the last append and, inside the next append's sync, that append whole
+behind a missing acknowledgement. It leaves no whole commit behind an append that it did not hold whole. The record
+store's rule refuses at the first later mark, and here that would refuse those tails. The told count tells the two apart:
+an acknowledgement tells no append beyond the admitted ones, and one append that nothing follows may be the one in
+flight.
 
 **The deployed builds.** Every build deployed today serves a root that this build refuses where the spool alone holds the
 appends behind the frame, refuses it by the cursor's line where they were taken in, and empties the log at its first
@@ -104,6 +107,10 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 | the last frame of the append ahead of the last, its mark field alone zero | opens without the last 2 appends | read, not laid | 2 of 2 |
 | the last frame of the append two ahead of the last, its mark field alone zero | refused | read, not laid | 2 of 2 |
 | a failing frame ahead of the mark of each of the last 3 appends | opens without all three | read, not laid | 4 of 4 |
+| a lost block of 4,096 bytes across the edge between the last two commits, both appends | opens without both | not laid | 26 of 26 |
+| the same block between an append and a last acknowledgement | opens without that append | not laid | 26 of 26 |
+| a changed frame in the log's first commit, a checkpoint having copied every commit but the last one, an append, into `spool.db` | opens without the last append | not laid | 12 of 12 |
+| the same frame, a kill inside that checkpoint having left the positions' page copied and the deliveries not | opens, and the deliveries read as damage | not laid | 12 of 12 |
 | the log's first 4,096 bytes zero | opens without every commit of the log, as the landed step does | read, not laid | 2 of 2 |
 | a log cut inside a frame | opens with each commit whole ahead of the cut | read, not laid | 18 of 18 |
 | a failing frame among acknowledgements that no append follows | opens with every answered append, the acknowledgements from that frame on gone | 50 of 50 | 36 of 36 |
@@ -119,15 +126,24 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 - The last row is #577's limit: a failing frame is read by its own header. On a log that started anew this build
   refused 72 of 500 logs in which drawn frames of three acknowledgements and of such an append kept the first 8 bytes
   of the earlier filling, and none of 500 on a fresh log. Each lost no answered append.
-- A log whose first block does not read as the present filling's header is taken as empty, as in all three stores; that
-  is a ticket of its own.
+- **A checkpoint that ran ahead.** Where the log's first commit holds the failing frame, the count is 0 and the engine
+  reads `spool.db` alone, so the admitted count of appends is what an earlier checkpoint copied there. A commit that the
+  checkpoint had passed then tells nothing more, and a last append alone behind them passes as one in flight. With one
+  commit more behind that append the open refused each such log, 48 of 48. By its code the landed step opens all of them. The
+  answer lies in the ticket's own definition of the admitted count, and the question is with the lead.
+- Where each commit behind an append holds a failing frame ahead of its mark, the open comes up without them all. One
+  lost block between the last two commits is enough, as its rows say.
+- Where the log's first block reads as zeros, or as another filling's whole header, the spool takes the log as empty, as
+  it did; that is a ticket of its own across the stores.
 - The frames tell nothing where `source` is no single leaf page, as with more sources than one page holds, or where a
   row does not read. The open then answers as the landed step did. Read, not laid.
 - Under a lost block the fifth row can leave out a third append. Read, not laid.
 - A log cut short is a shorter log, and frames that someone forged to the log's salts are refused. The second is read,
   not laid.
 - A piece of the log that is a hole of the file is read like any other. An open beside a sparse log at the frame bound
-  reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug build.
+  reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug build, and 1.1 TB at the spool's own
+  page of 4,096 bytes, not laid. The spool's writes start the log anew near 1,000 frames where no reader holds the
+  checkpoint back.
 - A compartment's log, the order of the cursor's check and the spool's open, a sync at an acknowledgement's commit, a
   stored mark and a repair are no part of this rule.
 
@@ -147,7 +163,13 @@ alone; for the record store and the blob store each sentence stands as their own
 - Lines 8 to 10: "Its function `rewrite` reads the page size with `PRAGMA main.page_size`, runs `BEGIN IMMEDIATE` on the
   kept connection, calls the new function `compare`, and runs `ROLLBACK` on every path behind the `BEGIN IMMEDIATE`."
   Now: between the `BEGIN IMMEDIATE` and `compare` it also reads the root page of `source`, the base and the admitted
-  count of appends, by one statement.
+  count of appends, by one statement. Where that read fails and ends the transaction, `compare` is not called.
+- Lines 29 to 30: "Where every comparison held, the step runs its truncating checkpoint and syncs the emptied log, as
+  entries 278 and 295 have them." Now: that holds where the walk refuses nothing as well.
+- Lines 36 to 39: "A busy `BEGIN IMMEDIATE` answers `Failed` at "empty the spool's log" with code 5, with the spool usable
+  and no byte written; an engine error of the page size, of a `BEGIN IMMEDIATE` that is not busy or of the `ROLLBACK`
+  answers `Failed` there with the engine's code." Now: so does an engine error of the read of the three values that ends
+  the transaction.
 - Line 34: "No variant, field or public item is added." Now: `OpenError` has one variant more, with no field.
 - Lines 183 to 184: "No frame is checked against the log's chain beside the comparison: no run showed a log that such a
   check would refuse and the comparison pass." Now: the walk checks each frame behind the admitted ones against the
@@ -165,29 +187,36 @@ alone; for the record store and the blob store each sentence stands as their own
 - Lines 300 to 301: "The step refuses that log: it syncs nothing and runs no checkpoint, and a later open recovers what
   the device holds." Now: where the device lacks a frame and holds an answered append whole behind it, the later open
   is refused by this rule.
+- Lines 335 to 338: "From the checkpoint's first write to `spool.db` to the emptied log's sync, a stop of the process, a
+  failed write of `spool.db` or a power loss behind the truncation leaves that log in place, and a later recovery stops at
+  that frame; where the checkpoint had written pages of frames behind it, the file can then hold pages that the next
+  checkpoint does not bring back to one state." Now: where the walk tells an answered append behind that frame, the later
+  open is refused and no next checkpoint runs.
 
 ### Entry 420
 
 - Lines 510 to 511: "A power loss before then can remove it whole, the position and the delete together, since they are
   one commit." Now: it can also remove a part of the acknowledgement's frames and leave the next append whole behind
-  them. The open passes such a log and serves the earlier acknowledged position without that append, whose sync had not
-  ended.
+  them. The open passes such a log, outside the torn header of "The limits", and serves the earlier acknowledged position
+  without that append, whose sync had not ended.
 
 ### Entry 455, ended
 
 - Lines 150 to 153: "The lead ruled on 21 December 2026, behind the outside seat's rows, that the walk stays a measured
   form outside the repository and this state a stated limit, since the fault is one of a single read, the walk refuses
   one sound store beside a live holder that this rule opens, and the walk holds only with the order of the next point."
-  Now: a walk of another rule stands in the spool's step, at each count. It refuses only where an answered append stands
-  behind a failing frame. The sound store beside a live holder still opens, since the walk reads no frame where the log
-  header's salts are not the index's. The spool has no form-level raise, so the order of the next point does not arise.
-  The state itself, a wrong read by the engine's recovery alone, passes this walk and stays a limit.
+  Now: a walk of another rule stands in the spool's step, at each count. Outside "The limits" it refuses only where an
+  answered append stands behind a failing frame. The sound store beside a live holder still opens, since the walk reads no
+  frame where the log header's salts are not the index's. The spool has no form-level raise, so the order of the next
+  point does not arise. The state itself, a wrong read by the engine's recovery alone, passes this walk and stays a limit.
 
 ### Entry 455, widened
 
 - Lines 25 to 27: "A log of fewer than 32 bytes passes with no read. Of a longer log the step reads 32 bytes at offset 0
   by one `read_exact_at`: a header that is not whole answers the refusal, and a whole header passes." Now: a whole header
   whose salts are the index's passes where the walk of the frames behind it refuses nothing.
+- Line 28: "A failed read of the length or of the header, an early end among them, answers the system's error." Now: so
+  does a failed read of a frame behind the count.
 - Lines 41 to 42: "Counted from the code, the cost is a checksum of 24 bytes and, at a count of 0, a read of the log's
   length and, of a log of 32 bytes or more, a read of its 32 bytes." Now: where the log header's salts are the index's,
   the cost also holds a read of the whole frames behind the count. A frame costs one checksum behind a chained frame, two
@@ -201,9 +230,14 @@ alone; for the record store and the blob store each sentence stands as their own
 - Lines 87 to 88: "A first use beside a whole header, or beside a log of fewer than 32 bytes at a count of 0, answers as
   it did." Now: a first use beside a whole header is refused where the walk tells an answered append behind a failing
   frame.
+- Lines 88 to 89: "No public item, port, error value or step text changes." Now: the spool has one error value more.
+- Lines 93 to 94: "At a refusal at a count of 0 the operator removes no log by hand, since the store wrote nothing and the
+  log holds its frames." It stands. The advice behind it, to start the service again, is for the refusal of a header: at
+  this rule's refusal, at a count of 0 too, the operator copies the data directory and runs no word.
 - Line 140: "the pages of the log beyond its header under a wrong read: the volume's own block check; no row." Now: the
   walk checks the frames behind the count by their own sums, so a wrong read that the engine's recovery and the step both
-  meet is refused where an answered append stands behind it. Every other wrong read stays with the volume.
+  meet is refused where an answered append stands behind it. A wrong read of an admitted frame by the step alone still
+  fails the comparison, and every other wrong read stays with the volume.
 - Lines 153 to 158: "The limit holds for a wrong read of the header or of a frame: where a read hands the engine wrong
   bytes for one frame at a start, the engine's admitted count moves only at a commit frame, so it admits the commits that
   end ahead of that frame; the step's comparison of that prefix with the index passes, or, at a count of 0 for a frame of
@@ -231,6 +265,9 @@ alone; for the record store and the blob store each sentence stands as their own
 - Lines 256 to 258, on line 325 of entry 349: "Now: closed: the step reads the log's length and header, requires the
   header whole and writes none of the log, and the engine admits none of its frames." It stands: the index holds other
   salts, so the walk reads no frame.
+- Lines 261 to 263, on line 355 of entry 349: "Now: such a stale index file passes the step where the log is shorter than
+  32 bytes or its header is whole, and the step reads the log's length and header." Now: where that file holds the log
+  header's salts, the step also walks the log's frames from the first one and can refuse.
 - Lines 276 to 277, on lines 21 to 22 of entry 349: "Now: where they are equal and the header is whole it writes the
   header back and starts that checksum; where the header is not whole it refuses and writes nothing." Now: it writes the
   header back where the walk refuses nothing as well.

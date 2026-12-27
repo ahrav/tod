@@ -12,7 +12,8 @@ use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN, Position, Timestam
 
 use super::scratch::Scratch;
 use super::{
-    BASE, NOW, arrival, at, case, files, index_of, log_of, other, positioned, source, summed,
+    BASE, NOW, arrival, at, case, files, index_of, log_of, other, positioned, recorded, source,
+    summed,
 };
 use crate::{
     FILE_NAME, HOLD, IntakeSpool, OpenError, Share, Source, index_header, rewrite, told, walk,
@@ -33,8 +34,7 @@ fn payload(bytes: usize) -> Arrival {
     Arrival::new(key, kind, Vec::new(), vec![7; bytes])
 }
 
-/// `Kill::of` snapshots the spool's files after `acts`, before it drops the handle. In `acts`, `a` appends a small
-/// delivery, `A` one of 12,000 payload bytes, `M` one of `MAX_BODY_LEN`, and `k` acknowledges one more position.
+/// `Kill::of` snapshots the spool's files after `acts`, before it drops the handle.
 struct Kill {
     case: Scratch,
     dir: PathBuf,
@@ -68,6 +68,7 @@ impl Kill {
         for act in acts.chars() {
             let done = match act {
                 'a' => handle.append(&name, &arrival("small")),
+                'b' => handle.append(&source("second"), &arrival("small")),
                 'A' => handle.append(&name, &payload(12_000)),
                 'M' => handle.append(&name, &payload(MAX_BODY_LEN)),
                 _ => {
@@ -93,7 +94,7 @@ impl Kill {
         drop(handle);
         let end = place(*ends.last().expect("an act"));
         assert_eq!(log.len() > end, anew, "an earlier filling behind the log");
-        assert!(ends[0] < 300, "the first act opens the filling");
+        assert!(ends[0] <= 10, "the first act opens the filling");
         Self {
             case,
             dir,
@@ -107,9 +108,7 @@ impl Kill {
             drained,
         }
     }
-}
 
-impl Kill {
     fn span(&self, act: usize) -> Range<usize> {
         let start = if act == 0 { 0 } else { self.ends[act - 1] };
         start..self.ends[act]
@@ -181,14 +180,17 @@ impl Kill {
         self.lay(log);
         let handle = IntakeSpool::open(&self.dir);
         let handle = handle.unwrap_or_else(|error| panic!("{what}: {error}"));
-        let acked = self.acts[..kept].matches('k').count() as u64;
-        let last = self.drained + kept as u64 - acked;
+        let count = |act| self.acts[..kept].matches(act).count() as u64;
+        let (second, acked) = (count('b'), count('k'));
+        let last = self.drained + kept as u64 - second - acked;
         let name = source("producer");
         assert_eq!(
             (handle.last(&name), handle.acked(&name)),
             (Ok(at(BASE + last)), Ok(at(BASE + acked))),
             "the last and the acknowledged position: {what}"
         );
+        let other = handle.last(&source("second"));
+        assert_eq!(other, Ok(at(BASE + second)), "the second source: {what}");
         let batch = handle.read(&name, Position::START, 1_000).expect("read");
         assert_eq!(batch.arrivals().len() as u64, last - acked, "{what}");
     }
@@ -274,14 +276,15 @@ fn every_tail_opens(acts: &'static str) {
     let bytes = |frames: Range<usize>| place(frames.start)..place(frames.end);
     for anew in [false, true] {
         let kill = Kill::of(anew, acts);
-        let mut stood = kill.ahead(3);
+        let first = acts.find('k').expect("an acknowledgement");
+        let mut stood = kill.ahead(first);
         stood.resize(kill.log.len(), 0);
         let mut tails = Vec::new();
         for written in 0..8 {
             let lost = (0..3).filter(|act| written >> act & 1 == 0);
-            tails.push(lost.map(|act| bytes(kill.span(3 + act))).collect());
+            tails.push(lost.map(|act| bytes(kill.span(first + act))).collect());
         }
-        for frame in kill.span(3).start..kill.span(5).end {
+        for frame in kill.span(first).start..kill.span(first + 2).end {
             tails.push(vec![bytes(frame..frame + 1)]);
             let head = place(frame)..place(frame) + 8;
             tails.push(vec![head]);
@@ -292,7 +295,10 @@ fn every_tail_opens(acts: &'static str) {
                 log[bytes.clone()].copy_from_slice(&stood[bytes]);
             }
             let kept = kill.kept(&log);
-            assert!(kept >= 3, "each answered append stands ahead of the tail");
+            assert!(
+                kept >= first,
+                "each answered append stands ahead of the tail"
+            );
             kill.opens(&log, kept, &format!("{acts}: {lost:?}; anew: {anew}"));
         }
         kill.case.remove();
@@ -307,6 +313,20 @@ fn each_tail_of_acknowledgements_that_no_sync_followed_opens_with_every_answered
 #[test]
 fn each_such_tail_opens_with_the_append_in_flight_whole_behind_it() {
     every_tail_opens("aaakkka");
+    every_tail_opens("aabakkkb");
+}
+
+#[test]
+fn a_page_byte_behind_the_appends_of_two_sources_is_refused() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "ababab");
+        for frame in kill.span(3) {
+            let log = kill.changed(place(frame) + PAGE_BYTE);
+            kill.refuses(&log, &format!("frame {frame}; anew: {anew}"));
+        }
+        kill.opens(&kill.log, 6, "the log as the kill left it");
+        kill.case.remove();
+    }
 }
 
 #[test]
@@ -537,6 +557,7 @@ fn the_walk_refuses_at_a_later_mark_behind_an_answered_append_alone() {
         ("1pf!pf!", false),
         ("1pf!pf!f!", true),
         ("2p!10f!", true),
+        ("p!20f!", true),
         ("p!uf!f!", false),
         ("p!uf!1f!", false),
         ("1s!f!", true),
@@ -581,6 +602,13 @@ fn the_walk_reads_whole_frames_across_its_pieces_and_answers_a_failed_read() {
         let short = Err(std::io::ErrorKind::UnexpectedEof);
         assert_eq!(failed, short, "a frame past the {frames} of the file");
     }
+    for (behind, refused) in [("f!", false), ("f!f!", true), ("ff!", false)] {
+        let lost = "f".repeat(2 * PIECE - 1);
+        let mut log = made(false, &format!("1{lost}{behind}"));
+        log[32 + PIECE * 536..][..PIECE * 536].fill(0);
+        let answer = walked(&log, log.len(), 0);
+        assert_eq!(answer.ok(), Some(refused), "{behind} behind zeros");
+    }
 }
 
 struct FailedSum;
@@ -598,6 +626,33 @@ impl Aggregate<(), i64> for FailedSum {
     fn finalize(&self, _: &mut Context<'_>, _: Option<()>) -> rusqlite::Result<i64> {
         Ok(0)
     }
+}
+
+#[test]
+fn a_failed_read_of_the_walk_refuses_the_open_at_the_logs_step_with_the_systems_code() {
+    let kill = Kill::of(false, "aaaa");
+    let log = kill.changed(place(kill.span(1).start) + PAGE_BYTE);
+    kill.lay(&log);
+    let first = u64::try_from(place(kill.span(1).start)).expect("an offset");
+    drop(positioned());
+    recorded::FAULT.set(Some(("read", first, 5)));
+    let answer = IntakeSpool::open(&kill.dir).map(drop);
+    recorded::FAULT.set(None);
+    let failed = OpenError::Failed {
+        step: "sync the spool's log",
+        code: 5,
+    };
+    assert_eq!(answer, Err(failed), "the walk's first read");
+    assert_eq!(positioned(), [("read", 0, 32)], "no write of the log");
+    assert!(files(&kill.dir) == (kill.main.clone(), log), "both files");
+    kill.case.remove();
+}
+
+#[test]
+fn the_refusals_text_is_whole() {
+    let text = "whole commits stand in the spool's log behind a frame that fails; copy the data \
+                directory aside with the service stopped and run no word on this root";
+    assert_eq!(REFUSED.to_string(), text);
 }
 
 #[test]
@@ -644,9 +699,19 @@ fn a_failed_read_of_the_positions_tells_nothing_and_refuses_where_it_ends_the_tr
             .open(log_of(&kill.dir));
         let file = file.expect("open the log");
         drop(positioned());
-        let found = rewrite(&connection, share.as_ref(), &main, &file, &File::sync_all);
+        let syncs = std::cell::Cell::new(0);
+        let sync = |log: &File| {
+            syncs.set(syncs.get() + 1);
+            log.sync_all()
+        };
+        let found = rewrite(&connection, share.as_ref(), &main, &file, &sync);
         let wrote = positioned().iter().any(|call| call.0 == "write");
-        assert_eq!((found, wrote), (answer, writes), "{row}");
+        let acts = (wrote, syncs.get());
+        assert_eq!(
+            (found, acts),
+            (answer, (writes, i32::from(writes))),
+            "{row}"
+        );
         assert!(connection.is_autocommit(), "{row}: no transaction stands");
         drop((connection, share));
         assert!(

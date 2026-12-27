@@ -6210,6 +6210,19 @@ pub(super) mod recorded {
         }
     }
 
+    pub(crate) mod unnoted {
+        pub(crate) trait FileExt {
+            fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+        }
+
+        impl FileExt for std::fs::File {
+            fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+                super::fault("read", offset)?;
+                std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
+            }
+        }
+    }
+
     pub(crate) trait FileExt {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
