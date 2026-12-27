@@ -1095,9 +1095,7 @@ mod launched {
     }
 
     fn unasked() -> ! {
-        panic!(
-            "the launch reads a task's row and its pending events, lists its operations and its waits, and scans the event rows"
-        )
+        panic!("the launch reads a task's row and its pending events alone")
     }
 
     impl RecordStore for Down {
