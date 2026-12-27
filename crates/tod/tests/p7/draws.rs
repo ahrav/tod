@@ -1,9 +1,11 @@
 use tod_core::ports::failure_bundles::finding;
-use tod_core::records::{ContentHash, EventId, OperationId, Serves, SubjectId};
+use tod_core::records::{ContentHash, CorrelationId, EventId, OperationId, Serves, SubjectId};
 
 use crate::hosting::Script;
 use crate::seed::Stream;
 use crate::{BUILD, INVARIANT, LETTERS, quoted, text};
+
+const NOT_REPRODUCED: &str = r#""reproduction":null"#;
 
 #[derive(Clone)]
 pub struct Failure {
@@ -130,6 +132,10 @@ impl Drawn {
         self.failure.as_ref().expect("a bundle")
     }
 
+    pub fn script(&self) -> &Script {
+        self.script.as_ref().expect("a script")
+    }
+
     pub fn serves(&self) -> Serves {
         let failure = self.failure.as_ref();
         failure.map_or(Serves::Goal, |failure| Serves::Finding(failure.finding()))
@@ -154,6 +160,22 @@ impl Drawn {
             quoted(&failure.invariant),
             quoted(self.cause.as_ref().expect("a cause"))
         )
+    }
+
+    pub fn reproduced(&self, event: EventId, replay: (CorrelationId, EventId, u8)) -> String {
+        let (job, completion, exit) = replay;
+        let stated =
+            format!(r#""reproduction":{{"job":"{job}","event":"{completion}","exit":{exit}}}"#);
+        let report = self.report(event);
+        assert_eq!(report.matches(NOT_REPRODUCED).count(), 1, "{report}");
+        report.replace(NOT_REPRODUCED, &stated)
+    }
+
+    /// The bytes that the sandbox port's version 1, the drawn build and the drawn seed give.
+    pub fn command(&self) -> Vec<u8> {
+        let failure = self.failure();
+        let words = format!("{} {}", failure.build, failure.seed);
+        [b"\x01", words.as_bytes()].concat()
     }
 
     pub fn repeat(&self, event: EventId, report: OperationId) -> String {

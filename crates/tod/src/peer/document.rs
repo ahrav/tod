@@ -7,6 +7,7 @@ use crate::link::TurnEnd;
 pub enum Act {
     New(Option<Statement>),
     Quiet,
+    Replay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +37,8 @@ pub fn check(end: TurnEnd, bytes: &[u8]) -> Result<Act, Refusal> {
     match (act.as_str(), cause) {
         ("new", cause) => cause.map(claim).transpose().map(Act::New),
         ("quiet", None) => Ok(Act::Quiet),
-        ("quiet", Some(_)) => Err(Refusal::Parts),
+        ("replay", None) => Ok(Act::Replay),
+        ("quiet" | "replay", Some(_)) => Err(Refusal::Parts),
         _ => Err(Refusal::Act),
     }
 }
@@ -179,6 +181,21 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_document_holds_the_act_alone() {
+        for document in [r#"{"act":"replay"}"#, "\n{ \"act\" : \"replay\" }\t"] {
+            reads(document, Ok(Act::Replay));
+        }
+        for (document, refusal) in [
+            (r#"{"act":"replay","build":"b"}"#, Refusal::Form),
+            (r#"{"act":"replay","command":"b 7"}"#, Refusal::Form),
+            (r#"{"act":"replay","cause":"c"}"#, Refusal::Parts),
+            (r#"{"act":"replay","cause":""}"#, Refusal::Parts),
+        ] {
+            reads(document, Err(refusal));
+        }
+    }
+
+    #[test]
     fn the_end_of_the_turn_is_judged_ahead_of_every_rule_of_the_document() {
         for (document, later) in [
             ("", Refusal::Form),
@@ -197,5 +214,12 @@ mod tests {
         let cut = check(TurnEnd::MaxTokens, b"no object");
         assert_eq!(cut, Err(Refusal::Turn));
         reads(r#"{"act":"post","cause":""}"#, Err(Refusal::Act));
+    }
+
+    #[test]
+    fn the_case_of_a_letter_counts_in_the_act_replay() {
+        for act in ["Replay", "REPLAY", "replaY"] {
+            reads(&format!(r#"{{"act":"{act}"}}"#), Err(Refusal::Act));
+        }
     }
 }
