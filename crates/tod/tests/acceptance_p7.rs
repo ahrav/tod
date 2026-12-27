@@ -933,6 +933,7 @@ mod versioned {
     fn the_word_is_the_first_inputs_behind_every_later_input() {
         let replayed = [WaitState::Completed];
         states(&[N, B], Some(Verdict::Quiet), &replayed);
+        states(&[B, N], Some(Verdict::New), &replayed);
         states(&["build 41 of atlas failed", B], None, &replayed);
         states(&[B, N, B], Some(Verdict::Repeat), &replayed);
         states(&[B, B, N], Some(Verdict::Repeat), &replayed);
