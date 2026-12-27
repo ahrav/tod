@@ -79,7 +79,8 @@ impl Kernel {
         }
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
-        let scope = self.reserve_placed(lease, correlation, hold, placed)?;
+        let call = Some((run, position));
+        let (scope, hold) = self.reserve_placed(lease, correlation, hold, placed, call)?;
         let turn = Turn {
             kernel: self,
             lease,
@@ -93,7 +94,6 @@ impl Kernel {
             ),
             position,
             store,
-            correlation,
             scope,
             hold,
         };

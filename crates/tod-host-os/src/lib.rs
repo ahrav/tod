@@ -8,12 +8,18 @@
 
 #[allow(unsafe_code)]
 pub mod cache;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub mod dumps;
 #[allow(unsafe_code)]
 pub mod exchange;
 #[allow(unsafe_code)]
 pub mod nowait;
 #[allow(unsafe_code)]
 pub mod sigchld;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub mod signals;
 
 use std::fmt;
 use std::fs::File;

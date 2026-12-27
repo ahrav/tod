@@ -9,6 +9,7 @@ mod frame;
     feature = "listener-https"
 ))]
 pub mod http;
+mod members;
 pub mod names;
 #[cfg(all(
     feature = "intake-spool",
@@ -17,6 +18,8 @@ pub mod names;
     feature = "listener-https"
 ))]
 pub mod run;
+pub mod shape;
+pub mod stream;
 
 pub use frame::{
     BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, read_names,

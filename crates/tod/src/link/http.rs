@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,9 +9,13 @@ use std::thread;
 
 use tod_listener_https::{framing, read_head};
 
+use super::shape::{Shaped, shaped};
+use super::stream::events;
 use super::{BODY_MAX, read_answer, write_call};
 
 const OK: &str = "200 OK";
+const WHOLE: &str = "application/json";
+const EVENTS: &str = "text/event-stream";
 const REFUSED: (&str, &str) = (
     "400 Bad Request",
     r#"{"type":"error","error":{"type":"invalid_request_error","message":"The request is refused."}}"#,
@@ -35,6 +39,17 @@ pub fn serve(
     output: &Mutex<impl Write>,
     outside: impl FnOnce() + Send + 'static,
 ) -> io::Result<Infallible> {
+    let accept = || listener.accept().map(|(stream, _)| stream);
+    serve_within(None, accept, input, output, outside)
+}
+
+pub fn serve_within(
+    limit: Option<NonZeroU32>,
+    accept: impl Fn() -> io::Result<TcpStream>,
+    input: impl Read + Send + 'static,
+    output: &Mutex<impl Write>,
+    outside: impl FnOnce() + Send + 'static,
+) -> io::Result<Infallible> {
     let outstanding = Arc::new(AtomicBool::new(false));
     let (place, answers) = mpsc::sync_channel(1);
     let marked = Arc::clone(&outstanding);
@@ -52,8 +67,7 @@ pub fn serve(
         answer.map_err(|_| io::ErrorKind::BrokenPipe.into())
     };
     loop {
-        let (stream, _) = listener.accept()?;
-        exchange(&stream, call)?;
+        exchange(&accept()?, limit, call)?;
     }
 }
 
@@ -65,32 +79,58 @@ fn hand_over(mut input: impl Read, outstanding: &AtomicBool, place: &SyncSender<
     }
 }
 
-fn exchange(stream: &TcpStream, call: impl Fn(&[u8]) -> io::Result<Vec<u8>>) -> io::Result<()> {
+fn exchange(
+    stream: &TcpStream,
+    limit: Option<NonZeroU32>,
+    call: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     const BOUND: u64 = BODY_MAX as u64;
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader).ok();
     let length = head.as_ref().and_then(|head| framing(head).ok());
     let asked = head.is_some_and(|head| head.method() == "POST" && head.target() == "/messages");
-    let (status, document) = match (asked, length) {
+    let ((status, document), unread) = match (asked, length) {
         (true, Some(length @ 1..=BOUND)) => {
             let mut body = vec![0; length as usize];
             reader.read_exact(&mut body)?;
-            let _ = answer(stream, OK, &call(&body)?);
-            return Ok(());
+            match admitted(body, limit) {
+                Ok(Shaped { body, streamed }) => {
+                    let whole = call(&body)?;
+                    let made = streamed.then(|| events(&whole)).flatten();
+                    let _ = match made {
+                        Some(made) => answer(stream, OK, EVENTS, made.as_bytes()),
+                        None => answer(stream, OK, WHOLE, &whole),
+                    };
+                    return Ok(());
+                }
+                Err(refusal) => (refusal, 0),
+            }
         }
-        (true, Some(length)) if length > BOUND => TOO_LARGE,
-        _ => REFUSED,
+        (true, Some(length)) if length > BOUND => (TOO_LARGE, length),
+        _ => (REFUSED, length.unwrap_or(u64::MAX)),
     };
-    let mut unread = reader.take(length.unwrap_or(u64::MAX));
-    let _ = answer(stream, status, document.as_bytes())
+    let _ = answer(stream, status, WHOLE, document.as_bytes())
         .and_then(|()| stream.shutdown(Shutdown::Write))
-        .and_then(|()| io::copy(&mut unread, &mut io::sink()));
+        .and_then(|()| io::copy(&mut reader.take(unread), &mut io::sink()));
     Ok(())
 }
 
-fn answer(mut stream: &TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
+fn admitted(
+    body: Vec<u8>,
+    limit: Option<NonZeroU32>,
+) -> Result<Shaped, (&'static str, &'static str)> {
+    let Some(limit) = limit else {
+        let streamed = false;
+        return Ok(Shaped { body, streamed });
+    };
+    let framed = shaped(&body, limit).ok_or(REFUSED)?;
+    let fits = framed.body.len() <= BODY_MAX;
+    fits.then_some(framed).ok_or(TOO_LARGE)
+}
+
+fn answer(mut stream: &TcpStream, status: &str, kind: &str, body: &[u8]) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {kind}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;

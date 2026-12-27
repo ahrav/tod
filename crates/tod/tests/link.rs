@@ -4,6 +4,8 @@
 mod agent;
 #[path = "link/live.rs"]
 mod live;
+#[path = "link/placed.rs"]
+mod placed_program;
 #[path = "service/support.rs"]
 mod support;
 #[path = "link/terminal_order.rs"]

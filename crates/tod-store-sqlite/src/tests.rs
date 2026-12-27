@@ -227,7 +227,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (5, (1, 5, 2, MARK)));
+    assert_eq!((user_version, meta), (5, (1, 5, 3, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -321,7 +321,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 4, 2, MARK));
+    assert_eq!(before.2, (1, 4, 3, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 4");
@@ -669,7 +669,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (6, (1, 6, 2, MARK)));
+    assert_eq!((moved.1, moved.2), (6, (1, 6, 3, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -680,7 +680,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((6, 2)),
+        Ok((6, 3)),
         "the store already at layout 6 needs no step"
     );
     assert_eq!(
@@ -705,10 +705,10 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         raised,
-        Ok((6, 2)),
+        Ok((6, 3)),
         "a store lowered to level 1 with no pending step is raised"
     );
-    assert_eq!(state(&connect(&dir)).2, (1, 6, 2, MARK + 1));
+    assert_eq!(state(&connect(&dir)).2, (1, 6, 3, MARK + 1));
     assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
@@ -758,7 +758,7 @@ fn the_raise_runs_inside_the_migration_s_write_transaction() {
         "a raise between a rollback and a second begin stands outside the checked transaction"
     );
     drop(store);
-    assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+    assert_eq!(state(&connect(&dir)).2.2, 3, "the store stands raised");
     remove(&dir);
 }
 
@@ -909,8 +909,8 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
         let store = SqliteStore::from_connection(connection, clock()).expect("the raised handle");
         assert_eq!(
             state(&connect(&dir)).2.2,
-            2,
-            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 2"
+            3,
+            "close checkpoint {close_checkpoint}: the adoption leaves the file at level 3"
         );
         drop(store);
         let len = fs::metadata(dir.join(FILE_NAME))
@@ -922,7 +922,7 @@ fn an_adopted_store_with_a_chunk_size_is_raised_to_whole_pages() {
             "close checkpoint {close_checkpoint}: the main file holds whole pages"
         );
         drop(SqliteStore::open(&dir, clock()).expect("a plain open"));
-        assert_eq!(state(&connect(&dir)).2.2, 2, "the store stands raised");
+        assert_eq!(state(&connect(&dir)).2.2, 3, "the store stands raised");
         remove(&dir);
     }
 }
@@ -1149,7 +1149,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 4, 2, 0),
+        (1, 4, 3, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -1429,7 +1429,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     let edits = [
         "DELETE FROM meta",
         "UPDATE meta SET layout = 5",
-        "UPDATE meta SET form_level = 3",
+        "UPDATE meta SET form_level = 4",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
     ];
@@ -2678,6 +2678,42 @@ mod adapter {
                 remove(&dir);
             }
         }
+    }
+
+    #[test]
+    fn a_changed_log_header_refuses_the_raise_at_layout_1_ahead_of_the_check_for_records() {
+        use std::os::unix::fs::FileExt;
+
+        use crate::OpenError;
+
+        let dir = layout_subjects("layout-1-changed-header", 1, 0, "");
+        sql(&dir, "UPDATE meta SET form_level = 1");
+        kept(
+            &dir,
+            "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, x'aa')",
+        );
+        let sound = files(&dir);
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(format!("{FILE_NAME}-wal")))
+            .expect("open the log");
+        let put = |byte: u8| log.write_all_at(&[byte], 27).expect("write byte 27");
+        put(sound[1][27] ^ 0xff);
+        let before = files(&dir);
+        let refused = OpenError::Failed {
+            step: "compare the log with the engine's index",
+            class: ErrorClass::Other,
+            code: 0,
+        };
+        let answer = SqliteStore::open(&dir, clock()).map(drop);
+        assert_eq!(answer, Err(refused), "the changed header");
+        assert!(files(&dir) == before, "both files keep their bytes");
+        put(sound[1][27]);
+        let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
+        let answer = SqliteStore::open(&dir, clock()).map(drop);
+        assert_eq!(answer, Err(refused), "the header as the engine wrote it");
+        assert!(files(&dir) == sound, "both files keep their bytes");
+        remove(&dir);
     }
 
     #[test]
@@ -10366,6 +10402,195 @@ mod directory_sync {
                 drop(store);
                 remove(&dir);
             }
+        }
+
+        /// The main file holds record 1 and `level`, and the log holds the commit of record 2 alone.
+        fn logged_at(level: i64) -> PathBuf {
+            let dir = closed_store("raise-beside-a-log");
+            let set = connect(&dir).execute("UPDATE meta SET form_level = ?1", [level]);
+            assert_eq!(set, Ok(1), "the meta row takes level {level}");
+            let writer = SqliteStore::open_as_found(&dir, clock()).expect("the writer");
+            live(&writer.raw())
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            writer.commit(put(2)).expect("commit record 2");
+            drop(writer);
+            assert_eq!(len(&dir), Some(8_272), "the log holds two frames");
+            dir
+        }
+
+        /// The reader's close keeps the log.
+        fn stored_level(dir: &Path) -> i64 {
+            let reader = connect(dir);
+            reader
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            let read = reader.query_row("SELECT form_level FROM meta", [], |row| row.get(0));
+            read.expect("read the form level")
+        }
+
+        #[track_caller]
+        fn a_changed_log_header_keeps_the_store_at(level: i64) {
+            let dir = logged_at(level);
+            let main = read_live(&dir.join(FILE_NAME));
+            let old = read_log(&dir, 32);
+            let mut changed = old.clone();
+            changed[27] ^= 0xff;
+            write_over(&dir, &changed);
+            let before = bytes(&dir);
+            refused(&dir, stopped(&dir, || {}), &main);
+            assert_eq!(bytes(&dir), before, "the adoption keeps both files");
+            let refusal = Err(OpenError::Failed {
+                step: COMPARE,
+                class: ErrorClass::Other,
+                code: 0,
+            });
+            type Open = fn(&Path, crate::HostClock) -> Result<SqliteStore, OpenError>;
+            let calls: [(&str, Open); 2] = [
+                ("open", SqliteStore::open),
+                ("open_as_found", SqliteStore::open_as_found),
+            ];
+            for (call, open) in calls {
+                assert_eq!(open(&dir, clock()).map(drop), refusal, "{call}");
+                assert_eq!(bytes(&dir), before, "{call} keeps both files");
+            }
+            assert_eq!(stored_level(&dir), level, "the meta row's level");
+            write_over(&dir, &old);
+            let store = SqliteStore::open(&dir, clock()).expect("the open behind the old header");
+            sound(&store);
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
+            assert_eq!(stored_level(&dir), 3, "the later open raises the store");
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_changed_log_header_refuses_the_raise_from_level_2_as_it_does_an_open_at_level_3() {
+            a_changed_log_header_keeps_the_store_at(3);
+            a_changed_log_header_keeps_the_store_at(2);
+        }
+
+        #[test]
+        fn a_changed_log_header_refuses_the_raise_from_level_1() {
+            a_changed_log_header_keeps_the_store_at(1);
+        }
+
+        #[test]
+        fn a_sound_log_is_compared_and_emptied_ahead_of_the_raise_from_level_2_and_each_record_reads()
+         {
+            let dir = logged_at(2);
+            let call = stopped(&dir, || {});
+            let syncs = [
+                "the log at 8272, moved: true",
+                "the log at 0, moved: true",
+                "the log at 4152, moved: true",
+                "the log at 0, moved: true",
+                "the directory",
+            ];
+            assert_eq!(
+                call.syncs, syncs,
+                "record 2's two frames, then the raise's one frame, each compared and emptied"
+            );
+            assert_eq!(call.checkpoints, 2, "one checkpoint statement a run");
+            let store = call.answer.expect("the raising call");
+            assert_eq!(store.form_level(), 3, "the handle's level");
+            sound(&store);
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
+            assert_eq!(stored_level(&dir), 3, "the meta row's level");
+            remove(&dir);
+        }
+
+        fn synced(dir: &Path, handle: &File) -> std::io::Result<String> {
+            let found = handle.metadata()?;
+            let same = |path: &Path| {
+                fs::metadata(path)
+                    .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()))
+            };
+            Ok(if same(&log(dir)) {
+                format!("the log at {}", found.len())
+            } else if same(dir) {
+                "the directory".to_owned()
+            } else {
+                "another file".to_owned()
+            })
+        }
+
+        #[test]
+        fn a_raise_beside_a_log_that_holds_no_byte_takes_one_write_lock_and_syncs_the_log_once() {
+            let dir = closed_store("raise-beside-no-byte");
+            let set = connect(&dir).execute("UPDATE meta SET form_level = 2", []);
+            assert_eq!(set, Ok(1), "the meta row takes level 2");
+            assert_eq!(len(&dir), None, "no log stands behind the lowering");
+            let begun = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&begun);
+            let mut marked = false;
+            let hook = move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Pragma {
+                        pragma_name: "journal_mode",
+                        ..
+                    } => marked = true,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } if marked => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            };
+            let mut connection = connect(&dir);
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let syncs = std::cell::RefCell::new(Vec::new());
+            let sync = |handle: &File| {
+                syncs.borrow_mut().push(synced(&dir, handle)?);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let store = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+            let store = store.expect("the raising call");
+            assert_eq!(
+                syncs.into_inner(),
+                ["the log at 0", "the directory"],
+                "the gate's sync of the empty log, then the directory"
+            );
+            let begun = begun.load(Ordering::SeqCst);
+            assert_eq!(begun, 1, "the raise's BEGIN alone behind the checks");
+            assert_eq!(store.form_level(), 3, "the handle's level");
+            whole(&store, subject(1));
+            drop(store);
+            assert_eq!(stored_level(&dir), 3, "the meta row's level");
+            remove(&dir);
+        }
+
+        #[test]
+        fn an_open_as_found_beside_a_log_at_level_2_compares_and_empties_the_log_once() {
+            let dir = logged_at(2);
+            let syncs = std::cell::RefCell::new(Vec::new());
+            let sync = |handle: &File| {
+                syncs.borrow_mut().push(synced(&dir, handle)?);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let as_found = crate::Older::AsFound;
+            let store = SqliteStore::enter_by(&dir, clock(), as_found, &open, &sync);
+            let store = store.expect("the open as found");
+            assert_eq!(
+                syncs.into_inner(),
+                ["the log at 8272", "the log at 0", "the directory"],
+                "one comparison and one emptying"
+            );
+            assert_eq!(store.form_level(), 2, "the handle's level");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
+            assert_eq!(stored_level(&dir), 2, "the meta row's level");
+            remove(&dir);
         }
 
         fn entry(dir: &Path) -> Option<(usize, bool)> {

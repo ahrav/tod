@@ -870,7 +870,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 5] = [
+    const READS: [(&str, &str); 8] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -879,6 +879,9 @@ mod sv_02_args_refused_line {
             "src/main.rs",
             "std::env::var_os(\"TOD_SESSION_TEST_NO_UNIT\")",
         ),
+        ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -935,7 +938,8 @@ mod sv_02_args_refused_line {
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
         assert_eq!(
-            counts, [1; 5],
+            counts,
+            [1; READS.len()],
             "each read of the list stands once in its file"
         );
         let read = READS[0].1;
@@ -1013,7 +1017,11 @@ mod sv_02_args_refused_line {
             "src/main.rs",
         ];
         assert_eq!(files, expected.map(at), "{reads:?}");
-        assert_eq!(counts, [2, 0, 0, 0, 0], "a second read in its file counts");
+        assert_eq!(
+            counts,
+            [2, 0, 0, 0, 0, 0, 0, 0],
+            "a second read in its file counts"
+        );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -1912,6 +1920,7 @@ mod sv_16_the_peer_asks_twice {
             store_clock: _,
             wait: _,
             wake: _,
+            stop_asked: _,
             stops: _,
             fns: _,
             read_deadline,
@@ -1969,6 +1978,7 @@ mod sv_16_the_peer_asks_twice {
             RecordKind::Scope | RecordKind::SourceCursor => 1,
             RecordKind::Event | RecordKind::Task => 3,
             RecordKind::TraceEntry => 6,
+            RecordKind::Connection => 2,
             _ => 0,
         });
         assert_eq!(
@@ -2747,7 +2757,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use rusqlite::Connection;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, Stepper};
+    use tod::serve::run::{Faults, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -2960,7 +2970,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -3063,7 +3073,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, support::no_stops());
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!((status, waits.load(Ordering::SeqCst)), (1, 7));
         let data = layout.data().to_path_buf();
         let named = || faults.named(&data).map(|refusal| refusal.to_string());
@@ -3141,7 +3151,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let counts: Vec<serde_json::Value> = seen.iter().map(|(count, _)| count.clone()).collect();
@@ -3238,7 +3248,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
@@ -3485,7 +3495,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         });
         let wait = Box::new(|_| Woke::Done);
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         let last = producer.last(&source).expect("last");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
@@ -3751,14 +3761,14 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
-        let sql = "DELETE FROM blob WHERE length(data) > 0";
+        let sql = "DELETE FROM blob WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-absent", sql);
         assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
     }
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
-        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE length(data) > 0";
+        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
         assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
     }
@@ -4623,7 +4633,7 @@ mod sv_16_each_run_of_the_entry_asks_twice {
 mod sv_21_a_quiet_pass_and_a_late_pause {
     use super::*;
     use tod::serve::health::Status;
-    use tod::serve::run::{self, Faults, IDLE, Stepper};
+    use tod::serve::run::{Faults, IDLE, Stepper};
     use tod::serve::wire::{self, Wired};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::runner::FailedCall;
@@ -4666,7 +4676,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
         assert_eq!(
-            run::run(stepper, &faults, wait, &stops, &mut health, &board),
+            support::looped(stepper, &faults, wait, &stops, &mut health, &board),
             0
         );
         let seen = log.seen();
@@ -5361,7 +5371,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(start(&case), 0);
         let file = compartment_file(&case, &clock);
         let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
-        let removed = connection.execute("DELETE FROM blob", []);
+        let removed = connection.execute("DELETE FROM blob WHERE length(data) = 0", []);
         assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
         drop(connection);
         refused(&case);
@@ -6171,7 +6181,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let case = built("serve-registration-blob");
         let file = compartment_file(&case, &clock);
         let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
-        let removed = connection.execute("DELETE FROM blob", []);
+        let removed = connection.execute("DELETE FROM blob WHERE length(data) = 0", []);
         assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
         drop(connection);
         let found = "the blob of no bytes does not read back: absent";
@@ -9675,6 +9685,10 @@ mod cq_17_a_root_has_one_owning_process {
             .join("src")
             .join("main.rs");
         let main = std::fs::read_to_string(path).expect("src/main.rs");
+        let (_, body) = main.split_once("fn leased(").expect("the function leased");
+        let (body, _) = body.split_once("\n}").expect("the end of leased");
+        assert!(!body.contains("stores::open(root)"), "a raising open");
+        assert!(!body.contains("stores::open_on("), "a raising open_on");
         assert!(twice(&main), "the order of the lines of leased");
         let read = "    if tod::serve::setup::restoring(root).is_some() {\n        return Err(Unopened::Failed(None));\n    }\n";
         let second = main.rfind(read).expect("the second read");
@@ -10076,10 +10090,10 @@ mod the_status_judges_a_root_as_a_start_does {
         };
         let rows = [
             (
-                "UPDATE meta SET form_level = 3",
+                "UPDATE meta SET form_level = 4",
                 "form level",
-                (3, 2),
-                "UPDATE meta SET form_level = 2",
+                (4, 3),
+                "UPDATE meta SET form_level = 3",
             ),
             (
                 "PRAGMA user_version = 5",
@@ -10172,7 +10186,7 @@ mod the_status_judges_a_root_as_a_start_does {
                  append_failure_kind=- append_failure_age_ms=-"
             )
         };
-        let store = "store form_level=2 layout=4".to_owned();
+        let store = "store form_level=3 layout=4".to_owned();
         assert_eq!(lines(&case), (line(1_048_573, 3, "open"), store.clone()));
         assert_eq!(start(&case), 0);
         let drained = (line(1_048_573, 0, "open"), store.clone());
@@ -10199,8 +10213,12 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     fn lower(root: &Path) {
-        let statement = "UPDATE meta SET form_level = 1 WHERE id = 1";
-        let lowered = records_file(root).execute(statement, []);
+        lower_to(root, 1);
+    }
+
+    fn lower_to(root: &Path, form_level: u64) {
+        let statement = "UPDATE meta SET form_level = ?1 WHERE id = 1";
+        let lowered = records_file(root).execute(statement, [form_level.cast_signed()]);
         assert_eq!(lowered.expect("one statement"), 1, "the meta row");
     }
 
@@ -10223,7 +10241,11 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     fn twins(name: &str, records: impl Fn(ScopeId) -> Vec<Record>) -> [Case; 2] {
-        [OWN, 1].map(|form_level| {
+        twins_at(1, name, records)
+    }
+
+    fn twins_at(low: u64, name: &str, records: impl Fn(ScopeId) -> Vec<Record>) -> [Case; 2] {
+        [OWN, low].map(|form_level| {
             let case = Case::new(&format!("{name}-{form_level}"));
             assert_eq!(start(&case), 0);
             support::append(&case.layout(), &["a"]);
@@ -10234,8 +10256,8 @@ mod the_status_judges_a_root_as_a_start_does {
                 store.commit(put).expect("a record of the case");
             }
             drop(store);
-            if form_level == 1 {
-                lower(case.layout().data());
+            if form_level == low {
+                lower_to(case.layout().data(), low);
             }
             assert_eq!(level(case.layout().data()), form_level);
             case
@@ -10264,16 +10286,21 @@ mod the_status_judges_a_root_as_a_start_does {
             (lines.join("\n"), versions(case.layout().data()), out)
         };
         let root = twins[1].layout().data().to_path_buf();
+        let low = level(&root);
         let above = above_level_1(&root);
         assert!(!above.is_empty(), "{name}: the lowered root's event");
         let [(raised, rows, _), (lowered, found, out)] = twins.each_ref().map(ended);
         assert_eq!(above_level_1(&root), above, "{name}: the level 2 rows");
         let store = |form_level: u64| format!("\nstore form_level={form_level} layout=4\n");
-        let raised = raised.replace(&store(OWN), &store(1));
+        let raised = raised.replace(&store(OWN), &store(low));
         assert_eq!(lowered, raised, "{name}: the printed words");
         assert_eq!(found, rows, "{name}: the rows' versions");
         let levels = twins.each_ref().map(|case| level(case.layout().data()));
-        assert_eq!(levels, [OWN, 1], "{name}: the form levels behind the word");
+        assert_eq!(
+            levels,
+            [OWN, low],
+            "{name}: the form levels behind the word"
+        );
         out
     }
 
@@ -10363,6 +10390,88 @@ mod the_status_judges_a_root_as_a_start_does {
         assert_eq!(level(&data), OWN, "judge raises the level");
         let found = fs::read(&sink).expect("the sink");
         assert_eq!(found, torn, "judge cuts nothing");
+        case.finish();
+    }
+
+    #[test]
+    fn status_and_replace_spool_over_a_store_at_level_2_end_alike_and_leave_it_at_2() {
+        let twins = twins_at(2, "status-judged-two", |_| Vec::new());
+        let status = ended_alike(&twins, "status", None);
+        let store = "store form_level=2 layout=4";
+        assert!(status.lines().any(|line| line == store), "{status}");
+        let replaced = ended_alike(&twins, "replace-spool", None);
+        let head = "spool source=intake left_ahead=1048575 left_behind=1048576 ";
+        assert!(replaced.starts_with(head), "{replaced}");
+        assert_eq!(level(twins[1].layout().data()), 2, "behind both words");
+        twins.into_iter().for_each(Case::finish);
+    }
+
+    #[test]
+    fn pause_resume_and_cancel_over_a_store_at_level_2_end_alike_and_leave_it_at_2() {
+        let at = Timestamp::from_millis(START);
+        let id = TaskId::mint(at, 0x528).expect("a task id");
+        let twins = twins_at(2, "status-judged-two-words", |scope| {
+            let task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+            vec![Record::Task(task)]
+        });
+        let paused = ended_alike(&twins, "pause", None);
+        assert!(paused.contains(" paused=yes "), "{paused}");
+        let resumed = ended_alike(&twins, "resume", None);
+        assert!(resumed.contains(" paused=no "), "{resumed}");
+        let id = id.to_string();
+        let cancelled = ended_alike(&twins, "cancel", Some(&id));
+        assert_eq!(cancelled, format!("task id={id} state=cancelled\n"));
+        assert_eq!(level(twins[1].layout().data()), 2, "behind the three words");
+        twins.into_iter().for_each(Case::finish);
+    }
+
+    #[test]
+    fn a_start_raises_a_store_that_a_status_left_at_level_2_and_the_next_status_prints_it() {
+        let case = Case::new("status-judged-two-raised");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower_to(&data, 2);
+        assert_eq!(lines(&case).1, "store form_level=2 layout=4");
+        assert_eq!(level(&data), 2, "ahead of the start");
+        assert_eq!(start(&case), 0);
+        assert_eq!(level(&data), OWN, "behind the start");
+        assert_eq!(lines(&case).1, format!("store form_level={OWN} layout=4"));
+        case.finish();
+    }
+
+    #[test]
+    fn a_start_refuses_a_changed_log_header_with_the_status_s_line_and_leaves_the_store_at_level_2()
+    {
+        use rusqlite::config::DbConfig;
+
+        let case = Case::new("status-judged-two-header");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower_to(&data, 2);
+        let writer = records_file(&data);
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the close checkpoint");
+        let marked = writer.execute("UPDATE meta SET clock_mark = clock_mark + 1", []);
+        assert_eq!(marked, Ok(1), "a commit in the log");
+        drop(writer);
+        let records = data.join("records");
+        let main = records.join(tod_store_sqlite::FILE_NAME);
+        let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the store"));
+        let [_, mut changed] = files();
+        assert!(changed.len() > 32, "a log with frames");
+        changed[27] ^= 0xff;
+        fs::write(&log, &changed).expect("the changed header");
+        let before = files();
+        let line = format!(
+            "stores: {}: the record store's adapter refused the store: compare the log with the engine's \
+             index failed: other error, code 0",
+            data.display()
+        );
+        assert_eq!(refused(&case, "stores"), line);
+        assert!(files() == before, "the store file and the log");
+        assert_eq!(level(&data), 2, "behind the word and two starts");
         case.finish();
     }
 

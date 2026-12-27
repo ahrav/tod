@@ -102,10 +102,10 @@ fn a_rested_slot_gains_credit_again_behind_a_pass_that_is_not_slack() {
         assert_eq!(pass(1, PassKind::Quiet), 16, "a rested slot");
         assert_eq!(pass(0, PassKind::Ended(EndCause::PeerGone)), 16);
         assert_eq!(pass(1, PassKind::Quiet), 32, "the rest was lifted");
-        assert_eq!(pass(0, PassKind::Started), 58, "a run's start");
-        assert_eq!(pass(0, PassKind::Ended(EndCause::PeerGone)), 58);
+        assert_eq!(pass(0, PassKind::Started), 60, "a run's start");
+        assert_eq!(pass(0, PassKind::Ended(EndCause::PeerGone)), 60);
         read(kernel);
-        assert_eq!(credit(run), 58, "a read outside the marks");
+        assert_eq!(credit(run), 60, "a read outside the marks");
     });
 }
 
@@ -305,12 +305,12 @@ fn an_end_mark_that_holds_both_flags_credits_the_start_and_rests_the_slot() {
             ended: false,
         };
         run.pass(slot, mark);
-        assert_eq!(credit(run), 26);
+        assert_eq!(credit(run), 28);
         ctx.marked(None, &[], || {
             read(kernel);
             answers(PassKind::Quiet)
         });
-        assert_eq!(credit(run), 26, "a rested slot");
+        assert_eq!(credit(run), 28, "a rested slot");
     });
 }
 
@@ -443,9 +443,9 @@ fn a_taskless_run_s_failure_names_the_intake_cost_that_carries_its_bound() {
     });
     let case = scenario(vec![vec![held_pump(2..=2)], vec![role]], waves.collect());
     let report = run(case, CASE, 0, Oracle::Off);
-    assert_eq!((report.fault_calls, report.liveness_calls), (0, 55));
+    assert_eq!((report.fault_calls, report.liveness_calls), (0, 57));
     let detail = report.failure.expect("the loop reaches the bound").detail;
-    let text = "the liveness phase reached its bound of 55 port calls, 29 for the intake of its arrivals with one call of headroom and 26 for the passes of its workers, where";
+    let text = "the liveness phase reached its bound of 57 port calls, 29 for the intake of its arrivals with one call of headroom and 28 for the passes of its workers, where";
     assert!(detail.starts_with(text), "{detail}");
 }
 
@@ -503,26 +503,26 @@ fn a_started_pass_raises_the_bound_of_its_phase_and_the_run_s_cap() {
         (
             false,
             MOST_CALLS,
-            [1_226, 0],
-            "the run reached its cap of 1226 port calls across both phases",
+            [1_228, 0],
+            "the run reached its cap of 1228 port calls across both phases",
         ),
         (
             false,
             1_210,
-            [1_210, 42],
-            "the run reached its cap of 1252 port calls across both phases",
+            [1_210, 46],
+            "the run reached its cap of 1256 port calls across both phases",
         ),
         (
             false,
             0,
-            [0, 54],
-            "the liveness phase reached its bound of 54 port calls, 28 planned and 26 for the passes of its workers, where",
+            [0, 56],
+            "the liveness phase reached its bound of 56 port calls, 28 planned and 28 for the passes of its workers, where",
         ),
         (
             true,
             0,
-            [0, 96],
-            "the liveness phase reached its bound of 96 port calls, 56 planned, 14 for the intake of its arrivals and 26 for the passes of its workers, where",
+            [0, 98],
+            "the liveness phase reached its bound of 98 port calls, 56 planned, 14 for the intake of its arrivals and 28 for the passes of its workers, where",
         ),
     ];
     for (tasked, faults, calls, text) in rows {

@@ -1,0 +1,38 @@
+use std::io;
+
+/// On Linux, `forbid` sets both limits of `RLIMIT_CORE` to 1 byte, or to 0 where the hard limit is already 0. On other
+/// Unix targets, `forbid` sets both limits to 0. On Linux, `forbid` then disables process dumpability.
+///
+/// # Errors
+///
+/// `forbid` returns the OS error if `libc::getrlimit` or `libc::setrlimit` fails or, on Linux, if `libc::prctl` fails.
+/// The limits that `libc::setrlimit` set stay in place after a failed `libc::prctl`.
+pub fn forbid() -> io::Result<()> {
+    let mut held = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `held` is valid for writing throughout the call, and `libc::getrlimit` keeps no pointer to it.
+    if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut held) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cap = libc::rlim_t::from(cfg!(target_os = "linux"));
+    let least = held.rlim_max.min(cap);
+    let lowered = libc::rlimit {
+        rlim_cur: least,
+        rlim_max: least,
+    };
+    // SAFETY: `lowered` is valid for reading throughout the call, and `libc::setrlimit` keeps no pointer to it.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const lowered) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dumpable: libc::c_ulong = 0;
+        // SAFETY: With `PR_SET_DUMPABLE`, `libc::prctl` takes one more integer by value and no pointer.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, dumpable) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
