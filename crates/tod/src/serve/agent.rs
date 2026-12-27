@@ -121,8 +121,8 @@ mod configured {
     fn needed<T>(name: &str, value: &Option<OsString>, form: Form<T>) -> Result<T, String> {
         let absent = || format!("agent: {name}: absent");
         let value = value.as_ref().ok_or_else(absent)?;
-        let judged = |text: &&str| !text.contains('\0') && !text.contains(NO_UNIT);
-        let formed = value.to_str().filter(judged).and_then(form);
+        let admitted = |text: &&str| !text.contains('\0') && !text.contains(NO_UNIT);
+        let formed = value.to_str().filter(admitted).and_then(form);
         formed.ok_or_else(|| format!("agent: {name}: outside its form"))
     }
 
@@ -152,7 +152,8 @@ mod configured {
             home: &Path,
             clock: Arc<dyn Clock>,
         ) -> Result<Made, Refusal> {
-            let runner = child_runner(Launch::new(""))?;
+            let starts_no_program = Launch::new("");
+            let runner = child_runner(starts_no_program)?;
             runner.on_submit(launch);
             let client = Box::new(ChildClient {
                 path: client,

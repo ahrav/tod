@@ -43,13 +43,22 @@ starts sessions. The start also resolves the program's path, the first word of `
 one shown path. The program's own words stay as configured. Where that path does not resolve at the start, it is handed
 on as it stands.
 
-**Limit.** A start does not refuse a root for its place. A root below a home, or under one of the unit's fixed covers
+**Limit: a start does not refuse a root for its place.** A root below a home, or under one of the unit's fixed covers
 (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue`), or with a byte in its path that the unit's spelling does not
 admit, starts no session: the peer's judgement refuses the unit, and each session leaves the line with the word `unit`.
-The restart bound then raises its alert. The start does not repeat that judgement, because the repository's own cases
-start configured services on roots below Cargo's target directory, which can stand below a home, and a switch that turns
-a refusal off for them would be one more seam of the entry. A program below a home shows the unit its one file and no
-other file of its install.
+A root whose path is no UTF-8 fails each launch, which leaves the service's own line. The restart bound then raises its
+alert. The start does not repeat that judgement, because the repository's own cases start configured services on roots
+below Cargo's target directory, which can stand below a home, and a switch that turns a refusal off for them would be
+one more seam of the entry.
+
+**Limit: the program's path is resolved once, at the start.**
+
+- A program below a home shows the unit its one file and no other file of its install.
+- A program below a home that is configured by a link does not start: the unit shows the file it leads to, and the link
+  itself stands under the unit's cover of the homes. Each session leaves the line with the word `link`. A deployment
+  names the file itself.
+- Where the path does not stand at the start, or an upgrade removes the file it led to, each session leaves the line
+  with the word `unit` until the service starts again.
 
 ## The launch walks no tree
 
@@ -72,7 +81,8 @@ among them leads to, unharmed. A link in the place of one of the two directories
 - *What this bounds.* A launch makes the same few calls whatever stands in the two directories. `ChildRunner::submit`
   calls it under the lock of its starts and in the worker's pass, so the time of a removal would stand there. No tree is
   walked, so its depth, a mount below it and a directory without its owner's write bit do not matter.
-- *What it costs.* A task whose directory holds a foreign entry gets no session until a hand removes that entry. Under a
+- *What it costs.* A task whose directory holds a foreign entry gets no session until a hand removes that entry. Each
+  such launch leaves one line on the service's error stream with the task's id and the kind of the failure. Under a
   unit no program can bring that about. A session under the test variable has no unit, and there a second session of one
   task needs the first one's files removed ahead of it.
 

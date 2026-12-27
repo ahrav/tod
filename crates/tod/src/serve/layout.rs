@@ -143,7 +143,7 @@ impl Layout {
     }
 
     /// `foreign` lists `self.tod` and returns the first name in byte order outside `DATA`, `HEALTH`, `HEALTH_NEW`,
-    /// `HEALTH_NEXT`, `CLIENT` and the staging names. The listing's descriptor closes before `foreign` returns.
+    /// `HEALTH_NEXT`, `CLIENT`, the staging names and, with a `triage_cap`, `AGENT`. The listing's descriptor closes before `foreign` returns.
     pub(crate) fn foreign(&self) -> io::Result<Option<OsString>> {
         let mut first: Option<OsString> = None;
         for entry in fs::read_dir(&self.tod)? {
@@ -157,7 +157,7 @@ impl Layout {
     }
 
     /// `crowded` counts entries in `self.tod` whose names fall outside `KEPT` (`DATA`, `HEALTH`, `HEALTH_NEW`,
-    /// `HEALTH_NEXT`, `CLIENT`) toward `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of
+    /// `HEALTH_NEXT`, `CLIENT`) and, with a `triage_cap`, outside `AGENT` toward `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of
     /// <LEFTOVERS>")` for a count at or above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors
     /// from `self.leftovers()`.
     pub fn crowded(&self) -> io::Result<Option<String>> {

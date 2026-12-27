@@ -1,10 +1,11 @@
 # A triage session is handed the prompt and three typed values of its own task
 Area: Triage
 
-Ticket 551. On a service configured for the agent, each task of the source `triage` starts one session through
-`tod peer`. This file states what that session is handed. It is the first shipped code path that starts a triage
-session, and `bundle.json` is the first file that hands a host read to a session, so the question of a task's facts
-(OQ-B3 of issue 517) returns here.
+Ticket 551. On a service configured for the agent, each grant of a task of the source `triage` starts one `tod peer`,
+whose course hosts at most one session. It hosts none for an empty delivery, for a finding whose report stands, and for
+a run that finishes an earlier one. This file states what a session is handed. It is the first shipped code path that
+starts a triage session, and `bundle.json` is the first file that hands a host read to a session, so the question of a
+task's facts (OQ-B3 of issue 517) returns here.
 
 **The ruling.** None is recorded yet. The decision panel reads the form as built. Until its ruling stands in this file
 the pull request stays a draft, no line of it lands, and no session of a real program starts.
@@ -25,23 +26,48 @@ no unit shows it to a program: `551-the-launch-hook-the-error-stream-s-setting-a
   payload's bytes are never copied, so an unknown member, a spelling and white space of the sender do not reach it.
 - *No locator.* A locator is a sender's text of up to 2,048 bytes and can hold a signed address. A session's unit
   reaches no address, so it could open none.
-- *Nothing of another task.* Each read names the task of the submit. The launch hands the program no store handle and
-  no path of the data directory.
-- *The build and the invariant are a sender's text,* of at most 256 bytes each. A program reads them as data beside
-  its instructions, and a sender can write words there that read as an instruction. What bounds the effect is what a
-  session can do: it answers one of four forms, `check` judges the form, and the course sends one effect to the private
-  sink alone. A sender could so bring about a report or a suppression of its own failure.
-- *No credential.* The words, the one pair of the peer's environment and the written files hold configured values,
-  paths, the goal file and typed values. The configured values are public.
+- *Nothing of another task is handed over.* A value reaches the files only where its row names the task of the submit
+  and stands in that task's compartment. The launch hands the program no store handle and no path of the data directory.
+  What a session can reach by itself is wider, as the next section says.
+- *No credential of the service or of the configuration.* The words, the one pair of the peer's environment and the
+  written files hold configured values, which are public, paths, the goal file and values of the task's own rows. A
+  sender's text is not scanned for a credential: a token in an `invariant` reaches `bundle.json` as it stands.
+- *The bound.* The prompt stands inside `PROMPT_MAX`, 65,536 bytes, by a compile-time assertion over the goal file's
+  length and the longest path that the system takes, so no launch can pass it.
 
-**Which task gets a session.** The launch reads the task's row and its scope's row ahead of every write. It goes on
-only where that scope publishes to the private sink's id alone and that id is not the owner's destination. A task with
-no row, a scope with no row and every other publish set fail the launch. A start refuses such a registration, so on a
-service this check guards a state that no start admits.
+## What a sender's words can bring about
+
+The build and the invariant are a sender's text, of at most 256 bytes each. Host code reads them as data. A program can
+read them as an instruction, and the prompt does not yet say that they are a sender's. What a program that follows them
+could do is bounded as follows.
+
+- *The judgment.* A report or a suppression of the sender's own failure, to the private sink alone. The report's
+  `suspected_cause` holds up to 4,096 bytes of the session's text.
+- *Spend.* A session that answers no admitted form, or `replay` where none is allowed, ends with no judgment, and the
+  task is granted again: eight grants with no step, then a rest that doubles to its ceiling, with no end. Each such
+  grant can pay 32 calls. The scope's cap is the one total bound, all tasks of the source share it, and a root keeps the
+  cap of its first start (limits L6 and L19 of issue 533).
+- *One tool call,* whose command holds the build behind the grammar of issue 523. No program starts for it in this
+  increment.
+- *What it reads.* A unit hides the data directory, the agent's directory, the homes and its fixed covers. A session can
+  read every other file that the service's user can read (limit L25). What it reads can leave in the bodies of its
+  provider calls, which the trace keeps, and in `suspected_cause`. `var/tod/client`, the health file and a drained root
+  that an operator keeps aside are such files. So a deployment keeps a root aside below a home, or under another user,
+  before a configured service starts.
+
+## Which task gets a session
+
+The launch reads the task's row and its scope's row ahead of every write. It goes on only where that scope publishes to
+the private sink's id alone and that id is not the owner's destination. A task with no row, a scope with no row and
+every other publish set fail the launch. A start refuses such a registration, so on a service this check guards a state
+that no start admits.
 
 **The line that names the file is the path alone.** Section 2.13 of the companion of issue 533 writes it so. The goal
-file still says "You are handed no record of the failure", which is no longer true of a bundle's session. That file is
-in work under issue 523, so this ticket leaves its bytes and asks the campaign's lead for the change of the sentence.
+file still says "You are handed no record of the failure", which is no longer true of a bundle's session, and it does
+not say that the file holds a sender's text. A session that trusts the sentence can answer `new` for every bundle and
+never open the file, and the paid session then adds nothing to the report. The goal file is in work under issue 523, so
+this ticket leaves its bytes and asks the campaign's lead for the change of the sentence. It is due ahead of the first
+session of a real program.
 
 ## The sentences this ends or narrows
 

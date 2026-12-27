@@ -15,7 +15,7 @@ use tod_core::records::{DestinationId, Key, TaskId};
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
 use super::layout::{AGENT, DATA, INPUTS, Layout, SESSIONS, WORK};
-use super::setup::{Opened, sink};
+use super::setup::sink;
 use crate::session::{PROMPT_MAX, Settings};
 use crate::triage::inputs::Snapshot;
 use crate::triage::session::{self, GOAL};
@@ -31,7 +31,7 @@ pub enum Unlaunched {
     Read(PortError),
     Publish,
     Session(session::Unlaunched),
-    HandOver(ErrorKind),
+    Files(ErrorKind),
 }
 
 impl From<Unlaunched> for PortError {
@@ -42,33 +42,38 @@ impl From<Unlaunched> for PortError {
 }
 
 pub struct Launcher {
-    pub records: Arc<dyn RecordStore>,
-    pub blobs: Arc<dyn BlobStore>,
+    records: Arc<dyn RecordStore>,
+    blobs: Arc<dyn BlobStore>,
     pub destination: DestinationId,
     settings: Settings,
     inputs: PathBuf,
-    unit: Vec<OsString>,
+    options: Vec<OsString>,
     runtime: String,
 }
 
 impl Launcher {
-    pub fn new(agent: &Agent, layout: &Layout, opened: &Opened) -> io::Result<Self> {
+    pub fn new(
+        agent: &Agent,
+        layout: &Layout,
+        records: Arc<dyn RecordStore>,
+        blobs: Arc<dyn BlobStore>,
+    ) -> io::Result<Self> {
         let tod = fs::canonicalize(layout.tod())?;
         let (cover, hide) = (tod.join(AGENT), tod.join(DATA));
         let program = PathBuf::from(&agent.program[0]);
         let show = fs::canonicalize(&program).unwrap_or(program);
-        let wrap = agent.wrap.iter().map(|word| ("--wrap", word.into()));
-        let paths = [
-            ("--hide", hide),
-            ("--cover", cover.clone()),
-            ("--show", show),
-        ];
-        let paths = paths.map(|(name, path)| (name, path.into_os_string()));
-        let limit = ("--output-limit", MAX_OUTPUT.to_string().into());
-        let options = wrap.chain(paths).chain([limit]);
+        let mut options: Vec<OsString> = Vec::new();
+        for word in &agent.wrap {
+            options.extend(["--wrap".into(), word.into()]);
+        }
+        options.extend(["--hide".into(), hide.into()]);
+        options.extend(["--cover".into(), cover.clone().into()]);
+        options.extend(["--show".into(), show.into()]);
+        // The peer reads its own options up to the first word of the link, so the link's limit stands last.
+        options.extend(["--output-limit".into(), MAX_OUTPUT.to_string().into()]);
         Ok(Self {
-            records: opened.records.clone(),
-            blobs: opened.blobs.clone(),
+            records,
+            blobs,
             destination: sink(),
             settings: Settings {
                 sessions: cover.join(SESSIONS),
@@ -77,21 +82,17 @@ impl Launcher {
                 program: agent.program.clone(),
             },
             inputs: cover.join(INPUTS),
-            unit: options
-                .flat_map(|(name, value)| [name.into(), value])
-                .collect(),
+            options,
             runtime: format!("/run/user/{}", layout.user()),
         })
     }
 
     pub fn launch(&self, task: TaskId) -> Result<Launch, Unlaunched> {
-        if !self
-            .publishes_to_the_sink_alone(task)
-            .map_err(Unlaunched::Read)?
-        {
+        let published = self.publishes_to_the_sink_alone(task);
+        if !published.map_err(Unlaunched::Read)? {
             return Err(Unlaunched::Publish);
         }
-        let failed = |error: io::Error| Unlaunched::HandOver(error.kind());
+        let failed = |error: io::Error| Unlaunched::Files(error.kind());
         let name = task.to_string();
         let session = self.settings.sessions.join(&name);
         cleared(&session, &[PROMPT, BUNDLE]).map_err(failed)?;
@@ -101,8 +102,8 @@ impl Launcher {
         let (mut words, read) = launched.map_err(Unlaunched::Session)?;
         let inputs = self.inputs.join(&name);
         handed_over(&session, &inputs, read).map_err(failed)?;
-        let own = ["--inputs".into(), inputs.into_os_string()];
-        words.splice(3..3, own.into_iter().chain(self.unit.iter().cloned()));
+        let own = ["--inputs".into(), inputs.into()];
+        words.splice(3..3, own.into_iter().chain(self.options.iter().cloned()));
         let launch = Launch::new(IMAGE).env("XDG_RUNTIME_DIR", &self.runtime);
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }
@@ -125,22 +126,18 @@ impl Launcher {
 /// `cleared` removes `files` from the directory `dir` and then `dir`. Any other entry stays, and the removal of `dir`
 /// fails.
 fn cleared(dir: &Path, files: &[&str]) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-        Ok(found) if !found.is_dir() => return Err(ErrorKind::NotADirectory.into()),
-        Ok(_) => {}
+    if fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir()) {
+        for file in files {
+            absent(fs::remove_file(dir.join(file)))?;
+        }
     }
-    for file in files {
-        absent(&dir.join(file))?;
-    }
-    fs::remove_dir(dir)
+    absent(fs::remove_dir(dir))
 }
 
-fn absent(file: &Path) -> io::Result<()> {
-    match fs::remove_file(file) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+fn absent(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        removed => removed,
     }
 }
 
@@ -156,7 +153,7 @@ fn handed_over(session: &Path, inputs: &Path, read: Snapshot) -> io::Result<()> 
         let prompt = OpenOptions::new().append(true).open(session.join(PROMPT));
         prompt?.write_all(format!("{}\n", path.display()).as_bytes())?;
     }
-    absent(inputs)?;
+    absent(fs::remove_file(inputs))?;
     private(inputs, &read.into_bytes())
 }
 

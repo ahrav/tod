@@ -42,6 +42,7 @@ mod wire {
         inputs: Option<Inputs>,
         test: bool,
     ) -> Ended {
+        let task = inputs.as_ref().map(|inputs| inputs.task);
         let mut course: Box<dyn Course> = match inputs {
             None => Box::new(Plain::default()),
             Some(Inputs { file, task }) => match Snapshot::read(&file) {
@@ -50,11 +51,16 @@ mod wire {
             },
         };
         let host = over(io::stdin().lock(), io::stdout().lock());
-        if test {
-            return run_course(host, Some(link), &mut *course);
+        let ended = if test {
+            run_course(host, Some(link), &mut *course)
+        } else {
+            let hosting = unit.map(|unit| SessionUnit::new(link.image, link.words, unit));
+            run_course(host, hosting, &mut *course)
+        };
+        match (ended, task) {
+            (Ended::NoStep, Some(task)) => Ended::NoResult(task, Cause::Host),
+            _ => ended,
         }
-        let hosting = unit.map(|unit| SessionUnit::new(link.image, link.words, unit));
-        run_course(host, hosting, &mut *course)
     }
 }
 

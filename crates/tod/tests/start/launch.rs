@@ -11,10 +11,10 @@ use tod::link::shape::shaped;
 use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
 use tod::serve::layout::Layout;
-use tod::serve::wire::Wired;
-use tod::triage::inputs::{Bundle, Delivered, Snapshot};
-use tod::triage::judgment::{Delivery, Observed};
+use tod::triage::inputs::{Bundle, Delivered, Outcome, Snapshot};
+use tod::triage::judgment::{Delivery, Observed, Replay};
 use tod_core::message::OWNER;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::model_access::{ModelFault, ProviderRequest};
@@ -22,9 +22,10 @@ use tod_core::ports::record_store::{
     Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
 };
 use tod_core::records::{
-    Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey,
-    DestinationId, Event, EventId, EventKind, ModelVersion, Scope, ScopeId, Serves, SourceId, Task,
-    TaskId, Timestamp,
+    Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, ModelVersion,
+    Operation, OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId, Timestamp, Trigger,
+    Wait, WaitState,
 };
 use tod_runner_child::Launch;
 
@@ -53,19 +54,15 @@ pub fn put(records: &dyn RecordStore, record: Record) {
     records.commit(put).expect("a new row");
 }
 
-struct Service {
-    case: Case,
-    wired: Wired,
-}
+struct Service(Case);
 
 impl Service {
     fn new(name: &str) -> Self {
-        configured::close_inherited();
         let case = Case::new(name);
-        let launch = configured::child("fixed");
-        let wired = configured::wired(&case, configured::names(), launch);
-        let wired = wired.expect("a configured root wires");
-        Self { case, wired }
+        let layout = case.layout();
+        layout.make().expect("the service's directories");
+        layout.make_agent().expect("the agent's directories");
+        Self(case)
     }
 
     fn launcher(&self, layout: &Layout, publish: &[&str], payload: &str) -> Launcher {
@@ -81,15 +78,13 @@ impl Service {
     ) -> Launcher {
         let agent = agent::judged(names).expect("the names stand");
         let agent = agent.expect("a configured service");
-        let launcher = Launcher::new(&agent, layout, &self.wired.opened);
-        let mut launcher = launcher.expect("the root resolves");
         let (records, blobs) = stored(publish, payload);
-        (launcher.records, launcher.blobs) = (Arc::new(records), Arc::new(blobs));
-        launcher
+        let launcher = Launcher::new(&agent, layout, Arc::new(records), Arc::new(blobs));
+        launcher.expect("the root resolves")
     }
 
     fn agent(&self) -> PathBuf {
-        self.case.root().join("var/tod/agent")
+        self.0.root().join("var/tod/agent")
     }
 
     fn places(&self) -> [PathBuf; 3] {
@@ -98,8 +93,7 @@ impl Service {
     }
 
     fn finish(self) {
-        drop(self.wired);
-        self.case.finish();
+        self.0.finish();
     }
 }
 
@@ -156,7 +150,7 @@ fn delivered(payload: &str, bundle: Option<Bundle>) -> Snapshot {
 #[test]
 fn a_task_whose_scope_publishes_to_another_set_than_the_private_sink_is_not_launched() {
     let service = Service::new("start-launch-publish");
-    let layout = service.case.layout();
+    let layout = service.0.layout();
     let refused = |publish: &[&str], destination: &str| {
         let mut launcher = service.launcher(&layout, publish, STORED);
         launcher.destination = id(destination);
@@ -172,13 +166,15 @@ fn a_task_whose_scope_publishes_to_another_set_than_the_private_sink_is_not_laun
     let launcher = service.launcher(&layout, &["private"], STORED);
     let unknown = TaskId::mint(AT, 8).expect("a time inside the id range");
     assert_eq!(launcher.launch(unknown), Err(Unlaunched::Publish));
+    let error = PortError::from(Unlaunched::Publish);
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
     assert!(launcher.launch(task()).is_ok(), "the private sink alone");
     service.finish();
 }
 
 fn words(service: &Service, program: &str, show: &str) -> Vec<OsString> {
     let [session, work, inputs] = service.places();
-    let data = service.case.root().join("var/tod/data");
+    let data = service.0.root().join("var/tod/data");
     let mut words: Vec<OsString> = vec!["peer".into(), session.into(), work.into()];
     words.extend(["--inputs".into(), inputs.into()]);
     words.extend(["--wrap", "/usr/bin/wrap", "--wrap", "--user"].map(OsString::from));
@@ -196,7 +192,7 @@ fn expected(service: &Service) -> Launch {
 }
 
 fn launched(service: &Service, words: Vec<OsString>) -> Launch {
-    let made = fs::symlink_metadata(service.case.root()).expect("the case's root");
+    let made = fs::symlink_metadata(service.0.root()).expect("the case's root");
     let launch = Launch::new("/proc/self/exe").host_errors();
     let launch = launch.env("XDG_RUNTIME_DIR", format!("/run/user/{}", made.uid()));
     words.into_iter().fold(launch, Launch::arg)
@@ -207,7 +203,7 @@ fn a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_w
     // SAFETY: `umask` takes one integer and touches no memory of this process.
     unsafe { libc::umask(0o022) };
     let service = Service::new("start-launch-bundle");
-    let launcher = service.launcher(&service.case.layout(), &["private"], STORED);
+    let launcher = service.launcher(&service.0.layout(), &["private"], STORED);
     let [session, work, inputs] = service.places();
     let bundle = Bundle {
         finding: finding("b 7", 300, "i\" 2").expect("a finding"),
@@ -238,7 +234,7 @@ fn a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_w
 #[test]
 fn a_task_of_an_empty_delivery_is_handed_the_goal_file_alone() {
     let service = Service::new("start-launch-empty");
-    let launcher = service.launcher(&service.case.layout(), &["private"], EMPTY);
+    let launcher = service.launcher(&service.0.layout(), &["private"], EMPTY);
     let [session, work, inputs] = service.places();
     let launch = launcher.launch(task()).expect("a launch");
     assert_eq!(launch, expected(&service));
@@ -275,14 +271,14 @@ fn the_words_of_a_launch_give_the_link_the_output_limit_and_the_configured_pairs
 #[test]
 fn an_entry_that_no_launch_wrote_fails_the_launch_and_stays_with_what_it_leads_to() {
     let service = Service::new("start-launch-planted");
-    let launcher = service.launcher(&service.case.layout(), &["private"], STORED);
+    let launcher = service.launcher(&service.0.layout(), &["private"], STORED);
     let [session, work, _] = service.places();
-    let outside = service.case.root().join("outside");
+    let outside = service.0.root().join("outside");
     fs::create_dir(&outside).expect("a directory outside the session");
     fs::write(outside.join("prompt.md"), "kept").expect("a file outside the session");
     let failed = |kind, at: &Path| {
         let launch = launcher.launch(task());
-        assert_eq!(launch, Err(Unlaunched::HandOver(kind)), "{}", at.display());
+        assert_eq!(launch, Err(Unlaunched::Files(kind)), "{}", at.display());
         assert!(fs::symlink_metadata(at).is_ok(), "{}", at.display());
         let kept = fs::read_to_string(outside.join("prompt.md"));
         assert_eq!(kept.expect("the file outside"), "kept");
@@ -306,14 +302,14 @@ fn an_entry_that_no_launch_wrote_fails_the_launch_and_stays_with_what_it_leads_t
 #[test]
 fn a_root_and_a_program_behind_a_link_are_handed_to_the_unit_by_the_paths_they_lead_to() {
     let service = Service::new("start-launch-linked");
-    let link = service.case.root().join("link");
-    symlink(service.case.root(), &link).expect("a link to the root");
+    let link = service.0.root().join("link");
+    symlink(service.0.root(), &link).expect("a link to the root");
     let layout = Layout::new(&link).expect("the root behind the link");
     assert!(layout.tod().starts_with(&link), "the link is kept");
     let launcher = service.launcher(&layout, &["private"], EMPTY);
     let launch = launcher.launch(task()).expect("a launch");
     assert_eq!(launch, expected(&service));
-    let [installed, program] = ["installed", "program"].map(|name| service.case.root().join(name));
+    let [installed, program] = ["installed", "program"].map(|name| service.0.root().join(name));
     fs::write(&installed, "").expect("the installed program");
     symlink(&installed, &program).expect("a link to the program");
     let [installed, program] = [installed, program].map(|path| path.display().to_string());
@@ -330,18 +326,13 @@ fn a_root_and_a_program_behind_a_link_are_handed_to_the_unit_by_the_paths_they_l
 fn a_configured_start_alone_makes_the_agent_s_directories_and_judges_each_as_its_own() {
     // SAFETY: `umask` takes one integer and touches no memory of this process.
     unsafe { libc::umask(0o022) };
-    let service = Service::new("start-agent-made");
-    let agent = service.agent();
-    assert_eq!(names(&agent), ["inputs", "sessions", "work"]);
-    let Service { case, wired } = service;
-    drop(wired);
+    configured::close_inherited();
+    let case = Case::new("start-agent-made");
     let start = |names| configured::wired(&case, names, configured::child("fixed"));
-    for dir in [
-        agent.clone(),
-        agent.join("inputs"),
-        agent.join("sessions"),
-        agent.join("work"),
-    ] {
+    assert!(start(configured::names()).is_some(), "a first start");
+    let agent = case.root().join("var/tod/agent");
+    assert_eq!(names(&agent), ["inputs", "sessions", "work"]);
+    for dir in ["", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
         assert_eq!(mode(&dir), 0o700, "{}", dir.display());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("a wider mode");
         assert!(
@@ -429,4 +420,56 @@ fn a_body_that_the_link_shapes_passes_the_adapter_s_check_and_is_refused_unshape
     assert_eq!(sent.as_bytes(), body, "the shaped body alone is sent");
     client.finish();
     case.finish();
+}
+
+#[test]
+fn a_stored_judgment_and_a_replay_s_outcome_are_handed_to_the_peer() {
+    let service = Service::new("start-launch-reads");
+    let (records, blobs) = stored(&["private"], STORED);
+    let scope = ScopeId::mint(AT, 1).expect("a time inside the id range");
+    let home = CompartmentId::of(scope);
+    let blob = |bytes: &[u8]| blobs.put(home, bytes).expect("a stored blob");
+    let serves = Serves::Finding(finding("b 7", 300, "i\" 2").expect("a finding"));
+    let report = EffectKind::new("report").expect("a kind");
+    let own = OperationId::derive(home, task(), serves, &report, &id("private"));
+    let hash = blob(b"judged");
+    let judged = Operation::new(own, task(), hash, id("private"), scope, home, AT);
+    put(&records, Record::Operation(judged));
+    let job = CorrelationId::mint(AT, 1).expect("a time inside the id range");
+    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(job, task(), on, AT, rule, scope, home, AT);
+    wait.state = WaitState::Completed;
+    put(&records, Record::Wait(wait));
+    let source = SourceId::new("triage").expect("a source");
+    let key = DeliveryId::new(source, DeliveryKey::new("job").expect("a key"));
+    let kind = EventKind::new("tool.completed").expect("a kind");
+    let event = EventId::mint(AT, 2).expect("a time inside the id range");
+    let mut completion = Event::new(event, key, kind, blob(b"exited 3"), scope, home, AT);
+    completion.task = Some(task());
+    (completion.correlation_id, completion.status) = (Some(job), EventStatus::Handled);
+    put(&records, Record::Event(completion));
+    let agent = agent::judged(configured::names()).expect("the names stand");
+    let agent = agent.expect("a configured service");
+    let layout = service.0.layout();
+    let launcher = Launcher::new(&agent, &layout, Arc::new(records), Arc::new(blobs));
+    let launcher = launcher.expect("the root resolves");
+    assert_eq!(launcher.launch(task()), Ok(expected(&service)));
+    let [_, _, inputs] = service.places();
+    let read = Snapshot::read(&inputs).expect("the inputs read");
+    assert_eq!(read.intended(), Some(&(own, b"judged".to_vec())));
+    let exited = Outcome::Exited(Replay {
+        job,
+        event,
+        exit: 3,
+    });
+    assert_eq!(read.replay(), Some(&exited));
+    service.finish();
+}
+
+#[test]
+fn the_production_host_hands_each_launch_on_unchanged() {
+    let service = Service::new("start-launch-host");
+    let host = tod::serve::Host::system().expect("the production host");
+    assert_eq!((host.on_launch)(expected(&service)), expected(&service));
+    service.finish();
 }

@@ -536,6 +536,30 @@ mod tests {
     }
 
     #[test]
+    fn the_word_peer_takes_one_inputs_file_that_a_task_id_names_beside_a_units_settings_alone() {
+        use super::{Inputs, Line, PEER_USAGE, line};
+
+        let task = TaskId::mint(Timestamp::from_millis(1), 0xabc).unwrap();
+        let file = format!("/i/{task}");
+        let unit = ["--wrap", "/w", "--hide", "h", "--cover", "c"];
+        let words = |own: &[&str]| args(&[&["peer", "s", "w"], own, &["--", "/bin/p"]].concat());
+        let good = [&["--inputs", &*file], &unit[..]].concat();
+        let Ok(Line::PeerForTriage(link, _, inputs)) = line(words(&good)) else {
+            panic!("the triage arm is refused");
+        };
+        assert_eq!(link, args(&["s", "w", "--", "/bin/p"]));
+        let read = PathBuf::from(&file);
+        assert_eq!(inputs, Inputs { file: read, task });
+        for own in [
+            [&unit[..], &["--inputs", "/i/none"]].concat(),
+            [&good[..], &good[..2]].concat(),
+            good[..2].to_vec(),
+        ] {
+            assert_eq!(line(words(&own)), Err(PEER_USAGE), "{own:?}");
+        }
+    }
+
+    #[test]
     fn a_wrapper_word_outside_utf_8_is_refused_where_it_holds_the_variables_name() {
         use std::os::unix::ffi::OsStringExt;
 

@@ -46,8 +46,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   one after the other, so the run needs a host that grants such a reservation.
 - `cargo nextest run -p tod --features agent --test start`, the cases behind the feature `agent`, which no default build
   of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer`, the wired cases of a session, the
-  cases of a service configured for the agent and the cases of the session's unit, which pass where the path of Cargo's
-  target directory holds ASCII letters, digits and `/._-+@` alone
+  cases of a service configured for the agent, the cases of the session's unit and those of the launch of a triage
+  session, which pass where the path of Cargo's target directory holds ASCII letters, digits and `/._-+@` alone
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
   the other test targets that start the service, in the build that holds the feature `agent`, where a service with no

@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read as _};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use tod_core::message::is_owner_bound;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
@@ -30,7 +31,7 @@ pub struct Delivered {
     pub bundle: Option<Bundle>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bundle {
     pub finding: SubjectId,
     pub observed: Observed,
@@ -84,24 +85,20 @@ impl From<Inputs> for Snapshot {
     }
 }
 
-/// The bounds of a typed bundle and of the reads of a stored judgment and of a replay's result, in bytes.
+/// The most bytes of a typed bundle with its locators, of a stored judgment and of a replay's result, summed. No locator
+/// stands in the file, whose JSON form writes a byte of the judgment in up to four.
 pub const INPUTS_MAX: u64 = 164_368;
 
 type Handed = (
-    Option<(DeliveryKey, EventId, ContentHash, Option<(SubjectId, Seen)>)>,
+    Option<(DeliveryKey, EventId, ContentHash, Option<Bundle>)>,
     Option<(OperationId, Vec<u8>)>,
     Option<(CorrelationId, Option<(EventId, u8)>)>,
 );
-type Seen = (String, u64, String);
 
 impl Snapshot {
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         let delivered = self.delivered.map(|Delivered { delivery, bundle }| {
-            let bundle = bundle.map(|Bundle { finding, observed }| {
-                let seen = (observed.build, observed.seed, observed.invariant);
-                (finding, seen)
-            });
             (delivery.key, delivery.event, delivery.payload, bundle)
         });
         let replay = self.replay.map(|outcome| match outcome {
@@ -127,14 +124,7 @@ impl Snapshot {
                 event,
                 payload,
             },
-            bundle: bundle.map(|(finding, (build, seed, invariant))| Bundle {
-                finding,
-                observed: Observed {
-                    build,
-                    seed,
-                    invariant,
-                },
-            }),
+            bundle,
         });
         let replay = replay.map(|(job, exited)| match exited {
             Some((event, exit)) => Outcome::Exited(Replay { job, event, exit }),

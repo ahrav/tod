@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use tod_core::records::{
     ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind, EventId, OperationId,
     Statement, SubjectId, Task, TaskId,
@@ -17,7 +17,7 @@ pub struct Delivery {
     pub payload: ContentHash,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observed {
     pub build: String,
     pub seed: u64,

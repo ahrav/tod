@@ -8,10 +8,15 @@ directories have a file each.
 
 `ChildRunner::on_submit` takes a function from a task to a launch. It is a method of the runner's type and no item of a
 port. `submit` calls the function behind its check of the id, under the lock that it holds from that check to the record
-of the run. So one free id runs the function once, and a repeated submit runs nothing.
+of the run. So each submit of a free id runs the function once, and a repeated submit runs nothing. The function calls
+no `submit`, `set_launch` or `on_submit` of the same runner, since that lock is held. That the call stands under the
+lock is a review rule: no case fails where it stands outside, as the cases submit one after another.
 
 - *A function that fails accepts nothing.* Its error is the error of `submit`, and the id stays free. The service's
-  function answers `Unavailable`, and the worker ends the wake as not started.
+  function answers `Unavailable`, and the worker ends the wake as not started. The worker keeps the kind alone, so the
+  construction site writes the cause as one line to the service's error stream:
+  `tod serve: task <32 hex of the task's id>: no session is launched: <the cause>`. The cause is a value of `Unlaunched`
+  and holds no byte of a delivery.
 - *The order inside `submit`:* the window's join, the check of the id, the reaper thread's start, the function, the
   child's start. A reaper thread that does not start costs no launch.
 - *`new` and `set_launch` keep their forms.* Each gives one launch for every task. The last call of `set_launch` or
@@ -22,8 +27,14 @@ of the run. So one free id runs the function once, and a repeated submit runs no
 
 **The function of the service** is `Launcher::launch` in `crates/tod/src/serve/launch.rs`. The construction site hands
 it to the hook in the place of the launch that started no program. `Host::on_launch` receives each launch that it
-returns. The program is `/proc/self/exe`, so `tod peer` starts from the running service's own image, also where the file
-was replaced since. The path is a constant and no name of the environment.
+returns. The program is `/proc/self/exe`, so `tod peer` starts from the running service's own image. The path is a
+constant and no name of the environment.
+
+**Limit: a replaced binary ends the sessions until the next start.** Where the file of the running service was replaced
+or removed, the peer still starts from the old image. It then resolves its own path for the unit, finds no file and
+starts no unit, so each session leaves the line with the word `unit`. The file on the session's unit states this for a
+file replaced since the peer began. On a service the time runs from the service's start. A deployment starts the service
+again with the replacement.
 
 ## The error stream's setting
 
@@ -45,9 +56,10 @@ usage text. The word turns the triage arm on. A line without it runs the plain c
 The service's launch writes the unit's settings, `--inputs`, and the policy's output limit as the two words
 `--output-limit` and the number. The spelling as one word would read as a pair of the program's environment and would
 turn the link's shaping off with no message, so a case reads the limit back from the link's own parser. No word names a
-model, since the link removes that member. The one pair of the peer's environment is
-`XDG_RUNTIME_DIR=/run/user/<id>`, where `<id>` is what `stores::run_user` reads, as the peer spells it for the unit's
-client. The grace is the runner's default of 2 seconds.
+model, since the link removes that member. The one pair of the peer's environment is `XDG_RUNTIME_DIR=/run/user/<id>`,
+where `<id>` is what `stores::run_user` reads, as the peer spells it for the unit's client. The peer does not read it:
+`SessionUnit` makes the same pair for the client by itself. The form is that of section 2.13 of the companion of issue
+533. The grace is the runner's default of 2 seconds.
 
 ## The triage arm and the inputs file
 
@@ -68,14 +80,21 @@ A session that the call cap of issue 523 ends leaves the line with the word `cut
 `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md` left to this ticket, and with it the closed set of
 that file is whole.
 
-**Limit: four ways out leave no line.** A triage run can end with no step and no line where the course exits at the wake
-context, where the report that it read stands in another state than `Confirmed`, where the effect that it asked stands
-in another state than `Confirmed`, and at a second `Session` move. The first two come ahead of any session. The third
-can stand behind a session. `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md` says of the first
-three: "The ticket of the triage launch gives the three their word in the closed set of causes, beside the first caller
-that shows the line." This ticket gives them none. Its scope names the word `cut` alone, and landed cases of
-`peer/mod.rs` hold the ending with no line for the second and the third. Such a task is read from its operation's row
-and from the `restarts` alert.
+**Every ending of the triage arm with no step leaves its line.** Under the plain course `Ended::NoStep` is an ending
+with no line. Under the triage arm the peer knows the task from the inputs file's name, so `peer::host::run` turns that
+ending into the line with the word `host`. The word gains one meaning: what the host answered gave the course no way on.
+It covers the exit at a wake context that the inputs do not fit, a report that stands in another state than `Confirmed`,
+an effect that stands in another state than `Confirmed`, a second `Session` move, and a run whose wake context never
+came. `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md` left the first three to this ticket: "The
+ticket of the triage launch gives the three their word in the closed set of causes, beside the first caller that shows
+the line." The loop returns `Ended::NoStep` as before, so no landed case of it changes.
+
+**What leaves no line of the peer.** A run that the worker ends at its deadline, at its turn cap or at a stop ends the
+peer by a signal (limit L7 of issue 533). It is read from the trace.
+
+**Limit: a refused act reads `document`.** A session that answers `replay` where the course allows none ends with the
+word `document`, as a document out of its form does. The act stands in the trace of no record, so the two are not told
+apart.
 
 **Limit: a `Stepped` reply is paired with any request.** `Shell::settle` ends a run as stepped where that reply answers
 a request that was no step and the course exits. The kernel sends it for a step alone. This ticket changes no line of
@@ -100,9 +119,10 @@ The landed files keep their bytes.
 - `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "Under the child-process runner the peer's
   error stream is the null device, so a case is the one reader today." The service's error stream is the reader.
 - `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`: "As of this ticket no shipped path runs the
-  triage course." The peer of a configured service runs it. The sentence on the three ways out is quoted above.
+  triage course." The peer of a configured service runs it.
 - `523-a-session-makes-at-most-32-provider-calls-and-can-ask-a-repl.md`: "With this ticket five ways out end so: those
-  three, the cut and a second `Session` move." The cut now ends as `Ended::NoResult` with the word `cut`.
+  three, the cut and a second `Session` move." The cut now ends as `Ended::NoResult` with the word `cut`, and the triage
+  arm gives the four others the word `host`.
 - `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`: "A line of `tod peer` holds at least one
   `--wrap`, one `--hide` and one `--cover`, or none of the four options; every other line reads its usage text". A line
   with the four can also hold `--inputs`.

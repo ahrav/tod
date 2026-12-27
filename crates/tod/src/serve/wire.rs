@@ -77,7 +77,8 @@ pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
     /// The listener's workers share `producer` for intake appends. Field order releases the service's `producer`
-    /// reference while `Opened::lease` holds the data directory.
+    /// reference while `Opened::lease` holds the data directory. `agent` stands ahead of `opened` for the same reason: the
+    /// runner's launch function holds both stores.
     pub producer: Arc<IntakeSpool>,
     pub agent: Option<Made>,
     pub opened: Opened,
@@ -166,10 +167,16 @@ pub fn wire(
             #[cfg(feature = "agent")]
             let made = args.agent.as_ref().map(|(agent, on_launch)| {
                 let tod = layout.tod().display();
-                let launcher = Launcher::new(agent, &layout, &opened);
+                let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
+                let launcher = Launcher::new(agent, &layout, records, blobs);
                 let launcher = launcher.map_err(refused(Reason::Stores, tod))?;
                 let on_launch = on_launch.clone();
-                let launch = move |task| Ok(on_launch(launcher.launch(task)?));
+                let launch = move |task| {
+                    let launched = launcher.launch(task).inspect_err(|found| {
+                        super::said(format!("task {task}: no session is launched: {found:?}"));
+                    });
+                    Ok(on_launch(launched?))
+                };
                 agent
                     .made(launch, program, layout.client(), Arc::new(steady()))
                     .map_err(refused(Reason::Stores, "the process's descriptors"))

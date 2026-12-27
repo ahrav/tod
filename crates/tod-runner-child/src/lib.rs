@@ -87,10 +87,6 @@ struct Starts {
     ended: VecDeque<CorrelationId>,
 }
 
-fn every(launch: Launch) -> Launches {
-    Box::new(move |_| Ok(launch.clone()))
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -100,7 +96,7 @@ impl ChildRunner {
     pub fn new(launch: Launch) -> Self {
         Self {
             starts: Mutex::new(Starts {
-                launch: every(launch),
+                launch: Box::new(move |_| Ok(launch.clone())),
                 reaper: None,
                 ended: VecDeque::new(),
             }),
@@ -110,11 +106,12 @@ impl ChildRunner {
 
     /// Later starts use `launch`; a live run keeps its child.
     pub fn set_launch(&self, launch: Launch) {
-        lock(&self.starts).launch = every(launch);
+        self.on_submit(move |_| Ok(launch.clone()));
     }
 
-    /// Later starts use the launch that `launch` returns for the task of the submit. `submit` calls it once for each
-    /// free id, under the lock of the starts. An error from it is the error of `submit` and leaves the id free.
+    /// Later starts use the launch that `launch` returns for the task of the submit. Each `submit` of a free
+    /// id calls it once, under the lock of the starts, so `launch` calls no `submit`, `set_launch` or `on_submit` of this
+    /// runner. An error from it is the error of `submit` and leaves the id free.
     pub fn on_submit(&self, launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static) {
         lock(&self.starts).launch = Box::new(launch);
     }
@@ -166,7 +163,8 @@ impl Runner for ChildRunner {
             Some(reaper) => reaper.clone(),
             None => starts.reaper.insert(reaper::start()?).clone(),
         };
-        let run = Run::start(&(starts.launch)(task)?, reaper)?;
+        let launch = (starts.launch)(task)?;
+        let run = Run::start(&launch, reaper)?;
         lock(&self.runs).insert(correlation, (task, run));
         Ok(Submitted::New)
     }

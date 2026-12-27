@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use tod::triage::judgment::{Delivery, Observed};
 use tod_core::ports::failure_bundles::finding;
 use tod_core::records::{
     CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventId, EventStatus, Key,
-    OperationId, ScopeId, Serves, Task, TaskState, Timestamp,
+    OperationId, OperationState, ScopeId, Serves, Task, TaskState, Timestamp,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::WakeContext;
@@ -22,16 +22,18 @@ use tod_runner_child::wire;
 use crate::agent::Act;
 use crate::configured::{self, Client, Door};
 use crate::peer::{guarded, task};
-use crate::peer_loop::{Sessions, VARIABLE};
+use crate::peer_loop::{QUIET, Sessions, VARIABLE};
 use crate::support::{self, Case, Log, START, StoreClock};
 
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
-/// So a process of it whose first word is `peer` becomes the built `tod`, and only under the test variable.
+/// The test binary runs the built `tod` only when the test variable is set and the first and fourth arguments are
+/// `peer` and `--inputs`, respectively.
 extern "C" fn become_tod() {
     let words: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if words.first().is_some_and(|word| word == "peer") {
+    let arm = [words.first(), words.get(3)];
+    if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
             let _ = Command::new(TOD).args(words).exec();
         }
@@ -110,7 +112,18 @@ fn an_inputs_file_that_does_not_read_inside_its_bound_ends_the_run_with_no_step_
         let mut peer = arm(&sessions);
         let first = asked(&mut peer);
         assert_eq!(first, Some(RunRequest::WakeContext), "a file at the bound");
-        assert_eq!(ended(peer), (Some(1), String::new()));
+        assert_eq!(ended(peer), (Some(1), line(task(), "host")));
+        fs::remove_file(file(&sessions)).expect("the inputs file is removed");
+        let made = Command::new("mkfifo").arg(file(&sessions)).status();
+        assert!(made.expect("the program mkfifo").success());
+        let mut peer = arm(&sessions);
+        let writer = File::options().write(true).open(file(&sessions));
+        let mut writer = writer.expect("the FIFO opens beside its reader");
+        let past = writer.write_all(&padded(INPUTS_MAX + 1));
+        past.expect("the peer reads one byte past the bound");
+        assert_eq!(asked(&mut peer), None, "a file that does not end");
+        assert_eq!(ended(peer), (Some(1), line(task(), "host")));
+        drop(writer);
         sessions.finish();
     });
 }
@@ -169,19 +182,51 @@ fn a_session_past_the_call_cap_ends_with_no_step_and_the_one_line_of_the_word_cu
     });
 }
 
+#[test]
+fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_host() {
+    guarded("the built peer", || {
+        let acts = [
+            Act::Result(QUIET.to_owned()),
+            Act::End("end_turn".to_owned()),
+        ];
+        let sessions = Sessions::new("arm-unconfirmed", &acts);
+        let (context, inputs, _) = bundled();
+        let (home, serves) = (context.task.compartment, context.task.serves);
+        fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
+        let mut peer = arm(&sessions);
+        assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
+        reply(&mut peer, &RunReply::WakeContext(context));
+        assert!(matches!(asked(&mut peer), Some(RunRequest::Read(_))));
+        reply(&mut peer, &RunReply::Refused(RunRefusal::Denied));
+        let Some(RunRequest::RequestEffect(effect)) = asked(&mut peer) else {
+            panic!("the session's judgment is requested");
+        };
+        let own = OperationId::derive(home, task(), serves, &effect.kind, &effect.destination);
+        reply(&mut peer, &RunReply::Effect(own, OperationState::Unknown));
+        assert_eq!(asked(&mut peer), None, "no step");
+        assert_eq!(ended(peer), (Some(1), line(task(), "host")));
+        sessions.finish();
+    });
+}
+
 const ENTRY: &str =
     "triage_arm::the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone";
 const BUNDLE: &str = r#"{"build":"b","seed":7,"invariant":"i","artifacts":[]}"#;
 
-/// The role is the delivery's body, and its one word is the value of `TOD_AGENT`.
+/// The role is the delivery's body. Its first word is the value of `TOD_AGENT`, and a second one names a directory that
+/// leaves ahead of the delivery.
 fn serve(body: &str, words: &[OsString]) -> ! {
     let root = std::env::current_dir().expect("the case's root");
     let (keys, log) = (support::keys(), Log::default());
     let (client, door) = (Client::new(&keys), Door::new(&keys));
     let body = format!(r#"{{"v":1,"feed":"dst","id":"d-1","body":{body}}}"#);
     let (mut posted, seen) = (false, log.clone());
+    let leaves = words.get(1).map(|dir| root.join(dir));
     let wait = Box::new(move |_| {
         if !std::mem::replace(&mut posted, true) {
+            if let Some(dir) = &leaves {
+                fs::remove_dir(dir).expect("the directory leaves");
+            }
             let answer = door.post("/v1/intake", body.as_bytes());
             assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
         }
@@ -201,12 +246,17 @@ fn serve(body: &str, words: &[OsString]) -> ! {
     exit(i32::from(status))
 }
 
-fn served(body: &str, program: &str, judge: impl FnOnce(&Path, String, Task, EventStatus)) {
+fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, EventStatus)) {
     let case = Case::new("start-arm");
-    let program = program.replace("{root}", case.root().to_str().expect("a UTF-8 root"));
+    let root = case.root().to_str().expect("a UTF-8 root");
+    let words: Vec<_> = words
+        .iter()
+        .map(|word| word.replace("{root}", root))
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let script = "echo canary >&2; echo started >ran\n";
     fs::write(case.root().join("program"), script).expect("the program's script");
-    let command = support::rerun(ENTRY, body, case.root(), &[&program]);
+    let command = support::rerun(ENTRY, body, case.root(), &words);
     let ran = support::ran_with(command, "the service", "");
     assert_eq!(ran.status.code(), Some(0), "{ran:?}");
     let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
@@ -227,7 +277,7 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         ("/nonexistent/program", "link", false),
         ("/bin/sh {root}/program", "failed", true),
     ] {
-        served(BUNDLE, program, |root, errors, task, event| {
+        served(BUNDLE, &[program], |root, errors, task, event| {
             assert_eq!(errors, line(task.id, word), "{program}");
             let read = (task.state, event);
             assert_eq!(read, (TaskState::Running, EventStatus::Pending), "{word}");
@@ -235,7 +285,18 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
             assert_eq!(place.join("ran").exists(), ran, "{program}");
         });
     }
-    served("null", "/nonexistent/program", |_, errors, task, event| {
+    let words = ["/nonexistent/program", "var/tod/agent/sessions"];
+    served(BUNDLE, &words, |_, errors, task, event| {
+        let cause = "Session(Session(Directory(NotFound)))";
+        let line = format!(
+            "tod serve: task {}: no session is launched: {cause}\n",
+            task.id
+        );
+        assert_eq!(errors, line);
+        let read = (task.state, event);
+        assert_eq!(read, (TaskState::Running, EventStatus::Pending));
+    });
+    served("null", &words[..1], |_, errors, task, event| {
         assert_eq!(errors, "", "the course hosts no session");
         let read = (task.state, event);
         assert_eq!(read, (TaskState::Done, EventStatus::Handled));
