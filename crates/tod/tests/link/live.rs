@@ -147,6 +147,46 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
     });
 }
 
+#[test]
+fn a_live_link_on_its_named_port_shapes_a_call_by_its_limit_word() {
+    within(|| {
+        let held = held_port();
+        let port = held.local_addr().expect("the held port").port();
+        let post = Act::Post {
+            body: "{}".into(),
+            answer: "1".into(),
+        };
+        let end = Act::End("end_turn".into());
+        let acts = [post, Act::Result(DOCUMENT.into()), end];
+        let case = Case::new("live-limit");
+        let mut link = placed(&case);
+        link.args(["--port", &port.to_string(), "--output-limit", "2000"]);
+        let program = agent::words("agent", Path::new("/dev/null"), &acts);
+        link.args(agent::pairs()).arg("--").args(program);
+        link.env_remove(VARIABLE);
+        let mut live = Live::of(case, link);
+        live.reported();
+        drop(held);
+        write_answer(&mut live.answers, b"").expect("the peer's answer");
+        let shaped = br#"{"max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
+        let call = read_link(&mut live.frames);
+        assert_eq!(call, Ok(LinkFrame::Call(shaped.to_vec())));
+        let report = agent::read_report(&place(&live.case));
+        let address = format!("127.0.0.1:{port}");
+        assert_eq!(
+            report.env[agent::ADDRESS],
+            address,
+            "the port of the link's words"
+        );
+        write_answer(&mut live.answers, b"1").expect("the call's answer");
+        let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
+        assert_eq!(read_link(&mut live.frames), Ok(end));
+        assert_eq!(live.frames.read(&mut [0]).expect("the output's end"), 0);
+        assert_eq!(live.child.ended().status.code(), Some(0));
+        live.case.finish();
+    });
+}
+
 fn unadmitted_behind(answer: &[u8], port: u16) {
     let mut live = Live::new("live-unadmitted", Some(port), refusal_probe());
     live.reported();

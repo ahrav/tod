@@ -432,6 +432,24 @@ mod tests {
     }
 
     #[test]
+    fn the_word_link_takes_the_limit_word_behind_the_port_word_and_keeps_both_values() {
+        use super::{LINK_USAGE, Line, line};
+
+        let both = ["--port", "8470", "--output-limit", "2000"];
+        let rest = ["A=1", "--", "/bin/p"];
+        let Ok(Line::Link(link)) = line(args(&[&["link", "s", "w"], &both[..], &rest].concat()))
+        else {
+            panic!("the two words in their order are refused");
+        };
+        assert_eq!(link.port, NonZeroU16::new(8470));
+        assert_eq!(link.limit.map(u32::from), Some(2000));
+        assert_eq!(link.pairs, [("A".to_owned(), "1".to_owned())]);
+        let swapped = [&both[2..], &both[..2]].concat();
+        let swapped = args(&[&["link", "s", "w"], &swapped[..], &rest].concat());
+        assert_eq!(line(swapped), Err(LINK_USAGE));
+    }
+
+    #[test]
     fn the_word_peer_takes_the_words_of_link_and_keeps_them_as_given() {
         use super::{Line, PEER_USAGE, line};
 
