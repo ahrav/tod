@@ -191,37 +191,48 @@ impl Kernel {
         charge: Cost,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
-            let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
-                return Ok(Plan::Done(false));
-            };
-            let correlation = match target {
-                Settlement::Correlation(id) => id,
-                Settlement::Reserved(hold) | Settlement::Dead(hold, _) => {
-                    let mut named = row
-                        .holds
-                        .iter()
-                        .filter(|h| h.correlation == hold.correlation);
-                    if named.next() != Some(hold)
-                        || (matches!(target, Settlement::Dead(..)) && named.next().is_some())
-                    {
-                        return Ok(Plan::Done(false));
-                    }
-                    hold.correlation
-                }
-            };
-            match row.settle(correlation, charge) {
-                Settle::NoHold => Ok(Plan::Done(false)),
-                Settle::Overflow => Err(KernelError::OutOfRange),
-                Settle::Settled(next) => {
-                    let mut put =
-                        Transaction::new().put(Record::Spend(next), Expect::Version(version));
-                    if let Settlement::Dead(_, lease) = target {
-                        put = put.fence(lease.task, lease.token);
-                    }
-                    Ok(Plan::Commit(put, true))
-                }
-            }
+            let settled = self.settled_row(scope, &target, charge)?;
+            Ok(settled.map_or(Plan::Done(false), |put| Plan::Commit(put, true)))
         })
+    }
+
+    /// `settled_row` returns `Ok(None)` when the spend row or matching hold is missing. `settled_row` adds the
+    /// lease's fence to the put for `Settlement::Dead` alone.
+    pub(crate) fn settled_row(
+        &self,
+        scope: ScopeId,
+        target: &Settlement<'_>,
+        charge: Cost,
+    ) -> Result<Option<Transaction>, KernelError> {
+        let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
+            return Ok(None);
+        };
+        let correlation = match target {
+            Settlement::Correlation(id) => *id,
+            Settlement::Reserved(hold) | Settlement::Dead(hold, _) => {
+                let mut named = row
+                    .holds
+                    .iter()
+                    .filter(|h| h.correlation == hold.correlation);
+                if named.next() != Some(*hold)
+                    || (matches!(target, Settlement::Dead(..)) && named.next().is_some())
+                {
+                    return Ok(None);
+                }
+                hold.correlation
+            }
+        };
+        match row.settle(correlation, charge) {
+            Settle::NoHold => Ok(None),
+            Settle::Overflow => Err(KernelError::OutOfRange),
+            Settle::Settled(next) => {
+                let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                Ok(Some(match target {
+                    Settlement::Dead(_, lease) => put.fence(lease.task, lease.token),
+                    _ => put,
+                }))
+            }
+        }
     }
 
     /// `run` is the run that starts under `lease`. A failed read or commit ends the pass, and each hold settled ahead
