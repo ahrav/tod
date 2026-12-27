@@ -171,6 +171,10 @@ pub(crate) fn fault(ending: Ending, error: &[u8]) -> ModelError {
             ModelFault::Invalid,
             "the client did not start or refused its input",
         ),
+        Ending::Held => (
+            ModelFault::Overloaded,
+            "the host held the call ahead of its client's start",
+        ),
         Ending::Exited(253) => (ModelFault::Unauthorized, "the client found no credentials"),
         Ending::Exited(254) => service_fault(error),
         Ending::Exited(_) | Ending::Killed => (

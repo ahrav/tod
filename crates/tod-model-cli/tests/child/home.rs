@@ -50,6 +50,7 @@ impl Home {
             home: self.0.clone(),
             deadline_ms,
             clock: clock.clone(),
+            attempts: Default::default(),
         };
         (client, clock)
     }

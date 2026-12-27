@@ -1,0 +1,114 @@
+# A child that a model call gives up is kept, counted and collected later
+Area: Model access adapter
+
+Ticket 568. `crates/tod-model-cli/src/attempts.rs` holds the count of a client value's attempts, the children that
+returned attempts left behind and the reap of a child. `ChildClient` holds it as its fifth public member, `attempts`.
+The given values stay four.
+
+**What this ends.** Three limits of `544-a-model-call-starts-the-platform-s-client-as-one-child.md`:
+
+1. "A child that the system holds in an uninterruptible wait past the reap's last poll, or whose kill was refused, is
+   reaped by nobody until the host process ends." Such a child is now kept, and a later attempt collects it.
+2. "Nothing counts what such attempts leave, so their processes, threads, descriptors and buffers add up across calls
+   with no bound." The attempts in flight and the kept children are now counted against a bound. The rest of the
+   sentence stands for the threads of a pipe and for a process that the client started.
+3. "The reap's bound counts polls: it is about one second on an idle host and longer on a loaded one." The reap now also
+   ends by a figure on the given clock.
+
+**What this narrows.** In the same entry:
+
+- "On every way out, a panic of the clock among them, the child's state is read, the child is killed where it still
+  runs, and its exit is then polled every millisecond, at most 1,000 times." From the 250th poll on, the clock can end
+  the polls earlier.
+- "Behind a refused kill nothing is polled." That stands, and the child is now kept.
+- "So an attempt can outlast its deadline by the start and by the reap, and the ticket that constructs the adapter
+  leaves room for both under the kernel's bound." The reap's share now has a figure, below.
+- "No case observes that bound." A case now ends a reap at its 1,000th poll, and one ends a reap at the figure.
+- "No case observes that, nor the return behind a refused kill: a case would have to count the signals or refuse one,
+  which takes a new seam." The seam stands: a switch under `#[cfg(test)]` that a unit case sets for its own thread. The
+  crate's one function that sends a kill reads it. Cases now observe the return behind a refused kill. No case observes
+  the failed wait that the first half names.
+- "It is `None` where the hold of the text reached 16,385 bytes, where its read failed, and where the attempt ended
+  `Killed` or `NotStarted` with no text read." The same holds for `Held`.
+
+In `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md`:
+
+- "It returns an `Exchange`: how the client ended (`Exited(status)`, `Killed` or `NotStarted`), its output and its error
+  text." The endings are now four, with `Held`.
+- "So a code that the table does not list charges the hold, and the seam's implementor returns `NotStarted` only where
+  it sent nothing." The same duty holds for `Held`.
+
+In `544-a-region-s-budget-admits-a-call-before-its-child-starts.md`:
+
+- "The ticket that constructs the adapter sets any limit on callers at the same time." The client value now sets one.
+- "`Overloaded` reads the same for a full budget here and for a service that is not ready." It also reads the same for a
+  held call. The fault's detail tells the three apart.
+
+**The bound.** `LIVE_ATTEMPTS` is 8. An attempt judges its form first. Then, under one lock, it serves the kept children
+and compares the attempts in flight plus the kept children with the bound. At the bound or above, it starts nothing and
+ends `Held`. Below it, the attempt counts itself in flight. On every way out, a failed start and a panic among them, it
+leaves the count, or its child becomes one kept entry in the same step. So one client value holds at most eight
+children. The service's loop steps one worker, which makes one provider call at a time, so 8 leaves seven places for
+what attempts left behind. It is a working figure until a host run of a deployment names another.
+
+**The new ending.** `Held` says that the implementation sent nothing, for a cause that passes. The class table of ticket
+543 gains one row, and each landed row stays:
+
+| The exchange ended | Class |
+|---|---|
+| held ahead of the client's start | `Overloaded` |
+
+The call charges zero, and its recovery is `BackOff`. The fault's detail is "the host held the call ahead of its
+client's start". It names no cause, since a later ticket ends a second cause `Held`. The call keeps its units in its
+region's window and its id stays spent, as for a call that ends `NotStarted`.
+
+**The kept children.** An attempt gives its child up where it returns while the child still runs. The entry holds the
+child's handle and whether a kill of it succeeded. It holds no pipe end, since an attempt takes all three from the
+handle ahead of its first thread. Each later attempt that passes the checks of form reads each kept child's state. One
+that has exited is collected and its entry goes. One that runs and whose kill never succeeded is sent the kill. No
+thread serves the entries: a kept child is rare, and a thread would be one more thing to own.
+
+**The end of a reap.** Behind a kill that succeeded, the child's exit is polled every millisecond. The reap ends at the
+first of three:
+
+1. the child's exit;
+2. the 1,000th poll;
+3. from the 250th poll on, a reading of the given clock that is `REAP_MS` or more past the attempt's last reading. That
+   is the reading that reached the deadline, unless the attempt gave up ahead of it.
+
+So an attempt returns within one poll of `REAP_MS` past that reading, the start aside, wherever its first 250 polls take
+no longer than `REAP_MS`. `REAP_MS` is 2,000, the figure that the child-process runner gives a kill and its reap. It is
+a working figure too.
+
+**Why the first 249 polls read no clock.** Three landed cases count the clock's readings while a killed child dies:
+
+- `a_child_that_never_ends_is_killed_and_reaped_at_the_deadline`
+- `a_deadline_beyond_the_clock_range_ends_at_its_last_reading`
+- `a_deadline_counts_from_the_reading_ahead_of_the_start`
+
+A killed child needed up to 63 polls on a loaded host, so 250 is about four times the longest count read. A reap on the
+clock alone would change those three cases. A figure read behind all 1,000 polls would only lengthen a reap.
+
+**On a way out by a panic** the clock is read no more. The child is killed, the 1,000 polls run, and a child that
+outlives them is kept.
+
+**Limits.**
+
+- A reap whose first 250 polls take longer than `REAP_MS` is bounded by those polls.
+- The three cases named above turn red where a killed child needs 250 polls to die.
+- A kept child that never exits holds its place for the value's life. Eight of them refuse every call until the host
+  process ends.
+- A panic of the clock inside the reap leaves the child to the 1,000 polls of a way out by a panic. The polls made ahead
+  of that panic are not counted among them, so such a way out makes at most 1,999.
+- No case observes the 1,000 polls of a way out by a panic, nor that they read no clock. Where only a reading could end
+  the reap, such a case would never end.
+- The three threads of a child's pipes stay uncounted until the ticket behind this one. A process that the client
+  started can hold a pipe, and with it a thread and its buffer, after the client itself was collected.
+- A start that fails for a passing shortage of the host still ends `NotStarted`, as each failed start does.
+- Only an attempt that passes the checks of form serves the kept children. Without one, a child that has exited stays
+  uncollected.
+- A client value that is dropped collects none of its kept children.
+- The bound is one client value's. A process that builds two values has two bounds.
+- The gap between a reading of the child's state and its kill, which entry 544 names for a host that ignores `SIGCHLD`,
+  also stands ahead of the kill that a later attempt sends.
+- Tod's trace stores the class alone, so it does not show how many calls the bound refused.
