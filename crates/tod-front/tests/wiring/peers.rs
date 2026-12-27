@@ -47,6 +47,7 @@ struct Progress {
     ended: bool,
     first_count: Option<i64>,
     rows: Vec<String>,
+    posts: Vec<(usize, thread::JoinHandle<Vec<u8>>)>,
     silent: Vec<&'static str>,
 }
 
@@ -105,6 +106,17 @@ fn runtime(progress: &Shared, socket: &mut TcpStream) -> Option<()> {
             format!("{:+}", now - first)
         });
         let row = format!("runtime: {head} || {body} || descriptors {more}");
+        if let Ok(mut post) = socket.try_clone() {
+            // The row includes bytes that `post` yields past `body` before EOF or a read error, so the comparison
+            // detects trailing data.
+            let past = thread::spawn(move || {
+                let mut past = Vec::new();
+                let _ = post.read_to_end(&mut past);
+                past
+            });
+            let at = progress.rows.len();
+            progress.posts.push((at, past));
+        }
         progress.rows.push(row);
         drop(progress);
         let _ = socket.write_all(&answer("202 Accepted", "", ""));
@@ -275,6 +287,13 @@ impl Peers {
         let connections_of_the_wait = 1;
         let progress = mem::take(&mut *self.progress.lock().unwrap());
         let mut rows = progress.rows;
+        for (at, past) in progress.posts {
+            let past = past.join().expect("the end of a post's connection");
+            let past = String::from_utf8_lossy(&past);
+            if let Some((document, figure)) = rows[at].rsplit_once(" || ") {
+                rows[at] = format!("{document}{past} || {figure}");
+            }
+        }
         for (name, _) in &self.peers {
             let silent = progress.silent.iter().filter(|peer| *peer == name).count();
             let row = format!("{name}: a connection with no whole request");
