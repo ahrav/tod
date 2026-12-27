@@ -251,10 +251,15 @@ and run the same command again. Any other end goes to whoever owns the deploymen
 This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
-since no read of a copy tells one that stopped ahead of its logs. These lines take no such copy and name no place for
-one. A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
+since no read of a copy tells one that stopped ahead of its logs. Take the copy by `a-copy-of-the-data-directory.md` and
+stop here unless its record shows that nothing in it was added, changed or removed since the successful read back at point 3.
+A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
+
+No file of a store is moved or removed by hand (`a-copy-of-the-data-directory.md`, point 6). No file of a copy is laid
+into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 behind a put-back says nothing
+of the blob store where single files were laid (`a-copy-of-the-data-directory.md`, point 6).
 
     copy=$(realpath -e "<the directory of that copy>") && test "$copy" != "${data:?}" && test -f "$copy/records/store.db" && test -d "$copy/blobs" && test -f "$copy/spool/spool.db" && test -f "$copy/sink.jsonl" && echo "$copy"
 
@@ -343,7 +348,7 @@ by the host's `sqlite3` can write the log into the main file ahead of that look 
 run check 1 of step 5, to its good end.
 
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
-of any start. The word has compared the files with their logs ahead of that line (`judge_by`), and a start writes the
+of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
 pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
 service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
