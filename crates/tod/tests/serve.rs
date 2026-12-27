@@ -11022,18 +11022,16 @@ mod the_status_judges_a_root_as_a_start_does {
             found.expect("the log's time") == time
                 && [&main, &log].map(|file| fs::read(file).expect("a file")) == laid
         };
-        let clause = format!(
-            "the record store's adapter refused the store: {}: whole commits stand in this log behind a frame \
-             that fails; copy the data directory aside with the service stopped and run no word on this root",
-            log.display()
-        );
+        let clause = "the record store's adapter refused the store: whole commits stand in the store's log behind a \
+                      frame that fails; copy the data directory aside with the service stopped and run no word on this \
+                      root";
         let judged = format!("stores: {}: {clause}", data.display());
         let task = "0123456789abcdef0123456789abcdef";
         for (name, id, text) in [
-            ("status", None, &judged),
-            ("pause", None, &clause),
-            ("resume", None, &clause),
-            ("cancel", Some(task), &clause),
+            ("status", None, judged.as_str()),
+            ("pause", None, clause),
+            ("resume", None, clause),
+            ("cancel", Some(task), clause),
         ] {
             let ran = word(name, &data, id);
             let line = format!("tod {name}: the stores did not open: {text}\n");
@@ -11080,11 +11078,10 @@ mod the_status_judges_a_root_as_a_start_does {
         fs::write(&log, &changed).expect("the changed page byte");
         let before = files();
         let line = format!(
-            "stores: {}: the record store's adapter refused the store: {}: whole commits stand in this log \
+            "stores: {}: the record store's adapter refused the store: whole commits stand in the store's log \
              behind a frame that fails; copy the data directory aside with the service stopped and run no word \
              on this root",
-            data.display(),
-            log.display()
+            data.display()
         );
         assert_eq!(refused(&case, "stores"), line);
         assert!(files() == before, "the store file and the log");

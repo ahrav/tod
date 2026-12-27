@@ -2757,7 +2757,7 @@ mod adapter {
             let open = |path: &Path| std::fs::File::open(path);
             let adopted = SqliteStore::adopt(connect(&dir), clock(), steps::STEPS, &open, &sync);
             let answers = [adopted, SqliteStore::open(&dir, clock())];
-            let refused = OpenError::CommitsBehindFailingFrame { log: path.clone() };
+            let refused = OpenError::CommitsBehindFailingFrame;
             for answer in answers {
                 assert_eq!(answer.map(drop), Err(refused.clone()), "level {level}");
             }
@@ -11542,13 +11542,9 @@ mod directory_sync {
                 #[track_caller]
                 fn refuses(&self, bytes: &[u8], what: &str) {
                     self.lay(bytes);
-                    let path = fs::canonicalize(log(&self.dir)).expect("the log's path");
-                    let text = format!(
-                        "{}: whole commits stand in this log behind a frame that fails; copy the data \
-                         directory aside with the service stopped and run no word on this root",
-                        path.display()
-                    );
-                    let refusal = OpenError::CommitsBehindFailingFrame { log: path };
+                    let text = "whole commits stand in the store's log behind a frame that fails; copy the data \
+                                directory aside with the service stopped and run no word on this root";
+                    let refusal = OpenError::CommitsBehindFailingFrame;
                     assert_eq!(refusal.to_string(), text, "the whole text");
                     let refusal = Err(refusal);
                     let call = stopped(&self.dir, || {});
@@ -11801,8 +11797,7 @@ mod directory_sync {
                     changed[at(marks[0]) + PAGE_BYTE] ^= 1;
                     write_over(&dir, &changed);
                     let before = bytes(&dir);
-                    let path = fs::canonicalize(log(&dir)).expect("the log's path");
-                    let refusal = Err(OpenError::CommitsBehindFailingFrame { log: path });
+                    let refusal = Err(OpenError::CommitsBehindFailingFrame);
                     let call = stopped(&dir, || {});
                     assert_eq!(call.answer.map(drop), refusal, "from_connection at {level}");
                     let acts = (call.syncs, call.checkpoints);
@@ -11827,9 +11822,7 @@ mod directory_sync {
 
             #[test]
             fn the_refusal_skips_the_cleanup_of_an_empty_log() {
-                let refusal = OpenError::CommitsBehindFailingFrame {
-                    log: PathBuf::new(),
-                };
+                let refusal = OpenError::CommitsBehindFailingFrame;
                 let stands = (0, Some(0), true);
                 for (error, expected) in [(refusal, stands), (OpenError::Meta, (1, None, false))] {
                     let dir = closed_store("settled-refusal");
@@ -11919,7 +11912,7 @@ mod directory_sync {
                 let main = dir.join(FILE_NAME);
                 File::create(&main).expect("make the store file");
                 let share = crate::Share::take(&fs::metadata(&main).expect("read the store file"));
-                let refused = Err(OpenError::CommitsBehindFailingFrame { log: log(&dir) });
+                let refused = Err(OpenError::CommitsBehindFailingFrame);
                 let unlike = Err(OpenError::setting(COMPARE));
                 let judge = |bytes: &[u8], index: Vec<u8>| {
                     fs::write(log(&dir), bytes).expect("make the log");

@@ -6,8 +6,8 @@ the main file keep their bytes. This entry widens the first-use step of
 `347-the-first-use-step-compares-the-log-with-what-the-engine-adm.md` and
 `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` for the record store alone. It ends one sentence
 of entry 455 and widens others of both, each quoted whole under "The landed sentences". Every other line of the two
-entries stands, and no sentence of entries 482 and 493 changes: `read_pair` keeps its rules and its order. The spool's
-and the blob store's steps stay as landed.
+entries stands, and no sentence of entries 482 and 493 changes: `read_pair` keeps its rules and its order. The variant
+holds no path, so entries 36 and 429 stand whole too. The spool's and the blob store's steps stay as landed.
 
 The code is `inspect` and `later_commit` of `crates/tod-store-sqlite/src/lib.rs`. `compare` calls `inspect` ahead of its
 first write of the log.
@@ -34,10 +34,10 @@ filling.
 5. A failed read of a frame answers the system's error at "sync the store's log", as the step's other failed reads of
    the log do.
 
-The refusal is `OpenError::CommitsBehindFailingFrame`, which holds the log's path. Its text, with the path for
-`<log>`:
+The refusal is `OpenError::CommitsBehindFailingFrame`. The variant holds no field, by constraint C7 of issue 19: no
+path enters an error value. Its text:
 
-> `<log>: whole commits stand in this log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
+> `whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
 
 At the refusal the step has written and synced nothing and runs no pass. `open`, `open_as_found` and `from_connection`
 answer it alike, so a start and each word of an operator on a stopped root do.
@@ -47,8 +47,9 @@ ahead of `migrate`, and writes and syncs nothing. A layout step is a commit, and
 that a refusal keeps. Each refusal of `inspect` then comes ahead of the step. Of the present steps this road takes a
 store of layout 1 at form level 3, which no landed build wrote, and a later layout step would take it too.
 
-**What the variant tells a caller.** `log` is the store file's path with `-wal` behind it: the canonical path from
-`open` and `open_as_found`, and the engine's own name for the main file from `from_connection`. The refusal reports a
+**What the variant tells a caller.** A caller of the adapter holds the directory that it opened. A start and
+`tod status` print the service's data directory ahead of the text, as at each landed refusal of the open; `tod pause`,
+`tod resume` and `tod cancel` print the text alone, as they do for the landed ones. The refusal reports a
 pattern of marks and proves no lost commit. It promises the bytes of the log and of the main file. The engine's
 recovery rebuilds the index at the connection's first read. `settle` runs no cleanup of an empty log behind this
 refusal, as behind "compare the log with the engine's index".
@@ -173,22 +174,6 @@ record store alone; for the spool and the blob store each sentence stands as it 
   under a passing call's; a refusal ahead of the salts check writes nothing, and a retry over an unchanged log and
   index does the same work over the same pages." Now: a call that the walk refuses passes those three checks too, and
   it reads frames behind the count alone and writes nothing.
-
-### Entry 36
-
-- `36-create-apart-from-open-the-check-order-one-reason-for-a-dama.md`, line 28: "No variant holds a path or the
-  engine's message text." Now: one variant, `CommitsBehindFailingFrame`, holds the log's path, and its `Display` and
-  `Debug` text print it, since an operator has to keep that file ahead of another open. C7 of issue 19 is narrowed for
-  this one value and for the lines that print it. Every other variant holds no path, and no variant holds the engine's
-  message text.
-
-### Entry 429
-
-- Lines 92 to 94, and again at lines 183 to 185: "A cause can hold the path of a main file under the root that the
-  operator gave, the words of an error kind, and an adapter's own words: a variant's name with its numbers, a sentence,
-  or a step with its class and code." Now: the record store's words for this refusal also hold the path of its log.
-- Lines 185 to 186: "The port error's text of `pause` and `resume` holds the adapter's own words and no path, payload
-  byte or engine message." It stands: this refusal is the open's, ahead of each call of the port.
 
 ### Entry 455, ended
 

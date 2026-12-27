@@ -750,7 +750,7 @@ impl SqliteStore {
                 if full
                     && !keep
                     && error != OpenError::setting(COMPARE)
-                    && !matches!(error, OpenError::CommitsBehindFailingFrame { .. })
+                    && error != OpenError::CommitsBehindFailingFrame
                     && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
@@ -1365,8 +1365,7 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
         _ => [word(24), word(28)],
     };
     if head[16..24] == salts && later_commit(log, end..length, frame, &head, sum)? {
-        let log = sidecar(main, "-wal");
-        return Err(OpenError::CommitsBehindFailingFrame { log });
+        return Err(OpenError::CommitsBehindFailingFrame);
     }
     Ok((frames > 0).then_some((end, salts, sum)))
 }
