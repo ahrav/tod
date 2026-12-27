@@ -33,6 +33,7 @@ mod status;
 pub mod wire;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -107,14 +108,17 @@ impl ChildRunner {
 
     fn keep_ended(&self, ended: &mut VecDeque<CorrelationId>) {
         let mut runs = lock(&self.runs);
-        for (id, (_, run)) in runs.iter() {
-            if !ended.contains(id) && run.reaped() {
-                ended.push_back(*id);
+        let mut next = Unbounded;
+        while let Some(id) = runs
+            .range((next, Unbounded))
+            .find_map(|(id, (_, run))| (!ended.contains(id) && run.reaped()).then_some(*id))
+        {
+            if ended.len() == ENDED_RUNS_KEPT {
+                let oldest = ended.pop_front().expect("the window is full");
+                runs.remove(&oldest);
             }
-        }
-        let past = ended.len().saturating_sub(ENDED_RUNS_KEPT);
-        for oldest in ended.drain(..past) {
-            runs.remove(&oldest);
+            ended.push_back(id);
+            next = Excluded(id);
         }
     }
 
@@ -1331,6 +1335,25 @@ mod tests {
             runner.poll(first, task())
         });
         assert_eq!(polled, Ok(RunPoll::Idle), "the first run lives on");
+    }
+
+    #[test]
+    fn a_burst_of_reaps_does_not_grow_a_full_windows_allocation() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let first = run_id(0);
+        let (reaped, _) = idle_run(&runner, first);
+        assert_eq!(runner.stop(first, task()), Ok(()));
+        let mut starts = super::lock(&runner.starts);
+        let mut join = |draws: Range<u128>| {
+            super::lock(&runner.runs)
+                .extend(draws.map(|draw| (run_id(draw), (task(), Arc::clone(&reaped)))));
+            runner.keep_ended(&mut starts.ended);
+            starts.ended.capacity()
+        };
+        let full = join(1..N);
+        assert_eq!(join(N..5 * N), full);
+        assert!(starts.ended.iter().copied().eq((4 * N..5 * N).map(run_id)));
+        assert_eq!(super::lock(&runner.runs).len(), ENDED_RUNS_KEPT);
     }
 
     #[test]
