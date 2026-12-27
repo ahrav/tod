@@ -19,15 +19,19 @@ pub mod footprint;
     feature = "listener-https"
 ))]
 pub mod forward;
+pub mod link;
 pub mod load;
 pub mod mix;
 pub mod operator;
+pub mod peer;
 pub mod recovery;
 mod render;
 #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub mod serve;
+pub mod session;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
+pub mod triage;
 
 /// Each bench target shares its measure's name.
 pub const BUDGETS: [(&str, f64); 1] = [("cost_per_accepted_report", 15.54)];

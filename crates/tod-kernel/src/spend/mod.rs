@@ -3,15 +3,27 @@
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle,
-    Spend, Task, TaskState,
+    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, RunId, Scope, ScopeId,
+    Settle, Spend, Task, TaskId, TaskState, TraceEntry,
 };
+use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::Lease;
 
 use crate::gate::is_canonical_store;
+use crate::model::ENDS;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
+
+pub(crate) enum Settlement<'a> {
+    Correlation(CorrelationId),
+    Reserved(&'a Hold),
+    Dead(&'a Hold, &'a Lease),
+}
+
+/// `dead_charge` treats a hold as having reached the bound when its age on the record store's clock is at least
+/// `CALL_BOUND_MS`.
+pub const CALL_BOUND_MS: u64 = 60_000;
 
 impl Kernel {
     /// An admitted hold commits under the lease's fence and a check of the scope row at the version the plan
@@ -34,7 +46,7 @@ impl Kernel {
         correlation: CorrelationId,
         amount: Cost,
     ) -> Result<(), KernelError> {
-        self.reserve_placed(lease, correlation, amount, None)
+        self.reserve_placed(lease, correlation, amount, None, None)
             .map(|_| ())
     }
 
@@ -47,7 +59,8 @@ impl Kernel {
         correlation: CorrelationId,
         amount: Cost,
         quoted: Option<(ScopeId, CompartmentId)>,
-    ) -> Result<ScopeId, KernelError> {
+        call: Option<(RunId, u64)>,
+    ) -> Result<(ScopeId, Hold), KernelError> {
         self.attempt(|| {
             let task_key = Key::Task(lease.task);
             let held = self.fetch::<Task>(task_key.clone())?;
@@ -91,7 +104,11 @@ impl Kernel {
                 let current = self.fetch::<Task>(task_key.clone())?;
                 Ok(current.1 == vt || self.reservation_scope(lease, current)? == scope_id)
             };
-            let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
+            let hold = Hold {
+                call,
+                ..Hold::new(correlation, amount, now)
+            };
+            let refusal = match row.admit(scope.budget.cap(), hold.clone()) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
                     // The put takes one store version of the row, and each hold's settle takes one more.
@@ -105,7 +122,7 @@ impl Kernel {
                             return Ok(Plan::Retry);
                         }
                         let put = fenced.put(Record::Spend(grown), expect);
-                        return Ok(Plan::Commit(put, Ok(scope_id)));
+                        return Ok(Plan::Commit(put, Ok((scope_id, hold))));
                     }
                     KernelError::OutOfRange
                 }
@@ -161,7 +178,8 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
-        self.settle_applied(scope, correlation, charge).map(|_| ())
+        self.settle_applied(scope, Settlement::Correlation(correlation), charge)
+            .map(|_| ())
     }
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
@@ -169,21 +187,101 @@ impl Kernel {
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
-        correlation: CorrelationId,
+        target: Settlement<'_>,
         charge: Cost,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
                 return Ok(Plan::Done(false));
             };
+            let correlation = match target {
+                Settlement::Correlation(id) => id,
+                Settlement::Reserved(hold) | Settlement::Dead(hold, _) => {
+                    let mut named = row
+                        .holds
+                        .iter()
+                        .filter(|h| h.correlation == hold.correlation);
+                    if named.next() != Some(hold)
+                        || (matches!(target, Settlement::Dead(..)) && named.next().is_some())
+                    {
+                        return Ok(Plan::Done(false));
+                    }
+                    hold.correlation
+                }
+            };
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
-                    let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                    let mut put =
+                        Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                    if let Settlement::Dead(_, lease) = target {
+                        put = put.fence(lease.task, lease.token);
+                    }
                     Ok(Plan::Commit(put, true))
                 }
             }
         })
+    }
+
+    /// `run` is the run that starts under `lease`. A failed read or commit ends the pass, and each hold settled ahead
+    /// of it stays settled. A hold for which `dead_charge` returns `NotFound(Key::Task(_))` or `WrongTask` stays
+    /// reserved, and the pass goes on to the next hold. For the dead-hold settlement rules, see
+    /// `docs/decisions/528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`.
+    pub(crate) fn clear_dead_holds(&self, lease: &Lease, run: RunId) -> Result<(), KernelError> {
+        let (task, _) = self.running(lease)?;
+        let Some((row, _)) = self.load::<Spend>(&Key::Spend(task.scope))? else {
+            return Ok(());
+        };
+        for hold in row.holds {
+            let charge = match self.dead_charge(task.id, run, &hold) {
+                Err(KernelError::NotFound(Key::Task(_)) | KernelError::WrongTask) => None,
+                judged => judged?,
+            };
+            if let Some(charge) = charge {
+                self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` leaves the hold reserved; `Some(charge)` gives the amount to settle.
+    fn dead_charge(
+        &self,
+        task: TaskId,
+        starting: RunId,
+        hold: &Hold,
+    ) -> Result<Option<Cost>, KernelError> {
+        let Some((run, position)) = hold.call.filter(|(run, _)| *run != starting) else {
+            return Ok(None);
+        };
+        let age = self
+            .now()?
+            .as_millis()
+            .saturating_sub(hold.reserved_at.as_millis());
+        let at_bound = age >= CALL_BOUND_MS;
+        let label = TraceLabel::Checkpoint;
+        let checkpoint = Key::TraceEntry(run_entry_id(run, label, 0));
+        let checkpoint = self.load::<TraceEntry>(&checkpoint)?;
+        let Some((checkpoint, _)) = checkpoint
+            .filter(|(entry, _)| entry.run == run && entry.kind.as_str() == label.as_str())
+        else {
+            return Ok(None);
+        };
+        let (owner, _) = self.fetch::<Task>(Key::Task(checkpoint.task))?;
+        let ended = matches!(owner.state, TaskState::Done | TaskState::Cancelled);
+        if owner.id != task && !(ended && at_bound) {
+            return Ok(None);
+        }
+        let entry = |label| self.run_entry(run_entry_id(run, label, position), &owner, run, label);
+        if entry(TraceLabel::Request)?.is_none() {
+            return Ok(Some(Cost::from_billionths(0)));
+        }
+        for label in ENDS {
+            if let Some(end) = entry(label)? {
+                return Ok(Some(end.cost.min(hold.amount)));
+            }
+        }
+        Ok(at_bound.then_some(hold.amount))
     }
 }

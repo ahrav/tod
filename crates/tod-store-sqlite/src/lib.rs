@@ -430,6 +430,7 @@ impl SqliteStore {
     /// `LogBudget`. An allocation beyond that limit fails with class `Full` and rolls back.
     ///
     /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
+    /// Where `filled && meta.level < layout::FORM_LEVEL`, a `rewrite` error stops `validate` before `migrate` can update the level in the `meta` row.
     /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
@@ -892,6 +893,8 @@ fn validate(
                 Some(step_room(step_peak(guard, current)?, 0))
             } else if early && layout::fourth_pending(steps, current) {
                 Some(migration_page_limit(guard, 0).map(|_| ()))
+            } else if early && meta.level < layout::FORM_LEVEL {
+                Some(Ok(()))
             } else {
                 None
             };
@@ -905,6 +908,11 @@ fn validate(
             if let Some(budget) = early {
                 budget?;
                 empty_log(connection, main, sync, wait)?;
+            } else if filled && meta.level < layout::FORM_LEVEL {
+                // `migrate` refuses a layout 1 store that contains a record.
+                let wal = sidecar(main, "-wal");
+                let (log, _) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
+                rewrite(connection, main, &log, sync)?;
             }
             (meta, schema) = migrate(connection, steps, main)?;
         }

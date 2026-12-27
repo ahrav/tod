@@ -281,7 +281,7 @@ fn a_slot_that_claims_one_passed_task_without_end_ends_at_the_liveness_bound_by_
         };
         while stage.claim(0, ends) {}
     });
-    ends(&report, 877, 56, Some(task(0)), false);
+    ends(&report, 911, 56, Some(task(0)), false);
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn claims_of_a_task_with_an_open_row_gain_the_landed_credit_alone() {
         assert_eq!(stage.run.spent(), 1 + 4 * SENT);
         while stage.calls(1) {}
     });
-    ends(&report, 224, 56, None, false);
+    ends(&report, 232, 56, None, false);
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn a_slot_whose_every_pass_is_credited_behind_two_claims_of_a_passed_task_ends_b
         let reads = (0..2 * PASS_CREDIT).take_while(read).count();
         assert!(reads < 2_400, "the reads end");
     });
-    ends(&report, 1_354, 56, None, true);
+    ends(&report, 1_358, 56, None, true);
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn a_claim_of_a_passed_task_that_sends_a_call_more_than_its_credit_ends_at_the_l
         stage.store(0, LOST);
         while stage.claim(0, || true) && stage.calls(1) {}
     });
-    ends(&report, 793, 56, Some(task(0)), false);
+    ends(&report, 823, 56, Some(task(0)), false);
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn one_claim_more_than_the_restart_rule_grants_keeps_its_landed_credit_and_meets
         while stage.calls(1) {}
     });
     assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
-    ends(&report, 735, 56, Some(task(0)), false);
+    ends(&report, 763, 56, Some(task(0)), false);
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn each_passed_task_has_a_count_of_claims_of_its_own() {
         );
         while stage.calls(1) {}
     });
-    ends(&report, 1_428, 112, Some(task(1)), false);
+    ends(&report, 1_482, 112, Some(task(1)), false);
 }
 
 #[test]
@@ -403,7 +403,7 @@ fn each_phase_has_a_count_of_claims_of_its_own() {
         }
     });
     assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
-    ends(&report, 693, 56, None, false);
+    ends(&report, 719, 56, None, false);
 }
 
 #[test]
@@ -411,10 +411,10 @@ fn a_claim_gains_two_calls_an_unknown_operation_and_the_landed_credit_alone_unde
     let two: &[OperationState] = &[OperationState::Unknown; 2];
     let beside: &[OperationState] = &[OperationState::Unknown, OperationState::Confirmed];
     for (states, own, credit) in [
-        (LOST, false, 49),
-        (two, false, 51),
-        (beside, false, 49),
-        (LOST, true, 42),
+        (LOST, false, 51),
+        (two, false, 53),
+        (beside, false, 51),
+        (LOST, true, 44),
     ] {
         let report = staged(1, LIVENESS, move |stage| {
             let own = own.then(|| stage.under_the_slot_s_id());
@@ -430,7 +430,7 @@ fn a_claim_gains_two_calls_an_unknown_operation_and_the_landed_credit_alone_unde
 
 #[test]
 fn a_second_start_of_one_claim_keeps_its_landed_credit_inside_the_ceiling() {
-    for (calls, bound, clipped) in [(START, 468, false), (PER_WAKE, 1_304, true)] {
+    for (calls, bound, clipped) in [(START, 470, false), (PER_WAKE, 1_306, true)] {
         let report = staged(1, LIVENESS, move |stage| {
             stage.store(0, LOST);
             assert!(stage.grant(0) && stage.start());
@@ -806,7 +806,7 @@ fn the_text_of_the_run_s_cap_names_the_guard_of_each_phase() {
             .as_ref()
             .expect("the calls reach the cap")
             .detail;
-        let text = "the run reached its cap of 2558 port calls across both phases";
+        let text = "the run reached its cap of 2614 port calls across both phases";
         let guards = [("fault", 0), ("liveness", last)].map(|(phase, nth)| stop(phase, task(nth)));
         assert!(
             detail.starts_with(&format!("{text}{}", guards.concat())),

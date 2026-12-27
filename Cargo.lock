@@ -629,6 +629,8 @@ dependencies = [
 name = "tod"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "postcard",
  "rcgen",
  "rusqlite",
  "rustls",
@@ -676,6 +678,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-front"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+ "rcgen",
+ "rustls",
+ "serde_json",
+]
+
+[[package]]
 name = "tod-host-os"
 version = "0.1.0"
 dependencies = [
@@ -708,6 +720,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-model-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tod-core",
+]
+
+[[package]]
 name = "tod-reference-reader"
 version = "0.1.0"
 dependencies = [
@@ -724,6 +745,13 @@ dependencies = [
  "postcard",
  "tod-core",
  "tod-kernel",
+]
+
+[[package]]
+name = "tod-sandbox-unit"
+version = "0.1.0"
+dependencies = [
+ "tod-core",
 ]
 
 [[package]]

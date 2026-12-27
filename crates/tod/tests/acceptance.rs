@@ -1566,7 +1566,7 @@ mod acceptance {
                         Some(pair) => {
                             drop(last_references(pair));
                             let connection = connect(&root, made.expect("the stores were made"));
-                            assert_eq!(form_level(&connection), 2, "the store was made at level 2");
+                            assert_eq!(form_level(&connection), 3, "the store was made at level 3");
                             lowered = lower(&connection);
                             let changed = connection
                                 .execute("UPDATE meta SET form_level = 1 WHERE id = 1", [])
@@ -1606,7 +1606,7 @@ mod acceptance {
                 let connection = connect(&root, made.expect("the stores were made"));
                 assert_eq!(
                     form_level(&connection),
-                    2,
+                    3,
                     "the second open raised the store"
                 );
                 let after = rows(&connection);
