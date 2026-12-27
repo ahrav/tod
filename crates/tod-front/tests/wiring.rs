@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::net::TcpListener;
 
 use serde_json::{Value, json};
@@ -21,14 +23,12 @@ fn posted(id: &str, document: &str) -> String {
     )
 }
 
-fn read(name: &str) -> String {
-    format!(
-        "reader: GET /systemsmanager/parameters/get?withDecryption=true&name={name} HTTP/1.0 | Host: localhost | X-Aws-Parameters-Secrets-Token: a-token"
-    )
-}
-
 fn three_reads() -> [String; 3] {
-    ["%2Ffront%2Froot", "%2Ffront%2Fkey", "%2Ffront%2Fcert"].map(read)
+    ["root", "key", "cert"].map(|name| {
+        format!(
+            "reader: GET /systemsmanager/parameters/get?withDecryption=true&name=%2Ffront%2F{name} HTTP/1.0 | Host: localhost | X-Aws-Parameters-Secrets-Token: a-token"
+        )
+    })
 }
 
 fn sent(line: &str, principal: &str, body: &str) -> String {
@@ -80,7 +80,7 @@ fn three_served_events(peers: &Peers) {
                 "Content-Type: application/json\r\n",
                 r#"{"a":1}"#,
             ),
-            answer("200 OK", "X: y\r\nContent-Type: text/plain\r\n", "done"),
+            answer("200 OK", "X: y\r\nContent-Type: text/plain\r\n", "done é"),
             answer("400 Bad Request", "Content-Type: text/html\r\n", "no"),
         ]
         .into(),
@@ -101,7 +101,7 @@ fn three_served_events(peers: &Peers) {
         sent("PUT /v1/operator", "arn:two", "two é"),
         posted(
             "id-2",
-            r#"{"body":"done","headers":{"Content-Type":"text/plain"},"statusCode":200}"#,
+            r#"{"body":"done é","headers":{"Content-Type":"text/plain"},"statusCode":200}"#,
         ),
         asked(),
         sent("GET /v1/health", "arn:three", ""),
@@ -193,8 +193,8 @@ fn a_host_under_the_second_root(peers: &Peers) {
         asked(),
         posted("id-2", FAULT),
         asked(),
-        "host: a connection with no request".to_owned(),
-        "host: a connection with no request".to_owned(),
+        "host: a connection with no whole request".to_owned(),
+        "host: a connection with no whole request".to_owned(),
         logged("id-1", refused),
         logged("id-2", refused),
         ended(NO_ANSWER),

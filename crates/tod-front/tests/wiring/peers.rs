@@ -119,14 +119,9 @@ fn runtime(progress: &Shared, socket: &mut TcpStream) -> Option<()> {
     Some(())
 }
 
-type Values = [(&'static str, &'static str, String); 3];
+type Values = Vec<(&'static str, &'static str, String)>;
 
-fn reader(
-    name: &str,
-    values: &Values,
-    progress: &Shared,
-    socket: &mut (impl Read + Write),
-) -> Option<()> {
+fn reader(name: &str, values: &Values, progress: &Shared, socket: &mut TcpStream) -> Option<()> {
     let (head, _) = request(socket).ok()?;
     progress
         .lock()
@@ -219,25 +214,22 @@ impl Peers {
         let (root, first) = host_under("first root", &clients);
         let (_, second) = host_under("second root", &clients);
         let configs = [first, second];
-        let values: Values = [
+        let values = vec![
             ("root", "String", root),
             ("key", "SecureString", front_key.serialize_pem()),
             ("cert", "String", front.pem()),
         ];
-        let others = values.clone();
         let progress = Shared::default();
         let free = || TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+        let reader_at = |port, name, values: Values| {
+            peer(name, port, &progress, move |progress, socket| {
+                reader(name, &values, progress, socket)
+            })
+        };
         let peers = [
             peer("runtime", free(), &progress, runtime),
-            peer("reader", reader_port, &progress, move |progress, socket| {
-                reader("reader", &values, progress, socket)
-            }),
-            peer(
-                "another reader",
-                free(),
-                &progress,
-                move |progress, socket| reader("another reader", &others, progress, socket),
-            ),
+            reader_at(reader_port, "reader", values),
+            reader_at(free(), "another reader", Vec::new()),
             peer("host", free(), &progress, move |progress, socket| {
                 host(&configs, progress, socket)
             }),
@@ -248,15 +240,13 @@ impl Peers {
     pub fn play(&self, scene: Scene, stated: &[String]) {
         let name = scene.name;
         let rows = self.rows(scene);
-        let row = |rows: &[String], at| rows.get(at).map_or("no row", String::as_str).to_owned();
         let differs = (0..rows.len().max(stated.len())).find(|&at| rows.get(at) != stated.get(at));
         if let Some(at) = differs {
+            let stated = stated.get(at).map_or("no row", String::as_str);
+            let rows = rows.get(at..).unwrap_or_default().join("\n  ");
+            let number = at + 1;
             panic!(
-                "{name}: row {} reads\n  {}\nand the case states\n  {}\nand the scene's last row reads\n  {}",
-                at + 1,
-                row(&rows, at),
-                row(stated, at),
-                row(&rows, rows.len() - 1),
+                "{name}: row {number} is stated as\n  {stated}\nand from there the rows read\n  {rows}"
             );
         }
     }
@@ -269,7 +259,7 @@ impl Peers {
         let mut rows = progress.rows;
         for (name, _) in &self.peers {
             let silent = progress.silent.iter().filter(|peer| *peer == name).count();
-            let row = format!("{name}: a connection with no request");
+            let row = format!("{name}: a connection with no whole request");
             rows.extend(iter::repeat_n(row, silent - connections_of_the_wait));
         }
         rows.extend(log.lines().map(|line| format!("log: {line}")));
@@ -299,6 +289,10 @@ impl Peers {
             ("TOD_FRONT_READER", another_reader.to_string()),
         ];
         let mut progress = self.progress.lock().unwrap();
+        *progress = Progress {
+            scene,
+            ..Progress::default()
+        };
         let mut program = Command::new(env!("CARGO_BIN_EXE_tod-front"))
             .env_clear()
             .envs(variables.into_iter().filter(|(name, _)| *name != unset))
@@ -307,17 +301,13 @@ impl Peers {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the program starts");
-        *progress = Progress {
-            scene,
-            program: program.id(),
-            ..Progress::default()
-        };
+        progress.program = program.id();
         drop(progress);
 
         let streams = program.stdout.take().zip(program.stderr.take());
         let (log, fault) = streams.expect("the program's two streams");
         let (sender, ended) = mpsc::channel();
-        thread::spawn(move || sender.send([io::read_to_string(log), io::read_to_string(fault)]));
+        thread::spawn(move || sender.send([text(log), text(fault)]));
         let texts = ended.recv_timeout(BOUND);
         let late = texts.is_err();
         let texts = texts.or_else(|_| {
@@ -325,7 +315,6 @@ impl Peers {
             ended.recv()
         });
         let [log, fault] = texts.expect("the ends of the two streams");
-        let [log, fault] = [log, fault].map(|text| text.expect("a text"));
         let status = program.wait().expect("the program's status");
         let end = if late {
             format!("the target's kill at its bound of {BOUND:?}")
@@ -334,6 +323,12 @@ impl Peers {
         };
         [log, format!("end: {end} | {}", fault.trim_end())]
     }
+}
+
+fn text(mut stream: impl Read) -> String {
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).expect("the stream's end");
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn peer(
@@ -346,8 +341,9 @@ fn peer(
     let progress = Arc::clone(progress);
     thread::spawn(move || {
         for mut socket in listener.incoming().flatten() {
+            let _ = socket.set_read_timeout(Some(BOUND));
             if serve(&progress, &mut socket).is_none() {
-                // `socket` drops at the end of the iteration, so the client reads EOF behind this push.
+                // Each peer records the connection before dropping `socket` and accepting the next connection.
                 progress.lock().unwrap().silent.push(name);
             }
         }
