@@ -624,6 +624,24 @@ mod acceptance {
             }
 
             #[test]
+            fn a_quiet_behind_a_failed_exit_is_one_suppression_beside_the_settled_wait() {
+                let name =
+                    "a_quiet_behind_a_failed_exit_is_one_suppression_beside_the_settled_wait";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let quiet = Drawn::said_quiet(&mut draw, &failure);
+                case.unrelated(&mut draw);
+                let parked = case.parks(&quiet);
+                case.finishes(&parked, "exited 1");
+                let status = case.stored(&quiet.key).status;
+                assert_eq!(status, EventStatus::Handled, "{}", case.at);
+                let verdict = case.id(&quiet, parked.task, &format!("verdict.{}", parked.task));
+                let payload = quiet.quiet(parked.event, "judged");
+                case.judged(parked.task, verdict, &payload);
+                case.submitted_once(&quiet, parked.job);
+            }
+
+            #[test]
             fn two_tasks_of_one_finding_leave_one_report() {
                 let name = "two_tasks_of_one_finding_leave_one_report";
                 let (mut case, mut draw) = started(name);
@@ -951,7 +969,9 @@ mod launched {
     }
 
     fn unasked() -> ! {
-        panic!("the launch reads a task's row and its pending events alone")
+        panic!(
+            "the launch reads a task's row and its pending events, lists its operations and its waits, and scans the event rows"
+        )
     }
 
     impl RecordStore for Down {
