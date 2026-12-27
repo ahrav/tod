@@ -6739,6 +6739,80 @@ mod acceptance {
         }
 
         #[test]
+        fn a_try_whose_clock_has_an_unknown_outcome_takes_no_other_entry_for_its_own() {
+            let mut draws =
+                stream("a_try_whose_clock_has_an_unknown_outcome_takes_no_other_entry_for_its_own");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let unknown = PortErrorKind::OutcomeUnknown;
+            for differs in ["payload", "cost", "task", "run", "kind", "standing hold"] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let rig = &case.rig;
+                let (handle, peer) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let other = (peer.worker.lease(rig, case.scope).task, rig.draw());
+                let other = (other.0, RunId::mint(rig.at(), other.1).unwrap());
+                let fault = ModelError::new(ModelFault::Throttled, "a placed fault");
+                case.stand_in().fail_next(fault);
+                let (store, kernel) = (rig.worker_store(), peer.worker.kernel.clone());
+                let (run, scope, seen) = (case.run, case.scope, Arc::new(Mutex::new(None)));
+                let (kept, end) = (seen.clone(), run_entry_id(run, TraceLabel::Fault, 0));
+                let clock = handle.worker.store.clone();
+                let lay = move || {
+                    let request = run_entry_id(run, TraceLabel::Request, 0);
+                    let mut entry = entry_at(&store, request).expect("the request stands");
+                    let name = ModelFault::Throttled.as_str().as_bytes();
+                    let own = PayloadRef::Stored(ContentHash::of(name));
+                    let payload = std::mem::replace(&mut entry.payload_ref, own);
+                    (entry.id, entry.kind) = (end, TraceLabel::Fault.kind());
+                    entry.cost = NOTHING;
+                    match differs {
+                        "payload" => entry.payload_ref = payload,
+                        "cost" => entry.cost = Cost::from_billionths(1),
+                        "task" => entry.task = other.0,
+                        "run" => entry.run = other.1,
+                        "kind" => entry.kind = TraceLabel::Output.kind(),
+                        _ => {}
+                    }
+                    let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                    assert_eq!(store.commit(put), Ok(()), "the entry lands at the end id");
+                    if differs != "standing hold" {
+                        let held = spend_in(&store, scope).holds.remove(0);
+                        let settled = kernel.settle_spend(scope, held.correlation, NOTHING);
+                        assert_eq!(settled, Ok(()), "the call's hold is settled at its charge");
+                    }
+                    *kept.lock().unwrap() = Some(store.get(&Key::TraceEntry(end)).unwrap());
+                    clock.inner().fail_next_clock(unknown);
+                };
+                let planned = handle.worker.store.clone();
+                case.inside_the_send(move || planned.inner().after_get(Key::Spend(scope), lay));
+                let tried = handle.worker.hooked().commit_attempts().len();
+                assert_eq!(
+                    handle.provide(&case, &lease, case.run, &body),
+                    Err(kind_alone(unknown)),
+                    "{differs}: the clock's error, as a commit's unknown outcome reads beside these rows"
+                );
+                let faults = handle.worker.hooked().ran().clock_faults;
+                assert_eq!(faults, 1, "{differs}: the try's read of the clock failed");
+                let mut attempts = vec![Ok(()), Ok(())];
+                if differs == "standing hold" {
+                    attempts.push(Ok(()));
+                }
+                assert_eq!(
+                    handle.worker.hooked().commit_attempts()[tried..],
+                    attempts,
+                    "{differs}: the hold and the request, then the settle of a hold that stands"
+                );
+                let stood = case.rig.observer().get(&Key::TraceEntry(end)).unwrap();
+                let seen = seen.lock().unwrap().take();
+                assert_eq!(seen, Some(stood), "{differs}: the entry keeps its bytes");
+                case.spent(&[], 0);
+                case.forwarded_alone(1);
+            }
+        }
+
+        #[test]
         fn a_provider_body_of_two_equal_parts_lists_the_part_twice() {
             let mut draws = stream("a_provider_body_of_two_equal_parts_lists_the_part_twice");
             let policy = policy_at_64(&mut draws);
