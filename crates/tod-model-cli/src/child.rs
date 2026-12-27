@@ -66,6 +66,7 @@ pub struct ChildClient {
     pub deadline_ms: u64,
     pub clock: Arc<dyn Clock>,
     /// `start` returns `Err(Ending::Held)` when `in_flight + kept.len() >= LIVE_ATTEMPTS` after `admit` serves `kept`.
+    /// Dropping or replacing `attempts` drops the handle of each child in `kept`.
     pub attempts: Attempts,
 }
 
@@ -150,7 +151,7 @@ impl Client for ChildClient {
             Ok(started) => started,
             Err(ending) => return bare(ending),
         };
-        let ended = self.wait(flight.owns(child), &mut last, body);
+        let ended = self.wait(flight.own(child), &mut last, body);
         flight.reap(|| self.clock.now().as_millis().saturating_sub(last) >= REAP_MS);
         ended.unwrap_or_else(|| bare(Ending::Killed))
     }

@@ -54,7 +54,7 @@ impl Attempts {
         Some(Flight {
             attempts: self,
             child: None,
-            reaped: false,
+            reap_ended: false,
         })
     }
 }
@@ -65,7 +65,8 @@ struct Owned {
 }
 
 impl Owned {
-    /// Returns `true` where `try_wait` finds the child running. A failed `try_wait` counts as a child that is gone.
+    /// Calls `kill` on a running child while `killed` is `false`. Returns `true` where `try_wait` finds the child
+    /// running. A failed `try_wait` counts as a child that is gone.
     fn serve(&mut self) -> bool {
         let runs = matches!(self.child.try_wait(), Ok(None));
         if runs && !self.killed {
@@ -74,25 +75,19 @@ impl Owned {
         runs
     }
 
-    /// Returns `true` where `child` still runs at the reap's end: `kill` failed, `late` returned `true` at poll
+    /// Returns `false` where `child` still runs at the reap's end: `kill` failed, `late` returned `true` at poll
     /// `CLOCKED_FROM` or later, or poll `REAPS` found it running.
     fn reap(&mut self, late: impl Fn() -> bool) -> bool {
-        if !self.serve() {
-            return false;
-        }
-        if !self.killed {
-            return true;
-        }
-        for poll in 1..REAPS {
+        for poll in 0..REAPS {
             if !self.serve() {
-                return false;
-            }
-            if poll >= CLOCKED_FROM && late() {
                 return true;
+            }
+            if !self.killed || poll >= CLOCKED_FROM && late() {
+                return false;
             }
             thread::sleep(POLL);
         }
-        self.serve()
+        !self.serve()
     }
 }
 
@@ -107,24 +102,24 @@ fn kill(child: &mut Child) -> io::Result<()> {
 pub(crate) struct Flight<'a> {
     attempts: &'a Attempts,
     child: Option<Owned>,
-    reaped: bool,
+    reap_ended: bool,
 }
 
 impl Flight<'_> {
-    pub(crate) fn owns(&mut self, child: Child) -> &mut Child {
+    pub(crate) fn own(&mut self, child: Child) -> &mut Child {
         let killed = false;
         &mut self.child.insert(Owned { child, killed }).child
     }
 
     pub(crate) fn reap(&mut self, late: impl Fn() -> bool) {
-        self.child.take_if(|child| !child.reap(late));
-        self.reaped = true;
+        self.child.take_if(|child| child.reap(late));
+        self.reap_ended = true;
     }
 }
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        if !self.reaped {
+        if !self.reap_ended {
             self.reap(|| false);
         }
         let mut state = self.attempts.state();

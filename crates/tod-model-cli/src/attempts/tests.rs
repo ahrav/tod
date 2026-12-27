@@ -1,18 +1,17 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::process::{self, Child, Command};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tod_core::ports::clock::Clock;
 use tod_core::records::{ModelVersion, Timestamp};
 
-use super::LIVE_ATTEMPTS;
+use super::{Attempts, LIVE_ATTEMPTS};
 use crate::{ChildClient, Client, Ending};
 
 #[derive(Clone, Copy)]
@@ -42,16 +41,13 @@ const ENDS_AT_ONCE: &str = "/bin/true";
 
 fn marks(home: &Path) -> Vec<String> {
     let marks = fs::read_to_string(home.join("pids")).unwrap_or_default();
-    let whole = marks.split_inclusive('\n');
-    whole
-        .filter_map(|mark| Some(mark.strip_suffix('\n')?.to_owned()))
-        .collect()
+    let (whole, _) = marks.rsplit_once('\n').unwrap_or_default();
+    whole.lines().map(str::to_owned).collect()
 }
 
 struct Readings {
     marks: usize,
     last: u64,
-    ahead: VecDeque<Option<u64>>,
     since_the_mark: Vec<u64>,
 }
 
@@ -63,10 +59,8 @@ struct Stepped {
 
 impl Stepped {
     fn past_the_first_behind_the_mark(&self) -> Vec<u64> {
-        let readings = self.readings.lock();
-        let given = &readings
-            .unwrap_or_else(PoisonError::into_inner)
-            .since_the_mark;
+        let readings = self.readings.lock().expect("no reading behind a panic");
+        let given = &readings.since_the_mark;
         given.iter().map(|reading| reading - given[0]).collect()
     }
 }
@@ -77,12 +71,13 @@ impl Clock for Stepped {
         let marks = marks(&self.home).len();
         if marks > readings.marks {
             readings.marks = marks;
-            readings.ahead = self.behind_a_mark.clone().into();
             readings.since_the_mark.clear();
         }
-        let step = readings.ahead.pop_front();
-        let step = step.unwrap_or(Some(u64::from(marks > 0)));
-        readings.last += step.expect("the case's clock breaks");
+        let step = match self.behind_a_mark.get(readings.since_the_mark.len()) {
+            Some(step) if marks > 0 => step.expect("the case's clock breaks"),
+            _ => u64::from(marks > 0),
+        };
+        readings.last += step;
         let now = readings.last;
         readings.since_the_mark.push(now);
         Timestamp::from_millis(now)
@@ -90,7 +85,6 @@ impl Clock for Stepped {
 }
 
 struct World {
-    home: PathBuf,
     hold: File,
     client: ChildClient,
     clock: Arc<Stepped>,
@@ -123,20 +117,18 @@ impl World {
             readings: Mutex::new(Readings {
                 marks: 0,
                 last: 1_000,
-                ahead: VecDeque::new(),
                 since_the_mark: Vec::new(),
             }),
         });
         let client = ChildClient {
             path: home.join("client"),
-            home: home.clone(),
+            home,
             deadline_ms: DEADLINE,
             clock: clock.clone(),
             attempts: Default::default(),
         };
         Self {
             hold: hold.expect("a pipe that a reader waits on"),
-            home,
             client,
             clock,
         }
@@ -153,7 +145,7 @@ impl World {
     }
 
     fn marks(&self) -> Vec<String> {
-        marks(&self.home)
+        marks(&self.client.home)
     }
 
     fn kept(&self) -> Vec<(String, bool)> {
@@ -167,20 +159,29 @@ impl World {
         format!("{:?}", self.client.attempts)
     }
 
-    fn end_children(&mut self) -> Vec<String> {
-        let pids = self.marks();
+    fn end_children(&self) -> Vec<String> {
+        self.end(&self.marks())
+    }
+
+    fn end(&self, pids: &[String]) -> Vec<String> {
         let words = "\n".repeat(pids.len());
-        self.hold
+        (&self.hold)
             .write_all(words.as_bytes())
             .expect("the hold takes a line for each child");
         pids.iter().map(|pid| exit_code(pid)).collect()
+    }
+
+    fn child(&self) -> Child {
+        let mut command = Command::new(&self.client.path);
+        let child = command.current_dir(&self.client.home).spawn();
+        child.expect("a child of the case's own")
     }
 }
 
 impl Drop for World {
     fn drop(&mut self) {
         if !thread::panicking() {
-            fs::remove_dir_all(&self.home).expect("the directory goes");
+            fs::remove_dir_all(&self.client.home).expect("the directory goes");
         }
     }
 }
@@ -261,9 +262,23 @@ fn kept_children_fill_the_bound_until_they_end() {
 }
 
 #[test]
+fn a_kept_child_and_the_attempts_in_flight_fill_one_values_bound_together() {
+    let world = World::new("together", Kills::Refused, &[Some(DEADLINE)]);
+    assert_eq!(world.attempt(), Ending::Killed);
+    let places = (0..8).map_while(|_| world.client.attempts.admit());
+    let flights: Vec<_> = places.collect();
+    assert_eq!(flights.len(), 7, "the kept child takes a place");
+    assert_eq!(world.shown(), "Attempts { in_flight: 7, kept: 1 }");
+    assert_eq!(world.attempt(), Ending::Held);
+    assert!(Attempts::default().admit().is_some(), "a bound of its own");
+    drop(flights);
+    world.end_children();
+}
+
+#[test]
 fn a_failed_start_leaves_the_count() {
     let mut world = World::new("failed", Kills::Sent, &[]);
-    let absent = world.home.join("absent");
+    let absent = world.client.home.join("true");
     for _ in 0..LIVE_ATTEMPTS {
         assert_eq!(world.attempt_over(&absent), Ending::NotStarted);
     }
@@ -274,7 +289,7 @@ fn a_failed_start_leaves_the_count() {
 #[test]
 fn an_attempt_whose_clock_panics_leaves_the_count_and_keeps_a_child_it_cannot_kill() {
     for (case, kills) in [("panic", Kills::Sent), ("panic-kept", Kills::Refused)] {
-        let mut world = World::new(case, kills, &[None]);
+        let world = World::new(case, kills, &[None]);
         assert!(catch_unwind(AssertUnwindSafe(|| world.attempt())).is_err());
         assert!(world.shown().contains("in_flight: 0"), "{case}");
         if let Kills::Refused = kills {
@@ -286,6 +301,23 @@ fn an_attempt_whose_clock_panics_leaves_the_count_and_keeps_a_child_it_cannot_ki
 }
 
 #[test]
+fn the_1_000th_poll_collects_a_child_that_ended_behind_the_999th() {
+    let world = World::new("last-poll", Kills::Unsent, &[]);
+    let mut flight = world.client.attempts.admit().expect("a free place");
+    let pid = flight.own(world.child()).id().to_string();
+    let read = Cell::new(0);
+    flight.reap(|| {
+        read.set(read.get() + 1);
+        if read.get() == 750 {
+            assert_eq!(world.end(std::slice::from_ref(&pid)), ["0"]);
+        }
+        false
+    });
+    assert_eq!(read.get(), 750);
+    assert!(!stands(&pid));
+}
+
+#[test]
 fn a_reap_ends_at_the_figure_behind_the_last_reading_of_its_attempt() {
     let behind_a_mark = [DEADLINE + 7, 1_999].map(Some);
     let mut world = World::new("figure", Kills::Unsent, &behind_a_mark);
@@ -293,7 +325,9 @@ fn a_reap_ends_at_the_figure_behind_the_last_reading_of_its_attempt() {
     let read = world.clock.past_the_first_behind_the_mark();
     assert_eq!(read, [0, 1_999, 2_000]);
     let pid = world.marks().remove(0);
+    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
     assert_eq!(world.kept(), [(pid.clone(), true)]);
+    assert_eq!(ASKED.get(), 1, "no later attempt repeats a sent kill");
     assert_eq!(world.end_children(), ["0"], "no kill was sent");
     assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
     assert!(!stands(&pid));
@@ -301,7 +335,7 @@ fn a_reap_ends_at_the_figure_behind_the_last_reading_of_its_attempt() {
 
 #[test]
 fn a_reap_ends_at_its_1_000th_poll_and_its_first_249_read_no_clock() {
-    let mut world = World::new("polls", Kills::Unsent, &[Some(DEADLINE)]);
+    let world = World::new("polls", Kills::Unsent, &[Some(DEADLINE)]);
     assert_eq!(world.attempt(), Ending::Killed);
     let read = world.clock.past_the_first_behind_the_mark();
     assert_eq!(read, (0..=750).collect::<Vec<_>>());

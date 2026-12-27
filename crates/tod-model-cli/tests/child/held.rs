@@ -49,15 +49,15 @@ fn a_call_past_the_live_attempts_starts_nothing_until_one_of_them_has_ended() {
     let (adapter, _) = limited(&["region-a"], u64::MAX, Box::new(client));
     let waiting = || fs::read(home.0.join("waiting")).map_or(0, |marks| marks.len());
     let (ended, ends) = mpsc::channel();
-    let mut calls = Vec::new();
     for draw in 1..=LIVE_ATTEMPTS {
         let (adapter, ended) = (adapter.clone(), ended.clone());
         let call = move || ended.send(forwarded(&adapter, draw as u128));
-        calls.push(thread::spawn(call));
-        while waiting() < draw && !calls[draw - 1].is_finished() {
+        let call = thread::spawn(call);
+        while waiting() < draw && !call.is_finished() {
             thread::yield_now();
         }
     }
+    drop(ended);
     assert_eq!((waiting(), home.starts()), (LIVE_ATTEMPTS, LIVE_ATTEMPTS));
 
     fs::write(home.0.join("open"), "").expect("a later child waits for no word");
@@ -72,12 +72,6 @@ fn a_call_past_the_live_attempts_starts_nothing_until_one_of_them_has_ended() {
     assert_eq!(home.starts(), LIVE_ATTEMPTS + 1);
 
     drop(hold);
-    for call in calls {
-        let sent = call.join().expect("a call returns");
-        sent.expect("the case still receives");
-    }
-    assert_eq!(
-        ends.try_iter().collect::<Vec<_>>(),
-        [const { Ok(()) }; LIVE_ATTEMPTS - 1]
-    );
+    let rest: Vec<_> = ends.iter().collect();
+    assert_eq!(rest, [const { Ok(()) }; LIVE_ATTEMPTS - 1]);
 }

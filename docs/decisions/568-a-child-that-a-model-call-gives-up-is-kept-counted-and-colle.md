@@ -28,6 +28,8 @@ The given values stay four.
   which takes a new seam." The seam stands: a switch under `#[cfg(test)]` that a unit case sets for its own thread. The
   crate's one function that sends a kill reads it. Cases now observe the return behind a refused kill. No case observes
   the failed wait that the first half names.
+- "Two cases observe that a child that still runs is killed, at the deadline and behind a panic of the clock." A third
+  case now observes the kill that a later attempt sends to a kept child.
 - "It is `None` where the hold of the text reached 16,385 bytes, where its read failed, and where the attempt ended
   `Killed` or `NotStarted` with no text read." The same holds for `Held`.
 
@@ -42,7 +44,7 @@ In `544-a-region-s-budget-admits-a-call-before-its-child-starts.md`:
 
 - "The ticket that constructs the adapter sets any limit on callers at the same time." The client value now sets one.
 - "`Overloaded` reads the same for a full budget here and for a service that is not ready." It also reads the same for a
-  held call. The fault's detail tells the three apart.
+  held call. The fault's detail tells the three apart, to the port's caller alone.
 
 **The bound.** `LIVE_ATTEMPTS` is 8. An attempt judges its form first. Then, under one lock, it serves the kept children
 and compares the attempts in flight plus the kept children with the bound. At the bound or above, it starts nothing and
@@ -76,9 +78,10 @@ first of three:
 3. from the 250th poll on, a reading of the given clock that is `REAP_MS` or more past the attempt's last reading. That
    is the reading that reached the deadline, unless the attempt gave up ahead of it.
 
-So an attempt returns within one poll of `REAP_MS` past that reading, the start aside, wherever its first 250 polls take
-no longer than `REAP_MS`. `REAP_MS` is 2,000, the figure that the child-process runner gives a kill and its reap. It is
-a working figure too.
+So an attempt returns within one poll of `REAP_MS` past that reading on the given clock, the start aside, wherever its
+first 250 polls take no longer than `REAP_MS`. Behind a clock that stands still or steps back, the 1,000 polls are the
+bound. `REAP_MS` is 2,000, the figure that the child-process runner gives a kill and its reap. It is a working figure
+too.
 
 **Why the first 249 polls read no clock.** Three landed cases count the clock's readings while a killed child dies:
 
@@ -95,13 +98,17 @@ outlives them is kept.
 **Limits.**
 
 - A reap whose first 250 polls take longer than `REAP_MS` is bounded by those polls.
-- The three cases named above turn red where a killed child needs 250 polls to die.
+- The three cases named above turn red where a killed child still runs at its 250th poll.
 - A kept child that never exits holds its place for the value's life. Eight of them refuse every call until the host
-  process ends.
+  process ends. Each refused call still takes its units in a region's window, so a caller that tries again can fill the
+  window and then reads the budget's refusal instead.
 - A panic of the clock inside the reap leaves the child to the 1,000 polls of a way out by a panic. The polls made ahead
-  of that panic are not counted among them, so such a way out makes at most 1,999.
-- No case observes the 1,000 polls of a way out by a panic, nor that they read no clock. Where only a reading could end
-  the reap, such a case would never end.
+  of that panic are not counted among them, so the child's state is then read up to 2,000 times behind its kill.
+- No case observes a panic of the clock inside the reap.
+- No case observes the 1,000 polls of a way out by a panic, nor that they read no clock. In a wrong build that ends a
+  reap by the figure alone, such a case would never end.
+- No case observes that the bound's check and its count stand under one lock, nor that a child leaves the count and
+  becomes an entry under one lock. Calls that overlap would show a build without that by chance alone.
 - The three threads of a child's pipes stay uncounted until the ticket behind this one. A process that the client
   started can hold a pipe, and with it a thread and its buffer, after the client itself was collected.
 - A start that fails for a passing shortage of the host still ends `NotStarted`, as each failed start does.
@@ -110,5 +117,6 @@ outlives them is kept.
 - A client value that is dropped collects none of its kept children.
 - The bound is one client value's. A process that builds two values has two bounds.
 - The gap between a reading of the child's state and its kill, which entry 544 names for a host that ignores `SIGCHLD`,
-  also stands ahead of the kill that a later attempt sends.
+  also stands ahead of the kill that a later attempt sends. There, a kept child's id can also pass to another child of
+  the host process before a later attempt reads it, and the kill then reaches that child.
 - Tod's trace stores the class alone, so it does not show how many calls the bound refused.
